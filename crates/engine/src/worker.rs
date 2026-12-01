@@ -510,6 +510,8 @@ fn input_shape(model: &LoadedModel) -> InputShape {
     }
 }
 
+/// Whether a score is NaN or infinite. Only scores: an emitted hash's
+/// `quality` is an integer and its `at` is set later, from the sample's time.
 fn has_non_finite(output: &Output) -> bool {
     match output {
         Output::Classification(c) => c.predictions.iter().any(|p| !p.score.is_finite()),
@@ -563,9 +565,7 @@ mod tests {
                 .map(|img| {
                     assert!(img.width > 0, "boom");
                     let score = if img.width == 13 { f32::NAN } else { 1.0 };
-                    Classification {
-                        predictions: vec![Prediction::new(img.width, "w", score)],
-                    }
+                    Classification::new(vec![Prediction::new(img.width, "w", score)])
                 })
                 .collect())
         }
@@ -592,9 +592,7 @@ mod tests {
         fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
             Ok(texts
                 .iter()
-                .map(|t| Classification {
-                    predictions: vec![Prediction::new(t.len() as u32, "len", 0.9)],
-                })
+                .map(|t| Classification::new(vec![Prediction::new(t.len() as u32, "len", 0.9)]))
                 .collect())
         }
         fn labels(&self) -> &[apollo_domain::Label] {

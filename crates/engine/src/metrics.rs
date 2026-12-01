@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use apollo_domain::ItemState;
 
+use crate::blocklist::ListMetrics;
 use crate::{DEGRADED, Database, Engine, Overload, Phase};
 
 /// Upper bounds (seconds) for latency histograms: 5 ms to 2 min.
@@ -148,6 +149,8 @@ pub(crate) struct Metrics {
     /// By event (`progress`, `finished`) and result (`ok`, `error`).
     webhook_deliveries: CounterVec,
     models: Mutex<BTreeMap<String, Arc<ModelMetrics>>>,
+    /// Per blocklist, by name (a [`CounterVec`] only takes static labels).
+    blocklists: Mutex<BTreeMap<String, Arc<ListMetrics>>>,
 }
 
 impl Metrics {
@@ -162,6 +165,7 @@ impl Metrics {
             cache_hits: AtomicU64::new(0),
             webhook_deliveries: CounterVec::default(),
             models: Mutex::new(BTreeMap::new()),
+            blocklists: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -173,6 +177,17 @@ impl Metrics {
                 .unwrap()
                 .entry(name.to_string())
                 .or_insert_with(|| Arc::new(ModelMetrics::new())),
+        )
+    }
+
+    /// The metrics of blocklist `name`, created on first use.
+    pub(crate) fn blocklist(&self, name: &str) -> Arc<ListMetrics> {
+        Arc::clone(
+            self.blocklists
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_default(),
         )
     }
 
@@ -553,6 +568,57 @@ impl Engine {
             "Duration of a weight load, including download and warm-up.",
             &hist(|mm| &mm.load_seconds),
         );
+
+        // Per blocklist: gauges for the configured lists, counters for every
+        // list seen since start.
+        out.family(
+            "apollo_blocklist_applied_version",
+            "gauge",
+            "The version of this instance's copy of the blocklist (absent until it loads).",
+        );
+        for b in &status.blocklists {
+            if let Some(v) = b.version {
+                out.sample(
+                    "apollo_blocklist_applied_version",
+                    &[("list", &b.list)],
+                    v as f64,
+                );
+            }
+        }
+        out.family(
+            "apollo_blocklist_entries",
+            "gauge",
+            "Entries in this instance's copy of the blocklist.",
+        );
+        for b in &status.blocklists {
+            let v = b.entries as f64;
+            out.sample("apollo_blocklist_entries", &[("list", &b.list)], v);
+        }
+        let lists: Vec<(String, Arc<ListMetrics>)> = m
+            .blocklists
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (name, help, f) in [
+            (
+                "apollo_blocklist_sync_failures_total",
+                "Blocklist syncs with the database that failed (the copy stayed as it was).",
+                (|lm: &ListMetrics| lm.sync_failures.load(Ordering::Relaxed))
+                    as fn(&ListMetrics) -> u64,
+            ),
+            (
+                "apollo_blocklist_unknown_category_total",
+                "Blocklist entries loaded with a category no model here names.",
+                |lm: &ListMetrics| lm.unknown_categories.load(Ordering::Relaxed),
+            ),
+        ] {
+            out.family(name, "counter", help);
+            for (list, lm) in &lists {
+                out.sample(name, &[("list", list)], f(lm) as f64);
+            }
+        }
         out.0
     }
 }

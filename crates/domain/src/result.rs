@@ -58,6 +58,48 @@ pub struct Classification {
     /// Flat predictions. For a siglip taxonomy model the `label` is the child
     /// category id (the per-parent grouping is left to the caller).
     pub predictions: Vec<Prediction>,
+    /// The perceptual hashes of the input, from a `pdq` model with
+    /// `emit_hashes`: an image's hash, or a scan's distinct frame hashes (in
+    /// its `aggregated` result). Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<PerceptualHash>,
+    /// From a `pdq` model with `hash_source = "database"`: the version of the
+    /// list the input was matched against. A scan's frames each carry the
+    /// version they were matched against (a resumed scan may mix versions);
+    /// its `aggregated` result carries none. `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_version: Option<u64>,
+    /// From a `pdq` model with `hash_source = "database"`, between its worker
+    /// and the engine: the image's hashes (its 8 dihedral ones with
+    /// `match_rotations`, as the 64-bit words `apollo_inference::PdqHash`
+    /// holds), for the engine to match against its copy of the list. Empty
+    /// below `min_quality`. Taken out before the result is stored or
+    /// returned, and never serialized.
+    #[serde(skip)]
+    pub match_hashes: Vec<[u64; 4]>,
+}
+
+impl Classification {
+    /// Predictions without hashes.
+    pub fn new(predictions: Vec<Prediction>) -> Self {
+        Self {
+            predictions,
+            ..Self::default()
+        }
+    }
+}
+
+/// A PDQ hash of an image (upright, EXIF orientation applied) or of a video
+/// frame.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerceptualHash {
+    /// 64 lowercase hex digits, as other PDQ tools write them.
+    pub hash: String,
+    /// The hash's quality, 0–100.
+    pub quality: u32,
+    /// For a video frame, seconds into the media; 0 for an image.
+    #[serde(default)]
+    pub at: f64,
 }
 
 /// One classified sample of a scan: a video frame, where `start == end`.

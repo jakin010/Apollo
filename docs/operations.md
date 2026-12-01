@@ -68,6 +68,10 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_scans_total` | counter | `model` | Video scans finished. |
 | `apollo_scan_frames_total` | counter | `model` | Video frames classified by scans. |
 | `apollo_scan_early_exits_total` | counter | `model` | Scans that stopped early on a trigger. |
+| `apollo_blocklist_applied_version` | gauge | `list` | The version of the instance's copy of a [list in the database](./configuration.md#lists-in-the-database); absent until it loads. Compare it across instances, or with the list's version, to see one falling behind. |
+| `apollo_blocklist_entries` | gauge | `list` | Entries in the instance's copy of the list. |
+| `apollo_blocklist_sync_failures_total` | counter | `list` | Syncs with the database that failed, polls and writes through the instance that couldn't bring its copy up alike: the copy stayed as it was. A rising count means the instance matches against an older version of the list (or, after a diverged list is logged, one it no longer follows until a restart). |
+| `apollo_blocklist_unknown_category_total` | counter | `list` | Entries loaded with a category none of the instance's models names, each counted when it is read (a full load reads them all again); they still match, under their id. |
 
 Some useful queries:
 
@@ -492,6 +496,8 @@ The new config is read the way `start` read it, with the same file and the same 
 
 **Files a model reads** — a SigLIP taxonomy, a PDQ hash list — are read when the config is applied, at startup or on a reload; the model loads from that copy (also after an idle unload), so editing a file takes effect on the next reload, and a broken file is rejected with the config.
 
+**Lists in the database** (`hash_source = "database"`) don't need a reload: instances follow their changes every `[blocklist].poll_secs`, and `[blocklist]` itself applies on reload. A model added by a reload, or pointed at another `list`, gets its list at the next poll; until then its inputs fail as unavailable (and are retried, with `max_retries`).
+
 **Tasks already running** finish on the config they started with, so a scan is not switched to a different strategy halfway, and a pipeline keeps its steps. New submissions use the new config.
 
 **Restart-only:** `app.endpoint`, `app.port`, `app.device`, `app.cache_dir`, `app.max_concurrent`, `app.node_id`, `app.max_connection_age_secs`, `app.max_connection_age_grace_secs`, `[tls]`, `[auth]`, `[database]` except `retention` and `timeout` (`backend`, `lease_secs` and the backend's own section), `metrics.enabled`, `metrics.endpoint`, `metrics.port`, and `[health]` except `degraded_at` (`enabled`, `endpoint`, `port`, `allow`, `agent_port`). A reload reports these and keeps their running values until the next restart. Uploads are read only from the current `app.cache_dir`, so uploaded inputs still waiting when it changes fail: let them finish first.
@@ -522,7 +528,7 @@ apollo calibrate --model nsfw --data ./labelled --write   # then: apollo reload
 
 - **A JSONL manifest:** one `{"path": "...", "labels": [...]}` per line, labels as names or ids, an empty or missing list for a negative. Relative paths resolve from the manifest's directory. Blank lines and `#` comments are ignored.
 
-Images (`jpg`, `png`, `webp`, `gif`, `bmp`, `tiff`), videos (`mp4`, `m4v`, `mov`, `mkv`, `webm`, `avi`) and texts (`txt`, UTF-8, for text models) are recognised by extension. A model that reads text (`paddleocr_vl`) has no thresholds to calibrate; calibrate the text model that classifies what it reads, on texts.
+Images (`jpg`, `png`, `webp`, `gif`, `bmp`, `tiff`), videos (`mp4`, `m4v`, `mov`, `mkv`, `webm`, `avi`) and texts (`txt`, UTF-8, for text models) are recognised by extension. A model that reads text (`paddleocr_vl`) has no thresholds to calibrate; calibrate the text model that classifies what it reads, on texts. A `pdq` model matching against a [list in the database](./configuration.md#lists-in-the-database) is refused, since calibration runs on a scratch database: calibrate a copy of it with `hash_list` set to a file of the list.
 
 By default every label that appears in the data is reported, or the model's `early_exit` labels if the data has only negatives. `--label` (repeatable) picks labels instead. An example counts as positive for a label when it is listed under it; every other example is a negative for it.
 

@@ -1,4 +1,4 @@
-//! The `Inference` client wrapper.
+//! The `Inference` and `Blocklist` client wrapper.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,13 +8,16 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 
 use std::collections::BTreeMap;
 
+use apollo_proto::blocklist_client::BlocklistClient;
 use apollo_proto::classify_chunk::Payload;
 use apollo_proto::classify_stream_init::Run;
 use apollo_proto::inference_client::InferenceClient;
 use apollo_proto::{
-    CancelTaskRequest, ClassifyChunk, ClassifyRequest, ClassifyStreamInit, GetTaskRequest,
-    ListModelsRequest, ListModelsResponse, ListTasksRequest, ListTasksResponse, MediaKind,
-    ModelList, ResultView, Task, WatchTaskRequest,
+    AddHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest, ClassifyChunk,
+    ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetTaskRequest, GetVersionRequest,
+    ListHashesRequest, ListHashesResponse, ListModelsRequest, ListModelsResponse, ListTasksRequest,
+    ListTasksResponse, MediaKind, ModelList, RemoveHashesRequest, ResultView, Task,
+    WatchTaskRequest, WriteHashesResponse,
 };
 
 use pasetors::claims::Claims;
@@ -164,7 +167,8 @@ impl Auth {
     }
 }
 
-/// A connection to an apollo `Inference` server.
+/// A connection to an apollo server: its `Inference` service, and its
+/// `Blocklist` service for the subjects allowed to use it.
 ///
 /// Cheap to clone (clones share one HTTP/2 channel) and safe to share across
 /// tasks — the call methods take `&self`. Use [`Client::builder`] for full
@@ -173,6 +177,7 @@ impl Auth {
 #[derive(Clone)]
 pub struct Client {
     inner: InferenceClient<Channel>,
+    blocklist: BlocklistClient<Channel>,
     auth: Option<Arc<Auth>>,
 }
 
@@ -186,28 +191,28 @@ impl Client {
     /// is unreachable. `https://` endpoints use TLS.
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, ClientError> {
         let channel = self::endpoint(endpoint)?.connect().await?;
-        Ok(Self {
-            inner: InferenceClient::new(channel),
-            auth: None,
-        })
+        Ok(Self::with_channel(channel))
     }
 
     /// Build a client that connects on first use and reconnects automatically,
     /// with no authentication. `https://` endpoints use TLS.
     pub fn connect_lazy(endpoint: impl Into<String>) -> Result<Self, ClientError> {
         let channel = self::endpoint(endpoint)?.connect_lazy();
-        Ok(Self {
-            inner: InferenceClient::new(channel),
-            auth: None,
-        })
+        Ok(Self::with_channel(channel))
     }
 
     /// Wrap a pre-built tonic [`Channel`] (custom TLS, interceptors, timeouts)
     /// with no automatic authentication.
     pub fn with_channel(channel: Channel) -> Self {
+        Self::on(channel, None)
+    }
+
+    /// A client on `channel` for both services, authenticating with `auth`.
+    fn on(channel: Channel, auth: Option<Arc<Auth>>) -> Self {
         Self {
-            inner: InferenceClient::new(channel),
-            auth: None,
+            inner: InferenceClient::new(channel.clone()),
+            blocklist: BlocklistClient::new(channel),
+            auth,
         }
     }
 
@@ -342,6 +347,76 @@ impl Client {
     pub async fn list_models(&self) -> Result<ListModelsResponse, ClientError> {
         let req = self.request(ListModelsRequest {})?;
         Ok(self.inner.clone().list_models(req).await?.into_inner())
+    }
+
+    // ------------------------------ Blocklist ------------------------------
+    //
+    // The PDQ blocklists in the server's database, which its `pdq` models
+    // with `hash_source = "database"` match against. Only subjects in the
+    // server's `[auth].blocklist_subjects` may call these, reads included.
+
+    /// Create the blocklist `list` (version 0, no hashes) unless it exists.
+    /// Returns it.
+    pub async fn create_blocklist(
+        &self,
+        list: impl Into<String>,
+    ) -> Result<BlocklistInfo, ClientError> {
+        let req = self.request(CreateListRequest { list: list.into() })?;
+        Ok(self.blocklist.clone().create_list(req).await?.into_inner())
+    }
+
+    /// Add `hashes` to the blocklist `list` (or change their category or
+    /// reference), at most 5000 per call, under one new version. The server
+    /// that answers matches against them once this returns; the others
+    /// follow within their `[blocklist].poll_secs`.
+    pub async fn add_blocked_hashes(
+        &self,
+        list: impl Into<String>,
+        hashes: Vec<BlockedHash>,
+    ) -> Result<WriteHashesResponse, ClientError> {
+        let req = self.request(AddHashesRequest {
+            list: list.into(),
+            hashes,
+        })?;
+        Ok(self.blocklist.clone().add_hashes(req).await?.into_inner())
+    }
+
+    /// Remove `hashes` from the blocklist `list`, at most 5000 per call,
+    /// under one new version.
+    pub async fn remove_blocked_hashes(
+        &self,
+        list: impl Into<String>,
+        hashes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<WriteHashesResponse, ClientError> {
+        let req = self.request(RemoveHashesRequest {
+            list: list.into(),
+            hashes: hashes.into_iter().map(Into::into).collect(),
+        })?;
+        Ok(self
+            .blocklist
+            .clone()
+            .remove_hashes(req)
+            .await?
+            .into_inner())
+    }
+
+    /// A blocklist's hashes in hash order, a page at a time (pass the
+    /// response's `next_page_token` as the next request's `page_token`).
+    pub async fn list_blocked_hashes(
+        &self,
+        request: ListHashesRequest,
+    ) -> Result<ListHashesResponse, ClientError> {
+        let req = self.request(request)?;
+        Ok(self.blocklist.clone().list_hashes(req).await?.into_inner())
+    }
+
+    /// The blocklist `list`'s version and size.
+    pub async fn blocklist_version(
+        &self,
+        list: impl Into<String>,
+    ) -> Result<BlocklistInfo, ClientError> {
+        let req = self.request(GetVersionRequest { list: list.into() })?;
+        Ok(self.blocklist.clone().get_version(req).await?.into_inner())
     }
 }
 
@@ -494,9 +569,6 @@ impl ClientBuilder {
             }
             (None, None) => None,
         };
-        Ok(Client {
-            inner: InferenceClient::new(channel),
-            auth,
-        })
+        Ok(Client::on(channel, auth))
     }
 }

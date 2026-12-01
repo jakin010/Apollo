@@ -234,6 +234,8 @@ fn auth_is_on_by_default() {
     let cfg = load::from_str("").unwrap();
     assert!(cfg.auth.enabled);
     assert!(cfg.auth.public_key.is_none());
+    // Nobody may use the Blocklist service until someone is named.
+    assert!(cfg.auth.blocklist_subjects.is_empty());
 
     let cfg = load::from_str("[auth]\npublic_key = \"k4.public.x\"\n").unwrap();
     assert!(cfg.auth.enabled);
@@ -241,6 +243,16 @@ fn auth_is_on_by_default() {
 
     let cfg = load::from_str("[auth]\nenabled = false\n").unwrap();
     assert!(!cfg.auth.enabled);
+
+    let err = load::from_str("[auth]\nblocklist_subjects = [\"lists\", \"\"]\n")
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("auth.blocklist_subjects: a subject can't be empty"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -254,7 +266,8 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     std::fs::write(
         &path,
         "[tls]\ncert_file = \"cert.pem\"\nkey_file = \"key.pem\"\n\n\
-         [auth]\nadmin_subjects = [\"ops\"]\nrevocation_file = \"revoked\"\n",
+         [auth]\nadmin_subjects = [\"ops\"]\nblocklist_subjects = [\"lists\"]\n\
+         revocation_file = \"revoked\"\n",
     )
     .unwrap();
     let cfg = load::load_from(&path).unwrap();
@@ -263,6 +276,7 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     assert_eq!(std::path::Path::new(&tls.cert_file), dir.join("cert.pem"));
     assert!(tls.client_ca_file.is_none());
     assert_eq!(cfg.auth.admin_subjects, vec!["ops".to_string()]);
+    assert_eq!(cfg.auth.blocklist_subjects, vec!["lists".to_string()]);
     assert_eq!(
         std::path::Path::new(cfg.auth.revocation_file.as_deref().unwrap()),
         dir.join("revoked")
@@ -546,12 +560,16 @@ fn pdq_models_need_a_list_and_categories() {
         hash_list    = "blocklist.txt"
         categories   = { 1 = "known", 7 = "spam" }
         max_distance = 40
+        hash_source  = "file"
+        emit_hashes  = true
         "#,
     )
     .unwrap();
     let cfg = load::load_from(&config).unwrap();
     cfg.validate().expect("valid");
     let m = &cfg.models["known"];
+    assert_eq!(m.hash_source, Some(crate::HashSource::File));
+    assert_eq!(m.emit_hashes, Some(true));
     // Resolved from the config file's directory.
     assert_eq!(
         m.hash_list.as_deref(),
@@ -594,6 +612,49 @@ fn pdq_models_need_a_list_and_categories() {
             "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nmax_distance = 3\n",
             "only applies to architecture \"pdq\"",
         ),
+        (
+            "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nemit_hashes = true\n",
+            "`emit_hashes` only applies to architecture \"pdq\"",
+        ),
+        (
+            &format!(
+                "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\nhash_source = \"database\"\nlist = \"known\"\n",
+                list.display()
+            ),
+            "`hash_list` does not apply with hash_source = \"database\"",
+        ),
+        (
+            "[models.k]\narchitecture = \"pdq\"\ncategories = { 1 = \"a\" }\nhash_source = \"database\"\n",
+            "hash_source = \"database\" needs the `list`",
+        ),
+        (
+            "[models.k]\narchitecture = \"pdq\"\ncategories = { 1 = \"a\" }\nhash_source = \"database\"\nlist = \"a b\"\n",
+            "list `a b`: use 1 to 64 letters",
+        ),
+        (
+            "[models.k]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n",
+            "need `categories`",
+        ),
+        (
+            "[models.a]\narchitecture = \"pdq\"\ncategories = { 1 = \"a\" }\nhash_source = \"database\"\nlist = \"known\"\n\
+             [models.b]\narchitecture = \"pdq\"\ncategories = { 1 = \"b\" }\nhash_source = \"database\"\nlist = \"known\"\n",
+            "model 'b': it shares list 'known' with model 'a', so its `categories` must be the same",
+        ),
+        (
+            "[blocklist]\npoll_secs = 0\n",
+            "blocklist.poll_secs must be from 1 to 3600 (got 0)",
+        ),
+        (
+            "[blocklist]\nmax_entries = 0\n",
+            "blocklist.max_entries must be at least 1",
+        ),
+        (
+            &format!(
+                "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\nlist = \"known\"\n",
+                list.display()
+            ),
+            "`list` only applies with hash_source = \"database\"",
+        ),
         ("[models.k]\narchitecture = \"vit\"\n", "`repo` is required"),
     ] {
         let err = load::from_str(toml)
@@ -603,6 +664,39 @@ fn pdq_models_need_a_list_and_categories() {
             .to_string();
         assert!(err.contains(needle), "{toml}: {err}");
     }
+
+    // A list in the database: no file, and models may share it.
+    let cfg = load::from_str(
+        r#"
+        [blocklist]
+        poll_secs   = 5
+        max_entries = 1000
+        [models.a]
+        architecture = "pdq"
+        hash_source  = "database"
+        list         = "known-v2.1_x"
+        categories   = { 1 = "known" }
+        [models.b]
+        architecture = "pdq"
+        hash_source  = "database"
+        list         = "known-v2.1_x"
+        categories   = { 1 = "known" }
+        max_distance = 10
+        "#,
+    )
+    .unwrap();
+    cfg.validate().expect("valid");
+    assert_eq!(
+        cfg.models["a"].hash_source,
+        Some(crate::HashSource::Database)
+    );
+    assert_eq!(cfg.models["b"].list.as_deref(), Some("known-v2.1_x"));
+    assert_eq!(
+        (cfg.blocklist.poll_secs, cfg.blocklist.max_entries),
+        (5, 1000)
+    );
+    let defaults = load::from_str("").unwrap().blocklist;
+    assert_eq!((defaults.poll_secs, defaults.max_entries), (2, 5_000_000));
 
     // The list's lines are checked too.
     let good = format!("{} 7  # spam\n", "ab".repeat(32));

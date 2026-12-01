@@ -290,7 +290,7 @@ fn flat_classification(
     if let Some(k) = max_results {
         preds.truncate(k);
     }
-    Classification { predictions: preds }
+    Classification::new(preds)
 }
 
 /// Taxonomy mode: aggregate each child's raw prompt scores (mean/max) into one
@@ -327,7 +327,7 @@ fn taxonomy_classification(
     if let Some(k) = max_results {
         predictions.truncate(k);
     }
-    Classification { predictions }
+    Classification::new(predictions)
 }
 
 /// Wrap each label in the prompt template (replacing a `{}` placeholder, or

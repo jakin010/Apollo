@@ -31,6 +31,8 @@ pub struct EngineStatus {
     /// Soft memory cap (`[app].max_memory`), when set.
     pub max_memory_bytes: Option<u64>,
     pub models: Vec<ModelStatus>,
+    /// The blocklists in the database the models match against.
+    pub blocklists: Vec<crate::BlocklistStatus>,
     /// What was read from the database; `None` when it failed or did not
     /// answer in time.
     pub stored: Option<StoredCounts>,
@@ -83,8 +85,9 @@ pub struct TaskCounts {
 }
 
 impl Engine {
-    /// Collect the engine's current state. The database counts wait at most
-    /// `[database].timeout`, and never more than 5 s.
+    /// Collect the engine's current state. The database counts, and the
+    /// blocklists' versions beside them, wait at most `[database].timeout`,
+    /// and never more than 5 s.
     pub async fn status(&self) -> EngineStatus {
         self.status_within(self.status_limit()).await
     }
@@ -103,7 +106,7 @@ impl Engine {
         let live = self.live();
         let (slots_total, slots_busy, slots_waiting) = inner.gate.snapshot();
 
-        let read = async {
+        let counts = async {
             let mut tasks = TaskCounts::default();
             for (state, n) in inner.storage.count_tasks_by_state().await? {
                 match state {
@@ -123,7 +126,15 @@ impl Engine {
                 webhooks_pending,
             })
         };
-        let stored = match tokio::time::timeout(limit, read).await {
+        // Best effort, and read alongside the counts under a limit of its
+        // own: a list it can't read, or can't read in time, doesn't cost
+        // the counts.
+        let lists = crate::blocklist::stored_versions(inner.storage.as_ref(), &live.config);
+        let (counts, lists) = tokio::join!(
+            tokio::time::timeout(limit, counts),
+            tokio::time::timeout(limit, lists)
+        );
+        let stored = match counts {
             Ok(Ok(counts)) => Some(counts),
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "status: the database counts failed");
@@ -134,6 +145,10 @@ impl Engine {
                 None
             }
         };
+        let stored_lists = lists.unwrap_or_else(|_| {
+            tracing::debug!(after = ?limit, "status: the blocklist versions timed out");
+            Default::default()
+        });
 
         let admitted = inner
             .admitted
@@ -174,6 +189,7 @@ impl Engine {
             memory_bytes: memory::current_memory_bytes(),
             max_memory_bytes: live.max_memory_bytes,
             models,
+            blocklists: self.blocklist_status(&stored_lists),
             stored,
         }
     }

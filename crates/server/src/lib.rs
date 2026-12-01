@@ -3,13 +3,17 @@
 //! - `service` — the `Inference` service (Classify, ClassifyStream, GetTask,
 //!   WatchTask, ListTasks, CancelTask, ListModels), backed by an
 //!   [`apollo_engine::Engine`], plus the `serve` helpers.
+//! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
+//!   RemoveHashes, ListHashes, GetVersion) on the PDQ blocklists in the
+//!   database, for `[auth].blocklist_subjects` only.
 //! - `convert` — proto <-> `apollo-domain` conversions (the engine is wire-free,
 //!   so all protobuf knowledge lives here).
 //! - `webhook` — [`GrpcWebhookSink`], the concrete outbound `TaskEvent` client
 //!   injected into the engine.
 //! - `auth` — PASETO v4 (asymmetric) token verification with per-token
-//!   revocation, applied to the `Inference` service as a tonic interceptor
-//!   (health/reflection stay open); identifies the [`Caller`] that owns tasks.
+//!   revocation, applied to the `Inference` and `Blocklist` services as a tonic
+//!   interceptor (health/reflection stay open); identifies the [`Caller`] that
+//!   owns tasks or may use the `Blocklist` service.
 //! - `health` — [`Health`], the gRPC health names, following the engine's
 //!   lifecycle.
 //! - `stop` — closing the port as the lifecycle stops, and
@@ -25,6 +29,7 @@
 
 mod age;
 mod auth;
+mod blocklist;
 mod convert;
 mod health;
 mod service;
@@ -32,6 +37,7 @@ mod stop;
 mod webhook;
 
 pub use auth::{AuthInterceptor, AuthSettings, Caller, KeyError, Revocation, RevocationSource};
+pub use blocklist::{BlocklistService, blocklist_service};
 pub use health::Health;
 pub use service::{
     InferenceService, ServeError, TlsSettings, inference_service, install_crypto_provider, serve,

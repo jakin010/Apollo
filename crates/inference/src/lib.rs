@@ -29,7 +29,8 @@ mod preprocess;
 
 pub use arch::pdq::{
     DEFAULT_MAX_DISTANCE as PDQ_DEFAULT_MAX_DISTANCE,
-    DEFAULT_MIN_QUALITY as PDQ_DEFAULT_MIN_QUALITY, ListEntry as PdqListEntry, PdqHash,
+    DEFAULT_MIN_QUALITY as PDQ_DEFAULT_MIN_QUALITY, HashIndex as PdqHashIndex,
+    ListEntry as PdqListEntry, PdqHash, match_hashes as match_pdq_hashes,
     parse_hash_list as parse_pdq_hash_list, pdq_dihedral_hashes, pdq_hash,
 };
 pub use device::{DeviceKind, open_device, select_device};

@@ -7,7 +7,9 @@
 //!   `task:⟨id⟩`,
 //!   `item:[id, idx]`,
 //!   `model_result:[id, idx, label]`,
-//!   `frame:[id, idx, label, frame_index]`.
+//!   `frame:[id, idx, label, frame_index]`,
+//!   `pdq_list:⟨list⟩`,
+//!   `pdq_entry:[list, hash]`.
 //! The logical task id is also stored as the `key` field on `task` so it can be
 //! selected back without parsing record ids. Complex domain values (`input`,
 //! `models`, model `output`, frame `classification`) are stored as JSON strings
@@ -28,20 +30,20 @@ use async_trait::async_trait;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
-use surrealdb::types::SurrealValue;
+use surrealdb::types::{QueryError, SurrealValue};
 
 use apollo_config::SurrealdbConfig;
 use apollo_domain::{
-    Classification, Input, Item, ItemState, ModelOutput, ModelResult, ModelState, Revocation,
-    Sample, Task, TaskError, TaskState,
+    BlockedHash, BlocklistChange, Classification, Input, Item, ItemState, ListHeader, ModelOutput,
+    ModelResult, ModelState, Revocation, Sample, Task, TaskError, TaskState,
 };
 
 use crate::error::StorageError;
 use crate::now;
 use crate::resume::PendingWebhook;
 use crate::{
-    ClaimMode, Claimable, Delivery, Fence, Held, Lease, Renewal, SharedKey, Storage, TaskCursor,
-    TaskPage, TaskQuery,
+    ClaimMode, Claimable, Delivery, Fence, Held, Lease, ListVersion, Renewal, SharedKey, Storage,
+    TaskCursor, TaskPage, TaskQuery,
 };
 
 /// Who holds a claim, for operators: `<node>/<process>`.
@@ -87,6 +89,9 @@ const SCHEMA: &str = concat!(
     DEFINE INDEX IF NOT EXISTS item_webhook ON TABLE item FIELDS webhook_delivered, state;
     DEFINE INDEX IF NOT EXISTS mr_item ON TABLE model_result FIELDS task_id, item_idx;
     DEFINE INDEX IF NOT EXISTS frame_key ON TABLE frame FIELDS task_id, item_idx, label;
+    DEFINE TABLE IF NOT EXISTS pdq_list SCHEMALESS;
+    DEFINE TABLE IF NOT EXISTS pdq_entry SCHEMALESS;
+    DEFINE INDEX IF NOT EXISTS pdq_entry_version ON TABLE pdq_entry FIELDS list, version, hash;
 "
 );
 
@@ -293,6 +298,59 @@ const CREATE_TASK: &str = "
     COMMIT TRANSACTION;
 ";
 
+/// Apply a blocklist write (`$adds`, `$removes`) to `$list` as `$actor`, in
+/// one transaction: only the entries it changes are written, each stamped with
+/// the list's next version, and the header's `count` moves by the entries
+/// that became active or inactive. A write that changes nothing, or a list
+/// that doesn't exist, writes nothing. The last statement (before the commit)
+/// says what it did.
+const BLOCKLIST_APPLY: &str = "
+    BEGIN TRANSACTION;
+    LET $head = (SELECT version, epoch FROM ONLY type::record('pdq_list', $list));
+    LET $add = IF $head = NONE { [] } ELSE {
+        $adds.filter(|$a| {
+            LET $o = type::record('pdq_entry', [$list, $a.hash]).*;
+            $o = NONE OR $o.removed != false
+                OR $o.category != $a.category OR $o.reference != $a.reference
+        })
+    };
+    LET $gained = array::len($add.filter(|$a|
+        type::record('pdq_entry', [$list, $a.hash]).removed != false));
+    LET $drop = IF $head = NONE { [] } ELSE {
+        $removes.filter(|$h| type::record('pdq_entry', [$list, $h]).removed = false)
+    };
+    LET $changed = array::len($add) + array::len($drop);
+    LET $v = IF $changed = 0 { $head.version } ELSE {
+        (UPDATE type::record('pdq_list', $list) SET
+            version += 1, count += $gained - array::len($drop) RETURN VALUE version)[0]
+    };
+    FOR $a IN $add {
+        UPSERT type::record('pdq_entry', [$list, $a.hash]) SET
+            list = $list, hash = $a.hash, category = $a.category, reference = $a.reference,
+            removed = false, version = $v, updated_by = $actor, updated_at = time::now();
+    };
+    FOR $h IN $drop {
+        UPDATE type::record('pdq_entry', [$list, $h]) SET
+            removed = true, version = $v, updated_by = $actor, updated_at = time::now();
+    };
+    RETURN { found: $head != NONE, version: $v ?? 0, epoch: $head.epoch ?? '', changed: $changed };
+    COMMIT TRANSACTION;
+";
+
+/// A blocklist entry of the stored shape (rows written by hand may not be):
+/// a lowercase PDQ hash, a `u32` category, an integer version, and the list
+/// and hash of its record id.
+macro_rules! pdq_entry_valid {
+    () => {
+        "list = record::id(id)[0] AND hash = record::id(id)[1]
+            AND type::is_string(hash) AND string::len(hash) = 64 AND string::is_hexadecimal(hash)
+            AND string::lowercase(hash) = hash
+            AND type::is_int(category) AND category >= 0 AND category <= 4294967295
+            AND type::is_int(version) AND type::is_bool(removed)
+            AND (reference = NONE OR type::is_string(reference))"
+    };
+}
+
 // ------------------------------- row types -------------------------------
 // Deserialized from query results / serialized for binds. These implement
 // `SurrealValue` (via derive); complex fields are opaque JSON strings.
@@ -307,6 +365,56 @@ struct AuthKeyRow {
 struct RevocationRow {
     kind: String,
     value: String,
+}
+
+#[derive(SurrealValue)]
+struct ListHeaderRow {
+    version: i64,
+    epoch: String,
+    count: i64,
+    purged_version: i64,
+}
+
+impl From<ListHeaderRow> for ListHeader {
+    fn from(r: ListHeaderRow) -> Self {
+        ListHeader {
+            version: r.version as u64,
+            epoch: r.epoch,
+            count: r.count as u64,
+            purged_version: r.purged_version as u64,
+        }
+    }
+}
+
+#[derive(SurrealValue)]
+struct EntryRow {
+    hash: String,
+    category: i64,
+    reference: Option<String>,
+}
+
+#[derive(SurrealValue)]
+struct ChangeRow {
+    hash: String,
+    category: i64,
+    reference: Option<String>,
+    removed: bool,
+    version: i64,
+}
+
+#[derive(Clone, SurrealValue)]
+struct EntryInsert {
+    hash: String,
+    category: i64,
+    reference: Option<String>,
+}
+
+#[derive(SurrealValue)]
+struct AppliedRow {
+    found: bool,
+    version: i64,
+    epoch: String,
+    changed: i64,
 }
 
 #[derive(SurrealValue)]
@@ -1638,5 +1746,285 @@ impl Storage for SurrealStorage {
             .into_iter()
             .filter_map(|r| Revocation::from_parts(&r.kind, &r.value))
             .collect())
+    }
+
+    async fn blocklist_create(&self, list: &str) -> Result<ListHeader> {
+        // CREATE on the one record id is the create-if-absent.
+        let mut tries = 0;
+        loop {
+            let created = self
+                .db
+                .query(
+                    "CREATE type::record('pdq_list', $list) CONTENT {
+                        list: $list, version: 0, epoch: <string> rand::uuid::v4(), count: 0,
+                        purged_version: 0, created_at: time::now()
+                     } RETURN NONE",
+                )
+                .bind(("list", list.to_string()))
+                .await
+                .and_then(|r| r.check());
+            // Created now; or before, by another ("already exists", or a
+            // failed commit when the two overlapped); or ours went through
+            // and its answer was lost: look.
+            let err = created.err();
+            if let Some(header) = self.blocklist_header(list).await? {
+                return Ok(header);
+            }
+            let Some(e) = err else {
+                return Err(StorageError::NoSuchList(list.to_string()));
+            };
+            tries += 1;
+            if tries == 6 {
+                return Err(e.into());
+            }
+            tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+        }
+    }
+
+    async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
+        let mut resp = self
+            .db
+            .query(
+                "SELECT version, epoch, count, purged_version
+                 FROM ONLY type::record('pdq_list', $list)",
+            )
+            .bind(("list", list.to_string()))
+            .await?;
+        let row: Option<ListHeaderRow> = resp.take(0)?;
+        Ok(row.map(ListHeader::from))
+    }
+
+    async fn blocklist_apply(
+        &self,
+        list: &str,
+        adds: &[BlockedHash],
+        removes: &[String],
+        actor: &str,
+    ) -> Result<ListVersion> {
+        let (adds, removes) = crate::blocklist_write(adds, removes)?;
+        let adds: Vec<EntryInsert> = adds
+            .into_iter()
+            .map(|a| EntryInsert {
+                hash: a.hash,
+                category: i64::from(a.category),
+                reference: a.reference,
+            })
+            .collect();
+        // Every write to a list bumps its header, so concurrent writers to
+        // one list conflict and all but one are refused at the commit: try
+        // again, a little later. Nothing else is retried: any other failure
+        // happens again, and goes back as it is. (A write whose answer was
+        // lost may have landed; the trait docs say what running it again
+        // reports.)
+        let mut tries = 0u64;
+        let applied = loop {
+            let attempt = async {
+                let mut resp = self
+                    .db
+                    .query(BLOCKLIST_APPLY)
+                    .bind(("list", list.to_string()))
+                    .bind(("adds", adds.clone()))
+                    .bind(("removes", removes.clone()))
+                    .bind(("actor", actor.to_string()))
+                    .await?;
+                if let Some(e) = transaction_error(resp.take_errors()) {
+                    return Err(e);
+                }
+                let last = resp.num_statements().saturating_sub(2);
+                resp.take::<Option<AppliedRow>>(last)
+            };
+            match attempt.await {
+                Ok(row) => break row,
+                Err(e) if is_conflict(&e) && tries < 8 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+                }
+                Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        match applied {
+            Some(r) if r.found => Ok(ListVersion {
+                version: r.version as u64,
+                epoch: r.epoch,
+                changed: r.changed as u64,
+            }),
+            Some(_) => Err(StorageError::NoSuchList(list.to_string())),
+            None => Err(StorageError::Corrupt(
+                "a blocklist write returned nothing".into(),
+            )),
+        }
+    }
+
+    async fn blocklist_changes(
+        &self,
+        list: &str,
+        after: (u64, &str),
+        limit: usize,
+    ) -> Result<Vec<BlocklistChange>> {
+        let Some((v, h, limit)) = crate::blocklist_cursor(after, limit) else {
+            return Ok(Vec::new());
+        };
+        // Two ranges of the (list, version, hash) index, each read in index
+        // order and only as far as the limit: the rest of version `v`, then
+        // what came after. (One `version > $v OR ...` predicate isn't a
+        // range: it reads and sorts every entry of the list.)
+        let mut resp = self
+            .db
+            .query(concat!(
+                "SELECT hash, category, reference, removed, version FROM pdq_entry
+                 WHERE list = $list AND version = $v AND hash > $h AND ",
+                pdq_entry_valid!(),
+                " ORDER BY version, hash LIMIT $limit;
+                 SELECT hash, category, reference, removed, version FROM pdq_entry
+                 WHERE list = $list AND version > $v AND ",
+                pdq_entry_valid!(),
+                " ORDER BY version, hash LIMIT $limit;"
+            ))
+            .bind(("list", list.to_string()))
+            .bind(("v", v))
+            .bind(("h", h))
+            .bind(("limit", limit))
+            .await?;
+        let mut rows: Vec<ChangeRow> = resp.take(0)?;
+        rows.extend(resp.take::<Vec<ChangeRow>>(1)?);
+        Ok(rows
+            .into_iter()
+            .take(limit as usize)
+            .map(|r| BlocklistChange {
+                entry: BlockedHash {
+                    hash: r.hash,
+                    category: r.category as u32,
+                    reference: r.reference,
+                },
+                removed: r.removed,
+                version: r.version as u64,
+            })
+            .collect())
+    }
+
+    async fn blocklist_page(
+        &self,
+        list: &str,
+        after_hash: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BlockedHash>> {
+        let (after, limit) = crate::blocklist_page_cursor(after_hash, limit);
+        // A range of record ids reads in id order, and only as far as the
+        // limit (an ORDER BY would read the whole list first). Strings sort
+        // before objects, so `[$list, {}]` is past every hash. A row whose
+        // fields don't match its id (written by hand) is left out, so the
+        // hash returned is always the key the next page starts after.
+        let mut resp = self
+            .db
+            .query(concat!(
+                "SELECT hash, category, reference FROM pdq_entry:[$list, $after]>..[$list, {}]
+                 WHERE removed = false AND ",
+                pdq_entry_valid!(),
+                " LIMIT $limit"
+            ))
+            .bind(("list", list.to_string()))
+            .bind(("after", after))
+            .bind(("limit", limit))
+            .await?;
+        let rows: Vec<EntryRow> = resp.take(0)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| BlockedHash {
+                hash: r.hash,
+                category: r.category as u32,
+                reference: r.reference,
+            })
+            .collect())
+    }
+}
+
+/// The error that failed a transaction, from its statements' errors: a
+/// write conflict if there was one (worth running again), else the first
+/// statement that failed on its own, not one only skipped or cancelled
+/// because of it.
+fn transaction_error(
+    errors: std::collections::HashMap<usize, surrealdb::Error>,
+) -> Option<surrealdb::Error> {
+    let mut errors: Vec<(usize, surrealdb::Error)> = errors.into_iter().collect();
+    errors.sort_by_key(|(i, _)| *i);
+    let knock_on = |e: &surrealdb::Error| {
+        matches!(
+            e.query_details(),
+            Some(QueryError::NotExecuted | QueryError::Cancelled)
+        )
+    };
+    let pick = errors
+        .iter()
+        .position(|(_, e)| is_conflict(e))
+        .or_else(|| errors.iter().position(|(_, e)| !knock_on(e)))
+        .unwrap_or(0);
+    (pick < errors.len()).then(|| errors.swap_remove(pick).1)
+}
+
+/// Whether `e` is a write conflict: the statement (or commit) was refused
+/// for overlapping another transaction, and running it again may succeed.
+fn is_conflict(e: &surrealdb::Error) -> bool {
+    e.query_details() == Some(&QueryError::TransactionConflict)
+        || e.to_string().contains("conflict")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transaction's statement errors, as a SurrealDB 4.0 server reports
+    /// them (statement 0 is `BEGIN`).
+    fn errors(list: Vec<surrealdb::Error>) -> std::collections::HashMap<usize, surrealdb::Error> {
+        list.into_iter()
+            .enumerate()
+            .map(|(i, e)| (i + 1, e))
+            .collect()
+    }
+
+    fn not_executed() -> surrealdb::Error {
+        surrealdb::Error::query(
+            "The query was not executed due to a failed transaction".into(),
+            QueryError::NotExecuted,
+        )
+    }
+
+    #[test]
+    fn a_conflicting_commit_is_retried() {
+        let e = transaction_error(errors(vec![
+            not_executed(),
+            not_executed(),
+            surrealdb::Error::query(
+                "Cannot COMMIT: Transaction conflict: Write conflict, retry the transaction. \
+                 This transaction can be retried"
+                    .into(),
+                QueryError::TransactionConflict,
+            ),
+        ]))
+        .unwrap();
+        assert!(is_conflict(&e), "{e}");
+    }
+
+    #[test]
+    fn a_failing_statement_is_returned_not_retried() {
+        let e = transaction_error(errors(vec![
+            not_executed(),
+            surrealdb::Error::validation(
+                "Cannot perform addition with 'string' and 'int'".into(),
+                None,
+            ),
+            surrealdb::Error::query(
+                "The query was not executed due to a cancelled transaction".into(),
+                QueryError::Cancelled,
+            ),
+            surrealdb::Error::query(
+                "Cannot COMMIT: the transaction was aborted due to a prior error".into(),
+                QueryError::NotExecuted,
+            ),
+        ]))
+        .unwrap();
+        assert!(!is_conflict(&e), "{e}");
+        assert!(e.to_string().contains("Cannot perform addition"), "{e}");
+        assert!(transaction_error(errors(Vec::new())).is_none());
     }
 }

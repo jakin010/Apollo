@@ -1,0 +1,115 @@
+syntax = "proto3";
+
+package apollo.v1;
+
+// =============================================================================
+// Blocklist service — implemented by the apollo server, on the same port as
+// Inference.
+//
+// Edits the PDQ blocklists kept in the database, which `pdq` models with
+// `hash_source = "database"` match against. A list is named by those models'
+// `list`; every call names one, and a list no model of the serving instance
+// matches against is refused (FAILED_PRECONDITION). A list exists only once
+// CreateList made it: until then, calls on it fail with NOT_FOUND.
+//
+// Every change to a list gets the next `version` of the list. The instance that
+// answered a write already matches against it when the call returns; the other
+// instances sharing the database follow within `[blocklist].poll_secs`.
+//
+// Only token subjects listed in `[auth].blocklist_subjects` may call it, for
+// reads too: anyone else gets PERMISSION_DENIED, and so does everyone when
+// authentication is disabled.
+// =============================================================================
+
+service Blocklist {
+  // Create the list (version 0, no hashes) unless it exists. Returns it.
+  rpc CreateList (CreateListRequest) returns (BlocklistInfo);
+
+  // Add hashes to the list, or change the category or reference of hashes it
+  // has, under one new version. Hashes already as asked are left alone, and a
+  // call that changes nothing makes no version.
+  rpc AddHashes (AddHashesRequest) returns (WriteHashesResponse);
+
+  // Remove hashes from the list, under one new version. Hashes it doesn't
+  // have are left alone.
+  rpc RemoveHashes (RemoveHashesRequest) returns (WriteHashesResponse);
+
+  // The list's hashes in hash order, a page at a time.
+  rpc ListHashes (ListHashesRequest) returns (ListHashesResponse);
+
+  // The list's version and size.
+  rpc GetVersion (GetVersionRequest) returns (BlocklistInfo);
+}
+
+// A hash on a list.
+message BlockedHash {
+  // A PDQ hash: 64 hex digits, either case; returned lowercase.
+  string hash = 1;
+  // The category it blocks: a key of the models' `categories`.
+  uint32 category = 2;
+  // What the entry refers to (say, a case or report id), up to 256 bytes;
+  // empty for none. Stored with the hash for the list's owners, and never
+  // logged.
+  string reference = 3;
+}
+
+message CreateListRequest {
+  string list = 1;
+}
+
+message AddHashesRequest {
+  string list = 1;
+  // At most 5000, each hash once.
+  repeated BlockedHash hashes = 2;
+  // Kept for a check that the list is still at a given version.
+  reserved 3;
+}
+
+message RemoveHashesRequest {
+  string list = 1;
+  // At most 5000 hashes, each once.
+  repeated string hashes = 2;
+  // Kept for a check that the list is still at a given version.
+  reserved 3;
+}
+
+message WriteHashesResponse {
+  // The list's version after the call: the one the call made, or the current
+  // one when it changed nothing. A call sent again after its answer was lost
+  // reads `changed` = 0 even when its first try made this version.
+  uint64 version = 1;
+  // Hashes the call added, changed or removed.
+  uint64 changed = 2;
+}
+
+message ListHashesRequest {
+  string list = 1;
+  // Hashes per page: default 1000, at most 5000.
+  uint32 page_size = 2;
+  // `next_page_token` from the previous page; empty for the first.
+  string page_token = 3;
+}
+
+message ListHashesResponse {
+  repeated BlockedHash hashes = 1;
+  // Pass as `page_token` for the next page; empty on the last page.
+  string next_page_token = 2;
+  // The list's version when this page was read. Writes between pages can
+  // change pages not read yet.
+  uint64 version = 3;
+}
+
+message GetVersionRequest {
+  string list = 1;
+}
+
+// A list's state.
+message BlocklistInfo {
+  // Bumped by every change; 0 for a new list.
+  uint64 version = 1;
+  // Hashes on the list.
+  uint64 count = 2;
+  // Set when the list was created: a different epoch is another list under
+  // the same name (made again, or another database), whatever its version.
+  string epoch = 3;
+}

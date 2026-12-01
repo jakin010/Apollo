@@ -243,6 +243,17 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
         .await
         .with_context(|| format!("binding {addr}"))?;
 
+    // The blocklists in the database, in full, before any task can match
+    // against them: a list that can't be read fails the start, rather than
+    // tasks matching against less than the list. One not created yet stays
+    // unloaded (its models' tasks fail as unavailable) until CreateList.
+    lc.starting(Step::LoadingBlocklists);
+    let loaded = unless_stopped(&lc, engine.load_blocklists()).await;
+    let Some(loaded) = loaded else {
+        return stopped_starting(&lc, Some(&engine)).await;
+    };
+    loaded.context("loading the blocklists from the database")?;
+
     // Take tasks over only once nothing above can fail the start: a failed
     // start would leave its claims to lapse, which the next start counts as a
     // crash of each task.
@@ -879,6 +890,18 @@ async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::Stat
                 url: w.url.clone(),
                 pending: s.stored.and_then(|c| c.webhooks_pending),
             }),
+        blocklists: Some(
+            s.blocklists
+                .into_iter()
+                .map(|b| st::Blocklist {
+                    list: b.list,
+                    version: b.version,
+                    entries: b.entries,
+                    stored_version: b.stored_version,
+                    sync_failures: b.sync_failures,
+                })
+                .collect(),
+        ),
         models: s
             .models
             .into_iter()
@@ -937,6 +960,12 @@ async fn configure_auth(
             "authentication is DISABLED ([auth] enabled = false): anyone who can reach this \
              port can submit work and read results"
         );
+        if !auth.blocklist_subjects.is_empty() {
+            tracing::warn!(
+                "[auth].blocklist_subjects has no effect with authentication disabled: the \
+                 Blocklist service refuses every call"
+            );
+        }
         return Ok(apollo_server::AuthInterceptor::disabled());
     }
     let shared = storage.shared().then(|| storage.as_ref());
@@ -1018,6 +1047,12 @@ async fn configure_auth(
     if !auth.admin_subjects.is_empty() {
         tracing::info!(admins = ?auth.admin_subjects, "admin subjects may access every task");
     }
+    if !auth.blocklist_subjects.is_empty() {
+        tracing::info!(
+            subjects = ?auth.blocklist_subjects,
+            "blocklist subjects may use the Blocklist service"
+        );
+    }
     let shared_revocations = shared.map(|_| {
         Arc::new(super::keys::DbRevocations(Arc::clone(storage)))
             as Arc<dyn apollo_server::RevocationSource>
@@ -1025,6 +1060,7 @@ async fn configure_auth(
     let interceptor = apollo_server::AuthInterceptor::new(apollo_server::AuthSettings {
         public_key,
         admin_subjects: auth.admin_subjects.clone(),
+        blocklist_subjects: auth.blocklist_subjects.clone(),
         revocation_file: Some(revocation_file.clone()),
         shared_revocations,
     })
@@ -1543,6 +1579,33 @@ mod tests {
         assert!(ended.is_ok(), "{ended:?}");
         assert!(lc.forced());
         assert_eq!(lc.phase(), Phase::Stopping);
+    }
+
+    #[tokio::test]
+    async fn a_first_start_before_its_blocklist_is_created_still_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        // The list is created through the running server (CreateList), so
+        // its absence can't fail the start.
+        let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
+        let model = "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
+                     list = \"known\"\ncategories = { 1 = \"known\" }\n";
+        let config = load::from_str(&config_in(&dir, app, model)).unwrap();
+        let lc = Lifecycle::new();
+        let (signal, signals) = mpsc::unbounded_channel();
+        stop_on(lc.clone(), signals);
+        let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
+        until("never ready", Duration::from_secs(5), || {
+            lc.ready() || served.is_finished()
+        })
+        .await;
+        assert!(!served.is_finished(), "{:?}", served.await);
+
+        signal.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .expect("never stopped")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
     }
 
     #[tokio::test]

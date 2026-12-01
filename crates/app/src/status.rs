@@ -56,7 +56,25 @@ pub struct StatusReport {
     /// `None` when the database did not answer in time.
     pub tasks: Option<Tasks>,
     pub webhook: Option<Webhook>,
+    /// The blocklists in the database the models match against. Unset from
+    /// older servers.
+    #[serde(default)]
+    pub blocklists: Option<Vec<Blocklist>>,
     pub models: Vec<Model>,
+}
+
+/// One blocklist in the database, as this server has it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blocklist {
+    pub list: String,
+    /// The version of the server's copy; `None` until it loads.
+    pub version: Option<u64>,
+    pub entries: usize,
+    /// The version in the database; `None` when it did not answer in time
+    /// (or the list is missing).
+    pub stored_version: Option<u64>,
+    /// Syncs with the database that failed since start.
+    pub sync_failures: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -690,6 +708,22 @@ pub fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> Strin
             None => line(format!("webhook    {} — {UNAVAILABLE}", w.url)),
         }
     }
+    for b in r.blocklists.iter().flatten() {
+        let copy = match b.version {
+            Some(v) => format!("version {v}, {} entries", thousands(b.entries as u64)),
+            None => "not loaded".to_string(),
+        };
+        let stored = match b.stored_version {
+            Some(v) if Some(v) == b.version => String::new(),
+            Some(v) => format!("; database at version {v}"),
+            None => "; database version unknown".to_string(),
+        };
+        let failures = match b.sync_failures {
+            0 => String::new(),
+            n => format!("; {} failed syncs", thousands(n)),
+        };
+        line(format!("blocklist  {} — {copy}{stored}{failures}", b.list));
+    }
     if let Some(rates) = rates {
         let total: f64 = rates.values().sum();
         line(format!("throughput {} images/s", rate(total)));
@@ -872,6 +906,7 @@ mod tests {
                 url: "https://hooks.example.com".into(),
                 pending: Some(0),
             }),
+            blocklists: Some(Vec::new()),
             models: vec![Model {
                 label: "general".into(),
                 repo: "google/vit-base-patch16-224".into(),
@@ -1003,6 +1038,39 @@ mod tests {
         assert_eq!(old.load, None);
         let text = render(&old, now, None);
         assert!(!text.contains("utilization"), "{text}");
+    }
+
+    #[test]
+    fn renders_the_blocklists_and_reads_reports_without_them() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+        let mut report = sample();
+        let list = |list: &str, version, stored_version, sync_failures| Blocklist {
+            list: list.into(),
+            version,
+            entries: 12_345,
+            stored_version,
+            sync_failures,
+        };
+        report.blocklists = Some(vec![
+            list("known", Some(7), Some(7), 0),
+            list("spam", Some(7), Some(9), 3),
+            list("new", None, None, 1),
+        ]);
+        let text = render(&report, now, None);
+        for want in [
+            "\nblocklist  known — version 7, 12,345 entries\n",
+            "\nblocklist  spam — version 7, 12,345 entries; database at version 9; 3 failed syncs\n",
+            "\nblocklist  new — not loaded; database version unknown; 1 failed syncs\n",
+        ] {
+            assert!(text.contains(want), "{want:?} in\n{text}");
+        }
+
+        // An older server sends none: no blocklist lines.
+        let mut json = serde_json::to_value(&report).unwrap();
+        json.as_object_mut().unwrap().remove("blocklists");
+        let old: StatusReport = serde_json::from_value(json).unwrap();
+        assert_eq!(old.blocklists, None);
+        assert!(!render(&old, now, None).contains("blocklist"));
     }
 
     #[test]

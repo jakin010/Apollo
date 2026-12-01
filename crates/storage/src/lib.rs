@@ -11,7 +11,8 @@ use async_trait::async_trait;
 
 use apollo_config::{Backend, DatabaseConfig};
 use apollo_domain::{
-    ItemState, ModelOutput, ModelResult, Revocation, Sample, Task, TaskError, TaskState,
+    BlockedHash, BlocklistChange, ItemState, ListHeader, ModelOutput, ModelResult, Revocation,
+    Sample, Task, TaskError, TaskState,
 };
 
 pub mod backends;
@@ -81,6 +82,86 @@ pub struct SharedKey {
     pub public_key: String,
     /// The node that stored it, if known.
     pub node: Option<String>,
+}
+
+/// What [`Storage::blocklist_apply`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListVersion {
+    /// The list's version after the write: the one this write made, or the
+    /// current one when it changed nothing.
+    pub version: u64,
+    /// The list's epoch, read in the write's transaction: which list (of
+    /// those ever made under this name) the version belongs to.
+    pub epoch: String,
+    /// Entries the write changed (added, changed or removed); 0 when every
+    /// entry already was as asked, and the version was left alone. A write
+    /// run again (say, after its answer was lost) reads 0 here too, though
+    /// the first run made a version: `changed: 0` says the list now holds
+    /// what was asked, not that it did before.
+    pub changed: u64,
+}
+
+/// The entries of a [`Storage::blocklist_apply`], checked: hashes normalized
+/// (lowercase), and each hash at most once across adds and removes, so the
+/// outcome doesn't depend on their order.
+pub(crate) fn blocklist_write(
+    adds: &[BlockedHash],
+    removes: &[String],
+) -> Result<(Vec<BlockedHash>, Vec<String>), StorageError> {
+    // Errors name an entry by its place in the write, never by its hash
+    // (hashes stay out of logs).
+    let mut seen = std::collections::HashSet::new();
+    let mut check = |hash: &str, at: &dyn Fn() -> String| {
+        let hash = apollo_domain::blocklist::normalize_hash(hash)
+            .ok_or_else(|| StorageError::Invalid(format!("{} is not a PDQ hash", at())))?;
+        if seen.insert(hash.clone()) {
+            Ok(hash)
+        } else {
+            Err(StorageError::Invalid(format!(
+                "{} repeats a hash listed before it",
+                at()
+            )))
+        }
+    };
+    let adds = adds
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            Ok(BlockedHash {
+                hash: check(&a.hash, &|| format!("adds[{i}]"))?,
+                ..a.clone()
+            })
+        })
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    let removes = removes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| check(h, &|| format!("removes[{i}]")))
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    Ok((adds, removes))
+}
+
+/// A [`Storage::blocklist_changes`] cursor and limit as stored values: the
+/// hash lowercased like the keys, the limit bounded. `None` for a version
+/// past any that can be stored (an `i64`): nothing comes after it.
+pub(crate) fn blocklist_cursor(after: (u64, &str), limit: usize) -> Option<(i64, String, i64)> {
+    let version = i64::try_from(after.0).ok()?;
+    Some((version, after.1.to_ascii_lowercase(), stored_limit(limit)))
+}
+
+/// A [`Storage::blocklist_page`] cursor and limit as stored values (see
+/// [`blocklist_cursor`]).
+pub(crate) fn blocklist_page_cursor(after_hash: Option<&str>, limit: usize) -> (String, i64) {
+    (
+        after_hash.unwrap_or("").to_ascii_lowercase(),
+        stored_limit(limit),
+    )
+}
+
+/// `limit` as a query's `LIMIT`: at least 1, at most `u32::MAX` (the most
+/// SurrealDB takes).
+fn stored_limit(limit: usize) -> i64 {
+    i64::from(u32::try_from(limit.max(1)).unwrap_or(u32::MAX))
 }
 
 /// One page of [`Storage::list_tasks`].
@@ -458,6 +539,66 @@ pub trait Storage: Send + Sync {
     /// Every stored revocation (rows of a kind this version doesn't know are
     /// left out).
     async fn revocations(&self) -> Result<Vec<Revocation>, StorageError>;
+
+    // ----------------------------- blocklists ----------------------------
+    //
+    // Shared PDQ blocklists: one record per list (its header), and one per
+    // (list, hash) entry, stamped with the list version that last changed
+    // it. A removed entry stays as a tombstone, so readers catching up from
+    // a version drop it too. A list exists only once created: a missing list
+    // is never read as an empty one.
+
+    /// Create the list `list` (version 0, a new random epoch, no entries)
+    /// unless it exists. Returns its header afterwards, this call's or the
+    /// existing one's.
+    async fn blocklist_create(&self, list: &str) -> Result<ListHeader, StorageError>;
+
+    /// The header of `list`; `None` when it doesn't exist.
+    async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>, StorageError>;
+
+    /// Add `adds` (or change their category or reference) and remove
+    /// `removes` from `list`, as `actor`, in one transaction under one new
+    /// version. Hashes are normalized (lowercase); one listed twice is
+    /// refused with [`StorageError::Invalid`]. Entries that already are as
+    /// asked are left alone, and a write that changes nothing leaves the
+    /// version too. Fails with [`StorageError::NoSuchList`], writing nothing,
+    /// when `list` doesn't exist; with [`StorageError::Contended`] when it
+    /// kept conflicting with other writers (worth retrying later).
+    ///
+    /// The write is idempotent, so it is safe to run again after an error
+    /// whose outcome is unknown (a lost answer); but then it may report
+    /// `changed: 0` for a write that did land (see [`ListVersion`]). A
+    /// caller that must see its write catches up from the version it last
+    /// read, rather than taking the returned version to be its own.
+    async fn blocklist_apply(
+        &self,
+        list: &str,
+        adds: &[BlockedHash],
+        removes: &[String],
+        actor: &str,
+    ) -> Result<ListVersion, StorageError>;
+
+    /// Up to `limit` entries of `list` changed after `after` (a version and
+    /// a hash, compared lowercased: `(0, "")` for all), removals included,
+    /// in (version, hash) order. Rows of the wrong shape (written by hand) are left out. Read
+    /// until a page comes back empty; empty for a list that doesn't exist.
+    async fn blocklist_changes(
+        &self,
+        list: &str,
+        after: (u64, &str),
+        limit: usize,
+    ) -> Result<Vec<BlocklistChange>, StorageError>;
+
+    /// Up to `limit` active (not removed) entries of `list` after the hash
+    /// `after_hash` (compared lowercased; from the start with `None`), in
+    /// hash order. Rows of the
+    /// wrong shape are left out; empty for a list that doesn't exist.
+    async fn blocklist_page(
+        &self,
+        list: &str,
+        after_hash: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BlockedHash>, StorageError>;
 }
 
 /// Open the configured backend and run migrations. Returns a trait object so the

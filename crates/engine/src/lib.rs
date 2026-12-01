@@ -7,6 +7,7 @@
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `registry`  — loaded-model registry + submission validation
 //! - `aggregate` — result / lifecycle-state assembly, scan segments
+//! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
 //! - `webhook`   — task-event delivery via an injected sink
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
 //! - `catalog`   — the configured models and pipelines (`ListModels`)
@@ -30,10 +31,11 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_domain::{Input, Item, Task};
-use apollo_storage::{Storage, StorageError};
+use apollo_storage::Storage;
 use tokio::sync::broadcast;
 
 mod aggregate;
+mod blocklist;
 mod catalog;
 mod error;
 mod gate;
@@ -59,7 +61,8 @@ pub mod testing;
 mod tests;
 
 pub use aggregate::task_error;
-pub use apollo_storage::{TaskCursor, TaskPage, TaskQuery};
+pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
+pub use blocklist::BlocklistStatus;
 pub use catalog::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
 pub use error::{EngineError, Overload};
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle, Phase, Step};
@@ -127,6 +130,9 @@ struct Inner {
     idle_ms: Arc<AtomicU64>,
     /// The reloadable part: config, workers, webhook sink, limits.
     live: RwLock<Arc<Live>>,
+    /// This instance's copies of the blocklists in the database, kept across
+    /// reloads.
+    blocklists: blocklist::Blocklists,
     /// Serializes reloads.
     reloading: tokio::sync::Mutex<()>,
     metrics: metrics::Metrics,
@@ -310,6 +316,7 @@ impl Engine {
                 cache_dir,
                 idle_ms,
                 live: RwLock::new(Arc::new(Live::new(config, registry, webhook, 1))),
+                blocklists: blocklist::Blocklists::default(),
                 reloading: tokio::sync::Mutex::new(()),
                 metrics,
                 gate,
@@ -342,6 +349,7 @@ impl Engine {
         engine.spawn_maintenance();
         engine.spawn_redelivery();
         engine.spawn_load();
+        engine.spawn_blocklist_sync();
         if shared {
             engine.spawn_renewal();
             engine.spawn_deadlines();

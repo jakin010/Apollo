@@ -4,10 +4,11 @@
 //! with the file name and quality in a trailing comment, so the output can be
 //! appended to a `hash_list` as it is.
 //!
-//! Images are hashed as stored, without applying their EXIF orientation,
-//! which is what Meta's PDQ tools do, so the hashes match theirs. A `pdq`
-//! model compares rotations too (`match_rotations`), so a list made this way
-//! still matches photos the server decodes upright.
+//! Images are hashed upright, with their EXIF orientation applied, as the
+//! server decodes them, so the hashes equal those a `pdq` model with
+//! `emit_hashes` returns. `--as-stored` hashes the pixels as stored instead,
+//! as Meta's PDQ tools do, so the hashes match theirs; a model comparing
+//! rotations too (`match_rotations`) still matches a list made either way.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,11 @@ pub struct HashArgs {
     /// match unreliably.
     #[arg(long, default_value_t = apollo_inference::PDQ_DEFAULT_MIN_QUALITY)]
     min_quality: u32,
+    /// Hash the pixels as stored, ignoring the EXIF orientation, as Meta's
+    /// PDQ tools do (by default images are hashed upright, as the server
+    /// decodes them).
+    #[arg(long)]
+    as_stored: bool,
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
@@ -45,7 +51,12 @@ pub fn run(args: HashArgs) -> anyhow::Result<()> {
     let (mut hashed, mut skipped) = (0, 0);
     for file in files {
         let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        let image = match apollo_media::decode_image_as_stored(&bytes, None) {
+        let decoded = if args.as_stored {
+            apollo_media::decode_image_as_stored(&bytes, None)
+        } else {
+            apollo_media::decode_image(&bytes, None)
+        };
+        let image = match decoded {
             Ok(img) => img,
             Err(e) => {
                 eprintln!("skipped {}: {e}", file.display());

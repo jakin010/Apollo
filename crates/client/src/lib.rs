@@ -1,10 +1,14 @@
 //! Client SDK for the **apollo** inference gRPC service.
 //!
-//! Two halves, matching the two services in `inference.proto`:
+//! Two halves, matching the services the apollo server calls and serves:
 //!
 //! * [`Client`] — call the `Inference` service: [`Client::classify`],
 //!   [`Client::classify_stream`], [`Client::get_task`], [`Client::watch_task`],
-//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::list_models`].
+//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::list_models`];
+//!   and, as a subject in the server's `[auth].blocklist_subjects`, the
+//!   `Blocklist` service: [`Client::create_blocklist`],
+//!   [`Client::add_blocked_hashes`], [`Client::remove_blocked_hashes`],
+//!   [`Client::list_blocked_hashes`], [`Client::blocklist_version`].
 //!   `https://` endpoints use TLS.
 //! * [`serve_webhook`] + [`WebhookHandler`] — stand up the `Webhook` receiver so
 //!   apollo can push task events to you. Point the apollo server's
@@ -67,11 +71,12 @@ pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_
 /// The `ModelResult.output` oneof (`Classification`, `Scan`, `Text`).
 pub use apollo_proto::model_result::Output;
 pub use apollo_proto::{
-    Ack, Classification, ClassifyRequest, Error, ErrorType, Label, ListModelsResponse,
-    ListTasksRequest, ListTasksResponse, Media, MediaKind, ModelInfo, ModelOutputKind, ModelResult,
-    ModelState, PipelineInfo, PipelineStepInfo, Prediction, Progress, ResultView, Sample, Scan,
+    Ack, BlockedHash, BlocklistInfo, Classification, ClassifyRequest, Error, ErrorType, Label,
+    ListHashesRequest, ListHashesResponse, ListModelsResponse, ListTasksRequest, ListTasksResponse,
+    ListVersions, Media, MediaKind, ModelInfo, ModelOutputKind, ModelResult, ModelState,
+    PerceptualHash, PipelineInfo, PipelineStepInfo, Prediction, Progress, ResultView, Sample, Scan,
     Segment, StopIf, Task, TaskEvent, TaskEventType, TaskState, TextOutput, TimedText, Timestamp,
-    Trigger,
+    Trigger, WriteHashesResponse,
 };
 
 /// The webhook signing scheme (header names, `sign`, `verify`), for verifying

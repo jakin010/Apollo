@@ -5,7 +5,9 @@
 //! [`Config::has_models`].
 
 use crate::error::ConfigError;
-use crate::schema::{Backend, Config, ModelConfig, PipelineConfig, PipelineStep, SamplingKind};
+use crate::schema::{
+    Backend, Config, HashSource, ModelConfig, PipelineConfig, PipelineStep, SamplingKind,
+};
 use apollo_domain::{Architecture, MAX_WAIT_SECONDS, ModelInput, OutputKind};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -222,6 +224,7 @@ impl Config {
             }
             validate_architecture(label, model, &mut errs);
         }
+        self.check_shared_lists(&mut errs);
 
         for (name, pipeline) in &self.pipelines {
             if pipeline.steps.is_empty() {
@@ -306,6 +309,12 @@ impl Config {
             }
         }
 
+        if self.auth.blocklist_subjects.iter().any(|s| s.is_empty()) {
+            errs.push(
+                "auth.blocklist_subjects: a subject can't be empty (tokens always have one)".into(),
+            );
+        }
+
         if !(1..=3600).contains(&self.database.lease_secs) {
             errs.push(format!(
                 "database.lease_secs must be from 1 to 3600 (got {})",
@@ -313,15 +322,20 @@ impl Config {
             ));
         }
         if let Some(node) = &self.app.node_id
-            && (node.is_empty()
-                || node.len() > 64
-                || !node
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            && !is_name(node)
         {
             errs.push(format!(
                 "app.node_id `{node}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
             ));
+        }
+        if !(1..=3600).contains(&self.blocklist.poll_secs) {
+            errs.push(format!(
+                "blocklist.poll_secs must be from 1 to 3600 (got {})",
+                self.blocklist.poll_secs
+            ));
+        }
+        if self.blocklist.max_entries == 0 {
+            errs.push("blocklist.max_entries must be at least 1".into());
         }
 
         if let Err(list) = self.metrics.allowlist() {
@@ -450,6 +464,32 @@ impl Config {
         }
     }
 
+    /// Models naming one database `list` share it, so they must agree on
+    /// what its category ids mean.
+    fn check_shared_lists(&self, errs: &mut Vec<String>) {
+        let mut first: std::collections::BTreeMap<&str, (&str, &ModelConfig)> =
+            std::collections::BTreeMap::new();
+        for (label, model) in &self.models {
+            if model.architecture != Architecture::Pdq
+                || model.hash_source != Some(HashSource::Database)
+            {
+                continue;
+            }
+            let Some(list) = model.list.as_deref() else {
+                continue;
+            };
+            match first.get(list) {
+                None => {
+                    first.insert(list, (label, model));
+                }
+                Some((other, o)) if o.categories != model.categories => errs.push(format!(
+                    "model '{label}': it shares list '{list}' with model '{other}', so its `categories` must be the same"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Number of models defined.
     pub fn model_count(&self) -> usize {
         self.models.len()
@@ -459,6 +499,15 @@ impl Config {
     pub fn has_models(&self) -> bool {
         !self.models.is_empty()
     }
+}
+
+/// A name: 1 to 64 letters, digits, `.`, `_` or `-` (a node id, a blocklist).
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Whether listeners bound to hosts `a` and `b` can clash on one port: the
@@ -510,6 +559,9 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
         ("max_distance", model.max_distance.is_some()),
         ("min_quality", model.min_quality.is_some()),
         ("match_rotations", model.match_rotations.is_some()),
+        ("hash_source", model.hash_source.is_some()),
+        ("list", model.list.is_some()),
+        ("emit_hashes", model.emit_hashes.is_some()),
     ];
     let siglip_fields = [
         ("labels", !model.labels.is_empty()),
@@ -565,14 +617,36 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
             }
         }
         Architecture::Pdq => {
-            match &model.hash_list {
-                None => errs.push(format!("model '{label}': pdq models need a `hash_list`")),
-                Some(list) if !Path::new(list).is_file() => errs.push(format!(
-                    "model '{label}': hash list `{list}` does not exist"
-                )),
-                Some(list) => {
-                    if let Err(e) = check_hash_list(Path::new(list), &model.categories) {
-                        errs.push(format!("model '{label}': hash list `{list}`: {e}"));
+            if model.hash_source == Some(HashSource::Database) {
+                match &model.list {
+                    None => errs.push(format!(
+                        "model '{label}': hash_source = \"database\" needs the `list` to match against"
+                    )),
+                    Some(list) if !is_name(list) => errs.push(format!(
+                        "model '{label}': list `{list}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
+                    )),
+                    Some(_) => {}
+                }
+                not_for(
+                    "hash_list",
+                    model.hash_list.is_some(),
+                    "does not apply with hash_source = \"database\"",
+                );
+            } else {
+                if model.list.is_some() {
+                    errs.push(format!(
+                        "model '{label}': `list` only applies with hash_source = \"database\""
+                    ));
+                }
+                match &model.hash_list {
+                    None => errs.push(format!("model '{label}': pdq models need a `hash_list`")),
+                    Some(list) if !Path::new(list).is_file() => errs.push(format!(
+                        "model '{label}': hash list `{list}` does not exist"
+                    )),
+                    Some(list) => {
+                        if let Err(e) = check_hash_list(Path::new(list), &model.categories) {
+                            errs.push(format!("model '{label}': hash list `{list}`: {e}"));
+                        }
                     }
                 }
             }

@@ -75,6 +75,20 @@ pub enum EngineError {
 
     #[error("engine is shutting down")]
     ShuttingDown,
+
+    /// A blocklist call for a list no model of this instance matches against
+    /// (`hash_source = "database"` and this `list`).
+    #[error("no model here matches against blocklist '{0}'")]
+    UnknownList(String),
+
+    /// A blocklist couldn't be brought up to the database's (see
+    /// `blocklist`): missing from it, another list by that name, or behind.
+    #[error("blocklist: {0}")]
+    Blocklist(String),
+
+    /// A blocklist write would take the list past `[blocklist].max_entries`.
+    #[error("{0}")]
+    ListFull(String),
 }
 
 impl EngineError {
@@ -91,11 +105,17 @@ impl EngineError {
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             EngineError::Media(e) => e.is_transient(),
-            EngineError::Storage(_)
-            | EngineError::Inference(_)
+            // A missing blocklist or a refused write stays that way.
+            EngineError::Storage(e) => !matches!(
+                e,
+                apollo_storage::StorageError::NoSuchList(_)
+                    | apollo_storage::StorageError::Invalid(_)
+            ),
+            EngineError::Inference(_)
             | EngineError::ModelUnavailable(_)
             | EngineError::Timeout(_)
             | EngineError::WorkerGone
+            | EngineError::Blocklist(_)
             | EngineError::Join(_) => true,
             EngineError::UnknownModel(_)
             | EngineError::Incompatible(_)
@@ -103,6 +123,8 @@ impl EngineError {
             | EngineError::Overloaded { .. }
             | EngineError::Cancelled
             | EngineError::Config(_)
+            | EngineError::UnknownList(_)
+            | EngineError::ListFull(_)
             | EngineError::ShuttingDown => false,
         }
     }

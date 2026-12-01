@@ -36,7 +36,7 @@ message Ack {}   // empty acknowledgement
 | `PROGRESS` | The task starts processing, or a retry begins after a transient failure. Best‑effort: not retried. |
 | `FINISHED` | The task is `COMPLETED`, `FAILED` or `CANCELLED`. Retried until delivered. |
 
-`task` is the same `Task` message `GetTask` returns, in its summary view (scans without per‑sample results): its `state`, per‑model `results`, `error`, and the client's `metadata` and `request_id` from the request, so you can match it to your own records without a lookup.
+`task` is the same `Task` message `GetTask` returns, in its summary view (scans without per‑sample results): its `state`, per‑model `results` (with a `pdq` model's `hashes` when [`emit_hashes`](configuration.md#returning-hashes) is on, and the `list_versions` it was matched against when its [list is in the database](configuration.md#lists-in-the-database)), `error`, and the client's `metadata` and `request_id` from the request, so you can match it to your own records without a lookup.
 
 ---
 
@@ -69,7 +69,7 @@ When `[webhook].secret` is set, every delivery is signed (scheme `v1`) with two 
 2. Reject it if the timestamp is more than your tolerance (5 minutes recommended) away from your clock.
 3. Compute `HMAC-SHA256(secret, timestamp + "." + payload)` over the **raw message bytes**, hex‑encode it, and compare it to the header (after `v1=`) in constant time.
 
-If your gRPC framework only gives you the decoded message, re‑encode it with **deterministic** serialization (fields in number order, map entries sorted by key — e.g. Go `proto.MarshalOptions{Deterministic: true}`, Java `CodedOutputStream.useDeterministicSerialization()`). Apollo encodes that way, so the bytes match as long as both sides were generated from the same schema version; verifying raw bytes avoids even that caveat.
+If your gRPC framework only gives you the decoded message, re‑encode it with **deterministic** serialization (fields in number order, map entries sorted by key — e.g. Go `proto.MarshalOptions{Deterministic: true}`, Java `CodedOutputStream.useDeterministicSerialization()`). Apollo encodes that way, so the bytes match as long as both sides were generated from the same schema version: a receiver built from an older schema whose library drops unknown fields on decode (prost does) re-encodes without them, so its check fails once Apollo sends a newer field, such as `ModelResult.hashes` from a model with `emit_hashes` or `ModelResult.list_versions`. Verifying raw bytes avoids that caveat.
 
 The Rust SDK does all of this for you: `apollo_client::WebhookReceiver::new(handler).secret("…")` verifies the raw bytes before your handler runs (tolerance adjustable with `.signature_tolerance(…)`), and `apollo_client::webhook_signature::{sign, verify}` are available for custom receivers.
 

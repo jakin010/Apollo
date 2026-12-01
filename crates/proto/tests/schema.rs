@@ -30,14 +30,18 @@ use std::collections::BTreeMap;
 // Descriptor helpers
 // ---------------------------------------------------------------------------
 
-/// Decode both service descriptor sets and index every top-level message by its
-/// simple name. `INFERENCE_DESCRIPTOR_SET` alone already folds in `common.proto`
-/// (via `--include_imports`), but merging both is robust if the split changes.
+/// Decode every service descriptor set and index every top-level message by
+/// its simple name. `INFERENCE_DESCRIPTOR_SET` alone already folds in
+/// `common.proto` (via `--include_imports`), but merging them all is robust if
+/// the split changes.
 fn all_messages() -> BTreeMap<String, DescriptorProto> {
     let mut out = BTreeMap::new();
-    for bytes in [INFERENCE_DESCRIPTOR_SET, WEBHOOK_DESCRIPTOR_SET] {
-        let fds = FileDescriptorSet::decode(bytes).expect("descriptor set should decode");
-        for file in fds.file {
+    for bytes in [
+        INFERENCE_DESCRIPTOR_SET,
+        BLOCKLIST_DESCRIPTOR_SET,
+        WEBHOOK_DESCRIPTOR_SET,
+    ] {
+        for file in files(bytes) {
             for msg in file.message_type {
                 let name = msg.name().to_string();
                 out.entry(name).or_insert(msg);
@@ -45,6 +49,52 @@ fn all_messages() -> BTreeMap<String, DescriptorProto> {
         }
     }
     out
+}
+
+/// The files of a descriptor set.
+fn files(bytes: &[u8]) -> Vec<prost_types::FileDescriptorProto> {
+    FileDescriptorSet::decode(bytes)
+        .expect("descriptor set should decode")
+        .file
+}
+
+/// A method's input type, output type, and whether the client and the server
+/// stream.
+type Method = (String, String, bool, bool);
+
+/// The services a descriptor set describes, each with its methods by name.
+fn services(bytes: &[u8]) -> BTreeMap<String, BTreeMap<String, Method>> {
+    files(bytes)
+        .into_iter()
+        .flat_map(|f| f.service)
+        .map(|s| {
+            let methods = s
+                .method
+                .iter()
+                .map(|m| {
+                    (
+                        m.name().to_string(),
+                        (
+                            m.input_type().to_string(),
+                            m.output_type().to_string(),
+                            m.client_streaming(),
+                            m.server_streaming(),
+                        ),
+                    )
+                })
+                .collect();
+            (s.name().to_string(), methods)
+        })
+        .collect()
+}
+
+/// The top-level message names of a descriptor set.
+fn message_names(bytes: &[u8]) -> Vec<String> {
+    files(bytes)
+        .into_iter()
+        .flat_map(|f| f.message_type)
+        .map(|m| m.name().to_string())
+        .collect()
 }
 
 fn fields_by_name(msg: &DescriptorProto) -> BTreeMap<String, FieldDescriptorProto> {
@@ -275,7 +325,23 @@ fn task_and_results() {
     );
     message(&m["scan"], 5, ".apollo.v1.Scan", Optional);
     message(&m["text"], 6, ".apollo.v1.TextOutput", Optional);
-    assert_eq!(m.len(), 6);
+    message(&m["hashes"], 7, ".apollo.v1.PerceptualHash", Repeated);
+    message(&m["list_versions"], 8, ".apollo.v1.ListVersions", Optional);
+    assert_eq!(m.len(), 8);
+    // Outside the oneof: a hash comes alongside any output.
+    assert_eq!(m["hashes"].oneof_index, None);
+    assert_eq!(m["list_versions"].oneof_index, None);
+
+    let lv = fields_by_name(&msgs["ListVersions"]);
+    scalar(&lv["min"], 1, Type::Uint64, Optional);
+    scalar(&lv["max"], 2, Type::Uint64, Optional);
+    assert_eq!(lv.len(), 2);
+
+    let ph = fields_by_name(&msgs["PerceptualHash"]);
+    scalar(&ph["hash"], 1, Type::String, Optional);
+    scalar(&ph["quality"], 2, Type::Uint32, Optional);
+    scalar(&ph["at"], 3, Type::Double, Optional);
+    assert_eq!(ph.len(), 3);
 
     let to = fields_by_name(&msgs["TextOutput"]);
     scalar(&to["text"], 1, Type::String, Optional);
@@ -339,6 +405,130 @@ fn classification_and_scan() {
     scalar(&sg["bound_start"], 8, Type::Double, Optional);
     scalar(&sg["bound_end"], 9, Type::Double, Optional);
     assert_eq!(sg.len(), 9);
+}
+
+#[test]
+fn blocklist_messages() {
+    let msgs = all_messages();
+
+    let b = fields_by_name(&msgs["BlockedHash"]);
+    scalar(&b["hash"], 1, Type::String, Optional);
+    scalar(&b["category"], 2, Type::Uint32, Optional);
+    scalar(&b["reference"], 3, Type::String, Optional);
+    assert_eq!(b.len(), 3);
+
+    for name in ["CreateListRequest", "GetVersionRequest"] {
+        let r = fields_by_name(&msgs[name]);
+        scalar(&r["list"], 1, Type::String, Optional);
+        assert_eq!(r.len(), 1, "{name}");
+    }
+
+    let add = fields_by_name(&msgs["AddHashesRequest"]);
+    scalar(&add["list"], 1, Type::String, Optional);
+    message(&add["hashes"], 2, ".apollo.v1.BlockedHash", Repeated);
+    assert_eq!(add.len(), 2);
+
+    let remove = fields_by_name(&msgs["RemoveHashesRequest"]);
+    scalar(&remove["list"], 1, Type::String, Optional);
+    scalar(&remove["hashes"], 2, Type::String, Repeated);
+    assert_eq!(remove.len(), 2);
+
+    // Field 3 of both writes is kept for an `expected_version`.
+    for name in ["AddHashesRequest", "RemoveHashesRequest"] {
+        let reserved: Vec<(i32, i32)> = msgs[name]
+            .reserved_range
+            .iter()
+            .map(|r| (r.start(), r.end()))
+            .collect();
+        assert_eq!(reserved, [(3, 4)], "{name}");
+    }
+
+    let w = fields_by_name(&msgs["WriteHashesResponse"]);
+    scalar(&w["version"], 1, Type::Uint64, Optional);
+    scalar(&w["changed"], 2, Type::Uint64, Optional);
+    assert_eq!(w.len(), 2);
+
+    let lr = fields_by_name(&msgs["ListHashesRequest"]);
+    scalar(&lr["list"], 1, Type::String, Optional);
+    scalar(&lr["page_size"], 2, Type::Uint32, Optional);
+    scalar(&lr["page_token"], 3, Type::String, Optional);
+    assert_eq!(lr.len(), 3);
+
+    let lp = fields_by_name(&msgs["ListHashesResponse"]);
+    message(&lp["hashes"], 1, ".apollo.v1.BlockedHash", Repeated);
+    scalar(&lp["next_page_token"], 2, Type::String, Optional);
+    scalar(&lp["version"], 3, Type::Uint64, Optional);
+    assert_eq!(lp.len(), 3);
+
+    let i = fields_by_name(&msgs["BlocklistInfo"]);
+    scalar(&i["version"], 1, Type::Uint64, Optional);
+    scalar(&i["count"], 2, Type::Uint64, Optional);
+    scalar(&i["epoch"], 3, Type::String, Optional);
+    assert_eq!(i.len(), 3);
+}
+
+#[test]
+fn services_and_methods() {
+    let unary = |input: &str, output: &str| {
+        (
+            format!(".apollo.v1.{input}"),
+            format!(".apollo.v1.{output}"),
+            false,
+            false,
+        )
+    };
+    let blocklist = services(BLOCKLIST_DESCRIPTOR_SET);
+    assert_eq!(
+        blocklist.keys().collect::<Vec<_>>(),
+        ["Blocklist"],
+        "the Blocklist set describes only its own service"
+    );
+    assert_eq!(
+        blocklist["Blocklist"],
+        BTreeMap::from([
+            (
+                "CreateList".to_string(),
+                unary("CreateListRequest", "BlocklistInfo")
+            ),
+            (
+                "AddHashes".to_string(),
+                unary("AddHashesRequest", "WriteHashesResponse")
+            ),
+            (
+                "RemoveHashes".to_string(),
+                unary("RemoveHashesRequest", "WriteHashesResponse")
+            ),
+            (
+                "ListHashes".to_string(),
+                unary("ListHashesRequest", "ListHashesResponse")
+            ),
+            (
+                "GetVersion".to_string(),
+                unary("GetVersionRequest", "BlocklistInfo")
+            ),
+        ])
+    );
+
+    assert_eq!(
+        services(INFERENCE_DESCRIPTOR_SET)
+            .keys()
+            .collect::<Vec<_>>(),
+        ["Inference"]
+    );
+    assert_eq!(
+        services(WEBHOOK_DESCRIPTOR_SET).keys().collect::<Vec<_>>(),
+        ["Webhook"]
+    );
+
+    // A webhook receiver's schema has the hashes and list versions results
+    // carry, and none of the Blocklist service's messages.
+    let webhook = message_names(WEBHOOK_DESCRIPTOR_SET);
+    for name in ["PerceptualHash", "ListVersions"] {
+        assert!(webhook.iter().any(|m| m == name), "{name}");
+    }
+    for name in ["BlockedHash", "AddHashesRequest", "BlocklistInfo"] {
+        assert!(!webhook.iter().any(|m| m == name), "{name}");
+    }
 }
 
 #[test]
@@ -525,6 +715,31 @@ fn wire_tags_cover_each_type() {
         (2, VARINT)
     );
 
+    // repeated message (length-delimited) field 7 on ModelResult
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            hashes: vec![PerceptualHash::default()],
+            ..Default::default()
+        }),
+        (7, LEN)
+    );
+    // message field 8 on ModelResult, set even with both versions 0
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            list_versions: Some(ListVersions::default()),
+            ..Default::default()
+        }),
+        (8, LEN)
+    );
+    // uint64 (varint) field 3 on ListHashesResponse
+    assert_eq!(
+        first_wire_tag(&ListHashesResponse {
+            version: 9,
+            ..Default::default()
+        }),
+        (3, VARINT)
+    );
+
     // repeated string is NOT packed (only scalars-with-fixed-wire are): each
     // element is its own length-delimited field #1.
     assert_eq!(
@@ -585,6 +800,12 @@ fn full_task_round_trips() {
                 output: Some(model_result::Output::Classification(classification(
                     3, "cat", 0.97,
                 ))),
+                hashes: vec![PerceptualHash {
+                    hash: "ab".repeat(32),
+                    quality: 87,
+                    at: 0.0,
+                }],
+                list_versions: None,
             },
             ModelResult {
                 model: "nsfw".into(),
@@ -611,6 +832,12 @@ fn full_task_round_trips() {
                     }],
                     sample_count: 1,
                 })),
+                hashes: vec![PerceptualHash {
+                    hash: "cd".repeat(32),
+                    quality: 64,
+                    at: 5.0,
+                }],
+                list_versions: Some(ListVersions { min: 3, max: 4 }),
             },
             ModelResult {
                 model: "siglip".into(),
@@ -620,6 +847,8 @@ fn full_task_round_trips() {
                     message: "model errored".into(),
                 }),
                 output: None,
+                hashes: Vec::new(),
+                list_versions: None,
             },
         ],
         pipeline: "moderation".into(),

@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicU64;
 use apollo_config::{Config, ModelConfig};
 use apollo_domain::{Input, Modality, ModelInput};
 
+use crate::blocklist;
 use crate::error::EngineError;
 use crate::metrics::Metrics;
 use crate::worker::{Loader, ModelHandle, WorkerSpec, spawn_worker};
@@ -23,8 +24,9 @@ struct Worker {
     /// is unchanged.
     key: LoadKey,
     /// The key its results are cached under (see
-    /// [`apollo_inference::output_fingerprint`]); `None` when its files
-    /// couldn't be read. Not part of [`LoadKey`] on purpose: a change of
+    /// [`apollo_inference::output_fingerprint`]); `None` when its results
+    /// aren't cached (its files couldn't be read, or its `pdq` list is in the
+    /// database). Not part of [`LoadKey`] on purpose: a change of
     /// strategy or `early_exit` keeps the loaded model, not its cached results.
     fingerprint: Option<Arc<str>>,
 }
@@ -110,7 +112,11 @@ impl Registry {
             if old.is_none_or(|w| w.fingerprint != fingerprint) {
                 tracing::info!(
                     model = %label,
-                    fingerprint = fingerprint.as_deref().unwrap_or("none (its files can't be read)"),
+                    fingerprint = fingerprint.as_deref().unwrap_or(if blocklist::database_list(model).is_some() {
+                        "none (its list is in the database, which changes under it)"
+                    } else {
+                        "none (its files can't be read)"
+                    }),
                     "result cache key"
                 );
             }
@@ -162,7 +168,7 @@ impl Registry {
     }
 
     /// The key `label`'s results are cached under; `None` when it has no
-    /// worker, or its files couldn't be read.
+    /// worker, or its results aren't cached.
     pub(crate) fn fingerprint(&self, label: &str) -> Option<Arc<str>> {
         self.workers.get(label).and_then(|w| w.fingerprint.clone())
     }

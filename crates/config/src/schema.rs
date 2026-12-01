@@ -33,6 +33,8 @@ pub struct Config {
     #[serde(default)]
     pub health: HealthConfig,
     #[serde(default)]
+    pub blocklist: BlocklistConfig,
+    #[serde(default)]
     pub strategies: BTreeMap<String, StrategyConfig>,
     #[serde(default)]
     pub pipelines: BTreeMap<String, PipelineConfig>,
@@ -62,6 +64,12 @@ pub struct AuthConfig {
     /// only sees the tasks their own subject created.
     #[serde(default)]
     pub admin_subjects: Vec<String>,
+    /// Token subjects (`sub`) that may use the `Blocklist` service: create
+    /// the database lists `pdq` models match against, add and remove their
+    /// hashes, and read them. Nobody else may, admins included, and nobody
+    /// may with authentication disabled.
+    #[serde(default)]
+    pub blocklist_subjects: Vec<String>,
     /// File listing revoked token ids and subjects (written by `apollo revoke`,
     /// re-read by running servers within seconds). Defaults to
     /// `revoked_tokens` in the server's state directory. Relative paths resolve
@@ -77,6 +85,7 @@ impl Default for AuthConfig {
             enabled: defaults::auth_enabled(),
             public_key: None,
             admin_subjects: Vec::new(),
+            blocklist_subjects: Vec::new(),
             revocation_file: None,
         }
     }
@@ -201,6 +210,31 @@ impl HealthConfig {
     /// `allow` parsed; see [`Allowlist::parse_field`](crate::Allowlist::parse_field).
     pub fn allowlist(&self) -> Result<Option<crate::Allowlist>, Vec<String>> {
         crate::Allowlist::parse_field(self.allow.as_deref())
+    }
+}
+
+/// `[blocklist]` — PDQ blocklists kept in the database (`pdq` models with
+/// `hash_source = "database"`). Both apply on reload.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlocklistConfig {
+    /// Seconds between checks for changes other instances made to the lists,
+    /// from 1 to 3600. Each check reads one record per list; changes are only
+    /// read when there are some.
+    #[serde(default = "crate::defaults::blocklist_poll_secs")]
+    pub poll_secs: u32,
+    /// The most entries a list may hold: a write that would take this
+    /// instance's copy of a list past it is refused. At least 1.
+    #[serde(default = "crate::defaults::blocklist_max_entries")]
+    pub max_entries: u64,
+}
+
+impl Default for BlocklistConfig {
+    fn default() -> Self {
+        Self {
+            poll_secs: defaults::blocklist_poll_secs(),
+            max_entries: defaults::blocklist_max_entries(),
+        }
     }
 }
 
@@ -542,6 +576,16 @@ pub enum Aggregation {
     Mean,
 }
 
+/// Where a `pdq` model's list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashSource {
+    /// The `hash_list` file.
+    File,
+    /// A list kept in the database (`list`).
+    Database,
+}
+
 /// One sampling step: a method plus its parameters. The required parameter
 /// depends on `method` (validated in [`crate::validate`]).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -686,6 +730,22 @@ pub struct ModelConfig {
     /// also makes matching independent of EXIF orientation.
     #[serde(default)]
     pub match_rotations: Option<bool>,
+    /// `pdq`: where the list comes from: `file` (the `hash_list`, the
+    /// default) or `database` (the list named `list`, which every instance
+    /// sharing the database matches against, and which changes while they
+    /// run).
+    #[serde(default)]
+    pub hash_source: Option<HashSource>,
+    /// `pdq`: the name of the list in the database, with `hash_source =
+    /// "database"`. Models naming one list share it, and must have the same
+    /// `categories`.
+    #[serde(default)]
+    pub list: Option<String>,
+    /// `pdq`: also return each image's hash (and each distinct hash of a
+    /// video's frames) with the results, so a client can add it to a list
+    /// later. Defaults to false.
+    #[serde(default)]
+    pub emit_hashes: Option<bool>,
     /// Text models: tokens per window. Longer text is classified in
     /// overlapping windows, each label's score being its highest. Defaults to
     /// 128; at most the model's own limit. Smaller windows find a short

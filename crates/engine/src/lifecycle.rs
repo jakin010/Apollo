@@ -23,6 +23,7 @@ pub const HAND_BACK_LIMIT: Duration = Duration::from_secs(5);
 pub enum Step {
     OpeningDatabase,
     ConfiguringAuth,
+    LoadingBlocklists,
     RecoveringTasks,
     LoadingModels,
 }
@@ -45,6 +46,7 @@ impl Step {
         match self {
             Step::OpeningDatabase => "opening database",
             Step::ConfiguringAuth => "configuring auth",
+            Step::LoadingBlocklists => "loading blocklists",
             Step::RecoveringTasks => "recovering tasks",
             Step::LoadingModels => "loading models",
         }

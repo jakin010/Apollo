@@ -36,6 +36,7 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 #                       # several instances on one SurrealDB: leave unset — the first to start publishes
 #                       # its key and the rest verify with it (`apollo publish-key --replace` rotates)
 # admin_subjects  = ["ops"]                         # may read/cancel every task (others see only their own)
+# blocklist_subjects = ["trust-safety"]             # may use the Blocklist service (database PDQ lists)
 # revocation_file = "/var/lib/apollo/revoked_tokens" # `apollo revoke` writes here; default: state dir
 #                                                   # (on a shared database revocations also go to the database)
 
@@ -177,6 +178,16 @@ fps    = 5
 # video_strategy = "representative"
 # early_exit     = { labels = [1], threshold = 0.87 }
 # match_rotations = true          # default: rotated/mirrored copies match too
+# emit_hashes    = true           # return the PDQ hash(es) with the result (videos: distinct frame hashes)
+#
+# Or a list kept in the database, shared by every instance on it and changed
+# while they run (create the list first; results are not cached):
+# hash_source    = "database"     # instead of hash_list
+# list           = "known"
+#
+# [blocklist]
+# poll_secs   = 2                 # how often instances read other instances' changes
+# max_entries = 5000000           # the most entries one list may hold
 
 # --- Text models -----------------------------------------------------------------
 # A Hugging Face sequence-classification checkpoint: architecture "bert",

@@ -140,6 +140,10 @@ struct FrameScanRun<'a> {
     /// Per-frame classification deadline.
     timeout: Duration,
     cancel: &'a AtomicBool,
+    /// For a `pdq` model with a database list: the copy of the list taken
+    /// for this scan segment, with the model's config of that run, which
+    /// every frame it classifies is matched against.
+    blocklist: Option<&'a crate::blocklist::RunList>,
 }
 
 /// A frame chunk being extracted in the background. Dropping it (early exit,
@@ -828,8 +832,8 @@ impl Engine {
 
     /// The key `label`'s results are cached under: its output fingerprint,
     /// from this run's config (the worker computing its results). `None` (no
-    /// worker, or its files couldn't be read): its results are neither looked
-    /// up nor stored.
+    /// worker, its files couldn't be read, or a `pdq` list in the database):
+    /// its results are neither looked up nor stored.
     pub(crate) fn cache_key(&self, label: &str) -> Option<Arc<str>> {
         self.live().registry.fingerprint(label)
     }
@@ -1120,18 +1124,25 @@ impl Engine {
         }
     }
 
-    /// The worker of model `label`, once its weights are loaded, and the
-    /// model's input shape. A cold model may download and load for up to
+    /// The worker of model `label`, once its weights are loaded, the
+    /// model's input shape, and the model's config in the snapshot the worker
+    /// was taken from: what the worker was built with, whatever a reload
+    /// changes while it loads. A cold model may download and load for up to
     /// [`MODEL_LOAD_TIMEOUT`] before the per-classification clock starts, so
     /// first use is not reported as a timeout.
-    async fn loaded(&self, label: &str) -> Result<(Arc<ModelHandle>, InputShape), EngineError> {
-        let handle = self
-            .live()
-            .registry
-            .get(label)
-            .ok_or_else(|| EngineError::UnknownModel(label.to_string()))?;
+    async fn loaded(
+        &self,
+        label: &str,
+    ) -> Result<(Arc<ModelHandle>, InputShape, ModelConfig), EngineError> {
+        let live = self.live();
+        let (Some(handle), Some(model)) = (live.registry.get(label), live.config.models.get(label))
+        else {
+            return Err(EngineError::UnknownModel(label.to_string()));
+        };
+        let model = model.clone();
+        drop(live);
         match tokio::time::timeout(MODEL_LOAD_TIMEOUT, handle.ensure_loaded()).await {
-            Ok(loaded) => Ok((handle, loaded?)),
+            Ok(loaded) => Ok((handle, loaded?, model)),
             Err(_) => Err(EngineError::ModelUnavailable(format!(
                 "model '{label}' did not load within {}s",
                 MODEL_LOAD_TIMEOUT.as_secs()
@@ -1152,15 +1163,20 @@ impl Engine {
         fetched: &Fetched,
         cancel: &AtomicBool,
     ) -> Result<ModelOutput, EngineError> {
-        let (handle, shape) = self.loaded(label).await?;
-        let reads_text = self.model_cfg(label)?.architecture.output() == OutputKind::Text;
+        // The config the worker was built with: whether the worker leaves
+        // its hashes for a database list to match must agree with whether
+        // this run matches them, whatever a reload changes meanwhile.
+        let (handle, shape, model) = self.loaded(label).await?;
+        let reads_text = model.architecture.output() == OutputKind::Text;
+        // One copy of a database blocklist for the whole run, matched with
+        // this run's config, whatever changes meanwhile.
+        let blocklist = self.blocklist_copy(&model, label)?;
 
         let timeout = self.model_timeout(label);
         match (item.input.modality(), fetched) {
             (Modality::Image, Fetched::Image(still)) if reads_text => {
                 // An image too long and thin for the model fails for good,
                 // not as a read to retry.
-                let model = self.model_cfg(label)?;
                 let (w, h) = (still.full.width, still.full.height);
                 if apollo_inference::read_size(&model, w, h).is_none() {
                     return Err(EngineError::Incompatible(format!(
@@ -1188,6 +1204,7 @@ impl Engine {
                     input_size: 0,
                     timeout,
                     cancel,
+                    blocklist: None,
                 };
                 self.run_text_scan(&scan).await
             }
@@ -1196,7 +1213,17 @@ impl Engine {
                 // which starts once the image is resized for the model.
                 let img = still.input_for(shape).await?;
                 let on_timeout = format!("model '{label}' timed out classifying image");
-                let c = with_timeout(timeout, handle.classify_image(img), &on_timeout).await?;
+                let mut c = with_timeout(timeout, handle.classify_image(img), &on_timeout).await?;
+                match &blocklist {
+                    Some(list) => {
+                        c = self
+                            .match_blocklist(list, vec![c])
+                            .await?
+                            .pop()
+                            .expect("one classification in, one out");
+                    }
+                    None => unmatched(label, std::slice::from_ref(&c))?,
+                }
                 Ok(ModelOutput::Classification(c))
             }
             (Modality::Text, Fetched::Text(text)) => {
@@ -1219,6 +1246,7 @@ impl Engine {
                     input_size: shape.size,
                     timeout,
                     cancel,
+                    blocklist: blocklist.as_ref(),
                 };
                 self.run_frame_scan(&scan).await
             }
@@ -1315,7 +1343,7 @@ impl Engine {
             let batch = model.max_concurrent.max(1) as usize;
             let mut samples = Vec::with_capacity(text.parts.len() + text.blank.len());
             if !text.parts.is_empty() {
-                let (handle, _) = self.loaded(label).await?;
+                let (handle, ..) = self.loaded(label).await?;
                 for (n, chunk) in text.parts.chunks(batch).enumerate() {
                     if cancel.load(Ordering::SeqCst) {
                         return Err(EngineError::Cancelled);
@@ -1361,7 +1389,7 @@ impl Engine {
         if text.text.trim().is_empty() {
             return Ok(ModelOutput::Classification(Classification::default()));
         }
-        let (handle, _) = self.loaded(label).await?;
+        let (handle, ..) = self.loaded(label).await?;
         let c = with_timeout(
             timeout,
             handle.classify_text(Arc::from(text.text.as_str())),
@@ -1908,16 +1936,38 @@ impl Engine {
             .model(scan.label)
             .scan_frames
             .fetch_add(classified, Ordering::Relaxed);
-        let mut out = Vec::with_capacity(refs.len());
-        for (fref, res) in refs.iter().zip(results) {
+        let mut done = Vec::with_capacity(refs.len());
+        let mut failure = None;
+        for res in results {
             match res {
-                Ok(classification) => {
-                    out.push(Sample::frame(fref.index, fref.timestamp, classification))
+                Ok(classification) => done.push(classification),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
                 }
-                Err(e) => return (out, Some(e)),
             }
         }
-        (out, None)
+        // Frames are only kept matched: a frame saved unmatched would read
+        // as one that matched nothing, so none of the batch is saved (a
+        // retry classifies it again).
+        match scan.blocklist {
+            Some(list) if !done.is_empty() => match self.match_blocklist(list, done).await {
+                Ok(matched) => done = matched,
+                Err(e) => return (Vec::new(), Some(e)),
+            },
+            Some(_) => {}
+            None => {
+                if let Err(e) = unmatched(scan.label, &done) {
+                    return (Vec::new(), Some(e));
+                }
+            }
+        }
+        let out = refs
+            .iter()
+            .zip(done)
+            .map(|(fref, c)| Sample::frame(fref.index, fref.timestamp, c))
+            .collect();
+        (out, failure)
     }
 
     /// Persist classified frames as one checkpoint; a failure is logged, not
@@ -1940,7 +1990,7 @@ impl Engine {
 
     // ------------------------- small config lookups -------------------------
 
-    fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {
+    pub(crate) fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {
         self.config()
             .models
             .get(label)
@@ -2235,9 +2285,40 @@ async fn with_timeout<T>(
     }
 }
 
+/// Refuse `classifications` from a run of model `label` that matches no
+/// database list, should any carry hashes left for one: they came from a
+/// worker built for a database list, and passing them on would read as
+/// matching nothing. The run's worker and config come from one snapshot, so
+/// this doesn't happen; if it does, the model fails as unavailable (and is
+/// tried again) rather than answer.
+fn unmatched(label: &str, classifications: &[Classification]) -> Result<(), EngineError> {
+    if classifications.iter().any(|c| !c.match_hashes.is_empty()) {
+        return Err(EngineError::ModelUnavailable(format!(
+            "model '{label}' gave hashes for a database blocklist, but this run matches none \
+             (its config changed while it ran)"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashes_left_for_a_database_list_are_never_passed_on_unmatched() {
+        let clear = Classification::default();
+        assert!(unmatched("hash", std::slice::from_ref(&clear)).is_ok());
+        let left = Classification {
+            match_hashes: vec![[1, 2, 3, 4]],
+            ..Classification::default()
+        };
+        let err = unmatched("hash", &[clear, left]).unwrap_err();
+        assert!(
+            matches!(err, EngineError::ModelUnavailable(ref m) if m.contains("model 'hash'")),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn read_text_is_cached_by_the_text() {

@@ -2183,6 +2183,20 @@ fn ppm(seed: u8) -> Vec<u8> {
 
 /// Classify `input` with `hash`, and the category names it answered.
 async fn classify_hash(engine: &Engine, storage: &Arc<dyn Storage>, input: Input) -> Vec<String> {
+    classify_hash_output(engine, storage, input)
+        .await
+        .predictions
+        .iter()
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// Classify `input` with `hash`, and its classification.
+async fn classify_hash_output(
+    engine: &Engine,
+    storage: &Arc<dyn Storage>,
+    input: Input,
+) -> apollo_domain::Classification {
     let submission = Submission {
         input,
         run: Run::Models(vec!["hash".into()]),
@@ -2200,9 +2214,7 @@ async fn classify_hash(engine: &Engine, storage: &Arc<dyn Storage>, input: Input
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     match &task.items[0].results["hash"].output {
-        Some(apollo_domain::ModelOutput::Classification(c)) => {
-            c.predictions.iter().map(|p| p.name.clone()).collect()
-        }
+        Some(apollo_domain::ModelOutput::Classification(c)) => c.clone(),
         other => panic!("no classification: {other:?} in {task:?}"),
     }
 }
@@ -2246,6 +2258,40 @@ async fn a_restart_with_the_same_config_hits_the_cache() {
     let input = upload(&engine, &image);
     assert_eq!(classify_hash(&engine, &storage, input).await, ["known"]);
     assert_eq!(cache_hits(&engine), 1);
+}
+
+#[tokio::test]
+async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("{}emit_hashes = true\n", pdq_config(dir.path(), 1));
+    let config = config_in(&dir, &toml);
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let image = ppm(7);
+    let (hash, quality) =
+        apollo_inference::pdq_hash(&apollo_media::decode_image(&image, None).unwrap());
+    let want = [apollo_domain::PerceptualHash {
+        hash: hash.to_string(),
+        quality,
+        at: 0.0,
+    }];
+
+    let fresh = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
+    assert_eq!(cache_hits(&engine), 0);
+    assert_eq!(fresh.hashes, want);
+    let cached = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert_eq!(cached, fresh);
+
+    // Without `emit_hashes`, another key and no hashes.
+    engine
+        .reload(config_in(&dir, &pdq_config(dir.path(), 1)), None)
+        .await
+        .unwrap();
+    let plain = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert!(plain.hashes.is_empty());
+    assert_eq!(plain.predictions, fresh.predictions);
 }
 
 #[tokio::test]
@@ -3461,5 +3507,457 @@ async fn the_sampler_reads_memory_only_with_a_cap() {
             "max_memory = {max_memory}"
         );
         assert_eq!(inputs.memory.is_some(), reads > 0);
+    }
+}
+
+// ------------------------------ blocklists ------------------------------
+
+/// A `pdq` model `hash` matching against the database list `known`
+/// (categories 1 = known, 2 = other) within `max_distance` bits, scanning
+/// videos with 6 uniformly sampled frames one at a time.
+fn pdq_db_config(max_distance: u32) -> String {
+    format!(
+        "[cache]\n[blocklist]\npoll_secs = 3600\n\
+         [models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
+         categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = {max_distance}\n\
+         min_quality = 0\nmax_concurrent = 1\nvideo_strategy = \"s\"\n\
+         [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 6\n"
+    )
+}
+
+/// The PDQ hash `hash` computes for the image `bytes`.
+fn pdq_hex(bytes: &[u8]) -> String {
+    let image = apollo_media::decode_image(bytes, None).unwrap();
+    apollo_inference::pdq_hash(&image).0.to_string()
+}
+
+fn blocked(hash: &str, category: u32) -> apollo_domain::BlockedHash {
+    apollo_domain::BlockedHash {
+        hash: hash.to_string(),
+        category,
+        reference: Some("case 7".into()),
+    }
+}
+
+#[tokio::test]
+async fn a_database_list_matches_what_was_written_and_is_not_cached() {
+    let f = fixture_with(&format!("[app]\nmax_retries = 0\n{}", pdq_db_config(0))).await;
+    let (image, other) = (ppm(7), ppm(99));
+    let hash = pdq_hex(&image);
+    assert_ne!(hash, pdq_hex(&other));
+
+    // No list in the database yet: the load leaves it unloaded (counted as a
+    // failed sync), and the model fails rather than match against nothing.
+    f.engine.load_blocklists().await.unwrap();
+    assert_eq!(f.engine.blocklist_copy_version("known"), None);
+    let id = f
+        .engine
+        .submit(
+            Submission {
+                input: upload(&f.engine, &image),
+                run: Run::Models(vec!["hash".into()]),
+                metadata: Default::default(),
+                request_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let task = wait_terminal(&f.storage, &id).await;
+    let result = &task.items[0].results["hash"];
+    assert_eq!(
+        (result.state, &result.output),
+        (ModelState::Failed, &None),
+        "{task:?}"
+    );
+    let error = result.error.clone().unwrap();
+    assert_eq!(error.kind, ErrorKind::ModelUnavailable, "{error:?}");
+
+    // Creating it through this instance loads it here.
+    let header = f.engine.blocklist_create("known", "admin").await.unwrap();
+    assert_eq!((header.version, header.count), (0, 0));
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(0));
+    let empty = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert!(empty.predictions.is_empty(), "{empty:?}");
+    assert_eq!(empty.list_version, Some(0));
+
+    // A write applies here before it returns.
+    let written = f
+        .engine
+        .blocklist_add("known", vec![blocked(&hash.to_uppercase(), 1)], "admin")
+        .await
+        .unwrap();
+    assert_eq!((written.version, written.changed), (1, 1));
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(1));
+    for _ in 0..2 {
+        // Twice: the second would come from the cache, if there were one.
+        let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+        assert_eq!(
+            c.predictions,
+            [apollo_domain::Prediction::new(1, "known", 1.0)]
+        );
+        assert_eq!(c.list_version, Some(1));
+    }
+    assert_eq!(cache_hits(&f.engine), 0);
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &other)).await,
+        Vec::<String>::new()
+    );
+
+    // The same write again changes nothing; a remove does.
+    let again = f
+        .engine
+        .blocklist_add("known", vec![blocked(&hash, 1)], "admin")
+        .await
+        .unwrap();
+    assert_eq!((again.version, again.changed), (1, 0));
+    let removed = f
+        .engine
+        .blocklist_remove("known", vec![hash.clone()], "admin")
+        .await
+        .unwrap();
+    assert_eq!((removed.version, removed.changed), (2, 1));
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert!(c.predictions.is_empty(), "{c:?}");
+    assert_eq!(c.list_version, Some(2));
+
+    // Read back from the database.
+    f.engine
+        .blocklist_add("known", vec![blocked(&hash, 2)], "admin")
+        .await
+        .unwrap();
+    let (page, header) = f.engine.blocklist_page("known", None, 10).await.unwrap();
+    assert_eq!((header.version, header.count), (3, 1));
+    assert_eq!(page, [blocked(&hash, 2)]);
+    assert_eq!(f.engine.blocklist_version("known").await.unwrap(), header);
+
+    let status = f.engine.status().await;
+    assert_eq!(
+        status.blocklists,
+        [crate::BlocklistStatus {
+            list: "known".into(),
+            version: Some(3),
+            entries: 1,
+            stored_version: Some(3),
+            sync_failures: 1,
+        }]
+    );
+    let text = f.engine.metrics_text().await;
+    for line in [
+        "apollo_blocklist_applied_version{list=\"known\"} 3",
+        "apollo_blocklist_entries{list=\"known\"} 1",
+        "apollo_blocklist_sync_failures_total{list=\"known\"} 1",
+    ] {
+        assert!(
+            text.lines().any(|l| l == line),
+            "missing {line:?} in\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blocklist_writes_are_checked_before_anything_is_written() {
+    let toml = pdq_db_config(0).replace("poll_secs = 3600", "poll_secs = 3600\nmax_entries = 2");
+    let f = fixture_with(&toml).await;
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let hash = |n: u8| format!("{n:02x}").repeat(32);
+
+    for (list, adds, needle) in [
+        (
+            "other",
+            vec![blocked(&hash(1), 1)],
+            "no model here matches against blocklist 'other'",
+        ),
+        (
+            "known",
+            vec![blocked(&hash(1), 9)],
+            "hashes[0]: category 9 is not one of",
+        ),
+        (
+            "known",
+            vec![
+                blocked(&hash(1), 1),
+                blocked(&hash(2), 1),
+                blocked(&hash(3), 1),
+            ],
+            "would hold 3 entries, over the 2 of [blocklist].max_entries",
+        ),
+        (
+            "known",
+            vec![blocked("abc", 1)],
+            "adds[0] is not a PDQ hash",
+        ),
+    ] {
+        let err = f
+            .engine
+            .blocklist_add(list, adds, "admin")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+    assert!(matches!(
+        f.engine.blocklist_version("other").await,
+        Err(EngineError::UnknownList(_))
+    ));
+    assert_eq!(
+        f.engine.blocklist_version("known").await.unwrap().version,
+        0
+    );
+
+    // Entries the list holds already don't count again.
+    f.engine
+        .blocklist_add(
+            "known",
+            vec![blocked(&hash(1), 1), blocked(&hash(2), 1)],
+            "admin",
+        )
+        .await
+        .unwrap();
+    f.engine
+        .blocklist_add("known", vec![blocked(&hash(2), 2)], "admin")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_sync_reads_each_change_once() {
+    let f = fixture_with(&pdq_db_config(0)).await;
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let unknown = || {
+        f.engine
+            .inner
+            .metrics
+            .blocklist("known")
+            .unknown_categories
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    // Written straight to the database, as another instance whose models
+    // name category 9 would.
+    let hash = |n: u8| format!("{n:02x}").repeat(32);
+    f.storage
+        .blocklist_apply("known", &[blocked(&hash(1), 9)], &[], "other")
+        .await
+        .unwrap();
+    f.engine.sync_blocklists().await;
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(1));
+    assert_eq!(unknown(), 1);
+    // Later versions don't read version 1's rows again.
+    for n in 2..4 {
+        f.storage
+            .blocklist_apply("known", &[blocked(&hash(n), 1)], &[], "other")
+            .await
+            .unwrap();
+        f.engine.sync_blocklists().await;
+        assert_eq!(f.engine.blocklist_copy_version("known"), Some(u64::from(n)));
+    }
+    assert_eq!(unknown(), 1, "an unknown category counted again");
+    assert!(f.engine.blocklist_copy_has("known", &hash(1)));
+    assert_eq!(f.engine.status().await.blocklists[0].sync_failures, 0);
+}
+
+/// A reload that moves a model from a database list to a `hash_list` file
+/// while a run waits for the old worker's weights: the run matches the old
+/// worker's hashes against the database list, as that worker's config says,
+/// rather than drop them and read as matching nothing. A regression guard:
+/// a run's handle is pinned to its snapshot, so this held before `loaded`
+/// took the worker and its config from one snapshot too, and `unmatched`
+/// (tested on its own in the scheduler) is the fail-safe behind both.
+#[tokio::test]
+async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_db_config(0));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let held = crate::testing::HeldLoad::new("hash");
+    let engine = crate::testing::engine_with_load_hook(
+        Arc::new(config),
+        storage.clone(),
+        None,
+        "n".into(),
+        crate::Lifecycle::new(),
+        held.hook(),
+    );
+    let image = ppm(7);
+    let hash = pdq_hex(&image);
+    engine.blocklist_create("known", "admin").await.unwrap();
+    engine
+        .blocklist_add("known", vec![blocked(&hash, 1)], "admin")
+        .await
+        .unwrap();
+
+    let id = engine
+        .submit(
+            Submission {
+                input: upload(&engine, &image),
+                run: Run::Models(vec!["hash".into()]),
+                metadata: Default::default(),
+                request_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(wait_within(Duration::from_secs(5), || held.held() == 1).await);
+
+    // The same model on a file that doesn't list the image.
+    let list = dir.path().join("list.txt");
+    std::fs::write(&list, format!("{} 1\n", "ab".repeat(32))).unwrap();
+    let file_mode = pdq_db_config(0).replace(
+        "hash_source = \"database\"\nlist = \"known\"",
+        &format!("hash_list = \"{}\"", list.display()),
+    );
+    let report = engine
+        .reload(config_in(&dir, &file_mode), None)
+        .await
+        .unwrap();
+    assert_eq!(report.models.reloaded, ["hash"]);
+    held.release();
+
+    let task = wait_terminal(&storage, &id).await;
+    let result = &task.items[0].results["hash"];
+    let Some(apollo_domain::ModelOutput::Classification(c)) = &result.output else {
+        panic!("no classification in {task:?}");
+    };
+    assert_eq!(
+        c.predictions,
+        [apollo_domain::Prediction::new(1, "known", 1.0)],
+        "{task:?}"
+    );
+    assert_eq!(c.list_version, Some(1));
+}
+
+/// Status reads the lists' versions beside the counts: a list read the
+/// database doesn't answer costs only that version.
+#[tokio::test]
+async fn a_slow_blocklist_read_doesnt_cost_status_the_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_db_config(0));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let (store, gate) = crate::testing::Stalled::new(sqlite);
+    let engine = Engine::new(Arc::new(config), Arc::new(store), None);
+    engine.blocklist_create("known", "admin").await.unwrap();
+
+    gate.hold_call("blocklist_header");
+    let status = engine.status_within(Duration::from_millis(300)).await;
+    assert!(status.stored.is_some(), "the counts were lost: {status:?}");
+    assert_eq!(
+        (
+            status.blocklists[0].version,
+            status.blocklists[0].stored_version
+        ),
+        (Some(0), None)
+    );
+
+    gate.release_call();
+    let status = engine.status_within(Duration::from_secs(5)).await;
+    assert!(status.stored.is_some());
+    assert_eq!(status.blocklists[0].stored_version, Some(0));
+}
+
+#[tokio::test]
+async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
+    if !apollo_media::testing::have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // Any frame matches any entry.
+    let config = config_in(&dir, &pdq_db_config(256));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
+    let storage: Arc<dyn Storage> = Arc::new(store);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    engine.blocklist_create("known", "admin").await.unwrap();
+
+    let video = apollo_media::testing::sample_video(dir.path());
+    let path = engine.ensure_upload_dir().unwrap().join("clip.mp4");
+    std::fs::copy(&video, &path).unwrap();
+    // Held at its second frame checkpoint (one frame per batch).
+    gate.shut_after("append_samples", false);
+    let id = engine
+        .submit(
+            Submission {
+                input: Input::Bytes {
+                    path,
+                    kind: MediaKind::Video,
+                },
+                run: Run::Models(vec!["hash".into()]),
+                metadata: Default::default(),
+                request_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !gate.is_shut() {
+        assert!(Instant::now() < deadline, "no checkpoint");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Meanwhile an entry lands in the database, and this instance's copy.
+    sqlite
+        .blocklist_apply("known", &[blocked(&"ab".repeat(32), 1)], &[], "admin")
+        .await
+        .unwrap();
+    engine.sync_blocklist_from(sqlite.as_ref(), "known").await;
+    assert_eq!(engine.blocklist_copy_version("known"), Some(1));
+    gate.open();
+
+    let task = wait_terminal(&sqlite, &id).await;
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &task.items[0].results["hash"].output else {
+        panic!("no scan in {task:?}");
+    };
+    assert_eq!(scan.samples.len(), 6, "{scan:?}");
+    for s in &scan.samples {
+        assert_eq!(s.classification.list_version, Some(0), "{s:?}");
+        assert!(s.classification.predictions.is_empty(), "{s:?}");
+    }
+    assert!(scan.aggregated.predictions.is_empty(), "{scan:?}");
+
+    // The next scan matches against the new version.
+    let again = engine.ensure_upload_dir().unwrap().join("again.mp4");
+    std::fs::copy(&video, &again).unwrap();
+    let id = engine
+        .submit(
+            Submission {
+                input: Input::Bytes {
+                    path: again,
+                    kind: MediaKind::Video,
+                },
+                run: Run::Models(vec!["hash".into()]),
+                metadata: Default::default(),
+                request_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let task = wait_terminal(&sqlite, &id).await;
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &task.items[0].results["hash"].output else {
+        panic!("no scan in {task:?}");
+    };
+    assert!(
+        scan.samples
+            .iter()
+            .all(|s| s.classification.list_version == Some(1)
+                && s.classification.predictions.len() == 1),
+        "{scan:?}"
+    );
+}
+
+/// The task `id` once it finished.
+async fn wait_terminal(storage: &Arc<dyn Storage>, id: &str) -> Task {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let task = storage.get_task(id).await.unwrap().unwrap();
+        if crate::aggregate::task_terminal(task.state) {
+            return task;
+        }
+        assert!(Instant::now() < deadline, "{id} didn't finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
