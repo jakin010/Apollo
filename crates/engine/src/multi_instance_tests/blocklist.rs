@@ -290,3 +290,103 @@ async fn a_list_going_back_or_made_again_keeps_the_copy() {
     })
     .await;
 }
+
+/// A restored database whose version catches up with the copy's: the
+/// history behind the version differs, so the copy never follows it again,
+/// and every later pass and write still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_list_stays_diverged_once_its_version_catches_up() {
+    fleet_test(|fleet| async move {
+        let created = fleet.store.blocklist_create("known").await.unwrap();
+        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
+        a.load_blocklists().await.unwrap();
+        let hash = |n: u8| format!("{n:02x}").repeat(32);
+        a.block(&hash(1)).await;
+        a.block(&hash(2)).await;
+        assert_eq!(a.copy_version(), Some(2));
+
+        // Restored to version 1: the next poll sees it.
+        fleet
+            .db
+            .set_blocklist_header("known", 1, &created.epoch)
+            .await;
+        a.poll().await;
+        assert_eq!(a.sync_failures(), 1);
+
+        // Writes elsewhere take it past the copy's version, with another
+        // history: a poll would otherwise read only version 3.
+        for n in [3, 4] {
+            fleet
+                .store
+                .blocklist_apply("known", &[entry(&hash(n))], &[], "admin")
+                .await
+                .unwrap();
+        }
+        a.poll().await;
+        assert_eq!(a.sync_failures(), 2);
+        // A write through A: the copy doesn't take it either.
+        assert_eq!(a.block(&hash(5)).await.version, 4);
+        assert_eq!(a.sync_failures(), 3);
+        assert_eq!(a.copy_version(), Some(2));
+        for n in [3, 4, 5] {
+            assert!(!a.copy_has(&hash(n)), "the copy took hash {n}");
+        }
+        assert!(a.copy_has(&hash(1)) && a.copy_has(&hash(2)));
+    })
+    .await;
+}
+
+/// A write through an instance after a restore, with no poll between: its
+/// version, not after the copy's, shows the restore, and the write after it
+/// (at the copy's version + 1) isn't applied onto the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_after_a_restore_is_not_applied_to_the_copy() {
+    fleet_test(|fleet| async move {
+        let created = fleet.store.blocklist_create("known").await.unwrap();
+        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
+        a.load_blocklists().await.unwrap();
+        let hash = |n: u8| format!("{n:02x}").repeat(32);
+        a.block(&hash(1)).await;
+        a.block(&hash(2)).await;
+        fleet
+            .db
+            .set_blocklist_header("known", 1, &created.epoch)
+            .await;
+
+        assert_eq!(a.block(&hash(3)).await.version, 2);
+        assert_eq!(a.sync_failures(), 1, "the restore went unseen");
+        assert_eq!(a.block(&hash(4)).await.version, 3);
+        assert_eq!(a.sync_failures(), 2);
+        assert_eq!(a.copy_version(), Some(2));
+        assert!(!a.copy_has(&hash(3)) && !a.copy_has(&hash(4)));
+        a.poll().await;
+        assert_eq!(a.sync_failures(), 3);
+        assert_eq!(a.copy_version(), Some(2));
+    })
+    .await;
+}
+
+/// A write to a list made again under the copy's name, at the version just
+/// after the copy's: its epoch shows it is another list, so it isn't merged
+/// into the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_to_a_list_made_again_is_not_merged_into_the_copy() {
+    fleet_test(|fleet| async move {
+        let created = fleet.store.blocklist_create("known").await.unwrap();
+        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
+        a.load_blocklists().await.unwrap();
+        let hash = |n: u8| format!("{n:02x}").repeat(32);
+        a.block(&hash(1)).await;
+        fleet.db.set_blocklist_header("known", 1, "another").await;
+
+        let written = a.block(&hash(2)).await;
+        assert_eq!((written.version, written.epoch.as_str()), (2, "another"));
+        assert_ne!(written.epoch, created.epoch);
+        assert_eq!(a.sync_failures(), 1);
+        assert_eq!(a.copy_version(), Some(1));
+        assert!(!a.copy_has(&hash(2)), "another list's write was merged");
+        a.poll().await;
+        assert_eq!(a.sync_failures(), 2);
+    })
+    .await;
+}

@@ -391,6 +391,9 @@ struct Gate {
     /// Shut the gate once this call has run, holding its answer or not (see
     /// [`StallGate::shut_after`]).
     shut_after: std::sync::Mutex<Option<(&'static str, bool)>>,
+    /// Calls of this name wait, whether the gate is open or not (see
+    /// [`StallGate::hold_call`]).
+    held_call: tokio::sync::watch::Sender<Option<&'static str>>,
 }
 
 /// Shuts and opens a [`Stalled`] store (open to begin with), and counts the
@@ -419,12 +422,21 @@ impl StallGate {
     pub fn shut_after(&self, call: &'static str, hold_answer: bool) {
         *self.0.shut_after.lock().unwrap() = Some((call, hold_answer));
     }
+    /// Hold every `call` (a [`Storage`] method, by name) until
+    /// [`StallGate::release_call`], while other calls go through.
+    pub fn hold_call(&self, call: &'static str) {
+        self.0.held_call.send_replace(Some(call));
+    }
+    pub fn release_call(&self) {
+        self.0.held_call.send_replace(None);
+    }
 }
 
 impl Drop for StallGate {
     /// A dropped gate leaves the store as it was: calls go through.
     fn drop(&mut self) {
         self.0.shut_after.lock().unwrap().take();
+        self.0.held_call.send_replace(None);
         self.0.open.send_replace(true);
     }
 }
@@ -436,6 +448,7 @@ impl Stalled {
             open,
             calls: AtomicUsize::new(0),
             shut_after: std::sync::Mutex::new(None),
+            held_call: tokio::sync::watch::channel(None).0,
         });
         let stalled = Self {
             inner,
@@ -464,6 +477,8 @@ impl Stalled {
     /// `call`, the method `name`, once the gate is open.
     async fn call<T>(&self, name: &'static str, call: impl std::future::Future<Output = T>) -> T {
         self.gate.calls.fetch_add(1, Ordering::SeqCst);
+        let mut held = self.gate.held_call.subscribe();
+        let _ = held.wait_for(|held| *held != Some(name)).await;
         self.until_open().await;
         let answer = call.await;
         let hook = {

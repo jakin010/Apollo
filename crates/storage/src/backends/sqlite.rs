@@ -1403,8 +1403,8 @@ impl Storage for SqliteStorage {
         // The bump first: a transaction that reads before it writes fails
         // with SQLITE_BUSY_SNAPSHOT (no busy wait) when another writer
         // commits in between. A write that changes nothing rolls it back.
-        let Some(version) = sqlx::query_scalar::<_, i64>(
-            "UPDATE pdq_list SET version = version + 1 WHERE list = ? RETURNING version",
+        let Some((version, epoch)) = sqlx::query_as::<_, (i64, String)>(
+            "UPDATE pdq_list SET version = version + 1 WHERE list = ? RETURNING version, epoch",
         )
         .bind(list)
         .fetch_optional(&mut *tx)
@@ -1471,6 +1471,7 @@ impl Storage for SqliteStorage {
             tx.rollback().await?;
             return Ok(ListVersion {
                 version: (version - 1) as u64,
+                epoch,
                 changed: 0,
             });
         }
@@ -1482,6 +1483,7 @@ impl Storage for SqliteStorage {
         tx.commit().await?;
         Ok(ListVersion {
             version: version as u64,
+            epoch,
             changed,
         })
     }

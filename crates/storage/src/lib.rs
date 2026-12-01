@@ -85,11 +85,14 @@ pub struct SharedKey {
 }
 
 /// What [`Storage::blocklist_apply`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListVersion {
     /// The list's version after the write: the one this write made, or the
     /// current one when it changed nothing.
     pub version: u64,
+    /// The list's epoch, read in the write's transaction: which list (of
+    /// those ever made under this name) the version belongs to.
+    pub epoch: String,
     /// Entries the write changed (added, changed or removed); 0 when every
     /// entry already was as asked, and the version was left alone. A write
     /// run again (say, after its answer was lost) reads 0 here too, though

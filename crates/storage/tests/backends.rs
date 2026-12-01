@@ -1518,7 +1518,12 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
             .unwrap()
     };
     let header = || async { store.blocklist_header("bl").await.unwrap().unwrap() };
-    let changed = |version, changed| ListVersion { version, changed };
+    // Every write answers with the epoch of the list it went to.
+    let changed = |version, changed| ListVersion {
+        version,
+        epoch: created.epoch.clone(),
+        changed,
+    };
 
     // Adding.
     let a = blocked('a', 1, None);
@@ -1768,9 +1773,13 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
             .await
             .unwrap()
     };
-    assert_eq!(on_bl3(vec![with_ref]).await, changed(1, 1));
-    assert_eq!(on_bl3(vec![without.clone()]).await, changed(2, 1));
-    assert_eq!(on_bl3(vec![without.clone()]).await, changed(2, 0));
+    let in_bl3 = |version, n| ListVersion {
+        epoch: x.epoch.clone(),
+        ..changed(version, n)
+    };
+    assert_eq!(on_bl3(vec![with_ref]).await, in_bl3(1, 1));
+    assert_eq!(on_bl3(vec![without.clone()]).await, in_bl3(2, 1));
+    assert_eq!(on_bl3(vec![without.clone()]).await, in_bl3(2, 0));
     assert_eq!(all_entries(store, "bl3", 5).await, [without]);
 }
 

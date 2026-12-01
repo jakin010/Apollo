@@ -70,7 +70,7 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_scan_early_exits_total` | counter | `model` | Scans that stopped early on a trigger. |
 | `apollo_blocklist_applied_version` | gauge | `list` | The version of the instance's copy of a [list in the database](./configuration.md#lists-in-the-database); absent until it loads. Compare it across instances, or with the list's version, to see one falling behind. |
 | `apollo_blocklist_entries` | gauge | `list` | Entries in the instance's copy of the list. |
-| `apollo_blocklist_sync_failures_total` | counter | `list` | Syncs with the database that failed: the copy stayed as it was. A rising count means the instance matches against an older version of the list. |
+| `apollo_blocklist_sync_failures_total` | counter | `list` | Syncs with the database that failed, polls and writes through the instance that couldn't bring its copy up alike: the copy stayed as it was. A rising count means the instance matches against an older version of the list (or, after a diverged list is logged, one it no longer follows until a restart). |
 | `apollo_blocklist_unknown_category_total` | counter | `list` | Entries loaded with a category none of the instance's models names, each counted when it is read (a full load reads them all again); they still match, under their id. |
 
 Some useful queries:

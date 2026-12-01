@@ -3672,7 +3672,7 @@ async fn blocklist_writes_are_checked_before_anything_is_written() {
         (
             "known",
             vec![blocked(&hash(1), 9)],
-            "adds[0]: category 9 is not one of",
+            "hashes[0]: category 9 is not one of",
         ),
         (
             "known",
@@ -3754,6 +3754,105 @@ async fn a_sync_reads_each_change_once() {
     assert_eq!(unknown(), 1, "an unknown category counted again");
     assert!(f.engine.blocklist_copy_has("known", &hash(1)));
     assert_eq!(f.engine.status().await.blocklists[0].sync_failures, 0);
+}
+
+/// A reload that moves a model from a database list to a `hash_list` file
+/// while a run waits for the old worker's weights: the run matches the old
+/// worker's hashes against the database list, as that worker's config says,
+/// rather than drop them and read as matching nothing. A regression guard:
+/// a run's handle is pinned to its snapshot, so this held before `loaded`
+/// took the worker and its config from one snapshot too, and `unmatched`
+/// (tested on its own in the scheduler) is the fail-safe behind both.
+#[tokio::test]
+async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_db_config(0));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let held = crate::testing::HeldLoad::new("hash");
+    let engine = crate::testing::engine_with_load_hook(
+        Arc::new(config),
+        storage.clone(),
+        None,
+        "n".into(),
+        crate::Lifecycle::new(),
+        held.hook(),
+    );
+    let image = ppm(7);
+    let hash = pdq_hex(&image);
+    engine.blocklist_create("known", "admin").await.unwrap();
+    engine
+        .blocklist_add("known", vec![blocked(&hash, 1)], "admin")
+        .await
+        .unwrap();
+
+    let id = engine
+        .submit(
+            Submission {
+                input: upload(&engine, &image),
+                run: Run::Models(vec!["hash".into()]),
+                metadata: Default::default(),
+                request_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(wait_within(Duration::from_secs(5), || held.held() == 1).await);
+
+    // The same model on a file that doesn't list the image.
+    let list = dir.path().join("list.txt");
+    std::fs::write(&list, format!("{} 1\n", "ab".repeat(32))).unwrap();
+    let file_mode = pdq_db_config(0).replace(
+        "hash_source = \"database\"\nlist = \"known\"",
+        &format!("hash_list = \"{}\"", list.display()),
+    );
+    let report = engine
+        .reload(config_in(&dir, &file_mode), None)
+        .await
+        .unwrap();
+    assert_eq!(report.models.reloaded, ["hash"]);
+    held.release();
+
+    let task = wait_terminal(&storage, &id).await;
+    let result = &task.items[0].results["hash"];
+    let Some(apollo_domain::ModelOutput::Classification(c)) = &result.output else {
+        panic!("no classification in {task:?}");
+    };
+    assert_eq!(
+        c.predictions,
+        [apollo_domain::Prediction::new(1, "known", 1.0)],
+        "{task:?}"
+    );
+    assert_eq!(c.list_version, Some(1));
+}
+
+/// Status reads the lists' versions beside the counts: a list read the
+/// database doesn't answer costs only that version.
+#[tokio::test]
+async fn a_slow_blocklist_read_doesnt_cost_status_the_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_db_config(0));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let (store, gate) = crate::testing::Stalled::new(sqlite);
+    let engine = Engine::new(Arc::new(config), Arc::new(store), None);
+    engine.blocklist_create("known", "admin").await.unwrap();
+
+    gate.hold_call("blocklist_header");
+    let status = engine.status_within(Duration::from_millis(300)).await;
+    assert!(status.stored.is_some(), "the counts were lost: {status:?}");
+    assert_eq!(
+        (
+            status.blocklists[0].version,
+            status.blocklists[0].stored_version
+        ),
+        (Some(0), None)
+    );
+
+    gate.release_call();
+    let status = engine.status_within(Duration::from_secs(5)).await;
+    assert!(status.stored.is_some());
+    assert_eq!(status.blocklists[0].stored_version, Some(0));
 }
 
 #[tokio::test]

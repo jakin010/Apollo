@@ -306,7 +306,7 @@ const CREATE_TASK: &str = "
 /// says what it did.
 const BLOCKLIST_APPLY: &str = "
     BEGIN TRANSACTION;
-    LET $head = (SELECT version FROM ONLY type::record('pdq_list', $list));
+    LET $head = (SELECT version, epoch FROM ONLY type::record('pdq_list', $list));
     LET $add = IF $head = NONE { [] } ELSE {
         $adds.filter(|$a| {
             LET $o = type::record('pdq_entry', [$list, $a.hash]).*;
@@ -333,7 +333,7 @@ const BLOCKLIST_APPLY: &str = "
         UPDATE type::record('pdq_entry', [$list, $h]) SET
             removed = true, version = $v, updated_by = $actor, updated_at = time::now();
     };
-    RETURN { found: $head != NONE, version: $v ?? 0, changed: $changed };
+    RETURN { found: $head != NONE, version: $v ?? 0, epoch: $head.epoch ?? '', changed: $changed };
     COMMIT TRANSACTION;
 ";
 
@@ -413,6 +413,7 @@ struct EntryInsert {
 struct AppliedRow {
     found: bool,
     version: i64,
+    epoch: String,
     changed: i64,
 }
 
@@ -1845,6 +1846,7 @@ impl Storage for SurrealStorage {
         match applied {
             Some(r) if r.found => Ok(ListVersion {
                 version: r.version as u64,
+                epoch: r.epoch,
                 changed: r.changed as u64,
             }),
             Some(_) => Err(StorageError::NoSuchList(list.to_string())),

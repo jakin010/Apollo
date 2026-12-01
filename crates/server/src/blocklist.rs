@@ -430,8 +430,8 @@ mod tests {
             (too_many, "5001 hashes in one call"),
             (vec![], "`hashes` is empty"),
             (
-                vec![entry(&hash(1), 9)],
-                "category 9 is not one of the categories",
+                vec![entry(&hash(2), 1), entry(&hash(1), 9)],
+                "hashes[1]: category 9 is not one of the categories",
             ),
         ] {
             let err = svc

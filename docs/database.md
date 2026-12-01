@@ -155,7 +155,7 @@ Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_li
 |-------------------|------|-------|
 | `list` | TEXT | Primary key (the list's name). |
 | `version` | INTEGER | Bumped by each write that changed an entry; 0 for a new list. |
-| `epoch` | TEXT | Random, set when the list is created. A different epoch means a different list, whatever its version. |
+| `epoch` | TEXT | Random, set when the list is created. A different epoch means a different list, whatever its version. A restored backup keeps the epoch but may take the version back: restart the instances after restoring one (see [configuration.md → Lists in the database](./configuration.md#lists-in-the-database)). |
 | `count` | INTEGER | Active (not removed) entries. |
 | `purged_version` | INTEGER | Reserved for purging old tombstones (removals up to it may be gone); always 0 for now. |
 | `created_at` | INTEGER | UNIX seconds. |

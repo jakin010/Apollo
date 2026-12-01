@@ -18,16 +18,27 @@
 //!   until none are left, then published together (a list not loaded yet
 //!   loads in full);
 //! - a write through this instance applies to its copy before it returns
-//!   (read your writes): on the copy directly when the copy is at the version
-//!   just before the write's, otherwise by reading the changes as a poll does.
+//!   (read your writes): on the copy directly when the write went to the
+//!   copy's list (same epoch) at the version just after the copy's,
+//!   otherwise by reading the changes as a poll does. Should that read fail,
+//!   or the copy have diverged (below), the write stands but the copy doesn't
+//!   have it yet: counted as a failed sync, like a failed poll.
 //!
 //! Syncs and local applies of a list are serialized, and a copy is only
 //! replaced by a higher version. Each database read of a sync waits at most
-//! `[database].timeout`, so a sync the database doesn't answer fails rather
-//! than hold the list. A list missing from the database, one with
-//! another epoch (recreated, or another database), or one whose version went
-//! back (a restored database) is never loaded over the copy: the copy stays,
-//! each pass counts a sync failure, and the problem is logged once.
+//! `[database].timeout` (30 s when that is 0), so a sync the database doesn't
+//! answer fails rather than hold the list. A list missing from the database
+//! is never loaded over the copy: the copy stays, and each pass counts a sync
+//! failure until it is back. A list that diverged from the copy (another
+//! epoch: recreated, or another database; or a version behind the copy's: a
+//! restored database) is never loaded over or merged into the copy either,
+//! and that is for good: once seen, by a poll or by a write through this
+//! instance, every later pass and write fails and counts until a restart
+//! loads the list afresh, even after the database's version catches up with
+//! the copy's (its history differs). A restore is only seen while the
+//! database's version is behind the copy's (or by a write through this
+//! instance); one whose version catches up between two polls isn't, so
+//! restart the instances after restoring a database.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +73,10 @@ pub(crate) struct ListHandle {
     sync: tokio::sync::Mutex<()>,
     /// The last sync failed: logged once, until one succeeds.
     failing: AtomicBool,
+    /// Why the database's list is no longer the one the copy follows
+    /// (another epoch, or a version that went back), once seen: for good,
+    /// so the copy never resumes following, or mixes in, another history.
+    diverged: Mutex<Option<String>>,
 }
 
 impl ListHandle {
@@ -71,7 +86,33 @@ impl ListHandle {
             copy: RwLock::new(None),
             sync: tokio::sync::Mutex::new(()),
             failing: AtomicBool::new(false),
+            diverged: Mutex::new(None),
         }
+    }
+
+    /// The error every sync and write of a diverged list fails with, if the
+    /// list diverged.
+    fn divergence(&self) -> Option<EngineError> {
+        self.diverged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(EngineError::Blocklist)
+    }
+
+    /// Mark the list diverged from the copy, for `why` (kept if it already
+    /// was), and the error for it. Logged when first seen.
+    fn diverge(&self, why: String) -> EngineError {
+        let mut diverged = self.diverged.lock().unwrap_or_else(|e| e.into_inner());
+        if diverged.is_none() {
+            tracing::error!(
+                list = %self.name,
+                error = %why,
+                "blocklist diverged from this instance's copy; matching against the copy, \
+                 which no longer follows the database, until a restart"
+            );
+        }
+        EngineError::Blocklist(diverged.get_or_insert(why).clone())
     }
 
     /// The copy, if the list has loaded.
@@ -145,6 +186,14 @@ fn missing_list(name: &str) -> EngineError {
     EngineError::Blocklist(format!(
         "blocklist '{name}' does not exist in the database (create it first)"
     ))
+}
+
+/// The error for a list in the database with another epoch than the copy.
+fn another_list(name: &str) -> String {
+    format!(
+        "blocklist '{name}' in the database is another list than the one loaded \
+         (recreated, or another database); restart to load it"
+    )
 }
 
 /// `hash` as a [`PdqHash`]; `None` for a stored hash of the wrong shape
@@ -368,6 +417,9 @@ impl Engine {
         categories: &BTreeSet<u32>,
     ) -> Result<(), EngineError> {
         let name = handle.name.as_str();
+        if let Some(e) = handle.divergence() {
+            return Err(e);
+        }
         let header = self
             .sync_read(storage.blocklist_header(name))
             .await?
@@ -376,19 +428,18 @@ impl Engine {
             return self.load_list(storage, handle, header, categories).await;
         };
         if header.epoch != copy.epoch() {
-            return Err(EngineError::Blocklist(format!(
-                "blocklist '{name}' in the database is another list than the one loaded \
-                 (recreated, or another database); restart to load it"
-            )));
+            return Err(handle.diverge(another_list(name)));
         }
         if header.version < copy.version() {
-            return Err(EngineError::Blocklist(format!(
-                "blocklist '{name}' is at version {} in the database, behind the {} loaded \
-                 (a restored database?); restart to load it",
+            return Err(handle.diverge(format!(
+                "blocklist '{name}' went back to version {} in the database, behind the {} \
+                 loaded (a restored database?); restart to load it",
                 header.version,
                 copy.version()
             )));
         }
+        // Same epoch, same version: the same list, as far as can be told
+        // (a restore caught up since the last look isn't seen).
         if header.version == copy.version() {
             return Ok(());
         }
@@ -559,11 +610,13 @@ impl Engine {
     /// new version, and apply the write to this instance's copy before
     /// returning, so tasks started after it see it. Adds must use categories
     /// those models name, and must not take the copy past
-    /// `[blocklist].max_entries`. The write runs in a task of its own, so a
-    /// caller that stops waiting doesn't cut it short. Should bringing the
-    /// copy up fail (the database stops answering after the write), the
-    /// write stands, the failure counts as a failed sync, and the next poll
-    /// catches up.
+    /// `[blocklist].max_entries`; errors name an add by its place in `adds`
+    /// as `hashes[i]`, the request's field. The write runs in a task of its
+    /// own, so a caller that stops waiting doesn't cut it short. Should
+    /// bringing the copy up fail (the database stops answering after the
+    /// write, or the list diverged from the copy), the write stands and is
+    /// returned, but the copy doesn't have it: that counts as a failed sync,
+    /// and the next successful poll catches up (never, for a diverged list).
     pub async fn blocklist_write(
         &self,
         list: &str,
@@ -578,7 +631,7 @@ impl Engine {
             .find(|(_, a)| !categories.contains(&a.category))
         {
             return Err(EngineError::Config(format!(
-                "adds[{i}]: category {} is not one of the categories of the models matching \
+                "hashes[{i}]: category {} is not one of the categories of the models matching \
                  blocklist '{list}'",
                 a.category
             )));
@@ -589,6 +642,9 @@ impl Engine {
         let actor = actor.to_string();
         let (n_adds, n_removes) = (adds.len(), removes.len());
         let written = tokio::spawn(async move {
+            // The copy's version before the write: the write's must come
+            // after it, unless the database went back.
+            let before = handle.copy().map(|c| c.version());
             let written = engine
                 .inner
                 .storage
@@ -604,7 +660,7 @@ impl Engine {
                 "blocklist written"
             );
             engine
-                .apply_written(&handle, &categories, &adds, &removes, written)
+                .apply_written(&handle, &categories, &adds, &removes, before, &written)
                 .await;
             Ok(written)
         });
@@ -612,24 +668,71 @@ impl Engine {
     }
 
     /// Bring `handle`'s copy to at least `written`'s version: the write
-    /// itself when the copy is at the version before it, otherwise by
-    /// syncing (other instances' writes came in between, or this was a write
-    /// run again that changed nothing).
+    /// itself when the copy is of the written list at the version before it,
+    /// otherwise by syncing (other instances' writes came in between, or
+    /// this was a write run again that changed nothing). `before`: the
+    /// copy's version before the write. A write to another list (epoch), or
+    /// at a version not after `before`, shows the list diverged from the
+    /// copy. Whatever doesn't bring the copy up counts as a failed sync.
     async fn apply_written(
         &self,
         handle: &ListHandle,
         categories: &BTreeSet<u32>,
         adds: &[BlockedHash],
         removes: &[String],
-        written: ListVersion,
+        before: Option<u64>,
+        written: &ListVersion,
     ) {
         let _sync = handle.sync.lock().await;
+        match self
+            .apply_written_locked(handle, categories, adds, removes, before, written)
+            .await
+        {
+            // Brought up without reading the database: that says nothing of
+            // whether polls succeed, so it leaves a failing list failing.
+            Ok(false) => {}
+            result => self.note_sync(handle, result.map(|_| ())),
+        }
+    }
+
+    /// [`Engine::apply_written`], under `handle.sync`; `true` when it synced.
+    async fn apply_written_locked(
+        &self,
+        handle: &ListHandle,
+        categories: &BTreeSet<u32>,
+        adds: &[BlockedHash],
+        removes: &[String],
+        before: Option<u64>,
+        written: &ListVersion,
+    ) -> Result<bool, EngineError> {
+        if let Some(e) = handle.divergence() {
+            return Err(e);
+        }
+        let name = handle.name.as_str();
         let copy = handle.copy();
+        if let Some(copy) = &copy
+            && written.epoch != copy.epoch()
+        {
+            return Err(handle.diverge(another_list(name)));
+        }
+        // Versions only grow: a write that changed something made one after
+        // every version committed before it, the copy's included; one that
+        // changed nothing reads the current one.
+        if let Some(before) = before
+            && written.version < before + u64::from(written.changed > 0)
+        {
+            return Err(handle.diverge(format!(
+                "a write to blocklist '{name}' got version {} in the database, not after the \
+                 {before} loaded (a restored database?); restart to load it",
+                written.version
+            )));
+        }
         if copy
             .as_ref()
             .is_some_and(|c| c.version() >= written.version)
         {
-            return;
+            // A sync since the write read it.
+            return Ok(false);
         }
         if let Some(copy) =
             copy.filter(|c| written.changed > 0 && c.version() + 1 == written.version)
@@ -641,13 +744,12 @@ impl Engine {
                 .collect();
             if let Some(changes) = changes {
                 handle.publish(with_changes(&copy, written.version, changes));
-                return;
+                return Ok(false);
             }
         }
-        let synced = self
-            .sync_list(self.inner.storage.as_ref(), handle, categories)
-            .await;
-        self.note_sync(handle, synced);
+        self.sync_list(self.inner.storage.as_ref(), handle, categories)
+            .await
+            .map(|()| true)
     }
 
     /// Refuse adds that would take `handle`'s list past

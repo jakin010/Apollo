@@ -85,8 +85,9 @@ pub struct TaskCounts {
 }
 
 impl Engine {
-    /// Collect the engine's current state. The database counts wait at most
-    /// `[database].timeout`, and never more than 5 s.
+    /// Collect the engine's current state. The database counts, and the
+    /// blocklists' versions beside them, wait at most `[database].timeout`,
+    /// and never more than 5 s.
     pub async fn status(&self) -> EngineStatus {
         self.status_within(self.status_limit()).await
     }
@@ -105,7 +106,7 @@ impl Engine {
         let live = self.live();
         let (slots_total, slots_busy, slots_waiting) = inner.gate.snapshot();
 
-        let read = async {
+        let counts = async {
             let mut tasks = TaskCounts::default();
             for (state, n) in inner.storage.count_tasks_by_state().await? {
                 match state {
@@ -120,28 +121,34 @@ impl Engine {
                 Some(_) => Some(inner.storage.items_pending_webhook().await?.len()),
                 None => None,
             };
-            // Best effort: a list it can't read doesn't cost the counts.
-            let lists =
-                crate::blocklist::stored_versions(inner.storage.as_ref(), &live.config).await;
-            Ok::<_, EngineError>((
-                StoredCounts {
-                    tasks,
-                    webhooks_pending,
-                },
-                lists,
-            ))
+            Ok::<_, EngineError>(StoredCounts {
+                tasks,
+                webhooks_pending,
+            })
         };
-        let (stored, stored_lists) = match tokio::time::timeout(limit, read).await {
-            Ok(Ok((counts, lists))) => (Some(counts), lists),
+        // Best effort, and read alongside the counts under a limit of its
+        // own: a list it can't read, or can't read in time, doesn't cost
+        // the counts.
+        let lists = crate::blocklist::stored_versions(inner.storage.as_ref(), &live.config);
+        let (counts, lists) = tokio::join!(
+            tokio::time::timeout(limit, counts),
+            tokio::time::timeout(limit, lists)
+        );
+        let stored = match counts {
+            Ok(Ok(counts)) => Some(counts),
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "status: the database counts failed");
-                (None, Default::default())
+                None
             }
             Err(_) => {
                 tracing::debug!(after = ?limit, "status: the database counts timed out");
-                (None, Default::default())
+                None
             }
         };
+        let stored_lists = lists.unwrap_or_else(|_| {
+            tracing::debug!(after = ?limit, "status: the blocklist versions timed out");
+            Default::default()
+        });
 
         let admitted = inner
             .admitted
