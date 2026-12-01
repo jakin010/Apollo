@@ -56,6 +56,8 @@ mod worker;
 #[cfg(test)]
 mod multi_instance_tests;
 #[cfg(any(test, feature = "test-util"))]
+// Test helpers: a failed unwrap is a failed test.
+#[allow(clippy::unwrap_used)]
 pub mod testing;
 #[cfg(test)]
 mod tests;
@@ -219,7 +221,7 @@ impl Drop for Reservation {
             .inner
             .admitted
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for label in &self.models {
             if let Some(n) = admitted.get_mut(label) {
                 *n = n.saturating_sub(1);
@@ -350,7 +352,7 @@ impl Engine {
     pub(crate) fn live(&self) -> Arc<Live> {
         match &self.pinned {
             Some(live) => Arc::clone(live),
-            None => Arc::clone(&self.inner.live.read().unwrap()),
+            None => Arc::clone(&self.inner.live.read().expect("live lock poisoned")),
         }
     }
 
@@ -371,7 +373,7 @@ impl Engine {
             self.inner
                 .live
                 .read()
-                .unwrap()
+                .expect("live lock poisoned")
                 .registry
                 .preloads_attempted()
         })
@@ -601,7 +603,7 @@ impl Engine {
             .inner
             .admitted
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         check_models(&live, &admitted, models)?;
         let max_pending = live.max_pending;
         let prev = self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -626,7 +628,7 @@ impl Engine {
             .inner
             .admitted
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for label in models {
             *admitted.entry(label.clone()).or_default() += 1;
         }
@@ -661,7 +663,7 @@ impl Engine {
             .inner
             .idempotency
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Forget keys nobody holds any more, so this stays as small as the
         // number of keyed submissions in progress.
         locks.retain(|_, lock| lock.strong_count() > 0);
@@ -709,7 +711,7 @@ impl Engine {
                 .inner
                 .admitted
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             check_models(&live, &admitted, &models)?;
         }
         let max_pending = live.max_pending;
@@ -862,7 +864,7 @@ impl Engine {
                 .inner
                 .runs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&id)
                 .cloned();
             if let Some(run) = run {

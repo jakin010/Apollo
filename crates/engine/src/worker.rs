@@ -209,7 +209,7 @@ pub(crate) fn spawn_worker(spec: WorkerSpec, loader: Loader) -> ModelHandle {
     let worker_stats = Arc::clone(&stats);
     std::thread::Builder::new()
         .name(format!("apollo-model-{}", spec.name))
-        .spawn(move || Worker::new(spec, loader, worker_stats).run(rx))
+        .spawn(move || Worker::new(spec, loader, worker_stats).run(&rx))
         .expect("failed to spawn model worker thread");
     ModelHandle { tx, stats }
 }
@@ -237,7 +237,7 @@ impl Worker {
         self.model.take().is_some()
     }
 
-    fn run(mut self, rx: Receiver<Job>) {
+    fn run(mut self, rx: &Receiver<Job>) {
         if self.spec.keep_in_memory {
             if let Err(e) = self.ensure_loaded() {
                 tracing::warn!(model = %self.spec.name, error = %e, "preload failed; will retry on first use");
@@ -251,7 +251,7 @@ impl Worker {
                     let _ = reply.send(self.ensure_loaded());
                 }
                 Ok(Job::Run { input, reply }) => match self.ensure_loaded() {
-                    Ok(_) => self.run_batch(input, reply, &rx),
+                    Ok(_) => self.run_batch(input, reply, rx),
                     Err(e) => {
                         let _ = reply.send(Err(e));
                     }
@@ -284,7 +284,7 @@ impl Worker {
                 match catch_unwind(AssertUnwindSafe(|| m.warm_up())) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        tracing::warn!(model = %self.spec.name, error = %e, "warm-up inference failed")
+                        tracing::warn!(model = %self.spec.name, error = %e, "warm-up inference failed");
                     }
                     Err(panic) => {
                         return Err(EngineError::ModelUnavailable(format!(
@@ -378,7 +378,8 @@ impl Worker {
                 if images.is_empty() {
                     return;
                 }
-                let views: Vec<&DecodedImage> = images.iter().map(|img| img.as_ref()).collect();
+                let views: Vec<&DecodedImage> =
+                    images.iter().map(std::convert::AsRef::as_ref).collect();
                 self.timed(views.len(), || classified(m.classify(&views)))
             }
             LoadedModel::ImageToText(m) => {
@@ -386,7 +387,8 @@ impl Worker {
                 if images.is_empty() {
                     return;
                 }
-                let views: Vec<&DecodedImage> = images.iter().map(|img| img.as_ref()).collect();
+                let views: Vec<&DecodedImage> =
+                    images.iter().map(std::convert::AsRef::as_ref).collect();
                 self.timed(views.len(), || {
                     m.read(&views)
                         .map(|texts| texts.into_iter().map(Output::Text).collect())
@@ -406,7 +408,7 @@ impl Worker {
                 if texts.is_empty() {
                     return;
                 }
-                let views: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
+                let views: Vec<&str> = texts.iter().map(std::convert::AsRef::as_ref).collect();
                 self.timed(views.len(), || classified(m.classify(&views)))
             }
         };
@@ -535,7 +537,7 @@ pub(crate) async fn wait_preloads(preloaded: &tokio::sync::Notify, attempted: im
 fn panic_message(panic: &Box<dyn Any + Send>) -> String {
     panic
         .downcast_ref::<&str>()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".to_string())
 }

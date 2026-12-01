@@ -272,7 +272,7 @@ impl Inference for InferenceService {
             _ => None,
         };
         let query =
-            convert::task_query(request.into_inner(), scope).map_err(Status::invalid_argument)?;
+            convert::task_query(&request.into_inner(), scope).map_err(Status::invalid_argument)?;
         let page = self
             .engine
             .list_tasks(&query)
@@ -900,7 +900,7 @@ pub(crate) mod tests {
                 fallback_url: String::new(),
             })),
             run: Some(classify_request::Run::Models(ModelList {
-                names: models.iter().map(|m| m.to_string()).collect(),
+                names: models.iter().map(ToString::to_string).collect(),
             })),
             request_id: request_id.into(),
             ..Default::default()
@@ -908,7 +908,7 @@ pub(crate) mod tests {
     }
 
     fn uploads(engine: &Engine) -> usize {
-        std::fs::read_dir(engine.upload_dir()).map_or(0, |d| d.count())
+        std::fs::read_dir(engine.upload_dir()).map_or(0, Iterator::count)
     }
 
     #[tokio::test]
@@ -1132,7 +1132,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|_| panic!("{what} still waiting after 5 s"))
     }
 
-    fn unavailable(status: Status, what: &str) {
+    fn unavailable(status: &Status, what: &str) {
         assert_eq!(status.code(), tonic::Code::Unavailable, "{what}: {status}");
     }
 
@@ -1150,22 +1150,22 @@ pub(crate) mod tests {
             task_id: id(),
             ..Default::default()
         }));
-        unavailable(soon("GetTask", get).await.unwrap_err(), "GetTask");
+        unavailable(&soon("GetTask", get).await.unwrap_err(), "GetTask");
         let list = svc.list_tasks(Request::new(ListTasksRequest::default()));
-        unavailable(soon("ListTasks", list).await.unwrap_err(), "ListTasks");
+        unavailable(&soon("ListTasks", list).await.unwrap_err(), "ListTasks");
         let watch = svc.watch_task(Request::new(WatchTaskRequest {
             task_id: id(),
             ..Default::default()
         }));
         let watch = soon("WatchTask", watch).await;
-        unavailable(watch.err().expect("WatchTask fails"), "WatchTask");
+        unavailable(&watch.err().expect("WatchTask fails"), "WatchTask");
         let cancel = svc.cancel_task(Request::new(CancelTaskRequest { task_id: id() }));
-        unavailable(soon("CancelTask", cancel).await.unwrap_err(), "CancelTask");
+        unavailable(&soon("CancelTask", cancel).await.unwrap_err(), "CancelTask");
 
         // A Classify of inline content gets as far as storing its task, which
         // its store task does once the database answers. The upload stays.
         let classify = svc.classify(Request::new(classify_data(&["nsfw"], "")));
-        unavailable(soon("Classify", classify).await.unwrap_err(), "Classify");
+        unavailable(&soon("Classify", classify).await.unwrap_err(), "Classify");
         assert_eq!(uploads(&engine), 1, "the upload stays with its task");
 
         gate.open();
@@ -1204,10 +1204,10 @@ pub(crate) mod tests {
         };
 
         let first = svc.classify(Request::new(request()));
-        unavailable(soon("Classify", first).await.unwrap_err(), "Classify");
+        unavailable(&soon("Classify", first).await.unwrap_err(), "Classify");
         // A retry meanwhile waits for that store, and gives up too.
         let retry = svc.classify(Request::new(request()));
-        unavailable(soon("the retry", retry).await.unwrap_err(), "the retry");
+        unavailable(&soon("the retry", retry).await.unwrap_err(), "the retry");
         assert_eq!(storage.find_task_by_request(None, "r").await.unwrap(), None);
 
         // Once the database takes it, the task is stored and runs, and a retry

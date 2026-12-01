@@ -89,6 +89,7 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
     /// as the apollo server's `[webhook].secret`). Deliveries with a missing,
     /// invalid, or stale signature are rejected with `unauthenticated` before the
     /// handler runs.
+    #[must_use]
     pub fn secret(mut self, secret: impl Into<String>) -> Self {
         self.secret = Some(secret.into());
         self
@@ -96,6 +97,7 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
 
     /// How far a delivery's signed timestamp may be from this machine's clock
     /// (default 5 minutes). Older deliveries are treated as replays.
+    #[must_use]
     pub fn signature_tolerance(mut self, tolerance: Duration) -> Self {
         self.tolerance = tolerance;
         self

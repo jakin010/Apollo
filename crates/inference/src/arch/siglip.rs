@@ -452,7 +452,7 @@ impl EmbedCache {
                 "loaded siglip prompt embeddings from cache"
             ),
             None => {
-                tracing::warn!(path = %self.path.display(), "ignoring unreadable siglip prompt cache")
+                tracing::warn!(path = %self.path.display(), "ignoring unreadable siglip prompt cache");
             }
         }
         loaded

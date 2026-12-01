@@ -78,7 +78,7 @@ impl Blocklist for BlocklistService {
             .blocklist_add(&list, adds, &subject)
             .await
             .map_err(engine_to_status)?;
-        Ok(Response::new(convert::list_version_to_proto(written)))
+        Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn remove_hashes(
@@ -88,13 +88,13 @@ impl Blocklist for BlocklistService {
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(req.list).map_err(invalid)?;
-        let removes = convert::removals_from_proto(req.hashes).map_err(invalid)?;
+        let removes = convert::removals_from_proto(&req.hashes).map_err(invalid)?;
         let written = self
             .engine
             .blocklist_remove(&list, removes, &subject)
             .await
             .map_err(engine_to_status)?;
-        Ok(Response::new(convert::list_version_to_proto(written)))
+        Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn list_hashes(
@@ -531,13 +531,13 @@ mod tests {
             let c = client(subject).await.unwrap();
             match c.create_blocklist("known").await {
                 Err(apollo_client::ClientError::Status(s)) => {
-                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}")
+                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}");
                 }
                 other => panic!("{subject}: expected PERMISSION_DENIED, got {other:?}"),
             }
             match c.blocklist_version("known").await {
                 Err(apollo_client::ClientError::Status(s)) => {
-                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}")
+                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}");
                 }
                 other => panic!("{subject}: expected PERMISSION_DENIED, got {other:?}"),
             }
@@ -595,7 +595,7 @@ mod tests {
         let client = apollo_client::Client::connect(url).await.unwrap();
         match client.blocklist_version("known").await {
             Err(apollo_client::ClientError::Status(s)) => {
-                assert_eq!(s.code(), Code::PermissionDenied, "{s:?}")
+                assert_eq!(s.code(), Code::PermissionDenied, "{s:?}");
             }
             other => panic!("expected PERMISSION_DENIED, got {other:?}"),
         }

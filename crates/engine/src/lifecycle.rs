@@ -133,7 +133,11 @@ impl Lifecycle {
 
     /// When the current phase (or startup step) began.
     pub fn since(&self) -> Instant {
-        *self.0.since.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .0
+            .since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a stop without waiting was asked for.
@@ -280,7 +284,11 @@ impl Lifecycle {
     }
 
     fn restart_clock(&self) {
-        *self.0.since.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self
+            .0
+            .since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
     }
 }
 

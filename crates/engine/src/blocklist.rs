@@ -95,7 +95,7 @@ impl ListHandle {
     fn divergence(&self) -> Option<EngineError> {
         self.diverged
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .map(EngineError::Blocklist)
     }
@@ -103,7 +103,10 @@ impl ListHandle {
     /// Mark the list diverged from the copy, for `why` (kept if it already
     /// was), and the error for it. Logged when first seen.
     fn diverge(&self, why: String) -> EngineError {
-        let mut diverged = self.diverged.lock().unwrap_or_else(|e| e.into_inner());
+        let mut diverged = self
+            .diverged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if diverged.is_none() {
             tracing::error!(
                 list = %self.name,
@@ -117,13 +120,19 @@ impl ListHandle {
 
     /// The copy, if the list has loaded.
     pub(crate) fn copy(&self) -> Option<Arc<PdqHashIndex>> {
-        self.copy.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.copy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replace the copy with `index`, if it is newer (or the list hadn't
     /// loaded). Returns whether it did.
     fn publish(&self, index: PdqHashIndex) -> bool {
-        let mut copy = self.copy.write().unwrap_or_else(|e| e.into_inner());
+        let mut copy = self
+            .copy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if copy
             .as_ref()
             .is_some_and(|c| c.version() >= index.version())
@@ -244,7 +253,7 @@ impl Engine {
                 .blocklists
                 .0
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(name.to_string())
                 .or_insert_with(|| Arc::new(ListHandle::new(name))),
         )
@@ -350,7 +359,7 @@ impl Engine {
             .blocklists
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|name, _| lists.contains_key(name));
         for (name, categories) in &lists {
             let handle = self.list_handle(name);
@@ -509,7 +518,10 @@ impl Engine {
         entries.dedup_by_key(|e| e.hash);
         let index = PdqHashIndex::new(header.version, header.epoch, entries);
         // A copy loaded over a newer one (purged removals) replaces it too.
-        *handle.copy.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(index));
+        *handle
+            .copy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(index));
         Ok(())
     }
 
@@ -862,7 +874,7 @@ pub(crate) async fn stored_versions(
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::debug!(list = %name, error = %e, "status: reading a blocklist's version")
+                tracing::debug!(list = %name, error = %e, "status: reading a blocklist's version");
             }
         }
     }

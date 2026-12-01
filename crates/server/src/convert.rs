@@ -186,7 +186,7 @@ pub(crate) fn view_from_proto(view: i32) -> Result<View, String> {
 /// A `ListTasks` request as a storage query. `owner` is the scope: `None` for
 /// every task (admins, or authentication disabled), else the caller's own.
 pub(crate) fn task_query(
-    req: pb::ListTasksRequest, owner: Option<Option<String>>,
+    req: &pb::ListTasksRequest, owner: Option<Option<String>>,
 ) -> Result<TaskQuery, String> {
     let states = req
         .states
@@ -205,8 +205,8 @@ pub(crate) fn task_query(
     Ok(TaskQuery {
         owner,
         states,
-        created_after: req.created_after.map(|t| t.seconds),
-        created_before: req.created_before.map(|t| t.seconds),
+        created_after: req.created_after.as_ref().map(|t| t.seconds),
+        created_before: req.created_before.as_ref().map(|t| t.seconds),
         limit,
         after,
     })
@@ -276,7 +276,7 @@ pub(crate) fn hashes_from_proto(
 }
 
 /// A `RemoveHashes` request's hashes, as [`hashes_from_proto`] checks them.
-pub(crate) fn removals_from_proto(hashes: Vec<String>) -> Result<Vec<String>, String> {
+pub(crate) fn removals_from_proto(hashes: &[String]) -> Result<Vec<String>, String> {
     check_batch(hashes.len())?;
     let mut seen = std::collections::HashSet::with_capacity(hashes.len());
     hashes
@@ -360,7 +360,7 @@ pub(crate) fn list_info_to_proto(header: dom::ListHeader) -> pb::BlocklistInfo {
 }
 
 /// A write's outcome, as `AddHashes` and `RemoveHashes` return it.
-pub(crate) fn list_version_to_proto(written: ListVersion) -> pb::WriteHashesResponse {
+pub(crate) fn list_version_to_proto(written: &ListVersion) -> pb::WriteHashesResponse {
     pb::WriteHashesResponse {
         version: written.version,
         changed: written.changed,
@@ -807,7 +807,7 @@ mod tests {
             id: "6d1c-..".into(),
         };
         let query = task_query(
-            pb::ListTasksRequest {
+            &pb::ListTasksRequest {
                 page_token: page_token(&cursor),
                 page_size: 9999,
                 states: vec![pb::TaskState::Failed as i32],
@@ -824,7 +824,7 @@ mod tests {
             page_token: "nope".into(),
             ..Default::default()
         };
-        assert!(task_query(bad, None).is_err());
+        assert!(task_query(&bad, None).is_err());
     }
 
     fn scan() -> dom::ModelOutput {
@@ -1028,13 +1028,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            removals_from_proto(vec![lower.to_uppercase(), other.clone()]).unwrap(),
+            removals_from_proto(&[lower.to_uppercase(), other.clone()]).unwrap(),
             [lower.clone(), other.clone()]
         );
 
         let many = |n: usize| (0..n).map(|i| format!("{i:064x}")).collect::<Vec<_>>();
         assert_eq!(
-            removals_from_proto(many(MAX_HASH_BATCH)).unwrap().len(),
+            removals_from_proto(&many(MAX_HASH_BATCH)).unwrap().len(),
             MAX_HASH_BATCH
         );
         for (adds, needle) in [
@@ -1061,7 +1061,7 @@ mod tests {
             // Errors name a hash by its place, never by the hash.
             assert!(!err.contains(&other), "{err}");
         }
-        let err = removals_from_proto(vec![lower.clone(), lower.to_uppercase()]).unwrap_err();
+        let err = removals_from_proto(&[lower.clone(), lower.to_uppercase()]).unwrap_err();
         assert_eq!(err, "hashes[1] repeats an earlier hash");
         assert!(hashes_from_proto(vec![entry(&other, &"r".repeat(MAX_REFERENCE))]).is_ok());
 
@@ -1148,7 +1148,7 @@ mod tests {
         let states: Vec<pb::ModelState> = task_to_proto(t, View::Summary)
             .results
             .iter()
-            .map(|r| r.state())
+            .map(apollo_proto::ModelResult::state)
             .collect();
         assert_eq!(
             states,

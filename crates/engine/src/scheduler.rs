@@ -71,7 +71,13 @@ impl StillImage {
         if !shape.resize_ahead || (self.full.width == size && self.full.height == size) {
             return Ok(Arc::clone(&self.full));
         }
-        let cell = Arc::clone(self.resized.lock().unwrap().entry(size).or_default());
+        let cell = Arc::clone(
+            self.resized
+                .lock()
+                .expect("resized lock poisoned")
+                .entry(size)
+                .or_default(),
+        );
         let resized = cell
             .get_or_try_init(|| async {
                 let full = Arc::clone(&self.full);
@@ -255,7 +261,7 @@ impl Engine {
                 return;
             }
             Err(e) => {
-                tracing::error!(task = %task_id, item = idx, error = %e, "set item processing")
+                tracing::error!(task = %task_id, item = idx, error = %e, "set item processing");
             }
         }
         self.notify_item_change(&task_id, idx).await;
@@ -549,7 +555,7 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!(task = %task_id, model = %label, error = %e, "cache lookup failed")
+                    tracing::warn!(task = %task_id, model = %label, error = %e, "cache lookup failed");
                 }
             }
         }
@@ -927,7 +933,7 @@ impl Engine {
                 // Not the kind of output the model gives now (see
                 // `run_set_model`): run the item instead.
                 Ok(Some(output)) if self.gives(label, &output) => {
-                    resolved.push((label.clone(), output))
+                    resolved.push((label.clone(), output));
                 }
                 _ => return false,
             }
@@ -1514,7 +1520,7 @@ impl Engine {
             tokio::task::spawn_blocking(move || blake3_file(&p))
                 .await
                 .ok()
-                .and_then(|r| r.ok())
+                .and_then(std::result::Result::ok)
         };
         let keyframes = (&mut keyframes.0).await.ok().and_then(Result::ok);
         let share = Arc::new(

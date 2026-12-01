@@ -8,6 +8,9 @@
 //! `apollo_test` namespace and removes that database afterwards, so it never
 //! touches existing data.
 
+// Test-only crate: a failed unwrap is a failed test.
+#![allow(clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1418,7 +1421,7 @@ async fn exercise_auth(store: &dyn Storage) {
         store.add_revocation(&subject).await.unwrap();
     }
     let mut listed = store.revocations().await.unwrap();
-    listed.sort_by_key(|r| r.to_string());
+    listed.sort_by_key(std::string::ToString::to_string);
     assert_eq!(listed, [id.clone(), subject.clone()]);
     // An id and a subject with the same value are two entries.
     store

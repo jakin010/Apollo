@@ -252,10 +252,10 @@ impl Engine {
         {
             Ok(true) => {}
             Ok(false) => {
-                tracing::debug!(task = %task_id, item = item_index, "webhook already marked, or another instance had taken its delivery over")
+                tracing::debug!(task = %task_id, item = item_index, "webhook already marked, or another instance had taken its delivery over");
             }
             Err(e) => {
-                tracing::warn!(task = %task_id, item = item_index, error = %e, "could not mark a webhook delivered")
+                tracing::warn!(task = %task_id, item = item_index, error = %e, "could not mark a webhook delivered");
             }
         }
     }
@@ -285,7 +285,7 @@ impl Engine {
                 self.inner
                     .deliveries
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .len(),
             )
         } else {
@@ -359,7 +359,7 @@ impl Engine {
             .inner
             .deliveries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|((task_id, item_index), lost)| {
                 let item = PendingWebhook {
@@ -441,7 +441,10 @@ impl Delivering {
     fn start(inner: &Arc<Inner>, task_id: &str, item_index: usize) -> Option<Self> {
         let key = (task_id.to_string(), item_index);
         let lost = Arc::new(AtomicBool::new(false));
-        let mut deliveries = inner.deliveries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deliveries = inner
+            .deliveries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Already being delivered here (a claim taken meanwhile waits for its
         // claim to lapse, a delay rather than a second send).
         if deliveries.contains_key(&key) {
@@ -467,7 +470,7 @@ impl Drop for Delivering {
             .inner
             .deliveries
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if deliveries
             .get(&self.key)
             .is_some_and(|lost| Arc::ptr_eq(lost, &self.lost))

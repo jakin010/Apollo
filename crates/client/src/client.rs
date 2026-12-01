@@ -446,6 +446,7 @@ impl ClientBuilder {
     /// Also trust this PEM CA certificate for an `https://` endpoint (e.g. a
     /// private CA or a self-signed server certificate). The system and webpki
     /// roots stay trusted.
+    #[must_use]
     pub fn ca_certificate(mut self, pem: impl Into<Vec<u8>>) -> Self {
         self.ca_pem = Some(pem.into());
         self
@@ -453,6 +454,7 @@ impl ClientBuilder {
 
     /// Present this PEM certificate + private key to the server (mutual TLS, for
     /// servers configured with `[tls].client_ca_file`).
+    #[must_use]
     pub fn client_identity(
         mut self, cert_pem: impl Into<Vec<u8>>, key_pem: impl Into<Vec<u8>>,
     ) -> Self {
@@ -463,12 +465,14 @@ impl ClientBuilder {
     /// Verify the server certificate against this name instead of the
     /// endpoint's host (e.g. connecting by IP to a certificate issued for a
     /// hostname).
+    #[must_use]
     pub fn tls_domain_name(mut self, name: impl Into<String>) -> Self {
         self.tls_domain = Some(name.into());
         self
     }
 
     /// Connect on first use (and reconnect automatically) instead of eagerly.
+    #[must_use]
     pub fn lazy(mut self, lazy: bool) -> Self {
         self.lazy = lazy;
         self
@@ -476,6 +480,7 @@ impl ClientBuilder {
 
     /// Authenticate with a pre-minted token (from `apollo token`), sent on every
     /// request. Takes precedence over [`secret_key`](Self::secret_key).
+    #[must_use]
     pub fn token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
@@ -485,12 +490,14 @@ impl ClientBuilder {
     /// (`k4.secret.…`) on every request. Prefer [`token`](Self::token) where
     /// possible: whoever holds the secret key can mint tokens for any subject.
     /// Without a token or key, requests are sent unauthenticated.
+    #[must_use]
     pub fn secret_key(mut self, paserk: impl Into<String>) -> Self {
         self.secret_key = Some(paserk.into());
         self
     }
 
     /// Subject (`sub`) claim placed in minted tokens. Defaults to `apollo-client`.
+    #[must_use]
     pub fn subject(mut self, subject: impl Into<String>) -> Self {
         self.subject = subject.into();
         self
@@ -498,6 +505,7 @@ impl ClientBuilder {
 
     /// Expiry for minted tokens (default 5 minutes). A fresh token is signed per
     /// request, so short TTLs are cheap and safe.
+    #[must_use]
     pub fn token_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = Some(ttl);
         self
@@ -505,6 +513,7 @@ impl ClientBuilder {
 
     /// Mint tokens without an expiry. Not recommended: a leaked non-expiring
     /// token stays valid until the server's keypair is rotated.
+    #[must_use]
     pub fn non_expiring_tokens(mut self) -> Self {
         self.ttl = None;
         self

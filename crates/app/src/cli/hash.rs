@@ -16,7 +16,7 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 
 #[derive(Args)]
-pub struct HashArgs {
+pub(super) struct HashArgs {
     /// Images, or directories to hash every image in (recursively).
     #[arg(required = true)]
     paths: Vec<PathBuf>,
@@ -37,7 +37,7 @@ pub struct HashArgs {
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
 
-pub fn run(args: HashArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: &HashArgs) -> anyhow::Result<()> {
     let mut files = Vec::new();
     for path in &args.paths {
         if path.is_dir() {

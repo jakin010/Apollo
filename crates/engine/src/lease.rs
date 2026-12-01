@@ -62,12 +62,18 @@ impl RunCtl {
     }
 
     pub(crate) fn confirmed(&self) -> Instant {
-        *self.confirmed.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .confirmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A renewal sent at `sent` held the claim.
     pub(crate) fn confirm(&self, sent: Instant) {
-        let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut confirmed = self
+            .confirmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *confirmed = (*confirmed).max(sent);
     }
 
@@ -87,7 +93,11 @@ pub(crate) struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let mut runs = self.inner.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = self
+            .inner
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if runs
             .get(&self.ctl.task_id)
             .is_some_and(|c| Arc::ptr_eq(c, &self.ctl))
@@ -167,7 +177,11 @@ impl Engine {
         let old = {
             // Checked under the lock the shutdown's snapshot takes: a run is
             // either in that snapshot, or refused.
-            let mut runs = self.inner.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut runs = self
+                .inner
+                .runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.inner.closing.load(Ordering::SeqCst) {
                 return None;
             }
@@ -206,7 +220,7 @@ impl Engine {
         self.inner
             .runs
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .cloned()
             .collect()
@@ -305,7 +319,7 @@ impl Engine {
             .inner
             .unreleased
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         tokio::join!(self.renew_live(&live), self.release_unreleased(pending));
     }
@@ -369,7 +383,7 @@ impl Engine {
         self.inner
             .unreleased
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(run.held());
     }
 
@@ -387,7 +401,7 @@ impl Engine {
             self.inner
                 .unreleased
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(run.held());
         }
     }
@@ -406,7 +420,7 @@ impl Engine {
                 self.inner
                     .unreleased
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retain(|h| !held.contains(h));
                 tracing::info!(
                     tasks = n,
@@ -435,7 +449,7 @@ impl Engine {
             .inner
             .connected_since
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (ok, *since) {
             (true, None) => *since = Some(Instant::now()),
             (false, _) => *since = None,
@@ -457,7 +471,7 @@ impl Engine {
         self.inner
             .connected_since
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some_and(|t| t.elapsed() >= self.inner.lease_ttl)
     }
 
@@ -763,7 +777,7 @@ impl Engine {
             self.inner
                 .unreleased
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Held {
                     task_id: task.id.clone(),
                     token,
@@ -922,7 +936,7 @@ impl Engine {
                 .inner
                 .unreleased
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         match self.inner.storage.release_claims(&held).await {
             Ok(n) if n > 0 => tracing::info!(tasks = n, "handed unfinished tasks back"),

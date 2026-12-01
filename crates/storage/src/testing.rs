@@ -127,7 +127,7 @@ impl SurrealScratch {
             .bind(("tid", task_id.to_string()))
             .bind(("ago", ago))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("expiring a lease");
     }
 
@@ -180,7 +180,7 @@ impl SurrealScratch {
             .bind(("idx", item as i64))
             .bind(("ago", ago))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("expiring a delivery claim");
     }
 
@@ -193,7 +193,7 @@ impl SurrealScratch {
             .bind(("version", version as i64))
             .bind(("epoch", epoch.to_string()))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("editing a blocklist's record");
     }
 
@@ -205,7 +205,7 @@ impl SurrealScratch {
                 self.config.database
             ))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("removing the test database");
     }
 }

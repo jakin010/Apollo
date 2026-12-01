@@ -283,7 +283,7 @@ impl Instance {
     async fn cancel(&self, id: &str) {
         let id = id.to_string();
         self.on(move |e| async move { e.cancel(&id).await.unwrap() })
-            .await
+            .await;
     }
 
     /// Items this instance has accepted or resumed and not finished.
@@ -456,7 +456,9 @@ struct Log {
 
 impl Log {
     fn lock(&self) -> MutexGuard<'_, Vec<(&'static str, Call)>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn push(&self, who: &'static str, call: Call) {
@@ -1066,7 +1068,7 @@ impl Origin {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (tx, counter) = (tx.clone(), counter.clone());
-                std::thread::spawn(move || serve(stream, &tx, &counter));
+                std::thread::spawn(move || serve(&stream, &tx, &counter));
             }
         });
         Origin {
@@ -1119,9 +1121,9 @@ impl Origin {
 }
 
 fn serve(
-    stream: TcpStream, arrivals: &tokio::sync::mpsc::UnboundedSender<Arrival>, hits: &AtomicUsize,
+    stream: &TcpStream, arrivals: &tokio::sync::mpsc::UnboundedSender<Arrival>, hits: &AtomicUsize,
 ) {
-    let mut reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(stream);
     // The request head; the body (none for a GET) is ignored.
     let mut line = String::new();
     let mut path = None;
@@ -1153,7 +1155,7 @@ fn serve(
     let body = match reply {
         Reply::Garbage => b"not an image".to_vec(),
     };
-    let mut stream = &stream;
+    let mut stream = stream;
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\

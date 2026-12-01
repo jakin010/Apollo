@@ -4,9 +4,9 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 
 #[derive(Args)]
-pub struct StopArgs {}
+pub(super) struct StopArgs {}
 
-pub fn run(_args: StopArgs) -> anyhow::Result<()> {
+pub(super) fn run(_args: StopArgs) -> anyhow::Result<()> {
     let pid = crate::daemon::PidFile::read()
         .context("reading PID file")?
         .ok_or_else(|| {

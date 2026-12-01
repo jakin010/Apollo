@@ -21,6 +21,8 @@ pub mod lease;
 pub mod resume;
 pub mod retention;
 #[cfg(feature = "test-util")]
+// Test helpers: a failed unwrap is a failed test.
+#[allow(clippy::unwrap_used)]
 pub mod testing;
 
 pub use backends::{SqliteStorage, SurrealStorage};

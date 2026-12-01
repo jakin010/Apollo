@@ -107,6 +107,7 @@ impl VideoShare {
     /// [`ffmpeg::keyframe_packet_times`], e.g. while the video was probed —
     /// instead of reading them when frames are first extracted. `None` (they
     /// could not be read): extraction runs are grouped by distance alone.
+    #[must_use]
     pub fn with_keyframe_packets(self, times: Option<Vec<f64>>) -> Self {
         let relative = times
             .map(|times| times.iter().map(|t| t - self.info.start_time).collect())
@@ -156,7 +157,10 @@ impl VideoShare {
     /// detected once per threshold.
     pub async fn scene_cuts(&self, threshold: f64) -> Result<Vec<(f64, f32)>, MediaError> {
         let cell = {
-            let mut scenes = self.scenes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut scenes = self
+                .scenes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             Arc::clone(scenes.entry(threshold.to_bits()).or_default())
         };
         self.probe_once(&cell, || ffmpeg::scene_cuts(&self.path, threshold))
@@ -169,7 +173,10 @@ impl VideoShare {
         match step.method {
             SamplingKind::Iframes => self.keyframes.initialized(),
             SamplingKind::Scene => step.threshold.is_none_or(|t| {
-                let scenes = self.scenes.lock().unwrap_or_else(|e| e.into_inner());
+                let scenes = self
+                    .scenes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 scenes
                     .get(&t.to_bits())
                     .is_some_and(|cell| cell.initialized())
@@ -240,7 +247,10 @@ impl VideoShare {
         let mut mine: Vec<(usize, OwnedMutexGuard<Option<Arc<DecodedImage>>>)> = Vec::new();
         let mut theirs: Vec<(usize, FrameSlot)> = Vec::new();
         {
-            let mut store = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = self
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (i, r) in requests.iter().enumerate() {
                 let key = frame_key(r.timestamp, size);
                 if let Some(slot) = store.slots.get(&key) {
@@ -312,7 +322,10 @@ impl VideoShare {
         }
         slots.clear();
 
-        let mut store = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (key, bytes) in decoded {
             store.kept.push_back((key, bytes));
             store.kept_bytes += bytes;

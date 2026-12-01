@@ -164,7 +164,11 @@ impl Guard {
     /// Count `peer`'s refusal, and log it if the log has room.
     fn refuse(&self, peer: IpAddr) {
         (self.count)(self.listener);
-        let line = self.log.lock().unwrap().refused(peer, Instant::now());
+        let line = self
+            .log
+            .lock()
+            .expect("refusal log lock poisoned")
+            .refused(peer, Instant::now());
         if let Some(line) = line {
             tracing::warn!("{line}");
         }
@@ -181,7 +185,7 @@ fn spawn_summaries(log: Weak<Mutex<RefusalLog>>) {
             let Some(log) = log.upgrade() else {
                 return;
             };
-            let summary = log.lock().unwrap().summary();
+            let summary = log.lock().expect("refusal log lock poisoned").summary();
             if let Some(summary) = summary {
                 tracing::warn!("{summary}");
             }
@@ -417,7 +421,10 @@ mod tests {
     use crate::health::tests::{ask, closed};
 
     fn list(entries: &[&str]) -> Option<Arc<Allowlist>> {
-        let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+        let entries: Vec<String> = entries
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         Some(Arc::new(Allowlist::parse(&entries).unwrap()))
     }
 

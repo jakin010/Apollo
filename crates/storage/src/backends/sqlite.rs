@@ -6,6 +6,7 @@
 //! per-model progress and are overlaid onto a queued baseline when reconstructing
 //! a task, so a model that hasn't started yet still reads back as `Queued`.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -576,7 +577,8 @@ impl Storage for SqliteStorage {
         }
         if !query.states.is_empty() {
             let marks = vec!["?"; query.states.len()].join(", ");
-            sql.push_str(&format!(" AND state IN ({marks})"));
+            // Writing to a String cannot fail.
+            let _ = write!(sql, " AND state IN ({marks})");
             binds.extend(
                 query
                     .states
@@ -600,10 +602,11 @@ impl Storage for SqliteStorage {
         }
         let limit = query.limit.max(1);
         // One extra row tells whether another page follows.
-        sql.push_str(&format!(
+        let _ = write!(
+            sql,
             " ORDER BY created_at DESC, id DESC LIMIT {}",
             limit + 1
-        ));
+        );
 
         // Assembled from fixed fragments and `?` placeholders only; every value
         // is bound.
@@ -907,7 +910,7 @@ impl Storage for SqliteStorage {
             binds.push(Bind::Int(c.created_at));
             binds.push(Bind::Text(Some(c.id.clone())));
         }
-        sql.push_str(&format!(" ORDER BY created_at, id LIMIT {}", limit.max(1)));
+        let _ = write!(sql, " ORDER BY created_at, id LIMIT {}", limit.max(1));
         // Assembled from fixed fragments and `?` placeholders only.
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for b in binds {

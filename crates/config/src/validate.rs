@@ -309,7 +309,12 @@ impl Config {
             }
         }
 
-        if self.auth.blocklist_subjects.iter().any(|s| s.is_empty()) {
+        if self
+            .auth
+            .blocklist_subjects
+            .iter()
+            .any(std::string::String::is_empty)
+        {
             errs.push(
                 "auth.blocklist_subjects: a subject can't be empty (tokens always have one)".into(),
             );
@@ -369,7 +374,9 @@ impl Config {
 
         match self.database.backend {
             Backend::Postgres if self.database.postgres.is_none() => {
-                errs.push("database.backend = 'postgres' but [database.postgres] is missing".into())
+                errs.push(
+                    "database.backend = 'postgres' but [database.postgres] is missing".into(),
+                );
             }
             Backend::Surrealdb if self.database.surrealdb.is_none() => errs
                 .push("database.backend = 'surrealdb' but [database.surrealdb] is missing".into()),

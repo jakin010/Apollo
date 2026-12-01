@@ -1008,7 +1008,12 @@ const LIMITED: &str = r#"
 #[tokio::test]
 async fn a_model_limit_refuses_only_that_models_work() {
     let f = fixture_with(LIMITED).await;
-    let labels = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let labels = |names: &[&str]| {
+        names
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+    };
     let reason = |r: Result<crate::Reservation, EngineError>| match r {
         Err(EngineError::Overloaded { reason, .. }) => Some(reason),
         Err(e) => panic!("unexpected error {e}"),

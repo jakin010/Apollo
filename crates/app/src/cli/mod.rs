@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 /// Apollo — a gRPC service that runs ML classification models over images and video.
 #[derive(Parser)]
 #[command(name = "apollo", version, about, long_about = None)]
-pub struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Command,
 }
@@ -56,20 +56,20 @@ enum Command {
 }
 
 impl Cli {
-    pub fn run(self) -> anyhow::Result<()> {
+    pub(crate) fn run(self) -> anyhow::Result<()> {
         match self.command {
-            Command::Start(args) => start::run(args),
+            Command::Start(args) => start::run(&args),
             Command::Stop(args) => stop::run(args),
-            Command::Status(args) => status::run(args),
-            Command::Reload(args) => reload::run(args),
-            Command::Drain(args) => drain::run(args),
+            Command::Status(args) => status::run(&args),
+            Command::Reload(args) => reload::run(&args),
+            Command::Drain(args) => drain::run(&args),
             Command::Config(cmd) => config::run(cmd),
             Command::Calibrate(args) => calibrate::run(args),
-            Command::Hash(args) => hash::run(args),
+            Command::Hash(args) => hash::run(&args),
             Command::Keygen(args) => keys::run_keygen(args),
-            Command::Token(args) => keys::run_token(args),
+            Command::Token(args) => keys::run_token(&args),
             Command::Revoke(args) => keys::run_revoke(args),
-            Command::PublishKey(args) => keys::run_publish_key(args),
+            Command::PublishKey(args) => keys::run_publish_key(&args),
         }
     }
 }

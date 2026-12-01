@@ -103,7 +103,7 @@ impl Engine {
             ));
         }
         let _serialized = self.inner.reloading.lock().await;
-        let current = Arc::clone(&self.inner.live.read().unwrap());
+        let current = Arc::clone(&self.inner.live.read().expect("live lock poisoned"));
         let (config, restart_required) = keep_restart_only(&current.config, config);
 
         self.inner
@@ -121,7 +121,7 @@ impl Engine {
         let generation = current.generation + 1;
         let mut live = Live::new(Arc::new(config), registry, webhook, generation);
         live.restart_required = restart_required.clone();
-        *self.inner.live.write().unwrap() = Arc::new(live);
+        *self.inner.live.write().expect("live lock poisoned") = Arc::new(live);
         // A pinned model still loading may be gone, or no longer pinned: the
         // readiness wait looks again.
         self.inner.preloaded.notify_waiters();

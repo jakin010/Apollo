@@ -64,7 +64,7 @@ impl Allowlist {
                 reach.describe()
             ));
         }
-        let link_local = IpNet::V6("fe80::/10".parse().unwrap());
+        let link_local = IpNet::V6("fe80::/10".parse().expect("literal CIDR parses"));
         let mut warnings: Vec<String> = dead
             .iter()
             .map(|net| {
@@ -169,8 +169,10 @@ impl Reach {
         let all_v4 = IpNet::V4(Default::default());
         let all_v6 = IpNet::V6(Default::default());
         match self {
-            Reach::V4Loopback => vec![IpNet::V4("127.0.0.0/8".parse().unwrap())],
-            Reach::V6Loopback => vec![IpNet::V6("::1/128".parse().unwrap())],
+            Reach::V4Loopback => vec![IpNet::V4(
+                "127.0.0.0/8".parse().expect("literal CIDR parses"),
+            )],
+            Reach::V6Loopback => vec![IpNet::V6("::1/128".parse().expect("literal CIDR parses"))],
             Reach::V4 => vec![all_v4],
             Reach::V6 => vec![all_v6],
             Reach::Both => vec![all_v4, all_v6],
@@ -250,8 +252,8 @@ fn parse_entry(entry: &str) -> Result<IpNet, String> {
         ));
     }
     let multicast = [
-        IpNet::V4("224.0.0.0/4".parse().unwrap()),
-        IpNet::V6("ff00::/8".parse().unwrap()),
+        IpNet::V4("224.0.0.0/4".parse().expect("literal CIDR parses")),
+        IpNet::V6("ff00::/8".parse().expect("literal CIDR parses")),
     ];
     if multicast.iter().any(|m| m.contains(&net)) {
         return Err("multicast addresses never connect over TCP".into());
@@ -302,7 +304,10 @@ mod tests {
     use super::*;
 
     fn list(entries: &[&str]) -> Allowlist {
-        let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+        let entries: Vec<String> = entries
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         Allowlist::parse(&entries).unwrap()
     }
 

@@ -532,8 +532,13 @@ impl SurrealStorage {
     /// Define the shared auth tables only (for the CLI, which runs no full
     /// migration).
     pub async fn define_auth_tables(&self) -> Result<()> {
-        retry_conflicts(|| async { self.db.query(auth_schema!()).await.and_then(|r| r.check()) })
-            .await?;
+        retry_conflicts(|| async {
+            self.db
+                .query(auth_schema!())
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+        })
+        .await?;
         Ok(())
     }
 
@@ -656,7 +661,13 @@ impl Storage for SurrealStorage {
         // Instances starting together on a new database define the schema at
         // the same moment, and SurrealDB refuses some of them with a write
         // conflict: try again, a little later.
-        retry_conflicts(|| async { self.db.query(SCHEMA).await.and_then(|r| r.check()) }).await?;
+        retry_conflicts(|| async {
+            self.db
+                .query(SCHEMA)
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+        })
+        .await?;
         Ok(())
     }
 
@@ -708,7 +719,7 @@ impl Storage for SurrealStorage {
                 .bind(("ttl", lease.map_or(Duration::ZERO, |l| l.ttl)))
                 .bind(("pin", pin.map(str::to_string)))
                 .await
-                .and_then(|resp| resp.check());
+                .and_then(surrealdb::IndexedResults::check);
             let Err(e) = created else {
                 return Ok(());
             };
@@ -1618,7 +1629,7 @@ impl Storage for SurrealStorage {
                 .bind(("key", public_key.to_string()))
                 .bind(("node", node.to_string()))
                 .await
-                .and_then(|r| r.check());
+                .and_then(surrealdb::IndexedResults::check);
             let Err(e) = created else {
                 return Ok(SharedKey {
                     public_key: public_key.to_string(),
@@ -1650,7 +1661,7 @@ impl Storage for SurrealStorage {
                 .bind(("key", public_key.to_string()))
                 .bind(("node", node.to_string()))
                 .await
-                .and_then(|r| r.check())
+                .and_then(surrealdb::IndexedResults::check)
         })
         .await?;
         Ok(())
@@ -1667,7 +1678,7 @@ impl Storage for SurrealStorage {
                 .bind(("kind", revocation.kind().to_string()))
                 .bind(("value", revocation.value().to_string()))
                 .await
-                .and_then(|r| r.check())
+                .and_then(surrealdb::IndexedResults::check)
         })
         .await?;
         Ok(())
@@ -1715,7 +1726,7 @@ impl Storage for SurrealStorage {
                 )
                 .bind(("list", list.to_string()))
                 .await
-                .and_then(|r| r.check());
+                .and_then(surrealdb::IndexedResults::check);
             // Created now; or before, by another ("already exists", or a
             // failed commit when the two overlapped); or ours went through
             // and its answer was lost: look.

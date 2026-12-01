@@ -3,6 +3,8 @@
 //! output for the same bytes, so they may share cached results (across
 //! restarts, and across instances sharing a database).
 
+use std::fmt::Write as _;
+
 use sha2::{Digest, Sha256};
 
 use apollo_config::{ModelConfig, StrategyConfig};
@@ -138,7 +140,8 @@ fn numerics(architecture: Architecture, device: DeviceKind) -> Option<String> {
     }
     // Which matmuls the AVX-512 kernels take (the fork's switch).
     if avx512 && let Ok(factor) = std::env::var("GEMM_X86_V4_FACTOR") {
-        cpu.push_str(&format!("+v4-factor={}", factor.trim()));
+        // Writing to a String cannot fail.
+        let _ = write!(cpu, "+v4-factor={}", factor.trim());
     }
     Some(cpu)
 }

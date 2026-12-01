@@ -47,7 +47,9 @@ impl PriorityGate {
     /// The state, also after a panic elsewhere held the lock: its updates are
     /// single steps, so it's never left half-changed.
     fn state(&self) -> MutexGuard<'_, GateInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// `(total slots, slots in use, waiters)` right now.

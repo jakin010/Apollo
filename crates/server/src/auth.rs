@@ -157,10 +157,14 @@ impl Verifier {
     /// Put the file's and the database's revocations in force. Returns
     /// whether that changed what is.
     fn apply(&self) -> bool {
-        let file = self.from_file.lock().unwrap().clone();
-        let db = self.from_db.lock().unwrap().clone();
+        let file = self
+            .from_file
+            .lock()
+            .expect("from_file lock poisoned")
+            .clone();
+        let db = self.from_db.lock().expect("from_db lock poisoned").clone();
         let next = file.union(&db);
-        let mut current = self.revocations.write().unwrap();
+        let mut current = self.revocations.write().expect("revocations lock poisoned");
         if *current == next {
             return false;
         }
@@ -184,7 +188,7 @@ impl Verifier {
         };
         match tokio::time::timeout(limit, source.revocations()).await {
             Ok(Ok(list)) => {
-                *self.from_db.lock().unwrap() = Revocations::from_list(list);
+                *self.from_db.lock().expect("from_db lock poisoned") = Revocations::from_list(list);
                 if self.db_failing.swap(false, Ordering::SeqCst) {
                     tracing::info!("token revocations readable from the database again");
                 }
@@ -211,7 +215,10 @@ impl Verifier {
             return false;
         };
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let mut loaded = self.loaded_mtime.lock().unwrap();
+        let mut loaded = self
+            .loaded_mtime
+            .lock()
+            .expect("loaded_mtime lock poisoned");
         if mtime == *loaded && mtime.is_some() {
             return false;
         }
@@ -231,7 +238,7 @@ impl Verifier {
         };
         *loaded = mtime;
         drop(loaded);
-        *self.from_file.lock().unwrap() = next;
+        *self.from_file.lock().expect("from_file lock poisoned") = next;
         self.apply()
     }
 }
@@ -300,7 +307,7 @@ impl AuthInterceptor {
             return Ok(());
         };
         let list = source.revocations().await?;
-        *verifier.from_db.lock().unwrap() = Revocations::from_list(list);
+        *verifier.from_db.lock().expect("from_db lock poisoned") = Revocations::from_list(list);
         verifier.apply();
         Ok(())
     }
@@ -367,7 +374,7 @@ impl AuthInterceptor {
         if verifier
             .revocations
             .read()
-            .unwrap()
+            .expect("revocations lock poisoned")
             .revokes(subject, token_id)
         {
             return Err(Status::unauthenticated("token has been revoked"));
@@ -404,6 +411,7 @@ mod tests {
     use pasetors::claims::Claims;
     use pasetors::keys::{AsymmetricKeyPair, Generate};
     use pasetors::paserk::FormatAsPaserk;
+    use std::fmt::Write as _;
 
     struct Keys {
         public: String,
@@ -605,7 +613,8 @@ mod tests {
 
         // Revoking a subject covers its tokens with or without an id.
         let mut text = std::fs::read_to_string(&file).unwrap();
-        text.push_str(&format!("{}\n", Revocation::Subject("bob".into())));
+        // Writing to a String cannot fail.
+        let _ = writeln!(text, "{}", Revocation::Subject("bob".into()));
         std::fs::write(&file, text).unwrap();
         // Make sure the mtime differs even on coarse-grained filesystems.
         let later = SystemTime::now() + Duration::from_secs(5);

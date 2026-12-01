@@ -166,17 +166,21 @@ impl Engine {
                 continue;
             }
             // Only old plain files; one we can't date stays.
-            let old = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| {
-                let age = SystemTime::now().duration_since(m.modified().ok()?).ok()?;
-                Some(age >= UPLOAD_SWEEP_AGE)
-            });
+            let old = entry
+                .metadata()
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .and_then(|m| {
+                    let age = SystemTime::now().duration_since(m.modified().ok()?).ok()?;
+                    Some(age >= UPLOAD_SWEEP_AGE)
+                });
             if old != Some(true) {
                 continue;
             }
             match std::fs::remove_file(&path) {
                 Ok(()) => removed += 1,
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "upload sweep: remove failed")
+                    tracing::warn!(path = %path.display(), error = %e, "upload sweep: remove failed");
                 }
             }
         }
@@ -239,7 +243,7 @@ impl Engine {
             let tid = task_id.clone();
             let token = cancel.clone();
             handles.push(tokio::spawn(async move {
-                engine.run_item(tid, idx, item, token, reservation).await
+                engine.run_item(tid, idx, item, token, reservation).await;
             }));
         }
         for h in handles {

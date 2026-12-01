@@ -174,9 +174,9 @@ where
     let timeout = timeout();
     let deadline = async {
         if timeout.is_zero() {
-            std::future::pending().await
+            std::future::pending::<()>().await;
         } else {
-            tokio::time::sleep(timeout).await
+            tokio::time::sleep(timeout).await;
         }
     };
     tokio::select! {

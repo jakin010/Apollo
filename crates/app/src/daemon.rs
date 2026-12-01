@@ -13,7 +13,7 @@ use anyhow::{Context, anyhow};
 /// Deliberately not the shared system temp dir: there another local user could
 /// pre-create `apollo.pid` (making `apollo stop` signal a PID of their choosing)
 /// or plant an `apollo.log` symlink that the daemon would append to.
-pub fn state_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn state_dir() -> anyhow::Result<PathBuf> {
     let dir = dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .ok_or_else(|| anyhow!("cannot determine a per-user state directory (is $HOME set?)"))?
@@ -24,7 +24,7 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
 
 /// Create `dir` (and parents) if missing; a newly created directory is
 /// owner-only (`0700`) on Unix.
-pub fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -44,31 +44,31 @@ fn pid_path() -> anyhow::Result<PathBuf> {
 }
 
 /// Path the detached daemon logs to.
-pub fn log_path() -> anyhow::Result<PathBuf> {
+pub(crate) fn log_path() -> anyhow::Result<PathBuf> {
     Ok(state_dir()?.join("apollo.log"))
 }
 
 /// Writes this process's PID on creation and removes the file when dropped, so a
 /// clean shutdown leaves no stale PID file behind.
-pub struct PidFile {
+pub(crate) struct PidFile {
     path: PathBuf,
 }
 
 impl PidFile {
     /// Record the current process's PID.
-    pub fn create() -> anyhow::Result<Self> {
+    pub(crate) fn create() -> anyhow::Result<Self> {
         Self::create_at(pid_path()?)
     }
 
     /// [`PidFile::create`] at `path`.
-    pub fn create_at(path: PathBuf) -> anyhow::Result<Self> {
+    pub(crate) fn create_at(path: PathBuf) -> anyhow::Result<Self> {
         fs::write(&path, std::process::id().to_string())
             .with_context(|| format!("writing PID file {}", path.display()))?;
         Ok(Self { path })
     }
 
     /// Read the recorded PID, if a PID file exists.
-    pub fn read() -> anyhow::Result<Option<u32>> {
+    pub(crate) fn read() -> anyhow::Result<Option<u32>> {
         let path = pid_path()?;
         match fs::read_to_string(&path) {
             Ok(s) => Ok(s.trim().parse::<u32>().ok()),
@@ -86,8 +86,9 @@ impl Drop for PidFile {
 
 /// Whether a process with `pid` exists (signal 0 probes without signalling).
 #[cfg(unix)]
-pub fn is_alive(pid: u32) -> bool {
-    // Safe: kill() with signal 0 performs only the existence/permission check.
+pub(crate) fn is_alive(pid: u32) -> bool {
+    // SAFETY: kill() takes only integer arguments and touches no memory of
+    // ours; with signal 0 it performs only the existence/permission check.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -99,8 +100,9 @@ pub fn is_alive(_pid: u32) -> bool {
 
 /// Send a graceful-shutdown signal (SIGTERM) to `pid`.
 #[cfg(unix)]
-pub fn terminate(pid: u32) -> anyhow::Result<()> {
-    // Safe: kill() with a valid pid and signal has no memory-safety implications.
+pub(crate) fn terminate(pid: u32) -> anyhow::Result<()> {
+    // SAFETY: kill() takes only integer arguments and touches no memory of
+    // ours, so any pid and signal value is memory-safe.
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     if rc != 0 {
         return Err(anyhow!(
@@ -119,7 +121,7 @@ pub fn terminate(_pid: u32) -> anyhow::Result<()> {
 /// Ctrl-C and SIGTERM (Ctrl-C alone elsewhere than Unix). On Unix the
 /// listeners stay from [`shutdown_signals`] on, so a signal that comes
 /// between two [`Signals::recv`] calls is kept for the next.
-pub struct Signals {
+pub(crate) struct Signals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -128,7 +130,7 @@ pub struct Signals {
 
 impl Signals {
     /// The next Ctrl-C or SIGTERM.
-    pub async fn recv(&mut self) {
+    pub(crate) async fn recv(&mut self) {
         #[cfg(unix)]
         tokio::select! {
             _ = self.interrupt.recv() => {}
@@ -140,7 +142,7 @@ impl Signals {
 }
 
 /// Listen for Ctrl-C and SIGTERM from now on. Call it inside the runtime.
-pub fn shutdown_signals() -> anyhow::Result<Signals> {
+pub(crate) fn shutdown_signals() -> anyhow::Result<Signals> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

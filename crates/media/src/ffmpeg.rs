@@ -250,7 +250,7 @@ fn quarter_turned(stream: &serde_json::Value) -> bool {
     let side_data = stream
         .get("side_data_list")
         .and_then(|l| l.as_array())
-        .map(|l| l.as_slice())
+        .map(std::vec::Vec::as_slice)
         .unwrap_or_default();
     let matrix = side_data
         .iter()
@@ -309,8 +309,14 @@ fn parse_probe(stdout: &[u8]) -> Result<VideoInfo, MediaError> {
         })
         .ok_or_else(|| MediaError::Parse("ffprobe: no video stream".into()))?;
 
-    let width = video.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let height = video.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    let width = video
+        .get("width")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    let height = video
+        .get("height")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
     // ffmpeg decodes frames upright, so a quarter turn swaps the sides.
     let (width, height) = if quarter_turned(video) {
         (height, width)

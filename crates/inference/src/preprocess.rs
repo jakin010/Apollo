@@ -119,10 +119,13 @@ fn read_size(v: &serde_json::Value) -> Option<usize> {
     if let Some(n) = size.as_u64() {
         return Some(n as usize);
     }
-    if let Some(h) = size.get("height").and_then(|x| x.as_u64()) {
+    if let Some(h) = size.get("height").and_then(serde_json::Value::as_u64) {
         return Some(h as usize);
     }
-    if let Some(s) = size.get("shortest_edge").and_then(|x| x.as_u64()) {
+    if let Some(s) = size
+        .get("shortest_edge")
+        .and_then(serde_json::Value::as_u64)
+    {
         return Some(s as usize);
     }
     None

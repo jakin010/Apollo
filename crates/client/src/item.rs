@@ -110,15 +110,20 @@ pub fn video_data(
 /// The optional fields of a [`ClassifyRequest`], as chainable setters.
 pub trait ClassifyRequestExt: Sized {
     /// Try `url` if the main URL cannot be fetched or decoded.
+    #[must_use]
     fn fallback(self, url: impl Into<String>) -> Self;
     /// Add a metadata entry, echoed back on the task and in webhooks.
+    #[must_use]
     fn metadata(self, key: impl Into<String>, value: impl Into<String>) -> Self;
     /// Idempotency key: resubmitting with it returns the existing task.
+    #[must_use]
     fn request_id(self, id: impl Into<String>) -> Self;
     /// Wait up to `secs` (at most 300) for the task to finish before returning.
+    #[must_use]
     fn wait_seconds(self, secs: u32) -> Self;
     /// Result detail of the returned task (named apart from the generated
     /// `view()` getter).
+    #[must_use]
     fn with_view(self, view: ResultView) -> Self;
 }
 
