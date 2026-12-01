@@ -42,17 +42,17 @@ use apollo_server::Revocation;
 use apollo_storage::{SharedKey, Storage};
 
 #[derive(Args)]
-pub struct KeygenArgs {}
+pub(super) struct KeygenArgs {}
 
 /// Generate a PASETO v4 signing keypair and print both keys as PASERK.
-pub fn run_keygen(_args: KeygenArgs) -> Result<()> {
+pub(super) fn run_keygen(_args: KeygenArgs) -> Result<()> {
     let (public, secret) = generate_keypair()?;
     print!("{}", keypair_file(&public, &secret));
     Ok(())
 }
 
 #[derive(Args)]
-pub struct TokenArgs {
+pub(super) struct TokenArgs {
     /// Subject — a label identifying who/what the token is for (stored as `sub`).
     #[arg(long)]
     subject: String,
@@ -76,7 +76,7 @@ pub struct TokenArgs {
 }
 
 /// Mint an API token signed with the secret key and print it to stdout.
-pub fn run_token(args: TokenArgs) -> Result<()> {
+pub(super) fn run_token(args: &TokenArgs) -> Result<()> {
     let secret = load_secret(args.secret_key_file.as_deref())?;
     if !args.no_db_check
         && let Some(config) = load_config(args.config.as_deref())?
@@ -120,7 +120,7 @@ pub fn run_token(args: TokenArgs) -> Result<()> {
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("target").required(true).args(["id", "token", "subject"])))]
-pub struct RevokeArgs {
+pub(super) struct RevokeArgs {
     /// Token id, as printed by `apollo token`.
     #[arg(long)]
     id: Option<String>,
@@ -143,7 +143,7 @@ pub struct RevokeArgs {
 
 /// Append a revocation entry to the revocation file that running servers watch,
 /// and store it in the database instances share, if they do.
-pub fn run_revoke(args: RevokeArgs) -> Result<()> {
+pub(super) fn run_revoke(args: RevokeArgs) -> Result<()> {
     let entry = match (args.id, args.token, args.subject) {
         (Some(id), _, _) => Revocation::Id(id.trim().to_string()),
         (_, Some(token), _) => Revocation::Id(token_id_of(&token)?),
@@ -348,7 +348,7 @@ fn without_entry(text: &str, entry: &Revocation) -> String {
 }
 
 #[derive(Args)]
-pub struct PublishKeyArgs {
+pub(super) struct PublishKeyArgs {
     /// The public key (`k4.public.…`). Default: the public half of the secret
     /// key `apollo token` would use.
     #[arg(long)]
@@ -366,7 +366,7 @@ pub struct PublishKeyArgs {
 }
 
 /// Store a public key as the one instances sharing the database verify with.
-pub fn run_publish_key(args: PublishKeyArgs) -> Result<()> {
+pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
     let public = match &args.public_key {
         Some(key) => {
             parse_public(key)?;
@@ -467,10 +467,7 @@ pub(crate) enum KeyChoice {
 /// one key: the configured one, stored if none is (and refused if another
 /// is), else the stored one, else this host's local key, which it publishes.
 pub(crate) async fn resolve_public_key(
-    auth: &AuthConfig,
-    shared: Option<&dyn Storage>,
-    node: &str,
-    local_path: &Path,
+    auth: &AuthConfig, shared: Option<&dyn Storage>, node: &str, local_path: &Path,
 ) -> Result<(String, KeyChoice)> {
     let Some(db) = shared else {
         return match &auth.public_key {
@@ -619,8 +616,7 @@ where
 /// `work`, failing after `secs` seconds (`0`: no limit), as `[database].timeout`
 /// says.
 pub(crate) async fn within_db_timeout<T>(
-    secs: u32,
-    work: impl Future<Output = Result<T>>,
+    secs: u32, work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     match secs {
         0 => work.await,
@@ -717,7 +713,7 @@ fn invalid_stored(stored: &SharedKey) -> anyhow::Error {
 
 /// The revocation file: `[auth].revocation_file`, else `revoked_tokens` in the
 /// state directory.
-pub fn revocation_file(auth: &AuthConfig) -> Result<PathBuf> {
+pub(super) fn revocation_file(auth: &AuthConfig) -> Result<PathBuf> {
     match &auth.revocation_file {
         Some(path) => Ok(PathBuf::from(path)),
         None => Ok(crate::daemon::state_dir()?.join("revoked_tokens")),
@@ -752,7 +748,7 @@ fn token_id_of(token: &str) -> Result<String> {
 
 /// Path of the server's local signing keypair (used when `[auth].public_key` is
 /// not configured).
-pub fn local_key_path() -> Result<PathBuf> {
+pub(super) fn local_key_path() -> Result<PathBuf> {
     Ok(crate::daemon::state_dir()?.join("auth.key"))
 }
 

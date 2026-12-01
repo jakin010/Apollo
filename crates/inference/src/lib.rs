@@ -204,10 +204,7 @@ impl ModelFiles {
 /// with its `files` as read by [`ModelFiles::read`]. `cache_dir` overrides the
 /// Hugging Face cache location when set.
 pub fn load(
-    cfg: &ModelConfig,
-    files: &ModelFiles,
-    device: &Device,
-    cache_dir: Option<&Path>,
+    cfg: &ModelConfig, files: &ModelFiles, device: &Device, cache_dir: Option<&Path>,
 ) -> Result<LoadedModel, InferenceError> {
     let image = |m: Box<dyn ImageClassifier>| Ok(LoadedModel::Image(m));
     match cfg.architecture {

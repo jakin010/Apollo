@@ -40,8 +40,7 @@ fn url(kind: MediaKind, url: impl Into<String>, run: Option<Run>) -> ClassifyReq
 
 /// An image fetched from `url`, classified by `models` concurrently.
 pub fn image(
-    url: impl Into<String>,
-    models: impl IntoIterator<Item = impl Into<String>>,
+    url: impl Into<String>, models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
     self::url(MediaKind::Image, url, self::models(models))
 }
@@ -49,8 +48,7 @@ pub fn image(
 /// A video fetched from `url`. Each model (an image classifier with a
 /// `video_strategy`) scans its sampled frames.
 pub fn video(
-    url: impl Into<String>,
-    models: impl IntoIterator<Item = impl Into<String>>,
+    url: impl Into<String>, models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
     self::url(MediaKind::Video, url, self::models(models))
 }
@@ -67,8 +65,7 @@ pub fn video_pipeline(url: impl Into<String>, pipeline: impl Into<String>) -> Cl
 
 /// Text classified by `models` (text models).
 pub fn text(
-    content: impl Into<String>,
-    models: impl IntoIterator<Item = impl Into<String>>,
+    content: impl Into<String>, models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
     ClassifyRequest {
         input: Some(Input::Text(content.into())),
@@ -90,8 +87,7 @@ pub fn text_pipeline(content: impl Into<String>, pipeline: impl Into<String>) ->
 /// size (4 MiB by default); stream larger files with
 /// [`Client::classify_stream`](crate::Client::classify_stream).
 pub fn image_data(
-    data: impl Into<Vec<u8>>,
-    models: impl IntoIterator<Item = impl Into<String>>,
+    data: impl Into<Vec<u8>>, models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
     request(
         MediaKind::Image,
@@ -102,8 +98,7 @@ pub fn image_data(
 
 /// A video sent inline (see [`image_data`] for the size bound).
 pub fn video_data(
-    data: impl Into<Vec<u8>>,
-    models: impl IntoIterator<Item = impl Into<String>>,
+    data: impl Into<Vec<u8>>, models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
     request(
         MediaKind::Video,
@@ -115,15 +110,20 @@ pub fn video_data(
 /// The optional fields of a [`ClassifyRequest`], as chainable setters.
 pub trait ClassifyRequestExt: Sized {
     /// Try `url` if the main URL cannot be fetched or decoded.
+    #[must_use]
     fn fallback(self, url: impl Into<String>) -> Self;
     /// Add a metadata entry, echoed back on the task and in webhooks.
+    #[must_use]
     fn metadata(self, key: impl Into<String>, value: impl Into<String>) -> Self;
     /// Idempotency key: resubmitting with it returns the existing task.
+    #[must_use]
     fn request_id(self, id: impl Into<String>) -> Self;
     /// Wait up to `secs` (at most 300) for the task to finish before returning.
+    #[must_use]
     fn wait_seconds(self, secs: u32) -> Self;
     /// Result detail of the returned task (named apart from the generated
     /// `view()` getter).
+    #[must_use]
     fn with_view(self, view: ResultView) -> Self;
 }
 

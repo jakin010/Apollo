@@ -59,8 +59,7 @@ impl GrpcWebhookSink {
     /// Build the `TaskEvent` request (the task in its summary view), signed
     /// when a secret is set.
     fn build_request(
-        &self,
-        event: &TaskEvent,
+        &self, event: &TaskEvent,
     ) -> Result<tonic::Request<apollo_proto::TaskEvent>, WebhookError> {
         let timestamp = unix_now();
         let kind = match event.kind {

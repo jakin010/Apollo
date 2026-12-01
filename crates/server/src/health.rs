@@ -100,11 +100,8 @@ async fn set(reporter: &mut HealthReporter, name: &str, answer: Option<ServingSt
 /// update reaches every Watch), until they are cleared. A new phase, a drain
 /// by hand or a load sample (the database's state) wakes it.
 async fn follow(
-    mut reporter: HealthReporter,
-    lc: Lifecycle,
-    mut phase: watch::Receiver<Phase>,
-    mut load: watch::Receiver<Arc<LoadSnapshot>>,
-    mut last: Answers,
+    mut reporter: HealthReporter, lc: Lifecycle, mut phase: watch::Receiver<Phase>,
+    mut load: watch::Receiver<Arc<LoadSnapshot>>, mut last: Answers,
 ) {
     while last.iter().any(Option::is_some) {
         // `lc` keeps the senders, so these can't fail.

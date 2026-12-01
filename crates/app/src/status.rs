@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// Everything `apollo status` shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StatusReport {
+pub(crate) struct StatusReport {
     pub version: String,
     pub pid: u32,
     /// Unix seconds.
@@ -65,7 +65,7 @@ pub struct StatusReport {
 
 /// One blocklist in the database, as this server has it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Blocklist {
+pub(crate) struct Blocklist {
     pub list: String,
     /// The version of the server's copy; `None` until it loads.
     pub version: Option<u64>,
@@ -78,7 +78,7 @@ pub struct Blocklist {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Memory {
+pub(crate) struct Memory {
     /// Memory the server process is using: `phys_footprint` on macOS (includes
     /// Metal GPU buffers), resident set size elsewhere. Older servers sent it
     /// as `rss_bytes`.
@@ -88,7 +88,7 @@ pub struct Memory {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Queue {
+pub(crate) struct Queue {
     pub items_in_flight: usize,
     /// `0` = unlimited.
     pub max_pending: usize,
@@ -98,7 +98,7 @@ pub struct Queue {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Load {
+pub(crate) struct Load {
     /// 0 to 1: how close the server is to refusing work.
     pub utilization: f64,
     /// The weight for load balancers (0 when not ready).
@@ -110,7 +110,7 @@ pub struct Load {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Tasks {
+pub(crate) struct Tasks {
     pub queued: u64,
     pub processing: u64,
     pub completed: u64,
@@ -119,14 +119,14 @@ pub struct Tasks {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Webhook {
+pub(crate) struct Webhook {
     pub url: String,
     /// `None` when the database did not answer in time.
     pub pending: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Model {
+pub(crate) struct Model {
     pub label: String,
     pub repo: String,
     pub architecture: String,
@@ -144,7 +144,7 @@ pub struct Model {
 
 /// What a reload did (see `apollo_engine::ReloadReport`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReloadOutcome {
+pub(crate) struct ReloadOutcome {
     pub generation: u64,
     pub added: Vec<String>,
     pub reloaded: Vec<String>,
@@ -160,7 +160,7 @@ pub struct ReloadOutcome {
 
 /// What `apollo drain` (or `--undo`) did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DrainOutcome {
+pub(crate) struct DrainOutcome {
     /// Out of rotation now.
     pub drained: bool,
     /// Whether this request changed that.
@@ -173,7 +173,7 @@ pub struct DrainOutcome {
 
 /// What a client asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Request {
+pub(crate) enum Request {
     Status,
     Reload,
     Drain,
@@ -232,7 +232,7 @@ fn check_socket_len(path: &Path) -> anyhow::Result<()> {
 /// Where the server bound its status socket.
 #[cfg(unix)]
 #[derive(Debug)]
-pub struct Bound<G> {
+pub(crate) struct Bound<G> {
     pub path: PathBuf,
     pub guard: G,
     /// Why it isn't in the state directory, when it is in the runtime
@@ -252,7 +252,9 @@ pub struct Bound<G> {
 /// login sessions have), it binds `$XDG_RUNTIME_DIR/apollo/apollo.sock`, the
 /// second place the commands look ([`client_socket_paths`]).
 #[cfg(unix)]
-pub fn bind_socket<G>(serve: impl Fn(&Path) -> std::io::Result<G>) -> anyhow::Result<Bound<G>> {
+pub(crate) fn bind_socket<G>(
+    serve: impl Fn(&Path) -> std::io::Result<G>,
+) -> anyhow::Result<Bound<G>> {
     bind_in(
         crate::daemon::state_dir(),
         dirs::runtime_dir().as_deref(),
@@ -264,8 +266,7 @@ pub fn bind_socket<G>(serve: impl Fn(&Path) -> std::io::Result<G>) -> anyhow::Re
 /// directory `runtime`.
 #[cfg(unix)]
 fn bind_in<G>(
-    state: anyhow::Result<PathBuf>,
-    runtime: Option<&Path>,
+    state: anyhow::Result<PathBuf>, runtime: Option<&Path>,
     serve: impl Fn(&Path) -> std::io::Result<G>,
 ) -> anyhow::Result<Bound<G>> {
     use anyhow::Context;
@@ -307,7 +308,7 @@ fn bind_in<G>(
 /// runtime directory. A server binds the second when the state directory
 /// can't hold a socket (see [`bind_socket`]), as did earlier builds whenever
 /// the server had `$XDG_RUNTIME_DIR`.
-pub fn client_socket_paths() -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn client_socket_paths() -> anyhow::Result<Vec<PathBuf>> {
     Ok(socket_candidates(
         &crate::daemon::state_dir()?,
         dirs::runtime_dir().as_deref(),
@@ -327,14 +328,14 @@ fn socket_candidates(state: &Path, runtime: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
-pub fn unix_secs(t: SystemTime) -> u64 {
+pub(crate) fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
 /// Removes the socket file when the server stops.
-pub struct SocketGuard(PathBuf);
+pub(crate) struct SocketGuard(PathBuf);
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
@@ -347,11 +348,8 @@ impl Drop for SocketGuard {
 /// one JSON [`Reply`], from `report`, `reload` or `drain` (`true` to drain,
 /// `false` to undo it). Must be called within a Tokio runtime.
 #[cfg(unix)]
-pub fn serve_socket<F, Fut, G, GFut, D>(
-    path: &Path,
-    report: F,
-    reload: G,
-    drain: D,
+pub(crate) fn serve_socket<F, Fut, G, GFut, D>(
+    path: &Path, report: F, reload: G, drain: D,
 ) -> std::io::Result<SocketGuard>
 where
     F: Fn() -> Fut + Send + Sync + 'static,
@@ -485,9 +483,7 @@ fn connect<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<std::os::unix::net::Un
 /// answers (see [`connect`]) and read its reply.
 #[cfg(unix)]
 fn exchange<P: AsRef<Path>>(
-    paths: &[P],
-    request: Request,
-    timeout: Duration,
+    paths: &[P], request: Request, timeout: Duration,
 ) -> anyhow::Result<Reply> {
     use anyhow::Context;
     use std::io::{Read, Write};
@@ -510,7 +506,7 @@ fn exchange<P: AsRef<Path>>(
 /// Ask the server listening on the first of `paths` that answers for its
 /// status.
 #[cfg(unix)]
-pub fn fetch<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<StatusReport> {
+pub(crate) fn fetch<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<StatusReport> {
     use anyhow::anyhow;
     let reply = exchange(paths, Request::Status, Duration::from_secs(10))?;
     match (reply.status, reply.error) {
@@ -523,7 +519,7 @@ pub fn fetch<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<StatusReport> {
 /// Ask the server listening on the first of `paths` that answers to reload
 /// its config.
 #[cfg(unix)]
-pub fn reload<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<ReloadOutcome> {
+pub(crate) fn reload<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<ReloadOutcome> {
     use anyhow::anyhow;
     // Loading a new model is lazy, so a reload is quick; allow for a slow disk.
     let reply = exchange(paths, Request::Reload, Duration::from_secs(60))?;
@@ -547,7 +543,7 @@ pub fn reload<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<ReloadOutcome> {
 /// Ask the server listening on the first of `paths` that answers to take
 /// itself out of rotation (`drain`), or back in.
 #[cfg(unix)]
-pub fn drain<P: AsRef<Path>>(paths: &[P], drain: bool) -> anyhow::Result<DrainOutcome> {
+pub(crate) fn drain<P: AsRef<Path>>(paths: &[P], drain: bool) -> anyhow::Result<DrainOutcome> {
     use anyhow::anyhow;
     let request = if drain {
         Request::Drain
@@ -576,11 +572,11 @@ pub fn drain<P: AsRef<Path>>(paths: &[P], drain: bool) -> anyhow::Result<DrainOu
 // ------------------------------- rendering -------------------------------
 
 /// Images classified per second, per model label, between two reports.
-pub type Rates = std::collections::BTreeMap<String, f64>;
+pub(crate) type Rates = std::collections::BTreeMap<String, f64>;
 
 /// Per-model throughput between `prev` and `cur`, taken `elapsed` apart. Empty
 /// when the server restarted in between (its counters started over).
-pub fn rates(prev: &StatusReport, cur: &StatusReport, elapsed: Duration) -> Rates {
+pub(crate) fn rates(prev: &StatusReport, cur: &StatusReport, elapsed: Duration) -> Rates {
     let secs = elapsed.as_secs_f64();
     if secs <= 0.0 || prev.pid != cur.pid {
         return Rates::new();
@@ -597,7 +593,7 @@ pub fn rates(prev: &StatusReport, cur: &StatusReport, elapsed: Duration) -> Rate
 
 /// Human-readable status, as printed by `apollo status`. With `rates` (watch
 /// mode) it adds live throughput.
-pub fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> String {
+pub(crate) fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> String {
     let now_secs = unix_secs(now);
     let mut out = String::new();
     let mut line = |s: String| {
@@ -644,7 +640,7 @@ pub fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> Strin
     }
     match r.load.as_ref().map(|l| l.database.as_str()) {
         Some(state @ ("ok" | "stale")) => {
-            line(format!("  database   {} — contact {state}", r.database))
+            line(format!("  database   {} — contact {state}", r.database));
         }
         _ => line(format!("  database   {}", r.database)),
     }
@@ -769,13 +765,7 @@ pub fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> Strin
         })
         .collect();
     let mut header = vec![
-        "LABEL",
-        "ARCH",
-        "REPO",
-        "STATE",
-        "INPUT",
-        "QUEUE/BATCH",
-        "CLASSIFIED",
+        "LABEL", "ARCH", "REPO", "STATE", "INPUT", "QUEUE/BATCH", "CLASSIFIED",
     ];
     if rates.is_some() {
         header.push("RATE");
@@ -817,7 +807,7 @@ fn rate(r: f64) -> String {
 }
 
 /// `1h 2m`, `3m 4s`, `5s`, `2d 3h`.
-pub fn duration(secs: u64) -> String {
+pub(crate) fn duration(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     match (d, h, m) {
         (0, 0, 0) => format!("{s}s"),
@@ -828,7 +818,7 @@ pub fn duration(secs: u64) -> String {
 }
 
 /// `512 B`, `1.5 KiB`, `1.2 GiB`.
-pub fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
     let mut unit = 0;
@@ -844,7 +834,7 @@ pub fn bytes(n: u64) -> String {
 }
 
 /// `1234567` -> `1,234,567`.
-pub fn thousands(n: u64) -> String {
+pub(crate) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {

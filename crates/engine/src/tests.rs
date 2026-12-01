@@ -1008,7 +1008,12 @@ const LIMITED: &str = r#"
 #[tokio::test]
 async fn a_model_limit_refuses_only_that_models_work() {
     let f = fixture_with(LIMITED).await;
-    let labels = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let labels = |names: &[&str]| {
+        names
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+    };
     let reason = |r: Result<crate::Reservation, EngineError>| match r {
         Err(EngineError::Overloaded { reason, .. }) => Some(reason),
         Err(e) => panic!("unexpected error {e}"),
@@ -1705,8 +1710,7 @@ impl Flaky {
 
 /// An engine on SQLite with webhook `sink`, and `toml` besides the nsfw model.
 async fn engine_with_sink(
-    toml: &str,
-    sink: Arc<dyn crate::WebhookSink>,
+    toml: &str, sink: Arc<dyn crate::WebhookSink>,
 ) -> (Engine, Arc<dyn Storage>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &format!("{toml}{NSFW}"));
@@ -1894,8 +1898,7 @@ async fn stalled_engine(
 
 /// [`stalled_engine`], with a lease of `lease_secs`.
 async fn stalled_engine_with(
-    shared: bool,
-    lease_secs: u32,
+    shared: bool, lease_secs: u32,
 ) -> (
     Engine,
     Arc<dyn Storage>,
@@ -2193,9 +2196,7 @@ async fn classify_hash(engine: &Engine, storage: &Arc<dyn Storage>, input: Input
 
 /// Classify `input` with `hash`, and its classification.
 async fn classify_hash_output(
-    engine: &Engine,
-    storage: &Arc<dyn Storage>,
-    input: Input,
+    engine: &Engine, storage: &Arc<dyn Storage>, input: Input,
 ) -> apollo_domain::Classification {
     let submission = Submission {
         input,

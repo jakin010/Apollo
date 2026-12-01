@@ -261,8 +261,7 @@ fn delivery_open(mode: ClaimMode) -> &'static str {
 /// The bound values of a [`Delivery`]: `$delivered`, `$target`, `$holder`,
 /// `$ttl`.
 fn bind_delivery<'q>(
-    q: surrealdb::method::Query<'q, Any>,
-    delivery: Delivery<'_>,
+    q: surrealdb::method::Query<'q, Any>, delivery: Delivery<'_>,
 ) -> surrealdb::method::Query<'q, Any> {
     let (delivered, target, holder, ttl) = delivery.parts();
     q.bind(("delivered", delivered))
@@ -533,8 +532,13 @@ impl SurrealStorage {
     /// Define the shared auth tables only (for the CLI, which runs no full
     /// migration).
     pub async fn define_auth_tables(&self) -> Result<()> {
-        retry_conflicts(|| async { self.db.query(auth_schema!()).await.and_then(|r| r.check()) })
-            .await?;
+        retry_conflicts(|| async {
+            self.db
+                .query(auth_schema!())
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+        })
+        .await?;
         Ok(())
     }
 
@@ -657,15 +661,18 @@ impl Storage for SurrealStorage {
         // Instances starting together on a new database define the schema at
         // the same moment, and SurrealDB refuses some of them with a write
         // conflict: try again, a little later.
-        retry_conflicts(|| async { self.db.query(SCHEMA).await.and_then(|r| r.check()) }).await?;
+        retry_conflicts(|| async {
+            self.db
+                .query(SCHEMA)
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+        })
+        .await?;
         Ok(())
     }
 
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<()> {
         let ts = now();
         let mut items = Vec::with_capacity(task.items.len());
@@ -712,7 +719,7 @@ impl Storage for SurrealStorage {
                 .bind(("ttl", lease.map_or(Duration::ZERO, |l| l.ttl)))
                 .bind(("pin", pin.map(str::to_string)))
                 .await
-                .and_then(|resp| resp.check());
+                .and_then(surrealdb::IndexedResults::check);
             let Err(e) = created else {
                 return Ok(());
             };
@@ -793,13 +800,8 @@ impl Storage for SurrealStorage {
     }
 
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&TaskError>,
-        fence: Fence<'_>,
-        delivery: Delivery<'_>,
+        &self, task_id: &str, item: usize, state: ItemState, error: Option<&TaskError>,
+        fence: Fence<'_>, delivery: Delivery<'_>,
     ) -> Result<bool> {
         let finish = crate::item_terminal(state);
         let q = self
@@ -826,12 +828,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &TaskError,
-        models: &[String],
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, error: &TaskError, models: &[String], fence: Fence<'_>,
         delivery: Delivery<'_>,
     ) -> Result<bool> {
         let q = self
@@ -851,12 +848,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool> {
         let output_json = match &result.output {
             Some(o) => Some(serde_json::to_string(o)?),
@@ -879,11 +871,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[Sample],
     ) -> Result<()> {
         if samples.is_empty() {
             return Ok(());
@@ -935,18 +923,14 @@ impl Storage for SurrealStorage {
         for r in rows {
             let classification: Classification = serde_json::from_str(&r.class_json)?;
             samples.push(Sample::frame(
-                r.frame_index as u32,
-                r.timestamp,
-                classification,
+                r.frame_index as u32, r.timestamp, classification,
             ));
         }
         Ok(samples)
     }
 
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>> {
         let mut resp = self
             .db
@@ -1029,11 +1013,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<()> {
         // Upsert so a scan that hasn't recorded a result row yet still works. On a
         // fresh row `state` is unset, so default it to 'processing'; on an existing
@@ -1119,13 +1099,8 @@ impl Storage for SurrealStorage {
     }
 
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>> {
         let pin = if mode == ClaimMode::Force {
             "true"
@@ -1188,11 +1163,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>> {
         let pin = if mode == ClaimMode::Force {
             "true"
@@ -1324,12 +1295,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: ClaimMode,
-        ttl: Duration,
-        limit: usize,
+        &self, holder: &str, target: Option<&str>, mode: ClaimMode, ttl: Duration, limit: usize,
     ) -> Result<Vec<PendingWebhook>> {
         let open = delivery_open(mode);
         let mut resp = self
@@ -1391,10 +1357,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[PendingWebhook],
-        ttl: Duration,
+        &self, holder: &str, items: &[PendingWebhook], ttl: Duration,
     ) -> Result<Vec<bool>> {
         let mut out = Vec::with_capacity(items.len());
         for chunk in items.chunks(64) {
@@ -1432,10 +1395,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool> {
         // Retried on a conflict (with this process's renewal of it, say).
         let released: Vec<i64> = retry_conflicts(|| async {
@@ -1456,10 +1416,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool> {
         // Retried on a conflict (with this process's renewal of it, say): a
         // mark that fails leaves the event to be sent again.
@@ -1481,11 +1438,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool> {
         let mut resp = self
             .db
@@ -1501,11 +1454,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool> {
         let mut resp = self
             .db
@@ -1550,11 +1499,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<ModelOutput>> {
         let mut resp = self
             .db
@@ -1575,11 +1520,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &ModelOutput,
     ) -> Result<()> {
         let json = serde_json::to_string(output)?;
         self.db
@@ -1599,11 +1540,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>> {
         let mut resp = self
             .db
@@ -1621,11 +1558,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<()> {
         self.db
             .query(
@@ -1696,7 +1629,7 @@ impl Storage for SurrealStorage {
                 .bind(("key", public_key.to_string()))
                 .bind(("node", node.to_string()))
                 .await
-                .and_then(|r| r.check());
+                .and_then(surrealdb::IndexedResults::check);
             let Err(e) = created else {
                 return Ok(SharedKey {
                     public_key: public_key.to_string(),
@@ -1728,7 +1661,7 @@ impl Storage for SurrealStorage {
                 .bind(("key", public_key.to_string()))
                 .bind(("node", node.to_string()))
                 .await
-                .and_then(|r| r.check())
+                .and_then(surrealdb::IndexedResults::check)
         })
         .await?;
         Ok(())
@@ -1745,7 +1678,7 @@ impl Storage for SurrealStorage {
                 .bind(("kind", revocation.kind().to_string()))
                 .bind(("value", revocation.value().to_string()))
                 .await
-                .and_then(|r| r.check())
+                .and_then(surrealdb::IndexedResults::check)
         })
         .await?;
         Ok(())
@@ -1793,7 +1726,7 @@ impl Storage for SurrealStorage {
                 )
                 .bind(("list", list.to_string()))
                 .await
-                .and_then(|r| r.check());
+                .and_then(surrealdb::IndexedResults::check);
             // Created now; or before, by another ("already exists", or a
             // failed commit when the two overlapped); or ours went through
             // and its answer was lost: look.
@@ -1826,11 +1759,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
         let (adds, removes) = crate::blocklist_write(adds, removes)?;
         let adds: Vec<EntryInsert> = adds
@@ -1888,10 +1817,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
         let Some((v, h, limit)) = crate::blocklist_cursor(after, limit) else {
             return Ok(Vec::new());
@@ -1935,10 +1861,7 @@ impl Storage for SurrealStorage {
     }
 
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
         let (after, limit) = crate::blocklist_page_cursor(after_hash, limit);
         // A range of record ids reads in id order, and only as far as the

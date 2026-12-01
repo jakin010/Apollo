@@ -68,9 +68,7 @@ pub(crate) struct Flagging<'a> {
 /// ([`apollo_media::confirm::confirmed_scores`]), so a lone spike cannot flag the
 /// video; the per-sample results stay as classified.
 pub(crate) fn scan(
-    mut samples: Vec<Sample>,
-    aggregation: Aggregation,
-    flagging: Option<Flagging<'_>>,
+    mut samples: Vec<Sample>, aggregation: Aggregation, flagging: Option<Flagging<'_>>,
     duration: f64,
 ) -> Scan {
     samples.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.index.cmp(&b.index)));
@@ -145,11 +143,7 @@ fn distinct_hashes(samples: &[Sample]) -> Vec<PerceptualHash> {
 /// segments. A segment's bounds are the nearest sample below the threshold on
 /// either side, or the media's edges. Ordered by start, then label.
 fn find_segments(
-    samples: &[Sample],
-    scores: &[Classification],
-    labels: &[u32],
-    threshold: f32,
-    duration: f64,
+    samples: &[Sample], scores: &[Classification], labels: &[u32], threshold: f32, duration: f64,
 ) -> Vec<Segment> {
     let mut out = Vec::new();
     for &label in labels {

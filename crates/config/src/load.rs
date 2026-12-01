@@ -118,7 +118,7 @@ impl Config {
                         url: u.clone(),
                         secret: None,
                         redelivery_secs: crate::defaults::redelivery_secs(),
-                    })
+                    });
                 }
             }
         }

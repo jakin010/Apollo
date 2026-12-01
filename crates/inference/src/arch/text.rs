@@ -172,10 +172,7 @@ impl Specials {
 /// sharing `overlap`, each wrapped in `specials`. Empty content is one
 /// window of special tokens only.
 fn split_windows(
-    content: &[u32],
-    specials: &Specials,
-    len: usize,
-    overlap: usize,
+    content: &[u32], specials: &Specials, len: usize, overlap: usize,
 ) -> Vec<Vec<u32>> {
     let wrap = |piece: &[u32]| {
         let mut w = specials.prefix.clone();
@@ -199,9 +196,7 @@ fn split_windows(
 
 /// Load the text classifier `cfg` names from its Hub repo.
 pub(crate) fn load(
-    hub: &Hub,
-    cfg: &ModelConfig,
-    device: &Device,
+    hub: &Hub, cfg: &ModelConfig, device: &Device,
 ) -> Result<TextModel, InferenceError> {
     let config_bytes = std::fs::read(hub.file("config.json")?)?;
     let config: serde_json::Value = serde_json::from_slice(&config_bytes)
@@ -228,7 +223,7 @@ pub(crate) fn load(
     let n = labels.len();
     let max_position = config
         .get("max_position_embeddings")
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         // BERT-style models take 512 when the config does not say.
         .unwrap_or(512) as usize;
     let (backbone, model_max) = match cfg.architecture {
@@ -314,7 +309,7 @@ pub(crate) fn load(
     }
     let pad_id = config
         .get("pad_token_id")
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .map(|v| v as u32)
         .or_else(|| {
             ["[PAD]", "<pad>"]
@@ -344,7 +339,7 @@ fn modernbert_config(mut config: serde_json::Value) -> serde_json::Value {
     let rope = |kind: &str| {
         config
             .pointer(&format!("/rope_parameters/{kind}/rope_theta"))
-            .and_then(|v| v.as_f64())
+            .and_then(serde_json::Value::as_f64)
     };
     let defaults = [
         (
@@ -394,7 +389,7 @@ fn load_tokenizer(hub: &Hub) -> Result<Tokenizer, InferenceError> {
         .ok()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("do_lower_case").and_then(|v| v.as_bool()))
+        .and_then(|v| v.get("do_lower_case").and_then(serde_json::Value::as_bool))
         .unwrap_or(true);
     wordpiece_tokenizer(&vocab, lowercase)
 }
@@ -402,8 +397,7 @@ fn load_tokenizer(hub: &Hub) -> Result<Tokenizer, InferenceError> {
 /// The standard BERT tokenizer: BERT normalisation and pre-tokenisation,
 /// WordPiece over `vocab`, and `[CLS] … [SEP]` around each sequence.
 pub(crate) fn wordpiece_tokenizer(
-    vocab: &Path,
-    lowercase: bool,
+    vocab: &Path, lowercase: bool,
 ) -> Result<Tokenizer, InferenceError> {
     use tokenizers::models::wordpiece::WordPiece;
     use tokenizers::normalizers::bert::BertNormalizer;

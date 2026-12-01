@@ -17,8 +17,7 @@ pub(crate) struct Hub {
 impl Hub {
     /// Open the repo named by `cfg` (at its revision), using `cache_dir` if given.
     pub(crate) fn open(
-        cfg: &ModelConfig,
-        cache_dir: Option<&Path>,
+        cfg: &ModelConfig, cache_dir: Option<&Path>,
     ) -> Result<Self, InferenceError> {
         let api = match cache_dir {
             Some(dir) => ApiBuilder::new()
@@ -46,9 +45,7 @@ impl Hub {
 /// A file of the repo `cfg` names, if it is already in the local cache (never
 /// downloads).
 pub(crate) fn cached_file(
-    cfg: &ModelConfig,
-    cache_dir: Option<&Path>,
-    name: &str,
+    cfg: &ModelConfig, cache_dir: Option<&Path>, name: &str,
 ) -> Option<PathBuf> {
     let cache = match cache_dir {
         Some(dir) => Cache::new(dir.to_path_buf()),

@@ -10,6 +10,9 @@
 //! unless `APOLLO_TEST_REQUIRE_SURREAL` is set. Uses a fresh database in the
 //! `apollo_test` namespace and removes it afterwards.
 
+// Test-only crate: a failed unwrap is a failed test.
+#![allow(clippy::unwrap_used)]
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -40,3 +40,6 @@ rcgen = "0.14"
 [features]
 # Forward GPU backends down to the inference crate.
 cuda = ["apollo-engine/cuda"]
+
+[lints]
+workspace = true

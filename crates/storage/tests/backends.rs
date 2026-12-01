@@ -8,6 +8,9 @@
 //! `apollo_test` namespace and removes that database afterwards, so it never
 //! touches existing data.
 
+// Test-only crate: a failed unwrap is a failed test.
+#![allow(clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -661,10 +664,7 @@ fn lease<'a>(token: &'a str, node: &'a str, ttl: Duration) -> Lease<'a> {
 /// How claimable `id` is for `node`, per mode: (Force, Open, Expired), each
 /// `None` (not claimable) or `Some(abandoned pin)`.
 async fn claimable(
-    store: &dyn Storage,
-    id: &str,
-    node: &str,
-    grace: Duration,
+    store: &dyn Storage, id: &str, node: &str, grace: Duration,
 ) -> [Option<Option<String>>; 3] {
     let mut out = [None, None, None];
     for (i, mode) in [ClaimMode::Force, ClaimMode::Open, ClaimMode::Expired]
@@ -1421,7 +1421,7 @@ async fn exercise_auth(store: &dyn Storage) {
         store.add_revocation(&subject).await.unwrap();
     }
     let mut listed = store.revocations().await.unwrap();
-    listed.sort_by_key(|r| r.to_string());
+    listed.sort_by_key(std::string::ToString::to_string);
     assert_eq!(listed, [id.clone(), subject.clone()]);
     // An id and a subject with the same value are two entries.
     store
@@ -1451,10 +1451,7 @@ fn blocked(c: char, category: u32, reference: Option<&str>) -> BlockedHash {
 
 /// Every change of `list` after `after`, read `page` at a time.
 async fn all_changes(
-    store: &dyn Storage,
-    list: &str,
-    after: (u64, &str),
-    page: usize,
+    store: &dyn Storage, list: &str, after: (u64, &str), page: usize,
 ) -> Vec<BlocklistChange> {
     let mut out: Vec<BlocklistChange> = Vec::new();
     let mut cursor = (after.0, after.1.to_string());

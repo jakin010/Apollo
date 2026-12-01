@@ -468,9 +468,7 @@ pub(crate) struct PaddleOcrVl {
 
 /// Load PaddleOCR-VL from its Hub repo.
 pub(crate) fn load(
-    hub: &Hub,
-    cfg: &ModelConfig,
-    device: &Device,
+    hub: &Hub, cfg: &ModelConfig, device: &Device,
 ) -> Result<PaddleOcrVl, InferenceError> {
     let config: Config = serde_json::from_slice(&std::fs::read(hub.file("config.json")?)?)
         .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
@@ -599,11 +597,7 @@ impl PaddleOcrVl {
     /// `max_tokens` tokens; none when the first is less likely than
     /// `min_confidence`.
     fn read_region(
-        &self,
-        image: &DecodedImage,
-        max_pixels: u64,
-        max_tokens: usize,
-        min_confidence: f32,
+        &self, image: &DecodedImage, max_pixels: u64, max_tokens: usize, min_confidence: f32,
     ) -> Result<Read, InferenceError> {
         let (width, height) = fit(image.width, image.height, max_pixels).ok_or_else(|| {
             InferenceError::Preprocess(format!(
@@ -649,12 +643,8 @@ impl PaddleOcrVl {
     /// first is less likely than `min_confidence` (the model being unsure
     /// there is any text).
     fn generate(
-        &self,
-        model: &mut PaddleOCRVLModel,
-        ids: &Tensor,
-        (pixels, grid): (&Tensor, &Tensor),
-        max_tokens: usize,
-        min_confidence: f32,
+        &self, model: &mut PaddleOCRVLModel, ids: &Tensor, (pixels, grid): (&Tensor, &Tensor),
+        max_tokens: usize, min_confidence: f32,
     ) -> Result<Read, InferenceError> {
         model.clear_kv_cache();
         let mut logits = model.forward(ids, Some(pixels), Some(grid), 0)?;
@@ -698,10 +688,7 @@ impl PaddleOcrVl {
     /// The image at `width`×`height` (bicubic, as the reference processor),
     /// scaled to [-1, 1], channels first: (1, 3, height, width).
     fn pixels(
-        &self,
-        image: &DecodedImage,
-        width: u32,
-        height: u32,
+        &self, image: &DecodedImage, width: u32, height: u32,
     ) -> Result<Tensor, InferenceError> {
         let rgb = RgbImage::from_raw(image.width, image.height, image.data.clone())
             .ok_or_else(|| InferenceError::Preprocess("image buffer has the wrong size".into()))?;
@@ -982,18 +969,8 @@ mod tests {
         assert_eq!(
             merge_lines(chat),
             [
-                "Alice",
-                "anyone up?",
-                "Bob",
-                "yeah",
-                "Alice",
-                "lets play",
-                "Bob",
-                "what game",
-                "Alice",
-                "valorant",
-                "Bob",
-                "gg"
+                "Alice", "anyone up?", "Bob", "yeah", "Alice", "lets play", "Bob", "what game",
+                "Alice", "valorant", "Bob", "gg"
             ]
         );
         // A garbled cut line pairs with its own copy, not with a repeated

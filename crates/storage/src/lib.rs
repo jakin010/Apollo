@@ -21,6 +21,8 @@ pub mod lease;
 pub mod resume;
 pub mod retention;
 #[cfg(feature = "test-util")]
+// Test helpers: a failed unwrap is a failed test.
+#[allow(clippy::unwrap_used)]
 pub mod testing;
 
 pub use backends::{SqliteStorage, SurrealStorage};
@@ -105,8 +107,7 @@ pub struct ListVersion {
 /// (lowercase), and each hash at most once across adds and removes, so the
 /// outcome doesn't depend on their order.
 pub(crate) fn blocklist_write(
-    adds: &[BlockedHash],
-    removes: &[String],
+    adds: &[BlockedHash], removes: &[String],
 ) -> Result<(Vec<BlockedHash>, Vec<String>), StorageError> {
     // Errors name an entry by its place in the write, never by its hash
     // (hashes stay out of logs).
@@ -217,10 +218,7 @@ pub trait Storage: Send + Sync {
     /// is local to) when given. Fails with [`StorageError::TaskExists`],
     /// writing nothing, when a task with its id is already stored.
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<(), StorageError>;
 
     /// Load a full task, reconstructing per-model results. Backs `GetTask`.
@@ -231,10 +229,7 @@ pub trait Storage: Send + Sync {
     /// first finish wins over any later write (from a stale runner, or another
     /// instance sharing the database). Returns whether the state was written.
     async fn set_task_state(
-        &self,
-        id: &str,
-        state: TaskState,
-        fence: Fence<'_>,
+        &self, id: &str, state: TaskState, fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
     /// Mark a task `Cancelled` only if it is still `Queued` or `Processing`, in
@@ -247,13 +242,8 @@ pub trait Storage: Send + Sync {
     /// keeps its state. A write that finishes the item also records its
     /// finished webhook as `delivery` says. Returns whether it was written.
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&TaskError>,
-        fence: Fence<'_>,
-        delivery: Delivery<'_>,
+        &self, task_id: &str, item: usize, state: ItemState, error: Option<&TaskError>,
+        fence: Fence<'_>, delivery: Delivery<'_>,
     ) -> Result<bool, StorageError>;
 
     /// Fail an item that hasn't finished with `error`, and each of `models`
@@ -261,21 +251,14 @@ pub trait Storage: Send + Sync {
     /// recording its finished webhook as `delivery` says. Nothing is written
     /// otherwise. Returns whether it was written.
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &TaskError,
-        models: &[String],
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, error: &TaskError, models: &[String], fence: Fence<'_>,
         delivery: Delivery<'_>,
     ) -> Result<bool, StorageError>;
 
     /// The id of the task `owner` created with idempotency key `request_id`, if
     /// any (`owner` is `None` for tasks submitted without authentication).
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, StorageError>;
 
     /// A page of tasks matching `query`, newest first (by creation time, then
@@ -286,12 +269,7 @@ pub trait Storage: Send + Sync {
     /// claimed as `fence` says. Leaves frame progress and the steps-completed
     /// marker untouched. Returns whether it was written.
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
     // ------------------------- scan checkpoint --------------------------
@@ -300,38 +278,24 @@ pub trait Storage: Send + Sync {
     /// incrementally, the sample rows are the resume checkpoint for an
     /// interrupted scan.
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[Sample],
     ) -> Result<(), StorageError>;
 
     /// Samples already classified for a (item, model), ordered by index. Seeds
     /// the dedupe set on resume.
     async fn load_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<Sample>, StorageError>;
 
     /// Record how many sampling steps have fully completed. Reserved for skipping
     /// finished steps on resume; the engine does not use it yet (resume relies on
     /// the frame rows alone).
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<(), StorageError>;
 
     async fn steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<u32, StorageError>;
 
     // ------------------------------- resume ------------------------------
@@ -360,13 +324,8 @@ pub trait Storage: Send + Sync {
     /// (except in [`ClaimMode::Force`]) tasks pinned to a node other than
     /// `node` whose lease ended less than `grace` ago.
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: std::time::Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: std::time::Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>, StorageError>;
 
     /// Claim the task `id` with `lease`, if it is still claimable as for
@@ -375,20 +334,14 @@ pub trait Storage: Send + Sync {
     /// when it was released or never claimed. Returns the attempts after the
     /// claim, or `None` when it wasn't claimable any more.
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: std::time::Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: std::time::Duration,
     ) -> Result<Option<u32>, StorageError>;
 
     /// Renew each held claim for `ttl`, whatever its task's state, and say for
     /// each (in order) whether it is still held. Doesn't count as a change to
     /// the task.
     async fn renew_claims(
-        &self,
-        held: &[Held],
-        ttl: std::time::Duration,
+        &self, held: &[Held], ttl: std::time::Duration,
     ) -> Result<Vec<Renewal>, StorageError>;
 
     /// Hand held claims back (a graceful stop): the tasks are claimable at
@@ -408,61 +361,40 @@ pub trait Storage: Send + Sync {
     /// `None`; items stored for any receiver go to every one). Returns the
     /// items claimed.
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: ClaimMode,
-        ttl: std::time::Duration,
+        &self, holder: &str, target: Option<&str>, mode: ClaimMode, ttl: std::time::Duration,
         limit: usize,
     ) -> Result<Vec<PendingWebhook>, StorageError>;
 
     /// Renew `holder`'s delivery claims on `items` for `ttl`, saying for each
     /// (in order) whether `holder` still holds it.
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[PendingWebhook],
-        ttl: std::time::Duration,
+        &self, holder: &str, items: &[PendingWebhook], ttl: std::time::Duration,
     ) -> Result<Vec<bool>, StorageError>;
 
     /// Hand back `holder`'s delivery claim on an item (its delivery failed),
     /// so any instance may deliver it. Returns whether `holder` held it.
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError>;
 
     /// Mark an item's webhook delivered, only while `holder` holds its delivery
     /// claim. Returns whether it did.
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError>;
 
     /// Persist an item's retry count (compared against `[app].max_retries`),
     /// while its task is claimed as `fence` says. Returns whether it was
     /// written.
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
     /// Record the BLAKE3 hash of the item's input (see
     /// [`Item::content_hash`](apollo_domain::Item::content_hash)), while its
     /// task is claimed as `fence` says. Returns whether it was written.
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
     // ------------------------------ retention ----------------------------
@@ -481,39 +413,23 @@ pub trait Storage: Send + Sync {
     /// bound on `created_at` in unix seconds (`0` = no TTL). Returns the output if
     /// a fresh entry exists.
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<ModelOutput>, StorageError>;
 
     /// Store a model output under its content hash (upsert; refreshes `created_at`).
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &ModelOutput,
     ) -> Result<(), StorageError>;
 
     /// Look up the content hash a URL last resolved to (the url->content hint).
     /// `fresh_after` as above.
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>, StorageError>;
 
     /// Record the content hash a URL resolved to (upsert; refreshes `created_at`).
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<(), StorageError>;
 
     /// Delete content-cache and url-cache entries created before `cutoff` (unix
@@ -533,9 +449,7 @@ pub trait Storage: Send + Sync {
     /// overwrites. Returns the key stored afterwards, this call's or the
     /// earlier one: callers racing on an empty database all get the same one.
     async fn publish_auth_key(
-        &self,
-        public_key: &str,
-        node: &str,
+        &self, public_key: &str, node: &str,
     ) -> Result<SharedKey, StorageError>;
 
     /// Store `public_key` (from `node`), replacing any stored key: a rotation.
@@ -582,11 +496,7 @@ pub trait Storage: Send + Sync {
     /// caller that must see its write catches up from the version it last
     /// read, rather than taking the returned version to be its own.
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion, StorageError>;
 
     /// Up to `limit` entries of `list` changed after `after` (a version and
@@ -594,10 +504,7 @@ pub trait Storage: Send + Sync {
     /// in (version, hash) order. Rows of the wrong shape (written by hand) are left out. Read
     /// until a page comes back empty; empty for a list that doesn't exist.
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>, StorageError>;
 
     /// Up to `limit` active (not removed) entries of `list` after the hash
@@ -605,10 +512,7 @@ pub trait Storage: Send + Sync {
     /// hash order. Rows of the
     /// wrong shape are left out; empty for a list that doesn't exist.
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>, StorageError>;
 }
 
@@ -641,8 +545,7 @@ pub async fn open(db: &DatabaseConfig) -> Result<Arc<dyn Storage>, StorageError>
 /// Connect to SurrealDB within `[database].timeout`, so a host that doesn't
 /// answer fails the start instead of hanging it.
 async fn connect_surreal(
-    db: &DatabaseConfig,
-    cfg: &apollo_config::SurrealdbConfig,
+    db: &DatabaseConfig, cfg: &apollo_config::SurrealdbConfig,
 ) -> Result<SurrealStorage, StorageError> {
     let connect = SurrealStorage::connect(cfg);
     match db.timeout {

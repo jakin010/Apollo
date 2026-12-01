@@ -1,6 +1,7 @@
 //! Format-preserving `get` / `set` / `remove` over dotted keys, plus creation of
 //! a default `[app]`-only config. Backs the `config` CLI subcommand.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
@@ -38,11 +39,12 @@ fn default_app_toml() -> String {
     let app = crate::schema::AppConfig::default();
     let mut s = String::new();
     s.push_str("[app]\n");
-    s.push_str(&format!("endpoint       = \"{}\"\n", app.endpoint));
-    s.push_str(&format!("port           = {}\n", app.port));
-    s.push_str(&format!("max_concurrent = {}\n", app.max_concurrent));
-    s.push_str(&format!("idle_timeout   = {}\n", app.idle_timeout));
-    s.push_str(&format!("log_level      = \"{}\"\n", app.log_level));
+    // Writing to a String cannot fail.
+    let _ = writeln!(s, "endpoint       = \"{}\"", app.endpoint);
+    let _ = writeln!(s, "port           = {}", app.port);
+    let _ = writeln!(s, "max_concurrent = {}", app.max_concurrent);
+    let _ = writeln!(s, "idle_timeout   = {}", app.idle_timeout);
+    let _ = writeln!(s, "log_level      = \"{}\"", app.log_level);
     s
 }
 

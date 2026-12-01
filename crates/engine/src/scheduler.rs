@@ -71,7 +71,13 @@ impl StillImage {
         if !shape.resize_ahead || (self.full.width == size && self.full.height == size) {
             return Ok(Arc::clone(&self.full));
         }
-        let cell = Arc::clone(self.resized.lock().unwrap().entry(size).or_default());
+        let cell = Arc::clone(
+            self.resized
+                .lock()
+                .expect("resized lock poisoned")
+                .entry(size)
+                .or_default(),
+        );
         let resized = cell
             .get_or_try_init(|| async {
                 let full = Arc::clone(&self.full);
@@ -179,11 +185,7 @@ impl Engine {
     /// requested model (resumed models skipped), then mark the item terminal and
     /// fire its webhook. Owns `self` so it can be spawned per item.
     pub(crate) async fn run_item(
-        self,
-        task_id: String,
-        idx: usize,
-        mut item: Item,
-        cancel: Arc<AtomicBool>,
+        self, task_id: String, idx: usize, mut item: Item, cancel: Arc<AtomicBool>,
         reservation: crate::Reservation,
     ) {
         // Release the admission reservation on every exit path.
@@ -259,7 +261,7 @@ impl Engine {
                 return;
             }
             Err(e) => {
-                tracing::error!(task = %task_id, item = idx, error = %e, "set item processing")
+                tracing::error!(task = %task_id, item = idx, error = %e, "set item processing");
             }
         }
         self.notify_item_change(&task_id, idx).await;
@@ -284,13 +286,7 @@ impl Engine {
                     let err = e.to_fetch_error();
                     if !self
                         .retry_after_failure(
-                            &task_id,
-                            idx,
-                            &mut item,
-                            err,
-                            &mut permit,
-                            priority,
-                            &cancel,
+                            &task_id, idx, &mut item, err, &mut permit, priority, &cancel,
                         )
                         .await
                     {
@@ -414,13 +410,7 @@ impl Engine {
                 Some(err) if item.retries < max_retries => {
                     if !self
                         .retry_after_failure(
-                            &task_id,
-                            idx,
-                            &mut item,
-                            err,
-                            &mut permit,
-                            priority,
-                            &cancel,
+                            &task_id, idx, &mut item, err, &mut permit, priority, &cancel,
                         )
                         .await
                     {
@@ -442,14 +432,8 @@ impl Engine {
     /// item is then already marked cancelled), or the item finished elsewhere.
     #[allow(clippy::too_many_arguments)]
     async fn retry_after_failure(
-        &self,
-        task_id: &str,
-        idx: usize,
-        item: &mut Item,
-        err: TaskError,
-        permit: &mut Option<GatePermit>,
-        priority: i32,
-        cancel: &AtomicBool,
+        &self, task_id: &str, idx: usize, item: &mut Item, err: TaskError,
+        permit: &mut Option<GatePermit>, priority: i32, cancel: &AtomicBool,
     ) -> bool {
         let max = self.config().app.max_retries;
         item.retries += 1;
@@ -571,7 +555,7 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!(task = %task_id, model = %label, error = %e, "cache lookup failed")
+                    tracing::warn!(task = %task_id, model = %label, error = %e, "cache lookup failed");
                 }
             }
         }
@@ -645,13 +629,8 @@ impl Engine {
     /// Populate the content cache (and the url->content hint) after a successful
     /// model run. Best-effort.
     async fn store_in_cache(
-        &self,
-        task_id: &str,
-        label: &str,
-        key: Option<&str>,
-        content_hash: Option<&str>,
-        url_hash: Option<&str>,
-        output: &ModelOutput,
+        &self, task_id: &str, label: &str, key: Option<&str>, content_hash: Option<&str>,
+        url_hash: Option<&str>, output: &ModelOutput,
     ) {
         let (Some(ch), Some(rev)) = (content_hash, key) else {
             return;
@@ -673,18 +652,9 @@ impl Engine {
     /// dead-lettered. The input was fetched once by the caller and is reused.
     #[allow(clippy::too_many_arguments)]
     async fn run_pipeline(
-        &self,
-        task_id: &str,
-        idx: usize,
-        mut item: Item,
-        pipeline: &str,
-        fetched: &Fetched,
-        content_hash: Option<&str>,
-        url_hash: Option<&str>,
-        fresh_after: i64,
-        cancel: &AtomicBool,
-        permit: &mut Option<GatePermit>,
-        priority: i32,
+        &self, task_id: &str, idx: usize, mut item: Item, pipeline: &str, fetched: &Fetched,
+        content_hash: Option<&str>, url_hash: Option<&str>, fresh_after: i64, cancel: &AtomicBool,
+        permit: &mut Option<GatePermit>, priority: i32,
     ) {
         let live_config = self.config();
         let Some(config) = live_config.pipelines.get(pipeline) else {
@@ -870,11 +840,7 @@ impl Engine {
     /// Otherwise whether its finished webhook is this process's to deliver
     /// (with webhooks off it was stored as delivered).
     async fn finish_item(
-        &self,
-        task_id: &str,
-        idx: usize,
-        state: ItemState,
-        error: Option<&TaskError>,
+        &self, task_id: &str, idx: usize, state: ItemState, error: Option<&TaskError>,
     ) -> Option<bool> {
         // A run that lost its claim writes nothing more.
         if self.lost() {
@@ -967,7 +933,7 @@ impl Engine {
                 // Not the kind of output the model gives now (see
                 // `run_set_model`): run the item instead.
                 Ok(Some(output)) if self.gives(label, &output) => {
-                    resolved.push((label.clone(), output))
+                    resolved.push((label.clone(), output));
                 }
                 _ => return false,
             }
@@ -1160,8 +1126,7 @@ impl Engine {
     /// [`MODEL_LOAD_TIMEOUT`] before the per-classification clock starts, so
     /// first use is not reported as a timeout.
     async fn loaded(
-        &self,
-        label: &str,
+        &self, label: &str,
     ) -> Result<(Arc<ModelHandle>, InputShape, ModelConfig), EngineError> {
         let live = self.live();
         let (Some(handle), Some(model)) = (live.registry.get(label), live.config.models.get(label))
@@ -1184,12 +1149,7 @@ impl Engine {
     /// by what the model gives (a model that reads text reads the image, or the
     /// video's sampled frames).
     async fn run_model(
-        &self,
-        task_id: &str,
-        idx: usize,
-        label: &str,
-        item: &Item,
-        fetched: &Fetched,
+        &self, task_id: &str, idx: usize, label: &str, item: &Item, fetched: &Fetched,
         cancel: &AtomicBool,
     ) -> Result<ModelOutput, EngineError> {
         // The config the worker was built with: whether the worker leaves
@@ -1359,11 +1319,7 @@ impl Engine {
     /// classification bounded by the model's `timeout` from when its batch
     /// is sent, and a cancel stops between batches.
     async fn run_on_text(
-        &self,
-        label: &str,
-        fetched: &Fetched,
-        text: &TextOutput,
-        cancel: &AtomicBool,
+        &self, label: &str, fetched: &Fetched, text: &TextOutput, cancel: &AtomicBool,
     ) -> Result<ModelOutput, EngineError> {
         let timeout = self.model_timeout(label);
         let on_timeout = format!("model '{label}' timed out classifying text");
@@ -1517,8 +1473,7 @@ impl Engine {
 
     /// Decode `media` as an image, hashing its raw bytes.
     async fn image_from_media(
-        &self,
-        media: LocalMedia,
+        &self, media: LocalMedia,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         let bytes = media.read_bytes()?;
         let hash = Some(blake3_hex(&bytes));
@@ -1533,8 +1488,7 @@ impl Engine {
     /// Probe `media` as a video, hashing the file. A hash failure leaves the
     /// item without a content hash (and uncached), never an error.
     async fn video_from_media(
-        &self,
-        media: LocalMedia,
+        &self, media: LocalMedia,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         // Read the keyframe positions, which plan the frame extraction runs,
         // while the video is probed. Dropped (stopping it) if the video is refused.
@@ -1566,7 +1520,7 @@ impl Engine {
             tokio::task::spawn_blocking(move || blake3_file(&p))
                 .await
                 .ok()
-                .and_then(|r| r.ok())
+                .and_then(std::result::Result::ok)
         };
         let keyframes = (&mut keyframes.0).await.ok().and_then(Result::ok);
         let share = Arc::new(
@@ -1759,12 +1713,8 @@ impl Engine {
     /// classified; classification goes in worker-sized batches, each persisted as
     /// one checkpoint. Returns whether a trigger fired and stopped the scan.
     async fn classify_frames(
-        &self,
-        scan: &FrameScanRun<'_>,
-        model: &ModelConfig,
-        trigger: Option<&Trigger>,
-        pending: &[FrameRef],
-        frames: &mut Vec<Sample>,
+        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: Option<&Trigger>,
+        pending: &[FrameRef], frames: &mut Vec<Sample>,
     ) -> Result<bool, EngineError> {
         let FrameScanRun {
             share,
@@ -1849,12 +1799,8 @@ impl Engine {
     /// near (see [`apollo_media::confirm::targets`]; frames already classified,
     /// e.g. before a resume, are reused). Returns whether any is confirmed.
     async fn confirm_candidates(
-        &self,
-        scan: &FrameScanRun<'_>,
-        model: &ModelConfig,
-        trigger: &Trigger,
-        candidates: &[FrameRef],
-        frames: &mut Vec<Sample>,
+        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: &Trigger,
+        candidates: &[FrameRef], frames: &mut Vec<Sample>,
     ) -> Result<bool, EngineError> {
         let Some(rule) = trigger.rule else {
             return Ok(false);
@@ -1902,10 +1848,7 @@ impl Engine {
     /// Extract and classify `refs` (in worker-sized batches, each persisted as a
     /// checkpoint), appending the results to `frames`.
     async fn classify_refs(
-        &self,
-        scan: &FrameScanRun<'_>,
-        model: &ModelConfig,
-        refs: &[FrameRef],
+        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, refs: &[FrameRef],
         frames: &mut Vec<Sample>,
     ) -> Result<(), EngineError> {
         let batch = model.max_concurrent.max(1) as usize;
@@ -1934,10 +1877,7 @@ impl Engine {
     /// timeout. Returns the frames classified before the first failure, and that
     /// failure.
     async fn classify_batch(
-        &self,
-        scan: &FrameScanRun<'_>,
-        refs: &[FrameRef],
-        imgs: &[Arc<DecodedImage>],
+        &self, scan: &FrameScanRun<'_>, refs: &[FrameRef], imgs: &[Arc<DecodedImage>],
     ) -> (Vec<Sample>, Option<EngineError>) {
         let timeout_msg = format!("model '{}' timed out classifying a video frame", scan.label);
         let calls = imgs.iter().map(|img| {
@@ -2039,9 +1979,7 @@ impl Engine {
     /// A gate slot at `priority`, or `None` once `cancel` is set (checked again
     /// on every cancel, so a waiting item doesn't wait for a slot to find out).
     pub(crate) async fn slot_or_cancel(
-        &self,
-        priority: i32,
-        cancel: &AtomicBool,
+        &self, priority: i32, cancel: &AtomicBool,
     ) -> Option<GatePermit> {
         let mut acquire = Box::pin(self.inner.gate.clone().acquire(priority));
         loop {
@@ -2269,8 +2207,7 @@ fn frame_requests(refs: &[FrameRef]) -> Vec<FrameRequest> {
 /// Bound a single classification (or read) future by `timeout`; an elapse
 /// becomes a `Timeout` error carrying `on_timeout`.
 async fn with_timeout<T>(
-    timeout: Duration,
-    fut: impl std::future::Future<Output = Result<T, EngineError>>,
+    timeout: Duration, fut: impl std::future::Future<Output = Result<T, EngineError>>,
     on_timeout: &str,
 ) -> Result<T, EngineError> {
     match tokio::time::timeout(timeout, fut).await {

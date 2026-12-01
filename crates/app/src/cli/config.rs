@@ -9,7 +9,7 @@ use clap::Subcommand;
 use apollo_config::{edit, load};
 
 #[derive(Subcommand)]
-pub enum ConfigCmd {
+pub(super) enum ConfigCmd {
     /// Print the value at a dotted key (e.g. `models.nsfw.repo`).
     Get {
         key: String,
@@ -31,7 +31,7 @@ pub enum ConfigCmd {
     },
 }
 
-pub fn run(cmd: ConfigCmd) -> anyhow::Result<()> {
+pub(super) fn run(cmd: ConfigCmd) -> anyhow::Result<()> {
     match cmd {
         ConfigCmd::Get { key, config } => {
             let path = config.unwrap_or_else(load::default_path);

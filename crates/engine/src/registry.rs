@@ -90,9 +90,7 @@ impl Registry {
     /// shared one — see [`apollo_inference::open_device`]). With `previous`,
     /// workers whose [`LoadKey`] is unchanged are carried over.
     pub(crate) fn build(
-        config: &Config,
-        env: &WorkerEnv<'_>,
-        previous: Option<&Registry>,
+        config: &Config, env: &WorkerEnv<'_>, previous: Option<&Registry>,
     ) -> (Self, RegistryChanges) {
         let mut changes = RegistryChanges::default();
         let mut workers = HashMap::new();
@@ -177,10 +175,7 @@ impl Registry {
     /// disabled models and modality/architecture mismatches, so a bad request is
     /// refused synchronously before anything is queued.
     pub(crate) fn validate_item(
-        &self,
-        config: &Config,
-        input: &Input,
-        models: &[String],
+        &self, config: &Config, input: &Input, models: &[String],
     ) -> Result<(), EngineError> {
         if models.is_empty() {
             return Err(EngineError::Incompatible("item specifies no models".into()));
@@ -231,9 +226,7 @@ impl Registry {
     /// That they are text models, reading the text of a model that reads
     /// text, is checked when the config is loaded.
     pub(crate) fn validate_text_steps(
-        &self,
-        config: &Config,
-        models: &[String],
+        &self, config: &Config, models: &[String],
     ) -> Result<(), EngineError> {
         for label in models {
             enabled_model(config, label)?;
@@ -256,10 +249,7 @@ fn enabled_model<'a>(config: &'a Config, label: &str) -> Result<&'a ModelConfig,
 }
 
 fn spawn(
-    label: &str,
-    model: &ModelConfig,
-    files: &apollo_inference::ModelFiles,
-    env: &WorkerEnv<'_>,
+    label: &str, model: &ModelConfig, files: &apollo_inference::ModelFiles, env: &WorkerEnv<'_>,
 ) -> ModelHandle {
     let cfg = model.clone();
     let files = files.clone();

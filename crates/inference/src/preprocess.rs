@@ -29,9 +29,7 @@ impl Normalization {
 /// Resize each image to `size`×`size`, convert to CHW f32 in [0,1], normalize, and
 /// stack into a batch tensor `(B, 3, size, size)`.
 pub(crate) fn preprocess(
-    images: &[&DecodedImage],
-    norm: &Normalization,
-    device: &Device,
+    images: &[&DecodedImage], norm: &Normalization, device: &Device,
 ) -> Result<Tensor, InferenceError> {
     let mean = Tensor::from_vec(norm.mean.to_vec(), (3, 1, 1), device)?;
     let std = Tensor::from_vec(norm.std.to_vec(), (3, 1, 1), device)?;
@@ -121,10 +119,13 @@ fn read_size(v: &serde_json::Value) -> Option<usize> {
     if let Some(n) = size.as_u64() {
         return Some(n as usize);
     }
-    if let Some(h) = size.get("height").and_then(|x| x.as_u64()) {
+    if let Some(h) = size.get("height").and_then(serde_json::Value::as_u64) {
         return Some(h as usize);
     }
-    if let Some(s) = size.get("shortest_edge").and_then(|x| x.as_u64()) {
+    if let Some(s) = size
+        .get("shortest_edge")
+        .and_then(serde_json::Value::as_u64)
+    {
         return Some(s as usize);
     }
     None

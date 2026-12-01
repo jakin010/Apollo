@@ -35,10 +35,7 @@ const MAX_CONNECTIONS: usize = 64;
 /// address `health`, to the peers `list` admits, until `lc` stops. Call it
 /// inside the runtime. Returns the address it serves on.
 pub(crate) async fn start(
-    health: SocketAddr,
-    port: u16,
-    list: Option<Arc<Allowlist>>,
-    lc: &Lifecycle,
+    health: SocketAddr, port: u16, list: Option<Arc<Allowlist>>, lc: &Lifecycle,
 ) -> anyhow::Result<Option<SocketAddr>> {
     if port == 0 {
         return Ok(None);

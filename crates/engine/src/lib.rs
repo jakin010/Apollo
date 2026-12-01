@@ -56,6 +56,8 @@ mod worker;
 #[cfg(test)]
 mod multi_instance_tests;
 #[cfg(any(test, feature = "test-util"))]
+// Test helpers: a failed unwrap is a failed test.
+#[allow(clippy::unwrap_used)]
 pub mod testing;
 #[cfg(test)]
 mod tests;
@@ -219,7 +221,7 @@ impl Drop for Reservation {
             .inner
             .admitted
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for label in &self.models {
             if let Some(n) = admitted.get_mut(label) {
                 *n = n.saturating_sub(1);
@@ -239,9 +241,7 @@ impl Engine {
     /// of model weights is lazy — workers load on first use, not here. Its node
     /// id is new each time (see [`Engine::with_node`]).
     pub fn new(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
     ) -> Engine {
         Self::with_node(config, storage, webhook, uuid::Uuid::new_v4().to_string())
     }
@@ -250,9 +250,7 @@ impl Engine {
     /// (uploads, local files) stay with among instances sharing a database,
     /// the same across restarts. Its lifecycle is serving already.
     pub fn with_node(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String,
     ) -> Engine {
         let lifecycle = Lifecycle::new();
@@ -264,23 +262,16 @@ impl Engine {
     /// drains, the engine takes no tasks or webhook deliveries over from
     /// other instances; once it stops, watches and waits end.
     pub fn with_lifecycle(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
-        node: String,
-        lifecycle: Lifecycle,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
+        node: String, lifecycle: Lifecycle,
     ) -> Engine {
         Self::build(config, storage, webhook, node, lifecycle, None)
     }
 
     /// [`Engine::with_lifecycle`], with a `load_hook` for its workers.
     pub(crate) fn build(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
-        node: String,
-        lifecycle: Lifecycle,
-        load_hook: Option<LoadHook>,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
+        node: String, lifecycle: Lifecycle, load_hook: Option<LoadHook>,
     ) -> Engine {
         let (_probe, kind) = apollo_inference::select_device(config.app.device);
         tracing::info!(device = %kind, "selected compute device");
@@ -361,7 +352,7 @@ impl Engine {
     pub(crate) fn live(&self) -> Arc<Live> {
         match &self.pinned {
             Some(live) => Arc::clone(live),
-            None => Arc::clone(&self.inner.live.read().unwrap()),
+            None => Arc::clone(&self.inner.live.read().expect("live lock poisoned")),
         }
     }
 
@@ -382,7 +373,7 @@ impl Engine {
             self.inner
                 .live
                 .read()
-                .unwrap()
+                .expect("live lock poisoned")
                 .registry
                 .preloads_attempted()
         })
@@ -396,8 +387,7 @@ impl Engine {
     /// so none of its writes is dropped or overtaken by a later one. Lease
     /// renewals have a limit of their own, from `[database].lease_secs`.
     async fn within<T>(
-        &self,
-        work: impl Future<Output = Result<T, EngineError>>,
+        &self, work: impl Future<Output = Result<T, EngineError>>,
     ) -> Result<T, EngineError> {
         match self.config().database.timeout {
             0 => work.await,
@@ -489,9 +479,7 @@ impl Engine {
     /// caller then owns an `Input::Bytes` file it staged, as it does when
     /// `submit` fails.
     pub async fn submit(
-        &self,
-        submission: Submission,
-        owner: Option<String>,
+        &self, submission: Submission, owner: Option<String>,
     ) -> Result<Submitted, EngineError> {
         let result = self.submit_once(submission, owner).await;
         self.record_submission(result.as_ref().map(|s| s.existing));
@@ -518,9 +506,7 @@ impl Engine {
     }
 
     async fn submit_once(
-        &self,
-        submission: Submission,
-        owner: Option<String>,
+        &self, submission: Submission, owner: Option<String>,
     ) -> Result<Submitted, EngineError> {
         let (serialized, earlier) = self
             .within(async {
@@ -617,7 +603,7 @@ impl Engine {
             .inner
             .admitted
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         check_models(&live, &admitted, models)?;
         let max_pending = live.max_pending;
         let prev = self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -642,7 +628,7 @@ impl Engine {
             .inner
             .admitted
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for label in models {
             *admitted.entry(label.clone()).or_default() += 1;
         }
@@ -657,9 +643,7 @@ impl Engine {
     /// of being checked as a new submission (and maybe refused as overloaded
     /// by the first one's reservation).
     pub async fn find_request_settled(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, EngineError> {
         let lock = self.request_lock(owner, request_id);
         self.within(async {
@@ -679,7 +663,7 @@ impl Engine {
             .inner
             .idempotency
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Forget keys nobody holds any more, so this stays as small as the
         // number of keyed submissions in progress.
         locks.retain(|_, lock| lock.strong_count() > 0);
@@ -694,9 +678,7 @@ impl Engine {
 
     /// The task `owner` submitted with `request_id`, if any.
     pub async fn find_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, EngineError> {
         self.within(async {
             Ok(self
@@ -729,7 +711,7 @@ impl Engine {
                 .inner
                 .admitted
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             check_models(&live, &admitted, &models)?;
         }
         let max_pending = live.max_pending;
@@ -746,9 +728,7 @@ impl Engine {
     /// (a pipeline step with an `input` classifies text an earlier step read,
     /// so its models are only checked to be enabled).
     fn resolve(
-        &self,
-        input: &Input,
-        run: &Run,
+        &self, input: &Input, run: &Run,
     ) -> Result<(Vec<String>, Option<String>), EngineError> {
         let live = self.live();
         let (models, pipeline) = match run {
@@ -884,7 +864,7 @@ impl Engine {
                 .inner
                 .runs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&id)
                 .cloned();
             if let Some(run) = run {
@@ -946,9 +926,7 @@ fn request_task_id(owner: Option<&str>, request_id: &str) -> String {
 /// Refuse an item when one of its `models` already has its own `max_pending`
 /// items admitted.
 fn check_models(
-    live: &Live,
-    admitted: &HashMap<String, usize>,
-    models: &[String],
+    live: &Live, admitted: &HashMap<String, usize>, models: &[String],
 ) -> Result<(), EngineError> {
     for label in models {
         let limit = live

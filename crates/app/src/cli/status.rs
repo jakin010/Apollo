@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::status::{self, Rates, StatusReport};
 
 #[derive(Args)]
-pub struct StatusArgs {
+pub(super) struct StatusArgs {
     /// Print the full status as JSON (for scripts and monitoring). With
     /// `--watch`, one JSON object per line per refresh.
     #[arg(long)]
@@ -85,9 +85,9 @@ fn fetch(pid: u32) -> Probe {
     ))
 }
 
-pub fn run(args: StatusArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: &StatusArgs) -> anyhow::Result<()> {
     if args.watch {
-        return watch(&args);
+        return watch(args);
     }
     match probe() {
         Probe::NotRunning(msg) => {

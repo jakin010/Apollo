@@ -69,11 +69,7 @@ pub fn sign(secret: &[u8], timestamp: i64, payload: &[u8]) -> String {
 /// receiver's current unix time, and the accepted clock window. The comparison is
 /// constant-time.
 pub fn verify(
-    secret: &[u8],
-    signature: Option<&str>,
-    timestamp: Option<&str>,
-    payload: &[u8],
-    now: i64,
+    secret: &[u8], signature: Option<&str>, timestamp: Option<&str>, payload: &[u8], now: i64,
     tolerance: Duration,
 ) -> Result<(), SignatureError> {
     let (Some(signature), Some(timestamp)) = (signature, timestamp) else {

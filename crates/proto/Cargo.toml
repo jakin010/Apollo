@@ -19,3 +19,6 @@ thiserror = "2"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+
+[lints]
+workspace = true

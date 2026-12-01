@@ -309,7 +309,12 @@ impl Config {
             }
         }
 
-        if self.auth.blocklist_subjects.iter().any(|s| s.is_empty()) {
+        if self
+            .auth
+            .blocklist_subjects
+            .iter()
+            .any(std::string::String::is_empty)
+        {
             errs.push(
                 "auth.blocklist_subjects: a subject can't be empty (tokens always have one)".into(),
             );
@@ -369,7 +374,9 @@ impl Config {
 
         match self.database.backend {
             Backend::Postgres if self.database.postgres.is_none() => {
-                errs.push("database.backend = 'postgres' but [database.postgres] is missing".into())
+                errs.push(
+                    "database.backend = 'postgres' but [database.postgres] is missing".into(),
+                );
             }
             Backend::Surrealdb if self.database.surrealdb.is_none() => errs
                 .push("database.backend = 'surrealdb' but [database.surrealdb] is missing".into()),
@@ -426,11 +433,7 @@ impl Config {
     /// A step's `input`: a model of an earlier step that reads text, and
     /// only text models in the step to classify it.
     fn check_step_input(
-        &self,
-        name: &str,
-        pipeline: &PipelineConfig,
-        step: &PipelineStep,
-        source: &str,
+        &self, name: &str, pipeline: &PipelineConfig, step: &PipelineStep, source: &str,
         errs: &mut Vec<String>,
     ) {
         let order = step.order;
@@ -731,8 +734,7 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
 /// of `categories`; blank lines and `#` comments allowed. Mirrors the parser
 /// in `apollo-inference`, so a broken list is rejected before it is used.
 fn check_hash_list(
-    path: &Path,
-    categories: &std::collections::BTreeMap<String, String>,
+    path: &Path, categories: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     for (n, line) in text.lines().enumerate() {

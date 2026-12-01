@@ -1,19 +1,21 @@
 //! `drain`: take the running server out of load balancers' rotation without
 //! stopping it, or back in with `--undo`.
 
+use std::fmt::Write as _;
+
 use anyhow::{Context, anyhow};
 use clap::Args;
 
 use crate::status::DrainOutcome;
 
 #[derive(Args)]
-pub struct DrainArgs {
+pub(super) struct DrainArgs {
     /// Take it back into rotation.
     #[arg(long)]
     undo: bool,
 }
 
-pub fn run(args: DrainArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: &DrainArgs) -> anyhow::Result<()> {
     let pid = crate::daemon::PidFile::read()?
         .ok_or_else(|| anyhow!("apollo is not running (or is still opening its database)"))?;
     if !crate::daemon::is_alive(pid) {
@@ -56,7 +58,8 @@ fn render(o: &DrainOutcome) -> String {
     } else if o.ready {
         out.push_str("  ready for work\n");
     } else {
-        out.push_str(&format!("  not ready: {}\n", o.phase));
+        // Writing to a String cannot fail.
+        let _ = writeln!(out, "  not ready: {}", o.phase);
     }
     out
 }

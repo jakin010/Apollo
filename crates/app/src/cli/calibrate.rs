@@ -16,6 +16,7 @@
 //! five) counts as scoring 0.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use apollo_domain::{
 use apollo_engine::{Engine, Run, Submission};
 
 #[derive(Args)]
-pub struct CalibrateArgs {
+pub(super) struct CalibrateArgs {
     /// The model to calibrate (its `[models.<name>]` name).
     #[arg(long)]
     model: String,
@@ -68,7 +69,7 @@ fn parse_fraction(s: &str) -> Result<f64, String> {
     }
 }
 
-pub fn run(args: CalibrateArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: CalibrateArgs) -> anyhow::Result<()> {
     init_logging();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -259,10 +260,7 @@ impl Drop for Scratch {
 /// The config the calibration engine runs: only `model`, nothing that stops
 /// a scan or hides a score early, and a database in `scratch`.
 fn calibration_config(
-    config: &Config,
-    model: &str,
-    scratch: &Path,
-    roots: Vec<String>,
+    config: &Config, model: &str, scratch: &Path, roots: Vec<String>,
 ) -> anyhow::Result<Config> {
     let mut cfg = config.clone();
     let mut m = cfg
@@ -337,9 +335,7 @@ fn without_thresholds(path: &Path) -> anyhow::Result<String> {
 type Scores = Result<BTreeMap<u32, f32>, String>;
 
 async fn score_all(
-    engine: &Engine,
-    model: &str,
-    examples: &[Example],
+    engine: &Engine, model: &str, examples: &[Example],
 ) -> anyhow::Result<Vec<Scores>> {
     let mut ids = Vec::with_capacity(examples.len());
     for ex in examples {
@@ -720,10 +716,7 @@ async fn calibrate(args: CalibrateArgs) -> anyhow::Result<()> {
 
 /// Write the recommended thresholds; returns what changed.
 fn write_thresholds(
-    config_path: &Path,
-    model: &str,
-    cfg: &apollo_config::ModelConfig,
-    labels: &[LabelReport],
+    config_path: &Path, model: &str, cfg: &apollo_config::ModelConfig, labels: &[LabelReport],
 ) -> anyhow::Result<Vec<String>> {
     let mut written = Vec::new();
 
@@ -802,14 +795,17 @@ fn render(r: &Report, cfg: &apollo_config::ModelConfig) -> String {
         )
     };
     for l in &r.labels {
-        out.push_str(&format!(
-            "\nlabel {} '{}': {} positive, {} negative\n",
+        // Writing to a String cannot fail.
+        let _ = writeln!(
+            out,
+            "\nlabel {} '{}': {} positive, {} negative",
             l.id, l.name, l.positives, l.negatives
-        ));
+        );
         out.push_str("  threshold  precision  recall  F1     FPR    TP / FP / FN / TN\n");
         for p in &l.points {
-            out.push_str(&format!(
-                "  {:<9}  {:<9}  {:<6}  {:<5}  {:<5}  {} / {} / {} / {}\n",
+            let _ = writeln!(
+                out,
+                "  {:<9}  {:<9}  {:<6}  {:<5}  {:<5}  {} / {} / {} / {}",
                 p.threshold.to_string(),
                 num(p.precision),
                 num(p.recall),
@@ -819,32 +815,41 @@ fn render(r: &Report, cfg: &apollo_config::ModelConfig) -> String {
                 p.fp,
                 p.fn_,
                 p.tn
-            ));
+            );
         }
         match &l.best_f1 {
-            Some(p) => out.push_str(&format!("  best F1: {}\n", point(p))),
+            Some(p) => {
+                let _ = writeln!(out, "  best F1: {}", point(p));
+            }
             None => out.push_str("  best F1: - (needs positive examples)\n"),
         }
         match &l.recommended {
-            Some(p) => out.push_str(&format!(
-                "  lowest threshold with precision >= {}: {}\n",
-                r.target_precision,
-                point(p)
-            )),
-            None => out.push_str(&format!(
-                "  no threshold reaches precision {}\n",
-                r.target_precision
-            )),
+            Some(p) => {
+                let _ = writeln!(
+                    out,
+                    "  lowest threshold with precision >= {}: {}",
+                    r.target_precision,
+                    point(p)
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  no threshold reaches precision {}",
+                    r.target_precision
+                );
+            }
         }
     }
     if let Some(trigger) = &cfg.early_exit {
-        out.push_str(&format!(
-            "\ncurrent early_exit: labels {:?}, threshold {}\n",
+        let _ = writeln!(
+            out,
+            "\ncurrent early_exit: labels {:?}, threshold {}",
             trigger.labels, trigger.threshold
-        ));
+        );
     }
     for w in &r.written {
-        out.push_str(&format!("wrote {w}\n"));
+        let _ = writeln!(out, "wrote {w}");
     }
     if !r.written.is_empty() {
         out.push_str("run `apollo reload` to apply it to a running server\n");

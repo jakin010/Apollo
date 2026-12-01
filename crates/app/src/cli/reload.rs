@@ -1,19 +1,21 @@
 //! `reload`: apply the edited config file to the running server without a
 //! restart (the same as sending it SIGHUP, but with the outcome reported).
 
+use std::fmt::Write as _;
+
 use anyhow::{Context, anyhow};
 use clap::Args;
 
 use crate::status::ReloadOutcome;
 
 #[derive(Args)]
-pub struct ReloadArgs {
+pub(super) struct ReloadArgs {
     /// Print the outcome as JSON.
     #[arg(long)]
     json: bool,
 }
 
-pub fn run(args: ReloadArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: &ReloadArgs) -> anyhow::Result<()> {
     let pid = crate::daemon::PidFile::read()?
         .ok_or_else(|| anyhow!("apollo is not running (or is still opening its database)"))?;
     if !crate::daemon::is_alive(pid) {
@@ -50,20 +52,22 @@ fn render(o: &ReloadOutcome) -> String {
         ("removed", &o.removed),
     ] {
         if !names.is_empty() {
-            out.push_str(&format!("  models {what}: {}\n", list(names)));
+            // Writing to a String cannot fail.
+            let _ = writeln!(out, "  models {what}: {}", list(names));
         }
     }
     if !o.kept.is_empty() {
-        out.push_str(&format!("  models kept: {}\n", list(&o.kept)));
+        let _ = writeln!(out, "  models kept: {}", list(&o.kept));
     }
     if !o.restart_required.is_empty() {
-        out.push_str(&format!(
-            "  restart to apply: {} (the running values stay until then)\n",
+        let _ = writeln!(
+            out,
+            "  restart to apply: {} (the running values stay until then)",
             list(&o.restart_required)
-        ));
+        );
     }
     for warning in &o.warnings {
-        out.push_str(&format!("  warning: {warning}\n"));
+        let _ = writeln!(out, "  warning: {warning}");
     }
     out
 }

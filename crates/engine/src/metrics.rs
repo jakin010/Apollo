@@ -53,7 +53,7 @@ impl Histogram {
     }
 
     pub(crate) fn observe(&self, value: f64) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().expect("histogram lock poisoned");
         if let Some(i) = self.bounds.iter().position(|&b| value <= b) {
             s.counts[i] += 1;
         }
@@ -66,7 +66,7 @@ impl Histogram {
     }
 
     fn snapshot(&self) -> HistogramState {
-        self.state.lock().unwrap().clone()
+        self.state.lock().expect("histogram lock poisoned").clone()
     }
 }
 
@@ -76,18 +76,27 @@ pub(crate) struct CounterVec(Mutex<BTreeMap<Vec<&'static str>, u64>>);
 
 impl CounterVec {
     pub(crate) fn inc(&self, labels: &[&'static str]) {
-        *self.0.lock().unwrap().entry(labels.to_vec()).or_default() += 1;
+        *self
+            .0
+            .lock()
+            .expect("counter lock poisoned")
+            .entry(labels.to_vec())
+            .or_default() += 1;
     }
 
     /// Give `labels` a series at 0, if it has none yet.
     pub(crate) fn touch(&self, labels: &[&'static str]) {
-        self.0.lock().unwrap().entry(labels.to_vec()).or_default();
+        self.0
+            .lock()
+            .expect("counter lock poisoned")
+            .entry(labels.to_vec())
+            .or_default();
     }
 
     pub(crate) fn snapshot(&self) -> Vec<(Vec<&'static str>, u64)> {
         self.0
             .lock()
-            .unwrap()
+            .expect("counter lock poisoned")
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect()
@@ -174,7 +183,7 @@ impl Metrics {
         Arc::clone(
             self.models
                 .lock()
-                .unwrap()
+                .expect("models lock poisoned")
                 .entry(name.to_string())
                 .or_insert_with(|| Arc::new(ModelMetrics::new())),
         )
@@ -185,7 +194,7 @@ impl Metrics {
         Arc::clone(
             self.blocklists
                 .lock()
-                .unwrap()
+                .expect("blocklists lock poisoned")
                 .entry(name.to_string())
                 .or_default(),
         )
@@ -500,7 +509,7 @@ impl Engine {
         let models: Vec<(String, Arc<ModelMetrics>)> = m
             .models
             .lock()
-            .unwrap()
+            .expect("models lock poisoned")
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
@@ -597,7 +606,7 @@ impl Engine {
         let lists: Vec<(String, Arc<ListMetrics>)> = m
             .blocklists
             .lock()
-            .unwrap()
+            .expect("blocklists lock poisoned")
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();

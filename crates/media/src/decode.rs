@@ -24,16 +24,13 @@ pub fn decode_image(bytes: &[u8], max_pixels: Option<u64>) -> Result<DecodedImag
 /// [`decode_image`] without applying the EXIF orientation: the pixels as
 /// stored, as most image tools (Meta's PDQ hasher among them) read them.
 pub fn decode_image_as_stored(
-    bytes: &[u8],
-    max_pixels: Option<u64>,
+    bytes: &[u8], max_pixels: Option<u64>,
 ) -> Result<DecodedImage, MediaError> {
     decode(bytes, max_pixels, false)
 }
 
 fn decode(
-    bytes: &[u8],
-    max_pixels: Option<u64>,
-    upright: bool,
+    bytes: &[u8], max_pixels: Option<u64>, upright: bool,
 ) -> Result<DecodedImage, MediaError> {
     if let Some(max_px) = max_pixels {
         // Read just the header (no full decode, no large allocation) and reject an

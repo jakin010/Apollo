@@ -52,8 +52,7 @@ fn require_blocklist_writer<T>(request: &Request<T>) -> Result<String, Status> {
 #[tonic::async_trait]
 impl Blocklist for BlocklistService {
     async fn create_list(
-        &self,
-        request: Request<CreateListRequest>,
+        &self, request: Request<CreateListRequest>,
     ) -> Result<Response<BlocklistInfo>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let list =
@@ -67,8 +66,7 @@ impl Blocklist for BlocklistService {
     }
 
     async fn add_hashes(
-        &self,
-        request: Request<AddHashesRequest>,
+        &self, request: Request<AddHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
@@ -80,29 +78,27 @@ impl Blocklist for BlocklistService {
             .blocklist_add(&list, adds, &subject)
             .await
             .map_err(engine_to_status)?;
-        Ok(Response::new(convert::list_version_to_proto(written)))
+        Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn remove_hashes(
-        &self,
-        request: Request<RemoveHashesRequest>,
+        &self, request: Request<RemoveHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(req.list).map_err(invalid)?;
-        let removes = convert::removals_from_proto(req.hashes).map_err(invalid)?;
+        let removes = convert::removals_from_proto(&req.hashes).map_err(invalid)?;
         let written = self
             .engine
             .blocklist_remove(&list, removes, &subject)
             .await
             .map_err(engine_to_status)?;
-        Ok(Response::new(convert::list_version_to_proto(written)))
+        Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn list_hashes(
-        &self,
-        request: Request<ListHashesRequest>,
+        &self, request: Request<ListHashesRequest>,
     ) -> Result<Response<ListHashesResponse>, Status> {
         require_blocklist_writer(&request)?;
         let req = request.into_inner();
@@ -116,15 +112,12 @@ impl Blocklist for BlocklistService {
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::hash_page_to_proto(
-            entries,
-            limit,
-            header.version,
+            entries, limit, header.version,
         )))
     }
 
     async fn get_version(
-        &self,
-        request: Request<GetVersionRequest>,
+        &self, request: Request<GetVersionRequest>,
     ) -> Result<Response<BlocklistInfo>, Status> {
         require_blocklist_writer(&request)?;
         let list =
@@ -141,8 +134,7 @@ impl Blocklist for BlocklistService {
 /// Wrap an [`Engine`] as the `Blocklist` tonic service with the PASETO auth
 /// interceptor applied, ready to `add_service` to a `Server`.
 pub fn blocklist_service(
-    engine: Engine,
-    auth: AuthInterceptor,
+    engine: Engine, auth: AuthInterceptor,
 ) -> InterceptedService<BlocklistServer<BlocklistService>, AuthInterceptor> {
     BlocklistServer::with_interceptor(BlocklistService::new(engine), auth)
 }
@@ -226,10 +218,7 @@ mod tests {
 
     /// The code every RPC answers a caller (`subject`, `admin`, `writer`) with.
     async fn codes(
-        svc: &BlocklistService,
-        subject: Option<&str>,
-        admin: bool,
-        writer: bool,
+        svc: &BlocklistService, subject: Option<&str>, admin: bool, writer: bool,
     ) -> [Code; 5] {
         let caller = |msg| as_caller(msg, subject, admin, writer);
         [
@@ -542,13 +531,13 @@ mod tests {
             let c = client(subject).await.unwrap();
             match c.create_blocklist("known").await {
                 Err(apollo_client::ClientError::Status(s)) => {
-                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}")
+                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}");
                 }
                 other => panic!("{subject}: expected PERMISSION_DENIED, got {other:?}"),
             }
             match c.blocklist_version("known").await {
                 Err(apollo_client::ClientError::Status(s)) => {
-                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}")
+                    assert_eq!(s.code(), Code::PermissionDenied, "{subject}: {s:?}");
                 }
                 other => panic!("{subject}: expected PERMISSION_DENIED, got {other:?}"),
             }
@@ -606,7 +595,7 @@ mod tests {
         let client = apollo_client::Client::connect(url).await.unwrap();
         match client.blocklist_version("known").await {
             Err(apollo_client::ClientError::Status(s)) => {
-                assert_eq!(s.code(), Code::PermissionDenied, "{s:?}")
+                assert_eq!(s.code(), Code::PermissionDenied, "{s:?}");
             }
             other => panic!("expected PERMISSION_DENIED, got {other:?}"),
         }

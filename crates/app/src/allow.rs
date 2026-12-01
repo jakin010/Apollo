@@ -52,8 +52,7 @@ pub(crate) fn publish(tx: &watch::Sender<Published>, next: Published) -> bool {
 /// A config section's `allow` list, as its `allowlist()` parsed it, with
 /// the errors under `field` (`metrics.allow`). `None` admits everyone.
 pub(crate) fn parsed(
-    field: &str,
-    list: Result<Option<Allowlist>, Vec<String>>,
+    field: &str, list: Result<Option<Allowlist>, Vec<String>>,
 ) -> anyhow::Result<Option<Arc<Allowlist>>> {
     let list = list.map_err(|errs| anyhow!("{field} {}", errs.join("; ")))?;
     Ok(list.map(Arc::new))
@@ -144,10 +143,7 @@ impl Guard {
     /// task that logs the summary of refusals left out of the log once a
     /// minute.
     pub(crate) fn new(
-        listener: &'static str,
-        field: &'static str,
-        local: SocketAddr,
-        rules: Rules,
+        listener: &'static str, field: &'static str, local: SocketAddr, rules: Rules,
         count: CountHook,
     ) -> Self {
         let log = RefusalLog::new(listener, local, field, Instant::now());
@@ -168,7 +164,11 @@ impl Guard {
     /// Count `peer`'s refusal, and log it if the log has room.
     fn refuse(&self, peer: IpAddr) {
         (self.count)(self.listener);
-        let line = self.log.lock().unwrap().refused(peer, Instant::now());
+        let line = self
+            .log
+            .lock()
+            .expect("refusal log lock poisoned")
+            .refused(peer, Instant::now());
         if let Some(line) = line {
             tracing::warn!("{line}");
         }
@@ -185,7 +185,7 @@ fn spawn_summaries(log: Weak<Mutex<RefusalLog>>) {
             let Some(log) = log.upgrade() else {
                 return;
             };
-            let summary = log.lock().unwrap().summary();
+            let summary = log.lock().expect("refusal log lock poisoned").summary();
             if let Some(summary) = summary {
                 tracing::warn!("{summary}");
             }
@@ -197,8 +197,7 @@ fn spawn_summaries(log: Weak<Mutex<RefusalLog>>) {
 /// counted, logged and reset (`SO_LINGER` 0: an RST, and no TIME_WAIT on
 /// this side). Accept errors are retried as axum does.
 pub(crate) async fn accept_allowed(
-    listener: &mut TcpListener,
-    guard: &Guard,
+    listener: &mut TcpListener, guard: &Guard,
 ) -> (TcpStream, SocketAddr) {
     loop {
         let (stream, peer) = <TcpListener as axum::serve::Listener>::accept(listener).await;
@@ -269,9 +268,7 @@ fn guarded(router: Router, guard: Guard) -> Router {
 /// 403, and `connection: close`, so the client reconnects and is refused at
 /// accept.
 async fn check(
-    State(guard): State<Guard>,
-    ConnectInfo(peer): ConnectInfo<PeerAddr>,
-    request: Request,
+    State(guard): State<Guard>, ConnectInfo(peer): ConnectInfo<PeerAddr>, request: Request,
     next: Next,
 ) -> Response {
     if guard.allows(peer.ip()) {
@@ -316,10 +313,7 @@ pub(crate) struct RefusalLog {
 
 impl RefusalLog {
     pub(crate) fn new(
-        listener: &'static str,
-        local: SocketAddr,
-        field: &'static str,
-        now: Instant,
+        listener: &'static str, local: SocketAddr, field: &'static str, now: Instant,
     ) -> Self {
         Self {
             listener,
@@ -427,7 +421,10 @@ mod tests {
     use crate::health::tests::{ask, closed};
 
     fn list(entries: &[&str]) -> Option<Arc<Allowlist>> {
-        let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+        let entries: Vec<String> = entries
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         Some(Arc::new(Allowlist::parse(&entries).unwrap()))
     }
 

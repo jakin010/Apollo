@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 /// Apollo — a gRPC service that runs ML classification models over images and video.
 #[derive(Parser)]
 #[command(name = "apollo", version, about, long_about = None)]
-pub struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Command,
 }
@@ -56,20 +56,20 @@ enum Command {
 }
 
 impl Cli {
-    pub fn run(self) -> anyhow::Result<()> {
+    pub(crate) fn run(self) -> anyhow::Result<()> {
         match self.command {
-            Command::Start(args) => start::run(args),
+            Command::Start(args) => start::run(&args),
             Command::Stop(args) => stop::run(args),
-            Command::Status(args) => status::run(args),
-            Command::Reload(args) => reload::run(args),
-            Command::Drain(args) => drain::run(args),
+            Command::Status(args) => status::run(&args),
+            Command::Reload(args) => reload::run(&args),
+            Command::Drain(args) => drain::run(&args),
             Command::Config(cmd) => config::run(cmd),
             Command::Calibrate(args) => calibrate::run(args),
-            Command::Hash(args) => hash::run(args),
+            Command::Hash(args) => hash::run(&args),
             Command::Keygen(args) => keys::run_keygen(args),
-            Command::Token(args) => keys::run_token(args),
+            Command::Token(args) => keys::run_token(&args),
             Command::Revoke(args) => keys::run_revoke(args),
-            Command::PublishKey(args) => keys::run_publish_key(args),
+            Command::PublishKey(args) => keys::run_publish_key(&args),
         }
     }
 }
@@ -94,12 +94,7 @@ mod tests {
     fn parses_start_with_overrides() {
         assert!(Cli::try_parse_from(["apollo", "start", "--port", "8080", "--daemon"]).is_ok());
         let cli = Cli::try_parse_from([
-            "apollo",
-            "start",
-            "--health-port",
-            "9500",
-            "--metrics-port",
-            "9501",
+            "apollo", "start", "--health-port", "9500", "--metrics-port", "9501",
         ])
         .unwrap();
         let super::Command::Start(args) = cli.command else {
@@ -129,25 +124,14 @@ mod tests {
         assert!(Cli::try_parse_from(["apollo", "publish-key", "--replace"]).is_ok());
         assert!(
             Cli::try_parse_from([
-                "apollo",
-                "publish-key",
-                "--public-key",
-                "k",
-                "--secret-key-file",
-                "f"
+                "apollo", "publish-key", "--public-key", "k", "--secret-key-file", "f"
             ])
             .is_err()
         );
         assert!(Cli::try_parse_from(["apollo", "revoke", "--undo", "--id", "x"]).is_ok());
         assert!(
             Cli::try_parse_from([
-                "apollo",
-                "token",
-                "--subject",
-                "s",
-                "--no-db-check",
-                "--config",
-                "c.toml"
+                "apollo", "token", "--subject", "s", "--no-db-check", "--config", "c.toml"
             ])
             .is_ok()
         );

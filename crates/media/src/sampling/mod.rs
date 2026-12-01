@@ -30,9 +30,7 @@ pub struct FrameRef {
 /// `(timestamp, priority)`: scene cuts carry their scene score (used to keep the
 /// strongest when a frame budget cannot fit them all); other methods none.
 pub async fn step_samples(
-    share: &VideoShare,
-    step: &SamplingStep,
-    seed: u64,
+    share: &VideoShare, step: &SamplingStep, seed: u64,
 ) -> Result<Vec<(f64, Option<f32>)>, MediaError> {
     let info = share.info();
     let plain = |times: Vec<f64>| times.into_iter().map(|t| (t, None)).collect();

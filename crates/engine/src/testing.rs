@@ -41,10 +41,7 @@ impl Storage for HeldCreate {
         self.inner.migrate().await
     }
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<(), StorageError> {
         // One permit per write: consumed, not returned.
         self.release.acquire().await.unwrap().forget();
@@ -57,10 +54,7 @@ impl Storage for HeldCreate {
         self.inner.get_task(id).await
     }
     async fn set_task_state(
-        &self,
-        id: &str,
-        state: TaskState,
-        fence: Fence<'_>,
+        &self, id: &str, state: TaskState, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner.set_task_state(id, state, fence).await
     }
@@ -68,12 +62,8 @@ impl Storage for HeldCreate {
         self.inner.cancel_task_if_active(id).await
     }
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&apollo_domain::TaskError>,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, state: ItemState,
+        error: Option<&apollo_domain::TaskError>, fence: Fence<'_>,
         delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
@@ -81,22 +71,15 @@ impl Storage for HeldCreate {
             .await
     }
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &apollo_domain::TaskError,
-        models: &[String],
-        fence: Fence<'_>,
-        delivery: apollo_storage::Delivery<'_>,
+        &self, task_id: &str, item: usize, error: &apollo_domain::TaskError, models: &[String],
+        fence: Fence<'_>, delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_failed(task_id, item, error, models, fence, delivery)
             .await
     }
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, StorageError> {
         self.inner.find_task_by_request(owner, request_id).await
     }
@@ -104,52 +87,33 @@ impl Storage for HeldCreate {
         self.inner.list_tasks(query).await
     }
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .upsert_model_result(task_id, item, label, result, fence)
             .await
     }
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[apollo_domain::Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[apollo_domain::Sample],
     ) -> Result<(), StorageError> {
         self.inner
             .append_samples(task_id, item, label, samples)
             .await
     }
     async fn load_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<apollo_domain::Sample>, StorageError> {
         self.inner.load_samples(task_id, item, label).await
     }
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<(), StorageError> {
         self.inner
             .set_steps_completed(task_id, item, label, steps)
             .await
     }
     async fn steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<u32, StorageError> {
         self.inner.steps_completed(task_id, item, label).await
     }
@@ -167,13 +131,8 @@ impl Storage for HeldCreate {
     }
 
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>, StorageError> {
         self.inner
             .claimable_tasks(mode, node, skip, grace, after, limit)
@@ -181,19 +140,13 @@ impl Storage for HeldCreate {
     }
 
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>, StorageError> {
         self.inner.claim_task(id, lease, mode, grace).await
     }
 
     async fn renew_claims(
-        &self,
-        held: &[Held],
-        ttl: Duration,
+        &self, held: &[Held], ttl: Duration,
     ) -> Result<Vec<Renewal>, StorageError> {
         self.inner.renew_claims(held, ttl).await
     }
@@ -202,30 +155,20 @@ impl Storage for HeldCreate {
         self.inner.release_claims(held).await
     }
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: apollo_storage::ClaimMode,
-        ttl: std::time::Duration,
-        limit: usize,
+        &self, holder: &str, target: Option<&str>, mode: apollo_storage::ClaimMode,
+        ttl: std::time::Duration, limit: usize,
     ) -> Result<Vec<apollo_storage::PendingWebhook>, StorageError> {
         self.inner
             .claim_pending_webhooks(holder, target, mode, ttl, limit)
             .await
     }
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[apollo_storage::PendingWebhook],
-        ttl: std::time::Duration,
+        &self, holder: &str, items: &[apollo_storage::PendingWebhook], ttl: std::time::Duration,
     ) -> Result<Vec<bool>, StorageError> {
         self.inner.renew_webhook_claims(holder, items, ttl).await
     }
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         self.inner
             .release_webhook_claim(task_id, item, holder)
@@ -235,9 +178,7 @@ impl Storage for HeldCreate {
         self.inner.auth_key().await
     }
     async fn publish_auth_key(
-        &self,
-        public_key: &str,
-        node: &str,
+        &self, public_key: &str, node: &str,
     ) -> Result<apollo_storage::SharedKey, StorageError> {
         self.inner.publish_auth_key(public_key, node).await
     }
@@ -245,14 +186,12 @@ impl Storage for HeldCreate {
         self.inner.replace_auth_key(public_key, node).await
     }
     async fn add_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<(), StorageError> {
         self.inner.add_revocation(revocation).await
     }
     async fn remove_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<bool, StorageError> {
         self.inner.remove_revocation(revocation).await
     }
@@ -260,39 +199,27 @@ impl Storage for HeldCreate {
         self.inner.revocations().await
     }
     async fn blocklist_create(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<apollo_domain::ListHeader, StorageError> {
         self.inner.blocklist_create(list).await
     }
     async fn blocklist_header(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<Option<apollo_domain::ListHeader>, StorageError> {
         self.inner.blocklist_header(list).await
     }
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[apollo_domain::BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[apollo_domain::BlockedHash], removes: &[String], actor: &str,
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
     }
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<apollo_domain::BlocklistChange>, StorageError> {
         self.inner.blocklist_changes(list, after, limit).await
     }
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
     }
@@ -302,32 +229,21 @@ impl Storage for HeldCreate {
         self.inner.items_pending_webhook().await
     }
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         self.inner
             .mark_webhook_delivered(task_id, item, holder)
             .await
     }
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_retries(task_id, item, retries, fence)
             .await
     }
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_content_hash(task_id, item, content_hash, fence)
@@ -337,44 +253,28 @@ impl Storage for HeldCreate {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<apollo_domain::ModelOutput>, StorageError> {
         self.inner
             .cache_lookup(content_hash, model, revision, fresh_after)
             .await
     }
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &apollo_domain::ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &apollo_domain::ModelOutput,
     ) -> Result<(), StorageError> {
         self.inner
             .cache_store(content_hash, model, revision, output)
             .await
     }
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>, StorageError> {
         self.inner
             .url_cache_lookup(url_hash, model, revision, fresh_after)
             .await
     }
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<(), StorageError> {
         self.inner
             .url_cache_store(url_hash, model, revision, content_hash)
@@ -516,10 +416,7 @@ impl Storage for Stalled {
         self.call("migrate", self.inner.migrate()).await
     }
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<(), StorageError> {
         self.call("create_task", self.inner.create_task(task, lease, pin))
             .await
@@ -528,10 +425,7 @@ impl Storage for Stalled {
         self.call("get_task", self.inner.get_task(id)).await
     }
     async fn set_task_state(
-        &self,
-        id: &str,
-        state: TaskState,
-        fence: Fence<'_>,
+        &self, id: &str, state: TaskState, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.call(
             "set_task_state",
@@ -547,12 +441,8 @@ impl Storage for Stalled {
         .await
     }
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&apollo_domain::TaskError>,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, state: ItemState,
+        error: Option<&apollo_domain::TaskError>, fence: Fence<'_>,
         delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.call(
@@ -563,13 +453,8 @@ impl Storage for Stalled {
         .await
     }
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &apollo_domain::TaskError,
-        models: &[String],
-        fence: Fence<'_>,
-        delivery: apollo_storage::Delivery<'_>,
+        &self, task_id: &str, item: usize, error: &apollo_domain::TaskError, models: &[String],
+        fence: Fence<'_>, delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.call(
             "set_item_failed",
@@ -579,9 +464,7 @@ impl Storage for Stalled {
         .await
     }
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, StorageError> {
         self.call(
             "find_task_by_request",
@@ -593,12 +476,7 @@ impl Storage for Stalled {
         self.call("list_tasks", self.inner.list_tasks(query)).await
     }
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.call(
             "upsert_model_result",
@@ -608,11 +486,7 @@ impl Storage for Stalled {
         .await
     }
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[apollo_domain::Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[apollo_domain::Sample],
     ) -> Result<(), StorageError> {
         self.call(
             "append_samples",
@@ -621,10 +495,7 @@ impl Storage for Stalled {
         .await
     }
     async fn load_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<apollo_domain::Sample>, StorageError> {
         self.call(
             "load_samples",
@@ -633,11 +504,7 @@ impl Storage for Stalled {
         .await
     }
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<(), StorageError> {
         self.call(
             "set_steps_completed",
@@ -646,10 +513,7 @@ impl Storage for Stalled {
         .await
     }
     async fn steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<u32, StorageError> {
         self.call(
             "steps_completed",
@@ -674,13 +538,8 @@ impl Storage for Stalled {
     }
 
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>, StorageError> {
         self.call(
             "claimable_tasks",
@@ -691,20 +550,14 @@ impl Storage for Stalled {
     }
 
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>, StorageError> {
         self.call("claim_task", self.inner.claim_task(id, lease, mode, grace))
             .await
     }
 
     async fn renew_claims(
-        &self,
-        held: &[Held],
-        ttl: Duration,
+        &self, held: &[Held], ttl: Duration,
     ) -> Result<Vec<Renewal>, StorageError> {
         self.call("renew_claims", self.inner.renew_claims(held, ttl))
             .await
@@ -715,12 +568,8 @@ impl Storage for Stalled {
             .await
     }
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: apollo_storage::ClaimMode,
-        ttl: std::time::Duration,
-        limit: usize,
+        &self, holder: &str, target: Option<&str>, mode: apollo_storage::ClaimMode,
+        ttl: std::time::Duration, limit: usize,
     ) -> Result<Vec<apollo_storage::PendingWebhook>, StorageError> {
         self.call(
             "claim_pending_webhooks",
@@ -730,10 +579,7 @@ impl Storage for Stalled {
         .await
     }
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[apollo_storage::PendingWebhook],
-        ttl: std::time::Duration,
+        &self, holder: &str, items: &[apollo_storage::PendingWebhook], ttl: std::time::Duration,
     ) -> Result<Vec<bool>, StorageError> {
         self.call(
             "renew_webhook_claims",
@@ -742,10 +588,7 @@ impl Storage for Stalled {
         .await
     }
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         self.call(
             "release_webhook_claim",
@@ -757,9 +600,7 @@ impl Storage for Stalled {
         self.call("auth_key", self.inner.auth_key()).await
     }
     async fn publish_auth_key(
-        &self,
-        public_key: &str,
-        node: &str,
+        &self, public_key: &str, node: &str,
     ) -> Result<apollo_storage::SharedKey, StorageError> {
         self.call(
             "publish_auth_key",
@@ -775,15 +616,13 @@ impl Storage for Stalled {
         .await
     }
     async fn add_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<(), StorageError> {
         self.call("add_revocation", self.inner.add_revocation(revocation))
             .await
     }
     async fn remove_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<bool, StorageError> {
         self.call(
             "remove_revocation",
@@ -795,25 +634,19 @@ impl Storage for Stalled {
         self.call("revocations", self.inner.revocations()).await
     }
     async fn blocklist_create(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<apollo_domain::ListHeader, StorageError> {
         self.call("blocklist_create", self.inner.blocklist_create(list))
             .await
     }
     async fn blocklist_header(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<Option<apollo_domain::ListHeader>, StorageError> {
         self.call("blocklist_header", self.inner.blocklist_header(list))
             .await
     }
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[apollo_domain::BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[apollo_domain::BlockedHash], removes: &[String], actor: &str,
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.call(
             "blocklist_apply",
@@ -822,10 +655,7 @@ impl Storage for Stalled {
         .await
     }
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<apollo_domain::BlocklistChange>, StorageError> {
         self.call(
             "blocklist_changes",
@@ -834,10 +664,7 @@ impl Storage for Stalled {
         .await
     }
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.call(
             "blocklist_page",
@@ -852,10 +679,7 @@ impl Storage for Stalled {
             .await
     }
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         self.call(
             "mark_webhook_delivered",
@@ -864,11 +688,7 @@ impl Storage for Stalled {
         .await
     }
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.call(
             "set_item_retries",
@@ -877,11 +697,7 @@ impl Storage for Stalled {
         .await
     }
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.call(
             "set_item_content_hash",
@@ -898,11 +714,7 @@ impl Storage for Stalled {
         .await
     }
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<apollo_domain::ModelOutput>, StorageError> {
         self.call(
             "cache_lookup",
@@ -912,11 +724,7 @@ impl Storage for Stalled {
         .await
     }
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &apollo_domain::ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &apollo_domain::ModelOutput,
     ) -> Result<(), StorageError> {
         self.call(
             "cache_store",
@@ -926,11 +734,7 @@ impl Storage for Stalled {
         .await
     }
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>, StorageError> {
         self.call(
             "url_cache_lookup",
@@ -940,11 +744,7 @@ impl Storage for Stalled {
         .await
     }
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<(), StorageError> {
         self.call(
             "url_cache_store",
@@ -984,10 +784,7 @@ impl Storage for FailFinish {
         self.inner.migrate().await
     }
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<(), StorageError> {
         self.inner.create_task(task, lease, pin).await
     }
@@ -995,10 +792,7 @@ impl Storage for FailFinish {
         self.inner.get_task(id).await
     }
     async fn set_task_state(
-        &self,
-        id: &str,
-        state: TaskState,
-        fence: Fence<'_>,
+        &self, id: &str, state: TaskState, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         let finish = matches!(
             state,
@@ -1018,12 +812,8 @@ impl Storage for FailFinish {
         self.inner.cancel_task_if_active(id).await
     }
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&apollo_domain::TaskError>,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, state: ItemState,
+        error: Option<&apollo_domain::TaskError>, fence: Fence<'_>,
         delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
@@ -1031,22 +821,15 @@ impl Storage for FailFinish {
             .await
     }
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &apollo_domain::TaskError,
-        models: &[String],
-        fence: Fence<'_>,
-        delivery: apollo_storage::Delivery<'_>,
+        &self, task_id: &str, item: usize, error: &apollo_domain::TaskError, models: &[String],
+        fence: Fence<'_>, delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_failed(task_id, item, error, models, fence, delivery)
             .await
     }
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, StorageError> {
         self.inner.find_task_by_request(owner, request_id).await
     }
@@ -1054,52 +837,33 @@ impl Storage for FailFinish {
         self.inner.list_tasks(query).await
     }
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .upsert_model_result(task_id, item, label, result, fence)
             .await
     }
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[apollo_domain::Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[apollo_domain::Sample],
     ) -> Result<(), StorageError> {
         self.inner
             .append_samples(task_id, item, label, samples)
             .await
     }
     async fn load_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<apollo_domain::Sample>, StorageError> {
         self.inner.load_samples(task_id, item, label).await
     }
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<(), StorageError> {
         self.inner
             .set_steps_completed(task_id, item, label, steps)
             .await
     }
     async fn steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<u32, StorageError> {
         self.inner.steps_completed(task_id, item, label).await
     }
@@ -1117,13 +881,8 @@ impl Storage for FailFinish {
     }
 
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>, StorageError> {
         self.inner
             .claimable_tasks(mode, node, skip, grace, after, limit)
@@ -1131,19 +890,13 @@ impl Storage for FailFinish {
     }
 
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>, StorageError> {
         self.inner.claim_task(id, lease, mode, grace).await
     }
 
     async fn renew_claims(
-        &self,
-        held: &[Held],
-        ttl: Duration,
+        &self, held: &[Held], ttl: Duration,
     ) -> Result<Vec<Renewal>, StorageError> {
         self.inner.renew_claims(held, ttl).await
     }
@@ -1152,30 +905,20 @@ impl Storage for FailFinish {
         self.inner.release_claims(held).await
     }
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: apollo_storage::ClaimMode,
-        ttl: std::time::Duration,
-        limit: usize,
+        &self, holder: &str, target: Option<&str>, mode: apollo_storage::ClaimMode,
+        ttl: std::time::Duration, limit: usize,
     ) -> Result<Vec<apollo_storage::PendingWebhook>, StorageError> {
         self.inner
             .claim_pending_webhooks(holder, target, mode, ttl, limit)
             .await
     }
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[apollo_storage::PendingWebhook],
-        ttl: std::time::Duration,
+        &self, holder: &str, items: &[apollo_storage::PendingWebhook], ttl: std::time::Duration,
     ) -> Result<Vec<bool>, StorageError> {
         self.inner.renew_webhook_claims(holder, items, ttl).await
     }
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         self.inner
             .release_webhook_claim(task_id, item, holder)
@@ -1185,9 +928,7 @@ impl Storage for FailFinish {
         self.inner.auth_key().await
     }
     async fn publish_auth_key(
-        &self,
-        public_key: &str,
-        node: &str,
+        &self, public_key: &str, node: &str,
     ) -> Result<apollo_storage::SharedKey, StorageError> {
         self.inner.publish_auth_key(public_key, node).await
     }
@@ -1195,14 +936,12 @@ impl Storage for FailFinish {
         self.inner.replace_auth_key(public_key, node).await
     }
     async fn add_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<(), StorageError> {
         self.inner.add_revocation(revocation).await
     }
     async fn remove_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<bool, StorageError> {
         self.inner.remove_revocation(revocation).await
     }
@@ -1210,39 +949,27 @@ impl Storage for FailFinish {
         self.inner.revocations().await
     }
     async fn blocklist_create(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<apollo_domain::ListHeader, StorageError> {
         self.inner.blocklist_create(list).await
     }
     async fn blocklist_header(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<Option<apollo_domain::ListHeader>, StorageError> {
         self.inner.blocklist_header(list).await
     }
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[apollo_domain::BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[apollo_domain::BlockedHash], removes: &[String], actor: &str,
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
     }
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<apollo_domain::BlocklistChange>, StorageError> {
         self.inner.blocklist_changes(list, after, limit).await
     }
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
     }
@@ -1252,32 +979,21 @@ impl Storage for FailFinish {
         self.inner.items_pending_webhook().await
     }
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         self.inner
             .mark_webhook_delivered(task_id, item, holder)
             .await
     }
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_retries(task_id, item, retries, fence)
             .await
     }
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_content_hash(task_id, item, content_hash, fence)
@@ -1287,44 +1003,28 @@ impl Storage for FailFinish {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<apollo_domain::ModelOutput>, StorageError> {
         self.inner
             .cache_lookup(content_hash, model, revision, fresh_after)
             .await
     }
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &apollo_domain::ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &apollo_domain::ModelOutput,
     ) -> Result<(), StorageError> {
         self.inner
             .cache_store(content_hash, model, revision, output)
             .await
     }
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>, StorageError> {
         self.inner
             .url_cache_lookup(url_hash, model, revision, fresh_after)
             .await
     }
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<(), StorageError> {
         self.inner
             .url_cache_store(url_hash, model, revision, content_hash)
@@ -1346,11 +1046,8 @@ pub fn publish_load(lc: &crate::Lifecycle, snapshot: crate::LoadSnapshot) {
 /// weights, on the worker's thread: it may hold the load, as a slow download
 /// would (see [`HeldLoad`]).
 pub fn engine_with_load_hook(
-    config: Arc<apollo_config::Config>,
-    storage: Arc<dyn Storage>,
-    webhook: Option<Arc<dyn crate::WebhookSink>>,
-    node: String,
-    lifecycle: crate::Lifecycle,
+    config: Arc<apollo_config::Config>, storage: Arc<dyn Storage>,
+    webhook: Option<Arc<dyn crate::WebhookSink>>, node: String, lifecycle: crate::Lifecycle,
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> crate::Engine {
     crate::Engine::build(
