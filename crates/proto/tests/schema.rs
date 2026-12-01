@@ -306,7 +306,8 @@ fn task_and_results() {
     );
     message(&t["progress"], 11, ".apollo.v1.Progress", Optional);
     scalar(&t["retries"], 12, Type::Uint32, Optional);
-    assert_eq!(t.len(), 12);
+    scalar(&t["content_hash"], 13, Type::String, Optional);
+    assert_eq!(t.len(), 13);
 
     let p = fields_by_name(&msgs["Progress"]);
     scalar(&p["models_total"], 1, Type::Uint32, Optional);
@@ -871,6 +872,7 @@ fn full_task_round_trips() {
             models_finished: 3,
         }),
         retries: 1,
+        content_hash: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262".into(),
     };
 
     let decoded = Task::decode(&task.encode_to_vec()[..]).expect("decode");

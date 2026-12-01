@@ -81,6 +81,10 @@ message Task {
   Progress progress = 11;
   // Times the task was retried after a transient failure.
   uint32 retries = 12;
+  // Lowercase-hex BLAKE3 of the input: the bytes fetched (from `url`, or
+  // `fallback_url` when that was used) or uploaded, or the UTF-8 text. Empty
+  // until the input has been read (and when it could not be).
+  string content_hash = 13;
 }
 
 enum TaskState {

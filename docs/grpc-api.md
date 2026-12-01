@@ -154,6 +154,7 @@ message Task {
   google.protobuf.Timestamp finished_at = 10; // unset until finished
   Progress  progress = 11;
   uint32    retries  = 12;                  // retries after transient failures
+  string    content_hash = 13;              // BLAKE3 of the input, once read
 }
 
 message Progress { uint32 models_total = 1; uint32 models_finished = 2; }
@@ -225,6 +226,7 @@ message Segment {
 
 - `Task.state` and every `ModelResult.state` are always set. A task is `COMPLETED` once every model was **attempted**; check each result's `state`, since one model may have `FAILED` while the others completed. A task is `FAILED` when the task as a whole failed (its input could not be fetched or decoded, a pipeline step failed, or it was abandoned after repeated crashes); `Task.error` says why.
 - A task whose input is being **retried** after a transient failure stays `PROCESSING`, with `retries` counting the attempts; `error` is only set once it has failed for good.
+- `content_hash` is the lowercase-hex **BLAKE3** of the input as read: the bytes downloaded (from `fallback_url` when that was used) or uploaded, or the text as UTF-8. It is set once the input has been read, so a `QUEUED` task, or one whose input could not be fetched, has none. A task answered entirely from the [result cache](./database.md#result-cache) by its URL has the hash of the bytes those results came from. It lets you match the input against your own records without downloading it again.
 - `results` has one entry per model **in run order**: the pipeline's step order, or the order you listed `models`. Results of models that have not started are `QUEUED`.
 - A `Classification` returns the **top 5 predictions unioned with any label scoring above 0.90**, so a confident sixth label is never dropped (models with a `score_threshold` return the labels at or above it instead).
 - Each prediction has the label's `id` (a class index for `vit` and the text models, a label‑list index for `siglip` with `labels`, a taxonomy child id for `siglip` with a taxonomy, a category id for `pdq`) and its `name` (e.g. `nsfw`, or `food_and_drink.drinks` for a taxonomy child). `ListModels` lists every label a model can predict.

@@ -15,6 +15,7 @@ crossbeam-channel = "0.5"
 futures = "0.3"
 tracing = { workspace = true }
 sha2 = "0.10"
+blake3 = "1.8"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 dirs = "6"

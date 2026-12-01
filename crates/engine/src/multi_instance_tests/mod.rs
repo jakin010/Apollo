@@ -1027,6 +1027,17 @@ impl Storage for Probe {
             .set_item_retries(task_id, item, retries, fence)
             .await
     }
+    async fn set_item_content_hash(
+        &self,
+        task_id: &str,
+        item: usize,
+        content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_content_hash(task_id, item, content_hash, fence)
+            .await
+    }
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
@@ -1332,13 +1343,9 @@ fn ppm(w: u32, h: u32, seed: u8) -> Vec<u8> {
     bytes
 }
 
-/// The cache's key for `bytes` (lowercase hex SHA-256).
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// The cache's key for `bytes` (lowercase hex BLAKE3).
+fn blake3_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 fn finished(state: TaskState) -> bool {

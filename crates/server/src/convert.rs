@@ -393,7 +393,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         ..
     } = t;
     let item = items.into_iter().next();
-    let (results, pipeline, progress, retries) = match item {
+    let (results, pipeline, progress, retries, content_hash) = match item {
         Some(item) => {
             let total = item.models.len() as u32;
             let mut stored = item.results;
@@ -427,9 +427,10 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
                 item.pipeline.unwrap_or_default(),
                 Some(progress),
                 item.retries,
+                item.content_hash.unwrap_or_default(),
             )
         }
-        None => (Vec::new(), String::new(), None, 0),
+        None => (Vec::new(), String::new(), None, 0, String::new()),
     };
     pb::Task {
         id,
@@ -444,6 +445,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         finished_at: finished_at.and_then(timestamp),
         progress,
         retries,
+        content_hash,
     }
 }
 

@@ -454,6 +454,17 @@ pub trait Storage: Send + Sync {
         fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
+    /// Record the BLAKE3 hash of the item's input (see
+    /// [`Item::content_hash`](apollo_domain::Item::content_hash)), while its
+    /// task is claimed as `fence` says. Returns whether it was written.
+    async fn set_item_content_hash(
+        &self,
+        task_id: &str,
+        item: usize,
+        content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
+
     // ------------------------------ retention ----------------------------
 
     /// Delete finished tasks last updated before `cutoff` (unix seconds).

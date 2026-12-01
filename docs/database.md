@@ -92,6 +92,7 @@ One row per input within a task. `PRIMARY KEY (task_id, idx)`.
 | `webhook_claim` | TEXT | Who is delivering the `FINISHED` event (`<node>/<process>`), if anyone. |
 | `webhook_claim_until` | INTEGER | Until when (ms, on the database clock) that delivery claim lasts unless renewed. |
 | `retries` | INTEGER | Retry count, compared against `[app].max_retries`. |
+| `content_hash` | TEXT | Lowercase-hex BLAKE3 of the input, once it was read (`Task.content_hash`). |
 
 ### `model_results`
 
@@ -239,6 +240,7 @@ If `[database].retention` is set (e.g. `"30d"`), a background timer periodically
 When `[cache]` is enabled, model outputs are cached so identical inputs skip inference:
 
 - **Content cache** (`cache` table): keyed by the input's **content hash** + model + the model's **output fingerprint**. A hit returns the stored `ModelOutput` directly, unless it is not the kind of output the model gives now (its label was repointed at a model that reads text, or back). A pipeline step with an `input` is keyed by the text it classifies instead, and not cached when that text is empty.
+- **Hashes** are lowercase-hex BLAKE3: the content hash of the input's bytes (or its UTF-8 text), the URL hash of its `url`. Entries written before the switch from SHA-256 are never matched again and expire with `[cache].ttl_secs`.
 - **URL→content hint** (`url_cache` table): maps a URL's hash to the content hash it last resolved to, so a repeated URL can reach the content cache without re‑downloading. Local files (`file://` or a bare path) get no hint: they are read each time, so a file replaced at the same path gets its own result.
 
 A `pdq` model whose list is in the database (`hash_source = "database"`) is never cached, neither looked up nor stored: the list changes under it, and a cached answer would miss that. An input such a model runs on also skips the URL hint, and is downloaded each time.

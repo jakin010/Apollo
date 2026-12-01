@@ -224,6 +224,16 @@ const SET_RETRIES: &str = concat!(
     } ELSE { false }"
 );
 
+/// Set an item's content hash while the fence holds.
+const SET_CONTENT_HASH: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        LET $set = (UPDATE type::record('item', [$tid, $idx]) SET content_hash = $ch RETURN VALUE idx);
+        array::len($set) > 0
+    } ELSE { false }"
+);
+
 /// Claimable states: unfinished, or cancelled with unfinished items (`$tid`'s,
 /// for a claim of one task).
 const CLAIMABLE_STATE: &str = "(state IN ['queued', 'processing']
@@ -443,6 +453,7 @@ struct ItemRow {
     state: String,
     error: Option<String>,
     retries: i64,
+    content_hash: Option<String>,
 }
 
 #[derive(SurrealValue)]
@@ -572,7 +583,7 @@ impl SurrealStorage {
         let mut resp = self
             .db
             .query(
-                "SELECT idx, input_json, models_json, pipeline, state, error, retries
+                "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash
                  FROM item WHERE task_id = $tid ORDER BY idx",
             )
             .bind(("tid", id.to_string()))
@@ -622,6 +633,7 @@ impl SurrealStorage {
                 results,
                 error: crate::error_from_stored(ir.error),
                 retries: ir.retries as u32,
+                content_hash: ir.content_hash,
             });
         }
 
@@ -1483,6 +1495,25 @@ impl Storage for SurrealStorage {
             .bind(("retries", retries as i64))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
+    }
+
+    async fn set_item_content_hash(
+        &self,
+        task_id: &str,
+        item: usize,
+        content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let mut resp = self
+            .db
+            .query(SET_CONTENT_HASH)
+            .bind(("tid", task_id.to_string()))
+            .bind(("idx", item as i64))
+            .bind(("ch", content_hash.to_string()))
+            .bind(("fence", fence.token().map(str::to_string)))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
