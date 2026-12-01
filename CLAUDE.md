@@ -99,7 +99,7 @@ This file wins where it and the workflow files disagree:
 
 ## Coding style
 
-- **Formatting:** rustfmt with its defaults (edition 2024), and
+- **Formatting:** `rustfmt.toml` (edition 2024), and
   `cargo fmt --all -- --check` in `bin/check` and CI fails on a file that
   isn't formatted. Format only the files you touched
   (`rustfmt --edition 2024 <file>`); never reformat the whole workspace.
@@ -109,11 +109,15 @@ This file wins where it and the workflow files disagree:
 - **Docs and messages:** plain, short sentences; say what is true, not what
   was changed. Error messages name the thing that's wrong
   (``config key `server.prot` is unknown``, not "invalid config").
-- **Lints:** `cargo clippy --workspace --all-targets -- -D warnings`. No
-  `unwrap`, `todo!`, `dbg!` or leftover debug prints in production code, no
-  `TODO` placeholders, no panics on expected failures, no `pub` wider than
-  needed, and every `unsafe` block has a `// SAFETY:` comment. A `#[test]`
-  function may unwrap.
+- **Lints:** the workspace lints in `Cargo.toml` (`[workspace.lints]`; every
+  crate has `[lints] workspace = true`), checked by
+  `cargo clippy --workspace --all-targets -- -D warnings`. No `unwrap`,
+  `todo!`, `dbg!` or leftover debug prints in production code, no `TODO`
+  placeholders, no panics on expected failures, no `pub` wider than needed
+  (`unreachable_pub`), and every `unsafe` block has a `// SAFETY:` comment.
+  A `#[test]` function may unwrap (`clippy.toml`); a test helper outside one
+  still warns, except in a test-only file or `testing` module that allows
+  `clippy::unwrap_used` itself. A new crate gets `[lints] workspace = true`.
 - **Errors:** a library crate's error type lives in its `error.rs` (config,
   engine, inference, media and storage have one; client, server and proto
   still keep theirs next to the code). The `apollo` binary uses `anyhow`. A
@@ -191,6 +195,14 @@ user asks.
   domain rule.
 - **A statement that returns at most one row is read as `Option<T>`,** never
   a `Vec<T>` read with `.into_iter().next()`.
+- **File size is a signal, not a limit.** Past about 400 lines of non-test
+  code, check whether the file holds more than one concept; if it does, split
+  it by what its parts do (one file per type, or `impl` parts in sibling
+  files). A file that is one concept, such as one trait `impl` or one ordered
+  procedure, may stay larger. Never split only to get under the number. The
+  same goes for inline tests past about 300 lines, or longer than the code
+  they test: they move to a sibling `tests.rs` or `tests/` folder when that
+  makes them easier to find.
 - **No file outside these patterns without asking.** Before adding a file
   or folder, check that a rule here places it. If none does, ask the user and
   propose a place. An agent that needs such a file stops and reports instead
