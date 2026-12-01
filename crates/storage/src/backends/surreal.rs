@@ -2072,6 +2072,27 @@ impl Storage for SurrealStorage {
             })
             .collect())
     }
+
+    async fn blocklist_get(&self, list: &str, hash: &str) -> Result<Option<BlockedHash>> {
+        // The one record by its id; a row whose fields don't match its id
+        // (written by hand) reads as none, as in a page.
+        let mut resp = self
+            .db
+            .query(concat!(
+                "SELECT hash, category, reference FROM type::record('pdq_entry', [$list, $hash])
+                 WHERE removed = false AND ",
+                pdq_entry_valid!()
+            ))
+            .bind(("list", list.to_string()))
+            .bind(("hash", hash.to_ascii_lowercase()))
+            .await?;
+        let rows: Vec<EntryRow> = resp.take(0)?;
+        Ok(rows.into_iter().next().map(|r| BlockedHash {
+            hash: r.hash,
+            category: r.category as u32,
+            reference: r.reference,
+        }))
+    }
 }
 
 /// The error that failed a transaction, from its statements' errors: a

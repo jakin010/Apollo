@@ -178,6 +178,14 @@ message ModelResult {
   bool low_quality = 11;                    // pdq: the input could not be hashed (not checked)
   string config_revision = 12;              // "cfg1:…": the model's config the result was given
                                             // under, when COMPLETED or FAILED
+  repeated ListMatch matches = 13;          // pdq: the list entries it matched, in every view
+}
+
+message ListMatch {                         // a list entry a pdq model matched
+  string hash     = 1;                      // the entry's hash (not the input's), lowercase hex
+  uint32 category = 2;                      // the entry's category id
+  uint32 distance = 3;                      // bits between the entry and the input
+  double at       = 4;                      // a video: the first frame that came this close; 0 for an image
 }
 
 message ListVersions {                      // the list versions a result was matched against
@@ -241,6 +249,7 @@ message Segment {
 - Video results come back as a `Scan`: `aggregated` is the roll-up across the classified frames (the strategy's `max` or `mean`), `segments` the stretches where a trigger label fired, and `samples` the individual frames (`FULL` view only). A scan that stopped early (the strategy's `early_exit`) has only the frames classified up to then.
 - A `pdq` model with `emit_hashes` also returns the input's PDQ hashes in `ModelResult.hashes`, in every view (webhooks included), whether or not anything matched: an image's hash, of the image upright (EXIF orientation applied, the hash `apollo hash` prints), or for a video the distinct hashes of its sampled frames with their times (a frame within 8 bits of the last hash returned is left out). Hashes below the model's `min_quality` are left out. See [configuration → Returning hashes](./configuration.md#returning-hashes).
 - A `pdq` model whose list is in the database (`hash_source = "database"`) also returns the versions of the list the input was matched against in `ModelResult.list_versions`, in every view (webhooks included): for an image, the one version (`min` = `max`); for a video, every frame is matched against the version the scan started with, but a scan resumed after a retry or a restart keeps the frames it had, so `min` is the oldest version any frame saw and `max` the newest. A hash added at version `v` was in force for the whole input when `min` ≥ `v`. See [configuration → Lists in the database](./configuration.md#lists-in-the-database).
+- A `pdq` model also says which list entries it matched, in `ModelResult.matches`, in every view (webhooks included), when `COMPLETED`, whether its list is a `hash_list` file or in the database. For an image, each category it matched has the entry that matched best: the fewest bits from the input (with `match_rotations`, the closest of its rotations and mirrors), and of those as close the lowest hash. For a video, each entry any sampled frame matched (a frame's best of its category) comes once, with the smallest `distance` a frame came to it and the time `at` of the first frame that came that close. They are ordered by category, then distance. `hash` is the list entry's, not the input's (the input's are in `hashes`). For an image (and each frame), the category's prediction scores `1 - distance / 256`; a video's aggregated score follows the strategy's `max`/`mean` and any `confirm` rule, while `matches` lists every entry a sampled frame matched, confirmed or not. `category` is the id the list stores, which is normally a key of the model's `categories` (a database list can keep an id the config no longer names, as its prediction does). The entry's reference is not given: a blocklist subject can look it up with [`Blocklist.GetHash`](#blocklist). Results stored before matches were recorded have none, and a video scan resumed from frames saved before matches were recorded may list only the entries its later frames matched.
 - A model that reads text (`paddleocr_vl`) gives a `TextOutput`. For an image, `text` is what it read, empty when there is none. For a video, each sampled frame is read and text repeated on consecutive frames becomes one of the `parts`, with the first and last frame it was read on; `text` is the parts joined by newlines. The `SUMMARY` view keeps all of it.
 - A pipeline step with an `input` (see [configuration → pipelines](./configuration.md#pipelinesname--ordered-gated-model-execution)) classifies the text an earlier step read. For an image it gives a `Classification` of that text (with no predictions when there is none). For a video it gives a `Scan` whose samples are the text's parts (`start` to `end` as read), `aggregated` each label's highest score over the parts, and `segments` the parts where the model's `trigger` labels reached their threshold. Sampled frames on which no text was read count as clear, like a part below the threshold: a segment never spans one, and the nearest clear sample on each side (or the video's start or end) is its bound.
 
@@ -272,7 +281,7 @@ It covers:
 - its `trigger` (what its results report as fired, and what its video scans act on);
 - the contents of its video strategy (not its name), and with a strategy that confirms triggers, `max_concurrent`;
 - the contents of its `taxonomy_file` or `hash_list` (not their paths), or for a list in the database (`hash_source = "database"`) the list's name: the list's entries change under it, and each result says which versions it was matched against (`list_versions`);
-- Apollo's own output version: an upgrade that changes what models output changes every revision.
+- Apollo's own output version: an upgrade that changes what models output changes every revision. One that only adds to what results carry (as `matches` did) keeps it: results given before it say the same, without the addition.
 
 It leaves out scheduling settings (`enabled`, `keep_in_memory`, `timeout`, `priority`, `max_pending`, and `max_concurrent` otherwise) and the device or CPU the model runs on: instances with the same config give the same revision, whatever hardware they run on. (Results computed on another device can still differ in the last digits of their scores.) A result that is not `COMPLETED` or `FAILED`, a `FAILED` result of a model that never ran (the input could not be fetched, say), a video scan resumed from frames an interrupted run saved (they may have been classified under another config), and a result stored before revisions were recorded have none: check those again.
 
@@ -413,6 +422,7 @@ Only token subjects listed in `[auth].blocklist_subjects` may call it, reads inc
 | `RemoveHashes` | `RemoveHashesRequest` | `WriteHashesResponse` | Remove hashes, under one new version. |
 | `ListHashes` | `ListHashesRequest` | `ListHashesResponse` | The list's hashes in hash order, a page at a time. |
 | `GetVersion` | `GetVersionRequest` | `BlocklistInfo` | The list's version and size. |
+| `GetHash` | `GetHashRequest` | `BlockedHash` | One hash on the list, with its category and reference; `NOT_FOUND` when the list doesn't have it (never added, or removed). |
 
 ```protobuf
 message BlockedHash {
@@ -423,6 +433,7 @@ message BlockedHash {
 
 message CreateListRequest   { string list = 1; }
 message GetVersionRequest   { string list = 1; }
+message GetHashRequest      { string list = 1; string hash = 2; }              // 64 hex digits, either case
 message AddHashesRequest    { string list = 1; repeated BlockedHash hashes = 2; }  // at most 5000
 message RemoveHashesRequest { string list = 1; repeated string hashes = 2; }       // at most 5000
 
@@ -453,6 +464,7 @@ message BlocklistInfo {
 - **Versions.** Every call that changes the list makes one new version, whatever it changed; hashes already as asked are left alone, and a call that changes nothing makes none (`changed` = 0, `version` the current one). Calls are idempotent: one sent again after its answer was lost does no harm, but reads `changed` = 0 even when its first try made `version`. A write answered `UNAVAILABLE` because the database didn't answer within `[database].timeout` may still be applied once it does; sending it again is safe.
 - **When it applies.** The instance that answered a write matches against it before the call returns, so tasks it starts afterwards see it, unless it can't bring its copy up after the write (the database stops answering right after committing it, or the list diverged from its copy: see [configuration → Lists in the database](./configuration.md#lists-in-the-database)). The write then still stands and returns its version, the instance counts a failed sync (`apollo_blocklist_sync_failures_total`), and its copy catches up at its next poll that succeeds. Other instances sharing the database follow within `[blocklist].poll_secs`. Results say which version they were matched against (`ModelResult.list_versions`, [above](#results)).
 - **Checks.** A request is refused with `INVALID_ARGUMENT`, writing nothing, when it has no hashes or more than 5000, a hash that isn't 64 hex digits or one twice (in either case), a reference over 256 bytes, or a category the instance's models don't name. Errors name a hash by its place (`hashes[3]`), never by the hash. Upper- and lowercase spellings are one hash. A write that would take the list past `[blocklist].max_entries` is refused with `RESOURCE_EXHAUSTED`.
+- **Looking up a match.** `GetHash` reads the entry from the database, as it is now: the entry a result's `ModelResult.matches` names, with the reference stored with it. An entry changed or removed since the result was given reads as it is now, or `NOT_FOUND`.
 - **Paging.** `next_page_token` is the last hash of the page. Writes between pages change what later pages hold; `version` tells whether one came in between.
 - **Audit.** Each write is logged with the caller's subject, the list, the number of hashes and the version it made; hashes and references are not.
 
@@ -463,9 +475,9 @@ message BlocklistInfo {
 | Condition | gRPC status |
 |-----------|-------------|
 | Missing `media` / `run`, unknown/disabled/duplicate model, incompatible input, unknown pipeline, metadata or `wait_seconds` over its limit, bad `page_token` | `INVALID_ARGUMENT` |
-| `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name | `INVALID_ARGUMENT` |
+| `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name; `GetHash` with a `hash` that isn't one | `INVALID_ARGUMENT` |
 | Unknown task id, or a task that belongs to another caller | `NOT_FOUND` |
-| `Blocklist`: a list not created yet | `NOT_FOUND` |
+| `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have | `NOT_FOUND` |
 | `Blocklist`: a list no model of this instance matches against | `FAILED_PRECONDITION` |
 | `Blocklist`: a subject not in `[auth].blocklist_subjects`, or authentication disabled | `PERMISSION_DENIED` |
 | Overloaded: `[app].max_pending` inputs in flight, the memory ceiling exceeded, or a model's own `max_pending` reached | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `memory` or `model` |
@@ -595,10 +607,13 @@ grpcurl -plaintext -H "authorization: $LISTS" \
   localhost:8080 apollo.v1.Blocklist/AddHashes
 grpcurl -plaintext -H "authorization: $LISTS" -d '{"list": "known", "page_size": 100}' \
   localhost:8080 apollo.v1.Blocklist/ListHashes
+grpcurl -plaintext -H "authorization: $LISTS" \
+  -d '{"list": "known", "hash": "f8f8f0cee0f4a84f06370a22038f63f0b36e2ed596621e1d33e6339c4e9c9b22"}' \
+  localhost:8080 apollo.v1.Blocklist/GetHash
 ```
 
 (`date -v-1d` is the macOS form; on Linux use `date -u -d '1 day ago' +%FT%TZ`.)
 
-With `apollo-client`, the same calls are `Client::create_blocklist`, `add_blocked_hashes`, `remove_blocked_hashes`, `list_blocked_hashes` and `blocklist_version`.
+With `apollo-client`, the same calls are `Client::create_blocklist`, `add_blocked_hashes`, `remove_blocked_hashes`, `list_blocked_hashes`, `blocklist_version` and `get_blocked_hash`.
 
 `ClassifyStream` is a client‑streaming RPC (init frame, then data frames); it is normally driven from the generated client (`apollo-client`, which also connects to `https://` endpoints over TLS). Its `Client::classify_stream` takes a `StreamInit` (the media kind, models or a pipeline, and the optional fields) and an async stream of byte chunks, so you can feed a large file or live source incrementally; `Client::classify_stream_bytes` is the convenience for content already in memory.

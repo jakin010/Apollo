@@ -1685,6 +1685,23 @@ impl Storage for SqliteStorage {
             })
             .collect())
     }
+
+    async fn blocklist_get(&self, list: &str, hash: &str) -> Result<Option<BlockedHash>> {
+        let row: Option<(String, i64, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT hash, category, reference FROM pdq_entry
+                 WHERE list = ? AND hash = ? AND removed = 0 AND {PDQ_ENTRY_VALID}"
+            )))
+            .bind(list)
+            .bind(hash.to_ascii_lowercase())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(hash, category, reference)| BlockedHash {
+            hash,
+            category: category as u32,
+            reference,
+        }))
+    }
 }
 
 /// The header of `list`, if it exists.

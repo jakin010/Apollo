@@ -39,6 +39,11 @@ service Blocklist {
 
   // The list's version and size.
   rpc GetVersion (GetVersionRequest) returns (BlocklistInfo);
+
+  // One hash on the list, with its category and reference: say, the entry a
+  // result's `ModelResult.matches` names. NOT_FOUND when the list doesn't
+  // have it (never added, or removed).
+  rpc GetHash (GetHashRequest) returns (BlockedHash);
 }
 
 // A hash on a list.
@@ -101,6 +106,12 @@ message ListHashesResponse {
 
 message GetVersionRequest {
   string list = 1;
+}
+
+message GetHashRequest {
+  string list = 1;
+  // A PDQ hash: 64 hex digits, either case.
+  string hash = 2;
 }
 
 // A list's state.

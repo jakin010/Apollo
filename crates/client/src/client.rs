@@ -14,10 +14,10 @@ use apollo_proto::classify_stream_init::Run;
 use apollo_proto::inference_client::InferenceClient;
 use apollo_proto::{
     AddHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest, ClassifyChunk,
-    ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetTaskRequest, GetVersionRequest,
-    ListHashesRequest, ListHashesResponse, ListModelsRequest, ListModelsResponse, ListTasksRequest,
-    ListTasksResponse, MediaKind, ModelList, RemoveHashesRequest, ResultView, Task,
-    WatchTaskRequest, WriteHashesResponse,
+    ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetHashRequest, GetTaskRequest,
+    GetVersionRequest, ListHashesRequest, ListHashesResponse, ListModelsRequest,
+    ListModelsResponse, ListTasksRequest, ListTasksResponse, MediaKind, ModelList,
+    RemoveHashesRequest, ResultView, Task, WatchTaskRequest, WriteHashesResponse,
 };
 
 use pasetors::claims::Claims;
@@ -417,6 +417,21 @@ impl Client {
     ) -> Result<BlocklistInfo, ClientError> {
         let req = self.request(GetVersionRequest { list: list.into() })?;
         Ok(self.blocklist.clone().get_version(req).await?.into_inner())
+    }
+
+    /// The entry for `hash` on the blocklist `list`, with its category and
+    /// reference: say, one a result's `matches` names. `NOT_FOUND` when the
+    /// list doesn't have it (never added, or removed).
+    pub async fn get_blocked_hash(
+        &self,
+        list: impl Into<String>,
+        hash: impl Into<String>,
+    ) -> Result<BlockedHash, ClientError> {
+        let req = self.request(GetHashRequest {
+            list: list.into(),
+            hash: hash.into(),
+        })?;
+        Ok(self.blocklist.clone().get_hash(req).await?.into_inner())
     }
 }
 

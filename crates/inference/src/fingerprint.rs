@@ -28,8 +28,17 @@ pub const OUTPUT_VERSION: u32 = 1;
 /// (part of its fingerprints only, so a change to it leaves the cached
 /// results of the other models, costly to compute again, in place). 1: a
 /// classification says when the image had no usable hash (`low_quality`);
-/// results cached before it can't tell that from a clean image.
-const PDQ_OUTPUT_VERSION: u32 = 1;
+/// results cached before it can't tell that from a clean image. 2: it says
+/// which list entry each match came from (`matches`); results cached
+/// before it have none.
+const PDQ_OUTPUT_VERSION: u32 = 2;
+
+/// The version of what a `pdq` model's results say, part of its config
+/// revisions in place of [`PDQ_OUTPUT_VERSION`]: that version when it last
+/// changed what results say (1: `low_quality`), not when it only added to
+/// them (2: `matches`), so a client isn't sent to check again results whose
+/// predictions would come out the same.
+const PDQ_RESULT_VERSION: u32 = 1;
 
 /// The fingerprint of `cfg` with its `files` (as the worker loads them), its
 /// video `strategy`, on `device`: `fp<OUTPUT_VERSION>:<sha-256 hex>`. Built
@@ -52,6 +61,9 @@ pub fn output_fingerprint(
     if let Some(numerics) = numerics(cfg.architecture, device) {
         v.insert("numerics".into(), numerics.into());
     }
+    if cfg.architecture == Architecture::Pdq {
+        v.insert("pdq_output".into(), PDQ_OUTPUT_VERSION.into());
+    }
     Some(format!("fp{OUTPUT_VERSION}:{}", digest(v)))
 }
 
@@ -64,7 +76,9 @@ const REVISION_VERSION: u32 = 1;
 /// `cfg<REVISION_VERSION>:<sha-256 hex>`, reported with each of its results
 /// so a client can tell which were given under an older config. Built from
 /// the same settings as [`output_fingerprint`], and Apollo's own output
-/// version, but not what computes the numbers: two
+/// version ([`OUTPUT_VERSION`]; for a `pdq` model also
+/// [`PDQ_RESULT_VERSION`], not the version its cache follows), but not what
+/// computes the numbers: two
 /// instances with the same config get the same revision, whatever their
 /// device or CPU. A `pdq` model whose list is in the database has one too:
 /// its list's name is part of it (its contents change under it; a result
@@ -80,12 +94,16 @@ pub fn config_revision(
 ) -> Option<String> {
     let mut v = output_settings(cfg, files, strategy)?;
     v.insert("output".into(), OUTPUT_VERSION.into());
+    if cfg.architecture == Architecture::Pdq {
+        v.insert("pdq_output".into(), PDQ_RESULT_VERSION.into());
+    }
     Some(format!("cfg{REVISION_VERSION}:{}", digest(v)))
 }
 
 /// The settings `cfg`'s outputs depend on, with its `files` (by their
 /// contents) and its video `strategy`, as a JSON object without unset
-/// settings: what both [`output_fingerprint`] and [`config_revision`] hash.
+/// settings: what both [`output_fingerprint`] and [`config_revision`] hash
+/// (each adds the output versions it follows).
 /// Scheduling settings (`timeout`, `priority`, ...), file paths and the
 /// strategy's name are left out. `None` when a file it names couldn't be
 /// read.
@@ -167,7 +185,9 @@ fn output_settings(
         // A scan that confirms its triggers classifies whole batches before it
         // looks, so which frames it samples depends on the batch size.
         "batch": strategy.filter(|s| s.confirm > 0).map(|_| max_concurrent),
-        "pdq_output": (*architecture == Architecture::Pdq).then_some(PDQ_OUTPUT_VERSION),
+        // A `pdq` model's own output version goes in as `pdq_output`: its
+        // fingerprint takes PDQ_OUTPUT_VERSION, its revision
+        // PDQ_RESULT_VERSION.
     });
     // Unset settings leave no trace, so one added later keeps every
     // fingerprint and revision while it is unset.
@@ -377,7 +397,7 @@ mod tests {
         // this value to move with it.
         assert_eq!(
             fp(&model(PDQ), &list("ab 1\n"), None),
-            "fp1:edc086daeeac588eb2b759d3f2425163cda3266f9fc1d785f9b62257bd149c60"
+            "fp1:7c19cfaa0867dd44f31d04605e594f2ba1483c4cf79451b74cdecb63426d14e4"
         );
         // A trigger, with the key it has always had.
         assert_eq!(
@@ -386,7 +406,7 @@ mod tests {
                 &list("ab 1\n"),
                 None
             ),
-            "fp1:00b11aa8e4d88b856ee44ce3f3ae683f01818d9331c68436bc1899f73b45be31"
+            "fp1:dcf0e95c4b0865ae5fc2c2e6a62e402af38f63da2168da3b370baf82e6622327"
         );
     }
 
@@ -624,7 +644,8 @@ mod tests {
         // The same in every build, on every device: a client compares it with
         // the revisions stored with results. Bump REVISION_VERSION only when
         // the same config hashes differently, and expect this to move with
-        // OUTPUT_VERSION and PDQ_OUTPUT_VERSION.
+        // OUTPUT_VERSION and PDQ_RESULT_VERSION (not PDQ_OUTPUT_VERSION: the
+        // pdq value is the same as before `matches` were added).
         assert_eq!(
             rev(&model(PDQ), &list("ab 1\n"), None),
             "cfg1:dce3de2ec92df3876867a4a27fa977167a94cd1e1ba88e61b7b0429c50fcf2ec"

@@ -312,6 +312,12 @@ fn parse_hash(
     Ok(hash)
 }
 
+/// A `GetHash` request's hash, normalized (lowercase).
+pub(crate) fn lookup_hash(hash: &str) -> Result<String, String> {
+    dom::blocklist::normalize_hash(hash)
+        .ok_or_else(|| "`hash` is not a PDQ hash (64 hex digits)".to_string())
+}
+
 /// A `ListHashes` request's page: the hash to start after (from
 /// `page_token`) and the page size.
 pub(crate) fn hash_page(
@@ -344,16 +350,18 @@ pub(crate) fn hash_page_to_proto(
         _ => String::new(),
     };
     pb::ListHashesResponse {
-        hashes: entries
-            .into_iter()
-            .map(|e| pb::BlockedHash {
-                hash: e.hash,
-                category: e.category,
-                reference: e.reference.unwrap_or_default(),
-            })
-            .collect(),
+        hashes: entries.into_iter().map(blocked_hash_to_proto).collect(),
         next_page_token,
         version,
+    }
+}
+
+/// A list entry, as `ListHashes` and `GetHash` return it.
+pub(crate) fn blocked_hash_to_proto(e: dom::BlockedHash) -> pb::BlockedHash {
+    pb::BlockedHash {
+        hash: e.hash,
+        category: e.category,
+        reference: e.reference.unwrap_or_default(),
     }
 }
 
@@ -519,6 +527,13 @@ fn model_to_proto(
         true => (m.triggered_labels, m.low_quality),
         false => (Vec::new(), false),
     };
+    // The list entries a `pdq` model matched: an image's, or a scan's (on
+    // its aggregated result), in every view; a completed result's only.
+    let matches = match &m.output {
+        Some(dom::ModelOutput::Classification(c)) if done => matches_to_proto(&c.matches),
+        Some(dom::ModelOutput::Scan(s)) if done => matches_to_proto(&s.aggregated.matches),
+        _ => Vec::new(),
+    };
     // The config it was given under: a completed or failed result's only.
     let config_revision = match m.state {
         dom::ModelState::Done | dom::ModelState::Failed => m.config_revision.unwrap_or_default(),
@@ -540,6 +555,7 @@ fn model_to_proto(
         triggered_labels,
         low_quality,
         config_revision,
+        matches,
     }
 }
 
@@ -563,6 +579,18 @@ fn hashes_to_proto(hashes: &[dom::PerceptualHash]) -> Vec<pb::PerceptualHash> {
             hash: h.hash.clone(),
             quality: h.quality,
             at: h.at,
+        })
+        .collect()
+}
+
+fn matches_to_proto(matches: &[dom::ListMatch]) -> Vec<pb::ListMatch> {
+    matches
+        .iter()
+        .map(|m| pb::ListMatch {
+            hash: m.hash.clone(),
+            category: m.category,
+            distance: m.distance,
+            at: m.at,
         })
         .collect()
 }
@@ -1122,6 +1150,58 @@ mod tests {
                 "{view:?}"
             );
             assert!(pt.results[2].hashes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_completed_result_names_the_list_entries_it_matched_in_every_view() {
+        let m = |hash: &str, category, distance, at| dom::ListMatch {
+            hash: hash.repeat(32),
+            category,
+            distance,
+            at,
+        };
+        let mut image = dom::Classification::new(vec![dom::Prediction::new(1, "known", 1.0)]);
+        image.matches = vec![m("ab", 1, 0, 0.0), m("cd", 2, 7, 0.0)];
+        let dom::ModelOutput::Scan(mut video) = scan() else {
+            unreachable!()
+        };
+        video.aggregated.matches = vec![m("ef", 1, 3, 2.0)];
+        // A sample's own matches are not returned.
+        video.samples[0].classification.matches = vec![m("01", 1, 9, 0.0)];
+        // Not finished: none, whatever it holds.
+        let mut running = dom::ModelResult::done(dom::ModelOutput::Classification(image.clone()));
+        running.state = dom::ModelState::Processing;
+        for view in [View::Summary, View::Full] {
+            let t = task(
+                dom::TaskState::Processing,
+                vec![
+                    (
+                        "nsfw",
+                        dom::ModelResult::done(dom::ModelOutput::Classification(image.clone())),
+                    ),
+                    (
+                        "general",
+                        dom::ModelResult::done(dom::ModelOutput::Scan(video.clone())),
+                    ),
+                    ("extra", running.clone()),
+                ],
+            );
+            let pt = task_to_proto(t, view);
+            let got = |i: usize| -> Vec<(String, u32, u32, f64)> {
+                pt.results[i]
+                    .matches
+                    .iter()
+                    .map(|m| (m.hash.clone(), m.category, m.distance, m.at))
+                    .collect()
+            };
+            assert_eq!(
+                got(0),
+                [("ab".repeat(32), 1, 0, 0.0), ("cd".repeat(32), 2, 7, 0.0)],
+                "{view:?}"
+            );
+            assert_eq!(got(1), [("ef".repeat(32), 1, 3, 2.0)], "{view:?}");
+            assert!(got(2).is_empty(), "{view:?}");
         }
     }
 

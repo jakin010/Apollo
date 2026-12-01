@@ -296,6 +296,13 @@ impl Storage for HeldCreate {
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
     }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
+    }
     async fn items_pending_webhook(
         &self,
     ) -> Result<Vec<apollo_storage::PendingWebhook>, StorageError> {
@@ -867,6 +874,14 @@ impl Storage for Stalled {
         )
         .await
     }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.call("blocklist_get", self.inner.blocklist_get(list, hash))
+            .await
+    }
     async fn items_pending_webhook(
         &self,
     ) -> Result<Vec<apollo_storage::PendingWebhook>, StorageError> {
@@ -1294,6 +1309,13 @@ impl Storage for FailFinish {
         limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
+    }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
     }
     async fn items_pending_webhook(
         &self,

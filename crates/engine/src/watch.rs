@@ -348,6 +348,13 @@ impl Storage for Notifying {
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
     }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
+    }
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>, StorageError> {
         self.inner.items_pending_webhook().await
     }

@@ -634,6 +634,16 @@ pub trait Storage: Send + Sync {
         after_hash: Option<&str>,
         limit: usize,
     ) -> Result<Vec<BlockedHash>, StorageError>;
+
+    /// The active (not removed) entry of `list` for `hash` (compared
+    /// lowercased), read by its key. `None` when the list doesn't have it,
+    /// has removed it, or doesn't exist; a row of the wrong shape reads as
+    /// none too.
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<BlockedHash>, StorageError>;
 }
 
 /// Open the configured backend and run migrations. Returns a trait object so the

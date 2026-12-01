@@ -336,7 +336,8 @@ fn task_and_results() {
     scalar(&m["triggered_labels"], 10, Type::Uint32, Repeated);
     scalar(&m["low_quality"], 11, Type::Bool, Optional);
     scalar(&m["config_revision"], 12, Type::String, Optional);
-    assert_eq!(m.len(), 12);
+    message(&m["matches"], 13, ".apollo.v1.ListMatch", Repeated);
+    assert_eq!(m.len(), 13);
     // Outside the oneof: they come alongside any output.
     for field in [
         "hashes",
@@ -345,9 +346,17 @@ fn task_and_results() {
         "triggered_labels",
         "low_quality",
         "config_revision",
+        "matches",
     ] {
         assert_eq!(m[field].oneof_index, None, "{field}");
     }
+
+    let lm = fields_by_name(&msgs["ListMatch"]);
+    scalar(&lm["hash"], 1, Type::String, Optional);
+    scalar(&lm["category"], 2, Type::Uint32, Optional);
+    scalar(&lm["distance"], 3, Type::Uint32, Optional);
+    scalar(&lm["at"], 4, Type::Double, Optional);
+    assert_eq!(lm.len(), 4);
 
     let lv = fields_by_name(&msgs["ListVersions"]);
     scalar(&lv["min"], 1, Type::Uint64, Optional);
@@ -440,6 +449,11 @@ fn blocklist_messages() {
         assert_eq!(r.len(), 1, "{name}");
     }
 
+    let g = fields_by_name(&msgs["GetHashRequest"]);
+    scalar(&g["list"], 1, Type::String, Optional);
+    scalar(&g["hash"], 2, Type::String, Optional);
+    assert_eq!(g.len(), 2);
+
     let add = fields_by_name(&msgs["AddHashesRequest"]);
     scalar(&add["list"], 1, Type::String, Optional);
     message(&add["hashes"], 2, ".apollo.v1.BlockedHash", Repeated);
@@ -523,6 +537,10 @@ fn services_and_methods() {
                 "GetVersion".to_string(),
                 unary("GetVersionRequest", "BlocklistInfo")
             ),
+            (
+                "GetHash".to_string(),
+                unary("GetHashRequest", "BlockedHash")
+            ),
         ])
     );
 
@@ -537,13 +555,18 @@ fn services_and_methods() {
         ["Webhook"]
     );
 
-    // A webhook receiver's schema has the hashes and list versions results
-    // carry, and none of the Blocklist service's messages.
+    // A webhook receiver's schema has the hashes, list versions and matches
+    // results carry, and none of the Blocklist service's messages.
     let webhook = message_names(WEBHOOK_DESCRIPTOR_SET);
-    for name in ["PerceptualHash", "ListVersions"] {
+    for name in ["PerceptualHash", "ListVersions", "ListMatch"] {
         assert!(webhook.iter().any(|m| m == name), "{name}");
     }
-    for name in ["BlockedHash", "AddHashesRequest", "BlocklistInfo"] {
+    for name in [
+        "BlockedHash",
+        "AddHashesRequest",
+        "BlocklistInfo",
+        "GetHashRequest",
+    ] {
         assert!(!webhook.iter().any(|m| m == name), "{name}");
     }
 }
@@ -770,13 +793,20 @@ fn wire_tags_cover_each_type() {
         }),
         (11, VARINT)
     );
-    // string field 12 on ModelResult
+    // string field 12 and repeated message field 13 on ModelResult
     assert_eq!(
         first_wire_tag(&ModelResult {
             config_revision: "cfg1:00".into(),
             ..Default::default()
         }),
         (12, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            matches: vec![ListMatch::default()],
+            ..Default::default()
+        }),
+        (13, LEN)
     );
     // string fields 14 and 15 on Task
     assert_eq!(
@@ -872,6 +902,7 @@ fn full_task_round_trips() {
                 triggered_labels: vec![3],
                 low_quality: false,
                 config_revision: format!("cfg1:{}", "1".repeat(64)),
+                matches: Vec::new(),
             },
             ModelResult {
                 model: "nsfw".into(),
@@ -908,6 +939,12 @@ fn full_task_round_trips() {
                 triggered_labels: vec![1],
                 low_quality: false,
                 config_revision: format!("cfg1:{}", "2".repeat(64)),
+                matches: vec![ListMatch {
+                    hash: "ef".repeat(32),
+                    category: 1,
+                    distance: 7,
+                    at: 5.0,
+                }],
             },
             ModelResult {
                 model: "siglip".into(),
@@ -923,6 +960,7 @@ fn full_task_round_trips() {
                 triggered_labels: Vec::new(),
                 low_quality: false,
                 config_revision: format!("cfg1:{}", "3".repeat(64)),
+                matches: Vec::new(),
             },
         ],
         pipeline: "moderation".into(),

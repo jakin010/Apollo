@@ -3583,6 +3583,113 @@ fn blocked(hash: &str, category: u32) -> apollo_domain::BlockedHash {
     }
 }
 
+/// Bits between the list entry `hash` and the closest of the image
+/// `bytes`'s 8 dihedral hashes, as a `pdq` model with `match_rotations`
+/// measures it.
+fn pdq_distance(bytes: &[u8], hash: &str) -> u32 {
+    let image = apollo_media::decode_image(bytes, None).unwrap();
+    let entry: apollo_inference::PdqHash = hash.parse().unwrap();
+    let (variants, _) = apollo_inference::pdq_dihedral_hashes(&image);
+    variants.iter().map(|v| v.distance(&entry)).min().unwrap()
+}
+
+#[tokio::test]
+async fn a_match_names_the_list_entry_it_came_from() {
+    use apollo_domain::{ListMatch, Prediction};
+
+    let f = fixture_with(&pdq_db_config(256)).await;
+    let image = ppm(7);
+    let exact = pdq_hex(&image);
+    // Three bits from the image's hash, and a hash that is lower but farther.
+    let near = {
+        let mut h: apollo_inference::PdqHash = exact.parse().unwrap();
+        h.0[0] ^= 0b111;
+        h.to_string()
+    };
+    let far = "00".repeat(32);
+    let (d_near, d_far) = (pdq_distance(&image, &near), pdq_distance(&image, &far));
+    assert!(d_near > 0 && d_near < d_far, "{d_near} {d_far}");
+
+    // Before the list exists, and for a list no model here matches against.
+    assert!(matches!(
+        f.engine.blocklist_get("known", &exact).await,
+        Err(EngineError::Storage(
+            apollo_storage::StorageError::NoSuchList(_)
+        ))
+    ));
+    assert!(matches!(
+        f.engine.blocklist_get("other", &exact).await,
+        Err(EngineError::UnknownList(_))
+    ));
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    f.engine
+        .blocklist_add(
+            "known",
+            vec![
+                blocked(&far, 1),
+                blocked(&exact, 1),
+                blocked(&near, 2),
+                blocked(&far.replace("00", "11"), 2),
+            ],
+            "admin",
+        )
+        .await
+        .unwrap();
+
+    // Each category's closest entry, by the entry's own hash, with the
+    // distance its score was made from.
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert_eq!(
+        c.matches,
+        [
+            ListMatch {
+                hash: exact.clone(),
+                category: 1,
+                distance: 0,
+                at: 0.0,
+            },
+            ListMatch {
+                hash: near.clone(),
+                category: 2,
+                distance: d_near,
+                at: 0.0,
+            },
+        ]
+    );
+    assert_eq!(
+        c.predictions,
+        [
+            Prediction::new(1, "known", 1.0),
+            Prediction::new(2, "other", 1.0 - d_near as f32 / 256.0),
+        ]
+    );
+
+    // The entry behind a match, with its reference, read from the database.
+    assert_eq!(
+        f.engine.blocklist_get("known", &near).await.unwrap(),
+        Some(blocked(&near, 2))
+    );
+    assert_eq!(
+        f.engine
+            .blocklist_get("known", &exact.to_uppercase())
+            .await
+            .unwrap(),
+        Some(blocked(&exact, 1))
+    );
+    // Removed, the entry is gone, and the next match comes from the next
+    // closest.
+    f.engine
+        .blocklist_remove("known", vec![exact.clone()], "admin")
+        .await
+        .unwrap();
+    assert_eq!(f.engine.blocklist_get("known", &exact).await.unwrap(), None);
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert_eq!(
+        (c.matches[0].hash.as_str(), c.matches[0].distance),
+        (far.as_str(), d_far)
+    );
+}
+
 #[tokio::test]
 async fn a_database_list_matches_what_was_written_and_is_not_cached() {
     let f = fixture_with(&format!("[app]\nmax_retries = 0\n{}", pdq_db_config(0))).await;
@@ -3967,6 +4074,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
         assert!(s.classification.predictions.is_empty(), "{s:?}");
     }
     assert!(scan.aggregated.predictions.is_empty(), "{scan:?}");
+    assert!(scan.aggregated.matches.is_empty(), "{scan:?}");
     // Checked against the list, and nothing matched.
     let r = &task.items[0].results["hash"];
     assert!(!r.triggered() && !r.low_quality, "{r:?}");
@@ -4002,6 +4110,38 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
         "{scan:?}"
     );
     assert_eq!(task.items[0].results["hash"].triggered_labels, [1]);
+    // Each frame names the entry; the scan names it once, with the closest
+    // any frame came and the first frame that came that close.
+    let entry = "ab".repeat(32);
+    let frames: Vec<(f64, u32)> = scan
+        .samples
+        .iter()
+        .map(|s| {
+            let m = &s.classification.matches;
+            assert_eq!(m.len(), 1, "{s:?}");
+            assert_eq!((m[0].hash.as_str(), m[0].category), (entry.as_str(), 1));
+            (s.start, m[0].distance)
+        })
+        .collect();
+    let closest = frames.iter().map(|f| f.1).min().unwrap();
+    let first = frames.iter().find(|f| f.1 == closest).unwrap().0;
+    assert_eq!(
+        scan.aggregated.matches,
+        [apollo_domain::ListMatch {
+            hash: entry,
+            category: 1,
+            distance: closest,
+            at: first,
+        }]
+    );
+    // Each frame's score is its own distance's.
+    for s in &scan.samples {
+        let d = s.classification.matches[0].distance;
+        assert_eq!(
+            s.classification.predictions[0].score,
+            1.0 - d as f32 / 256.0
+        );
+    }
 }
 
 /// The task `id` once it finished.
@@ -4049,7 +4189,21 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
         (r.triggered_labels.as_slice(), r.low_quality),
         (&[1][..], false)
     );
-    // From the cache: the same.
+    // The list entry it matched.
+    let Some(apollo_domain::ModelOutput::Classification(c)) = &r.output else {
+        panic!("no classification in {r:?}");
+    };
+    let entry = "ab".repeat(32);
+    assert_eq!(
+        c.matches,
+        [apollo_domain::ListMatch {
+            hash: entry.clone(),
+            category: 1,
+            distance: pdq_distance(&ppm(7), &entry),
+            at: 0.0,
+        }]
+    );
+    // From the cache: the same, matches included.
     let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
     assert_eq!(cache_hits(&engine), 1);
     assert_eq!(result(&task), r);
@@ -4088,6 +4242,10 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
     let r = result(&task);
     assert_eq!(r.state, ModelState::Done);
     assert!(r.triggered_labels.is_empty() && !r.low_quality, "{r:?}");
+    let Some(apollo_domain::ModelOutput::Classification(c)) = &r.output else {
+        panic!("no classification in {r:?}");
+    };
+    assert!(c.matches.is_empty(), "{c:?}");
 }
 
 #[tokio::test]

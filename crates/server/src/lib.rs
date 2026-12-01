@@ -4,7 +4,7 @@
 //!   WatchTask, ListTasks, CancelTask, ListModels), backed by an
 //!   [`apollo_engine::Engine`], plus the `serve` helpers.
 //! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
-//!   RemoveHashes, ListHashes, GetVersion) on the PDQ blocklists in the
+//!   RemoveHashes, ListHashes, GetVersion, GetHash) on the PDQ blocklists in the
 //!   database, for `[auth].blocklist_subjects` only.
 //! - `convert` — proto <-> `apollo-domain` conversions (the engine is wire-free,
 //!   so all protobuf knowledge lives here).

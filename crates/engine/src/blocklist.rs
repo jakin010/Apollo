@@ -821,6 +821,27 @@ impl Engine {
         .await
     }
 
+    /// The active entry of `list` for `hash` (compared lowercased), read from
+    /// the database: `None` when the list doesn't have it (never added, or
+    /// removed). Only for a list this instance's models match against.
+    pub async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<BlockedHash>, EngineError> {
+        self.served_list(list)?;
+        self.within(async {
+            let storage = &self.inner.storage;
+            let entry = storage.blocklist_get(list, hash).await?;
+            // No entry: say so for a list that isn't there either.
+            if entry.is_none() && storage.blocklist_header(list).await?.is_none() {
+                return Err(StorageError::NoSuchList(list.to_string()).into());
+            }
+            Ok(entry)
+        })
+        .await
+    }
+
     /// The header of `list` in the database. Only for a list this instance's
     /// models match against.
     pub async fn blocklist_version(&self, list: &str) -> Result<ListHeader, EngineError> {

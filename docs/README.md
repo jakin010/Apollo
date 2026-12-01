@@ -133,7 +133,7 @@ The server exits at startup if **no models are configured** — there would be n
 
 | Document | Covers |
 |----------|--------|
-| [grpc-api.md](./grpc-api.md) | The `Inference` service: methods, messages, states, segments, error codes, auth, and examples; and the `Blocklist` service, which edits the PDQ lists in the database. |
+| [grpc-api.md](./grpc-api.md) | The `Inference` service: methods, messages, states, segments, error codes, auth, and examples; and the `Blocklist` service, which edits the PDQ lists in the database and looks up the entry a match came from. |
 | [webhooks.md](./webhooks.md) | The `Webhook` service you implement to receive task events, delivery semantics, and payload signing. |
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |

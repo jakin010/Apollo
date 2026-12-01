@@ -1,8 +1,11 @@
 //! Result and lifecycle-state assembly.
 
+use std::collections::BTreeMap;
+
 use apollo_config::Aggregation;
 use apollo_domain::{
-    Classification, ItemState, PerceptualHash, Sample, Scan, Segment, Task, TaskError, TaskState,
+    Classification, ItemState, ListMatch, PerceptualHash, Sample, Scan, Segment, Task, TaskError,
+    TaskState,
 };
 use apollo_inference::PdqHash;
 use apollo_media::Confirm;
@@ -61,7 +64,8 @@ pub(crate) struct Flagging<'a> {
 /// and, with `flagging`, find the [`Segment`]s where a trigger label reached its
 /// threshold. `duration` is the media's length, the last segment's outer bound.
 /// The samples' perceptual hashes (`pdq` with `emit_hashes`) go to the
-/// aggregated result, near-repeats left out ([`distinct_hashes`]).
+/// aggregated result, near-repeats left out ([`distinct_hashes`]), and so do
+/// the list entries they matched (`pdq`), each once ([`scan_matches`]).
 ///
 /// With a confirmation rule, an unconfirmed sample's trigger-label scores count
 /// as its surroundings in the roll-up and the segments
@@ -101,6 +105,7 @@ pub(crate) fn scan(
     }
     let mut aggregated = apollo_media::aggregate(&effective, aggregation);
     aggregated.hashes = distinct_hashes(&samples);
+    aggregated.matches = scan_matches(&samples);
     Scan {
         aggregated,
         segments,
@@ -137,6 +142,32 @@ fn distinct_hashes(samples: &[Sample]) -> Vec<PerceptualHash> {
             });
         }
     }
+    out
+}
+
+/// The list entries the time-ordered `samples` matched (`pdq`): each entry
+/// (by category and hash) once, with the smallest distance a sample came to
+/// it and the time of the first sample that came that close. Ordered by
+/// category, then distance, then hash.
+fn scan_matches(samples: &[Sample]) -> Vec<ListMatch> {
+    let mut best: BTreeMap<(u32, &str), ListMatch> = BTreeMap::new();
+    for sample in samples {
+        for m in &sample.classification.matches {
+            let found = ListMatch {
+                at: sample.start,
+                ..m.clone()
+            };
+            best.entry((m.category, m.hash.as_str()))
+                .and_modify(|kept| {
+                    if found.distance < kept.distance {
+                        *kept = found.clone();
+                    }
+                })
+                .or_insert(found);
+        }
+    }
+    let mut out: Vec<ListMatch> = best.into_values().collect();
+    out.sort_by(|a, b| (a.category, a.distance, &a.hash).cmp(&(b.category, b.distance, &b.hash)));
     out
 }
 
@@ -392,6 +423,71 @@ mod tests {
         // Without hashes, none.
         let plain = scan(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
         assert!(plain.aggregated.hashes.is_empty());
+    }
+
+    #[test]
+    fn a_scan_reports_each_matched_entry_once_with_its_closest_frame() {
+        let m = |hash: char, category: u32, distance: u32| ListMatch {
+            hash: hash.to_string().repeat(64),
+            category,
+            distance,
+            at: 0.0,
+        };
+        let frame = |index: u32, timestamp: f64, matches: Vec<ListMatch>| {
+            Sample::frame(
+                index,
+                timestamp,
+                Classification {
+                    matches,
+                    ..Classification::default()
+                },
+            )
+        };
+        let samples = vec![
+            // Sampled later, in time before the others.
+            frame(3, 0.5, vec![m('b', 1, 9)]),
+            frame(0, 1.0, vec![m('a', 1, 4), m('c', 2, 0)]),
+            frame(1, 2.0, vec![m('a', 1, 2)]),
+            frame(2, 3.0, vec![m('a', 1, 2), m('b', 1, 1)]),
+            frame(4, 4.0, Vec::new()),
+        ];
+        let out = scan(samples, Aggregation::Max, None, 5.0);
+        let got: Vec<(char, u32, u32, f64)> = out
+            .aggregated
+            .matches
+            .iter()
+            .map(|m| (m.hash.chars().next().unwrap(), m.category, m.distance, m.at))
+            .collect();
+        // By category, then distance; each entry at the first frame that
+        // came closest to it.
+        assert_eq!(got, [('b', 1, 1, 3.0), ('a', 1, 2, 2.0), ('c', 2, 0, 1.0)]);
+        // The frames keep their own, at 0.
+        assert_eq!(
+            out.samples[1].classification.matches,
+            [m('a', 1, 4), m('c', 2, 0)]
+        );
+        // Without matches, none.
+        let plain = scan(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
+        assert!(plain.aggregated.matches.is_empty());
+    }
+
+    #[test]
+    fn a_scan_lists_a_match_its_confirm_rule_did_not_confirm() {
+        // A lone frame matches (score 1 - 25/256 ≈ 0.9); its neighbours don't.
+        let entry = ListMatch {
+            hash: "a".repeat(64),
+            category: 1,
+            distance: 25,
+            at: 0.0,
+        };
+        let mut lone = sample(1, 5.0, 0.9);
+        lone.classification.matches = vec![entry.clone()];
+        let samples = vec![sample(0, 4.75, 0.3), lone, sample(2, 5.25, 0.02)];
+        let out = scan(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
+        // The video's score is capped by the unconfirmed frame's surroundings,
+        // but the entry the frame matched is still listed, from the raw frame.
+        assert!((nsfw(&out) - 0.3).abs() < 1e-6);
+        assert_eq!(out.aggregated.matches, [ListMatch { at: 5.0, ..entry }]);
     }
 
     #[test]

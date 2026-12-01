@@ -178,6 +178,33 @@ message ModelResult {
   // (they may come from another config), and on results stored before it was
   // recorded.
   string config_revision = 12;
+  // From a `pdq` model, for each category it matched: the list entry that
+  // matched best (the fewest bits from the input; of those, the lowest hash).
+  // A video has each list entry any sampled frame matched, once, with the
+  // smallest distance a frame came to it and the time of the first frame that
+  // came that close. Ordered by category, then distance. Set only when
+  // `state` is COMPLETED, in every view; empty on results stored before it
+  // was recorded. The entry's reference is not given: look it up with
+  // Blocklist.GetHash.
+  repeated ListMatch matches = 13;
+}
+
+// A list entry a `pdq` model matched (from its `hash_list` file, or its list
+// in the database).
+message ListMatch {
+  // The list entry's hash (not the input's): 64 lowercase hex digits.
+  string hash = 1;
+  // The entry's category id, as the list stores it: normally a key of the
+  // model's `categories`, and the id its prediction carries.
+  uint32 category = 2;
+  // Bits between the entry and the input (with `match_rotations`, the
+  // closest of its rotations and mirrors), at most the model's
+  // `max_distance`. An image's or a frame's score for the category is
+  // `1 - distance / 256`; a video's aggregated score follows its strategy.
+  uint32 distance = 3;
+  // For a video, seconds into the media of the first sampled frame that came
+  // this close to the entry; 0 for an image.
+  double at = 4;
 }
 
 // The versions of a blocklist a result was matched against. An image is

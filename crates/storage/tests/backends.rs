@@ -1645,6 +1645,7 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
             .is_empty()
     );
     assert!(all_changes(store, "bl", (0, ""), 10).await.is_empty());
+    assert_eq!(store.blocklist_get("bl", &pdq('a')).await.unwrap(), None);
 
     // Creating: version 0, no entries; again (from anywhere) is the same list.
     let created = store.blocklist_create("bl").await.unwrap();
@@ -1726,6 +1727,23 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     assert_eq!(apply(vec![c.clone()], vec![pdq('a')]).await, changed(6, 2));
     assert_eq!(header().await.count, 2);
     assert_eq!(all_entries(store, "bl", 10).await, [b3r.clone(), c.clone()]);
+
+    // One entry by its hash, in any case: an active one of this list only,
+    // with its category and reference.
+    let get = |list: &'static str, hash: String| async move {
+        store.blocklist_get(list, &hash).await.unwrap()
+    };
+    assert_eq!(get("bl", pdq('b')).await, Some(b3r.clone()));
+    assert_eq!(get("bl", pdq('c').to_uppercase()).await, Some(c.clone()));
+    assert_eq!(get("bl", pdq('a')).await, None, "removed");
+    assert_eq!(get("bl", pdq('d')).await, None, "never added");
+    assert_eq!(get("bl2", pdq('b')).await, None, "another list's");
+    assert_eq!(get("nope", pdq('b')).await, None, "no such list");
+    assert_eq!(get("bl", "abc".into()).await, None, "not a hash");
+    assert_eq!(
+        other.blocklist_get("bl", &pdq('b')).await.unwrap(),
+        Some(b3r.clone())
+    );
 
     // Hashes are keys whatever their case: uppercase finds the lowercase
     // entry.
@@ -2011,6 +2029,22 @@ async fn assert_blocklist_skips_malformed(store: &dyn Storage) {
     let changes = all_changes(store, "bl", (0, ""), 3).await;
     assert_eq!(changes.len(), 16);
     assert!(changes.iter().all(|c| c.version <= version));
+    // Nor is one read by its hash.
+    for bad in [0xbad1, 0xbad2, 0xbad3, 0xbad5, 0xbad6] {
+        let hash = format!("{bad:064x}");
+        assert_eq!(
+            store.blocklist_get("bl", &hash).await.unwrap(),
+            None,
+            "{hash}"
+        );
+    }
+    assert!(
+        store
+            .blocklist_get("bl", &pdq('c'))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
