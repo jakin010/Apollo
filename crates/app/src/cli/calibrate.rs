@@ -270,6 +270,13 @@ fn calibration_config(
         .get(model)
         .cloned()
         .ok_or_else(|| anyhow!("no model '{model}' in the config"))?;
+    // The calibration database is a scratch one, which has no lists.
+    if m.hash_source == Some(apollo_config::HashSource::Database) {
+        bail!(
+            "model '{model}' matches against a blocklist in the database, which calibration \
+             can't read; calibrate a copy of it with `hash_list` set to a file of the list"
+        );
+    }
     m.enabled = true;
     // Every example is submitted before any is waited for, so the model's own
     // admission limit must not refuse one (`[app].max_pending` is lifted below).
@@ -861,6 +868,22 @@ mod tests {
         assert_eq!(cfg.app.max_pending, 0);
         assert_eq!(cfg.models["ocr"].max_pending, 0);
         assert_eq!(cfg.app.max_memory_bytes(), None, "no memory cap");
+    }
+
+    #[test]
+    fn a_model_matching_a_database_list_is_refused() {
+        let config = apollo_config::load::from_str(
+            "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
+             categories = { 1 = \"known\" }\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = calibration_config(&config, "hash", dir.path(), Vec::new()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("matches against a blocklist in the database"),
+            "{err}"
+        );
     }
 
     #[test]

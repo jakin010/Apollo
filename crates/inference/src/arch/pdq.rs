@@ -21,13 +21,17 @@
 //!
 //! As a model (`architecture = "pdq"`), it compares each image's hash with a
 //! list of known hashes, each tagged with a category, and predicts the
-//! categories with a hash within `max_distance` bits.
+//! categories with a hash within `max_distance` bits. With a `hash_list` file
+//! it matches in the worker; with a list in the database (`hash_source =
+//! "database"`) the worker only hashes, and the engine matches the hashes
+//! against its copy of the list ([`HashIndex`], [`match_hashes`]), the same
+//! copy for a whole task.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use apollo_config::ModelConfig;
+use apollo_config::{HashSource, ModelConfig};
 use apollo_domain::{Classification, DecodedImage, Label, PerceptualHash, Prediction};
 
 use crate::ImageClassifier;
@@ -35,7 +39,7 @@ use crate::error::InferenceError;
 
 /// A 256-bit PDQ hash. Bit `16 * i + j` is DCT coefficient `(i, j)`; word 0
 /// holds bits 0–63.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PdqHash(pub [u64; 4]);
 
 impl PdqHash {
@@ -368,9 +372,73 @@ pub fn parse_hash_list(text: &str) -> Result<Vec<ListEntry>, String> {
     Ok(out)
 }
 
+/// A list of hashes to match against, at a version of a database list (0
+/// and no epoch for a `hash_list` file). Matching compares every entry, so
+/// its results don't depend on the entries' order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HashIndex {
+    version: u64,
+    epoch: String,
+    entries: Vec<ListEntry>,
+}
+
+impl HashIndex {
+    pub fn new(version: u64, epoch: impl Into<String>, entries: Vec<ListEntry>) -> Self {
+        Self {
+            version,
+            epoch: epoch.into(),
+            entries,
+        }
+    }
+
+    /// The list version these entries are.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The database list's epoch (see `apollo_domain::ListHeader`).
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    pub fn entries(&self) -> &[ListEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The categories whose closest entry is within `max_distance` of any
+    /// of `hashes` (an image's variants), with that distance.
+    pub fn matches(&self, hashes: &[PdqHash], max_distance: u32) -> BTreeMap<u32, u32> {
+        let mut best: BTreeMap<u32, u32> = BTreeMap::new();
+        for entry in &self.entries {
+            let d = hashes
+                .iter()
+                .map(|h| h.distance(&entry.hash))
+                .min()
+                .unwrap_or(u32::MAX);
+            if d <= max_distance {
+                let slot = best.entry(entry.category).or_insert(d);
+                *slot = (*slot).min(d);
+            }
+        }
+        best
+    }
+}
+
 /// A block list as a classifier: each image's hash against every entry.
 pub(crate) struct PdqClassifier {
-    list: Vec<ListEntry>,
+    /// Empty for a list in the database, which the engine matches against.
+    list: HashIndex,
+    /// The list is in the database (`hash_source = "database"`): hash only,
+    /// and leave the hashes in [`Classification::match_hashes`].
+    database: bool,
     /// The categories, by id.
     labels: Vec<Label>,
     max_distance: u32,
@@ -401,6 +469,19 @@ pub(crate) fn load(
     cfg: &ModelConfig,
     files: &crate::ModelFiles,
 ) -> Result<PdqClassifier, InferenceError> {
+    let labels = category_labels(cfg)?;
+    let classifier = |list: Vec<ListEntry>, labels: Vec<Label>, database: bool| PdqClassifier {
+        list: HashIndex::new(0, "", list),
+        database,
+        labels,
+        max_distance: cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE),
+        min_quality: cfg.min_quality.unwrap_or(DEFAULT_MIN_QUALITY),
+        rotations: cfg.match_rotations.unwrap_or(true),
+        emit_hashes: cfg.emit_hashes.unwrap_or(false),
+    };
+    if cfg.hash_source == Some(HashSource::Database) {
+        return Ok(classifier(Vec::new(), labels, true));
+    }
     let path = cfg
         .hash_list
         .as_deref()
@@ -410,7 +491,6 @@ pub(crate) fn load(
         .as_deref()
         .ok_or_else(|| InferenceError::Config(format!("hash list {path} could not be read")))?;
     let list = parse_hash_list(text).map_err(|e| InferenceError::Config(format!("{path}: {e}")))?;
-    let labels = category_labels(cfg)?;
     if let Some(e) = list
         .iter()
         .find(|e| !labels.iter().any(|l| l.id == e.category))
@@ -421,34 +501,49 @@ pub(crate) fn load(
         )));
     }
     tracing::info!(hashes = list.len(), list = %path, "loaded pdq hash list");
-    Ok(PdqClassifier {
-        list,
-        labels,
-        max_distance: cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE),
-        min_quality: cfg.min_quality.unwrap_or(DEFAULT_MIN_QUALITY),
-        rotations: cfg.match_rotations.unwrap_or(true),
-        emit_hashes: cfg.emit_hashes.unwrap_or(false),
-    })
+    Ok(classifier(list, labels, false))
 }
 
-impl PdqClassifier {
-    /// The categories whose closest entry is within `max_distance` of any
-    /// of `hashes` (an image's variants), with that distance.
-    fn matches(&self, hashes: &[PdqHash]) -> BTreeMap<u32, u32> {
-        let mut best: BTreeMap<u32, u32> = BTreeMap::new();
-        for entry in &self.list {
-            let d = hashes
+/// The predictions for the categories `matches` found (by id, with their
+/// distance), best first: each scores `1 - distance / 256`. A category not
+/// among `labels` keeps its id, with an empty name.
+fn predictions(matches: BTreeMap<u32, u32>, labels: &[Label]) -> Vec<Prediction> {
+    let mut predictions: Vec<Prediction> = matches
+        .into_iter()
+        .map(|(category, d)| {
+            let name = labels
                 .iter()
-                .map(|h| h.distance(&entry.hash))
-                .min()
-                .unwrap_or(u32::MAX);
-            if d <= self.max_distance {
-                let slot = best.entry(entry.category).or_insert(d);
-                *slot = (*slot).min(d);
-            }
-        }
-        best
+                .find(|l| l.id == category)
+                .map_or_else(String::new, |l| l.name.clone());
+            Prediction::new(category, name, 1.0 - d as f32 / 256.0)
+        })
+        .collect();
+    predictions.sort_by(|a, b| b.score.total_cmp(&a.score));
+    predictions
+}
+
+/// Match a classification from a `pdq` model with `hash_source =
+/// "database"` (`cfg`) against `index`, the engine's copy of its list: its
+/// [`Classification::match_hashes`] become its predictions, as a
+/// `hash_list` model's worker would give them for the same entries, and
+/// `list_version` says which version of the list it was. One without hashes
+/// (below `min_quality`) matches nothing.
+pub fn match_hashes(
+    cfg: &ModelConfig,
+    index: &HashIndex,
+    c: &mut Classification,
+) -> Result<(), InferenceError> {
+    let hashes: Vec<PdqHash> = std::mem::take(&mut c.match_hashes)
+        .into_iter()
+        .map(PdqHash)
+        .collect();
+    c.list_version = Some(index.version());
+    if hashes.is_empty() {
+        return Ok(());
     }
+    let max_distance = cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE);
+    c.predictions = predictions(index.matches(&hashes, max_distance), &category_labels(cfg)?);
+    Ok(())
 }
 
 impl ImageClassifier for PdqClassifier {
@@ -469,30 +564,31 @@ impl ImageClassifier for PdqClassifier {
                 if quality < self.min_quality {
                     return Classification::default();
                 }
-                let mut predictions: Vec<Prediction> = self
-                    .matches(&hashes)
-                    .into_iter()
-                    .map(|(category, d)| {
-                        let name = self
-                            .labels
-                            .iter()
-                            .find(|l| l.id == category)
-                            .map_or_else(String::new, |l| l.name.clone());
-                        Prediction::new(category, name, 1.0 - d as f32 / 256.0)
+                let emitted = self
+                    .emit_hashes
+                    .then(|| PerceptualHash {
+                        hash: hash.to_string(),
+                        quality,
+                        at: 0.0,
                     })
+                    .into_iter()
                     .collect();
-                predictions.sort_by(|a, b| b.score.total_cmp(&a.score));
+                if self.database {
+                    // The engine matches them, against the list as it is
+                    // for this task.
+                    return Classification {
+                        hashes: emitted,
+                        match_hashes: hashes.iter().map(|h| h.0).collect(),
+                        ..Classification::default()
+                    };
+                }
                 Classification {
-                    predictions,
-                    hashes: self
-                        .emit_hashes
-                        .then(|| PerceptualHash {
-                            hash: hash.to_string(),
-                            quality,
-                            at: 0.0,
-                        })
-                        .into_iter()
-                        .collect(),
+                    predictions: predictions(
+                        self.list.matches(&hashes, self.max_distance),
+                        &self.labels,
+                    ),
+                    hashes: emitted,
+                    ..Classification::default()
                 }
             })
             .collect())
@@ -814,16 +910,21 @@ mod tests {
         let (ha, _) = pdq_hash(&a);
         let (hb, _) = pdq_hash(&picture(640, 480, 5));
         let classifier = PdqClassifier {
-            list: vec![
-                ListEntry {
-                    hash: ha,
-                    category: 1,
-                },
-                ListEntry {
-                    hash: hb,
-                    category: 2,
-                },
-            ],
+            list: HashIndex::new(
+                0,
+                "",
+                vec![
+                    ListEntry {
+                        hash: ha,
+                        category: 1,
+                    },
+                    ListEntry {
+                        hash: hb,
+                        category: 2,
+                    },
+                ],
+            ),
+            database: false,
             labels: vec![
                 Label {
                     id: 1,
@@ -869,10 +970,15 @@ mod tests {
         };
         for rotations in [true, false] {
             let classifier = PdqClassifier {
-                list: vec![ListEntry {
-                    hash: want,
-                    category: 1,
-                }],
+                list: HashIndex::new(
+                    0,
+                    "",
+                    vec![ListEntry {
+                        hash: want,
+                        category: 1,
+                    }],
+                ),
+                database: false,
                 labels: vec![Label {
                     id: 1,
                     name: "known".into(),
@@ -903,5 +1009,72 @@ mod tests {
             // Below `min_quality`: no hash.
             assert_eq!(out[2], Classification::default(), "rotations {rotations}");
         }
+    }
+
+    #[test]
+    fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
+        let a = picture(640, 480, 1);
+        let (ha, _) = pdq_hash(&a);
+        let (hb, _) = pdq_hash(&picture(640, 480, 5));
+        let entries = vec![
+            ListEntry {
+                hash: ha,
+                category: 1,
+            },
+            ListEntry {
+                hash: hb,
+                category: 9,
+            },
+        ];
+        let cfg = |source: &str| -> ModelConfig {
+            apollo_config::load::from_str(&format!(
+                "[models.m]\narchitecture = \"pdq\"\ncategories = {{ 1 = \"known\" }}\n{source}"
+            ))
+            .unwrap()
+            .models
+            .remove("m")
+            .unwrap()
+        };
+        let db = cfg("hash_source = \"database\"\nlist = \"l\"\nemit_hashes = true\n");
+        let worker = load(&db, &crate::ModelFiles::default()).unwrap();
+        let copy = resized(&a, 320, 240);
+        let flat = DecodedImage {
+            width: 64,
+            height: 64,
+            data: vec![10; 64 * 64 * 3],
+        };
+        let images = [&a, &copy, &picture(640, 480, 9), &flat];
+        let mut out = worker.classify(&images).unwrap();
+        // The worker only hashes: all 8 variants, and the emitted hash.
+        assert!(out.iter().all(|c| c.predictions.is_empty()));
+        assert_eq!(out[0].match_hashes.len(), 8);
+        assert_eq!(out[0].match_hashes[0], ha.0);
+        assert_eq!(out[0].hashes[0].hash, ha.to_string());
+        assert_eq!(out[3], Classification::default(), "below min_quality");
+
+        // Matched against the index, as the same list in a file matches.
+        let file = PdqClassifier {
+            list: HashIndex::new(0, "", entries.clone()),
+            database: false,
+            labels: category_labels(&db).unwrap(),
+            max_distance: DEFAULT_MAX_DISTANCE,
+            min_quality: DEFAULT_MIN_QUALITY,
+            rotations: true,
+            emit_hashes: true,
+        };
+        let want = file.classify(&images).unwrap();
+        let index = HashIndex::new(7, "e", entries);
+        for (c, want) in out.iter_mut().zip(&want) {
+            match_hashes(&db, &index, c).unwrap();
+            assert!(c.match_hashes.is_empty());
+            assert_eq!(c.list_version, Some(7));
+            assert_eq!(c.predictions, want.predictions);
+            assert_eq!(c.hashes, want.hashes);
+        }
+        assert_eq!(out[0].predictions, [Prediction::new(1, "known", 1.0)]);
+        // A category the model doesn't name keeps its id, with no name.
+        let mut b = worker.classify(&[&picture(640, 480, 5)]).unwrap();
+        match_hashes(&db, &index, &mut b[0]).unwrap();
+        assert_eq!(b[0].predictions, [Prediction::new(9, "", 1.0)]);
     }
 }

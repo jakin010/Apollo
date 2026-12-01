@@ -20,7 +20,9 @@ pub const OUTPUT_VERSION: u32 = 1;
 /// video `strategy`, on `device`: `fp<OUTPUT_VERSION>:<sha-256 hex>`. Built
 /// from the settings that change outputs only; scheduling settings (`timeout`,
 /// `priority`, ...), file paths and the strategy's name are left out. `None`
-/// when a file it names couldn't be read: the model can't load.
+/// when its results aren't to be cached: a file it names couldn't be read
+/// (the model can't load), or it is a `pdq` model whose list is in the
+/// database (`hash_source = "database"`), which changes under it.
 pub fn output_fingerprint(
     cfg: &ModelConfig,
     files: &ModelFiles,
@@ -51,8 +53,8 @@ pub fn output_fingerprint(
         max_distance,
         min_quality,
         match_rotations,
-        // Only `file` is accepted for now, which `hash_list` already covers.
-        hash_source: _,
+        // `file` is what `hash_list` covers; `database` isn't cached (below).
+        hash_source,
         list: _,
         emit_hashes,
         max_tokens,
@@ -60,6 +62,9 @@ pub fn output_fingerprint(
         max_pixels,
         min_confidence,
     } = cfg;
+    if *hash_source == Some(apollo_config::HashSource::Database) {
+        return None;
+    }
     // A file by its contents, not its path.
     let contents = |path: &Option<String>, text: &Option<std::sync::Arc<str>>| match (path, text) {
         (None, _) => Some(None),
@@ -238,6 +243,27 @@ mod tests {
         assert_eq!(
             fp(&model(PDQ), &list("ab 1\n"), None),
             "fp1:85f5dc07819903bd61c25fb511605e2da0955254859ef0af3864585e87c70360"
+        );
+    }
+
+    #[test]
+    fn a_list_in_the_database_is_not_cached() {
+        let db = model(
+            "architecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
+             categories = { 1 = \"known\" }\n",
+        );
+        assert_eq!(
+            output_fingerprint(&db, &ModelFiles::default(), None, DeviceKind::Cpu),
+            None
+        );
+        // A file list says so or not: the same key.
+        assert_eq!(
+            fp(
+                &model(&format!("{PDQ}hash_source = \"file\"\n")),
+                &list("ab 1\n"),
+                None
+            ),
+            fp(&model(PDQ), &list("ab 1\n"), None)
         );
     }
 

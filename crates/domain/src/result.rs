@@ -63,6 +63,20 @@ pub struct Classification {
     /// its `aggregated` result). Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hashes: Vec<PerceptualHash>,
+    /// From a `pdq` model with `hash_source = "database"`: the version of the
+    /// list the input was matched against. A scan's frames each carry the
+    /// version they were matched against (a resumed scan may mix versions);
+    /// its `aggregated` result carries none. `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_version: Option<u64>,
+    /// From a `pdq` model with `hash_source = "database"`, between its worker
+    /// and the engine: the image's hashes (its 8 dihedral ones with
+    /// `match_rotations`, as the 64-bit words `apollo_inference::PdqHash`
+    /// holds), for the engine to match against its copy of the list. Empty
+    /// below `min_quality`. Taken out before the result is stored or
+    /// returned, and never serialized.
+    #[serde(skip)]
+    pub match_hashes: Vec<[u64; 4]>,
 }
 
 impl Classification {
@@ -70,7 +84,7 @@ impl Classification {
     pub fn new(predictions: Vec<Prediction>) -> Self {
         Self {
             predictions,
-            hashes: Vec::new(),
+            ..Self::default()
         }
     }
 }

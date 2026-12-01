@@ -140,6 +140,10 @@ struct FrameScanRun<'a> {
     /// Per-frame classification deadline.
     timeout: Duration,
     cancel: &'a AtomicBool,
+    /// For a `pdq` model with a database list: the copy of the list taken
+    /// for this scan segment, with the model's config of that run, which
+    /// every frame it classifies is matched against.
+    blocklist: Option<&'a crate::blocklist::RunList>,
 }
 
 /// A frame chunk being extracted in the background. Dropping it (early exit,
@@ -828,8 +832,8 @@ impl Engine {
 
     /// The key `label`'s results are cached under: its output fingerprint,
     /// from this run's config (the worker computing its results). `None` (no
-    /// worker, or its files couldn't be read): its results are neither looked
-    /// up nor stored.
+    /// worker, its files couldn't be read, or a `pdq` list in the database):
+    /// its results are neither looked up nor stored.
     pub(crate) fn cache_key(&self, label: &str) -> Option<Arc<str>> {
         self.live().registry.fingerprint(label)
     }
@@ -1153,7 +1157,11 @@ impl Engine {
         cancel: &AtomicBool,
     ) -> Result<ModelOutput, EngineError> {
         let (handle, shape) = self.loaded(label).await?;
-        let reads_text = self.model_cfg(label)?.architecture.output() == OutputKind::Text;
+        let model = self.model_cfg(label)?;
+        let reads_text = model.architecture.output() == OutputKind::Text;
+        // One copy of a database blocklist for the whole run, matched with
+        // this run's config, whatever changes meanwhile.
+        let blocklist = self.blocklist_copy(&model, label)?;
 
         let timeout = self.model_timeout(label);
         match (item.input.modality(), fetched) {
@@ -1188,6 +1196,7 @@ impl Engine {
                     input_size: 0,
                     timeout,
                     cancel,
+                    blocklist: None,
                 };
                 self.run_text_scan(&scan).await
             }
@@ -1196,7 +1205,14 @@ impl Engine {
                 // which starts once the image is resized for the model.
                 let img = still.input_for(shape).await?;
                 let on_timeout = format!("model '{label}' timed out classifying image");
-                let c = with_timeout(timeout, handle.classify_image(img), &on_timeout).await?;
+                let mut c = with_timeout(timeout, handle.classify_image(img), &on_timeout).await?;
+                if let Some(list) = &blocklist {
+                    c = self
+                        .match_blocklist(list, vec![c])
+                        .await?
+                        .pop()
+                        .expect("one classification in, one out");
+                }
                 Ok(ModelOutput::Classification(c))
             }
             (Modality::Text, Fetched::Text(text)) => {
@@ -1219,6 +1235,7 @@ impl Engine {
                     input_size: shape.size,
                     timeout,
                     cancel,
+                    blocklist: blocklist.as_ref(),
                 };
                 self.run_frame_scan(&scan).await
             }
@@ -1908,16 +1925,34 @@ impl Engine {
             .model(scan.label)
             .scan_frames
             .fetch_add(classified, Ordering::Relaxed);
-        let mut out = Vec::with_capacity(refs.len());
-        for (fref, res) in refs.iter().zip(results) {
+        let mut done = Vec::with_capacity(refs.len());
+        let mut failure = None;
+        for res in results {
             match res {
-                Ok(classification) => {
-                    out.push(Sample::frame(fref.index, fref.timestamp, classification))
+                Ok(classification) => done.push(classification),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
                 }
-                Err(e) => return (out, Some(e)),
             }
         }
-        (out, None)
+        if let Some(list) = scan.blocklist
+            && !done.is_empty()
+        {
+            match self.match_blocklist(list, done).await {
+                Ok(matched) => done = matched,
+                // Frames are only kept matched: a frame saved unmatched
+                // would read as one that matched nothing, so none of the
+                // batch is saved (a retry classifies it again).
+                Err(e) => return (Vec::new(), Some(e)),
+            }
+        }
+        let out = refs
+            .iter()
+            .zip(done)
+            .map(|(fref, c)| Sample::frame(fref.index, fref.timestamp, c))
+            .collect();
+        (out, failure)
     }
 
     /// Persist classified frames as one checkpoint; a failure is logged, not
@@ -1940,7 +1975,7 @@ impl Engine {
 
     // ------------------------- small config lookups -------------------------
 
-    fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {
+    pub(crate) fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {
         self.config()
             .models
             .get(label)

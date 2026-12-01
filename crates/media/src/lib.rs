@@ -20,6 +20,8 @@ pub mod ffmpeg;
 pub mod sampling;
 pub mod share;
 pub mod strategy;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 
 pub use confirm::Confirm;
 pub use decode::{decode_image, decode_image_as_stored};

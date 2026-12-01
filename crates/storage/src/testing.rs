@@ -184,6 +184,19 @@ impl SurrealScratch {
             .expect("expiring a delivery claim");
     }
 
+    /// Set blocklist `list`'s record to `version` and `epoch` by hand, as a
+    /// restored database or a list made again would have them.
+    pub async fn set_blocklist_header(&self, list: &str, version: u64, epoch: &str) {
+        self.admin
+            .query("UPDATE type::record('pdq_list', $list) SET version = $version, epoch = $epoch")
+            .bind(("list", list.to_string()))
+            .bind(("version", version as i64))
+            .bind(("epoch", epoch.to_string()))
+            .await
+            .and_then(|resp| resp.check())
+            .expect("editing a blocklist's record");
+    }
+
     /// Drop the database.
     pub async fn remove(&self) {
         self.admin

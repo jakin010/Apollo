@@ -33,6 +33,8 @@ pub struct Config {
     #[serde(default)]
     pub health: HealthConfig,
     #[serde(default)]
+    pub blocklist: BlocklistConfig,
+    #[serde(default)]
     pub strategies: BTreeMap<String, StrategyConfig>,
     #[serde(default)]
     pub pipelines: BTreeMap<String, PipelineConfig>,
@@ -201,6 +203,31 @@ impl HealthConfig {
     /// `allow` parsed; see [`Allowlist::parse_field`](crate::Allowlist::parse_field).
     pub fn allowlist(&self) -> Result<Option<crate::Allowlist>, Vec<String>> {
         crate::Allowlist::parse_field(self.allow.as_deref())
+    }
+}
+
+/// `[blocklist]` — PDQ blocklists kept in the database (`pdq` models with
+/// `hash_source = "database"`). Both apply on reload.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlocklistConfig {
+    /// Seconds between checks for changes other instances made to the lists,
+    /// from 1 to 3600. Each check reads one record per list; changes are only
+    /// read when there are some.
+    #[serde(default = "crate::defaults::blocklist_poll_secs")]
+    pub poll_secs: u32,
+    /// The most entries a list may hold: a write that would take this
+    /// instance's copy of a list past it is refused. At least 1.
+    #[serde(default = "crate::defaults::blocklist_max_entries")]
+    pub max_entries: u64,
+}
+
+impl Default for BlocklistConfig {
+    fn default() -> Self {
+        Self {
+            poll_secs: defaults::blocklist_poll_secs(),
+            max_entries: defaults::blocklist_max_entries(),
+        }
     }
 }
 
@@ -696,12 +723,15 @@ pub struct ModelConfig {
     /// also makes matching independent of EXIF orientation.
     #[serde(default)]
     pub match_rotations: Option<bool>,
-    /// `pdq`: where the list comes from. Only `file` (the `hash_list`, the
-    /// default) is supported so far.
+    /// `pdq`: where the list comes from: `file` (the `hash_list`, the
+    /// default) or `database` (the list named `list`, which every instance
+    /// sharing the database matches against, and which changes while they
+    /// run).
     #[serde(default)]
     pub hash_source: Option<HashSource>,
     /// `pdq`: the name of the list in the database, with `hash_source =
-    /// "database"` (not supported yet).
+    /// "database"`. Models naming one list share it, and must have the same
+    /// `categories`.
     #[serde(default)]
     pub list: Option<String>,
     /// `pdq`: also return each image's hash (and each distinct hash of a

@@ -607,7 +607,32 @@ fn pdq_models_need_a_list_and_categories() {
                 "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\nhash_source = \"database\"\nlist = \"known\"\n",
                 list.display()
             ),
-            "hash_source = \"database\" is not supported yet",
+            "`hash_list` does not apply with hash_source = \"database\"",
+        ),
+        (
+            "[models.k]\narchitecture = \"pdq\"\ncategories = { 1 = \"a\" }\nhash_source = \"database\"\n",
+            "hash_source = \"database\" needs the `list`",
+        ),
+        (
+            "[models.k]\narchitecture = \"pdq\"\ncategories = { 1 = \"a\" }\nhash_source = \"database\"\nlist = \"a b\"\n",
+            "list `a b`: use 1 to 64 letters",
+        ),
+        (
+            "[models.k]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n",
+            "need `categories`",
+        ),
+        (
+            "[models.a]\narchitecture = \"pdq\"\ncategories = { 1 = \"a\" }\nhash_source = \"database\"\nlist = \"known\"\n\
+             [models.b]\narchitecture = \"pdq\"\ncategories = { 1 = \"b\" }\nhash_source = \"database\"\nlist = \"known\"\n",
+            "model 'b': it shares list 'known' with model 'a', so its `categories` must be the same",
+        ),
+        (
+            "[blocklist]\npoll_secs = 0\n",
+            "blocklist.poll_secs must be from 1 to 3600 (got 0)",
+        ),
+        (
+            "[blocklist]\nmax_entries = 0\n",
+            "blocklist.max_entries must be at least 1",
         ),
         (
             &format!(
@@ -625,6 +650,39 @@ fn pdq_models_need_a_list_and_categories() {
             .to_string();
         assert!(err.contains(needle), "{toml}: {err}");
     }
+
+    // A list in the database: no file, and models may share it.
+    let cfg = load::from_str(
+        r#"
+        [blocklist]
+        poll_secs   = 5
+        max_entries = 1000
+        [models.a]
+        architecture = "pdq"
+        hash_source  = "database"
+        list         = "known-v2.1_x"
+        categories   = { 1 = "known" }
+        [models.b]
+        architecture = "pdq"
+        hash_source  = "database"
+        list         = "known-v2.1_x"
+        categories   = { 1 = "known" }
+        max_distance = 10
+        "#,
+    )
+    .unwrap();
+    cfg.validate().expect("valid");
+    assert_eq!(
+        cfg.models["a"].hash_source,
+        Some(crate::HashSource::Database)
+    );
+    assert_eq!(cfg.models["b"].list.as_deref(), Some("known-v2.1_x"));
+    assert_eq!(
+        (cfg.blocklist.poll_secs, cfg.blocklist.max_entries),
+        (5, 1000)
+    );
+    let defaults = load::from_str("").unwrap().blocklist;
+    assert_eq!((defaults.poll_secs, defaults.max_entries), (2, 5_000_000));
 
     // The list's lines are checked too.
     let good = format!("{} 7  # spam\n", "ab".repeat(32));

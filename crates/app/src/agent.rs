@@ -173,6 +173,7 @@ mod tests {
         for step in [
             Step::OpeningDatabase,
             Step::ConfiguringAuth,
+            Step::LoadingBlocklists,
             Step::RecoveringTasks,
             Step::LoadingModels,
         ] {

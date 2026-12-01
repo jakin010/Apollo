@@ -31,6 +31,8 @@ pub struct EngineStatus {
     /// Soft memory cap (`[app].max_memory`), when set.
     pub max_memory_bytes: Option<u64>,
     pub models: Vec<ModelStatus>,
+    /// The blocklists in the database the models match against.
+    pub blocklists: Vec<crate::BlocklistStatus>,
     /// What was read from the database; `None` when it failed or did not
     /// answer in time.
     pub stored: Option<StoredCounts>,
@@ -118,20 +120,26 @@ impl Engine {
                 Some(_) => Some(inner.storage.items_pending_webhook().await?.len()),
                 None => None,
             };
-            Ok::<_, EngineError>(StoredCounts {
-                tasks,
-                webhooks_pending,
-            })
+            // Best effort: a list it can't read doesn't cost the counts.
+            let lists =
+                crate::blocklist::stored_versions(inner.storage.as_ref(), &live.config).await;
+            Ok::<_, EngineError>((
+                StoredCounts {
+                    tasks,
+                    webhooks_pending,
+                },
+                lists,
+            ))
         };
-        let stored = match tokio::time::timeout(limit, read).await {
-            Ok(Ok(counts)) => Some(counts),
+        let (stored, stored_lists) = match tokio::time::timeout(limit, read).await {
+            Ok(Ok((counts, lists))) => (Some(counts), lists),
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "status: the database counts failed");
-                None
+                (None, Default::default())
             }
             Err(_) => {
                 tracing::debug!(after = ?limit, "status: the database counts timed out");
-                None
+                (None, Default::default())
             }
         };
 
@@ -174,6 +182,7 @@ impl Engine {
             memory_bytes: memory::current_memory_bytes(),
             max_memory_bytes: live.max_memory_bytes,
             models,
+            blocklists: self.blocklist_status(&stored_lists),
             stored,
         }
     }

@@ -224,6 +224,7 @@ impl Config {
             }
             validate_architecture(label, model, &mut errs);
         }
+        self.check_shared_lists(&mut errs);
 
         for (name, pipeline) in &self.pipelines {
             if pipeline.steps.is_empty() {
@@ -315,15 +316,20 @@ impl Config {
             ));
         }
         if let Some(node) = &self.app.node_id
-            && (node.is_empty()
-                || node.len() > 64
-                || !node
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            && !is_name(node)
         {
             errs.push(format!(
                 "app.node_id `{node}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
             ));
+        }
+        if !(1..=3600).contains(&self.blocklist.poll_secs) {
+            errs.push(format!(
+                "blocklist.poll_secs must be from 1 to 3600 (got {})",
+                self.blocklist.poll_secs
+            ));
+        }
+        if self.blocklist.max_entries == 0 {
+            errs.push("blocklist.max_entries must be at least 1".into());
         }
 
         if let Err(list) = self.metrics.allowlist() {
@@ -452,6 +458,32 @@ impl Config {
         }
     }
 
+    /// Models naming one database `list` share it, so they must agree on
+    /// what its category ids mean.
+    fn check_shared_lists(&self, errs: &mut Vec<String>) {
+        let mut first: std::collections::BTreeMap<&str, (&str, &ModelConfig)> =
+            std::collections::BTreeMap::new();
+        for (label, model) in &self.models {
+            if model.architecture != Architecture::Pdq
+                || model.hash_source != Some(HashSource::Database)
+            {
+                continue;
+            }
+            let Some(list) = model.list.as_deref() else {
+                continue;
+            };
+            match first.get(list) {
+                None => {
+                    first.insert(list, (label, model));
+                }
+                Some((other, o)) if o.categories != model.categories => errs.push(format!(
+                    "model '{label}': it shares list '{list}' with model '{other}', so its `categories` must be the same"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+
     /// Number of models defined.
     pub fn model_count(&self) -> usize {
         self.models.len()
@@ -461,6 +493,15 @@ impl Config {
     pub fn has_models(&self) -> bool {
         !self.models.is_empty()
     }
+}
+
+/// A name: 1 to 64 letters, digits, `.`, `_` or `-` (a node id, a blocklist).
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Whether listeners bound to hosts `a` and `b` can clash on one port: the
@@ -571,23 +612,35 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
         }
         Architecture::Pdq => {
             if model.hash_source == Some(HashSource::Database) {
-                errs.push(format!(
-                    "model '{label}': hash_source = \"database\" is not supported yet"
-                ));
-            }
-            if model.list.is_some() && model.hash_source != Some(HashSource::Database) {
-                errs.push(format!(
-                    "model '{label}': `list` only applies with hash_source = \"database\""
-                ));
-            }
-            match &model.hash_list {
-                None => errs.push(format!("model '{label}': pdq models need a `hash_list`")),
-                Some(list) if !Path::new(list).is_file() => errs.push(format!(
-                    "model '{label}': hash list `{list}` does not exist"
-                )),
-                Some(list) => {
-                    if let Err(e) = check_hash_list(Path::new(list), &model.categories) {
-                        errs.push(format!("model '{label}': hash list `{list}`: {e}"));
+                match &model.list {
+                    None => errs.push(format!(
+                        "model '{label}': hash_source = \"database\" needs the `list` to match against"
+                    )),
+                    Some(list) if !is_name(list) => errs.push(format!(
+                        "model '{label}': list `{list}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
+                    )),
+                    Some(_) => {}
+                }
+                not_for(
+                    "hash_list",
+                    model.hash_list.is_some(),
+                    "does not apply with hash_source = \"database\"",
+                );
+            } else {
+                if model.list.is_some() {
+                    errs.push(format!(
+                        "model '{label}': `list` only applies with hash_source = \"database\""
+                    ));
+                }
+                match &model.hash_list {
+                    None => errs.push(format!("model '{label}': pdq models need a `hash_list`")),
+                    Some(list) if !Path::new(list).is_file() => errs.push(format!(
+                        "model '{label}': hash list `{list}` does not exist"
+                    )),
+                    Some(list) => {
+                        if let Err(e) = check_hash_list(Path::new(list), &model.categories) {
+                            errs.push(format!("model '{label}': hash list `{list}`: {e}"));
+                        }
                     }
                 }
             }

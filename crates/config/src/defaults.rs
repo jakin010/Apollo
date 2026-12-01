@@ -137,3 +137,11 @@ pub(crate) fn degraded_at() -> f64 {
 pub(crate) fn max_text() -> String {
     "100kb".to_string()
 }
+
+pub(crate) fn blocklist_poll_secs() -> u32 {
+    2
+}
+
+pub(crate) fn blocklist_max_entries() -> u64 {
+    5_000_000
+}

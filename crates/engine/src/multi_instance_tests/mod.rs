@@ -19,6 +19,7 @@
 //! asserts the fixed behaviour, so it fails until its fix lands (its ignore
 //! reason names the fix), then loses the `#[ignore]`.
 
+mod blocklist;
 mod cancel;
 mod contact;
 mod data;
