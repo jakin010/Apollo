@@ -309,6 +309,12 @@ impl Config {
             }
         }
 
+        if self.auth.blocklist_subjects.iter().any(|s| s.is_empty()) {
+            errs.push(
+                "auth.blocklist_subjects: a subject can't be empty (tokens always have one)".into(),
+            );
+        }
+
         if !(1..=3600).contains(&self.database.lease_secs) {
             errs.push(format!(
                 "database.lease_secs must be from 1 to 3600 (got {})",

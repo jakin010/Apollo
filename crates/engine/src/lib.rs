@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_domain::{Input, Item, Task};
-use apollo_storage::{Storage, StorageError};
+use apollo_storage::Storage;
 use tokio::sync::broadcast;
 
 mod aggregate;
@@ -61,7 +61,7 @@ pub mod testing;
 mod tests;
 
 pub use aggregate::task_error;
-pub use apollo_storage::{TaskCursor, TaskPage, TaskQuery};
+pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
 pub use blocklist::BlocklistStatus;
 pub use catalog::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
 pub use error::{EngineError, Overload};

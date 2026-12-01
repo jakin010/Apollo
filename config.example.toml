@@ -36,6 +36,7 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 #                       # several instances on one SurrealDB: leave unset — the first to start publishes
 #                       # its key and the rest verify with it (`apollo publish-key --replace` rotates)
 # admin_subjects  = ["ops"]                         # may read/cancel every task (others see only their own)
+# blocklist_subjects = ["trust-safety"]             # may use the Blocklist service (database PDQ lists)
 # revocation_file = "/var/lib/apollo/revoked_tokens" # `apollo revoke` writes here; default: state dir
 #                                                   # (on a shared database revocations also go to the database)
 

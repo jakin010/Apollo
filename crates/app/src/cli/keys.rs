@@ -1107,6 +1107,7 @@ mod tests {
                 apollo_server::AuthInterceptor::new(apollo_server::AuthSettings {
                     public_key: key_a.clone(),
                     admin_subjects: Vec::new(),
+                    blocklist_subjects: Vec::new(),
                     revocation_file: None,
                     shared_revocations: Some(Arc::new(DbRevocations(db))),
                 })

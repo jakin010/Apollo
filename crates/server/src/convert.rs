@@ -3,12 +3,12 @@
 //! Free functions rather than `From` impls: both sides are foreign to this crate,
 //! so the orphan rule rules out trait impls. Domain -> proto powers every task
 //! response and webhook delivery; proto -> domain turns a request into an engine
-//! [`Submission`].
+//! [`Submission`], or a `Blocklist` request into the entries it writes.
 
 use std::collections::BTreeMap;
 
 use apollo_domain::{self as dom, MAX_WAIT_SECONDS};
-use apollo_engine::{Catalog, Run, TaskCursor, TaskQuery};
+use apollo_engine::{Catalog, ListVersion, Run, TaskCursor, TaskQuery};
 use apollo_proto as pb;
 
 /// Metadata limits (see `ClassifyRequest.metadata`).
@@ -20,6 +20,14 @@ const MAX_REQUEST_ID: usize = 128;
 /// `ListTasks` page sizes.
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 500;
+/// Most hashes one `AddHashes` or `RemoveHashes` may carry. With the longest
+/// references that is about 1.7 MB, well under gRPC's 4 MiB message limit.
+const MAX_HASH_BATCH: usize = 5_000;
+/// Longest accepted `BlockedHash.reference`, in bytes.
+const MAX_REFERENCE: usize = 256;
+/// `ListHashes` page sizes.
+const DEFAULT_HASH_PAGE: usize = 1_000;
+const MAX_HASH_PAGE: usize = 5_000;
 
 // ------------------------------ proto -> domain ------------------------------
 
@@ -230,6 +238,142 @@ fn parse_page_token(token: &str) -> Option<TaskCursor> {
     })
 }
 
+// ------------------------------- blocklists ---------------------------------
+//
+// Errors name a hash by its place in the request, never by the hash itself,
+// so that hashes stay out of logs that record errors.
+
+/// A `Blocklist` request's `list`.
+pub(crate) fn list_name(list: String) -> Result<String, String> {
+    if list.is_empty() {
+        return Err("`list` is empty".into());
+    }
+    Ok(list)
+}
+
+/// An `AddHashes` request's entries: hashes normalized (lowercase), each once,
+/// references at most [`MAX_REFERENCE`] bytes, at most [`MAX_HASH_BATCH`].
+pub(crate) fn hashes_from_proto(
+    hashes: Vec<pb::BlockedHash>,
+) -> Result<Vec<dom::BlockedHash>, String> {
+    check_batch(hashes.len())?;
+    let mut seen = std::collections::HashSet::with_capacity(hashes.len());
+    hashes
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let hash = parse_hash(i, &h.hash, &mut seen)?;
+            if h.reference.len() > MAX_REFERENCE {
+                return Err(format!(
+                    "hashes[{i}]: `reference` is over {MAX_REFERENCE} bytes"
+                ));
+            }
+            Ok(dom::BlockedHash {
+                hash,
+                category: h.category,
+                reference: (!h.reference.is_empty()).then_some(h.reference),
+            })
+        })
+        .collect()
+}
+
+/// A `RemoveHashes` request's hashes, as [`hashes_from_proto`] checks them.
+pub(crate) fn removals_from_proto(hashes: Vec<String>) -> Result<Vec<String>, String> {
+    check_batch(hashes.len())?;
+    let mut seen = std::collections::HashSet::with_capacity(hashes.len());
+    hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| parse_hash(i, h, &mut seen))
+        .collect()
+}
+
+fn check_batch(n: usize) -> Result<(), String> {
+    match n {
+        0 => Err("`hashes` is empty".into()),
+        n if n > MAX_HASH_BATCH => Err(format!(
+            "{n} hashes in one call; send at most {MAX_HASH_BATCH}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `hashes[i]` normalized, unless it isn't a PDQ hash or `seen` has it.
+fn parse_hash(
+    i: usize,
+    hash: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let hash = dom::blocklist::normalize_hash(hash)
+        .ok_or_else(|| format!("hashes[{i}] is not a PDQ hash (64 hex digits)"))?;
+    if !seen.insert(hash.clone()) {
+        return Err(format!("hashes[{i}] repeats an earlier hash"));
+    }
+    Ok(hash)
+}
+
+/// A `ListHashes` request's page: the hash to start after (from
+/// `page_token`) and the page size.
+pub(crate) fn hash_page(
+    page_token: &str,
+    page_size: u32,
+) -> Result<(Option<String>, usize), String> {
+    let limit = match page_size as usize {
+        0 => DEFAULT_HASH_PAGE,
+        n => n.min(MAX_HASH_PAGE),
+    };
+    let after = if page_token.is_empty() {
+        None
+    } else {
+        Some(dom::blocklist::normalize_hash(page_token).ok_or("invalid `page_token`")?)
+    };
+    Ok((after, limit))
+}
+
+/// A `ListHashes` page from up to `limit + 1` entries read: the first `limit`,
+/// and the `next_page_token` (the last hash returned) when there were more.
+pub(crate) fn hash_page_to_proto(
+    mut entries: Vec<dom::BlockedHash>,
+    limit: usize,
+    version: u64,
+) -> pb::ListHashesResponse {
+    let more = entries.len() > limit;
+    entries.truncate(limit);
+    let next_page_token = match entries.last() {
+        Some(last) if more => last.hash.clone(),
+        _ => String::new(),
+    };
+    pb::ListHashesResponse {
+        hashes: entries
+            .into_iter()
+            .map(|e| pb::BlockedHash {
+                hash: e.hash,
+                category: e.category,
+                reference: e.reference.unwrap_or_default(),
+            })
+            .collect(),
+        next_page_token,
+        version,
+    }
+}
+
+/// A list's header, as `CreateList` and `GetVersion` return it.
+pub(crate) fn list_info_to_proto(header: dom::ListHeader) -> pb::BlocklistInfo {
+    pb::BlocklistInfo {
+        version: header.version,
+        count: header.count,
+        epoch: header.epoch,
+    }
+}
+
+/// A write's outcome, as `AddHashes` and `RemoveHashes` return it.
+pub(crate) fn list_version_to_proto(written: ListVersion) -> pb::WriteHashesResponse {
+    pb::WriteHashesResponse {
+        version: written.version,
+        changed: written.changed,
+    }
+}
+
 // ------------------------------ domain -> proto ------------------------------
 
 /// A task as returned by every RPC and webhook. A domain task carries one input
@@ -345,6 +489,15 @@ fn model_to_proto(
         Some(dom::ModelOutput::Scan(s)) => hashes_to_proto(&s.aggregated.hashes),
         Some(dom::ModelOutput::Text(_)) | None => Vec::new(),
     };
+    let list_versions = match &m.output {
+        Some(dom::ModelOutput::Classification(c)) => list_versions(c.list_version),
+        Some(dom::ModelOutput::Scan(s)) => list_versions(
+            s.samples
+                .iter()
+                .filter_map(|s| s.classification.list_version),
+        ),
+        Some(dom::ModelOutput::Text(_)) | None => None,
+    };
     let output = m.output.map(|output| match output {
         dom::ModelOutput::Classification(c) => Output::Classification(classification_to_proto(c)),
         dom::ModelOutput::Scan(s) => Output::Scan(scan_to_proto(s, view)),
@@ -356,7 +509,21 @@ fn model_to_proto(
         error: m.error.map(error_to_proto),
         output,
         hashes,
+        list_versions,
     }
+}
+
+/// The oldest and newest of `versions`; `None` without any.
+fn list_versions(versions: impl IntoIterator<Item = u64>) -> Option<pb::ListVersions> {
+    versions.into_iter().fold(None, |range, v| {
+        Some(match range {
+            None => pb::ListVersions { min: v, max: v },
+            Some(r) => pb::ListVersions {
+                min: r.min.min(v),
+                max: r.max.max(v),
+            },
+        })
+    })
 }
 
 fn hashes_to_proto(hashes: &[dom::PerceptualHash]) -> Vec<pb::PerceptualHash> {
@@ -803,6 +970,136 @@ mod tests {
             );
             assert!(pt.results[2].hashes.is_empty());
         }
+    }
+
+    #[test]
+    fn results_carry_the_list_versions_they_were_matched_against() {
+        let mut image = dom::Classification::new(Vec::new());
+        image.list_version = Some(4);
+        // A resumed scan's frames may span versions; its aggregate has none.
+        let dom::ModelOutput::Scan(mut video) = scan() else {
+            unreachable!()
+        };
+        for (sample, version) in video.samples.iter_mut().zip([5, 3, 5]) {
+            sample.classification.list_version = Some(version);
+        }
+        for view in [View::Summary, View::Full] {
+            let t = task(
+                dom::TaskState::Completed,
+                vec![
+                    (
+                        "nsfw",
+                        dom::ModelResult::done(dom::ModelOutput::Classification(image.clone())),
+                    ),
+                    (
+                        "general",
+                        dom::ModelResult::done(dom::ModelOutput::Scan(video.clone())),
+                    ),
+                    ("extra", dom::ModelResult::done(scan())),
+                ],
+            );
+            let pt = task_to_proto(t, view);
+            let versions = |i: usize| pt.results[i].list_versions.map(|v| (v.min, v.max));
+            assert_eq!(versions(0), Some((4, 4)), "{view:?}");
+            assert_eq!(versions(1), Some((3, 5)), "{view:?}");
+            assert_eq!(versions(2), None, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn blocklist_writes_are_normalized_and_bounded() {
+        let entry = |hash: &str, reference: &str| pb::BlockedHash {
+            hash: hash.into(),
+            category: 1,
+            reference: reference.into(),
+        };
+        let lower = "0123456789abcdef".repeat(4);
+        let other = "ab".repeat(32);
+        let adds = hashes_from_proto(vec![
+            entry(&lower.to_uppercase(), "case 7"),
+            entry(&other, ""),
+        ])
+        .unwrap();
+        assert_eq!(
+            adds,
+            [
+                dom::BlockedHash {
+                    hash: lower.clone(),
+                    category: 1,
+                    reference: Some("case 7".into()),
+                },
+                dom::BlockedHash {
+                    hash: other.clone(),
+                    category: 1,
+                    reference: None,
+                },
+            ]
+        );
+        assert_eq!(
+            removals_from_proto(vec![lower.to_uppercase(), other.clone()]).unwrap(),
+            [lower.clone(), other.clone()]
+        );
+
+        let many = |n: usize| (0..n).map(|i| format!("{i:064x}")).collect::<Vec<_>>();
+        assert_eq!(
+            removals_from_proto(many(MAX_HASH_BATCH)).unwrap().len(),
+            MAX_HASH_BATCH
+        );
+        for (adds, needle) in [
+            (vec![], "`hashes` is empty"),
+            (vec![entry("abc", "")], "hashes[0] is not a PDQ hash"),
+            (
+                vec![entry(&other, ""), entry(&other.to_uppercase(), "")],
+                "hashes[1] repeats an earlier hash",
+            ),
+            (
+                vec![entry(&other, &"r".repeat(MAX_REFERENCE + 1))],
+                "hashes[0]: `reference` is over 256 bytes",
+            ),
+            (
+                many(MAX_HASH_BATCH + 1)
+                    .iter()
+                    .map(|h| entry(h, ""))
+                    .collect(),
+                "5001 hashes in one call; send at most 5000",
+            ),
+        ] {
+            let err = hashes_from_proto(adds).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            // Errors name a hash by its place, never by the hash.
+            assert!(!err.contains(&other), "{err}");
+        }
+        let err = removals_from_proto(vec![lower.clone(), lower.to_uppercase()]).unwrap_err();
+        assert_eq!(err, "hashes[1] repeats an earlier hash");
+        assert!(hashes_from_proto(vec![entry(&other, &"r".repeat(MAX_REFERENCE))]).is_ok());
+
+        assert_eq!(list_name(String::new()).unwrap_err(), "`list` is empty");
+    }
+
+    #[test]
+    fn hash_pages_start_after_their_token() {
+        let hash = "ab".repeat(32);
+        assert_eq!(hash_page("", 0).unwrap(), (None, DEFAULT_HASH_PAGE));
+        assert_eq!(hash_page("", 9_999).unwrap(), (None, MAX_HASH_PAGE));
+        assert_eq!(
+            hash_page(&hash.to_uppercase(), 2).unwrap(),
+            (Some(hash.clone()), 2)
+        );
+        assert_eq!(hash_page("nope", 2).unwrap_err(), "invalid `page_token`");
+
+        let entry = |n: u8| dom::BlockedHash {
+            hash: format!("{n:02x}").repeat(32),
+            category: 1,
+            reference: None,
+        };
+        // A page read one entry long says another follows.
+        let page = hash_page_to_proto(vec![entry(1), entry(2), entry(3)], 2, 7);
+        assert_eq!(page.hashes.len(), 2);
+        assert_eq!(page.next_page_token, entry(2).hash);
+        assert_eq!(page.version, 7);
+        let last = hash_page_to_proto(vec![entry(3)], 2, 7);
+        assert_eq!(last.hashes[0].hash, entry(3).hash);
+        assert!(last.next_page_token.is_empty());
     }
 
     #[test]

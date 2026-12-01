@@ -3,9 +3,10 @@
 //! `FileDescriptorSet` per service so each side's gRPC reflection advertises only
 //! the service it serves:
 //!   * `inference_descriptor.bin` — shared messages + the `Inference` service.
+//!   * `blocklist_descriptor.bin` — the `Blocklist` service and its messages.
 //!   * `webhook_descriptor.bin`   — shared messages + the `Webhook` service.
 //!
-//! Both land in `OUT_DIR` and are pulled in by `lib.rs`.
+//! All three land in `OUT_DIR` and are pulled in by `lib.rs`.
 //!
 //! Requires `protoc` on the build host (e.g. `apt-get install protobuf-compiler`
 //! or `brew install protobuf`); set `PROTOC` to point at a specific binary.
@@ -22,14 +23,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let common = proto_dir.join("common.proto");
     let inference = proto_dir.join("inference.proto");
+    let blocklist = proto_dir.join("blocklist.proto");
     let webhook = proto_dir.join("webhook.proto");
 
-    for p in [&common, &inference, &webhook] {
+    for p in [&common, &inference, &blocklist, &webhook] {
         println!("cargo:rerun-if-changed={}", p.display());
     }
 
-    // Generate Rust once from all three files: the shared messages plus both
-    // service stubs, all under the single `apollo.v1` module. Maps are BTreeMaps
+    // Generate Rust once from all four files: the shared messages plus the
+    // three service stubs, all under the single `apollo.v1` module. Maps are BTreeMaps
     // so encoding is deterministic (entries sorted by key): webhook signatures
     // cover the encoded bytes, and a receiver can reproduce them by re-encoding.
     //
@@ -42,18 +44,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .btree_map(".")
         .trait_attribute(".", "#[allow(clippy::double_must_use)]")
         .compile_protos(
-            &[common.clone(), inference.clone(), webhook.clone()],
+            &[
+                common.clone(),
+                inference.clone(),
+                blocklist.clone(),
+                webhook.clone(),
+            ],
             std::slice::from_ref(&proto_dir),
         )?;
 
     // Emit one self-contained descriptor set per service. `--include_imports`
-    // folds common.proto into each, so neither set references the other service.
+    // folds common.proto into the sets whose service imports it (blocklist.proto
+    // imports nothing), so no set references another service.
     let protoc = env::var_os("PROTOC").unwrap_or_else(|| OsString::from("protoc"));
     descriptor_set(
         &protoc,
         &proto_dir,
         &inference,
         &out_dir.join("inference_descriptor.bin"),
+    )?;
+    descriptor_set(
+        &protoc,
+        &proto_dir,
+        &blocklist,
+        &out_dir.join("blocklist_descriptor.bin"),
     )?;
     descriptor_set(
         &protoc,

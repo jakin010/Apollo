@@ -234,6 +234,8 @@ fn auth_is_on_by_default() {
     let cfg = load::from_str("").unwrap();
     assert!(cfg.auth.enabled);
     assert!(cfg.auth.public_key.is_none());
+    // Nobody may use the Blocklist service until someone is named.
+    assert!(cfg.auth.blocklist_subjects.is_empty());
 
     let cfg = load::from_str("[auth]\npublic_key = \"k4.public.x\"\n").unwrap();
     assert!(cfg.auth.enabled);
@@ -241,6 +243,16 @@ fn auth_is_on_by_default() {
 
     let cfg = load::from_str("[auth]\nenabled = false\n").unwrap();
     assert!(!cfg.auth.enabled);
+
+    let err = load::from_str("[auth]\nblocklist_subjects = [\"lists\", \"\"]\n")
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("auth.blocklist_subjects: a subject can't be empty"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -254,7 +266,8 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     std::fs::write(
         &path,
         "[tls]\ncert_file = \"cert.pem\"\nkey_file = \"key.pem\"\n\n\
-         [auth]\nadmin_subjects = [\"ops\"]\nrevocation_file = \"revoked\"\n",
+         [auth]\nadmin_subjects = [\"ops\"]\nblocklist_subjects = [\"lists\"]\n\
+         revocation_file = \"revoked\"\n",
     )
     .unwrap();
     let cfg = load::load_from(&path).unwrap();
@@ -263,6 +276,7 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     assert_eq!(std::path::Path::new(&tls.cert_file), dir.join("cert.pem"));
     assert!(tls.client_ca_file.is_none());
     assert_eq!(cfg.auth.admin_subjects, vec!["ops".to_string()]);
+    assert_eq!(cfg.auth.blocklist_subjects, vec!["lists".to_string()]);
     assert_eq!(
         std::path::Path::new(cfg.auth.revocation_file.as_deref().unwrap()),
         dir.join("revoked")

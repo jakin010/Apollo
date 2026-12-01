@@ -1,15 +1,17 @@
-//! PASETO v4 (public / asymmetric) authentication for the `Inference` service.
+//! PASETO v4 (public / asymmetric) authentication for the `Inference` and
+//! `Blocklist` services.
 //!
 //! Tokens are minted out-of-band by the `apollo token` CLI, which signs a set of
 //! claims with an Ed25519 **secret** key. The server holds only the matching
-//! **public** key and verifies the token on every `Inference` RPC via a tonic
-//! interceptor. Health and reflection are deliberately left unauthenticated so
-//! load balancers and tooling can probe them.
+//! **public** key and verifies the token on every `Inference` and `Blocklist`
+//! RPC via a tonic interceptor. Health and reflection are deliberately left
+//! unauthenticated so load balancers and tooling can probe them.
 //!
 //! Clients present the token in the `authorization` metadata, with or without a
 //! `Bearer ` prefix. A verified token must carry a subject (`sub`); the
-//! interceptor attaches it to the request as a [`Caller`], which the service uses
-//! to scope tasks to the subject that created them.
+//! interceptor attaches it to the request as a [`Caller`], which the services
+//! use to scope tasks to the subject that created them, and to let only
+//! `[auth].blocklist_subjects` use the `Blocklist` service.
 //!
 //! Individual tokens are revoked without rotating the keypair through a
 //! revocation file (see [`Revocation`]): one entry per line, either a token id
@@ -40,8 +42,9 @@ use tonic::{Request, Status};
 #[error("invalid PASETO public key: {0}")]
 pub struct KeyError(String);
 
-/// The authenticated caller of an `Inference` RPC, attached to the request's
-/// extensions by [`AuthInterceptor`]. Absent when authentication is disabled.
+/// The authenticated caller of an `Inference` or `Blocklist` RPC, attached to
+/// the request's extensions by [`AuthInterceptor`]. Absent when
+/// authentication is disabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// The token's subject (`sub` claim).
@@ -49,6 +52,9 @@ pub struct Caller {
     /// Whether the subject is listed in `[auth].admin_subjects` (may access every
     /// task).
     pub admin: bool,
+    /// Whether the subject is listed in `[auth].blocklist_subjects` (may use
+    /// the `Blocklist` service).
+    pub blocklist_writer: bool,
 }
 
 pub use apollo_domain::Revocation;
@@ -122,6 +128,8 @@ pub struct AuthSettings {
     pub public_key: String,
     /// Subjects allowed to access every task.
     pub admin_subjects: Vec<String>,
+    /// Subjects allowed to use the `Blocklist` service.
+    pub blocklist_subjects: Vec<String>,
     /// Revocation file; a missing file means nothing is revoked.
     pub revocation_file: Option<PathBuf>,
     /// The revocations of instances sharing a database, applied along with the
@@ -132,6 +140,7 @@ pub struct AuthSettings {
 struct Verifier {
     key: AsymmetricPublicKey<V4>,
     admins: HashSet<String>,
+    blocklist_writers: HashSet<String>,
     /// In force: the file's and the database's.
     revocations: RwLock<Revocations>,
     file: Option<PathBuf>,
@@ -251,6 +260,7 @@ impl AuthInterceptor {
         let verifier = Arc::new(Verifier {
             key,
             admins: settings.admin_subjects.into_iter().collect(),
+            blocklist_writers: settings.blocklist_subjects.into_iter().collect(),
             revocations: RwLock::new(Revocations::default()),
             file: settings.revocation_file,
             loaded_mtime: Mutex::new(None),
@@ -365,6 +375,7 @@ impl AuthInterceptor {
         Ok(Caller {
             subject: subject.to_string(),
             admin: verifier.admins.contains(subject),
+            blocklist_writer: verifier.blocklist_writers.contains(subject),
         })
     }
 }
@@ -437,6 +448,7 @@ mod tests {
         AuthInterceptor::new(AuthSettings {
             public_key: keys.public.clone(),
             admin_subjects: vec!["ops".into()],
+            blocklist_subjects: vec!["lists".into()],
             revocation_file: file,
             shared_revocations: source.map(|s| s as Arc<dyn RevocationSource>),
         })
@@ -547,11 +559,19 @@ mod tests {
             alice,
             Some(Caller {
                 subject: "alice".into(),
-                admin: false
+                admin: false,
+                blocklist_writer: false,
             })
         );
-        let ops = call(&mut auth, &token(&k, Some("ops"), None)).unwrap();
-        assert!(ops.unwrap().admin);
+        let ops = call(&mut auth, &token(&k, Some("ops"), None))
+            .unwrap()
+            .unwrap();
+        assert!(ops.admin && !ops.blocklist_writer, "{ops:?}");
+        // Blocklist writers aren't admins, and the other way around.
+        let lists = call(&mut auth, &token(&k, Some("lists"), None))
+            .unwrap()
+            .unwrap();
+        assert!(!lists.admin && lists.blocklist_writer, "{lists:?}");
     }
 
     #[test]

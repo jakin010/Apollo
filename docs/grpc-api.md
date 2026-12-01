@@ -1,12 +1,12 @@
-# gRPC API — the `Inference` service
+# gRPC API — the `Inference` and `Blocklist` services
 
-Apollo exposes one gRPC service that clients call: **`apollo.v1.Inference`**. It is defined in `proto/inference.proto` and shares its message types with `proto/common.proto`.
+Apollo exposes two gRPC services that clients call, on one port: **`apollo.v1.Inference`**, which classifies, and **`apollo.v1.Blocklist`**, which edits the PDQ blocklists kept in the database (see [Blocklist](#blocklist)). `Inference` is defined in `proto/inference.proto` and shares its message types with `proto/common.proto`; `Blocklist` is defined in `proto/blocklist.proto`.
 
 - **Transport:** gRPC over HTTP/2. With `[app].max_connection_age_secs` set, a connection that old (give or take 10%) is told to finish (`GOAWAY`), and clients open a new one on their own; calls still open on it get `[app].max_connection_age_grace_secs` (300 s by default) and are then cut.
 - **TLS:** served natively when `[tls]` is configured (optionally with mutual TLS), or terminate it at a proxy in front. The examples below use `-plaintext` for a local server; with `[tls]`, drop `-plaintext` (add `-cacert ca.pem` for a private CA).
 - **Server reflection** is enabled, so tools like `grpcurl` and Postman can discover the schema without a local copy of the `.proto` files.
 - **Health checking** (`grpc.health.v1.Health`) is enabled, and follows the server's state: see [Health checking](#health-checking). Load balancers do better with the HTTP checks on the health port ([operations.md → Health checks and load balancers](./operations.md#health-checks-and-load-balancers)).
-- **Authentication** is **on by default** and applies to every `Inference` RPC (health and reflection stay open). See [Authentication](#authentication).
+- **Authentication** is **on by default** and applies to every `Inference` and `Blocklist` RPC (health and reflection stay open). `Blocklist` is only for the subjects in `[auth].blocklist_subjects`; with authentication disabled it refuses every call (`PERMISSION_DENIED`). See [Authentication](#authentication).
 
 Work is asynchronous: `Classify` returns the queued task right away. Get the result by waiting in the call (`wait_seconds`), streaming updates with `WatchTask`, polling `GetTask`, or receiving a [webhook](./webhooks.md).
 
@@ -169,6 +169,12 @@ message ModelResult {
     TextOutput     text           = 6;      // the text a model read (OCR)
   }
   repeated PerceptualHash hashes = 7;       // pdq with `emit_hashes`, in every view
+  ListVersions list_versions = 8;           // pdq with hash_source = "database", in every view
+}
+
+message ListVersions {                      // the list versions a result was matched against
+  uint64 min = 1;                           // an image: min = max
+  uint64 max = 2;                           // a video: the oldest and newest its frames saw
 }
 
 message PerceptualHash {
@@ -225,6 +231,7 @@ message Segment {
 - For `siglip`, `score` is an independent, calibrated score from 0 to 1: SigLIP's sigmoid shifted so that a clear match scores about 0.5–0.9 (see [configuration → SigLIP scores](./configuration.md#siglip-scores)).
 - Video results come back as a `Scan`: `aggregated` is the roll-up across the classified frames (the strategy's `max` or `mean`), `segments` the stretches where a trigger label fired, and `samples` the individual frames (`FULL` view only). A scan that stopped early (`early_exit`) has only the frames classified up to then.
 - A `pdq` model with `emit_hashes` also returns the input's PDQ hashes in `ModelResult.hashes`, in every view (webhooks included), whether or not anything matched: an image's hash, of the image upright (EXIF orientation applied, the hash `apollo hash` prints), or for a video the distinct hashes of its sampled frames with their times (a frame within 8 bits of the last hash returned is left out). Hashes below the model's `min_quality` are left out. See [configuration → Returning hashes](./configuration.md#returning-hashes).
+- A `pdq` model whose list is in the database (`hash_source = "database"`) also returns the versions of the list the input was matched against in `ModelResult.list_versions`, in every view (webhooks included): for an image, the one version (`min` = `max`); for a video, every frame is matched against the version the scan started with, but a scan resumed after a retry or a restart keeps the frames it had, so `min` is the oldest version any frame saw and `max` the newest. A hash added at version `v` was in force for the whole input when `min` ≥ `v`. See [configuration → Lists in the database](./configuration.md#lists-in-the-database).
 - A model that reads text (`paddleocr_vl`) gives a `TextOutput`. For an image, `text` is what it read, empty when there is none. For a video, each sampled frame is read and text repeated on consecutive frames becomes one of the `parts`, with the first and last frame it was read on; `text` is the parts joined by newlines. The `SUMMARY` view keeps all of it.
 - A pipeline step with an `input` (see [configuration → pipelines](./configuration.md#pipelinesname--ordered-gated-model-execution)) classifies the text an earlier step read. For an image it gives a `Classification` of that text (with no predictions when there is none). For a video it gives a `Scan` whose samples are the text's parts (`start` to `end` as read), `aggregated` each label's highest score over the parts, and `segments` the parts where the model's `early_exit` labels reached their threshold. Sampled frames on which no text was read count as clear, like a part below the threshold: a segment never spans one, and the nearest clear sample on each side (or the video's start or end) is its bound.
 
@@ -343,16 +350,79 @@ Runtime failures (an unfetchable URL, a decode error, an inference error, a time
 
 ---
 
+## Blocklist
+
+`apollo.v1.Blocklist` edits the PDQ blocklists in the database that `pdq` models with `hash_source = "database"` match against ([configuration → Lists in the database](./configuration.md#lists-in-the-database)). Every call names a list by the models' `list`, and is for a list a model of the instance it reaches matches against: any other list is refused with `FAILED_PRECONDITION`. A list exists only once `CreateList` made it; until then the other calls on it answer `NOT_FOUND`.
+
+Only token subjects listed in `[auth].blocklist_subjects` may call it, reads included; anyone else gets `PERMISSION_DENIED`, admins too, and so does everyone when authentication is disabled. The setting is per instance and needs a restart, so give every instance sharing a database the same one.
+
+| RPC | Request | Response | Purpose |
+|-----|---------|----------|---------|
+| `CreateList` | `CreateListRequest` | `BlocklistInfo` | Create the list (version 0, no hashes) unless it exists. Returns it. |
+| `AddHashes` | `AddHashesRequest` | `WriteHashesResponse` | Add hashes, or change the category or reference of hashes the list has, under one new version. |
+| `RemoveHashes` | `RemoveHashesRequest` | `WriteHashesResponse` | Remove hashes, under one new version. |
+| `ListHashes` | `ListHashesRequest` | `ListHashesResponse` | The list's hashes in hash order, a page at a time. |
+| `GetVersion` | `GetVersionRequest` | `BlocklistInfo` | The list's version and size. |
+
+```protobuf
+message BlockedHash {
+  string hash      = 1;                     // 64 hex digits, either case; returned lowercase
+  uint32 category  = 2;                     // a key of the models' `categories`
+  string reference = 3;                     // up to 256 bytes (a case or report id); never logged
+}
+
+message CreateListRequest   { string list = 1; }
+message GetVersionRequest   { string list = 1; }
+message AddHashesRequest    { string list = 1; repeated BlockedHash hashes = 2; }  // at most 5000
+message RemoveHashesRequest { string list = 1; repeated string hashes = 2; }       // at most 5000
+
+message WriteHashesResponse {
+  uint64 version = 1;                       // the list's version after the call
+  uint64 changed = 2;                       // hashes added, changed or removed
+}
+
+message ListHashesRequest {
+  string list       = 1;
+  uint32 page_size  = 2;                    // default 1000, at most 5000
+  string page_token = 3;                    // from the previous page; empty for the first
+}
+
+message ListHashesResponse {
+  repeated BlockedHash hashes = 1;
+  string next_page_token      = 2;          // empty on the last page
+  uint64 version              = 3;          // the list's version when the page was read
+}
+
+message BlocklistInfo {
+  uint64 version = 1;                       // bumped by every change; 0 for a new list
+  uint64 count   = 2;                       // hashes on the list
+  string epoch   = 3;                       // set at creation: another epoch is another list
+}
+```
+
+- **Versions.** Every call that changes the list makes one new version, whatever it changed; hashes already as asked are left alone, and a call that changes nothing makes none (`changed` = 0, `version` the current one). Calls are idempotent: one sent again after its answer was lost does no harm, but reads `changed` = 0 even when its first try made `version`. A write answered `UNAVAILABLE` because the database didn't answer within `[database].timeout` may still be applied once it does; sending it again is safe.
+- **When it applies.** The instance that answered a write matches against it before the call returns, so tasks it starts afterwards see it. Other instances sharing the database follow within `[blocklist].poll_secs`. Results say which version they were matched against (`ModelResult.list_versions`, [above](#results)).
+- **Checks.** A request is refused with `INVALID_ARGUMENT`, writing nothing, when it has no hashes or more than 5000, a hash that isn't 64 hex digits or one twice (in either case), a reference over 256 bytes, or a category the instance's models don't name. Errors name a hash by its place (`hashes[3]`), never by the hash. Upper- and lowercase spellings are one hash. A write that would take the list past `[blocklist].max_entries` is refused with `RESOURCE_EXHAUSTED`.
+- **Paging.** `next_page_token` is the last hash of the page. Writes between pages change what later pages hold; `version` tells whether one came in between.
+- **Audit.** Each write is logged with the caller's subject, the list, the number of hashes and the version it made; hashes and references are not.
+
+---
+
 ## Error → gRPC status mapping
 
 | Condition | gRPC status |
 |-----------|-------------|
 | Missing `media` / `run`, unknown/disabled/duplicate model, incompatible input, unknown pipeline, metadata or `wait_seconds` over its limit, bad `page_token` | `INVALID_ARGUMENT` |
+| `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name | `INVALID_ARGUMENT` |
 | Unknown task id, or a task that belongs to another caller | `NOT_FOUND` |
+| `Blocklist`: a list not created yet | `NOT_FOUND` |
+| `Blocklist`: a list no model of this instance matches against | `FAILED_PRECONDITION` |
+| `Blocklist`: a subject not in `[auth].blocklist_subjects`, or authentication disabled | `PERMISSION_DENIED` |
 | Overloaded: `[app].max_pending` inputs in flight, the memory ceiling exceeded, or a model's own `max_pending` reached | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `memory` or `model` |
-| Content over the upload cap | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
-| The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task | `UNAVAILABLE` |
+| Content over the upload cap, or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
+| The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |
 | The server is stopping (ends an open `WatchTask`) | `UNAVAILABLE` |
+| `Blocklist`: a write kept conflicting with other instances' writes to the list; nothing was written, so retry it | `UNAVAILABLE` |
 | Missing/invalid auth token (when auth is enabled) | `UNAUTHENTICATED` |
 | Everything else | `INTERNAL` |
 
@@ -388,7 +458,7 @@ When the server stops:
 
 ## Authentication
 
-By default every `Inference` RPC must carry a valid **PASETO v4** token; health and reflection remain open. (Set `[auth] enabled = false` to turn this off on a trusted network.)
+By default every `Inference` and `Blocklist` RPC must carry a valid **PASETO v4** token; health and reflection remain open. (Set `[auth] enabled = false` to turn this off on a trusted network; `Blocklist` then refuses every call.)
 
 - Mint tokens with `apollo token --subject NAME [--expires 30d]`. Without `[auth].public_key` the server uses a local keypair it creates on first start, which `apollo token` reads; or generate one with `apollo keygen` and configure its public key. Instances sharing one SurrealDB verify with one key, stored there by the first to start.
 - Clients send the token in the **`authorization`** metadata header, with or without a `Bearer ` prefix.
@@ -396,6 +466,7 @@ By default every `Inference` RPC must carry a valid **PASETO v4** token; health 
 - With `apollo-client`, pass the token via `Client::builder(url).token("v4.public.…")`.
 - A missing, invalid, or **revoked** token is rejected with `UNAUTHENTICATED`. Tokens carry an id; `apollo revoke --id …` (or `--subject …`) revokes them without rotating the keypair, effective within ~10 s, on every instance sharing the database.
 - Tasks belong to the token subject that submitted them: `GetTask`, `WatchTask` and `CancelTask` by any other subject return `NOT_FOUND` (as for an unknown id), and `ListTasks` lists only the caller's own tasks, unless the subject is listed in `[auth].admin_subjects`.
+- `Blocklist` is only for the subjects listed in `[auth].blocklist_subjects`: anyone else gets `PERMISSION_DENIED`, admins included. Being listed there gives no access to other subjects' tasks.
 
 See [configuration.md → Authentication](./configuration.md#auth--authentication) for the full setup.
 
@@ -463,8 +534,21 @@ grpcurl -plaintext -H "authorization: $TOKEN" -d '{"task_id": "6f1c…"}' \
 
 # What can I run?
 grpcurl -plaintext -H "authorization: $TOKEN" localhost:8080 apollo.v1.Inference/ListModels
+
+# Blocklists, as a subject in [auth].blocklist_subjects.
+LISTS=$(apollo token --subject trust-safety --expires 1h)
+grpcurl -plaintext -H "authorization: $LISTS" -d '{"list": "known"}' \
+  localhost:8080 apollo.v1.Blocklist/CreateList
+grpcurl -plaintext -H "authorization: $LISTS" \
+  -d '{"list": "known", "hashes": [{"hash": "f8f8f0cee0f4a84f06370a22038f63f0b36e2ed596621e1d33e6339c4e9c9b22",
+                                    "category": 1, "reference": "case 7"}]}' \
+  localhost:8080 apollo.v1.Blocklist/AddHashes
+grpcurl -plaintext -H "authorization: $LISTS" -d '{"list": "known", "page_size": 100}' \
+  localhost:8080 apollo.v1.Blocklist/ListHashes
 ```
 
 (`date -v-1d` is the macOS form; on Linux use `date -u -d '1 day ago' +%FT%TZ`.)
+
+With `apollo-client`, the same calls are `Client::create_blocklist`, `add_blocked_hashes`, `remove_blocked_hashes`, `list_blocked_hashes` and `blocklist_version`.
 
 `ClassifyStream` is a client‑streaming RPC (init frame, then data frames); it is normally driven from the generated client (`apollo-client`, which also connects to `https://` endpoints over TLS). Its `Client::classify_stream` takes a `StreamInit` (the media kind, models or a pipeline, and the optional fields) and an async stream of byte chunks, so you can feed a large file or live source incrementally; `Client::classify_stream_bytes` is the convenience for content already in memory.

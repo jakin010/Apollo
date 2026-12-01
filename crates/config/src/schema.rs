@@ -64,6 +64,12 @@ pub struct AuthConfig {
     /// only sees the tasks their own subject created.
     #[serde(default)]
     pub admin_subjects: Vec<String>,
+    /// Token subjects (`sub`) that may use the `Blocklist` service: create
+    /// the database lists `pdq` models match against, add and remove their
+    /// hashes, and read them. Nobody else may, admins included, and nobody
+    /// may with authentication disabled.
+    #[serde(default)]
+    pub blocklist_subjects: Vec<String>,
     /// File listing revoked token ids and subjects (written by `apollo revoke`,
     /// re-read by running servers within seconds). Defaults to
     /// `revoked_tokens` in the server's state directory. Relative paths resolve
@@ -79,6 +85,7 @@ impl Default for AuthConfig {
             enabled: defaults::auth_enabled(),
             public_key: None,
             admin_subjects: Vec::new(),
+            blocklist_subjects: Vec::new(),
             revocation_file: None,
         }
     }

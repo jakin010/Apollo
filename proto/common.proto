@@ -123,6 +123,20 @@ message ModelResult {
   // image's hash, or the distinct hashes of a video's sampled frames. Set
   // only then, when `state` is COMPLETED, in every view.
   repeated PerceptualHash hashes = 7;
+  // From a `pdq` model with `hash_source = "database"`: the versions of its
+  // list the input was matched against. Set only then, when `state` is
+  // COMPLETED, in every view.
+  ListVersions list_versions = 8;
+}
+
+// The versions of a blocklist a result was matched against. An image is
+// matched against one (`min` = `max`). A video scan's frames are matched
+// against the version the scan started with, but a scan resumed after a
+// restart keeps the frames it had, so they may span several: `min` is the
+// oldest version any frame saw, `max` the newest.
+message ListVersions {
+  uint64 min = 1;
+  uint64 max = 2;
 }
 
 enum ModelState {

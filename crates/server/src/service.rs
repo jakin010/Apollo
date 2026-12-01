@@ -1,7 +1,8 @@
 //! gRPC `Inference` service: `Classify` / `ClassifyStream` (one input -> one
 //! task), `GetTask`, `WatchTask`, `ListTasks`, `CancelTask` and `ListModels`.
-//! The `serve` helpers also expose gRPC server reflection and health,
-//! optionally over TLS.
+//! The `serve` helpers also expose the `Blocklist` service (see
+//! [`crate::blocklist`]), gRPC server reflection and health, optionally over
+//! TLS.
 //!
 //! With authentication enabled, a task belongs to the token subject that
 //! submitted it: reads and cancels from any other subject (unless it is an
@@ -24,7 +25,7 @@ use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status, transport::Server};
 
 use apollo_domain::Input;
-use apollo_engine::{Engine, EngineError, Run, Submission, Submitted};
+use apollo_engine::{Engine, EngineError, Run, StorageError, Submission, Submitted};
 use apollo_proto::classify_chunk::Payload;
 use apollo_proto::inference_server::{Inference, InferenceServer};
 use apollo_proto::{
@@ -34,6 +35,7 @@ use apollo_proto::{
 
 use crate::age::Aging;
 use crate::auth::{AuthInterceptor, Caller};
+use crate::blocklist::blocklist_service;
 use crate::convert::{self, Source, View, task_to_proto};
 use crate::health::Health;
 
@@ -501,7 +503,7 @@ impl TlsSettings {
 /// Map engine errors to gRPC status codes. Submit-time validation failures are
 /// client errors, and a database that didn't answer in time is unavailable;
 /// everything else is internal.
-fn engine_to_status(e: EngineError) -> Status {
+pub(crate) fn engine_to_status(e: EngineError) -> Status {
     match e {
         // Probably unreachable for now, so worth retrying. A Classify told so may
         // still have its task stored and run once the database answers: a retry
@@ -511,6 +513,15 @@ fn engine_to_status(e: EngineError) -> Status {
             Status::invalid_argument(e.to_string())
         }
         EngineError::UnknownTask(_) => Status::not_found(e.to_string()),
+        // Blocklists: a list no model here matches against, one not created
+        // yet, a write refused before anything was written, and one that kept
+        // conflicting with other writers (nothing written; worth retrying).
+        EngineError::UnknownList(_) => Status::failed_precondition(e.to_string()),
+        EngineError::Storage(StorageError::NoSuchList(_)) => Status::not_found(e.to_string()),
+        EngineError::Storage(StorageError::Invalid(_)) => Status::invalid_argument(e.to_string()),
+        EngineError::Storage(StorageError::Contended(_)) => Status::unavailable(e.to_string()),
+        // Every instance would refuse it too.
+        EngineError::ListFull(message) => too_large(message),
         // A watch ended by the stop: another instance can take it up.
         EngineError::ShuttingDown => Status::unavailable("server stopping; watch again"),
         EngineError::Overloaded { reason, .. } => {
@@ -550,15 +561,16 @@ pub fn inference_service(
     InferenceServer::with_interceptor(InferenceService::new(engine), auth)
 }
 
-/// Build the gRPC reflection service advertising the `Inference` service (and the
-/// shared messages) plus the standard health service, so tools like grpcurl can
-/// call both without local `.proto` files. Panics only if a compiled-in
-/// descriptor is malformed.
+/// Build the gRPC reflection service advertising the `Inference` and
+/// `Blocklist` services (and the shared messages) plus the standard health
+/// service, so tools like grpcurl can call them without local `.proto` files.
+/// Panics only if a compiled-in descriptor is malformed.
 fn reflection_service() -> tonic_reflection::server::v1::ServerReflectionServer<
     impl tonic_reflection::server::v1::ServerReflection,
 > {
     tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(apollo_proto::INFERENCE_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(apollo_proto::BLOCKLIST_DESCRIPTOR_SET)
         .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
         .build_v1()
         .expect("embedded gRPC reflection descriptor must be valid")
@@ -576,8 +588,8 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// Serve the `Inference` API (plus reflection and health) on `addr` until
-/// the engine's lifecycle stops, over TLS when `tls` is given.
+/// Serve the `Inference` and `Blocklist` APIs (plus reflection and health) on
+/// `addr` until the engine's lifecycle stops, over TLS when `tls` is given.
 pub async fn serve(
     engine: Engine,
     addr: SocketAddr,
@@ -690,16 +702,17 @@ fn router(
         %addr,
         tls = tls.is_some(),
         mutual_tls = tls.is_some_and(|t| t.client_ca_pem.is_some()),
-        "serving Inference gRPC (reflection + health enabled)"
+        "serving Inference and Blocklist gRPC (reflection + health enabled)"
     );
     Ok(builder
+        .add_service(blocklist_service(engine.clone(), auth.clone()))
         .add_service(inference_service(engine, auth))
         .add_service(reflection_service())
         .add_service(health.service()))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -719,15 +732,52 @@ mod tests {
     }
 
     #[test]
+    fn blocklist_errors_map_to_their_codes() {
+        use tonic::Code;
+        for (error, code) in [
+            (
+                EngineError::UnknownList("l".into()),
+                Code::FailedPrecondition,
+            ),
+            (
+                EngineError::Storage(StorageError::NoSuchList("l".into())),
+                Code::NotFound,
+            ),
+            (
+                EngineError::Storage(StorageError::Invalid("adds[0]".into())),
+                Code::InvalidArgument,
+            ),
+            (
+                EngineError::Storage(StorageError::Contended("conflict".into())),
+                Code::Unavailable,
+            ),
+            (
+                EngineError::Config("category 9".into()),
+                Code::InvalidArgument,
+            ),
+        ] {
+            assert_eq!(engine_to_status(error).code(), code);
+        }
+        // A full list: every instance would refuse it too.
+        let full = engine_to_status(EngineError::ListFull("over 2".into()));
+        assert_eq!(
+            (full.code(), full.message()),
+            (Code::ResourceExhausted, "over 2")
+        );
+        assert_eq!(full.metadata().get("grpc-retry-pushback-ms").unwrap(), "-1");
+        assert!(full.metadata().get(OVERLOADED_HEADER).is_none());
+    }
+
+    #[test]
     fn shutting_down_maps_to_unavailable() {
         let status = engine_to_status(EngineError::ShuttingDown);
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(status.message(), "server stopping; watch again");
     }
 
-    struct Fixture {
-        engine: Engine,
-        storage: Arc<dyn Storage>,
+    pub(crate) struct Fixture {
+        pub(crate) engine: Engine,
+        pub(crate) storage: Arc<dyn Storage>,
         _dir: tempfile::TempDir,
     }
 
@@ -736,7 +786,7 @@ mod tests {
     }
 
     /// A fixture whose config also has the TOML given (models are never loaded).
-    async fn fixture_with(toml: &str) -> Fixture {
+    pub(crate) async fn fixture_with(toml: &str) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let mut config: Config = apollo_config::load::from_str(toml).unwrap();
         config.validate().unwrap();
@@ -770,11 +820,23 @@ mod tests {
     }
 
     fn as_caller<T>(msg: T, subject: Option<&str>, admin: bool) -> Request<T> {
+        as_caller_with(msg, subject, admin, false)
+    }
+
+    /// `msg` as the authentication interceptor passes it on: from `subject`
+    /// (none with authentication disabled), with its admin and blocklist flags.
+    pub(crate) fn as_caller_with<T>(
+        msg: T,
+        subject: Option<&str>,
+        admin: bool,
+        blocklist_writer: bool,
+    ) -> Request<T> {
         let mut req = Request::new(msg);
         if let Some(subject) = subject {
             req.extensions_mut().insert(Caller {
                 subject: subject.into(),
                 admin,
+                blocklist_writer,
             });
         }
         req
@@ -1600,29 +1662,35 @@ mod tests {
 
     // ---------------------------- Stopping ----------------------------
 
-    type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
+    pub(crate) type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 
     /// Serve the real API for `engine` on a free port as the app does, with a
     /// drain timeout of `timeout`; returns its URL, its address and the
     /// serving task.
-    async fn serve_stoppable(engine: &Engine, timeout: Duration) -> (String, SocketAddr, Served) {
+    pub(crate) async fn serve_stoppable(
+        engine: &Engine,
+        timeout: Duration,
+    ) -> (String, SocketAddr, Served) {
+        serve_stoppable_with(engine, timeout, AuthInterceptor::disabled()).await
+    }
+
+    /// [`serve_stoppable`], authenticating callers with `auth`.
+    pub(crate) async fn serve_stoppable_with(
+        engine: &Engine,
+        timeout: Duration,
+        auth: AuthInterceptor,
+    ) -> (String, SocketAddr, Served) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let health = Health::new(engine.lifecycle()).await;
-        let serve = serve_on(
-            engine.clone(),
-            listener,
-            health,
-            AuthInterceptor::disabled(),
-            None,
-        );
+        let serve = serve_on(engine.clone(), listener, health, auth, None);
         let lc = engine.lifecycle().clone();
         let stopped = async move { crate::serve_until_stopped(serve, &lc, || timeout).await };
         (format!("http://{addr}"), addr, tokio::spawn(stopped))
     }
 
     /// `served` ends, cleanly, within `limit`.
-    async fn ends_within(served: Served, limit: Duration) {
+    pub(crate) async fn ends_within(served: Served, limit: Duration) {
         tokio::time::timeout(limit, served)
             .await
             .expect("the server stops in time")

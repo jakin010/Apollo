@@ -960,6 +960,12 @@ async fn configure_auth(
             "authentication is DISABLED ([auth] enabled = false): anyone who can reach this \
              port can submit work and read results"
         );
+        if !auth.blocklist_subjects.is_empty() {
+            tracing::warn!(
+                "[auth].blocklist_subjects has no effect with authentication disabled: the \
+                 Blocklist service refuses every call"
+            );
+        }
         return Ok(apollo_server::AuthInterceptor::disabled());
     }
     let shared = storage.shared().then(|| storage.as_ref());
@@ -1041,6 +1047,12 @@ async fn configure_auth(
     if !auth.admin_subjects.is_empty() {
         tracing::info!(admins = ?auth.admin_subjects, "admin subjects may access every task");
     }
+    if !auth.blocklist_subjects.is_empty() {
+        tracing::info!(
+            subjects = ?auth.blocklist_subjects,
+            "blocklist subjects may use the Blocklist service"
+        );
+    }
     let shared_revocations = shared.map(|_| {
         Arc::new(super::keys::DbRevocations(Arc::clone(storage)))
             as Arc<dyn apollo_server::RevocationSource>
@@ -1048,6 +1060,7 @@ async fn configure_auth(
     let interceptor = apollo_server::AuthInterceptor::new(apollo_server::AuthSettings {
         public_key,
         admin_subjects: auth.admin_subjects.clone(),
+        blocklist_subjects: auth.blocklist_subjects.clone(),
         revocation_file: Some(revocation_file.clone()),
         shared_revocations,
     })

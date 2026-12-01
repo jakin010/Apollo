@@ -10,7 +10,7 @@ Models are loaded from [Hugging Face](https://huggingface.co/) and executed with
 
 - **Classify an image.** Run one or more image classifiers on a picture and get back scored labels.
 - **Classify text.** Text classifiers (BERT, DistilBERT, XLM-RoBERTa, ModernBERT, DeBERTa) score toxicity, sentiment, language, prompt injection, emotions — whatever a Hugging Face checkpoint was fine-tuned for. Long text is split into overlapping windows.
-- **Match known images.** A `pdq` model compares perceptual hashes against a block list, so re-encoded or resized copies of listed images are caught, in images and in video frames.
+- **Match known images.** A `pdq` model compares perceptual hashes against a block list, so re-encoded or resized copies of listed images are caught, in images and in video frames. The list is a file, or lives in the database, edited through the `Blocklist` service while the server runs.
 - **Read text in images.** A `paddleocr_vl` model reads the text in images and video frames (captions, memes, screenshots, signs; 109 languages), and a pipeline step can classify what it read with text models — e.g. "read the meme, then check the text for toxicity." In a video, each stretch of on-screen text is classified on its own, with segments where it was flagged.
 - **Classify a video.** Any image classifier can be pointed at a video; Apollo samples frames according to a named **strategy**, classifies each frame, and rolls the per‑frame scores up into one result, with the **segments** where a trigger label fired. Scans can **early‑exit** as soon as a trigger label fires.
 - **Run ordered pipelines.** Instead of running models as a parallel set, an input can be sent through a named **pipeline** whose steps run in order (each step's models concurrently) and can **gate** (stop early) based on a previous step's output — e.g. "run the NSFW model first; only run the category and general models if it's clean."
@@ -37,7 +37,7 @@ There is **no separate video architecture** — video is always "an image classi
 
 ```
                          ┌──────────────────────────────────────────────┐
-   gRPC client ─────────▶│  apollo-server   (Inference service)         │
+   gRPC client ─────────▶│  apollo-server   (Inference, Blocklist)      │
    (Classify, GetTask,   │   • auth interceptor (PASETO, optional)      │
     WatchTask, List…,    │   • proto ⇄ domain conversion                │
     CancelTask)          └───────────────────────┬──────────────────────┘
@@ -85,12 +85,12 @@ Apollo is a Cargo workspace of small crates:
 |-------|----------------|
 | `apollo-domain` | Shared runtime types (`Task`, `Item`, `ModelResult`, `Classification`, enums). Wire‑free. |
 | `apollo-config` | TOML config schema, defaults, validation, and format‑preserving edits. |
-| `apollo-proto` | Generated protobuf/gRPC types + reflection descriptor. |
+| `apollo-proto` | Generated protobuf/gRPC types + reflection descriptors. |
 | `apollo-storage` | The `Storage` trait and its SQLite / SurrealDB backends. |
 | `apollo-inference` | candle model loading + inference (`vit`, `siglip`, the text models, and `paddleocr_vl`), and PDQ hashing (`pdq`). |
 | `apollo-media` | Fetching, decoding, probing, and frame sampling/extraction. |
 | `apollo-engine` | Async orchestration (queue, scheduler, workers, webhook). |
-| `apollo-server` | The gRPC surface: `Inference` service, auth, proto conversion, webhook client. |
+| `apollo-server` | The gRPC surface: `Inference` and `Blocklist` services, auth, proto conversion, webhook client. |
 | `apollo-client` | A convenience gRPC client (re‑exports the wire types). |
 | `apollo-app` | The `apollo` binary and its CLI. |
 
@@ -131,7 +131,7 @@ The server exits at startup if **no models are configured** — there would be n
 
 | Document | Covers |
 |----------|--------|
-| [grpc-api.md](./grpc-api.md) | The `Inference` service: methods, messages, states, segments, error codes, auth, and examples. |
+| [grpc-api.md](./grpc-api.md) | The `Inference` service: methods, messages, states, segments, error codes, auth, and examples; and the `Blocklist` service, which edits the PDQ lists in the database. |
 | [webhooks.md](./webhooks.md) | The `Webhook` service you implement to receive task events, delivery semantics, and payload signing. |
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |
