@@ -358,9 +358,7 @@ pub fn aggregate(per_frame: &[Classification], how: Aggregation) -> Classificati
 
     // Taxonomy results are flat predictions like any other model now, so there is
     // a single rollup: the standard top-5 ∪ >0.90 selection.
-    Classification {
-        predictions: select_top(predictions),
-    }
+    Classification::new(select_top(predictions))
 }
 
 /// Whether any trigger label is predicted at or above `threshold` — the
@@ -428,12 +426,12 @@ mod tests {
     }
 
     fn classification(preds: &[(u32, f32)]) -> Classification {
-        Classification {
-            predictions: preds
+        Classification::new(
+            preds
                 .iter()
                 .map(|(l, s)| Prediction::new(*l, format!("l{l}"), *s))
                 .collect(),
-        }
+        )
     }
 
     #[tokio::test]

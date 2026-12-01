@@ -5,7 +5,9 @@
 //! [`Config::has_models`].
 
 use crate::error::ConfigError;
-use crate::schema::{Backend, Config, ModelConfig, PipelineConfig, PipelineStep, SamplingKind};
+use crate::schema::{
+    Backend, Config, HashSource, ModelConfig, PipelineConfig, PipelineStep, SamplingKind,
+};
 use apollo_domain::{Architecture, MAX_WAIT_SECONDS, ModelInput, OutputKind};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -510,6 +512,9 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
         ("max_distance", model.max_distance.is_some()),
         ("min_quality", model.min_quality.is_some()),
         ("match_rotations", model.match_rotations.is_some()),
+        ("hash_source", model.hash_source.is_some()),
+        ("list", model.list.is_some()),
+        ("emit_hashes", model.emit_hashes.is_some()),
     ];
     let siglip_fields = [
         ("labels", !model.labels.is_empty()),
@@ -565,6 +570,16 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
             }
         }
         Architecture::Pdq => {
+            if model.hash_source == Some(HashSource::Database) {
+                errs.push(format!(
+                    "model '{label}': hash_source = \"database\" is not supported yet"
+                ));
+            }
+            if model.list.is_some() && model.hash_source != Some(HashSource::Database) {
+                errs.push(format!(
+                    "model '{label}': `list` only applies with hash_source = \"database\""
+                ));
+            }
             match &model.hash_list {
                 None => errs.push(format!("model '{label}': pdq models need a `hash_list`")),
                 Some(list) if !Path::new(list).is_file() => errs.push(format!(

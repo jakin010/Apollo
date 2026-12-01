@@ -51,6 +51,10 @@ pub fn output_fingerprint(
         max_distance,
         min_quality,
         match_rotations,
+        // Only `file` is accepted for now, which `hash_list` already covers.
+        hash_source: _,
+        list: _,
+        emit_hashes,
         max_tokens,
         multi_label,
         max_pixels,
@@ -79,6 +83,7 @@ pub fn output_fingerprint(
         "max_distance": max_distance,
         "min_quality": min_quality,
         "match_rotations": match_rotations,
+        "emit_hashes": emit_hashes,
         "max_tokens": max_tokens,
         "multi_label": multi_label,
         "max_pixels": max_pixels,
@@ -286,6 +291,8 @@ mod tests {
             "min_quality = 10\n",
             "match_rotations = true\n",
             "match_rotations = false\n",
+            "emit_hashes = true\n",
+            "emit_hashes = false\n",
         ] {
             assert_ne!(
                 fp(&model(&format!("{PDQ}{change}")), &files, None),

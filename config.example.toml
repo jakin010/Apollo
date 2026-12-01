@@ -177,6 +177,7 @@ fps    = 5
 # video_strategy = "representative"
 # early_exit     = { labels = [1], threshold = 0.87 }
 # match_rotations = true          # default: rotated/mirrored copies match too
+# emit_hashes    = true           # return the PDQ hash(es) with the result (videos: distinct frame hashes)
 
 # --- Text models -----------------------------------------------------------------
 # A Hugging Face sequence-classification checkpoint: architecture "bert",

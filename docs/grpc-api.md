@@ -168,6 +168,13 @@ message ModelResult {
                                             // or a text classifier over a video's text
     TextOutput     text           = 6;      // the text a model read (OCR)
   }
+  repeated PerceptualHash hashes = 7;       // pdq with `emit_hashes`, in every view
+}
+
+message PerceptualHash {
+  string hash    = 1;                       // 64 lowercase hex digits
+  uint32 quality = 2;                       // 0–100
+  double at      = 3;                       // a video frame's time in seconds; 0 for an image
 }
 
 message Classification { repeated Prediction predictions = 1; }
@@ -217,6 +224,7 @@ message Segment {
 - Each prediction has the label's `id` (a class index for `vit` and the text models, a label‑list index for `siglip` with `labels`, a taxonomy child id for `siglip` with a taxonomy, a category id for `pdq`) and its `name` (e.g. `nsfw`, or `food_and_drink.drinks` for a taxonomy child). `ListModels` lists every label a model can predict.
 - For `siglip`, `score` is an independent, calibrated score from 0 to 1: SigLIP's sigmoid shifted so that a clear match scores about 0.5–0.9 (see [configuration → SigLIP scores](./configuration.md#siglip-scores)).
 - Video results come back as a `Scan`: `aggregated` is the roll-up across the classified frames (the strategy's `max` or `mean`), `segments` the stretches where a trigger label fired, and `samples` the individual frames (`FULL` view only). A scan that stopped early (`early_exit`) has only the frames classified up to then.
+- A `pdq` model with `emit_hashes` also returns the input's PDQ hashes in `ModelResult.hashes`, in every view (webhooks included), whether or not anything matched: an image's hash, of the image upright (EXIF orientation applied, the hash `apollo hash` prints), or for a video the distinct hashes of its sampled frames with their times (a frame within 8 bits of the last hash returned is left out). Hashes below the model's `min_quality` are left out. See [configuration → Returning hashes](./configuration.md#returning-hashes).
 - A model that reads text (`paddleocr_vl`) gives a `TextOutput`. For an image, `text` is what it read, empty when there is none. For a video, each sampled frame is read and text repeated on consecutive frames becomes one of the `parts`, with the first and last frame it was read on; `text` is the parts joined by newlines. The `SUMMARY` view keeps all of it.
 - A pipeline step with an `input` (see [configuration → pipelines](./configuration.md#pipelinesname--ordered-gated-model-execution)) classifies the text an earlier step read. For an image it gives a `Classification` of that text (with no predictions when there is none). For a video it gives a `Scan` whose samples are the text's parts (`start` to `end` as read), `aggregated` each label's highest score over the parts, and `segments` the parts where the model's `early_exit` labels reached their threshold. Sampled frames on which no text was read count as clear, like a part below the threshold: a segment never spans one, and the nearest clear sample on each side (or the video's start or end) is its bound.
 

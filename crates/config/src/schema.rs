@@ -542,6 +542,16 @@ pub enum Aggregation {
     Mean,
 }
 
+/// Where a `pdq` model's list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashSource {
+    /// The `hash_list` file.
+    File,
+    /// A list kept in the database (`list`).
+    Database,
+}
+
 /// One sampling step: a method plus its parameters. The required parameter
 /// depends on `method` (validated in [`crate::validate`]).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -686,6 +696,19 @@ pub struct ModelConfig {
     /// also makes matching independent of EXIF orientation.
     #[serde(default)]
     pub match_rotations: Option<bool>,
+    /// `pdq`: where the list comes from. Only `file` (the `hash_list`, the
+    /// default) is supported so far.
+    #[serde(default)]
+    pub hash_source: Option<HashSource>,
+    /// `pdq`: the name of the list in the database, with `hash_source =
+    /// "database"` (not supported yet).
+    #[serde(default)]
+    pub list: Option<String>,
+    /// `pdq`: also return each image's hash (and each distinct hash of a
+    /// video's frames) with the results, so a client can add it to a list
+    /// later. Defaults to false.
+    #[serde(default)]
+    pub emit_hashes: Option<bool>,
     /// Text models: tokens per window. Longer text is classified in
     /// overlapping windows, each label's score being its highest. Defaults to
     /// 128; at most the model's own limit. Smaller windows find a short

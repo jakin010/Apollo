@@ -119,6 +119,10 @@ message ModelResult {
     // The text a model read (OCR), from an image or a video's sampled frames.
     TextOutput text = 6;
   }
+  // The input's perceptual hashes, from a `pdq` model with `emit_hashes`: an
+  // image's hash, or the distinct hashes of a video's sampled frames. Set
+  // only then, when `state` is COMPLETED, in every view.
+  repeated PerceptualHash hashes = 7;
 }
 
 enum ModelState {
@@ -166,6 +170,18 @@ message Prediction {
   // The label's name, e.g. "nsfw" or "food_and_drink.drinks".
   string name = 2;
   float score = 3;
+}
+
+// A PDQ hash: of the image upright (its EXIF orientation applied), or of a
+// video frame as sampled. Hashes below the model's `min_quality` are not
+// returned.
+message PerceptualHash {
+  // 64 lowercase hex digits, as other PDQ tools write them.
+  string hash = 1;
+  // The hash's quality, 0-100.
+  uint32 quality = 2;
+  // For a video frame, seconds into the media; 0 for an image.
+  double at = 3;
 }
 
 // An image classifier run over a video's sampled frames.

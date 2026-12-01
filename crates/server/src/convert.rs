@@ -339,6 +339,12 @@ fn model_to_proto(
         dom::ModelState::Failed => pb::ModelState::Failed,
         dom::ModelState::Skipped => pb::ModelState::Skipped,
     };
+    // An image's hash, or a scan's (on its aggregated result), in every view.
+    let hashes = match &m.output {
+        Some(dom::ModelOutput::Classification(c)) => hashes_to_proto(&c.hashes),
+        Some(dom::ModelOutput::Scan(s)) => hashes_to_proto(&s.aggregated.hashes),
+        Some(dom::ModelOutput::Text(_)) | None => Vec::new(),
+    };
     let output = m.output.map(|output| match output {
         dom::ModelOutput::Classification(c) => Output::Classification(classification_to_proto(c)),
         dom::ModelOutput::Scan(s) => Output::Scan(scan_to_proto(s, view)),
@@ -349,7 +355,19 @@ fn model_to_proto(
         state: state as i32,
         error: m.error.map(error_to_proto),
         output,
+        hashes,
     }
+}
+
+fn hashes_to_proto(hashes: &[dom::PerceptualHash]) -> Vec<pb::PerceptualHash> {
+    hashes
+        .iter()
+        .map(|h| pb::PerceptualHash {
+            hash: h.hash.clone(),
+            quality: h.quality,
+            at: h.at,
+        })
+        .collect()
 }
 
 fn classification_to_proto(c: dom::Classification) -> pb::Classification {
@@ -655,15 +673,11 @@ mod tests {
             dom::Sample::frame(
                 index,
                 t,
-                dom::Classification {
-                    predictions: vec![dom::Prediction::new(1, "nsfw", score)],
-                },
+                dom::Classification::new(vec![dom::Prediction::new(1, "nsfw", score)]),
             )
         };
         dom::ModelOutput::Scan(dom::Scan {
-            aggregated: dom::Classification {
-                predictions: vec![dom::Prediction::new(1, "nsfw", 0.9)],
-            },
+            aggregated: dom::Classification::new(vec![dom::Prediction::new(1, "nsfw", 0.9)]),
             segments: vec![dom::Segment {
                 label: 1,
                 name: "nsfw".into(),
@@ -741,6 +755,54 @@ mod tests {
         assert_eq!(s.sample_count, 3);
         assert_eq!(s.segments[0].name, "nsfw");
         assert_eq!(s.aggregated.as_ref().unwrap().predictions[0].name, "nsfw");
+        assert!(pt.results[0].hashes.is_empty());
+    }
+
+    #[test]
+    fn hashes_come_with_the_result_in_every_view() {
+        let hash = |at| dom::PerceptualHash {
+            hash: "ab".repeat(32),
+            quality: 80,
+            at,
+        };
+        let mut image = dom::Classification::new(vec![dom::Prediction::new(1, "known", 1.0)]);
+        image.hashes = vec![hash(0.0)];
+        let dom::ModelOutput::Scan(mut video) = scan() else {
+            unreachable!()
+        };
+        video.aggregated.hashes = vec![hash(1.0), hash(3.0)];
+        // A sample's own hash is not returned.
+        video.samples[0].classification.hashes = vec![hash(1.0)];
+        for view in [View::Summary, View::Full] {
+            let t = task(
+                dom::TaskState::Completed,
+                vec![
+                    (
+                        "nsfw",
+                        dom::ModelResult::done(dom::ModelOutput::Classification(image.clone())),
+                    ),
+                    (
+                        "general",
+                        dom::ModelResult::done(dom::ModelOutput::Scan(video.clone())),
+                    ),
+                ],
+            );
+            let pt = task_to_proto(t, view);
+            let got = |i: usize| -> Vec<(String, u32, f64)> {
+                pt.results[i]
+                    .hashes
+                    .iter()
+                    .map(|h| (h.hash.clone(), h.quality, h.at))
+                    .collect()
+            };
+            assert_eq!(got(0), [("ab".repeat(32), 80, 0.0)], "{view:?}");
+            assert_eq!(
+                got(1),
+                [("ab".repeat(32), 80, 1.0), ("ab".repeat(32), 80, 3.0)],
+                "{view:?}"
+            );
+            assert!(pt.results[2].hashes.is_empty());
+        }
     }
 
     #[test]

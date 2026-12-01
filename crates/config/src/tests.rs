@@ -546,12 +546,16 @@ fn pdq_models_need_a_list_and_categories() {
         hash_list    = "blocklist.txt"
         categories   = { 1 = "known", 7 = "spam" }
         max_distance = 40
+        hash_source  = "file"
+        emit_hashes  = true
         "#,
     )
     .unwrap();
     let cfg = load::load_from(&config).unwrap();
     cfg.validate().expect("valid");
     let m = &cfg.models["known"];
+    assert_eq!(m.hash_source, Some(crate::HashSource::File));
+    assert_eq!(m.emit_hashes, Some(true));
     // Resolved from the config file's directory.
     assert_eq!(
         m.hash_list.as_deref(),
@@ -593,6 +597,24 @@ fn pdq_models_need_a_list_and_categories() {
         (
             "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nmax_distance = 3\n",
             "only applies to architecture \"pdq\"",
+        ),
+        (
+            "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nemit_hashes = true\n",
+            "`emit_hashes` only applies to architecture \"pdq\"",
+        ),
+        (
+            &format!(
+                "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\nhash_source = \"database\"\nlist = \"known\"\n",
+                list.display()
+            ),
+            "hash_source = \"database\" is not supported yet",
+        ),
+        (
+            &format!(
+                "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\nlist = \"known\"\n",
+                list.display()
+            ),
+            "`list` only applies with hash_source = \"database\"",
         ),
         ("[models.k]\narchitecture = \"vit\"\n", "`repo` is required"),
     ] {

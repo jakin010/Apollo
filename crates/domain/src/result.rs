@@ -58,6 +58,34 @@ pub struct Classification {
     /// Flat predictions. For a siglip taxonomy model the `label` is the child
     /// category id (the per-parent grouping is left to the caller).
     pub predictions: Vec<Prediction>,
+    /// The perceptual hashes of the input, from a `pdq` model with
+    /// `emit_hashes`: an image's hash, or a scan's distinct frame hashes (in
+    /// its `aggregated` result). Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<PerceptualHash>,
+}
+
+impl Classification {
+    /// Predictions without hashes.
+    pub fn new(predictions: Vec<Prediction>) -> Self {
+        Self {
+            predictions,
+            hashes: Vec::new(),
+        }
+    }
+}
+
+/// A PDQ hash of an image (upright, EXIF orientation applied) or of a video
+/// frame.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerceptualHash {
+    /// 64 lowercase hex digits, as other PDQ tools write them.
+    pub hash: String,
+    /// The hash's quality, 0–100.
+    pub quality: u32,
+    /// For a video frame, seconds into the media; 0 for an image.
+    #[serde(default)]
+    pub at: f64,
 }
 
 /// One classified sample of a scan: a video frame, where `start == end`.

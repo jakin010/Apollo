@@ -1409,9 +1409,9 @@ mod tests {
         }
 
         // A completed result with output.
-        let out = ModelOutput::Classification(Classification {
-            predictions: vec![Prediction::new(7, "seven", 0.99)],
-        });
+        let out = ModelOutput::Classification(Classification::new(vec![Prediction::new(
+            7, "seven", 0.99,
+        )]));
         store
             .upsert_model_result(
                 "task-1",
@@ -1439,9 +1439,7 @@ mod tests {
                 &[Sample::frame(
                     0,
                     1.5,
-                    Classification {
-                        predictions: vec![Prediction::new(0, "normal", 0.8)],
-                    },
+                    Classification::new(vec![Prediction::new(0, "normal", 0.8)]),
                 )],
             )
             .await

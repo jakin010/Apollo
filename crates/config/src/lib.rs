@@ -26,8 +26,8 @@ pub use error::ConfigError;
 pub use load::Overrides;
 pub use schema::{
     Aggregation, AppConfig, AuthConfig, Backend, CacheConfig, Config, DatabaseConfig,
-    DevicePreference, EarlyExit, HealthConfig, LimitsConfig, MetricsConfig, ModelConfig,
-    PipelineConfig, PipelineStep, PostgresConfig, SamplingKind, SamplingStep, SqliteConfig,
-    StepModels, StopIf, StrategyConfig, SurrealdbConfig, TlsConfig, WebhookConfig,
+    DevicePreference, EarlyExit, HashSource, HealthConfig, LimitsConfig, MetricsConfig,
+    ModelConfig, PipelineConfig, PipelineStep, PostgresConfig, SamplingKind, SamplingStep,
+    SqliteConfig, StepModels, StopIf, StrategyConfig, SurrealdbConfig, TlsConfig, WebhookConfig,
 };
 pub use taxonomy::{TaxonChild, Taxonomy};

@@ -69,9 +69,9 @@ pub use apollo_proto::model_result::Output;
 pub use apollo_proto::{
     Ack, Classification, ClassifyRequest, Error, ErrorType, Label, ListModelsResponse,
     ListTasksRequest, ListTasksResponse, Media, MediaKind, ModelInfo, ModelOutputKind, ModelResult,
-    ModelState, PipelineInfo, PipelineStepInfo, Prediction, Progress, ResultView, Sample, Scan,
-    Segment, StopIf, Task, TaskEvent, TaskEventType, TaskState, TextOutput, TimedText, Timestamp,
-    Trigger,
+    ModelState, PerceptualHash, PipelineInfo, PipelineStepInfo, Prediction, Progress, ResultView,
+    Sample, Scan, Segment, StopIf, Task, TaskEvent, TaskEventType, TaskState, TextOutput,
+    TimedText, Timestamp, Trigger,
 };
 
 /// The webhook signing scheme (header names, `sign`, `verify`), for verifying

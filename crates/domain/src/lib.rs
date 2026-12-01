@@ -12,8 +12,8 @@ pub mod task;
 pub use image::DecodedImage;
 pub use model::{Architecture, Modality, ModelInput, OutputKind};
 pub use result::{
-    Classification, Label, ModelOutput, Prediction, Sample, Scan, Segment, TextOutput, TimedText,
-    select_top,
+    Classification, Label, ModelOutput, PerceptualHash, Prediction, Sample, Scan, Segment,
+    TextOutput, TimedText, select_top,
 };
 pub use revocation::Revocation;
 pub use task::{

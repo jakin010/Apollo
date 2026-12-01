@@ -28,7 +28,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use apollo_config::ModelConfig;
-use apollo_domain::{Classification, DecodedImage, Label, Prediction};
+use apollo_domain::{Classification, DecodedImage, Label, PerceptualHash, Prediction};
 
 use crate::ImageClassifier;
 use crate::error::InferenceError;
@@ -377,6 +377,8 @@ pub(crate) struct PdqClassifier {
     min_quality: u32,
     /// Compare all 8 dihedral variants of each image (rotations, mirrors).
     rotations: bool,
+    /// Return each image's hash with its predictions (`emit_hashes`).
+    emit_hashes: bool,
 }
 
 /// The model's categories (`categories = { 1 = "csam" }`) as labels.
@@ -425,6 +427,7 @@ pub(crate) fn load(
         max_distance: cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE),
         min_quality: cfg.min_quality.unwrap_or(DEFAULT_MIN_QUALITY),
         rotations: cfg.match_rotations.unwrap_or(true),
+        emit_hashes: cfg.emit_hashes.unwrap_or(false),
     })
 }
 
@@ -460,6 +463,9 @@ impl ImageClassifier for PdqClassifier {
                     let (h, q) = pdq_hash(img);
                     (vec![h], q)
                 };
+                // Variant 0 is the image as it is (`pdq_hash`). A hash below
+                // `min_quality` is not returned either: it matches unreliably.
+                let hash = hashes[0];
                 if quality < self.min_quality {
                     return Classification::default();
                 }
@@ -476,7 +482,18 @@ impl ImageClassifier for PdqClassifier {
                     })
                     .collect();
                 predictions.sort_by(|a, b| b.score.total_cmp(&a.score));
-                Classification { predictions }
+                Classification {
+                    predictions,
+                    hashes: self
+                        .emit_hashes
+                        .then(|| PerceptualHash {
+                            hash: hash.to_string(),
+                            quality,
+                            at: 0.0,
+                        })
+                        .into_iter()
+                        .collect(),
+                }
             })
             .collect())
     }
@@ -820,6 +837,7 @@ mod tests {
             max_distance: DEFAULT_MAX_DISTANCE,
             min_quality: DEFAULT_MIN_QUALITY,
             rotations: true,
+            emit_hashes: false,
         };
         let copy = resized(&a, 320, 240);
         let flat = DecodedImage {
@@ -837,5 +855,53 @@ mod tests {
         assert!(p.score > 1.0 - 31.0 / 256.0 && p.score < 1.0, "{}", p.score);
         assert!(out[2].predictions.is_empty(), "{:?}", out[2]);
         assert!(out[3].predictions.is_empty(), "low quality never matches");
+        assert!(out.iter().all(|c| c.hashes.is_empty()), "not asked to");
+    }
+
+    #[test]
+    fn the_classifier_emits_the_hash_it_computed() {
+        let a = picture(640, 480, 1);
+        let (want, quality) = pdq_hash(&a);
+        let flat = DecodedImage {
+            width: 64,
+            height: 64,
+            data: vec![10; 64 * 64 * 3],
+        };
+        for rotations in [true, false] {
+            let classifier = PdqClassifier {
+                list: vec![ListEntry {
+                    hash: want,
+                    category: 1,
+                }],
+                labels: vec![Label {
+                    id: 1,
+                    name: "known".into(),
+                }],
+                max_distance: DEFAULT_MAX_DISTANCE,
+                min_quality: DEFAULT_MIN_QUALITY,
+                rotations,
+                emit_hashes: true,
+            };
+            let out = classifier
+                .classify(&[&a, &picture(640, 480, 9), &flat])
+                .unwrap();
+            // Variant 0: the hash `pdq_hash` (and `apollo hash`) gives.
+            assert_eq!(
+                out[0].hashes,
+                [PerceptualHash {
+                    hash: want.to_string(),
+                    quality,
+                    at: 0.0,
+                }],
+                "rotations {rotations}"
+            );
+            assert_eq!(out[0].predictions.len(), 1);
+            // Also without a match.
+            let (other, _) = pdq_hash(&picture(640, 480, 9));
+            assert!(out[1].predictions.is_empty());
+            assert_eq!(out[1].hashes[0].hash, other.to_string());
+            // Below `min_quality`: no hash.
+            assert_eq!(out[2], Classification::default(), "rotations {rotations}");
+        }
     }
 }

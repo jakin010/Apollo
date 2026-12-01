@@ -275,7 +275,16 @@ fn task_and_results() {
     );
     message(&m["scan"], 5, ".apollo.v1.Scan", Optional);
     message(&m["text"], 6, ".apollo.v1.TextOutput", Optional);
-    assert_eq!(m.len(), 6);
+    message(&m["hashes"], 7, ".apollo.v1.PerceptualHash", Repeated);
+    assert_eq!(m.len(), 7);
+    // Outside the oneof: a hash comes alongside any output.
+    assert_eq!(m["hashes"].oneof_index, None);
+
+    let ph = fields_by_name(&msgs["PerceptualHash"]);
+    scalar(&ph["hash"], 1, Type::String, Optional);
+    scalar(&ph["quality"], 2, Type::Uint32, Optional);
+    scalar(&ph["at"], 3, Type::Double, Optional);
+    assert_eq!(ph.len(), 3);
 
     let to = fields_by_name(&msgs["TextOutput"]);
     scalar(&to["text"], 1, Type::String, Optional);
@@ -525,6 +534,15 @@ fn wire_tags_cover_each_type() {
         (2, VARINT)
     );
 
+    // repeated message (length-delimited) field 7 on ModelResult
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            hashes: vec![PerceptualHash::default()],
+            ..Default::default()
+        }),
+        (7, LEN)
+    );
+
     // repeated string is NOT packed (only scalars-with-fixed-wire are): each
     // element is its own length-delimited field #1.
     assert_eq!(
@@ -585,6 +603,11 @@ fn full_task_round_trips() {
                 output: Some(model_result::Output::Classification(classification(
                     3, "cat", 0.97,
                 ))),
+                hashes: vec![PerceptualHash {
+                    hash: "ab".repeat(32),
+                    quality: 87,
+                    at: 0.0,
+                }],
             },
             ModelResult {
                 model: "nsfw".into(),
@@ -611,6 +634,11 @@ fn full_task_round_trips() {
                     }],
                     sample_count: 1,
                 })),
+                hashes: vec![PerceptualHash {
+                    hash: "cd".repeat(32),
+                    quality: 64,
+                    at: 5.0,
+                }],
             },
             ModelResult {
                 model: "siglip".into(),
@@ -620,6 +648,7 @@ fn full_task_round_trips() {
                     message: "model errored".into(),
                 }),
                 output: None,
+                hashes: Vec::new(),
             },
         ],
         pipeline: "moderation".into(),

@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use apollo_config::{SqliteConfig, SurrealdbConfig};
 use apollo_domain::{
-    Classification, Input, Item, ItemState, ModelOutput, ModelResult, ModelState, Prediction,
-    Revocation, Sample, Task, TaskError, TaskState, Url,
+    Classification, Input, Item, ItemState, ModelOutput, ModelResult, ModelState, PerceptualHash,
+    Prediction, Revocation, Sample, Task, TaskError, TaskState, Url,
 };
 use apollo_storage::{
     ClaimMode, Delivery, Fence, Held, Lease, PendingWebhook, Renewal, SqliteStorage, Storage,
@@ -153,9 +153,14 @@ async fn exercise(store: &dyn Storage) {
     assert_eq!(t.items[0].results["general"].state, ModelState::Processing);
 
     // --- per-model results + frame checkpoints
-    let out = ModelOutput::Classification(Classification {
-        predictions: vec![Prediction::new(7, "seven", 0.99)],
-    });
+    let hash = |at| PerceptualHash {
+        hash: "ab".repeat(32),
+        quality: 81,
+        at,
+    };
+    let mut class = Classification::new(vec![Prediction::new(7, "seven", 0.99)]);
+    class.hashes = vec![hash(0.0)];
+    let out = ModelOutput::Classification(class);
     store
         .upsert_model_result(
             "t1",
@@ -193,13 +198,10 @@ async fn exercise(store: &dyn Storage) {
     // A second batch: replaces sample 2, adds 3 and 4.
     let batch: Vec<Sample> = (2..5u32)
         .map(|i| {
-            Sample::frame(
-                i,
-                i as f64 + 0.5,
-                Classification {
-                    predictions: vec![Prediction::new(i, format!("label {i}"), 0.1)],
-                },
-            )
+            let mut class =
+                Classification::new(vec![Prediction::new(i, format!("label {i}"), 0.1)]);
+            class.hashes = vec![hash(i as f64 + 0.5)];
+            Sample::frame(i, i as f64 + 0.5, class)
         })
         .collect();
     store.append_samples("t1", 0, "nsfw", &batch).await.unwrap();
@@ -212,6 +214,8 @@ async fn exercise(store: &dyn Storage) {
     assert_eq!((samples[2].start, samples[2].end()), (2.5, 2.5));
     assert_eq!(samples[4].classification.predictions[0].label, 4);
     assert_eq!(samples[4].classification.predictions[0].name, "label 4");
+    assert_eq!(samples[4].classification.hashes, [hash(4.5)]);
+    assert!(samples[0].classification.hashes.is_empty());
     let t = store.get_task("t1").await.unwrap().unwrap();
     assert_eq!(t.items[0].results["general"].output, Some(out.clone()));
     assert_eq!(t.items[0].results["nsfw"].state, ModelState::Processing);
@@ -429,9 +433,8 @@ async fn exercise(store: &dyn Storage) {
         "another revision misses"
     );
     // Storing again replaces the entry.
-    let newer = ModelOutput::Classification(Classification {
-        predictions: vec![Prediction::new(8, "eight", 0.5)],
-    });
+    let newer =
+        ModelOutput::Classification(Classification::new(vec![Prediction::new(8, "eight", 0.5)]));
     store.cache_store("h", "m", "main", &newer).await.unwrap();
     assert_eq!(
         store.cache_lookup("h", "m", "main", 0).await.unwrap(),

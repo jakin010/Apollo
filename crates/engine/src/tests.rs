@@ -2183,6 +2183,20 @@ fn ppm(seed: u8) -> Vec<u8> {
 
 /// Classify `input` with `hash`, and the category names it answered.
 async fn classify_hash(engine: &Engine, storage: &Arc<dyn Storage>, input: Input) -> Vec<String> {
+    classify_hash_output(engine, storage, input)
+        .await
+        .predictions
+        .iter()
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// Classify `input` with `hash`, and its classification.
+async fn classify_hash_output(
+    engine: &Engine,
+    storage: &Arc<dyn Storage>,
+    input: Input,
+) -> apollo_domain::Classification {
     let submission = Submission {
         input,
         run: Run::Models(vec!["hash".into()]),
@@ -2200,9 +2214,7 @@ async fn classify_hash(engine: &Engine, storage: &Arc<dyn Storage>, input: Input
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     match &task.items[0].results["hash"].output {
-        Some(apollo_domain::ModelOutput::Classification(c)) => {
-            c.predictions.iter().map(|p| p.name.clone()).collect()
-        }
+        Some(apollo_domain::ModelOutput::Classification(c)) => c.clone(),
         other => panic!("no classification: {other:?} in {task:?}"),
     }
 }
@@ -2246,6 +2258,40 @@ async fn a_restart_with_the_same_config_hits_the_cache() {
     let input = upload(&engine, &image);
     assert_eq!(classify_hash(&engine, &storage, input).await, ["known"]);
     assert_eq!(cache_hits(&engine), 1);
+}
+
+#[tokio::test]
+async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("{}emit_hashes = true\n", pdq_config(dir.path(), 1));
+    let config = config_in(&dir, &toml);
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let image = ppm(7);
+    let (hash, quality) =
+        apollo_inference::pdq_hash(&apollo_media::decode_image(&image, None).unwrap());
+    let want = [apollo_domain::PerceptualHash {
+        hash: hash.to_string(),
+        quality,
+        at: 0.0,
+    }];
+
+    let fresh = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
+    assert_eq!(cache_hits(&engine), 0);
+    assert_eq!(fresh.hashes, want);
+    let cached = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert_eq!(cached, fresh);
+
+    // Without `emit_hashes`, another key and no hashes.
+    engine
+        .reload(config_in(&dir, &pdq_config(dir.path(), 1)), None)
+        .await
+        .unwrap();
+    let plain = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert!(plain.hashes.is_empty());
+    assert_eq!(plain.predictions, fresh.predictions);
 }
 
 #[tokio::test]

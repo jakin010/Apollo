@@ -66,9 +66,7 @@ impl ImageClassifier for VitClassifier {
                 .zip(row)
                 .map(|(label, score)| label.predict(score))
                 .collect::<Vec<_>>();
-            out.push(Classification {
-                predictions: select_top(preds),
-            });
+            out.push(Classification::new(select_top(preds)));
         }
         Ok(out)
     }

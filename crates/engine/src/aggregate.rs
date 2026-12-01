@@ -1,7 +1,10 @@
 //! Result and lifecycle-state assembly.
 
 use apollo_config::Aggregation;
-use apollo_domain::{Classification, ItemState, Sample, Scan, Segment, Task, TaskError, TaskState};
+use apollo_domain::{
+    Classification, ItemState, PerceptualHash, Sample, Scan, Segment, Task, TaskError, TaskState,
+};
+use apollo_inference::PdqHash;
 use apollo_media::Confirm;
 
 /// Whether an item has reached a terminal state.
@@ -57,6 +60,8 @@ pub(crate) struct Flagging<'a> {
 /// up via the strategy aggregation (delegates to [`apollo_media::aggregate`]),
 /// and, with `flagging`, find the [`Segment`]s where a trigger label reached its
 /// threshold. `duration` is the media's length, the last segment's outer bound.
+/// The samples' perceptual hashes (`pdq` with `emit_hashes`) go to the
+/// aggregated result, near-repeats left out ([`distinct_hashes`]).
 ///
 /// With a confirmation rule, an unconfirmed sample's trigger-label scores count
 /// as its surroundings in the roll-up and the segments
@@ -94,12 +99,45 @@ pub(crate) fn scan(
         }
         segments = find_segments(&samples, &effective, f.labels, f.threshold, duration);
     }
-    let aggregated = apollo_media::aggregate(&effective, aggregation);
+    let mut aggregated = apollo_media::aggregate(&effective, aggregation);
+    aggregated.hashes = distinct_hashes(&samples);
     Scan {
         aggregated,
         segments,
         samples,
     }
+}
+
+/// A frame hash within this many bits of the last one kept is the same shot:
+/// left out of a scan's hashes.
+const REPEAT_DISTANCE: u32 = 8;
+
+/// The samples' hashes in time order, each with its sample's time, leaving
+/// out one within [`REPEAT_DISTANCE`] of the last hash kept (a still or slowly
+/// moving shot). Samples without a hash (low quality, or another model) are
+/// passed over, so a blank frame between two of the same shot doesn't repeat
+/// it. A hash that does not parse is kept and never compared.
+fn distinct_hashes(samples: &[Sample]) -> Vec<PerceptualHash> {
+    let mut out = Vec::new();
+    let mut last: Option<PdqHash> = None;
+    for sample in samples {
+        for h in &sample.classification.hashes {
+            let parsed = h.hash.parse::<PdqHash>().ok();
+            if let (Some(a), Some(b)) = (parsed, last)
+                && a.distance(&b) <= REPEAT_DISTANCE
+            {
+                continue;
+            }
+            if parsed.is_some() {
+                last = parsed;
+            }
+            out.push(PerceptualHash {
+                at: sample.start,
+                ..h.clone()
+            });
+        }
+    }
+    out
 }
 
 /// Per trigger label, merge time-adjacent samples scoring at or above
@@ -170,12 +208,10 @@ mod tests {
         Sample::frame(
             index,
             timestamp,
-            Classification {
-                predictions: vec![
-                    Prediction::new(0, "sfw", 1.0 - nsfw),
-                    Prediction::new(1, "nsfw", nsfw),
-                ],
-            },
+            Classification::new(vec![
+                Prediction::new(0, "sfw", 1.0 - nsfw),
+                Prediction::new(1, "nsfw", nsfw),
+            ]),
         )
     }
 
@@ -292,6 +328,70 @@ mod tests {
                 .segments
                 .is_empty()
         );
+    }
+
+    /// A frame at `timestamp` whose hash is `base` with its low `flipped`
+    /// bits flipped; `None` is a frame without a hash (low quality).
+    fn hashed(index: u32, timestamp: f64, base: u64, flipped: Option<u32>) -> Sample {
+        let mut c = Classification::default();
+        if let Some(n) = flipped {
+            c.hashes.push(PerceptualHash {
+                hash: PdqHash([base ^ ((1u64 << n) - 1), 1, 2, 3]).to_string(),
+                quality: 90,
+                at: 0.0,
+            });
+        }
+        Sample::frame(index, timestamp, c)
+    }
+
+    #[test]
+    fn a_scan_keeps_each_distinct_hash_once() {
+        const A: u64 = 0x0123_4567_89ab_cdef;
+        let samples = vec![
+            hashed(0, 0.0, A, Some(0)),
+            // Sampled later, in time after the blank frame.
+            hashed(5, 3.0, A, Some(12)),
+            hashed(1, 1.0, A, Some(6)),
+            hashed(2, 2.0, A, None),
+            hashed(3, 4.0, !A, Some(0)),
+            hashed(4, 5.0, A, Some(0)),
+        ];
+        let out = scan(samples, Aggregation::Max, None, 6.0);
+        let kept: Vec<(f64, String)> = out
+            .aggregated
+            .hashes
+            .iter()
+            .map(|h| (h.at, h.hash.clone()))
+            .collect();
+        let hex = |base: u64, n: u32| PdqHash([base ^ ((1u64 << n) - 1), 1, 2, 3]).to_string();
+        assert_eq!(
+            kept,
+            [
+                (0.0, hex(A, 0)),
+                // 6 bits from the first: the same shot. 12 bits from the
+                // first: kept, though only 6 from the frame before, which
+                // was left out.
+                (3.0, hex(A, 12)),
+                (4.0, hex(!A, 0)),
+                // The first shot again, after another one.
+                (5.0, hex(A, 0)),
+            ]
+        );
+        // The samples keep their own hashes.
+        assert_eq!(out.samples[1].classification.hashes.len(), 1);
+        // A blank frame between two copies of a shot: the second is still
+        // compared with the first, and left out.
+        let blank = vec![
+            hashed(0, 0.0, A, Some(0)),
+            hashed(1, 1.0, A, None),
+            hashed(2, 2.0, A, Some(3)),
+        ];
+        let out = scan(blank, Aggregation::Max, None, 3.0);
+        let kept: Vec<f64> = out.aggregated.hashes.iter().map(|h| h.at).collect();
+        assert_eq!(kept, [0.0]);
+        // Without hashes, none.
+        let plain = scan(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
+        assert!(plain.aggregated.hashes.is_empty());
     }
 
     #[test]

@@ -533,14 +533,14 @@ impl TextClassifier for TextModel {
         }
         Ok(combine(&per_window, texts.len(), self.labels.len())
             .into_iter()
-            .map(|s| Classification {
-                predictions: select_top(
+            .map(|s| {
+                Classification::new(select_top(
                     self.labels
                         .iter()
                         .zip(s)
                         .map(|(l, score)| l.predict(score))
                         .collect(),
-                ),
+                ))
             })
             .collect())
     }
