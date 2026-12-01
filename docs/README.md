@@ -136,3 +136,15 @@ The server exits at startup if **no models are configured** — there would be n
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |
 | [database.md](./database.md) | Persistence: backends, schema, migrations, retention, and the result cache. |
+
+### Working on the code
+
+| Document | Covers |
+|----------|--------|
+| [develop/cleaning-target.md](./develop/cleaning-target.md) | Removing unused build artifacts from `target/` without losing the build cache. |
+| [workflow/project-context.md](./workflow/project-context.md) | Structure, conventions and commands, for planning features. |
+| [workflow/feature-workflow.md](./workflow/feature-workflow.md) | Planning a feature: spec, checkpoints, review. |
+| [workflow/agent-workflow.md](./workflow/agent-workflow.md) | Building a feature ticket by ticket, alone or with subagents. |
+
+The house rules for code and for agents are in [CLAUDE.md](../CLAUDE.md); the
+checks are `bin/check` (`bin/check --help`).
