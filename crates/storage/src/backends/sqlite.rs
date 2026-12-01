@@ -277,7 +277,7 @@ impl SqliteStorage {
         };
 
         let irows = sqlx::query(
-            "SELECT idx, input_json, models_json, pipeline, state, error, retries
+            "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash
              FROM items WHERE task_id = ? ORDER BY idx",
         )
         .bind(id)
@@ -293,6 +293,7 @@ impl SqliteStorage {
             let istate = ir.try_get::<String, _>("state")?.parse::<ItemState>()?;
             let ierror: Option<String> = ir.try_get("error")?;
             let iretries: i64 = ir.try_get("retries")?;
+            let icontent_hash: Option<String> = ir.try_get("content_hash")?;
 
             let input = serde_json::from_str(&input_json)?;
             let models: Vec<String> = serde_json::from_str(&models_json)?;
@@ -337,6 +338,7 @@ impl SqliteStorage {
                 results,
                 error: crate::error_from_stored(ierror),
                 retries: iretries as u32,
+                content_hash: icontent_hash,
             });
         }
 
@@ -429,6 +431,7 @@ impl Storage for SqliteStorage {
             ("webhook_target", "TEXT"),
             ("webhook_claim", "TEXT"),
             ("webhook_claim_until", "INTEGER"),
+            ("content_hash", "TEXT"),
         ] {
             add_column_if_missing(&mut tx, "items", column, decl).await?;
         }
@@ -1177,6 +1180,27 @@ impl Storage for SqliteStorage {
         Ok(true)
     }
 
+    async fn set_item_content_hash(
+        &self,
+        task_id: &str,
+        item: usize,
+        content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let res = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE items SET content_hash = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
+        )))
+        .bind(content_hash)
+        .bind(task_id)
+        .bind(item as i64)
+        .bind(fence.token())
+        .bind(task_id)
+        .bind(fence.token())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
         let res =
             sqlx::query("DELETE FROM tasks WHERE state IN ('completed', 'failed', 'cancelled') AND updated_at < ?")
@@ -1616,6 +1640,7 @@ mod tests {
             results: BTreeMap::new(),
             error: None,
             retries: 0,
+            content_hash: None,
         };
         Task::new("task-1", vec![item], None)
     }

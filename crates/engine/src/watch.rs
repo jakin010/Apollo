@@ -379,6 +379,22 @@ impl Storage for Notifying {
         }
         Ok(written)
     }
+    async fn set_item_content_hash(
+        &self,
+        task_id: &str,
+        item: usize,
+        content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let written = self
+            .inner
+            .set_item_content_hash(task_id, item, content_hash, fence)
+            .await?;
+        if written {
+            self.changed(task_id);
+        }
+        Ok(written)
+    }
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await

@@ -94,11 +94,11 @@ async fn a_second_runner_overwrites_a_finished_result() {
         // Meanwhile another task's result for this input is cached, and B
         // runs its own copy of the task, as a takeover does: it finishes it
         // from the cache.
-        let content = sha256_hex(b"the image");
+        let content = blake3_hex(b"the image");
         let key = b.engine.cache_key("nsfw").unwrap();
         fleet
             .store
-            .url_cache_store(&sha256_hex(url.as_bytes()), "nsfw", &key, &content)
+            .url_cache_store(&blake3_hex(url.as_bytes()), "nsfw", &key, &content)
             .await
             .unwrap();
         fleet

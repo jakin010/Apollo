@@ -56,6 +56,7 @@ fn sample_task(id: &str) -> Task {
             results: BTreeMap::new(),
             error: None,
             retries: 0,
+            content_hash: None,
         }],
         Some(format!("owner-of-{id}")),
     )
@@ -236,6 +237,22 @@ async fn exercise(store: &dyn Storage) {
     assert_eq!(
         store.get_task("t1").await.unwrap().unwrap().items[0].retries,
         2
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].content_hash,
+        None
+    );
+    assert!(
+        store
+            .set_item_content_hash("t1", 0, "ab12", Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0]
+            .content_hash
+            .as_deref(),
+        Some("ab12")
     );
 
     // --- counts by state (t1 processing, anon + anon2 queued)
@@ -732,6 +749,14 @@ async fn exercise_leases(store: &dyn Storage) {
         );
         assert_eq!(
             store.set_item_retries("L1", 0, 1, fence).await.unwrap(),
+            ours,
+            "{fence:?}"
+        );
+        assert_eq!(
+            store
+                .set_item_content_hash("L1", 0, "cd34", fence)
+                .await
+                .unwrap(),
             ours,
             "{fence:?}"
         );

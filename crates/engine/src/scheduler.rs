@@ -168,7 +168,7 @@ impl<T> Drop for Background<T> {
 /// The result of fetching an item's input once.
 struct FetchedInput {
     fetched: Fetched,
-    /// SHA-256 of the content, when the result cache is enabled.
+    /// BLAKE3 of the content (lowercase hex), when it could be hashed.
     content_hash: Option<String>,
     /// Whether the content came from the `fallback` URL rather than `main`.
     used_fallback: bool,
@@ -306,17 +306,32 @@ impl Engine {
             }
         };
 
+        // Reported with the task; its webhooks carry it from the next event on.
+        if let Some(ch) = &content_hash {
+            item.content_hash = Some(ch.clone());
+            if let Err(e) = self
+                .inner
+                .storage
+                .set_item_content_hash(&task_id, idx, ch, self.fence())
+                .await
+            {
+                tracing::warn!(task = %task_id, item = idx, error = %e, "store content hash");
+            }
+        }
+        // The cache is keyed by the content hash only when it is enabled.
+        let content_hash = content_hash.filter(|_| self.cache_enabled());
+
         let fresh_after = self.cache_fresh_after();
         // The url->content hint is keyed by `main`, so only record it when the
         // bytes actually came from `main` (not from the fallback).
-        let url_hash = if used_fallback {
+        let url_hash = if used_fallback || content_hash.is_none() {
             None
         } else {
             // Not for a local file: another host's file at that path, or the
             // same path rewritten, is other bytes.
             item_url(&item.input)
                 .filter(|u| !apollo_media::fetch::is_local_source(&u.main))
-                .map(|u| sha256_hex(u.main.as_bytes()))
+                .map(|u| blake3_hex(u.main.as_bytes()))
         };
 
         // Pipeline items run as an ordered, gated sequence with strict failure
@@ -923,8 +938,10 @@ impl Engine {
             return false;
         }
         let fresh_after = self.cache_fresh_after();
-        let url_hash = sha256_hex(url.main.as_bytes());
+        let url_hash = blake3_hex(url.main.as_bytes());
         let mut resolved: Vec<(String, ModelOutput)> = Vec::new();
+        // The content the results came from, when they all came from the same.
+        let mut content: Option<Option<String>> = None;
         for label in &item.models {
             if model_done(item, label) {
                 continue;
@@ -954,6 +971,18 @@ impl Engine {
                 }
                 _ => return false,
             }
+            content = match content {
+                None => Some(Some(content_hash)),
+                Some(Some(seen)) if seen == content_hash => Some(Some(seen)),
+                Some(_) => Some(None),
+            };
+        }
+        if let Some(Some(ch)) = content {
+            let _ = self
+                .inner
+                .storage
+                .set_item_content_hash(task_id, idx, &ch, self.fence())
+                .await;
         }
         for (label, output) in resolved {
             self.inner
@@ -1410,11 +1439,10 @@ impl Engine {
                 path.display()
             ))));
         }
-        let want_hash = self.cache_enabled();
         let (media, video) = match input {
             Input::Image(url) => (self.fetch_url(url).await?, false),
             Input::Video(url) => (self.fetch_url(url).await?, true),
-            Input::Text(text) => return self.text_input(text.as_str().into(), want_hash),
+            Input::Text(text) => return self.text_input(text.as_str().into()),
             Input::Bytes {
                 path,
                 kind: MediaKind::Text,
@@ -1423,7 +1451,7 @@ impl Engine {
                 let text = String::from_utf8(bytes).map_err(|_| {
                     EngineError::Media(MediaError::Decode("the uploaded text is not UTF-8".into()))
                 })?;
-                return self.text_input(text.into(), want_hash);
+                return self.text_input(text.into());
             }
             Input::Bytes { path, kind } => (
                 LocalMedia::adopt(path.clone()),
@@ -1445,9 +1473,9 @@ impl Engine {
         };
         let used_fallback = media.used_fallback();
         let (fetched, content_hash) = if video {
-            self.video_from_media(media, want_hash).await?
+            self.video_from_media(media).await?
         } else {
-            self.image_from_media(media, want_hash).await?
+            self.image_from_media(media).await?
         };
         Ok(FetchedInput {
             fetched,
@@ -1456,9 +1484,8 @@ impl Engine {
         })
     }
 
-    /// A text input, checked against `[limits].max_text` and hashed for the
-    /// cache when `want_hash` is set.
-    fn text_input(&self, text: Arc<str>, want_hash: bool) -> Result<FetchedInput, EngineError> {
+    /// A text input, checked against `[limits].max_text` and hashed.
+    fn text_input(&self, text: Arc<str>) -> Result<FetchedInput, EngineError> {
         if let Some(max) = self.config().limits.max_text_bytes()
             && text.len() as u64 > max
         {
@@ -1467,7 +1494,7 @@ impl Engine {
                 text.len()
             ))));
         }
-        let content_hash = want_hash.then(|| sha256_hex(text.as_bytes()));
+        let content_hash = Some(blake3_hex(text.as_bytes()));
         Ok(FetchedInput {
             fetched: Fetched::Text(text),
             content_hash,
@@ -1488,19 +1515,13 @@ impl Engine {
         Ok(media)
     }
 
-    /// Decode `media` as an image, hashing the raw bytes for the cache key when
-    /// `want_hash` is set.
+    /// Decode `media` as an image, hashing its raw bytes.
     async fn image_from_media(
         &self,
         media: LocalMedia,
-        want_hash: bool,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         let bytes = media.read_bytes()?;
-        let hash = if want_hash {
-            Some(sha256_hex(&bytes))
-        } else {
-            None
-        };
+        let hash = Some(blake3_hex(&bytes));
         let max_pixels = self.live().max_pixels;
         let img =
             tokio::task::spawn_blocking(move || apollo_media::decode_image(&bytes, max_pixels))
@@ -1509,12 +1530,11 @@ impl Engine {
         Ok((Fetched::Image(StillImage::new(img)), hash))
     }
 
-    /// Probe `media` as a video, hashing the file for the cache key when
-    /// `want_hash` is set. A hash failure degrades to "no caching", never an error.
+    /// Probe `media` as a video, hashing the file. A hash failure leaves the
+    /// item without a content hash (and uncached), never an error.
     async fn video_from_media(
         &self,
         media: LocalMedia,
-        want_hash: bool,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         // Read the keyframe positions, which plan the frame extraction runs,
         // while the video is probed. Dropped (stopping it) if the video is refused.
@@ -1541,14 +1561,12 @@ impl Engine {
                 ))));
             }
         }
-        let hash = if want_hash {
+        let hash = {
             let p = media.path().to_path_buf();
-            tokio::task::spawn_blocking(move || sha256_file(&p))
+            tokio::task::spawn_blocking(move || blake3_file(&p))
                 .await
                 .ok()
                 .and_then(|r| r.ok())
-        } else {
-            None
         };
         let keyframes = (&mut keyframes.0).await.ok().and_then(Result::ok);
         let share = Arc::new(
@@ -2125,7 +2143,6 @@ fn item_url(input: &Input) -> Option<&Url> {
     }
 }
 
-/// Hex-encoded SHA-256 of a byte slice.
 /// The seed that places a scan's `random` uniform frames: from its task and
 /// item, so a retry, a resume and every model scanning the input plan the
 /// same frames (and share them), while an uploader cannot know them before the
@@ -2154,9 +2171,9 @@ fn text_input_hash(text: &TextOutput, fetched: &Fetched) -> String {
                 key.extend(format!("{} {} {:?}\n", part.start, part.end, part.text).bytes());
             }
             key.extend(format!("blank {:?}\n", text.blank).bytes());
-            sha256_hex(&key)
+            blake3_hex(&key)
         }
-        _ => sha256_hex(text.text.as_bytes()),
+        _ => blake3_hex(text.text.as_bytes()),
     }
 }
 
@@ -2169,40 +2186,17 @@ fn has_text(text: &TextOutput, fetched: &Fetched) -> bool {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    hex_encode(&digest)
+/// Lowercase-hex BLAKE3 of a byte slice.
+fn blake3_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
-/// Hex-encoded SHA-256 of a file, read in chunks so large videos are not loaded
+/// Lowercase-hex BLAKE3 of a file, streamed so large videos are not loaded
 /// into memory at once. Blocking I/O — call from `spawn_blocking`.
-fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    Ok(hex_encode(&digest))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+fn blake3_file(path: &std::path::Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// How a frame scan treats triggers: the model's trigger labels and threshold
@@ -2326,7 +2320,7 @@ mod tests {
         // An image's text keys like the same text sent directly.
         assert_eq!(
             text_input_hash(&TextOutput::still("hello"), &still),
-            sha256_hex(b"hello")
+            blake3_hex(b"hello")
         );
         // A video's parts key with their times and the video's length.
         let parts = TextOutput::from_frames([(1.0, "hello"), (2.0, "hello"), (5.0, "bye")]);
@@ -2346,7 +2340,7 @@ mod tests {
             }
         };
         let a = text_input_hash(&parts, &video(10.0));
-        assert_ne!(a, sha256_hex(parts.text.as_bytes()));
+        assert_ne!(a, blake3_hex(parts.text.as_bytes()));
         assert_ne!(a, text_input_hash(&parts, &video(20.0)));
         let moved = TextOutput::from_frames([(1.0, "hello"), (3.0, "hello"), (5.0, "bye")]);
         assert_ne!(a, text_input_hash(&moved, &video(10.0)));

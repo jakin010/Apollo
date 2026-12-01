@@ -344,6 +344,10 @@ pub struct Item {
     /// compared against `[app].max_retries`).
     #[serde(default)]
     pub retries: u32,
+    /// Lowercase-hex BLAKE3 of the input the item's results came from (the
+    /// fetched or uploaded bytes, or the text), once it is known.
+    #[serde(default)]
+    pub content_hash: Option<String>,
 }
 
 impl Item {
@@ -357,6 +361,7 @@ impl Item {
             results: BTreeMap::new(),
             error: None,
             retries: 0,
+            content_hash: None,
         }
     }
 }
