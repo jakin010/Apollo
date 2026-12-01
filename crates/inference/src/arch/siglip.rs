@@ -91,10 +91,7 @@ pub(crate) struct SiglipClassifier {
 /// come from the model's `[models.<label>]` config (a `labels` list or a
 /// `taxonomy_file`), not from the weights.
 pub(crate) fn load(
-    hub: &Hub,
-    cfg: &ModelConfig,
-    files: &crate::ModelFiles,
-    device: &Device,
+    hub: &Hub, cfg: &ModelConfig, files: &crate::ModelFiles, device: &Device,
 ) -> Result<SiglipClassifier, InferenceError> {
     let config_bytes = std::fs::read(hub.file("config.json")?)?;
     let config: siglip::Config = serde_json::from_slice(&config_bytes)
@@ -271,10 +268,7 @@ fn calibrated(p: f32) -> f32 {
 /// Flat mode: every label scoring at/above `threshold`, highest first, capped by
 /// `max_results`. `label` is the label's index in the configured list.
 fn flat_classification(
-    row: &[f32],
-    labels: &[Label],
-    threshold: f32,
-    max_results: Option<usize>,
+    row: &[f32], labels: &[Label], threshold: f32, max_results: Option<usize>,
 ) -> Classification {
     let mut preds = labels
         .iter()
@@ -300,10 +294,7 @@ fn flat_classification(
 /// child id). The per-parent grouping is left to the caller, who can
 /// reconstruct it from the taxonomy.
 fn taxonomy_classification(
-    row: &[f32],
-    threshold: f32,
-    max_results: Option<usize>,
-    children: &[TaxonChild],
+    row: &[f32], threshold: f32, max_results: Option<usize>, children: &[TaxonChild],
 ) -> Classification {
     let mut predictions = children
         .iter()
@@ -366,9 +357,7 @@ fn load_tokenizer(path: &Path, max_len: usize) -> Result<Tokenizer, InferenceErr
 
 /// Tokenize prompts into a `(num_prompts, seq_len)` U32 tensor.
 fn tokenize(
-    tokenizer: &Tokenizer,
-    prompts: &[String],
-    device: &Device,
+    tokenizer: &Tokenizer, prompts: &[String], device: &Device,
 ) -> Result<Tensor, InferenceError> {
     let encodings = tokenizer
         .encode_batch(prompts.to_vec(), true)
@@ -385,10 +374,7 @@ fn tokenize(
 /// L2-normalized text embeddings for `prompts`, shape `(num_prompts, dim)`,
 /// encoded [`PROMPT_CHUNK`] prompts at a time.
 fn encode_prompts(
-    model: &siglip::Model,
-    tokenizer: &Tokenizer,
-    prompts: &[String],
-    device: &Device,
+    model: &siglip::Model, tokenizer: &Tokenizer, prompts: &[String], device: &Device,
 ) -> Result<Tensor, InferenceError> {
     if prompts.is_empty() {
         return Err(InferenceError::Config(

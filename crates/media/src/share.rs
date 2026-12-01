@@ -200,9 +200,7 @@ impl VideoShare {
     }
 
     async fn probe_once<T: Clone, F, Fut>(
-        &self,
-        cell: &OnceCell<T>,
-        run: F,
+        &self, cell: &OnceCell<T>, run: F,
     ) -> Result<T, MediaError>
     where
         F: FnOnce() -> Fut,
@@ -227,9 +225,7 @@ impl VideoShare {
     /// The requested frames as `size` x `size` RGB images, in request order,
     /// decoding only those nobody has decoded (or is decoding) already.
     pub async fn frames(
-        &self,
-        requests: &[FrameRequest],
-        size: u32,
+        &self, requests: &[FrameRequest], size: u32,
     ) -> Result<Vec<Arc<DecodedImage>>, MediaError> {
         self.frames_sized(requests, size, size).await
     }
@@ -237,10 +233,7 @@ impl VideoShare {
     /// [`Self::frames`] at `width` x `height` (pass a size with the video's
     /// shape to keep it).
     pub async fn frames_sized(
-        &self,
-        requests: &[FrameRequest],
-        width: u32,
-        height: u32,
+        &self, requests: &[FrameRequest], width: u32, height: u32,
     ) -> Result<Vec<Arc<DecodedImage>>, MediaError> {
         let size = (width, height);
         let mut out: Vec<Option<Arc<DecodedImage>>> = vec![None; requests.len()];
@@ -293,9 +286,7 @@ impl VideoShare {
     /// Decode the frames whose locks are in `slots` in one extraction, store
     /// them in their slots (and `out`), and keep them for later askers.
     async fn decode_into(
-        &self,
-        requests: &[FrameRequest],
-        size: (u32, u32),
+        &self, requests: &[FrameRequest], size: (u32, u32),
         slots: &mut Vec<(usize, OwnedMutexGuard<Option<Arc<DecodedImage>>>)>,
         out: &mut [Option<Arc<DecodedImage>>],
     ) -> Result<(), MediaError> {
@@ -455,10 +446,7 @@ mod planner_tests {
     use apollo_config::SamplingStep;
 
     fn step(
-        n: u32,
-        method: SamplingKind,
-        count: Option<u32>,
-        threshold: Option<f64>,
+        n: u32, method: SamplingKind, count: Option<u32>, threshold: Option<f64>,
     ) -> SamplingStep {
         SamplingStep {
             step: n,

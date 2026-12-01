@@ -43,9 +43,7 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn new(
-        config: Arc<Config>,
-        registry: Registry,
-        webhook: Option<Arc<dyn WebhookSink>>,
+        config: Arc<Config>, registry: Registry, webhook: Option<Arc<dyn WebhookSink>>,
         generation: u64,
     ) -> Self {
         let limits = &config.limits;
@@ -94,9 +92,7 @@ impl Engine {
     /// invalid one is rejected and the running config stays. Reloads are
     /// serialized.
     pub async fn reload(
-        &self,
-        config: Config,
-        webhook: Option<Arc<dyn WebhookSink>>,
+        &self, config: Config, webhook: Option<Arc<dyn WebhookSink>>,
     ) -> Result<ReloadReport, EngineError> {
         config
             .validate()
@@ -271,10 +267,7 @@ mod tests {
         assert_eq!(
             changed,
             [
-                "health.enabled",
-                "health.endpoint",
-                "health.port",
-                "health.allow",
+                "health.enabled", "health.endpoint", "health.port", "health.allow",
                 "health.agent_port"
             ]
         );

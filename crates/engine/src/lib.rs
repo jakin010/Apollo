@@ -239,9 +239,7 @@ impl Engine {
     /// of model weights is lazy — workers load on first use, not here. Its node
     /// id is new each time (see [`Engine::with_node`]).
     pub fn new(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
     ) -> Engine {
         Self::with_node(config, storage, webhook, uuid::Uuid::new_v4().to_string())
     }
@@ -250,9 +248,7 @@ impl Engine {
     /// (uploads, local files) stay with among instances sharing a database,
     /// the same across restarts. Its lifecycle is serving already.
     pub fn with_node(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String,
     ) -> Engine {
         let lifecycle = Lifecycle::new();
@@ -264,23 +260,16 @@ impl Engine {
     /// drains, the engine takes no tasks or webhook deliveries over from
     /// other instances; once it stops, watches and waits end.
     pub fn with_lifecycle(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
-        node: String,
-        lifecycle: Lifecycle,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
+        node: String, lifecycle: Lifecycle,
     ) -> Engine {
         Self::build(config, storage, webhook, node, lifecycle, None)
     }
 
     /// [`Engine::with_lifecycle`], with a `load_hook` for its workers.
     pub(crate) fn build(
-        config: Arc<Config>,
-        storage: Arc<dyn Storage>,
-        webhook: Option<Arc<dyn WebhookSink>>,
-        node: String,
-        lifecycle: Lifecycle,
-        load_hook: Option<LoadHook>,
+        config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
+        node: String, lifecycle: Lifecycle, load_hook: Option<LoadHook>,
     ) -> Engine {
         let (_probe, kind) = apollo_inference::select_device(config.app.device);
         tracing::info!(device = %kind, "selected compute device");
@@ -396,8 +385,7 @@ impl Engine {
     /// so none of its writes is dropped or overtaken by a later one. Lease
     /// renewals have a limit of their own, from `[database].lease_secs`.
     async fn within<T>(
-        &self,
-        work: impl Future<Output = Result<T, EngineError>>,
+        &self, work: impl Future<Output = Result<T, EngineError>>,
     ) -> Result<T, EngineError> {
         match self.config().database.timeout {
             0 => work.await,
@@ -489,9 +477,7 @@ impl Engine {
     /// caller then owns an `Input::Bytes` file it staged, as it does when
     /// `submit` fails.
     pub async fn submit(
-        &self,
-        submission: Submission,
-        owner: Option<String>,
+        &self, submission: Submission, owner: Option<String>,
     ) -> Result<Submitted, EngineError> {
         let result = self.submit_once(submission, owner).await;
         self.record_submission(result.as_ref().map(|s| s.existing));
@@ -518,9 +504,7 @@ impl Engine {
     }
 
     async fn submit_once(
-        &self,
-        submission: Submission,
-        owner: Option<String>,
+        &self, submission: Submission, owner: Option<String>,
     ) -> Result<Submitted, EngineError> {
         let (serialized, earlier) = self
             .within(async {
@@ -657,9 +641,7 @@ impl Engine {
     /// of being checked as a new submission (and maybe refused as overloaded
     /// by the first one's reservation).
     pub async fn find_request_settled(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, EngineError> {
         let lock = self.request_lock(owner, request_id);
         self.within(async {
@@ -694,9 +676,7 @@ impl Engine {
 
     /// The task `owner` submitted with `request_id`, if any.
     pub async fn find_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, EngineError> {
         self.within(async {
             Ok(self
@@ -746,9 +726,7 @@ impl Engine {
     /// (a pipeline step with an `input` classifies text an earlier step read,
     /// so its models are only checked to be enabled).
     fn resolve(
-        &self,
-        input: &Input,
-        run: &Run,
+        &self, input: &Input, run: &Run,
     ) -> Result<(Vec<String>, Option<String>), EngineError> {
         let live = self.live();
         let (models, pipeline) = match run {
@@ -946,9 +924,7 @@ fn request_task_id(owner: Option<&str>, request_id: &str) -> String {
 /// Refuse an item when one of its `models` already has its own `max_pending`
 /// items admitted.
 fn check_models(
-    live: &Live,
-    admitted: &HashMap<String, usize>,
-    models: &[String],
+    live: &Live, admitted: &HashMap<String, usize>, models: &[String],
 ) -> Result<(), EngineError> {
     for label in models {
         let limit = live

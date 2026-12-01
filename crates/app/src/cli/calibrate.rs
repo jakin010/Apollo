@@ -259,10 +259,7 @@ impl Drop for Scratch {
 /// The config the calibration engine runs: only `model`, nothing that stops
 /// a scan or hides a score early, and a database in `scratch`.
 fn calibration_config(
-    config: &Config,
-    model: &str,
-    scratch: &Path,
-    roots: Vec<String>,
+    config: &Config, model: &str, scratch: &Path, roots: Vec<String>,
 ) -> anyhow::Result<Config> {
     let mut cfg = config.clone();
     let mut m = cfg
@@ -337,9 +334,7 @@ fn without_thresholds(path: &Path) -> anyhow::Result<String> {
 type Scores = Result<BTreeMap<u32, f32>, String>;
 
 async fn score_all(
-    engine: &Engine,
-    model: &str,
-    examples: &[Example],
+    engine: &Engine, model: &str, examples: &[Example],
 ) -> anyhow::Result<Vec<Scores>> {
     let mut ids = Vec::with_capacity(examples.len());
     for ex in examples {
@@ -720,10 +715,7 @@ async fn calibrate(args: CalibrateArgs) -> anyhow::Result<()> {
 
 /// Write the recommended thresholds; returns what changed.
 fn write_thresholds(
-    config_path: &Path,
-    model: &str,
-    cfg: &apollo_config::ModelConfig,
-    labels: &[LabelReport],
+    config_path: &Path, model: &str, cfg: &apollo_config::ModelConfig, labels: &[LabelReport],
 ) -> anyhow::Result<Vec<String>> {
     let mut written = Vec::new();
 

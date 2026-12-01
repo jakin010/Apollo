@@ -52,8 +52,7 @@ fn require_blocklist_writer<T>(request: &Request<T>) -> Result<String, Status> {
 #[tonic::async_trait]
 impl Blocklist for BlocklistService {
     async fn create_list(
-        &self,
-        request: Request<CreateListRequest>,
+        &self, request: Request<CreateListRequest>,
     ) -> Result<Response<BlocklistInfo>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let list =
@@ -67,8 +66,7 @@ impl Blocklist for BlocklistService {
     }
 
     async fn add_hashes(
-        &self,
-        request: Request<AddHashesRequest>,
+        &self, request: Request<AddHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
@@ -84,8 +82,7 @@ impl Blocklist for BlocklistService {
     }
 
     async fn remove_hashes(
-        &self,
-        request: Request<RemoveHashesRequest>,
+        &self, request: Request<RemoveHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
@@ -101,8 +98,7 @@ impl Blocklist for BlocklistService {
     }
 
     async fn list_hashes(
-        &self,
-        request: Request<ListHashesRequest>,
+        &self, request: Request<ListHashesRequest>,
     ) -> Result<Response<ListHashesResponse>, Status> {
         require_blocklist_writer(&request)?;
         let req = request.into_inner();
@@ -116,15 +112,12 @@ impl Blocklist for BlocklistService {
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::hash_page_to_proto(
-            entries,
-            limit,
-            header.version,
+            entries, limit, header.version,
         )))
     }
 
     async fn get_version(
-        &self,
-        request: Request<GetVersionRequest>,
+        &self, request: Request<GetVersionRequest>,
     ) -> Result<Response<BlocklistInfo>, Status> {
         require_blocklist_writer(&request)?;
         let list =
@@ -141,8 +134,7 @@ impl Blocklist for BlocklistService {
 /// Wrap an [`Engine`] as the `Blocklist` tonic service with the PASETO auth
 /// interceptor applied, ready to `add_service` to a `Server`.
 pub fn blocklist_service(
-    engine: Engine,
-    auth: AuthInterceptor,
+    engine: Engine, auth: AuthInterceptor,
 ) -> InterceptedService<BlocklistServer<BlocklistService>, AuthInterceptor> {
     BlocklistServer::with_interceptor(BlocklistService::new(engine), auth)
 }
@@ -226,10 +218,7 @@ mod tests {
 
     /// The code every RPC answers a caller (`subject`, `admin`, `writer`) with.
     async fn codes(
-        svc: &BlocklistService,
-        subject: Option<&str>,
-        admin: bool,
-        writer: bool,
+        svc: &BlocklistService, subject: Option<&str>, admin: bool, writer: bool,
     ) -> [Code; 5] {
         let caller = |msg| as_caller(msg, subject, admin, writer);
         [

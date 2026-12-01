@@ -29,9 +29,7 @@ impl Normalization {
 /// Resize each image to `size`×`size`, convert to CHW f32 in [0,1], normalize, and
 /// stack into a batch tensor `(B, 3, size, size)`.
 pub(crate) fn preprocess(
-    images: &[&DecodedImage],
-    norm: &Normalization,
-    device: &Device,
+    images: &[&DecodedImage], norm: &Normalization, device: &Device,
 ) -> Result<Tensor, InferenceError> {
     let mean = Tensor::from_vec(norm.mean.to_vec(), (3, 1, 1), device)?;
     let std = Tensor::from_vec(norm.std.to_vec(), (3, 1, 1), device)?;

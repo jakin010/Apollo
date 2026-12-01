@@ -17,11 +17,7 @@ async fn one_request_id_through_two_instances_makes_two_tasks() {
         /// key, whether both got the same task, and whether exactly one was
         /// flagged as existing.
         async fn twice(
-            fleet: &Fleet,
-            a: &Instance,
-            b: &Instance,
-            owner: Option<&str>,
-            request_id: &str,
+            fleet: &Fleet, a: &Instance, b: &Instance, owner: Option<&str>, request_id: &str,
         ) -> (usize, bool, bool) {
             let keyed = || Submission {
                 request_id: Some(request_id.to_string()),
@@ -113,8 +109,7 @@ async fn a_starting_instance_deletes_an_upload_in_progress() {
 /// A dead instance A with an upload task `t` and a plain one `c` (an http
 /// input, unpinned), both waiting for A's only slot when A crashed; B running.
 async fn dead_with_an_upload(
-    fleet: &Fleet,
-    origin: &Origin,
+    fleet: &Fleet, origin: &Origin,
 ) -> (Instance, String, String, Option<tempfile::TempDir>) {
     let toml = format!("{SHORT_LEASE}{NSFW}");
     let b = fleet.start("b", &toml).await;

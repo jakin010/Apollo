@@ -65,12 +65,8 @@ struct Accept {
 
 impl Accept {
     fn new(
-        owner: Option<String>,
-        run: Run,
-        metadata: BTreeMap<String, String>,
-        request_id: String,
-        wait_seconds: u32,
-        view: i32,
+        owner: Option<String>, run: Run, metadata: BTreeMap<String, String>, request_id: String,
+        wait_seconds: u32, view: i32,
     ) -> Result<Self, Status> {
         let invalid = Status::invalid_argument;
         convert::check_metadata(&metadata).map_err(invalid)?;
@@ -94,12 +90,7 @@ impl Inference for InferenceService {
         let source = convert::input_from_proto(req.input).map_err(invalid)?;
         let run = convert::classify_run(req.run).map_err(invalid)?;
         let accept = Accept::new(
-            owner,
-            run,
-            req.metadata,
-            req.request_id,
-            req.wait_seconds,
-            req.view,
+            owner, run, req.metadata, req.request_id, req.wait_seconds, req.view,
         )?;
 
         let (input, staged) = match source {
@@ -148,8 +139,7 @@ impl Inference for InferenceService {
     }
 
     async fn classify_stream(
-        &self,
-        request: Request<tonic::Streaming<ClassifyChunk>>,
+        &self, request: Request<tonic::Streaming<ClassifyChunk>>,
     ) -> Result<Response<Task>, Status> {
         let owner = caller(&request).map(|c| c.subject);
         let mut stream = request.into_inner();
@@ -171,12 +161,7 @@ impl Inference for InferenceService {
         let kind = convert::media_kind_from_proto(init.kind).map_err(invalid)?;
         let run = convert::stream_run(init.run).map_err(invalid)?;
         let accept = Accept::new(
-            owner,
-            run,
-            init.metadata,
-            init.request_id,
-            init.wait_seconds,
-            init.view,
+            owner, run, init.metadata, init.request_id, init.wait_seconds, init.view,
         )?;
         // A repeat returns the earlier task without reading the content.
         if let Some(task) = self.existing(&accept).await? {
@@ -257,8 +242,7 @@ impl Inference for InferenceService {
     type WatchTaskStream = TaskStream;
 
     async fn watch_task(
-        &self,
-        request: Request<WatchTaskRequest>,
+        &self, request: Request<WatchTaskRequest>,
     ) -> Result<Response<TaskStream>, Status> {
         let caller = caller(&request);
         let req = request.into_inner();
@@ -279,8 +263,7 @@ impl Inference for InferenceService {
     }
 
     async fn list_tasks(
-        &self,
-        request: Request<ListTasksRequest>,
+        &self, request: Request<ListTasksRequest>,
     ) -> Result<Response<ListTasksResponse>, Status> {
         // Admins (and an auth-disabled server) see every task; anyone else
         // their own.
@@ -310,8 +293,7 @@ impl Inference for InferenceService {
     }
 
     async fn cancel_task(
-        &self,
-        request: Request<CancelTaskRequest>,
+        &self, request: Request<CancelTaskRequest>,
     ) -> Result<Response<Task>, Status> {
         let caller = caller(&request);
         let id = request.into_inner().task_id;
@@ -324,8 +306,7 @@ impl Inference for InferenceService {
     }
 
     async fn list_models(
-        &self,
-        _request: Request<ListModelsRequest>,
+        &self, _request: Request<ListModelsRequest>,
     ) -> Result<Response<ListModelsResponse>, Status> {
         let catalog = self.engine.catalog().await.map_err(engine_to_status)?;
         Ok(Response::new(convert::catalog_to_proto(catalog)))
@@ -336,9 +317,7 @@ impl InferenceService {
     /// Load task `id` if `caller` may see it. A task that exists but belongs to
     /// someone else yields the same `NOT_FOUND` as a missing one.
     async fn visible_task(
-        &self,
-        id: &str,
-        caller: Option<&Caller>,
+        &self, id: &str, caller: Option<&Caller>,
     ) -> Result<apollo_domain::Task, Status> {
         match self.engine.get_task(id).await.map_err(engine_to_status)? {
             Some(task) if may_access(caller, &task) => Ok(task),
@@ -365,10 +344,7 @@ impl InferenceService {
     /// Submit `input` and answer with its task (waiting if asked). `staged` is
     /// the upload file `input` reads, removed here when no task takes it over.
     async fn accept(
-        &self,
-        input: Input,
-        staged: Option<PathBuf>,
-        accept: Accept,
+        &self, input: Input, staged: Option<PathBuf>, accept: Accept,
     ) -> Result<Task, Status> {
         let submission = Submission {
             input,
@@ -555,8 +531,7 @@ fn too_large(message: String) -> Status {
 /// Wrap an [`Engine`] as a tonic service with the PASETO auth interceptor applied,
 /// ready to `add_service` to a `Server`.
 pub fn inference_service(
-    engine: Engine,
-    auth: AuthInterceptor,
+    engine: Engine, auth: AuthInterceptor,
 ) -> InterceptedService<InferenceServer<InferenceService>, AuthInterceptor> {
     InferenceServer::with_interceptor(InferenceService::new(engine), auth)
 }
@@ -591,10 +566,7 @@ pub enum ServeError {
 /// Serve the `Inference` and `Blocklist` APIs (plus reflection and health) on
 /// `addr` until the engine's lifecycle stops, over TLS when `tls` is given.
 pub async fn serve(
-    engine: Engine,
-    addr: SocketAddr,
-    auth: AuthInterceptor,
-    tls: Option<TlsSettings>,
+    engine: Engine, addr: SocketAddr, auth: AuthInterceptor, tls: Option<TlsSettings>,
 ) -> Result<(), ServeError> {
     serve_with_shutdown(engine, addr, std::future::pending(), auth, tls).await
 }
@@ -602,11 +574,7 @@ pub async fn serve(
 /// [`serve`] until `shutdown` resolves too, which drains and stops the
 /// engine's lifecycle at once (with no drain delay).
 pub async fn serve_with_shutdown<F>(
-    engine: Engine,
-    addr: SocketAddr,
-    shutdown: F,
-    auth: AuthInterceptor,
-    tls: Option<TlsSettings>,
+    engine: Engine, addr: SocketAddr, shutdown: F, auth: AuthInterceptor, tls: Option<TlsSettings>,
 ) -> Result<(), ServeError>
 where
     F: Future<Output = ()>,
@@ -636,10 +604,7 @@ where
 /// With `[app].max_connection_age_secs`, connections are told to finish at
 /// that age too.
 pub async fn serve_on(
-    engine: Engine,
-    listener: tokio::net::TcpListener,
-    health: Health,
-    auth: AuthInterceptor,
+    engine: Engine, listener: tokio::net::TcpListener, health: Health, auth: AuthInterceptor,
     tls: Option<TlsSettings>,
 ) -> Result<(), tonic::transport::Error> {
     let config = engine.config();
@@ -652,12 +617,8 @@ pub async fn serve_on(
 
 /// [`serve_on`], with connections told to finish at `aging`'s age, if any.
 pub(crate) async fn serve_aging(
-    engine: Engine,
-    listener: tokio::net::TcpListener,
-    health: Health,
-    auth: AuthInterceptor,
-    tls: Option<TlsSettings>,
-    aging: Option<Aging>,
+    engine: Engine, listener: tokio::net::TcpListener, health: Health, auth: AuthInterceptor,
+    tls: Option<TlsSettings>, aging: Option<Aging>,
 ) -> Result<(), tonic::transport::Error> {
     let addr = listener
         .local_addr()
@@ -687,10 +648,7 @@ pub(crate) async fn serve_aging(
 
 /// The services, ready to serve on `addr`.
 fn router(
-    engine: Engine,
-    addr: SocketAddr,
-    health: &Health,
-    auth: AuthInterceptor,
+    engine: Engine, addr: SocketAddr, health: &Health, auth: AuthInterceptor,
     tls: Option<&TlsSettings>,
 ) -> Result<tonic::transport::server::Router, tonic::transport::Error> {
     let mut builder = Server::builder();
@@ -826,10 +784,7 @@ pub(crate) mod tests {
     /// `msg` as the authentication interceptor passes it on: from `subject`
     /// (none with authentication disabled), with its admin and blocklist flags.
     pub(crate) fn as_caller_with<T>(
-        msg: T,
-        subject: Option<&str>,
-        admin: bool,
-        blocklist_writer: bool,
+        msg: T, subject: Option<&str>, admin: bool, blocklist_writer: bool,
     ) -> Request<T> {
         let mut req = Request::new(msg);
         if let Some(subject) = subject {
@@ -1668,17 +1623,14 @@ pub(crate) mod tests {
     /// drain timeout of `timeout`; returns its URL, its address and the
     /// serving task.
     pub(crate) async fn serve_stoppable(
-        engine: &Engine,
-        timeout: Duration,
+        engine: &Engine, timeout: Duration,
     ) -> (String, SocketAddr, Served) {
         serve_stoppable_with(engine, timeout, AuthInterceptor::disabled()).await
     }
 
     /// [`serve_stoppable`], authenticating callers with `auth`.
     pub(crate) async fn serve_stoppable_with(
-        engine: &Engine,
-        timeout: Duration,
-        auth: AuthInterceptor,
+        engine: &Engine, timeout: Duration, auth: AuthInterceptor,
     ) -> (String, SocketAddr, Served) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2069,11 +2021,7 @@ pub(crate) mod tests {
         }
 
         async fn send(
-            &mut self,
-            kind: u8,
-            flags: u8,
-            stream: u32,
-            payload: &[u8],
+            &mut self, kind: u8, flags: u8, stream: u32, payload: &[u8],
         ) -> std::io::Result<()> {
             let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
             frame.extend([kind, flags]);

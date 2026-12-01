@@ -101,9 +101,7 @@ pub fn run(args: StartArgs) -> anyhow::Result<()> {
 }
 
 async fn serve(
-    config: Config,
-    config_file: Option<PathBuf>,
-    source: ConfigSource,
+    config: Config, config_file: Option<PathBuf>, source: ConfigSource,
 ) -> anyhow::Result<()> {
     let log_filter = init_tracing(&config.app.log_level);
     let lc = Lifecycle::new();
@@ -673,9 +671,7 @@ fn metrics_allowlist(config: &Config) -> anyhow::Result<Option<Arc<Allowlist>>> 
 /// in `rules` admits. The listener runs until the process exits. Returns its
 /// socket.
 async fn start_metrics(
-    config: &apollo_config::MetricsConfig,
-    engine: Engine,
-    rules: watch::Receiver<Published>,
+    config: &apollo_config::MetricsConfig, engine: Engine, rules: watch::Receiver<Published>,
 ) -> anyhow::Result<Option<Bound>> {
     if !config.enabled {
         return Ok(None);
@@ -760,10 +756,7 @@ fn describe_database(db: &apollo_config::DatabaseConfig) -> String {
 /// logged, not fatal: the server works without it.
 #[cfg(unix)]
 fn start_status_socket(
-    engine: Engine,
-    info: ServerInfo,
-    reloader: Reloader,
-    path: Option<PathBuf>,
+    engine: Engine, info: ServerInfo, reloader: Reloader, path: Option<PathBuf>,
 ) -> Option<crate::status::SocketGuard> {
     let serve =
         |path: &std::path::Path| serve_status(path, engine.clone(), info.clone(), reloader.clone());
@@ -800,10 +793,7 @@ fn start_status_socket(
 /// Serve the status socket on `path`.
 #[cfg(unix)]
 fn serve_status(
-    path: &std::path::Path,
-    engine: Engine,
-    info: ServerInfo,
-    reloader: Reloader,
+    path: &std::path::Path, engine: Engine, info: ServerInfo, reloader: Reloader,
 ) -> std::io::Result<crate::status::SocketGuard> {
     let lc = engine.lifecycle().clone();
     let report = move || {
@@ -820,10 +810,7 @@ fn serve_status(
 
 #[cfg(not(unix))]
 fn start_status_socket(
-    _engine: Engine,
-    _info: ServerInfo,
-    _reloader: Reloader,
-    _path: Option<PathBuf>,
+    _engine: Engine, _info: ServerInfo, _reloader: Reloader, _path: Option<PathBuf>,
 ) -> Option<()> {
     None
 }
@@ -949,9 +936,7 @@ fn load_tls(tls: Option<&TlsConfig>) -> anyhow::Result<Option<apollo_server::Tls
 /// `[auth] enabled = false`; without a configured `public_key` the server uses
 /// (creating it on first start) the local keypair that `apollo token` reads.
 async fn configure_auth(
-    config: &Config,
-    storage: &Arc<dyn apollo_storage::Storage>,
-    node: &str,
+    config: &Config, storage: &Arc<dyn apollo_storage::Storage>, node: &str,
 ) -> anyhow::Result<apollo_server::AuthInterceptor> {
     use super::keys::{KeyChoice, within_db_timeout};
     let auth = &config.auth;

@@ -6,9 +6,7 @@ use crate::share::VideoShare;
 /// Scene cuts above `threshold` as `(absolute timestamp, scene score)`, thinned
 /// so no two kept cuts are closer than `min_gap` seconds.
 pub async fn cuts(
-    share: &VideoShare,
-    threshold: f64,
-    min_gap: f64,
+    share: &VideoShare, threshold: f64, min_gap: f64,
 ) -> Result<Vec<(f64, f32)>, MediaError> {
     Ok(thin(share.scene_cuts(threshold).await?, min_gap))
 }

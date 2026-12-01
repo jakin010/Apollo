@@ -32,10 +32,7 @@ pub const MAX_PLANNED_FRAMES: usize = 100_000;
 /// frames a [`Planner`] gives over all its steps. `refine` steps are left out:
 /// they are planned from the scores ([`refine_plan`]).
 pub async fn plan(
-    share: &VideoShare,
-    steps: &[SamplingStep],
-    budget: Option<usize>,
-    seed: u64,
+    share: &VideoShare, steps: &[SamplingStep], budget: Option<usize>, seed: u64,
 ) -> Result<Vec<FrameRef>, MediaError> {
     let mut planner = Planner::new(share.info(), steps, budget, seed);
     let mut frames = Vec::new();
@@ -102,8 +99,7 @@ impl Planner {
     /// those already planned (possibly none, when they all duplicate earlier
     /// frames). `None` once every step is planned or the budget is spent.
     pub async fn next_step(
-        &mut self,
-        share: &VideoShare,
+        &mut self, share: &VideoShare,
     ) -> Result<Option<Vec<FrameRef>>, MediaError> {
         if self.remaining == 0 || self.next >= self.steps.len() {
             return Ok(None);
@@ -191,12 +187,8 @@ fn within_budget(fresh: Vec<(f64, Option<f32>)>, budget: usize) -> Vec<(f64, Opt
 /// other and are indexed from `next_index` in that order. A pure function of its
 /// inputs, so a resumed scan plans exactly the same frames.
 pub fn refine_plan(
-    info: &VideoInfo,
-    steps: &[SamplingStep],
-    scored: &[(FrameRef, f32)],
-    threshold: f32,
-    next_index: u32,
-    limit: usize,
+    info: &VideoInfo, steps: &[SamplingStep], scored: &[(FrameRef, f32)], threshold: f32,
+    next_index: u32, limit: usize,
 ) -> Vec<FrameRef> {
     let max_seek = max_seek(info);
     let limit = limit.min(MAX_PLANNED_FRAMES.saturating_sub(scored.len()));

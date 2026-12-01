@@ -94,12 +94,7 @@ mod tests {
     fn parses_start_with_overrides() {
         assert!(Cli::try_parse_from(["apollo", "start", "--port", "8080", "--daemon"]).is_ok());
         let cli = Cli::try_parse_from([
-            "apollo",
-            "start",
-            "--health-port",
-            "9500",
-            "--metrics-port",
-            "9501",
+            "apollo", "start", "--health-port", "9500", "--metrics-port", "9501",
         ])
         .unwrap();
         let super::Command::Start(args) = cli.command else {
@@ -129,25 +124,14 @@ mod tests {
         assert!(Cli::try_parse_from(["apollo", "publish-key", "--replace"]).is_ok());
         assert!(
             Cli::try_parse_from([
-                "apollo",
-                "publish-key",
-                "--public-key",
-                "k",
-                "--secret-key-file",
-                "f"
+                "apollo", "publish-key", "--public-key", "k", "--secret-key-file", "f"
             ])
             .is_err()
         );
         assert!(Cli::try_parse_from(["apollo", "revoke", "--undo", "--id", "x"]).is_ok());
         assert!(
             Cli::try_parse_from([
-                "apollo",
-                "token",
-                "--subject",
-                "s",
-                "--no-db-check",
-                "--config",
-                "c.toml"
+                "apollo", "token", "--subject", "s", "--no-db-check", "--config", "c.toml"
             ])
             .is_ok()
         );

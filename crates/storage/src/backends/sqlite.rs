@@ -359,10 +359,7 @@ impl SqliteStorage {
 /// Add `column` (with SQL type `decl`) to `table` when an older database lacks
 /// it: `CREATE TABLE IF NOT EXISTS` does not extend an existing table.
 async fn add_column_if_missing(
-    tx: &mut sqlx::SqliteConnection,
-    table: &'static str,
-    column: &'static str,
-    decl: &'static str,
+    tx: &mut sqlx::SqliteConnection, table: &'static str, column: &'static str, decl: &'static str,
 ) -> Result<()> {
     let present: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
@@ -383,8 +380,7 @@ async fn add_column_if_missing(
 
 /// Bind a [`Delivery`] for [`DELIVERY_SET`].
 fn bind_delivery<'q>(
-    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
-    delivery: Delivery<'_>,
+    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>, delivery: Delivery<'_>,
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     let (delivered, target, holder, ttl) = delivery.parts();
     q.bind(delivered)
@@ -446,10 +442,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let ts = now();
@@ -562,9 +555,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>> {
         Ok(sqlx::query_scalar(
             "SELECT id FROM tasks WHERE request_id = ? AND owner IS ?
@@ -642,13 +633,8 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&TaskError>,
-        fence: Fence<'_>,
-        delivery: Delivery<'_>,
+        &self, task_id: &str, item: usize, state: ItemState, error: Option<&TaskError>,
+        fence: Fence<'_>, delivery: Delivery<'_>,
     ) -> Result<bool> {
         let finish = crate::item_terminal(state);
         let set = if finish {
@@ -684,12 +670,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &TaskError,
-        models: &[String],
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, error: &TaskError, models: &[String], fence: Fence<'_>,
         delivery: Delivery<'_>,
     ) -> Result<bool> {
         let error_json = crate::error_to_json(Some(error))?;
@@ -739,12 +720,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool> {
         let output_json = match &result.output {
             Some(o) => Some(serde_json::to_string(o)?),
@@ -779,11 +755,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[Sample],
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         for sample in samples {
@@ -832,11 +804,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<()> {
         // Upsert so a scan that hasn't recorded a result row yet still works.
         sqlx::query(
@@ -912,13 +880,8 @@ impl Storage for SqliteStorage {
     }
 
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>> {
         let mut sql = format!(
             "SELECT {CLAIMABLE_FIELDS}
@@ -968,11 +931,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>> {
         // SET's right-hand sides see the row as it was: `claim` is the one
         // being replaced.
@@ -1058,12 +1017,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: ClaimMode,
-        ttl: Duration,
-        limit: usize,
+        &self, holder: &str, target: Option<&str>, mode: ClaimMode, ttl: Duration, limit: usize,
     ) -> Result<Vec<PendingWebhook>> {
         let open = delivery_clause(mode);
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1096,10 +1050,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[PendingWebhook],
-        ttl: Duration,
+        &self, holder: &str, items: &[PendingWebhook], ttl: Duration,
     ) -> Result<Vec<bool>> {
         let mut out = Vec::with_capacity(items.len());
         for p in items {
@@ -1120,10 +1071,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool> {
         let res = sqlx::query(
             "UPDATE items SET webhook_claim = NULL, webhook_claim_until = NULL
@@ -1138,10 +1086,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool> {
         let res = sqlx::query(
             "UPDATE items SET webhook_delivered = 1, webhook_claim = NULL, webhook_claim_until = NULL
@@ -1156,11 +1101,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool> {
         let res = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE items SET retries = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
@@ -1181,11 +1122,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool> {
         let res = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE items SET content_hash = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
@@ -1211,11 +1148,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<ModelOutput>> {
         let row = sqlx::query(
             "SELECT output_json FROM cache
@@ -1237,11 +1170,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &ModelOutput,
     ) -> Result<()> {
         let json = serde_json::to_string(output)?;
         sqlx::query(
@@ -1261,11 +1190,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>> {
         let row = sqlx::query(
             "SELECT content_hash FROM url_cache
@@ -1281,11 +1206,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO url_cache (url_hash, model, revision, content_hash, created_at)
@@ -1415,11 +1336,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
         let (adds, removes) = crate::blocklist_write(adds, removes)?;
         let ts = now();
@@ -1513,10 +1430,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
         let Some((version, hash, limit)) = crate::blocklist_cursor(after, limit) else {
             return Ok(Vec::new());
@@ -1551,10 +1465,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
         let (after, limit) = crate::blocklist_page_cursor(after_hash, limit);
         let rows: Vec<(String, i64, Option<String>)> =

@@ -24,10 +24,7 @@ pub const OUTPUT_VERSION: u32 = 1;
 /// (the model can't load), or it is a `pdq` model whose list is in the
 /// database (`hash_source = "database"`), which changes under it.
 pub fn output_fingerprint(
-    cfg: &ModelConfig,
-    files: &ModelFiles,
-    strategy: Option<&StrategyConfig>,
-    device: DeviceKind,
+    cfg: &ModelConfig, files: &ModelFiles, strategy: Option<&StrategyConfig>, device: DeviceKind,
 ) -> Option<String> {
     // Every field, so a new one can't be added without deciding whether it
     // changes outputs.

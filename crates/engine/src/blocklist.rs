@@ -206,9 +206,7 @@ fn parse_hash(hash: &str) -> Option<PdqHash> {
 /// removal) applied, at `version`. `index`'s entries are in hash order, one
 /// per hash, as every copy's are, and so are the result's.
 fn with_changes(
-    index: &PdqHashIndex,
-    version: u64,
-    changes: BTreeMap<PdqHash, Option<u32>>,
+    index: &PdqHashIndex, version: u64, changes: BTreeMap<PdqHash, Option<u32>>,
 ) -> PdqHashIndex {
     let old = index.entries();
     let mut entries = Vec::with_capacity(old.len() + changes.len());
@@ -257,9 +255,7 @@ impl Engine {
     /// list; unavailable while the list hasn't loaded, so the input isn't
     /// matched against nothing.
     pub(crate) fn blocklist_copy(
-        &self,
-        model: &ModelConfig,
-        label: &str,
+        &self, model: &ModelConfig, label: &str,
     ) -> Result<Option<RunList>, EngineError> {
         let Some(list) = database_list(model) else {
             return Ok(None);
@@ -278,9 +274,7 @@ impl Engine {
     /// Match `classifications` from a run of a `pdq` model with a database
     /// list against `list`, on the blocking pool.
     pub(crate) async fn match_blocklist(
-        &self,
-        list: &RunList,
-        mut classifications: Vec<Classification>,
+        &self, list: &RunList, mut classifications: Vec<Classification>,
     ) -> Result<Vec<Classification>, EngineError> {
         let (model, copy) = (Arc::clone(&list.model), Arc::clone(&list.copy));
         tokio::task::spawn_blocking(move || {
@@ -393,8 +387,7 @@ impl Engine {
 
     /// `read`, given at most `[database].timeout` (or [`SYNC_READ_LIMIT`]).
     async fn sync_read<T>(
-        &self,
-        read: impl std::future::Future<Output = Result<T, StorageError>>,
+        &self, read: impl std::future::Future<Output = Result<T, StorageError>>,
     ) -> Result<T, EngineError> {
         let limit = match self.config().database.timeout {
             0 => SYNC_READ_LIMIT,
@@ -411,10 +404,7 @@ impl Engine {
     /// the changes after its version. `categories`: the ids the models name.
     /// The caller holds `handle.sync`.
     pub(crate) async fn sync_list(
-        &self,
-        storage: &dyn Storage,
-        handle: &ListHandle,
-        categories: &BTreeSet<u32>,
+        &self, storage: &dyn Storage, handle: &ListHandle, categories: &BTreeSet<u32>,
     ) -> Result<(), EngineError> {
         let name = handle.name.as_str();
         if let Some(e) = handle.divergence() {
@@ -487,10 +477,7 @@ impl Engine {
     /// while it reads may or may not be in it, and the next sync reads them
     /// again from that version.
     async fn load_list(
-        &self,
-        storage: &dyn Storage,
-        handle: &ListHandle,
-        header: ListHeader,
+        &self, storage: &dyn Storage, handle: &ListHandle, header: ListHeader,
         categories: &BTreeSet<u32>,
     ) -> Result<(), EngineError> {
         let name = handle.name.as_str();
@@ -558,9 +545,7 @@ impl Engine {
     /// it exists, as `actor`, and load it here. Returns its header. Only for
     /// a list this instance's models match against.
     pub async fn blocklist_create(
-        &self,
-        list: &str,
-        actor: &str,
+        &self, list: &str, actor: &str,
     ) -> Result<ListHeader, EngineError> {
         let (handle, categories) = self.served_list(list)?;
         let engine = self.clone();
@@ -587,10 +572,7 @@ impl Engine {
     /// Add `adds` to `list` (or change their category or reference), as
     /// `actor`: see [`Engine::blocklist_write`].
     pub async fn blocklist_add(
-        &self,
-        list: &str,
-        adds: Vec<BlockedHash>,
-        actor: &str,
+        &self, list: &str, adds: Vec<BlockedHash>, actor: &str,
     ) -> Result<ListVersion, EngineError> {
         self.blocklist_write(list, adds, Vec::new(), actor).await
     }
@@ -598,10 +580,7 @@ impl Engine {
     /// Remove `removes` (hashes) from `list`, as `actor`: see
     /// [`Engine::blocklist_write`].
     pub async fn blocklist_remove(
-        &self,
-        list: &str,
-        removes: Vec<String>,
-        actor: &str,
+        &self, list: &str, removes: Vec<String>, actor: &str,
     ) -> Result<ListVersion, EngineError> {
         self.blocklist_write(list, Vec::new(), removes, actor).await
     }
@@ -618,11 +597,7 @@ impl Engine {
     /// returned, but the copy doesn't have it: that counts as a failed sync,
     /// and the next successful poll catches up (never, for a diverged list).
     pub async fn blocklist_write(
-        &self,
-        list: &str,
-        adds: Vec<BlockedHash>,
-        removes: Vec<String>,
-        actor: &str,
+        &self, list: &str, adds: Vec<BlockedHash>, removes: Vec<String>, actor: &str,
     ) -> Result<ListVersion, EngineError> {
         let (handle, categories) = self.served_list(list)?;
         if let Some((i, a)) = adds
@@ -675,13 +650,8 @@ impl Engine {
     /// at a version not after `before`, shows the list diverged from the
     /// copy. Whatever doesn't bring the copy up counts as a failed sync.
     async fn apply_written(
-        &self,
-        handle: &ListHandle,
-        categories: &BTreeSet<u32>,
-        adds: &[BlockedHash],
-        removes: &[String],
-        before: Option<u64>,
-        written: &ListVersion,
+        &self, handle: &ListHandle, categories: &BTreeSet<u32>, adds: &[BlockedHash],
+        removes: &[String], before: Option<u64>, written: &ListVersion,
     ) {
         let _sync = handle.sync.lock().await;
         match self
@@ -697,13 +667,8 @@ impl Engine {
 
     /// [`Engine::apply_written`], under `handle.sync`; `true` when it synced.
     async fn apply_written_locked(
-        &self,
-        handle: &ListHandle,
-        categories: &BTreeSet<u32>,
-        adds: &[BlockedHash],
-        removes: &[String],
-        before: Option<u64>,
-        written: &ListVersion,
+        &self, handle: &ListHandle, categories: &BTreeSet<u32>, adds: &[BlockedHash],
+        removes: &[String], before: Option<u64>, written: &ListVersion,
     ) -> Result<bool, EngineError> {
         if let Some(e) = handle.divergence() {
             return Err(e);
@@ -757,9 +722,7 @@ impl Engine {
     /// before it loads, the database's count), so writers on several
     /// instances at once may pass it by a little.
     async fn check_list_room(
-        &self,
-        handle: &ListHandle,
-        adds: &[BlockedHash],
+        &self, handle: &ListHandle, adds: &[BlockedHash],
     ) -> Result<(), EngineError> {
         let max = self.config().blocklist.max_entries;
         let after = match handle.copy() {
@@ -803,10 +766,7 @@ impl Engine {
     /// and the list's header (read first). Only for a list this instance's
     /// models match against.
     pub async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<(Vec<BlockedHash>, ListHeader), EngineError> {
         self.served_list(list)?;
         self.within(async {
@@ -892,8 +852,7 @@ impl Engine {
 /// effort: a list whose header can't be read is left out (and logged), so
 /// it doesn't cost status the rest of its read.
 pub(crate) async fn stored_versions(
-    storage: &dyn Storage,
-    config: &Config,
+    storage: &dyn Storage, config: &Config,
 ) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for name in configured_lists(config).into_keys() {

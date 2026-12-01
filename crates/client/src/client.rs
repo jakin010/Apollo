@@ -40,8 +40,7 @@ fn endpoint(endpoint: impl Into<String>) -> Result<Endpoint, ClientError> {
 /// Parse `endpoint`; for `https://`, apply `tls` on top of the system + webpki
 /// trust roots.
 fn endpoint_with_tls(
-    endpoint: impl Into<String>,
-    tls: ClientTlsConfig,
+    endpoint: impl Into<String>, tls: ClientTlsConfig,
 ) -> Result<Endpoint, ClientError> {
     let ep = Endpoint::from_shared(endpoint.into())?;
     if ep.uri().scheme_str() == Some("https") {
@@ -251,9 +250,7 @@ impl Client {
     /// The server stages the bytes to disk as they arrive and enforces the upload
     /// cap incrementally, so nothing has to be held in memory end to end.
     pub async fn classify_stream(
-        &self,
-        init: StreamInit,
-        chunks: impl futures::Stream<Item = Vec<u8>> + Send + 'static,
+        &self, init: StreamInit, chunks: impl futures::Stream<Item = Vec<u8>> + Send + 'static,
     ) -> Result<Task, ClientError> {
         use futures::StreamExt;
         let init_frame = ClassifyChunk {
@@ -279,9 +276,7 @@ impl Client {
     /// Convenience over [`classify_stream`](Self::classify_stream) for content
     /// already fully in memory: streams a single buffer.
     pub async fn classify_stream_bytes(
-        &self,
-        init: StreamInit,
-        data: Vec<u8>,
+        &self, init: StreamInit, data: Vec<u8>,
     ) -> Result<Task, ClientError> {
         self.classify_stream(init, futures::stream::once(async move { data }))
             .await
@@ -295,9 +290,7 @@ impl Client {
 
     /// [`get_task`](Self::get_task) with the given result detail.
     pub async fn get_task_view(
-        &self,
-        task_id: impl Into<String>,
-        view: ResultView,
+        &self, task_id: impl Into<String>, view: ResultView,
     ) -> Result<Task, ClientError> {
         let req = self.request(GetTaskRequest {
             task_id: task_id.into(),
@@ -310,9 +303,7 @@ impl Client {
     /// Follow a task: the task now, then again each time it changes; the
     /// stream ends once the task is completed, failed or cancelled.
     pub async fn watch_task(
-        &self,
-        task_id: impl Into<String>,
-        view: ResultView,
+        &self, task_id: impl Into<String>, view: ResultView,
     ) -> Result<futures::stream::BoxStream<'static, Result<Task, ClientError>>, ClientError> {
         use futures::StreamExt;
         let req = self.request(WatchTaskRequest {
@@ -326,8 +317,7 @@ impl Client {
     /// Your tasks, newest first, a page at a time (pass the response's
     /// `next_page_token` as the next request's `page_token`).
     pub async fn list_tasks(
-        &self,
-        request: ListTasksRequest,
+        &self, request: ListTasksRequest,
     ) -> Result<ListTasksResponse, ClientError> {
         let req = self.request(request)?;
         Ok(self.inner.clone().list_tasks(req).await?.into_inner())
@@ -358,8 +348,7 @@ impl Client {
     /// Create the blocklist `list` (version 0, no hashes) unless it exists.
     /// Returns it.
     pub async fn create_blocklist(
-        &self,
-        list: impl Into<String>,
+        &self, list: impl Into<String>,
     ) -> Result<BlocklistInfo, ClientError> {
         let req = self.request(CreateListRequest { list: list.into() })?;
         Ok(self.blocklist.clone().create_list(req).await?.into_inner())
@@ -370,9 +359,7 @@ impl Client {
     /// that answers matches against them once this returns; the others
     /// follow within their `[blocklist].poll_secs`.
     pub async fn add_blocked_hashes(
-        &self,
-        list: impl Into<String>,
-        hashes: Vec<BlockedHash>,
+        &self, list: impl Into<String>, hashes: Vec<BlockedHash>,
     ) -> Result<WriteHashesResponse, ClientError> {
         let req = self.request(AddHashesRequest {
             list: list.into(),
@@ -384,9 +371,7 @@ impl Client {
     /// Remove `hashes` from the blocklist `list`, at most 5000 per call,
     /// under one new version.
     pub async fn remove_blocked_hashes(
-        &self,
-        list: impl Into<String>,
-        hashes: impl IntoIterator<Item = impl Into<String>>,
+        &self, list: impl Into<String>, hashes: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<WriteHashesResponse, ClientError> {
         let req = self.request(RemoveHashesRequest {
             list: list.into(),
@@ -403,8 +388,7 @@ impl Client {
     /// A blocklist's hashes in hash order, a page at a time (pass the
     /// response's `next_page_token` as the next request's `page_token`).
     pub async fn list_blocked_hashes(
-        &self,
-        request: ListHashesRequest,
+        &self, request: ListHashesRequest,
     ) -> Result<ListHashesResponse, ClientError> {
         let req = self.request(request)?;
         Ok(self.blocklist.clone().list_hashes(req).await?.into_inner())
@@ -412,8 +396,7 @@ impl Client {
 
     /// The blocklist `list`'s version and size.
     pub async fn blocklist_version(
-        &self,
-        list: impl Into<String>,
+        &self, list: impl Into<String>,
     ) -> Result<BlocklistInfo, ClientError> {
         let req = self.request(GetVersionRequest { list: list.into() })?;
         Ok(self.blocklist.clone().get_version(req).await?.into_inner())
@@ -471,9 +454,7 @@ impl ClientBuilder {
     /// Present this PEM certificate + private key to the server (mutual TLS, for
     /// servers configured with `[tls].client_ca_file`).
     pub fn client_identity(
-        mut self,
-        cert_pem: impl Into<Vec<u8>>,
-        key_pem: impl Into<Vec<u8>>,
+        mut self, cert_pem: impl Into<Vec<u8>>, key_pem: impl Into<Vec<u8>>,
     ) -> Self {
         self.identity = Some((cert_pem.into(), key_pem.into()));
         self

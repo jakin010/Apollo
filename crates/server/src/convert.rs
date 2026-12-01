@@ -100,8 +100,7 @@ pub(crate) fn media_kind_from_proto(kind: i32) -> Result<dom::MediaKind, String>
 
 /// A request's `run` oneof, given as its two arms.
 pub(crate) fn run_from_proto(
-    models: Option<pb::ModelList>,
-    pipeline: Option<String>,
+    models: Option<pb::ModelList>, pipeline: Option<String>,
 ) -> Result<Run, String> {
     match (models, pipeline) {
         (Some(list), _) if !list.names.is_empty() => Ok(Run::Models(list.names)),
@@ -187,8 +186,7 @@ pub(crate) fn view_from_proto(view: i32) -> Result<View, String> {
 /// A `ListTasks` request as a storage query. `owner` is the scope: `None` for
 /// every task (admins, or authentication disabled), else the caller's own.
 pub(crate) fn task_query(
-    req: pb::ListTasksRequest,
-    owner: Option<Option<String>>,
+    req: pb::ListTasksRequest, owner: Option<Option<String>>,
 ) -> Result<TaskQuery, String> {
     let states = req
         .states
@@ -300,9 +298,7 @@ fn check_batch(n: usize) -> Result<(), String> {
 
 /// `hashes[i]` normalized, unless it isn't a PDQ hash or `seen` has it.
 fn parse_hash(
-    i: usize,
-    hash: &str,
-    seen: &mut std::collections::HashSet<String>,
+    i: usize, hash: &str, seen: &mut std::collections::HashSet<String>,
 ) -> Result<String, String> {
     let hash = dom::blocklist::normalize_hash(hash)
         .ok_or_else(|| format!("hashes[{i}] is not a PDQ hash (64 hex digits)"))?;
@@ -315,8 +311,7 @@ fn parse_hash(
 /// A `ListHashes` request's page: the hash to start after (from
 /// `page_token`) and the page size.
 pub(crate) fn hash_page(
-    page_token: &str,
-    page_size: u32,
+    page_token: &str, page_size: u32,
 ) -> Result<(Option<String>, usize), String> {
     let limit = match page_size as usize {
         0 => DEFAULT_HASH_PAGE,
@@ -333,9 +328,7 @@ pub(crate) fn hash_page(
 /// A `ListHashes` page from up to `limit + 1` entries read: the first `limit`,
 /// and the `next_page_token` (the last hash returned) when there were more.
 pub(crate) fn hash_page_to_proto(
-    mut entries: Vec<dom::BlockedHash>,
-    limit: usize,
-    version: u64,
+    mut entries: Vec<dom::BlockedHash>, limit: usize, version: u64,
 ) -> pb::ListHashesResponse {
     let more = entries.len() > limit;
     entries.truncate(limit);
@@ -469,10 +462,7 @@ fn task_state_to_proto(s: dom::TaskState) -> pb::TaskState {
 /// One model's result. In a cancelled task, a model that had not finished is
 /// reported `CANCELLED`.
 fn model_to_proto(
-    model: String,
-    m: dom::ModelResult,
-    task_cancelled: bool,
-    view: View,
+    model: String, m: dom::ModelResult, task_cancelled: bool, view: View,
 ) -> pb::ModelResult {
     use pb::model_result::Output;
     let state = match m.state {

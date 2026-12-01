@@ -172,10 +172,7 @@ impl Specials {
 /// sharing `overlap`, each wrapped in `specials`. Empty content is one
 /// window of special tokens only.
 fn split_windows(
-    content: &[u32],
-    specials: &Specials,
-    len: usize,
-    overlap: usize,
+    content: &[u32], specials: &Specials, len: usize, overlap: usize,
 ) -> Vec<Vec<u32>> {
     let wrap = |piece: &[u32]| {
         let mut w = specials.prefix.clone();
@@ -199,9 +196,7 @@ fn split_windows(
 
 /// Load the text classifier `cfg` names from its Hub repo.
 pub(crate) fn load(
-    hub: &Hub,
-    cfg: &ModelConfig,
-    device: &Device,
+    hub: &Hub, cfg: &ModelConfig, device: &Device,
 ) -> Result<TextModel, InferenceError> {
     let config_bytes = std::fs::read(hub.file("config.json")?)?;
     let config: serde_json::Value = serde_json::from_slice(&config_bytes)
@@ -402,8 +397,7 @@ fn load_tokenizer(hub: &Hub) -> Result<Tokenizer, InferenceError> {
 /// The standard BERT tokenizer: BERT normalisation and pre-tokenisation,
 /// WordPiece over `vocab`, and `[CLS] … [SEP]` around each sequence.
 pub(crate) fn wordpiece_tokenizer(
-    vocab: &Path,
-    lowercase: bool,
+    vocab: &Path, lowercase: bool,
 ) -> Result<Tokenizer, InferenceError> {
     use tokenizers::models::wordpiece::WordPiece;
     use tokenizers::normalizers::bert::BertNormalizer;

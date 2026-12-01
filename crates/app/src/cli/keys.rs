@@ -467,10 +467,7 @@ pub(crate) enum KeyChoice {
 /// one key: the configured one, stored if none is (and refused if another
 /// is), else the stored one, else this host's local key, which it publishes.
 pub(crate) async fn resolve_public_key(
-    auth: &AuthConfig,
-    shared: Option<&dyn Storage>,
-    node: &str,
-    local_path: &Path,
+    auth: &AuthConfig, shared: Option<&dyn Storage>, node: &str, local_path: &Path,
 ) -> Result<(String, KeyChoice)> {
     let Some(db) = shared else {
         return match &auth.public_key {
@@ -619,8 +616,7 @@ where
 /// `work`, failing after `secs` seconds (`0`: no limit), as `[database].timeout`
 /// says.
 pub(crate) async fn within_db_timeout<T>(
-    secs: u32,
-    work: impl Future<Output = Result<T>>,
+    secs: u32, work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     match secs {
         0 => work.await,

@@ -146,15 +146,13 @@ impl ModelHandle {
     }
 
     pub(crate) async fn classify_image(
-        &self,
-        image: Arc<DecodedImage>,
+        &self, image: Arc<DecodedImage>,
     ) -> Result<Classification, EngineError> {
         classification(self.run(Payload::Image(image)).await?)
     }
 
     pub(crate) async fn classify_text(
-        &self,
-        text: Arc<str>,
+        &self, text: Arc<str>,
     ) -> Result<Classification, EngineError> {
         classification(self.run(Payload::Text(text)).await?)
     }
@@ -557,8 +555,7 @@ mod tests {
 
     impl ImageClassifier for Fake {
         fn classify(
-            &self,
-            images: &[&DecodedImage],
+            &self, images: &[&DecodedImage],
         ) -> Result<Vec<Classification>, InferenceError> {
             Ok(images
                 .iter()

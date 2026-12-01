@@ -22,10 +22,7 @@ use apollo_engine::{Lifecycle, Phase};
 /// connections to finish. Each connection fails once `server`'s sender is
 /// dropped.
 pub(crate) fn incoming(
-    listener: TcpListener,
-    lc: Lifecycle,
-    closed: oneshot::Sender<()>,
-    server: watch::Receiver<()>,
+    listener: TcpListener, lc: Lifecycle, closed: oneshot::Sender<()>, server: watch::Receiver<()>,
 ) -> impl Stream<Item = io::Result<Connection>> {
     // As tonic's own listener does: small gRPC frames go out at once.
     let listener = TcpIncoming::from(listener).with_nodelay(Some(true));
@@ -106,9 +103,7 @@ fn cut<T>() -> Poll<io::Result<T>> {
 
 impl AsyncRead for Connection {
     fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
+        mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.poll_cut(cx) {
             return cut();
@@ -119,9 +114,7 @@ impl AsyncRead for Connection {
 
 impl AsyncWrite for Connection {
     fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
+        mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.poll_cut(cx) {
             return cut();
@@ -130,9 +123,7 @@ impl AsyncWrite for Connection {
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
+        mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if self.poll_cut(cx) {
             return cut();
@@ -170,9 +161,7 @@ impl Connected for Connection {
 /// `timeout` is read when the stop begins (so a reload before it counts);
 /// zero means no limit.
 pub async fn serve_until_stopped<F, E>(
-    serve: F,
-    lc: &Lifecycle,
-    timeout: impl FnOnce() -> Duration,
+    serve: F, lc: &Lifecycle, timeout: impl FnOnce() -> Duration,
 ) -> Result<(), E>
 where
     F: Future<Output = Result<(), E>>,

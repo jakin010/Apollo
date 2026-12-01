@@ -146,11 +146,7 @@ impl Fleet {
     }
 
     async fn start_in_with(
-        &self,
-        who: &'static str,
-        toml: &str,
-        cache_dir: &Path,
-        kind: SinkKind,
+        &self, who: &'static str, toml: &str, cache_dir: &Path, kind: SinkKind,
     ) -> Instance {
         let mut config = apollo_config::load::from_str(toml).unwrap();
         config.app.device = DevicePreference::Cpu;
@@ -370,9 +366,7 @@ impl Instance {
     /// Hold this instance's next `times` storage writes that `matches` picks,
     /// before they run.
     fn hold_storage(
-        &self,
-        times: usize,
-        matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
+        &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
     ) -> Hold {
         self.probe.holds.add(times, matches)
     }
@@ -381,9 +375,7 @@ impl Instance {
     /// a held call goes on in a task of its own: a caller that stops waiting
     /// doesn't cancel it, as a database client's queue wouldn't.
     fn hold_storage_detached(
-        &self,
-        times: usize,
-        matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
+        &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
     ) -> Hold {
         self.probe.detached.add(times, matches)
     }
@@ -391,9 +383,7 @@ impl Instance {
     /// Hold this instance's next `times` webhook deliveries that `matches`
     /// picks.
     fn hold_webhook(
-        &self,
-        times: usize,
-        matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
+        &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
     ) -> Hold {
         self.sink.holds.add(times, matches)
     }
@@ -642,10 +632,7 @@ impl Storage for Probe {
         self.inner.migrate().await
     }
     async fn create_task(
-        &self,
-        task: &Task,
-        lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<(), StorageError> {
         let call = self.pass(Call::CreateTask(task.id.clone())).await;
         let r = self.inner.create_task(task, lease, pin).await;
@@ -658,10 +645,7 @@ impl Storage for Probe {
         r
     }
     async fn set_task_state(
-        &self,
-        id: &str,
-        state: TaskState,
-        fence: Fence<'_>,
+        &self, id: &str, state: TaskState, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.pass(Call::SetTaskState(id.into(), state, false)).await;
         let r = self.inner.set_task_state(id, state, fence).await;
@@ -679,12 +663,8 @@ impl Storage for Probe {
         r
     }
     async fn set_item_state(
-        &self,
-        task_id: &str,
-        item: usize,
-        state: ItemState,
-        error: Option<&apollo_domain::TaskError>,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, state: ItemState,
+        error: Option<&apollo_domain::TaskError>, fence: Fence<'_>,
         delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         self.pass(Call::SetItemState(task_id.into(), item, state, false))
@@ -699,13 +679,8 @@ impl Storage for Probe {
         r
     }
     async fn set_item_failed(
-        &self,
-        task_id: &str,
-        item: usize,
-        error: &apollo_domain::TaskError,
-        models: &[String],
-        fence: Fence<'_>,
-        delivery: apollo_storage::Delivery<'_>,
+        &self, task_id: &str, item: usize, error: &apollo_domain::TaskError, models: &[String],
+        fence: Fence<'_>, delivery: apollo_storage::Delivery<'_>,
     ) -> Result<bool, StorageError> {
         let call = |written| Call::SetItemState(task_id.into(), item, ItemState::Failed, written);
         self.pass(call(false)).await;
@@ -719,9 +694,7 @@ impl Storage for Probe {
         r
     }
     async fn find_task_by_request(
-        &self,
-        owner: Option<&str>,
-        request_id: &str,
+        &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>, StorageError> {
         self.inner.find_task_by_request(owner, request_id).await
     }
@@ -729,12 +702,7 @@ impl Storage for Probe {
         self.inner.list_tasks(query).await
     }
     async fn upsert_model_result(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        result: &ModelResult,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         let call = self
             .pass(Call::ModelResult(
@@ -752,40 +720,26 @@ impl Storage for Probe {
         r
     }
     async fn append_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        samples: &[Sample],
+        &self, task_id: &str, item: usize, label: &str, samples: &[Sample],
     ) -> Result<(), StorageError> {
         self.inner
             .append_samples(task_id, item, label, samples)
             .await
     }
     async fn load_samples(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<Sample>, StorageError> {
         self.inner.load_samples(task_id, item, label).await
     }
     async fn set_steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
-        steps: u32,
+        &self, task_id: &str, item: usize, label: &str, steps: u32,
     ) -> Result<(), StorageError> {
         self.inner
             .set_steps_completed(task_id, item, label, steps)
             .await
     }
     async fn steps_completed(
-        &self,
-        task_id: &str,
-        item: usize,
-        label: &str,
+        &self, task_id: &str, item: usize, label: &str,
     ) -> Result<u32, StorageError> {
         self.inner.steps_completed(task_id, item, label).await
     }
@@ -807,13 +761,8 @@ impl Storage for Probe {
         self.inner.shared()
     }
     async fn claimable_tasks(
-        &self,
-        mode: ClaimMode,
-        node: &str,
-        skip: &[String],
-        grace: Duration,
-        after: Option<&TaskCursor>,
-        limit: usize,
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>, StorageError> {
         self.pass(Call::Claimable).await;
         self.inner
@@ -821,11 +770,7 @@ impl Storage for Probe {
             .await
     }
     async fn claim_task(
-        &self,
-        id: &str,
-        lease: &Lease<'_>,
-        mode: ClaimMode,
-        grace: Duration,
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>, StorageError> {
         self.pass(Call::Claim(id.into(), None)).await;
         let r = self.inner.claim_task(id, lease, mode, grace).await;
@@ -835,9 +780,7 @@ impl Storage for Probe {
         r
     }
     async fn renew_claims(
-        &self,
-        held: &[Held],
-        ttl: Duration,
+        &self, held: &[Held], ttl: Duration,
     ) -> Result<Vec<Renewal>, StorageError> {
         let call = self.pass(Call::Renew(held.len())).await;
         let Some(hold) = self.detached.pick(&call) else {
@@ -878,11 +821,7 @@ impl Storage for Probe {
         }
     }
     async fn claim_pending_webhooks(
-        &self,
-        holder: &str,
-        target: Option<&str>,
-        mode: apollo_storage::ClaimMode,
-        ttl: Duration,
+        &self, holder: &str, target: Option<&str>, mode: apollo_storage::ClaimMode, ttl: Duration,
         limit: usize,
     ) -> Result<Vec<PendingWebhook>, StorageError> {
         let r = self
@@ -901,18 +840,12 @@ impl Storage for Probe {
         r
     }
     async fn renew_webhook_claims(
-        &self,
-        holder: &str,
-        items: &[PendingWebhook],
-        ttl: Duration,
+        &self, holder: &str, items: &[PendingWebhook], ttl: Duration,
     ) -> Result<Vec<bool>, StorageError> {
         self.inner.renew_webhook_claims(holder, items, ttl).await
     }
     async fn release_webhook_claim(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         let r = self
             .inner
@@ -927,9 +860,7 @@ impl Storage for Probe {
         self.inner.auth_key().await
     }
     async fn publish_auth_key(
-        &self,
-        public_key: &str,
-        node: &str,
+        &self, public_key: &str, node: &str,
     ) -> Result<apollo_storage::SharedKey, StorageError> {
         self.inner.publish_auth_key(public_key, node).await
     }
@@ -937,14 +868,12 @@ impl Storage for Probe {
         self.inner.replace_auth_key(public_key, node).await
     }
     async fn add_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<(), StorageError> {
         self.inner.add_revocation(revocation).await
     }
     async fn remove_revocation(
-        &self,
-        revocation: &apollo_domain::Revocation,
+        &self, revocation: &apollo_domain::Revocation,
     ) -> Result<bool, StorageError> {
         self.inner.remove_revocation(revocation).await
     }
@@ -952,24 +881,18 @@ impl Storage for Probe {
         self.inner.revocations().await
     }
     async fn blocklist_create(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<apollo_domain::ListHeader, StorageError> {
         self.inner.blocklist_create(list).await
     }
     async fn blocklist_header(
-        &self,
-        list: &str,
+        &self, list: &str,
     ) -> Result<Option<apollo_domain::ListHeader>, StorageError> {
         self.pass(Call::BlocklistPoll(list.into())).await;
         self.inner.blocklist_header(list).await
     }
     async fn blocklist_apply(
-        &self,
-        list: &str,
-        adds: &[apollo_domain::BlockedHash],
-        removes: &[String],
-        actor: &str,
+        &self, list: &str, adds: &[apollo_domain::BlockedHash], removes: &[String], actor: &str,
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.pass(Call::BlocklistWrite(list.into(), 0)).await;
         let r = self.inner.blocklist_apply(list, adds, removes, actor).await;
@@ -979,18 +902,12 @@ impl Storage for Probe {
         r
     }
     async fn blocklist_changes(
-        &self,
-        list: &str,
-        after: (u64, &str),
-        limit: usize,
+        &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<apollo_domain::BlocklistChange>, StorageError> {
         self.inner.blocklist_changes(list, after, limit).await
     }
     async fn blocklist_page(
-        &self,
-        list: &str,
-        after_hash: Option<&str>,
-        limit: usize,
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
     }
@@ -998,10 +915,7 @@ impl Storage for Probe {
         self.inner.items_pending_webhook().await
     }
     async fn mark_webhook_delivered(
-        &self,
-        task_id: &str,
-        item: usize,
-        holder: &str,
+        &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool, StorageError> {
         let call = self
             .pass(Call::WebhookDelivered(task_id.into(), item))
@@ -1017,22 +931,14 @@ impl Storage for Probe {
         r
     }
     async fn set_item_retries(
-        &self,
-        task_id: &str,
-        item: usize,
-        retries: u32,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_retries(task_id, item, retries, fence)
             .await
     }
     async fn set_item_content_hash(
-        &self,
-        task_id: &str,
-        item: usize,
-        content_hash: &str,
-        fence: Fence<'_>,
+        &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
         self.inner
             .set_item_content_hash(task_id, item, content_hash, fence)
@@ -1042,44 +948,28 @@ impl Storage for Probe {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
     async fn cache_lookup(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<ModelOutput>, StorageError> {
         self.inner
             .cache_lookup(content_hash, model, revision, fresh_after)
             .await
     }
     async fn cache_store(
-        &self,
-        content_hash: &str,
-        model: &str,
-        revision: &str,
-        output: &ModelOutput,
+        &self, content_hash: &str, model: &str, revision: &str, output: &ModelOutput,
     ) -> Result<(), StorageError> {
         self.inner
             .cache_store(content_hash, model, revision, output)
             .await
     }
     async fn url_cache_lookup(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        fresh_after: i64,
+        &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>, StorageError> {
         self.inner
             .url_cache_lookup(url_hash, model, revision, fresh_after)
             .await
     }
     async fn url_cache_store(
-        &self,
-        url_hash: &str,
-        model: &str,
-        revision: &str,
-        content_hash: &str,
+        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
     ) -> Result<(), StorageError> {
         self.inner
             .url_cache_store(url_hash, model, revision, content_hash)
@@ -1229,9 +1119,7 @@ impl Origin {
 }
 
 fn serve(
-    stream: TcpStream,
-    arrivals: &tokio::sync::mpsc::UnboundedSender<Arrival>,
-    hits: &AtomicUsize,
+    stream: TcpStream, arrivals: &tokio::sync::mpsc::UnboundedSender<Arrival>, hits: &AtomicUsize,
 ) {
     let mut reader = BufReader::new(&stream);
     // The request head; the body (none for a GET) is ignored.

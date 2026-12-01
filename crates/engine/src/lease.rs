@@ -155,10 +155,7 @@ impl Engine {
     /// Register a run of `task_id` with claim `token`, whose write was sent at
     /// `claimed_at`. `None` once the engine is shutting down.
     pub(crate) fn register(
-        &self,
-        task_id: &str,
-        token: String,
-        claimed_at: Instant,
+        &self, task_id: &str, token: String, claimed_at: Instant,
     ) -> Option<Running> {
         let ctl = Arc::new(RunCtl {
             task_id: task_id.to_string(),
@@ -574,9 +571,7 @@ impl Engine {
     /// candidate not claimed yet is left. A claim already sent finishes, and
     /// its task is started or handed back.
     pub(crate) async fn take_over(
-        &self,
-        scope: Scope,
-        limit: Option<Duration>,
+        &self, scope: Scope, limit: Option<Duration>,
     ) -> Result<usize, EngineError> {
         let mut memo = self.inner.takeover.lock().await;
         if !self.taking(scope) {
@@ -687,11 +682,7 @@ impl Engine {
     /// Claim and start one candidate, if this instance may. A drain (see
     /// [`Engine::take_over`]) ends it with [`Taken::Full`].
     async fn take(
-        &self,
-        candidate: &Claimable,
-        mode: ClaimMode,
-        scope: Scope,
-        memo: &mut Takeover,
+        &self, candidate: &Claimable, mode: ClaimMode, scope: Scope, memo: &mut Takeover,
     ) -> Taken {
         let storage = &self.inner.storage;
         let force = mode == ClaimMode::Force;

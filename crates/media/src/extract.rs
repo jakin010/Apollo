@@ -80,11 +80,7 @@ pub struct FrameRequest {
 /// requests' (relative) seconds and ascending; they only decide which targets
 /// share a run (empty: by distance alone), never which frame a target gets.
 pub async fn extract_frames_scaled(
-    path: &Path,
-    info: &VideoInfo,
-    requests: &[FrameRequest],
-    size: u32,
-    keyframes: &[f64],
+    path: &Path, info: &VideoInfo, requests: &[FrameRequest], size: u32, keyframes: &[f64],
 ) -> Result<Vec<DecodedImage>, MediaError> {
     extract_frames_sized(path, info, requests, size, size, keyframes).await
 }
@@ -92,11 +88,7 @@ pub async fn extract_frames_scaled(
 /// [`extract_frames_scaled`] at `width`×`height`: frames are scaled to it as
 /// they are, so a size with the video's shape keeps theirs.
 pub async fn extract_frames_sized(
-    path: &Path,
-    info: &VideoInfo,
-    requests: &[FrameRequest],
-    width: u32,
-    height: u32,
+    path: &Path, info: &VideoInfo, requests: &[FrameRequest], width: u32, height: u32,
     keyframes: &[f64],
 ) -> Result<Vec<DecodedImage>, MediaError> {
     let mut out: Vec<Option<DecodedImage>> = vec![None; requests.len()];
@@ -181,11 +173,7 @@ struct Output<'a> {
 /// the first frame at or after it scaled per `output` — `None` where the video
 /// has no such frame.
 async fn extract_run(
-    path: &Path,
-    info: &VideoInfo,
-    targets: &[f64],
-    keyframes_only: bool,
-    output: &Output<'_>,
+    path: &Path, info: &VideoInfo, targets: &[f64], keyframes_only: bool, output: &Output<'_>,
 ) -> Result<Vec<Option<DecodedImage>>, MediaError> {
     let Output { width, height, .. } = *output;
     let (Some(&first), Some(&last)) = (targets.first(), targets.last()) else {
@@ -314,10 +302,7 @@ fn select_expr(targets: impl Iterator<Item = f64>) -> String {
 
 /// Single-frame path (one process, PNG), scaled to `size` in Rust.
 async fn fallback(
-    path: &Path,
-    timestamp: f64,
-    width: u32,
-    height: u32,
+    path: &Path, timestamp: f64, width: u32, height: u32,
 ) -> Result<DecodedImage, MediaError> {
     // The frame is resized right away, so no extra pixel cap is applied here
     // beyond the resolution check done when the video was probed.
@@ -514,14 +499,7 @@ mod ffmpeg_tests {
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("testsrc2=size=64x48:rate=10")
             .args([
-                "-t",
-                "12",
-                "-g",
-                "60",
-                "-keyint_min",
-                "60",
-                "-sc_threshold",
-                "0",
+                "-t", "12", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
             ])
             .args(["-pix_fmt", "yuv420p"])
             .arg(&path)

@@ -166,11 +166,7 @@ enum Probe {
 /// The answer to `method` on `uri` from `peer`, as `lc` stands now. The
 /// `Host` header is ignored, and the query but for `verbose`.
 fn respond(
-    lc: &Lifecycle,
-    peer: IpAddr,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
+    lc: &Lifecycle, peer: IpAddr, method: &Method, uri: &Uri, headers: &HeaderMap,
 ) -> Response<Body> {
     let probe = match uri.path() {
         "/livez" => Probe::Live,
@@ -437,19 +433,14 @@ pub(crate) mod tests {
     /// `method path` over HTTP/1.1 on `stream`: the status, the head
     /// (lowercase) and, unless it answers a HEAD, the body.
     pub(crate) async fn ask(
-        stream: &mut TcpStream,
-        method: &str,
-        path: &str,
+        stream: &mut TcpStream, method: &str, path: &str,
     ) -> (u16, String, String) {
         ask_with(stream, method, path, "").await
     }
 
     /// [`ask`], with the header lines `extra`.
     async fn ask_with(
-        stream: &mut TcpStream,
-        method: &str,
-        path: &str,
-        extra: &str,
+        stream: &mut TcpStream, method: &str, path: &str, extra: &str,
     ) -> (u16, String, String) {
         let request = format!("{method} {path} HTTP/1.1\r\nhost: test\r\n{extra}\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -765,9 +756,7 @@ pub(crate) mod tests {
     /// following `lc`, through a store that counts its calls; with `stall`,
     /// every storage call waits.
     pub(crate) async fn engine_in(
-        dir: &tempfile::TempDir,
-        lc: &Lifecycle,
-        stall: bool,
+        dir: &tempfile::TempDir, lc: &Lifecycle, stall: bool,
     ) -> (Engine, StallGate) {
         let toml = format!(
             "[app]\ncache_dir = \"{}\"\n[database.sqlite]\npath = \"{}\"\n",
@@ -978,18 +967,8 @@ pub(crate) mod tests {
             keys
         };
         let expected = [
-            "database",
-            "degraded",
-            "drained",
-            "items",
-            "memory",
-            "phase",
-            "ready",
-            "ready_strict",
-            "sampled_ms_ago",
-            "slots",
-            "utilization",
-            "weight",
+            "database", "degraded", "drained", "items", "memory", "phase", "ready", "ready_strict",
+            "sampled_ms_ago", "slots", "utilization", "weight",
         ];
 
         // Before the engine's first sample.

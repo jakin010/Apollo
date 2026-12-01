@@ -126,9 +126,7 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
 
     /// Like [`serve`](Self::serve), but stops gracefully when `shutdown` resolves.
     pub async fn serve_with_shutdown<F>(
-        self,
-        addr: SocketAddr,
-        shutdown: F,
+        self, addr: SocketAddr, shutdown: F,
     ) -> Result<(), tonic::transport::Error>
     where
         F: Future<Output = ()>,
@@ -209,10 +207,7 @@ where
 
 /// Verify the signature headers against the single gRPC message in `body`.
 fn check_signature(
-    headers: &http::HeaderMap,
-    body: &[u8],
-    secret: &[u8],
-    tolerance: Duration,
+    headers: &http::HeaderMap, body: &[u8], secret: &[u8], tolerance: Duration,
 ) -> Result<(), Status> {
     let payload = grpc_message(body).ok_or_else(|| {
         Status::unauthenticated("cannot verify a compressed or malformed webhook request")
@@ -263,17 +258,14 @@ fn reflection_service() -> tonic_reflection::server::v1::ServerReflectionServer<
 /// Serve the webhook receiver on `addr` until the process exits. Convenience for
 /// `WebhookReceiver::new(handler).serve(addr)` with no signature verification.
 pub async fn serve_webhook<H: WebhookHandler>(
-    addr: SocketAddr,
-    handler: H,
+    addr: SocketAddr, handler: H,
 ) -> Result<(), tonic::transport::Error> {
     WebhookReceiver::new(handler).serve(addr).await
 }
 
 /// Like [`serve_webhook`], but stops gracefully when `shutdown` resolves.
 pub async fn serve_webhook_with_shutdown<H, F>(
-    addr: SocketAddr,
-    handler: H,
-    shutdown: F,
+    addr: SocketAddr, handler: H, shutdown: F,
 ) -> Result<(), tonic::transport::Error>
 where
     H: WebhookHandler,

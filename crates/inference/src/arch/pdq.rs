@@ -216,12 +216,7 @@ fn jarosz_window(size: usize) -> usize {
 /// `output`. The window shrinks at the ends. Written as the reference's
 /// `box1DFloat`, down to the order of float operations.
 fn box_1d(
-    input: &[f32],
-    output: &mut [f32],
-    start: usize,
-    stride: usize,
-    len: usize,
-    window: usize,
+    input: &[f32], output: &mut [f32], start: usize, stride: usize, len: usize, window: usize,
 ) {
     let half = (window + 2) / 2;
     let at = |i: usize| start + i * stride;
@@ -466,8 +461,7 @@ pub(crate) fn category_labels(cfg: &ModelConfig) -> Result<Vec<Label>, Inference
 }
 
 pub(crate) fn load(
-    cfg: &ModelConfig,
-    files: &crate::ModelFiles,
+    cfg: &ModelConfig, files: &crate::ModelFiles,
 ) -> Result<PdqClassifier, InferenceError> {
     let labels = category_labels(cfg)?;
     let classifier = |list: Vec<ListEntry>, labels: Vec<Label>, database: bool| PdqClassifier {
@@ -529,9 +523,7 @@ fn predictions(matches: BTreeMap<u32, u32>, labels: &[Label]) -> Vec<Prediction>
 /// `list_version` says which version of the list it was. One without hashes
 /// (below `min_quality`) matches nothing.
 pub fn match_hashes(
-    cfg: &ModelConfig,
-    index: &HashIndex,
-    c: &mut Classification,
+    cfg: &ModelConfig, index: &HashIndex, c: &mut Classification,
 ) -> Result<(), InferenceError> {
     let hashes: Vec<PdqHash> = std::mem::take(&mut c.match_hashes)
         .into_iter()

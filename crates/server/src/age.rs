@@ -79,10 +79,7 @@ where
 /// Serve `conn` until it closes. It is told to finish at its age or at the
 /// stop, whichever comes first, and cut `grace` after its age.
 async fn serve_one(
-    router: Router,
-    conn: Connection,
-    aging: Aging,
-    mut stopping: watch::Receiver<bool>,
+    router: Router, conn: Connection, aging: Aging, mut stopping: watch::Receiver<bool>,
 ) {
     let age = aging.pick();
     let (conn, closed) = conn.cut_after(age + aging.grace);

@@ -264,8 +264,7 @@ pub fn bind_socket<G>(serve: impl Fn(&Path) -> std::io::Result<G>) -> anyhow::Re
 /// directory `runtime`.
 #[cfg(unix)]
 fn bind_in<G>(
-    state: anyhow::Result<PathBuf>,
-    runtime: Option<&Path>,
+    state: anyhow::Result<PathBuf>, runtime: Option<&Path>,
     serve: impl Fn(&Path) -> std::io::Result<G>,
 ) -> anyhow::Result<Bound<G>> {
     use anyhow::Context;
@@ -348,10 +347,7 @@ impl Drop for SocketGuard {
 /// `false` to undo it). Must be called within a Tokio runtime.
 #[cfg(unix)]
 pub fn serve_socket<F, Fut, G, GFut, D>(
-    path: &Path,
-    report: F,
-    reload: G,
-    drain: D,
+    path: &Path, report: F, reload: G, drain: D,
 ) -> std::io::Result<SocketGuard>
 where
     F: Fn() -> Fut + Send + Sync + 'static,
@@ -485,9 +481,7 @@ fn connect<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<std::os::unix::net::Un
 /// answers (see [`connect`]) and read its reply.
 #[cfg(unix)]
 fn exchange<P: AsRef<Path>>(
-    paths: &[P],
-    request: Request,
-    timeout: Duration,
+    paths: &[P], request: Request, timeout: Duration,
 ) -> anyhow::Result<Reply> {
     use anyhow::Context;
     use std::io::{Read, Write};
@@ -769,13 +763,7 @@ pub fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> Strin
         })
         .collect();
     let mut header = vec![
-        "LABEL",
-        "ARCH",
-        "REPO",
-        "STATE",
-        "INPUT",
-        "QUEUE/BATCH",
-        "CLASSIFIED",
+        "LABEL", "ARCH", "REPO", "STATE", "INPUT", "QUEUE/BATCH", "CLASSIFIED",
     ];
     if rates.is_some() {
         header.push("RATE");

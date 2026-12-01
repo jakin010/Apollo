@@ -55,12 +55,7 @@ pub async fn probe(path: &Path) -> Result<VideoInfo, MediaError> {
     let mut cmd = Command::new("ffprobe");
     cmd.args(INPUT_GUARD)
         .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
+            "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
         ])
         .arg(path);
     let stdout = capture("ffprobe", &mut cmd, SHORT_TIMEOUT).await?;
@@ -69,9 +64,7 @@ pub async fn probe(path: &Path) -> Result<VideoInfo, MediaError> {
 
 /// Extract a single frame at `timestamp` seconds, decoded to RGB8.
 pub async fn extract_frame(
-    path: &Path,
-    timestamp: f64,
-    max_pixels: Option<u64>,
+    path: &Path, timestamp: f64, max_pixels: Option<u64>,
 ) -> Result<DecodedImage, MediaError> {
     // Primary: fast input-seek to the requested time.
     if let Some(bytes) = grab_frame(path, &["-ss".into(), format!("{timestamp}")]).await? {
@@ -98,13 +91,7 @@ async fn grab_frame(path: &Path, seek: &[String]) -> Result<Option<Vec<u8>>, Med
         .arg("-i")
         .arg(path)
         .args([
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "pipe:1",
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
         ]);
     let stdout = capture("ffmpeg", &mut cmd, SHORT_TIMEOUT).await?;
     Ok((!stdout.is_empty()).then_some(stdout))
@@ -112,9 +99,7 @@ async fn grab_frame(path: &Path, seek: &[String]) -> Result<Option<Vec<u8>>, Med
 
 /// Extract frames at each `timestamp` (one ffmpeg seek per timestamp).
 pub async fn extract_frames(
-    path: &Path,
-    timestamps: &[f64],
-    max_pixels: Option<u64>,
+    path: &Path, timestamps: &[f64], max_pixels: Option<u64>,
 ) -> Result<Vec<DecodedImage>, MediaError> {
     let mut frames = Vec::with_capacity(timestamps.len());
     for &t in timestamps {
@@ -224,9 +209,7 @@ async fn capture(name: &str, cmd: &mut Command, timeout: Duration) -> Result<Vec
 
 /// Like [`capture`] but returns stderr (for filters that report there).
 async fn capture_stderr(
-    name: &str,
-    cmd: &mut Command,
-    timeout: Duration,
+    name: &str, cmd: &mut Command, timeout: Duration,
 ) -> Result<Vec<u8>, MediaError> {
     Ok(run(name, cmd, timeout).await?.stderr)
 }
@@ -234,9 +217,7 @@ async fn capture_stderr(
 /// Run `cmd` to completion within `timeout`, killing it if the deadline passes,
 /// and fail on a non-zero exit.
 pub(crate) async fn run(
-    name: &str,
-    cmd: &mut Command,
-    timeout: Duration,
+    name: &str, cmd: &mut Command, timeout: Duration,
 ) -> Result<std::process::Output, MediaError> {
     cmd.kill_on_drop(true);
     let out = match tokio::time::timeout(timeout, cmd.output()).await {

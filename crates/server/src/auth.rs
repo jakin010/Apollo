@@ -441,9 +441,7 @@ mod tests {
     }
 
     fn with_source(
-        keys: &Keys,
-        file: Option<PathBuf>,
-        source: Option<Arc<FakeSource>>,
+        keys: &Keys, file: Option<PathBuf>, source: Option<Arc<FakeSource>>,
     ) -> AuthInterceptor {
         AuthInterceptor::new(AuthSettings {
             public_key: keys.public.clone(),
