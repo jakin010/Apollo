@@ -86,30 +86,36 @@ pub fn text_pipeline(content: impl Into<String>, pipeline: impl Into<String>) ->
     }
 }
 
+/// `data` sent inline, with its expected BLAKE3 and size.
+fn data(kind: MediaKind, data: Vec<u8>, run: Option<Run>) -> ClassifyRequest {
+    let expected_blake3 = blake3::hash(&data).to_hex().to_string();
+    let expected_size = data.len() as u64;
+    ClassifyRequest {
+        expected_blake3,
+        expected_size,
+        ..request(kind, media::Source::Data(data), run)
+    }
+}
+
 /// An image sent inline, classified by `models`. Bounded by the gRPC message
 /// size (4 MiB by default); stream larger files with
-/// [`Client::classify_stream`](crate::Client::classify_stream).
+/// [`Client::classify_stream`](crate::Client::classify_stream). Carries the
+/// content's BLAKE3 and size, so a repeat of its `request_id` with other
+/// content is refused rather than answered with the earlier task.
 pub fn image_data(
     data: impl Into<Vec<u8>>,
     models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
-    request(
-        MediaKind::Image,
-        media::Source::Data(data.into()),
-        self::models(models),
-    )
+    self::data(MediaKind::Image, data.into(), self::models(models))
 }
 
-/// A video sent inline (see [`image_data`] for the size bound).
+/// A video sent inline (see [`image_data`] for the size bound and the
+/// expected hash).
 pub fn video_data(
     data: impl Into<Vec<u8>>,
     models: impl IntoIterator<Item = impl Into<String>>,
 ) -> ClassifyRequest {
-    request(
-        MediaKind::Video,
-        media::Source::Data(data.into()),
-        self::models(models),
-    )
+    self::data(MediaKind::Video, data.into(), self::models(models))
 }
 
 /// The optional fields of a [`ClassifyRequest`], as chainable setters.
@@ -201,6 +207,13 @@ mod tests {
             Some(media::Source::Data(vec![1, 2, 3]))
         );
         assert_eq!(media(&image_data(vec![1], ["m"])).kind(), MediaKind::Image);
+        // Inline content carries its own hash and size.
+        assert_eq!(data.expected_size, 3);
+        assert_eq!(
+            data.expected_blake3,
+            blake3::hash(&[1, 2, 3]).to_hex().to_string()
+        );
+        assert_eq!(image("a", ["m"]).expected_blake3, "");
         let p = image_pipeline("a.png", "moderation");
         assert_eq!(p.run, Some(Run::Pipeline("moderation".into())));
         assert_eq!(

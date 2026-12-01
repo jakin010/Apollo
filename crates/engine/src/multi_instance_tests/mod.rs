@@ -1353,6 +1353,7 @@ fn image_at(url: &str) -> Submission {
         run: Run::Models(vec!["nsfw".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     }
 }
 

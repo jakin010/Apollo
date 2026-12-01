@@ -153,6 +153,7 @@ name = "apollo-client"
 version = "1.0.0"
 dependencies = [
  "apollo-proto",
+ "blake3",
  "futures",
  "http-body-util",
  "pasetors",
@@ -267,6 +268,7 @@ dependencies = [
  "apollo-proto",
  "apollo-storage",
  "async-trait",
+ "blake3",
  "futures",
  "pasetors",
  "prost",

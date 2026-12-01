@@ -212,9 +212,9 @@ pub trait Storage: Send + Sync {
 
     // ----------------------------- lifecycle -----------------------------
 
-    /// Persist a freshly submitted task (and its items) in one transaction,
-    /// claimed by `lease` when given, and pinned to `pin` (the node its input
-    /// is local to) when given. Fails with [`StorageError::TaskExists`],
+    /// Persist a freshly submitted task (and its items, with any content hash
+    /// they already carry) in one transaction, claimed by `lease` when given,
+    /// and pinned to `pin` (the node its input is local to) when given. Fails with [`StorageError::TaskExists`],
     /// writing nothing, when a task with its id is already stored.
     async fn create_task(
         &self,

@@ -61,6 +61,9 @@ struct Accept {
     request_id: Option<String>,
     wait_seconds: u32,
     view: View,
+    /// The content's expected BLAKE3 (lowercase hex): a repeat of
+    /// `request_id` whose task holds other content is refused.
+    expected_blake3: Option<String>,
 }
 
 impl Accept {
@@ -81,8 +84,43 @@ impl Accept {
             request_id: convert::request_id(request_id).map_err(invalid)?,
             wait_seconds: convert::wait_seconds(wait_seconds).map_err(invalid)?,
             view: convert::view_from_proto(view).map_err(invalid)?,
+            expected_blake3: None,
         })
     }
+
+    /// Take the request's `expected_blake3` (malformed: `INVALID_ARGUMENT`),
+    /// kept for the repeat check, and return its `expected_size` (`None`
+    /// for 0).
+    fn expecting(&mut self, blake3: String, size: u64) -> Result<Option<u64>, Status> {
+        self.expected_blake3 =
+            convert::expected_blake3(blake3).map_err(Status::invalid_argument)?;
+        Ok((size != 0).then_some(size))
+    }
+}
+
+/// The content as received, against what the request said to expect:
+/// `INVALID_ARGUMENT` naming what differs.
+fn check_content(
+    expected_size: Option<u64>,
+    expected_blake3: Option<&str>,
+    size: u64,
+    blake3: &str,
+) -> Result<(), Status> {
+    if let Some(expected) = expected_size
+        && size != expected
+    {
+        return Err(Status::invalid_argument(format!(
+            "received {size} bytes of content; expected_size is {expected}"
+        )));
+    }
+    if let Some(expected) = expected_blake3
+        && blake3 != expected
+    {
+        return Err(Status::invalid_argument(format!(
+            "content does not match expected_blake3 (its BLAKE3 is {blake3})"
+        )));
+    }
+    Ok(())
 }
 
 #[tonic::async_trait]
@@ -93,7 +131,7 @@ impl Inference for InferenceService {
         let invalid = Status::invalid_argument;
         let source = convert::input_from_proto(req.input).map_err(invalid)?;
         let run = convert::classify_run(req.run).map_err(invalid)?;
-        let accept = Accept::new(
+        let mut accept = Accept::new(
             owner,
             run,
             req.metadata,
@@ -101,16 +139,48 @@ impl Inference for InferenceService {
             req.wait_seconds,
             req.view,
         )?;
+        let expected_size = accept.expecting(req.expected_blake3, req.expected_size)?;
+        if matches!(source, Source::Input(_))
+            && (expected_size.is_some() || accept.expected_blake3.is_some())
+        {
+            return Err(Status::invalid_argument(
+                "`expected_blake3` and `expected_size` only apply to `media.data`",
+            ));
+        }
 
-        let (input, staged) = match source {
-            Source::Input(input) => (input, None),
+        let (input, staged, content_hash) = match source {
+            Source::Input(input) => (input, None, None),
             Source::Data { kind, bytes } => {
-                // A repeat needs no copy of the content.
+                let cap = self.engine.max_upload_bytes();
+                let size = bytes.len() as u64;
+                // The content is all here, so it is held to the request's own
+                // expectations before the repeat check (ClassifyStream can't:
+                // a repeat never reads its content). An `expected_size` over
+                // the cap is refused as ClassifyStream refuses it; when it
+                // matches the content, the content's own cap check below does
+                // that, after the repeat check.
+                if let (Some(max), Some(expected)) = (cap, expected_size)
+                    && expected > max
+                    && expected != size
+                {
+                    return Err(too_large(format!(
+                        "expected_size {expected} exceeds the {max}-byte upload limit"
+                    )));
+                }
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                check_content(
+                    expected_size,
+                    accept.expected_blake3.as_deref(),
+                    size,
+                    &hash,
+                )?;
+                // A repeat needs no copy of the content, and is answered even
+                // when the cap was lowered since.
                 if let Some(task) = self.existing(&accept).await? {
                     return Ok(Response::new(task));
                 }
-                if let Some(max) = self.engine.max_upload_bytes()
-                    && bytes.len() as u64 > max
+                if let Some(max) = cap
+                    && size > max
                 {
                     return Err(too_large(format!("content exceeds the {max}-byte limit")));
                 }
@@ -139,10 +209,11 @@ impl Inference for InferenceService {
                         kind,
                     },
                     Some(path),
+                    Some(hash),
                 )
             }
         };
-        let task = self.accept(input, staged, accept).await?;
+        let task = self.accept(input, staged, content_hash, accept).await?;
         tracing::info!(task = %task.id, "accepted Classify");
         Ok(Response::new(task))
     }
@@ -170,7 +241,7 @@ impl Inference for InferenceService {
         let invalid = Status::invalid_argument;
         let kind = convert::media_kind_from_proto(init.kind).map_err(invalid)?;
         let run = convert::stream_run(init.run).map_err(invalid)?;
-        let accept = Accept::new(
+        let mut accept = Accept::new(
             owner,
             run,
             init.metadata,
@@ -178,9 +249,20 @@ impl Inference for InferenceService {
             init.wait_seconds,
             init.view,
         )?;
+        let expected_size = accept.expecting(init.expected_blake3, init.expected_size)?;
         // A repeat returns the earlier task without reading the content.
         if let Some(task) = self.existing(&accept).await? {
             return Ok(Response::new(task));
+        }
+        let cap = self.engine.max_upload_bytes();
+        // Content announced as larger than every instance takes is refused
+        // before a byte of it is sent.
+        if let (Some(max), Some(size)) = (cap, expected_size)
+            && size > max
+        {
+            return Err(too_large(format!(
+                "expected_size {size} exceeds the {max}-byte upload limit"
+            )));
         }
 
         // Validate models / pipeline and capacity before accepting a single byte,
@@ -194,9 +276,11 @@ impl Inference for InferenceService {
             .check_submission(&probe, &accept.run)
             .map_err(engine_to_status)?;
 
-        // Stage the streamed bytes to an owner-only file in the private upload dir.
+        // Stage the streamed bytes to an owner-only file in the private upload
+        // dir, hashing them on the way (the task's content hash, so the
+        // worker need not read the file for it).
         let (path, mut file) = self.create_upload().await?;
-        let cap = self.engine.max_upload_bytes();
+        let mut hasher = blake3::Hasher::new();
         let mut total: u64 = 0;
         let mut saw_data = false;
         let result = async {
@@ -204,12 +288,20 @@ impl Inference for InferenceService {
                 match chunk.payload {
                     Some(Payload::Data(bytes)) => {
                         total += bytes.len() as u64;
+                        if let Some(expected) = expected_size
+                            && total > expected
+                        {
+                            return Err(Status::invalid_argument(format!(
+                                "received more than expected_size ({expected} bytes) of content"
+                            )));
+                        }
                         if let Some(max) = cap
                             && total > max
                         {
                             return Err(too_large(format!("upload exceeds the {max}-byte limit")));
                         }
                         saw_data = true;
+                        hasher.update(&bytes);
                         file.write_all(&bytes)
                             .await
                             .map_err(|e| Status::internal(format!("writing upload: {e}")))?;
@@ -235,12 +327,22 @@ impl Inference for InferenceService {
             let _ = tokio::fs::remove_file(&path).await;
             return Err(Status::invalid_argument("no content bytes received"));
         }
+        let hash = hasher.finalize().to_hex().to_string();
+        if let Err(status) = check_content(
+            expected_size,
+            accept.expected_blake3.as_deref(),
+            total,
+            &hash,
+        ) {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(status);
+        }
 
         let input = Input::Bytes {
             path: path.clone(),
             kind,
         };
-        let task = self.accept(input, Some(path), accept).await?;
+        let task = self.accept(input, Some(path), Some(hash), accept).await?;
         tracing::info!(task = %task.id, bytes = total, ?kind, "accepted ClassifyStream");
         Ok(Response::new(task))
     }
@@ -355,15 +457,40 @@ impl InferenceService {
         else {
             return Ok(None);
         };
+        self.same_content(&id, accept).await?;
         Ok(Some(self.respond(&id, accept).await?))
     }
 
+    /// With an `expected_blake3`, refuse a repeat of `request_id` whose task
+    /// `id` is known to hold other content (`FAILED_PRECONDITION`). A task
+    /// whose content hash isn't known yet (a URL not fetched yet) passes.
+    async fn same_content(&self, id: &str, accept: &Accept) -> Result<(), Status> {
+        let Some(expected) = &accept.expected_blake3 else {
+            return Ok(());
+        };
+        let task = self.engine.get_task(id).await.map_err(engine_to_status)?;
+        let differs = task
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter_map(|item| item.content_hash.as_ref())
+            .any(|hash| hash != expected);
+        if differs {
+            let rid = accept.request_id.as_deref().unwrap_or_default();
+            return Err(Status::failed_precondition(format!(
+                "request_id '{rid}' was already used for other content"
+            )));
+        }
+        Ok(())
+    }
+
     /// Submit `input` and answer with its task (waiting if asked). `staged` is
-    /// the upload file `input` reads, removed here when no task takes it over.
+    /// the upload file `input` reads, removed here when no task takes it over;
+    /// `content_hash` its BLAKE3, computed while it was received.
     async fn accept(
         &self,
         input: Input,
         staged: Option<PathBuf>,
+        content_hash: Option<String>,
         accept: Accept,
     ) -> Result<Task, Status> {
         let submission = Submission {
@@ -371,6 +498,7 @@ impl InferenceService {
             run: accept.run.clone(),
             metadata: accept.metadata.clone(),
             request_id: accept.request_id.clone(),
+            content_hash,
         };
         let discard = |path: &Option<PathBuf>| {
             if let Some(path) = path {
@@ -381,6 +509,8 @@ impl InferenceService {
             Ok(Submitted { id, existing }) => {
                 if existing {
                     discard(&staged);
+                    // Stored by a concurrent submission of the same key.
+                    self.same_content(&id, &accept).await?;
                 }
                 id
             }
@@ -1110,6 +1240,7 @@ pub(crate) mod tests {
             run: Run::Models(vec!["nsfw".into()]),
             metadata: Default::default(),
             request_id: Some("r".into()),
+            content_hash: None,
         };
         let gave_up =
             tokio::time::timeout(Duration::from_millis(100), engine.submit(first, None)).await;
@@ -1340,6 +1471,16 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err(),
         );
+        // Inline content within the cap, announced as over it: refused the
+        // same way as a stream announced so.
+        let mut inline = classify_data(&["nsfw"], "");
+        if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut inline.input {
+            m.source = Some(apollo_proto::media::Source::Data(vec![7]));
+        }
+        inline.expected_size = 2;
+        let status = client.classify(inline).await.unwrap_err();
+        assert!(status.message().contains("expected_size 2"), "{status:?}");
+        too_large(status);
         // A stream that passes its init check, then goes over the cap.
         use apollo_proto::{ClassifyChunk, ClassifyStreamInit, ModelList, classify_stream_init};
         let chunks = vec![
@@ -1362,6 +1503,27 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err(),
         );
+        // An announced size over the cap: refused on the init frame alone,
+        // without waiting for content that never comes.
+        use futures::StreamExt;
+        let announced = futures::stream::iter(vec![ClassifyChunk {
+            payload: Some(Payload::Init(ClassifyStreamInit {
+                kind: apollo_proto::MediaKind::Image as i32,
+                run: Some(classify_stream_init::Run::Models(ModelList {
+                    names: vec!["nsfw".into()],
+                })),
+                expected_size: 2,
+                ..Default::default()
+            })),
+        }])
+        .chain(futures::stream::pending());
+        let status =
+            tokio::time::timeout(Duration::from_secs(10), client.classify_stream(announced))
+                .await
+                .expect("refused before any content")
+                .unwrap_err();
+        assert!(status.message().contains("expected_size 2"), "{status:?}");
+        too_large(status);
         assert_eq!(uploads(&f.engine), 0);
         let _ = stop.send(());
     }
@@ -1400,6 +1562,262 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// Serve `engine` on a free local port, unauthenticated: a client for it,
+    /// and the sender that stops it.
+    async fn served(
+        engine: &Engine,
+    ) -> (
+        apollo_proto::inference_client::InferenceClient<tonic::transport::Channel>,
+        oneshot::Sender<()>,
+    ) {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(serve_with_shutdown(
+            engine.clone(),
+            addr,
+            async {
+                let _ = stopped.await;
+            },
+            AuthInterceptor::disabled(),
+            None,
+        ));
+        let client = loop {
+            match apollo_proto::inference_client::InferenceClient::connect(format!("http://{addr}"))
+                .await
+            {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        (client, stop)
+    }
+
+    /// A `ClassifyStream` of `data` (in 3-byte frames) for `nsfw`, with the
+    /// init `edit` makes.
+    fn stream_of(
+        data: &[u8],
+        edit: impl FnOnce(&mut apollo_proto::ClassifyStreamInit),
+    ) -> impl futures::Stream<Item = ClassifyChunk> + Send + 'static {
+        use apollo_proto::{ClassifyStreamInit, ModelList, classify_stream_init};
+        let mut init = ClassifyStreamInit {
+            kind: apollo_proto::MediaKind::Image as i32,
+            run: Some(classify_stream_init::Run::Models(ModelList {
+                names: vec!["nsfw".into()],
+            })),
+            ..Default::default()
+        };
+        edit(&mut init);
+        let mut chunks = vec![ClassifyChunk {
+            payload: Some(Payload::Init(init)),
+        }];
+        chunks.extend(data.chunks(3).map(|c| ClassifyChunk {
+            payload: Some(Payload::Data(c.to_vec())),
+        }));
+        futures::stream::iter(chunks)
+    }
+
+    fn blake3_hex(data: &[u8]) -> String {
+        blake3::hash(data).to_hex().to_string()
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_checked_against_its_expected_hash_and_size() {
+        let f = fixture_with(NSFW).await;
+        let (mut client, stop) = served(&f.engine).await;
+        // Not an image: an accepted task fails at decode, before any model.
+        let data = b"not an image, eleven bytes over".to_vec();
+        let hash = blake3_hex(&data);
+        let size = data.len() as u64;
+        let refused = |r: Result<tonic::Response<Task>, Status>| {
+            let status = r.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+            status.message().to_string()
+        };
+
+        // Fewer bytes than expected.
+        let short = refused(
+            client
+                .classify_stream(stream_of(&data, |i| i.expected_size = size + 1))
+                .await,
+        );
+        assert!(short.contains(&format!("received {size} bytes")), "{short}");
+        // More bytes than expected: refused as soon as they arrive.
+        let long = refused(
+            client
+                .classify_stream(stream_of(&data, |i| i.expected_size = size - 1))
+                .await,
+        );
+        assert!(long.contains("more than expected_size"), "{long}");
+        // Other content than expected: the message names the received hash.
+        let other = refused(
+            client
+                .classify_stream(stream_of(&data, |i| {
+                    i.expected_blake3 = blake3_hex(b"something else");
+                    i.expected_size = size;
+                }))
+                .await,
+        );
+        assert!(other.contains("does not match expected_blake3"), "{other}");
+        assert!(other.contains(&hash), "{other}");
+        // Not a BLAKE3 hash.
+        refused(
+            client
+                .classify_stream(stream_of(&data, |i| i.expected_blake3 = "abc".into()))
+                .await,
+        );
+        // Inline content is checked the same way.
+        let mut inline = classify_data(&["nsfw"], "");
+        inline.expected_blake3 = blake3_hex(b"something else");
+        refused(client.classify(inline).await);
+        let mut inline = classify_data(&["nsfw"], "");
+        inline.expected_size = 4;
+        refused(client.classify(inline).await);
+        // A URL's content isn't in the request to check.
+        let mut url = classify_data(&["nsfw"], "");
+        if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut url.input {
+            m.source = Some(apollo_proto::media::Source::Url("https://x/a.png".into()));
+        }
+        url.expected_size = 3;
+        let msg = refused(client.classify(url).await);
+        assert!(msg.contains("only apply to `media.data`"), "{msg}");
+        assert_eq!(uploads(&f.engine), 0, "a refused upload is not kept");
+        let all = apollo_storage::TaskQuery {
+            owner: None,
+            states: vec![],
+            created_after: None,
+            created_before: None,
+            limit: 10,
+            after: None,
+        };
+        let queued = f.storage.list_tasks(&all).await.unwrap().tasks;
+        assert!(queued.is_empty(), "nothing was queued: {queued:?}");
+
+        // The content expected, in either case: the task has its hash from
+        // the start.
+        let task = client
+            .classify_stream(stream_of(&data, |i| {
+                i.expected_blake3 = hash.to_ascii_uppercase();
+                i.expected_size = size;
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(task.content_hash, hash);
+        let stored = f.storage.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(stored.items[0].content_hash.as_deref(), Some(hash.as_str()));
+        // So does one with nothing to check, and inline content.
+        let task = client
+            .classify_stream(stream_of(&data, |_| {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(task.content_hash, hash);
+        let mut inline = classify_data(&["nsfw"], "");
+        inline.expected_blake3 = blake3_hex(&[1, 2, 3]);
+        inline.expected_size = 3;
+        let task = client.classify(inline).await.unwrap().into_inner();
+        assert_eq!(task.content_hash, blake3_hex(&[1, 2, 3]));
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_id_with_other_content_is_refused() {
+        let f = fixture_with(NSFW).await;
+        let (mut client, stop) = served(&f.engine).await;
+        let data = vec![1, 2, 3];
+        let first = client
+            .classify_stream(stream_of(&data, |i| i.request_id = "upload-7".into()))
+            .await
+            .unwrap()
+            .into_inner();
+
+        // The same content again: the same task.
+        let same = client
+            .classify_stream(stream_of(&data, |i| {
+                i.request_id = "upload-7".into();
+                i.expected_blake3 = blake3_hex(&data);
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(same.id, first.id);
+        let mut inline = classify_data(&["nsfw"], "upload-7");
+        inline.expected_blake3 = blake3_hex(&data);
+        assert_eq!(
+            client.classify(inline).await.unwrap().into_inner().id,
+            first.id
+        );
+
+        // Other content under the same key: refused before it is read.
+        let status = client
+            .classify_stream(stream_of(&[4, 5, 6], |i| {
+                i.request_id = "upload-7".into();
+                i.expected_blake3 = blake3_hex(&[4, 5, 6]);
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert_eq!(
+            status.message(),
+            "request_id 'upload-7' was already used for other content"
+        );
+        let mut inline = classify_data(&["nsfw"], "upload-7");
+        if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut inline.input {
+            m.source = Some(apollo_proto::media::Source::Data(vec![4, 5, 6]));
+        }
+        inline.expected_blake3 = blake3_hex(&[4, 5, 6]);
+        let status = client.classify(inline).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+
+        // Inline content is held to its own expectations first: the same
+        // content with a wrong expected hash is a bad request, not a reuse;
+        // other content expected to be the earlier one is refused too.
+        let mut inline = classify_data(&["nsfw"], "upload-7");
+        inline.expected_blake3 = blake3_hex(&[4, 5, 6]);
+        let status = client.classify(inline).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(
+            status.message().contains("does not match expected_blake3"),
+            "{status:?}"
+        );
+        let mut inline = classify_data(&["nsfw"], "upload-7");
+        if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut inline.input {
+            m.source = Some(apollo_proto::media::Source::Data(vec![4, 5, 6]));
+        }
+        inline.expected_blake3 = blake3_hex(&data);
+        let status = client.classify(inline).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+
+        // Without an expected hash a repeat is answered as before.
+        let repeat = client
+            .classify_stream(stream_of(&[4, 5, 6], |i| i.request_id = "upload-7".into()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(repeat.id, first.id);
+
+        // A task whose content isn't known yet (a URL not fetched yet) is
+        // returned whatever is expected.
+        let mut earlier = stored_task("earlier", None);
+        earlier.request_id = Some("by-url".into());
+        f.storage.create_task(&earlier, None, None).await.unwrap();
+        let task = client
+            .classify_stream(stream_of(&data, |i| {
+                i.request_id = "by-url".into();
+                i.expected_blake3 = blake3_hex(&[9]);
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(task.id, "earlier");
+        let _ = stop.send(());
     }
 
     #[tokio::test]

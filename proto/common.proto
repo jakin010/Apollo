@@ -82,8 +82,9 @@ message Task {
   // Times the task was retried after a transient failure.
   uint32 retries = 12;
   // Lowercase-hex BLAKE3 of the input: the bytes fetched (from `url`, or
-  // `fallback_url` when that was used) or uploaded, or the UTF-8 text. Empty
-  // until the input has been read (and when it could not be).
+  // `fallback_url` when that was used) or uploaded, or the UTF-8 text.
+  // Uploaded content (`media.data`, ClassifyStream) has it from the start;
+  // otherwise empty until the input has been read (and when it could not be).
   string content_hash = 13;
   // For a pipeline: the model whose `stop_if` gate fired, which made every
   // model of the later steps SKIPPED. Empty when no gate fired (or before

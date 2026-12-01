@@ -98,6 +98,11 @@ pub struct Submission {
     /// Idempotency key: the same owner submitting it again gets the existing
     /// task back.
     pub request_id: Option<String>,
+    /// BLAKE3 of an [`Input::Bytes`] upload (lowercase hex), when the caller
+    /// already hashed it while staging. Stored on the item with the task, and
+    /// the worker then does not hash the upload again. Ignored for other
+    /// inputs, whose content is only known once fetched.
+    pub content_hash: Option<String>,
 }
 
 /// The task a submission resulted in.
@@ -553,11 +558,11 @@ impl Engine {
             Some(rid) => request_task_id(owner.as_deref(), rid),
             None => uuid::Uuid::new_v4().to_string(),
         };
-        let mut task = Task::new(
-            id.clone(),
-            vec![Item::new(submission.input, models, pipeline)],
-            owner,
-        );
+        let mut item = Item::new(submission.input, models, pipeline);
+        if matches!(item.input, Input::Bytes { .. }) {
+            item.content_hash = submission.content_hash;
+        }
+        let mut task = Task::new(id.clone(), vec![item], owner);
         task.metadata = submission.metadata;
         task.request_id = submission.request_id;
 

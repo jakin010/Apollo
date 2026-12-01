@@ -362,6 +362,7 @@ async fn score_all(
                     run: Run::Models(vec![model.to_string()]),
                     metadata: Default::default(),
                     request_id: None,
+                    content_hash: None,
                 },
                 None,
             )

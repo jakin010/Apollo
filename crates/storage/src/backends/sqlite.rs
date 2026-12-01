@@ -545,8 +545,9 @@ impl Storage for SqliteStorage {
             let models_json = serde_json::to_string(&item.models)?;
             sqlx::query(
                 "INSERT INTO items
-                    (task_id, idx, input_json, models_json, pipeline, state, error, webhook_delivered)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                    (task_id, idx, input_json, models_json, pipeline, state, error, content_hash,
+                     webhook_delivered)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
             )
             .bind(&task.id)
             .bind(idx as i64)
@@ -555,6 +556,7 @@ impl Storage for SqliteStorage {
             .bind(item.pipeline.as_deref())
             .bind(item.state.as_str())
             .bind(crate::error_to_json(item.error.as_ref())?)
+            .bind(item.content_hash.as_deref())
             .execute(&mut *tx)
             .await?;
 

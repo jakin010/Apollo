@@ -340,7 +340,7 @@ const CREATE_TASK: &str = "
         CREATE type::record('item', [$tid, $it.idx]) SET
             task_id = $tid, idx = $it.idx, input_json = $it.input_json,
             models_json = $it.models_json, pipeline = $it.pipeline, state = $it.state, error = $it.error,
-            webhook_delivered = false, retries = 0;
+            content_hash = $it.content_hash, webhook_delivered = false, retries = 0;
     };
     FOR $mr IN $mrs {
         CREATE type::record('model_result', [$tid, $mr.item_idx, $mr.label]) SET
@@ -592,6 +592,7 @@ struct ItemInsert {
     pipeline: Option<String>,
     state: String,
     error: Option<String>,
+    content_hash: Option<String>,
 }
 
 #[derive(SurrealValue)]
@@ -797,6 +798,7 @@ impl Storage for SurrealStorage {
                 pipeline: item.pipeline.clone(),
                 state: item.state.as_str().to_string(),
                 error: crate::error_to_json(item.error.as_ref())?,
+                content_hash: item.content_hash.clone(),
             });
             for (label, mr) in &item.results {
                 mrs.push(ModelInsert {

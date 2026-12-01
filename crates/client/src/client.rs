@@ -75,6 +75,14 @@ pub struct StreamInit {
     /// Wait up to this many seconds (at most 300) for the task to finish.
     pub wait_seconds: u32,
     pub view: ResultView,
+    /// BLAKE3 of the content (64 hex digits): the server refuses an upload
+    /// that hashes differently, and a repeat of `request_id` whose task holds
+    /// other content. [`Client::classify_stream_bytes`] fills it in.
+    pub expected_blake3: Option<String>,
+    /// Size of the content in bytes: the server refuses an upload of another
+    /// size, and one over its upload cap before any of it is sent.
+    /// [`Client::classify_stream_bytes`] fills it in.
+    pub expected_size: Option<u64>,
 }
 
 impl StreamInit {
@@ -88,7 +96,16 @@ impl StreamInit {
             request_id: None,
             wait_seconds: 0,
             view: ResultView::Summary,
+            expected_blake3: None,
+            expected_size: None,
         }
+    }
+
+    /// Expect exactly `data`: set [`expected_blake3`](Self::expected_blake3)
+    /// and [`expected_size`](Self::expected_size) from it.
+    pub fn expect_content(&mut self, data: &[u8]) {
+        self.expected_blake3 = Some(blake3::hash(data).to_hex().to_string());
+        self.expected_size = Some(data.len() as u64);
     }
 
     /// Run the named pipeline on streamed content of `kind`.
@@ -111,6 +128,8 @@ impl StreamInit {
             request_id: self.request_id.unwrap_or_default(),
             wait_seconds: self.wait_seconds,
             view: self.view as i32,
+            expected_blake3: self.expected_blake3.unwrap_or_default(),
+            expected_size: self.expected_size.unwrap_or_default(),
         }
     }
 }
@@ -278,12 +297,17 @@ impl Client {
     }
 
     /// Convenience over [`classify_stream`](Self::classify_stream) for content
-    /// already fully in memory: streams a single buffer.
+    /// already fully in memory: streams a single buffer. Unless `init` sets
+    /// them, the expected hash and size are those of `data`, so the server
+    /// checks it received exactly that.
     pub async fn classify_stream_bytes(
         &self,
-        init: StreamInit,
+        mut init: StreamInit,
         data: Vec<u8>,
     ) -> Result<Task, ClientError> {
+        if init.expected_blake3.is_none() && init.expected_size.is_none() {
+            init.expect_content(&data);
+        }
         self.classify_stream(init, futures::stream::once(async move { data }))
             .await
     }
@@ -625,5 +649,26 @@ impl ClientBuilder {
             (None, None) => None,
         };
         Ok(Client::on(channel, auth))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_init_carries_the_expected_content() {
+        let mut init = StreamInit::models(MediaKind::Image, ["nsfw"]);
+        let unchecked = init.clone().into_proto();
+        assert_eq!(unchecked.expected_blake3, "");
+        assert_eq!(unchecked.expected_size, 0);
+
+        init.expect_content(b"hello");
+        let proto = init.into_proto();
+        assert_eq!(
+            proto.expected_blake3,
+            "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+        );
+        assert_eq!(proto.expected_size, 5);
     }
 }

@@ -170,7 +170,9 @@ fn classify_requests() {
     scalar(&cr["request_id"], 5, Type::String, Optional);
     scalar(&cr["wait_seconds"], 6, Type::Uint32, Optional);
     enumeration(&cr["view"], 7, ".apollo.v1.ResultView", Optional);
-    assert_eq!(cr.len(), 8);
+    scalar(&cr["expected_blake3"], 9, Type::String, Optional);
+    scalar(&cr["expected_size"], 10, Type::Uint64, Optional);
+    assert_eq!(cr.len(), 10);
 
     // The stream's init mirrors ClassifyRequest, with `kind` for `media`.
     let si = fields_by_name(&msgs["ClassifyStreamInit"]);
@@ -186,7 +188,9 @@ fn classify_requests() {
     scalar(&si["request_id"], 5, Type::String, Optional);
     scalar(&si["wait_seconds"], 6, Type::Uint32, Optional);
     enumeration(&si["view"], 7, ".apollo.v1.ResultView", Optional);
-    assert_eq!(si.len(), 7);
+    scalar(&si["expected_blake3"], 8, Type::String, Optional);
+    scalar(&si["expected_size"], 9, Type::Uint64, Optional);
+    assert_eq!(si.len(), 9);
 
     let cc = fields_by_name(&msgs["ClassifyChunk"]);
     message(&cc["init"], 1, ".apollo.v1.ClassifyStreamInit", Optional);
@@ -730,6 +734,34 @@ fn wire_tags_cover_each_type() {
             ..Default::default()
         }),
         (6, VARINT)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyRequest {
+            expected_blake3: "ab".into(),
+            ..Default::default()
+        }),
+        (9, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyRequest {
+            expected_size: 5,
+            ..Default::default()
+        }),
+        (10, VARINT)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyStreamInit {
+            expected_blake3: "ab".into(),
+            ..Default::default()
+        }),
+        (8, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyStreamInit {
+            expected_size: 5,
+            ..Default::default()
+        }),
+        (9, VARINT)
     );
     assert_eq!(
         first_wire_tag(&Media {

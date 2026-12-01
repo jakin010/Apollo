@@ -72,13 +72,23 @@ message ClassifyRequest {
   // At most 16 entries; keys up to 64 bytes, values up to 512.
   map<string, string> metadata = 4;
   // Idempotency key: submitting again with the same request_id (as the same
-  // caller) returns the existing task instead of creating a new one.
+  // caller) returns the existing task instead of creating a new one. A repeat
+  // with `expected_blake3` set whose existing task holds other content is
+  // refused with FAILED_PRECONDITION.
   string request_id = 5;
   // Wait up to this many seconds (at most 300) for the task to finish before
   // returning. 0 returns the queued task immediately.
   uint32 wait_seconds = 6;
   // Result detail of the returned task (default SUMMARY).
   ResultView view = 7;
+  // The BLAKE3 hash of the content (64 hex digits, either case), checked
+  // before the task is created: content that hashes differently is refused
+  // with INVALID_ARGUMENT. Only with `media.data`. Empty = not checked.
+  string expected_blake3 = 9;
+  // The content's size in bytes, checked the same way; above the server's
+  // upload cap the request is refused with RESOURCE_EXHAUSTED. Only with
+  // `media.data`. 0 = not checked.
+  uint64 expected_size = 10;
 }
 
 // Opening message of ClassifyStream: everything a ClassifyRequest carries
@@ -93,6 +103,15 @@ message ClassifyStreamInit {
   string request_id = 5;
   uint32 wait_seconds = 6;
   ResultView view = 7;
+  // The BLAKE3 hash of the streamed content (64 hex digits, either case).
+  // The server hashes the bytes as they arrive and refuses the upload with
+  // INVALID_ARGUMENT when the hash differs. Empty = not checked.
+  string expected_blake3 = 8;
+  // The streamed content's size in bytes. Above the server's upload cap the
+  // stream is refused before any content is read; more bytes than this, or
+  // fewer once the stream ends, refuse it with INVALID_ARGUMENT. 0 = not
+  // checked.
+  uint64 expected_size = 9;
 }
 
 // One message of a ClassifyStream: `init` first, then `data` chunks in order.

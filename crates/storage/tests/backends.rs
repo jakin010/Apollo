@@ -1184,6 +1184,19 @@ async fn exercise_results(store: &dyn Storage) {
     assert_eq!(got.items[0].results["general"], fired);
     assert_eq!(got.items[0].results["nsfw"], ModelResult::queued());
     assert_eq!(got.items[0].stopped_by, None);
+    assert_eq!(got.items[0].content_hash, None);
+
+    // An item that arrives with its content hash (an upload hashed while it
+    // was staged) has it stored with the task.
+    let mut hashed = sample_task("R-hashed");
+    hashed.items[0].content_hash = Some("cd56".into());
+    store.create_task(&hashed, None, None).await.unwrap();
+    assert_eq!(
+        store.get_task("R-hashed").await.unwrap().unwrap().items[0]
+            .content_hash
+            .as_deref(),
+        Some("cd56")
+    );
 
     // Failing the item keeps the results it leaves alone; a model failed
     // with it has nothing fired, whatever an earlier write of it said.

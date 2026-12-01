@@ -164,7 +164,7 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `max_download` | size | `"512mb"` | Per‑input download cap (also the `ClassifyStream` upload cap). `0` = unlimited. |
+| `max_download` | size | `"512mb"` | Per‑input download cap (also the upload cap for `ClassifyStream` and inline `media.data`; an `expected_size` over it is refused before the content is accepted, and on `ClassifyStream` before any is sent). `0` = unlimited. |
 | `max_video_seconds` | u32 | `3600` | Reject videos longer than this. `0` = unlimited. |
 | `block_private_ips` | bool | `true` | Refuse hosts resolving to private / loopback / link‑local addresses (SSRF guard). |
 | `allowed_schemes` | list | `["http", "https"]` | URL schemes permitted for remote fetches. |

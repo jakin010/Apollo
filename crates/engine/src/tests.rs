@@ -391,6 +391,7 @@ async fn a_repeated_request_id_returns_the_existing_task() {
         run: Run::Models(vec!["nope".into()]),
         metadata: Default::default(),
         request_id: Some(rid.into()),
+        content_hash: None,
     };
     let same = f
         .engine
@@ -772,6 +773,7 @@ async fn metrics_render_in_the_prometheus_format() {
         run: Run::Models(vec!["nope".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     assert!(f.engine.submit(bad, None).await.is_err());
     f.engine.note_refused("metrics");
@@ -1119,6 +1121,7 @@ fn local_file_submission() -> Submission {
         run: Run::Models(vec!["nsfw".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     }
 }
 
@@ -2218,6 +2221,7 @@ async fn classify_hash_output(
         run: Run::Models(vec!["hash".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     let id = engine.submit(submission, None).await.unwrap().id;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2367,6 +2371,7 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
         run: Run::Models(vec!["hash".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     let id = engine.submit(submission, None).await.unwrap().id;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2383,6 +2388,56 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
         task.items[0].content_hash.as_deref(),
         Some(blake3_hex(&image).as_str())
     );
+}
+
+#[tokio::test]
+async fn an_upload_hashed_by_its_caller_is_not_hashed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_config(dir.path(), 1));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let image = ppm(7);
+    // Not the image's hash, so a worker that hashed the file again would
+    // replace it.
+    let given = blake3_hex(b"hashed while staged");
+    let submission = Submission {
+        input: upload(&engine, &image),
+        run: Run::Models(vec!["hash".into()]),
+        metadata: Default::default(),
+        request_id: None,
+        content_hash: Some(given.clone()),
+    };
+    let id = engine.submit(submission, None).await.unwrap().id;
+    // Stored with the task.
+    let task = storage.get_task(&id).await.unwrap().unwrap();
+    assert_eq!(task.items[0].content_hash.as_deref(), Some(given.as_str()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let task = loop {
+        let task = storage.get_task(&id).await.unwrap().unwrap();
+        if crate::aggregate::task_terminal(task.state) {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "{id} didn't finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(task.items[0].content_hash.as_deref(), Some(given.as_str()));
+
+    // A URL's content is only known once fetched: a hash given with it is
+    // not stored.
+    let submission = Submission {
+        input: Input::Image(apollo_domain::Url {
+            main: "file:///nonexistent/apollo-test.png".into(),
+            fallback: None,
+        }),
+        run: Run::Models(vec!["hash".into()]),
+        metadata: Default::default(),
+        request_id: None,
+        content_hash: Some(given),
+    };
+    let id = engine.submit(submission, None).await.unwrap().id;
+    let task = storage.get_task(&id).await.unwrap().unwrap();
+    assert_eq!(task.items[0].content_hash, None);
 }
 
 #[tokio::test]
@@ -3709,6 +3764,7 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -3950,6 +4006,7 @@ async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -4043,6 +4100,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -4092,6 +4150,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -4451,6 +4510,7 @@ async fn run_to_end(engine: &Engine, storage: &Arc<dyn Storage>, input: Input, r
         run,
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     let id = engine.submit(submission, None).await.unwrap().id;
     wait_terminal(storage, &id).await

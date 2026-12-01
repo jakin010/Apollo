@@ -37,18 +37,22 @@ A validation failure returns `INVALID_ARGUMENT` and no task is created. On succe
 - with `wait_seconds = 0` (the default), as it is now (usually `QUEUED`);
 - otherwise once it finishes, or after `wait_seconds` with whatever state it reached by then, or sooner when the server stops. Either way you get a `Task` back; check `state`.
 
-**Idempotency:** with a `request_id`, submitting again with the same `request_id` (as the same caller) returns the existing task instead of creating a new one, whatever the new request contains. Use it to retry a `Classify` that timed out without risking a duplicate. Keys are scoped to the caller (token subject), so two callers can use the same key. The task's id is made from the caller and the key, so a retry through another instance sharing the database gets the same task. A key is remembered while its task is stored: once [retention](./database.md#retention) removes the task, the same key makes a new task, with the same id.
+**Idempotency:** with a `request_id`, submitting again with the same `request_id` (as the same caller) returns the existing task instead of creating a new one, whatever the new request contains, with one exception: a repeat that sets `expected_blake3` is refused with `FAILED_PRECONDITION` (`request_id '<id>' was already used for other content`) when the existing task's `content_hash` is known and differs, so reusing a key for other content shows up instead of silently answering with the earlier task. An upload's hash is known from the moment its task is stored; a URL's only once it has been fetched, and until then the repeat gets the task. Use it to retry a `Classify` that timed out without risking a duplicate. Keys are scoped to the caller (token subject), so two callers can use the same key. The task's id is made from the caller and the key, so a retry through another instance sharing the database gets the same task. A key is remembered while its task is stored: once [retention](./database.md#retention) removes the task, the same key makes a new task, with the same id.
 
-**Inline content:** `media.data` carries the bytes themselves instead of a `url`. It is bounded by the gRPC message size (4 MiB by default) and by `[limits].max_download`; stream larger files with `ClassifyStream`. The server stages the bytes to a private upload file and removes it when the task finishes.
+**Inline content:** `media.data` carries the bytes themselves instead of a `url`. It is bounded by the gRPC message size (4 MiB by default) and by `[limits].max_download`; stream larger files with `ClassifyStream`. The server hashes the bytes (the task's `content_hash`, set from the start), stages them to a private upload file and removes it when the task finishes.
+
+**Expected content:** `expected_blake3` (64 hex digits, either case) and `expected_size` (bytes) say what `media.data` should be; empty and 0 check nothing. Content of another size, or that hashes differently, is refused with `INVALID_ARGUMENT` before anything is staged or queued; the message gives both sizes, or the BLAKE3 of the content received. An `expected_size` over the upload cap (`[limits].max_download`) is refused with `RESOURCE_EXHAUSTED`, as on `ClassifyStream`. The content is checked before the `request_id` [repeat check](#classifyclassifyrequest--task), so a request whose own bytes don't match its expectations is refused even under a key already used. They only apply to `media.data`: with a `url` or `text` the request is refused with `INVALID_ARGUMENT`. A malformed `expected_blake3` is refused the same way.
 
 ### `ClassifyStream(stream ClassifyChunk) → Task`
 
 Submits one input as a byte stream instead of a URL, useful for local content you don't want to (or can't) expose over HTTP, or files too big for one message.
 
-- The **first** message MUST be the `init` frame (`ClassifyStreamInit`): the input's `kind`, what to `run` (models or a pipeline), and the same optional fields as `Classify` (`metadata`, `request_id`, `wait_seconds`, `view`).
+- The **first** message MUST be the `init` frame (`ClassifyStreamInit`): the input's `kind`, what to `run` (models or a pipeline), and the same optional fields as `Classify` (`metadata`, `request_id`, `wait_seconds`, `view`, `expected_blake3`, `expected_size`).
 - Every later message carries `data` bytes, **in order**. Send as many `data` frames as you like; the server appends each to its staging file as it arrives, so neither side holds the whole input in memory.
 
-The `init` frame is validated (kind, models or pipeline, server capacity) **before** any content is accepted, so a bad request fails fast without uploading anything. A `request_id` already used by the caller returns the existing task without reading the content. The server streams the bytes to an owner‑only staging file (under `[app].cache_dir/uploads`, or a per‑user cache directory), enforcing the upload byte cap (`[limits].max_download`) **incrementally**, then submits it exactly like `Classify`. A second `init`, a stream with no data, or exceeding the cap is rejected (`INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED`) and the staging file is removed. The staged file is also removed once the task finishes.
+The `init` frame is validated (kind, models or pipeline, a well-formed `expected_blake3`, server capacity) **before** any content is accepted, so a bad request fails fast without uploading anything. A `request_id` already used by the caller returns the existing task without reading the content (or `FAILED_PRECONDITION` when `expected_blake3` shows it is other content; see [idempotency](#classifyclassifyrequest--task)). An `expected_size` over the upload cap is refused with `RESOURCE_EXHAUSTED` at once, before any content is sent. The server streams the bytes to an owner‑only staging file (under `[app].cache_dir/uploads`, or a per‑user cache directory), hashing them with BLAKE3 as they arrive and enforcing the upload byte cap (`[limits].max_download`) **incrementally**, then submits it exactly like `Classify`, with its `content_hash` set from the start (the worker does not read the file again for it).
+
+With `expected_size`, the stream is refused with `INVALID_ARGUMENT` as soon as more bytes than that arrive, or once it ends short of it; with `expected_blake3`, once it ends with content that hashes differently (the message gives the BLAKE3 received). Either way nothing is queued. A second `init`, a stream with no data, or exceeding the cap is rejected too (`INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED`). Every refused upload's staging file is removed at once; an accepted one's once its task finishes.
 
 ### `GetTask(GetTaskRequest) → Task`
 
@@ -90,6 +94,8 @@ message ClassifyRequest {
   string     request_id   = 5;              // idempotency key
   uint32     wait_seconds = 6;              // wait up to this long (max 300) for the result
   ResultView view         = 7;              // detail of the returned task
+  string     expected_blake3 = 9;           // BLAKE3 of media.data, checked (empty = not)
+  uint64     expected_size   = 10;          // size of media.data, checked (0 = not)
 }
 
 message Media {
@@ -111,6 +117,8 @@ message ClassifyStreamInit {
   string     request_id   = 5;
   uint32     wait_seconds = 6;
   ResultView view         = 7;
+  string     expected_blake3 = 8;           // BLAKE3 of the streamed content (empty = not checked)
+  uint64     expected_size   = 9;           // its size in bytes (0 = not checked)
 }
 message ClassifyChunk { oneof payload { ClassifyStreamInit init = 1; bytes data = 2; } }
 
@@ -133,6 +141,7 @@ Notes:
 - `models` run as a **set**, concurrently; a pipeline runs its **steps** in order, each step's models concurrently, gated by `stop_if` (see [configuration → pipelines](./configuration.md#pipelinesname--ordered-gated-model-execution)).
 - `metadata`: at most 16 entries; keys 1–64 bytes, values up to 512 bytes. Use it for your own record id, batch name, and so on.
 - `request_id`: up to 128 bytes.
+- `expected_blake3`: 64 hex digits, in either case (the server compares, and reports hashes, in lowercase). `expected_size`: at most the upload cap (`[limits].max_download`).
 - **Text:** send it as `text`, as `media` with `kind = TEXT` and the UTF-8 bytes in `data`, or with `ClassifyStream` (`kind = TEXT`). A text cannot come from a `url`. It is limited to `[limits].max_text` (100 KB by default): inline text over it is rejected with `INVALID_ARGUMENT`, and uploaded text fails the task with `ERROR_TYPE_DECODE`, as does text that is not UTF-8.
 - `AUDIO` is accepted by the schema but no audio models exist yet, so audio input is rejected as incompatible.
 
@@ -154,7 +163,7 @@ message Task {
   google.protobuf.Timestamp finished_at = 10; // unset until finished
   Progress  progress = 11;
   uint32    retries  = 12;                  // retries after transient failures
-  string    content_hash = 13;              // BLAKE3 of the input, once read
+  string    content_hash = 13;              // BLAKE3 of the input (uploads: from the start; otherwise once read)
   string    stopped_by = 14;                // the model whose stop_if gate fired, if one did
   string    pipeline_revision = 15;         // "pl1:…": the pipeline definition the run followed
 }
@@ -241,7 +250,7 @@ message Segment {
 
 - `Task.state` and every `ModelResult.state` are always set. A task is `COMPLETED` once every model was **attempted**; check each result's `state`, since one model may have `FAILED` while the others completed. A task is `FAILED` when the task as a whole failed (its input could not be fetched or decoded, a pipeline step failed, or it was abandoned after repeated crashes); `Task.error` says why.
 - A task whose input is being **retried** after a transient failure stays `PROCESSING`, with `retries` counting the attempts; `error` is only set once it has failed for good.
-- `content_hash` is the lowercase-hex **BLAKE3** of the input as read: the bytes downloaded (from `fallback_url` when that was used) or uploaded, or the text as UTF-8. It is set once the input has been read, so a `QUEUED` task, or one whose input could not be fetched, has none. A task answered entirely from the [result cache](./database.md#result-cache) by its URL has the hash of the bytes those results came from. It lets you match the input against your own records without downloading it again.
+- `content_hash` is the lowercase-hex **BLAKE3** of the input as read: the bytes downloaded (from `fallback_url` when that was used) or uploaded, or the text as UTF-8. It is set once the input has been read, so a `QUEUED` task, or one whose input could not be fetched, has none; except for uploaded content (`media.data` or `ClassifyStream`), which the server hashes as it receives it, so the task has its hash from the start. A task answered entirely from the [result cache](./database.md#result-cache) by its URL has the hash of the bytes those results came from. It lets you match the input against your own records without downloading it again.
 - `results` has one entry per model **in run order**: the pipeline's step order, or the order you listed `models`. Results of models that have not started are `QUEUED`.
 - A `Classification` returns the **top 5 predictions unioned with any label scoring above 0.90**, so a confident sixth label is never dropped (models with a `score_threshold` return the labels at or above it instead).
 - Each prediction has the label's `id` (a class index for `vit` and the text models, a label‑list index for `siglip` with `labels`, a taxonomy child id for `siglip` with a taxonomy, a category id for `pdq`) and its `name` (e.g. `nsfw`, or `food_and_drink.drinks` for a taxonomy child). `ListModels` lists every label a model can predict.
@@ -494,13 +503,15 @@ message BlocklistInfo {
 | Condition | gRPC status |
 |-----------|-------------|
 | Missing `media` / `run`, unknown/disabled/duplicate model, incompatible input, unknown pipeline, metadata or `wait_seconds` over its limit, bad `page_token` | `INVALID_ARGUMENT` |
+| Uploaded content that differs from `expected_size` or `expected_blake3`; an `expected_blake3` that isn't 64 hex digits; either set on a `Classify` with a `url` or `text` | `INVALID_ARGUMENT` |
+| A repeated `request_id` with an `expected_blake3` its existing task's content doesn't have | `FAILED_PRECONDITION` |
 | `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name; `GetHash` with a `hash` that isn't one; `RemoveByReference` with no `reference`; `AddTaskHashes` with a bad time range, a `model` the task has no result of, a hash the task's selected results don't have, or over 5000 selected | `INVALID_ARGUMENT` |
 | Unknown task id, or a task that belongs to another caller | `NOT_FOUND` |
 | `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have; `AddTaskHashes` for a task the caller may not read | `NOT_FOUND` |
 | `Blocklist`: a list no model of this instance matches against; `AddTaskHashes` for a task not `COMPLETED`, or whose selected results have no hashes (no `emit_hashes`) or none in the time range | `FAILED_PRECONDITION` |
 | `Blocklist`: a subject not in `[auth].blocklist_subjects`, or authentication disabled | `PERMISSION_DENIED` |
 | Overloaded: `[app].max_pending` inputs in flight, the memory ceiling exceeded, or a model's own `max_pending` reached | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `memory` or `model` |
-| Content over the upload cap, or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
+| Content over the upload cap (or an `expected_size` over it), or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
 | The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |
 | The server is stopping (ends an open `WatchTask`) | `UNAVAILABLE` |
 | `Blocklist`: a write kept conflicting with other instances' writes to the list; nothing was written, so retry it | `UNAVAILABLE` |
@@ -641,4 +652,4 @@ grpcurl -plaintext -H "authorization: $LISTS" \
 
 With `apollo-client`, the same calls are `Client::create_blocklist`, `add_blocked_hashes`, `remove_blocked_hashes`, `remove_blocked_reference` (`RemoveByReference`), `add_task_hashes` (`AddTaskHashes`), `list_blocked_hashes`, `blocklist_version` and `get_blocked_hash`.
 
-`ClassifyStream` is a client‑streaming RPC (init frame, then data frames); it is normally driven from the generated client (`apollo-client`, which also connects to `https://` endpoints over TLS). Its `Client::classify_stream` takes a `StreamInit` (the media kind, models or a pipeline, and the optional fields) and an async stream of byte chunks, so you can feed a large file or live source incrementally; `Client::classify_stream_bytes` is the convenience for content already in memory.
+`ClassifyStream` is a client‑streaming RPC (init frame, then data frames); it is normally driven from the generated client (`apollo-client`, which also connects to `https://` endpoints over TLS). Its `Client::classify_stream` takes a `StreamInit` (the media kind, models or a pipeline, and the optional fields) and an async stream of byte chunks, so you can feed a large file or live source incrementally (set `expected_blake3` / `expected_size` on the `StreamInit` when you know them, or `StreamInit::expect_content` from a buffer); `Client::classify_stream_bytes` is the convenience for content already in memory, and fills in both from it unless the `StreamInit` sets either. The inline helpers `item::image_data` and `item::video_data` set them too.

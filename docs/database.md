@@ -92,7 +92,7 @@ One row per input within a task. `PRIMARY KEY (task_id, idx)`.
 | `webhook_claim` | TEXT | Who is delivering the `FINISHED` event (`<node>/<process>`), if anyone. |
 | `webhook_claim_until` | INTEGER | Until when (ms, on the database clock) that delivery claim lasts unless renewed. |
 | `retries` | INTEGER | Retry count, compared against `[app].max_retries`. |
-| `content_hash` | TEXT | Lowercase-hex BLAKE3 of the input, once it was read (`Task.content_hash`). |
+| `content_hash` | TEXT | Lowercase-hex BLAKE3 of the input (`Task.content_hash`): for uploaded content (`media.data` or `ClassifyStream`), hashed by the server as it arrived, written with the item; for a URL or text, once the worker has read it. |
 | `stopped_by` | TEXT | For a pipeline: the model whose `stop_if` gate fired, skipping the later steps (`Task.stopped_by`); `NULL` otherwise. |
 | `pipeline_revision` | TEXT | For a pipeline: the revision of its definition the last run followed (`pl1:<sha-256 hex>`, `Task.pipeline_revision`), stored as the run starts; `NULL` for a plain set of models, and before a run. |
 

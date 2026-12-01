@@ -161,6 +161,18 @@ pub(crate) fn request_id(raw: String) -> Result<Option<String>, String> {
     Ok((!raw.is_empty()).then_some(raw))
 }
 
+/// A request's `expected_blake3`: `None` when empty, otherwise its 64 hex
+/// digits in lowercase (the form content hashes are stored and reported in).
+pub(crate) fn expected_blake3(raw: String) -> Result<Option<String>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("`expected_blake3` must be 64 hex digits".into());
+    }
+    Ok(Some(raw.to_ascii_lowercase()))
+}
+
 pub(crate) fn wait_seconds(secs: u32) -> Result<u32, String> {
     if secs > MAX_WAIT_SECONDS {
         return Err(format!(
@@ -931,6 +943,25 @@ mod tests {
         assert!(wait_seconds(300).is_ok() && wait_seconds(301).is_err());
         assert_eq!(request_id(String::new()), Ok(None));
         assert!(request_id("r".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn expected_hashes_are_64_hex_digits_in_either_case() {
+        assert_eq!(expected_blake3(String::new()), Ok(None));
+        let upper = "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262";
+        assert_eq!(
+            expected_blake3(upper.into()),
+            Ok(Some(upper.to_ascii_lowercase()))
+        );
+        for bad in [
+            &upper[..63],
+            &format!("{upper}0"),
+            &format!("{}g", &upper[..63]),
+        ] {
+            assert!(expected_blake3(bad.to_string()).is_err(), "{bad}");
+        }
+        // Not a hex string of another length in disguise.
+        assert!(expected_blake3(format!("{}é", &upper[..62])).is_err());
     }
 
     #[test]

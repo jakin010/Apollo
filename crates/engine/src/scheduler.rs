@@ -274,7 +274,9 @@ impl Engine {
             content_hash,
             used_fallback,
         } = loop {
-            let fetched = self.fetch_item(&item.input).await;
+            let fetched = self
+                .fetch_item(&item.input, item.content_hash.as_deref())
+                .await;
             if let Err(e) = &fetched {
                 self.inner.metrics.fetch_failed(e.is_transient());
             }
@@ -307,7 +309,10 @@ impl Engine {
         };
 
         // Reported with the task; its webhooks carry it from the next event on.
-        if let Some(ch) = &content_hash {
+        // An upload hashed while it was staged has it stored already.
+        if let Some(ch) = &content_hash
+            && item.content_hash.as_ref() != Some(ch)
+        {
             item.content_hash = Some(ch.clone());
             if let Err(e) = self
                 .inner
@@ -1472,8 +1477,18 @@ impl Engine {
     }
 
     /// Fetch the input once: download (with fallback), then decode an image or
-    /// probe a video.
-    async fn fetch_item(&self, input: &Input) -> Result<FetchedInput, EngineError> {
+    /// probe a video. `known` is the item's stored content hash: an upload
+    /// ([`Input::Bytes`]) that has one, hashed while it was staged, is not
+    /// hashed again. A URL's content may have changed since, so it always is.
+    async fn fetch_item(
+        &self,
+        input: &Input,
+        known: Option<&str>,
+    ) -> Result<FetchedInput, EngineError> {
+        let known = match input {
+            Input::Bytes { .. } => known.map(str::to_string),
+            _ => None,
+        };
         if let Input::Bytes { path, .. } = input
             && !self.is_staged_upload(path)
         {
@@ -1485,7 +1500,7 @@ impl Engine {
         let (media, video) = match input {
             Input::Image(url) => (self.fetch_url(url).await?, false),
             Input::Video(url) => (self.fetch_url(url).await?, true),
-            Input::Text(text) => return self.text_input(text.as_str().into()),
+            Input::Text(text) => return self.text_input(text.as_str().into(), None),
             Input::Bytes {
                 path,
                 kind: MediaKind::Text,
@@ -1494,7 +1509,7 @@ impl Engine {
                 let text = String::from_utf8(bytes).map_err(|_| {
                     EngineError::Media(MediaError::Decode("the uploaded text is not UTF-8".into()))
                 })?;
-                return self.text_input(text.into());
+                return self.text_input(text.into(), known);
             }
             Input::Bytes { path, kind } => (
                 LocalMedia::adopt(path.clone()),
@@ -1516,9 +1531,9 @@ impl Engine {
         };
         let used_fallback = media.used_fallback();
         let (fetched, content_hash) = if video {
-            self.video_from_media(media).await?
+            self.video_from_media(media, known).await?
         } else {
-            self.image_from_media(media).await?
+            self.image_from_media(media, known).await?
         };
         Ok(FetchedInput {
             fetched,
@@ -1527,8 +1542,13 @@ impl Engine {
         })
     }
 
-    /// A text input, checked against `[limits].max_text` and hashed.
-    fn text_input(&self, text: Arc<str>) -> Result<FetchedInput, EngineError> {
+    /// A text input, checked against `[limits].max_text` and hashed (unless
+    /// its hash is `known`).
+    fn text_input(
+        &self,
+        text: Arc<str>,
+        known: Option<String>,
+    ) -> Result<FetchedInput, EngineError> {
         if let Some(max) = self.config().limits.max_text_bytes()
             && text.len() as u64 > max
         {
@@ -1537,7 +1557,7 @@ impl Engine {
                 text.len()
             ))));
         }
-        let content_hash = Some(blake3_hex(text.as_bytes()));
+        let content_hash = Some(known.unwrap_or_else(|| blake3_hex(text.as_bytes())));
         Ok(FetchedInput {
             fetched: Fetched::Text(text),
             content_hash,
@@ -1558,13 +1578,15 @@ impl Engine {
         Ok(media)
     }
 
-    /// Decode `media` as an image, hashing its raw bytes.
+    /// Decode `media` as an image, hashing its raw bytes (unless the hash is
+    /// `known`).
     async fn image_from_media(
         &self,
         media: LocalMedia,
+        known: Option<String>,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         let bytes = media.read_bytes()?;
-        let hash = Some(blake3_hex(&bytes));
+        let hash = Some(known.unwrap_or_else(|| blake3_hex(&bytes)));
         let max_pixels = self.live().max_pixels;
         let img =
             tokio::task::spawn_blocking(move || apollo_media::decode_image(&bytes, max_pixels))
@@ -1573,11 +1595,13 @@ impl Engine {
         Ok((Fetched::Image(StillImage::new(img)), hash))
     }
 
-    /// Probe `media` as a video, hashing the file. A hash failure leaves the
-    /// item without a content hash (and uncached), never an error.
+    /// Probe `media` as a video, hashing the file (unless the hash is
+    /// `known`). A hash failure leaves the item without a content hash (and
+    /// uncached), never an error.
     async fn video_from_media(
         &self,
         media: LocalMedia,
+        known: Option<String>,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         // Read the keyframe positions, which plan the frame extraction runs,
         // while the video is probed. Dropped (stopping it) if the video is refused.
@@ -1604,12 +1628,15 @@ impl Engine {
                 ))));
             }
         }
-        let hash = {
-            let p = media.path().to_path_buf();
-            tokio::task::spawn_blocking(move || blake3_file(&p))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
+        let hash = match known {
+            Some(hash) => Some(hash),
+            None => {
+                let p = media.path().to_path_buf();
+                tokio::task::spawn_blocking(move || blake3_file(&p))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            }
         };
         let keyframes = (&mut keyframes.0).await.ok().and_then(Result::ok);
         let share = Arc::new(
