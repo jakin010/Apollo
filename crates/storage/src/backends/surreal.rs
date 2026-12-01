@@ -92,8 +92,23 @@ const SCHEMA: &str = concat!(
     DEFINE TABLE IF NOT EXISTS pdq_list SCHEMALESS;
     DEFINE TABLE IF NOT EXISTS pdq_entry SCHEMALESS;
     DEFINE INDEX IF NOT EXISTS pdq_entry_version ON TABLE pdq_entry FIELDS list, version, hash;
+    DEFINE INDEX IF NOT EXISTS pdq_entry_reference ON TABLE pdq_entry FIELDS list, reference;
+    DEFINE TABLE IF NOT EXISTS migration SCHEMALESS;
 "
 );
+
+/// Clear the reference of tombstones written before removals dropped it,
+/// once: `migration:tombstone_references` records that it ran, so later
+/// starts don't read every `pdq_entry` record again. The update is
+/// idempotent, so stopping between it and the record only means it runs
+/// again on the next start.
+const CLEAR_TOMBSTONE_REFERENCES: &str = "
+    IF !(SELECT VALUE done FROM ONLY migration:tombstone_references) {
+        UPDATE pdq_entry SET reference = NONE WHERE removed = true AND reference != NONE
+            RETURN NONE;
+        UPSERT migration:tombstone_references SET done = true RETURN NONE;
+    };
+";
 
 /// Run `op` until it isn't refused with a write conflict (instances doing the
 /// same at the same moment), a little later each time; at most 8 more tries.
@@ -370,7 +385,8 @@ const BLOCKLIST_APPLY: &str = "
     };
     FOR $h IN $drop {
         UPDATE type::record('pdq_entry', [$list, $h]) SET
-            removed = true, version = $v, updated_by = $actor, updated_at = time::now();
+            removed = true, reference = NONE, version = $v, updated_by = $actor,
+            updated_at = time::now();
     };
     RETURN { found: $head != NONE, version: $v ?? 0, epoch: $head.epoch ?? '', changed: $changed };
     COMMIT TRANSACTION;
@@ -389,6 +405,37 @@ macro_rules! pdq_entry_valid {
             AND (reference = NONE OR type::is_string(reference))"
     };
 }
+
+/// Remove every active entry of `$list` whose reference is `$reference`, as
+/// `$actor`, in one transaction, as [`BLOCKLIST_APPLY`] removes: under the
+/// list's next version, the header's `count` down by as many, nothing
+/// written when none matches. Entries are found by the `(list, reference)`
+/// index. The last statement (before the commit) says what it did, with the
+/// hashes removed.
+const BLOCKLIST_REMOVE_REFERENCE: &str = concat!(
+    "
+    BEGIN TRANSACTION;
+    LET $head = (SELECT version, epoch FROM ONLY type::record('pdq_list', $list));
+    LET $drop = IF $head = NONE { [] } ELSE {
+        (SELECT VALUE hash FROM pdq_entry
+         WHERE list = $list AND reference = $reference AND removed = false AND ",
+    pdq_entry_valid!(),
+    ")
+    };
+    LET $changed = array::len($drop);
+    LET $v = IF $changed = 0 { $head.version } ELSE {
+        (UPDATE type::record('pdq_list', $list) SET
+            version += 1, count -= $changed RETURN VALUE version)[0]
+    };
+    FOR $h IN $drop {
+        UPDATE type::record('pdq_entry', [$list, $h]) SET
+            removed = true, reference = NONE, version = $v, updated_by = $actor,
+            updated_at = time::now();
+    };
+    RETURN { found: $head != NONE, version: $v ?? 0, epoch: $head.epoch ?? '', hashes: $drop };
+    COMMIT TRANSACTION;
+"
+);
 
 // ------------------------------- row types -------------------------------
 // Deserialized from query results / serialized for binds. These implement
@@ -454,6 +501,14 @@ struct AppliedRow {
     version: i64,
     epoch: String,
     changed: i64,
+}
+
+#[derive(SurrealValue)]
+struct RemovedRow {
+    found: bool,
+    version: i64,
+    epoch: String,
+    hashes: Vec<String>,
 }
 
 #[derive(SurrealValue)]
@@ -715,6 +770,13 @@ impl Storage for SurrealStorage {
         // the same moment, and SurrealDB refuses some of them with a write
         // conflict: try again, a little later.
         retry_conflicts(|| async { self.db.query(SCHEMA).await.and_then(|r| r.check()) }).await?;
+        retry_conflicts(|| async {
+            self.db
+                .query(CLEAR_TOMBSTONE_REFERENCES)
+                .await
+                .and_then(|r| r.check())
+        })
+        .await?;
         Ok(())
     }
 
@@ -1987,6 +2049,62 @@ impl Storage for SurrealStorage {
             Some(_) => Err(StorageError::NoSuchList(list.to_string())),
             None => Err(StorageError::Corrupt(
                 "a blocklist write returned nothing".into(),
+            )),
+        }
+    }
+
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(ListVersion, Vec<String>)> {
+        if reference.is_empty() {
+            return Err(StorageError::Invalid("the reference is empty".into()));
+        }
+        // Retried on a write conflict, as `blocklist_apply` is.
+        let mut tries = 0u64;
+        let removed = loop {
+            let attempt = async {
+                let mut resp = self
+                    .db
+                    .query(BLOCKLIST_REMOVE_REFERENCE)
+                    .bind(("list", list.to_string()))
+                    .bind(("reference", reference.to_string()))
+                    .bind(("actor", actor.to_string()))
+                    .await?;
+                if let Some(e) = transaction_error(resp.take_errors()) {
+                    return Err(e);
+                }
+                let last = resp.num_statements().saturating_sub(2);
+                resp.take::<Option<RemovedRow>>(last)
+            };
+            match attempt.await {
+                Ok(row) => break row,
+                Err(e) if is_conflict(&e) && tries < 8 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+                }
+                Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        match removed {
+            Some(r) if r.found => {
+                let mut hashes = r.hashes;
+                hashes.sort();
+                Ok((
+                    ListVersion {
+                        version: r.version as u64,
+                        epoch: r.epoch,
+                        changed: hashes.len() as u64,
+                    },
+                    hashes,
+                ))
+            }
+            Some(_) => Err(StorageError::NoSuchList(list.to_string())),
+            None => Err(StorageError::Corrupt(
+                "a blocklist removal returned nothing".into(),
             )),
         }
     }

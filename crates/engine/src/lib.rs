@@ -63,7 +63,7 @@ mod tests;
 
 pub use aggregate::task_error;
 pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
-pub use blocklist::BlocklistStatus;
+pub use blocklist::{BLOCKLIST_WRITE_MAX, BlocklistStatus, TaskHashes, task_hashes};
 pub use catalog::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
 pub use error::{EngineError, Overload};
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle, Phase, Step};

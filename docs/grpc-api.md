@@ -420,6 +420,8 @@ Only token subjects listed in `[auth].blocklist_subjects` may call it, reads inc
 | `CreateList` | `CreateListRequest` | `BlocklistInfo` | Create the list (version 0, no hashes) unless it exists. Returns it. |
 | `AddHashes` | `AddHashesRequest` | `WriteHashesResponse` | Add hashes, or change the category or reference of hashes the list has, under one new version. |
 | `RemoveHashes` | `RemoveHashesRequest` | `WriteHashesResponse` | Remove hashes, under one new version. |
+| `RemoveByReference` | `RemoveByReferenceRequest` | `WriteHashesResponse` | Remove every hash whose reference is the one given, however many, under one new version. |
+| `AddTaskHashes` | `AddTaskHashesRequest` | `WriteHashesResponse` | Add the PDQ hashes a finished task's `pdq` models returned (`emit_hashes`), with one category and reference: an `AddHashes` of them. |
 | `ListHashes` | `ListHashesRequest` | `ListHashesResponse` | The list's hashes in hash order, a page at a time. |
 | `GetVersion` | `GetVersionRequest` | `BlocklistInfo` | The list's version and size. |
 | `GetHash` | `GetHashRequest` | `BlockedHash` | One hash on the list, with its category and reference; `NOT_FOUND` when the list doesn't have it (never added, or removed). |
@@ -436,6 +438,18 @@ message GetVersionRequest   { string list = 1; }
 message GetHashRequest      { string list = 1; string hash = 2; }              // 64 hex digits, either case
 message AddHashesRequest    { string list = 1; repeated BlockedHash hashes = 2; }  // at most 5000
 message RemoveHashesRequest { string list = 1; repeated string hashes = 2; }       // at most 5000
+message RemoveByReferenceRequest { string list = 1; string reference = 2; }      // 1 to 256 bytes, exact
+
+message AddTaskHashesRequest {
+  string list            = 1;
+  string task_id         = 2;               // a COMPLETED task the caller may read
+  uint32 category        = 3;               // a key of the models' `categories`
+  string reference       = 4;               // stored with each hash; up to 256 bytes, empty for none
+  string model           = 5;               // only this model's hashes; empty for every result's
+  repeated string hashes = 6;               // only these of the task's hashes (at most 5000); empty for all
+  double from            = 7;               // only video frame hashes from `from`
+  double to              = 8;               //   to `to` seconds (both ends included); both 0: no time filter
+}
 
 message WriteHashesResponse {
   uint64 version = 1;                       // the list's version after the call
@@ -464,6 +478,11 @@ message BlocklistInfo {
 - **Versions.** Every call that changes the list makes one new version, whatever it changed; hashes already as asked are left alone, and a call that changes nothing makes none (`changed` = 0, `version` the current one). Calls are idempotent: one sent again after its answer was lost does no harm, but reads `changed` = 0 even when its first try made `version`. A write answered `UNAVAILABLE` because the database didn't answer within `[database].timeout` may still be applied once it does; sending it again is safe.
 - **When it applies.** The instance that answered a write matches against it before the call returns, so tasks it starts afterwards see it, unless it can't bring its copy up after the write (the database stops answering right after committing it, or the list diverged from its copy: see [configuration → Lists in the database](./configuration.md#lists-in-the-database)). The write then still stands and returns its version, the instance counts a failed sync (`apollo_blocklist_sync_failures_total`), and its copy catches up at its next poll that succeeds. Other instances sharing the database follow within `[blocklist].poll_secs`. Results say which version they were matched against (`ModelResult.list_versions`, [above](#results)).
 - **Checks.** A request is refused with `INVALID_ARGUMENT`, writing nothing, when it has no hashes or more than 5000, a hash that isn't 64 hex digits or one twice (in either case), a reference over 256 bytes, or a category the instance's models don't name. Errors name a hash by its place (`hashes[3]`), never by the hash. Upper- and lowercase spellings are one hash. A write that would take the list past `[blocklist].max_entries` is refused with `RESOURCE_EXHAUSTED`.
+- **Removing by reference.** `RemoveByReference` removes every hash of the list stored with exactly that reference (bytes compared, case included), however many there are, in one transaction under one version; `changed` says how many. It takes no batch of hashes, so the 5000 limit doesn't apply: one call removes them all, the list's size at most. A reference no hash has changes nothing (no version). The reference must be 1 to 256 bytes. A removed hash keeps no reference, so a hash removed earlier (by `RemoveHashes` too) is never removed again, nor read back with its old reference.
+- **Adding from a task.** `AddTaskHashes` adds the hashes a task's results carry in `ModelResult.hashes`, which only `pdq` models with `emit_hashes` return ([results](#results)): an image's hash, and a video's distinct frame hashes. `model` keeps one model's (by its label in the task); `from`/`to` keep only a video's frame hashes whose `at` is in that range, leaving out an image's hash; `hashes` keeps only those listed, each of which must be among the hashes the task, `model` and the time range select. Each is added with the request's `category` and `reference`, as an `AddHashes` of them would be: the same checks, versioning, `[blocklist].max_entries`, and the answering instance matching against them on return. A hash the list has with that category and reference is left alone, so the same call sent again changes nothing. The checks, in order:
+  - the request: `INVALID_ARGUMENT` for a reference over 256 bytes, more than 5000 `hashes`, one that isn't 64 hex digits or one twice, or a time range other than `0 <= from <= to`;
+  - the task: `NOT_FOUND` unless it is one the caller may read with `GetTask` (its own, or any as an admin), whatever it holds; `FAILED_PRECONDITION` unless it is `COMPLETED`;
+  - the selection: `INVALID_ARGUMENT` for a category the models don't name, a `model` the task has no result of, a hash of `hashes` that isn't among those selected (named by its place, `hashes[2]`), or more than 5000 hashes selected (narrow it with `model`, `hashes`, `from` and `to`); `FAILED_PRECONDITION` when the results selected have no hashes (the task's `pdq` models need `emit_hashes`), or none in the time range.
 - **Looking up a match.** `GetHash` reads the entry from the database, as it is now: the entry a result's `ModelResult.matches` names, with the reference stored with it. An entry changed or removed since the result was given reads as it is now, or `NOT_FOUND`.
 - **Paging.** `next_page_token` is the last hash of the page. Writes between pages change what later pages hold; `version` tells whether one came in between.
 - **Audit.** Each write is logged with the caller's subject, the list, the number of hashes and the version it made; hashes and references are not.
@@ -475,10 +494,10 @@ message BlocklistInfo {
 | Condition | gRPC status |
 |-----------|-------------|
 | Missing `media` / `run`, unknown/disabled/duplicate model, incompatible input, unknown pipeline, metadata or `wait_seconds` over its limit, bad `page_token` | `INVALID_ARGUMENT` |
-| `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name; `GetHash` with a `hash` that isn't one | `INVALID_ARGUMENT` |
+| `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name; `GetHash` with a `hash` that isn't one; `RemoveByReference` with no `reference`; `AddTaskHashes` with a bad time range, a `model` the task has no result of, a hash the task's selected results don't have, or over 5000 selected | `INVALID_ARGUMENT` |
 | Unknown task id, or a task that belongs to another caller | `NOT_FOUND` |
-| `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have | `NOT_FOUND` |
-| `Blocklist`: a list no model of this instance matches against | `FAILED_PRECONDITION` |
+| `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have; `AddTaskHashes` for a task the caller may not read | `NOT_FOUND` |
+| `Blocklist`: a list no model of this instance matches against; `AddTaskHashes` for a task not `COMPLETED`, or whose selected results have no hashes (no `emit_hashes`) or none in the time range | `FAILED_PRECONDITION` |
 | `Blocklist`: a subject not in `[auth].blocklist_subjects`, or authentication disabled | `PERMISSION_DENIED` |
 | Overloaded: `[app].max_pending` inputs in flight, the memory ceiling exceeded, or a model's own `max_pending` reached | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `memory` or `model` |
 | Content over the upload cap, or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
@@ -607,6 +626,12 @@ grpcurl -plaintext -H "authorization: $LISTS" \
   localhost:8080 apollo.v1.Blocklist/AddHashes
 grpcurl -plaintext -H "authorization: $LISTS" -d '{"list": "known", "page_size": 100}' \
   localhost:8080 apollo.v1.Blocklist/ListHashes
+# The hashes a finished task's pdq model returned (it needs `emit_hashes`), then off again.
+grpcurl -plaintext -H "authorization: $LISTS" \
+  -d '{"list": "known", "task_id": "<task id>", "category": 1, "reference": "case 8"}' \
+  localhost:8080 apollo.v1.Blocklist/AddTaskHashes
+grpcurl -plaintext -H "authorization: $LISTS" -d '{"list": "known", "reference": "case 8"}' \
+  localhost:8080 apollo.v1.Blocklist/RemoveByReference
 grpcurl -plaintext -H "authorization: $LISTS" \
   -d '{"list": "known", "hash": "f8f8f0cee0f4a84f06370a22038f63f0b36e2ed596621e1d33e6339c4e9c9b22"}' \
   localhost:8080 apollo.v1.Blocklist/GetHash
@@ -614,6 +639,6 @@ grpcurl -plaintext -H "authorization: $LISTS" \
 
 (`date -v-1d` is the macOS form; on Linux use `date -u -d '1 day ago' +%FT%TZ`.)
 
-With `apollo-client`, the same calls are `Client::create_blocklist`, `add_blocked_hashes`, `remove_blocked_hashes`, `list_blocked_hashes`, `blocklist_version` and `get_blocked_hash`.
+With `apollo-client`, the same calls are `Client::create_blocklist`, `add_blocked_hashes`, `remove_blocked_hashes`, `remove_blocked_reference` (`RemoveByReference`), `add_task_hashes` (`AddTaskHashes`), `list_blocked_hashes`, `blocklist_version` and `get_blocked_hash`.
 
 `ClassifyStream` is a client‑streaming RPC (init frame, then data frames); it is normally driven from the generated client (`apollo-client`, which also connects to `https://` endpoints over TLS). Its `Client::classify_stream` takes a `StreamInit` (the media kind, models or a pipeline, and the optional fields) and an async stream of byte chunks, so you can feed a large file or live source incrementally; `Client::classify_stream_bytes` is the convenience for content already in memory.

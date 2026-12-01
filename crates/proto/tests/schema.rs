@@ -464,6 +464,22 @@ fn blocklist_messages() {
     scalar(&remove["hashes"], 2, Type::String, Repeated);
     assert_eq!(remove.len(), 2);
 
+    let by_ref = fields_by_name(&msgs["RemoveByReferenceRequest"]);
+    scalar(&by_ref["list"], 1, Type::String, Optional);
+    scalar(&by_ref["reference"], 2, Type::String, Optional);
+    assert_eq!(by_ref.len(), 2);
+
+    let from_task = fields_by_name(&msgs["AddTaskHashesRequest"]);
+    scalar(&from_task["list"], 1, Type::String, Optional);
+    scalar(&from_task["task_id"], 2, Type::String, Optional);
+    scalar(&from_task["category"], 3, Type::Uint32, Optional);
+    scalar(&from_task["reference"], 4, Type::String, Optional);
+    scalar(&from_task["model"], 5, Type::String, Optional);
+    scalar(&from_task["hashes"], 6, Type::String, Repeated);
+    scalar(&from_task["from"], 7, Type::Double, Optional);
+    scalar(&from_task["to"], 8, Type::Double, Optional);
+    assert_eq!(from_task.len(), 8);
+
     // Field 3 of both writes is kept for an `expected_version`.
     for name in ["AddHashesRequest", "RemoveHashesRequest"] {
         let reserved: Vec<(i32, i32)> = msgs[name]
@@ -530,6 +546,14 @@ fn services_and_methods() {
                 unary("RemoveHashesRequest", "WriteHashesResponse")
             ),
             (
+                "RemoveByReference".to_string(),
+                unary("RemoveByReferenceRequest", "WriteHashesResponse")
+            ),
+            (
+                "AddTaskHashes".to_string(),
+                unary("AddTaskHashesRequest", "WriteHashesResponse")
+            ),
+            (
                 "ListHashes".to_string(),
                 unary("ListHashesRequest", "ListHashesResponse")
             ),
@@ -564,6 +588,8 @@ fn services_and_methods() {
     for name in [
         "BlockedHash",
         "AddHashesRequest",
+        "AddTaskHashesRequest",
+        "RemoveByReferenceRequest",
         "BlocklistInfo",
         "GetHashRequest",
     ] {

@@ -141,6 +141,54 @@ async fn a_write_on_one_instance_reaches_the_others_within_a_poll() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_by_reference_reaches_the_others_within_a_poll() {
+    fleet_test(|fleet| async move {
+        fleet.store.blocklist_create("known").await.unwrap();
+        let a = fleet.start("a", &pdq_db_model("known")).await;
+        let b = fleet.start("b", &pdq_db_model("known")).await;
+        a.load_blocklists().await.unwrap();
+        b.load_blocklists().await.unwrap();
+        let image = ppm(64, 64, 7);
+        let hash = pdq_hex(&image);
+        let other = "ab".repeat(32);
+        let case = |hash: &str| apollo_domain::BlockedHash {
+            reference: Some("case 7".into()),
+            ..entry(hash)
+        };
+        let adds = vec![case(&hash), case(&other)];
+        let added = a
+            .on(move |e| async move { e.blocklist_add("known", adds, "admin").await.unwrap() })
+            .await;
+        assert_eq!(added.version, 1);
+        assert!(
+            wait_within(2 * POLL, || b.copy_version() == Some(1)).await,
+            "B didn't sync within two polls"
+        );
+        assert_eq!(b.hash_names(&fleet, &image).await, ["known"]);
+
+        // Removed on B by their reference: gone there at once, and on A
+        // within two polls.
+        let removed = b
+            .on(|e| async move {
+                e.blocklist_remove_reference("known", "case 7", "admin")
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!((removed.version, removed.changed), (2, 2));
+        assert!(b.hash_names(&fleet, &image).await.is_empty());
+        assert!(
+            wait_within(2 * POLL, || a.copy_version() == Some(2)).await,
+            "A didn't sync within two polls"
+        );
+        assert!(!a.copy_has(&hash) && !a.copy_has(&other));
+        assert!(a.hash_names(&fleet, &image).await.is_empty());
+        assert_eq!((a.sync_failures(), b.sync_failures()), (0, 0));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_poll_the_database_doesnt_answer_keeps_the_copy() {
     fleet_test(|fleet| async move {
         fleet.store.blocklist_create("known").await.unwrap();

@@ -580,8 +580,9 @@ pub trait Storage: Send + Sync {
     // Shared PDQ blocklists: one record per list (its header), and one per
     // (list, hash) entry, stamped with the list version that last changed
     // it. A removed entry stays as a tombstone, so readers catching up from
-    // a version drop it too. A list exists only once created: a missing list
-    // is never read as an empty one.
+    // a version drop it too; a tombstone keeps its hash and category, never
+    // its reference. A list exists only once created: a missing list is
+    // never read as an empty one.
 
     /// Create the list `list` (version 0, a new random epoch, no entries)
     /// unless it exists. Returns its header afterwards, this call's or the
@@ -593,12 +594,13 @@ pub trait Storage: Send + Sync {
 
     /// Add `adds` (or change their category or reference) and remove
     /// `removes` from `list`, as `actor`, in one transaction under one new
-    /// version. Hashes are normalized (lowercase); one listed twice is
-    /// refused with [`StorageError::Invalid`]. Entries that already are as
-    /// asked are left alone, and a write that changes nothing leaves the
-    /// version too. Fails with [`StorageError::NoSuchList`], writing nothing,
-    /// when `list` doesn't exist; with [`StorageError::Contended`] when it
-    /// kept conflicting with other writers (worth retrying later).
+    /// version; a removed entry drops its reference. Hashes are normalized
+    /// (lowercase); one listed twice is refused with
+    /// [`StorageError::Invalid`]. Entries that already are as asked are left
+    /// alone, and a write that changes nothing leaves the version too. Fails
+    /// with [`StorageError::NoSuchList`], writing nothing, when `list`
+    /// doesn't exist; with [`StorageError::Contended`] when it kept
+    /// conflicting with other writers (worth retrying later).
     ///
     /// The write is idempotent, so it is safe to run again after an error
     /// whose outcome is unknown (a lost answer); but then it may report
@@ -612,6 +614,20 @@ pub trait Storage: Send + Sync {
         removes: &[String],
         actor: &str,
     ) -> Result<ListVersion, StorageError>;
+
+    /// Remove every active entry of `list` whose reference is `reference`
+    /// (compared exactly), as `actor`, in one transaction under one new
+    /// version, however many there are; rows of the wrong shape are left
+    /// alone. Returns the write, as [`Storage::blocklist_apply`] does, and
+    /// the hashes it removed (in hash order). Removing nothing leaves the
+    /// version. Fails with [`StorageError::Invalid`] for an empty
+    /// `reference`, and as [`Storage::blocklist_apply`] does otherwise.
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(ListVersion, Vec<String>), StorageError>;
 
     /// Up to `limit` entries of `list` changed after `after` (a version and
     /// a hash, compared lowercased: `(0, "")` for all), removals included,

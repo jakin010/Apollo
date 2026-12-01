@@ -280,6 +280,16 @@ impl Storage for HeldCreate {
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await
+    }
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -850,6 +860,19 @@ impl Storage for Stalled {
         )
         .await
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.call(
+            "blocklist_remove_reference",
+            self.inner
+                .blocklist_remove_reference(list, reference, actor),
+        )
+        .await
+    }
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -1293,6 +1316,16 @@ impl Storage for FailFinish {
         actor: &str,
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
+    }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await
     }
     async fn blocklist_changes(
         &self,

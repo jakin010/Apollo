@@ -978,6 +978,22 @@ impl Storage for Probe {
         }
         r
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.pass(Call::BlocklistWrite(list.into(), 0)).await;
+        let r = self
+            .inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await;
+        if let Ok((removed, _)) = &r {
+            self.done(Call::BlocklistWrite(list.into(), removed.version));
+        }
+        r
+    }
     async fn blocklist_changes(
         &self,
         list: &str,

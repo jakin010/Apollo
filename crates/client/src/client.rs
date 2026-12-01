@@ -13,11 +13,12 @@ use apollo_proto::classify_chunk::Payload;
 use apollo_proto::classify_stream_init::Run;
 use apollo_proto::inference_client::InferenceClient;
 use apollo_proto::{
-    AddHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest, ClassifyChunk,
-    ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetHashRequest, GetTaskRequest,
-    GetVersionRequest, ListHashesRequest, ListHashesResponse, ListModelsRequest,
+    AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest,
+    ClassifyChunk, ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetHashRequest,
+    GetTaskRequest, GetVersionRequest, ListHashesRequest, ListHashesResponse, ListModelsRequest,
     ListModelsResponse, ListTasksRequest, ListTasksResponse, MediaKind, ModelList,
-    RemoveHashesRequest, ResultView, Task, WatchTaskRequest, WriteHashesResponse,
+    RemoveByReferenceRequest, RemoveHashesRequest, ResultView, Task, WatchTaskRequest,
+    WriteHashesResponse,
 };
 
 use pasetors::claims::Claims;
@@ -396,6 +397,45 @@ impl Client {
             .blocklist
             .clone()
             .remove_hashes(req)
+            .await?
+            .into_inner())
+    }
+
+    /// Remove every hash of the blocklist `list` whose reference is
+    /// `reference` (1 to 256 bytes, compared exactly), however many, under
+    /// one new version; `changed` says how many. A reference no hash has
+    /// changes nothing.
+    pub async fn remove_blocked_reference(
+        &self,
+        list: impl Into<String>,
+        reference: impl Into<String>,
+    ) -> Result<WriteHashesResponse, ClientError> {
+        let req = self.request(RemoveByReferenceRequest {
+            list: list.into(),
+            reference: reference.into(),
+        })?;
+        Ok(self
+            .blocklist
+            .clone()
+            .remove_by_reference(req)
+            .await?
+            .into_inner())
+    }
+
+    /// Add the PDQ hashes a finished task's `pdq` models returned (with
+    /// `emit_hashes`) to a blocklist: those `request` selects (its `model`,
+    /// `hashes`, `from` and `to`; all of them when left empty), with its
+    /// `category` and `reference`. The task must be one this client may
+    /// read with [`Client::get_task`].
+    pub async fn add_task_hashes(
+        &self,
+        request: AddTaskHashesRequest,
+    ) -> Result<WriteHashesResponse, ClientError> {
+        let req = self.request(request)?;
+        Ok(self
+            .blocklist
+            .clone()
+            .add_task_hashes(req)
             .await?
             .into_inner())
     }

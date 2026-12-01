@@ -1837,6 +1837,7 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     );
     assert_eq!(all[1].entry, c, "a change carries the entry");
     assert_eq!(all[2].entry.category, 3, "a tombstone keeps its category");
+    assert_eq!(all[2].entry.reference, None, "but not its reference");
     for page in [1, 2, 3] {
         assert_eq!(all_changes(store, "bl", (0, ""), page).await, all);
     }
@@ -1960,6 +1961,195 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     assert_eq!(all_entries(store, "bl3", 5).await, [without]);
 }
 
+/// Removing a list's entries by reference, and tombstones without one.
+async fn exercise_blocklist_references(store: &dyn Storage) {
+    let refused = store
+        .blocklist_remove_reference("refs", "case-1", "admin")
+        .await;
+    assert!(
+        matches!(refused, Err(StorageError::NoSuchList(ref l)) if l == "refs"),
+        "{refused:?}"
+    );
+    let created = store.blocklist_create("refs").await.unwrap();
+    let changed = |version, changed| ListVersion {
+        version,
+        epoch: created.epoch.clone(),
+        changed,
+    };
+    let refused = store.blocklist_remove_reference("refs", "", "admin").await;
+    assert!(
+        matches!(refused, Err(StorageError::Invalid(_))),
+        "{refused:?}"
+    );
+    let apply = |adds: Vec<BlockedHash>, removes: Vec<String>| async move {
+        store
+            .blocklist_apply("refs", &adds, &removes, "admin")
+            .await
+            .unwrap()
+    };
+    let remove = |reference: &'static str| async move {
+        store
+            .blocklist_remove_reference("refs", reference, "admin")
+            .await
+            .unwrap()
+    };
+    let header = || async { store.blocklist_header("refs").await.unwrap().unwrap() };
+
+    // Three entries with `case-1`, of two categories; others with another
+    // reference, one differing only in case, and none.
+    let adds = vec![
+        blocked('1', 1, Some("case-1")),
+        blocked('2', 2, Some("case-1")),
+        blocked('3', 1, Some("case-1")),
+        blocked('4', 1, Some("case-2")),
+        blocked('5', 1, Some("Case-1")),
+        blocked('6', 1, None),
+    ];
+    assert_eq!(apply(adds, vec![]).await, changed(1, 6));
+    // One of them removed by hash: its tombstone keeps no reference.
+    assert_eq!(apply(vec![], vec![pdq('3')]).await, changed(2, 1));
+    // The changes after version 1 (past every hash of it).
+    let tomb = all_changes(store, "refs", (1, &pdq('f')), 10).await;
+    assert_eq!(
+        tomb,
+        [BlocklistChange {
+            entry: blocked('3', 1, None),
+            removed: true,
+            version: 2,
+        }]
+    );
+
+    // A reference no active entry has: nothing, and no version.
+    assert_eq!(remove("case-9").await, (changed(2, 0), vec![]));
+    // Every active entry with it, exactly, under one version.
+    assert_eq!(
+        remove("case-1").await,
+        (changed(3, 2), vec![pdq('1'), pdq('2')])
+    );
+    let h = header().await;
+    assert_eq!((h.version, h.count), (3, 3));
+    assert_eq!(
+        all_entries(store, "refs", 10).await,
+        [
+            blocked('4', 1, Some("case-2")),
+            blocked('5', 1, Some("Case-1")),
+            blocked('6', 1, None),
+        ]
+    );
+    // Their tombstones keep their category, not their reference.
+    assert_eq!(
+        all_changes(store, "refs", (2, &pdq('f')), 10).await,
+        [
+            BlocklistChange {
+                entry: blocked('1', 1, None),
+                removed: true,
+                version: 3,
+            },
+            BlocklistChange {
+                entry: blocked('2', 2, None),
+                removed: true,
+                version: 3,
+            },
+        ]
+    );
+    // Again: nothing left with it.
+    assert_eq!(remove("case-1").await, (changed(3, 0), vec![]));
+    // Added back with it, it goes the same way.
+    assert_eq!(
+        apply(vec![blocked('1', 1, Some("case-1"))], vec![]).await,
+        changed(4, 1)
+    );
+    assert_eq!(remove("case-1").await, (changed(5, 1), vec![pdq('1')]));
+
+    // However many share it, in one version.
+    let many: Vec<BlockedHash> = (0..300u32)
+        .map(|i| BlockedHash {
+            hash: format!("{:064x}", 0xa000 + i),
+            category: 1,
+            reference: Some("batch".into()),
+        })
+        .collect();
+    assert_eq!(apply(many.clone(), vec![]).await, changed(6, 300));
+    let (written, hashes) = remove("batch").await;
+    assert_eq!(written, changed(7, 300));
+    assert_eq!(
+        hashes,
+        many.iter().map(|e| e.hash.clone()).collect::<Vec<_>>()
+    );
+    let h = header().await;
+    assert_eq!((h.version, h.count), (7, 3));
+    // Another list's entries with it are its own.
+    store.blocklist_create("refs2").await.unwrap();
+    store
+        .blocklist_apply("refs2", &[blocked('4', 1, Some("case-2"))], &[], "admin")
+        .await
+        .unwrap();
+    assert_eq!(remove("case-2").await, (changed(8, 1), vec![pdq('4')]));
+    assert_eq!(
+        all_entries(store, "refs2", 10).await,
+        [blocked('4', 1, Some("case-2"))]
+    );
+}
+
+/// The list `old` with two entries with the reference `case-1`, before
+/// [`assert_old_tombstones_cleared`]: the caller then removes `pdq('7')` by
+/// hand, keeping its reference, as removals did before they cleared it.
+async fn plant_old_tombstone_list(store: &dyn Storage) {
+    store.blocklist_create("old").await.unwrap();
+    store
+        .blocklist_apply(
+            "old",
+            &[
+                blocked('7', 1, Some("case-1")),
+                blocked('8', 1, Some("case-1")),
+            ],
+            &[],
+            "admin",
+        )
+        .await
+        .unwrap();
+}
+
+/// After [`plant_old_tombstone_list`] and the hand-made tombstone: removal
+/// by reference leaves it alone, and the migration clears its reference.
+async fn assert_old_tombstones_cleared(store: &dyn Storage) {
+    let (written, hashes) = store
+        .blocklist_remove_reference("old", "case-1", "admin")
+        .await
+        .unwrap();
+    assert_eq!((written.version, written.changed), (2, 1));
+    assert_eq!(hashes, [pdq('8')]);
+    let before = all_changes(store, "old", (0, ""), 10).await;
+    assert_eq!(
+        before[0].entry,
+        blocked('7', 1, Some("case-1")),
+        "an old tombstone"
+    );
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let after = all_changes(store, "old", (0, ""), 10).await;
+    assert_eq!(
+        after,
+        [
+            BlocklistChange {
+                entry: blocked('7', 1, None),
+                removed: true,
+                version: 1,
+            },
+            BlocklistChange {
+                entry: blocked('8', 1, None),
+                removed: true,
+                version: 2,
+            },
+        ]
+    );
+    // Active entries keep theirs.
+    assert_eq!(
+        store.blocklist_get("refs", &pdq('5')).await.unwrap(),
+        Some(blocked('5', 1, Some("Case-1")))
+    );
+}
+
 /// Each token tries to claim L6 at the same moment.
 async fn futures_lite_join(store: &dyn Storage, tokens: &[String]) -> Vec<Option<u32>> {
     let leases: Vec<Lease<'_>> = tokens
@@ -1996,6 +2186,7 @@ async fn sqlite_backend_contract() {
     exercise_auth(&store).await;
     let other = SqliteStorage::connect(&cfg).await.unwrap();
     exercise_blocklist(&store, &other).await;
+    exercise_blocklist_references(&store).await;
     // Blocklist rows of the wrong shape (written by hand) are left out, not
     // a failure of every read.
     let raw = sqlx::SqlitePool::connect(&format!("sqlite://{}", cfg.path))
@@ -2019,6 +2210,25 @@ async fn sqlite_backend_contract() {
         .unwrap();
     }
     assert_blocklist_skips_malformed(&store).await;
+    // A tombstone from before removals cleared the reference.
+    plant_old_tombstone_list(&store).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE pdq_entry SET removed = 1 WHERE list = 'old' AND hash = '{}'",
+        pdq('7')
+    )))
+    .execute(&raw)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE pdq_list SET count = count - 1 WHERE list = 'old'")
+        .execute(&raw)
+        .await
+        .unwrap();
+    // A database from before that migration: without the reference index.
+    sqlx::query("DROP INDEX idx_pdq_entry_reference")
+        .execute(&raw)
+        .await
+        .unwrap();
+    assert_old_tombstones_cleared(&store).await;
 }
 
 /// After [`exercise_blocklist`] and rows of the wrong shape planted in `bl`:
@@ -2093,6 +2303,8 @@ async fn surreal_backend_contract() {
         exercise_auth(&store).await;
         let other = SurrealStorage::connect(&other_cfg).await.unwrap();
         exercise_blocklist(&store, &other).await;
+        exercise_blocklist_references(&store).await;
+        plant_old_tombstone_list(&store).await;
         // A revocation row of the wrong shape (written by hand) is left out,
         // not a failure of every read.
         let raw = surrealdb::engine::any::connect(raw_url).await.unwrap();
@@ -2177,6 +2389,37 @@ async fn surreal_backend_contract() {
             .unwrap();
         }
         assert_blocklist_skips_malformed(&store).await;
+        // A tombstone from before removals cleared the reference, in a
+        // database from before that migration.
+        raw.query(format!(
+            "UPDATE pdq_entry:['old', '{}'] SET removed = true;
+             UPDATE pdq_list:old SET count -= 1;
+             DELETE migration:tombstone_references;",
+            pdq('7')
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_old_tombstones_cleared(&store).await;
+        // It runs once: later starts leave the table alone.
+        let h7 = pdq('7');
+        raw.query(format!(
+            "UPDATE pdq_entry:['old', '{h7}'] SET reference = 'case-1'"
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        store.migrate().await.unwrap();
+        let mut kept = raw
+            .query(format!(
+                "SELECT VALUE reference FROM ONLY pdq_entry:['old', '{h7}']"
+            ))
+            .await
+            .unwrap();
+        let kept: Option<String> = kept.take(0).unwrap();
+        assert_eq!(kept.as_deref(), Some("case-1"));
         // A write to a list whose header was broken by hand fails at once,
         // with the statement's own error: nothing to retry.
         raw.query("UPDATE pdq_list:bl3 SET version = 'x'")

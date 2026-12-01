@@ -333,17 +333,13 @@ impl Inference for InferenceService {
 }
 
 impl InferenceService {
-    /// Load task `id` if `caller` may see it. A task that exists but belongs to
-    /// someone else yields the same `NOT_FOUND` as a missing one.
+    /// [`visible_task`] on this service's engine.
     async fn visible_task(
         &self,
         id: &str,
         caller: Option<&Caller>,
     ) -> Result<apollo_domain::Task, Status> {
-        match self.engine.get_task(id).await.map_err(engine_to_status)? {
-            Some(task) if may_access(caller, &task) => Ok(task),
-            _ => Err(Status::not_found(format!("task '{id}' not found"))),
-        }
+        visible_task(&self.engine, id, caller).await
     }
 
     /// The task an earlier submission with this `request_id` created, if any.
@@ -446,15 +442,28 @@ fn remove_upload(path: &Path) {
     }
 }
 
+/// Load task `id` from `engine` if `caller` may see it. A task that exists
+/// but belongs to someone else yields the same `NOT_FOUND` as a missing one.
+pub(crate) async fn visible_task(
+    engine: &Engine,
+    id: &str,
+    caller: Option<&Caller>,
+) -> Result<apollo_domain::Task, Status> {
+    match engine.get_task(id).await.map_err(engine_to_status)? {
+        Some(task) if may_access(caller, &task) => Ok(task),
+        _ => Err(Status::not_found(format!("task '{id}' not found"))),
+    }
+}
+
 /// The authenticated caller, or `None` when authentication is disabled.
-fn caller<T>(request: &Request<T>) -> Option<Caller> {
+pub(crate) fn caller<T>(request: &Request<T>) -> Option<Caller> {
     request.extensions().get::<Caller>().cloned()
 }
 
 /// Whether `caller` may read / cancel `task`: always without authentication;
 /// otherwise admins, and the subject that submitted it. Tasks submitted while
 /// authentication was disabled have no owner and are admin-only.
-fn may_access(caller: Option<&Caller>, task: &apollo_domain::Task) -> bool {
+pub(crate) fn may_access(caller: Option<&Caller>, task: &apollo_domain::Task) -> bool {
     match caller {
         None => true,
         Some(c) if c.admin => true,
@@ -520,6 +529,8 @@ pub(crate) fn engine_to_status(e: EngineError) -> Status {
         EngineError::Storage(StorageError::NoSuchList(_)) => Status::not_found(e.to_string()),
         EngineError::Storage(StorageError::Invalid(_)) => Status::invalid_argument(e.to_string()),
         EngineError::Storage(StorageError::Contended(_)) => Status::unavailable(e.to_string()),
+        EngineError::Invalid(_) => Status::invalid_argument(e.to_string()),
+        EngineError::Precondition(_) => Status::failed_precondition(e.to_string()),
         // Every instance would refuse it too.
         EngineError::ListFull(message) => too_large(message),
         // A watch ended by the stop: another instance can take it up.
@@ -754,6 +765,14 @@ pub(crate) mod tests {
             (
                 EngineError::Config("category 9".into()),
                 Code::InvalidArgument,
+            ),
+            (
+                EngineError::Invalid("hashes[1]".into()),
+                Code::InvalidArgument,
+            ),
+            (
+                EngineError::Precondition("not completed".into()),
+                Code::FailedPrecondition,
             ),
         ] {
             assert_eq!(engine_to_status(error).code(), code);

@@ -4144,6 +4144,291 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
     }
 }
 
+#[tokio::test]
+async fn a_removal_by_reference_applies_here_before_it_returns() {
+    let f = fixture_with(&pdq_db_config(0)).await;
+    let (image, other) = (ppm(7), ppm(99));
+    let (hash, other_hash) = (pdq_hex(&image), pdq_hex(&other));
+    assert!(matches!(
+        f.engine
+            .blocklist_remove_reference("other", "case 7", "admin")
+            .await,
+        Err(EngineError::UnknownList(_))
+    ));
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let kept = apollo_domain::BlockedHash {
+        reference: Some("case 8".into()),
+        ..blocked(&other_hash, 2)
+    };
+    f.engine
+        .blocklist_add("known", vec![blocked(&hash, 1), kept.clone()], "admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &image)).await,
+        ["known"]
+    );
+
+    // Removed by its reference: gone from this instance's copy at once.
+    let removed = f
+        .engine
+        .blocklist_remove_reference("known", "case 7", "admin")
+        .await
+        .unwrap();
+    assert_eq!((removed.version, removed.changed), (2, 1));
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(2));
+    assert!(!f.engine.blocklist_copy_has("known", &hash));
+    assert!(f.engine.blocklist_copy_has("known", &other_hash));
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert!(c.predictions.is_empty(), "{c:?}");
+    assert_eq!(c.list_version, Some(2));
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &other)).await,
+        ["other"]
+    );
+    // Again: nothing to remove, no version.
+    let again = f
+        .engine
+        .blocklist_remove_reference("known", "case 7", "admin")
+        .await
+        .unwrap();
+    assert_eq!((again.version, again.changed), (2, 0));
+    let (page, _) = f.engine.blocklist_page("known", None, 10).await.unwrap();
+    assert_eq!(page, [kept]);
+}
+
+/// [`pdq_db_config`] with `emit_hashes`, and two more `pdq` models on the
+/// list: `twin`, also returning hashes, and `plain`, which doesn't.
+fn pdq_db_emitting_config() -> String {
+    let model = |name: &str, emit: bool| {
+        format!(
+            "[models.{name}]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
+             list = \"known\"\ncategories = {{ 1 = \"known\", 2 = \"other\" }}\n\
+             min_quality = 0\nemit_hashes = {emit}\n"
+        )
+    };
+    format!(
+        "{}{}{}",
+        pdq_db_config(0).replace("min_quality = 0\n", "min_quality = 0\nemit_hashes = true\n"),
+        model("twin", true),
+        model("plain", false)
+    )
+}
+
+#[tokio::test]
+async fn a_finished_tasks_hashes_go_on_a_list() {
+    use crate::TaskHashes;
+
+    let f = fixture_with(&pdq_db_emitting_config()).await;
+    // A model whose list never loaded fails: the list comes first.
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let image = ppm(7);
+    let hash = pdq_hex(&image);
+    let task = run_to_end(
+        &f.engine,
+        &f.storage,
+        upload(&f.engine, &image),
+        Run::Models(vec!["hash".into(), "twin".into(), "plain".into()]),
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+
+    // Every result's hashes, each once (two models returned the same one).
+    let all = crate::task_hashes(&task, &TaskHashes::default()).unwrap();
+    assert_eq!(all, std::slice::from_ref(&hash));
+    let pick = |model: Option<&str>, hashes: Vec<String>, between| TaskHashes {
+        model: model.map(str::to_string),
+        hashes,
+        between,
+    };
+    assert_eq!(
+        crate::task_hashes(&task, &pick(Some("twin"), vec![], None)).unwrap(),
+        std::slice::from_ref(&hash)
+    );
+    assert_eq!(
+        crate::task_hashes(&task, &pick(None, vec![hash.to_uppercase()], None)).unwrap(),
+        std::slice::from_ref(&hash)
+    );
+    // A model that returned none, one the task never ran, a hash it doesn't
+    // have, and a time range (an image has no frames).
+    let other = "ab".repeat(32);
+    for (p, refused) in [
+        (
+            pick(Some("plain"), vec![], None),
+            "model 'plain' returned no PDQ hashes",
+        ),
+        (
+            pick(Some("nope"), vec![], None),
+            "no result of model 'nope'",
+        ),
+        (
+            pick(None, vec![hash.clone(), other.clone()], None),
+            "hashes[1] is not among the PDQ hashes selected",
+        ),
+        (
+            pick(None, vec![hash.clone(), hash.to_uppercase()], None),
+            "hashes[1] repeats an earlier hash",
+        ),
+        (
+            pick(None, vec!["abc".into()], None),
+            "hashes[0] is not a PDQ hash",
+        ),
+        (
+            pick(None, vec![], Some((0.0, 10.0))),
+            "of a video frame from 0 to 10",
+        ),
+    ] {
+        let e = crate::task_hashes(&task, &p).unwrap_err();
+        assert!(e.to_string().contains(refused), "{e}");
+        assert!(!e.to_string().contains(&other), "{e}");
+        let precondition = matches!(e, EngineError::Precondition(_));
+        assert_eq!(
+            precondition,
+            refused.contains("returned no") || refused.contains("video frame"),
+            "{e:?}"
+        );
+    }
+
+    // Refused, writing nothing: a list no model here matches against, a
+    // category the models don't name, and a task not finished.
+    let add = |category: u32, pick: TaskHashes| {
+        let (engine, task) = (f.engine.clone(), task.clone());
+        async move {
+            engine
+                .blocklist_add_task(
+                    "known",
+                    &task,
+                    &pick,
+                    category,
+                    Some("case 9".into()),
+                    "admin",
+                )
+                .await
+        }
+    };
+    assert!(matches!(
+        f.engine
+            .blocklist_add_task("other", &task, &TaskHashes::default(), 1, None, "admin")
+            .await,
+        Err(EngineError::UnknownList(_))
+    ));
+    assert!(matches!(
+        add(9, TaskHashes::default()).await,
+        Err(EngineError::Invalid(_))
+    ));
+    let unfinished = Task {
+        state: TaskState::Processing,
+        ..task.clone()
+    };
+    assert!(matches!(
+        f.engine
+            .blocklist_add_task(
+                "known",
+                &unfinished,
+                &TaskHashes::default(),
+                1,
+                None,
+                "admin"
+            )
+            .await,
+        Err(EngineError::Precondition(_))
+    ));
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(0));
+
+    // Added with the category and reference, and matched at once.
+    let written = add(1, TaskHashes::default()).await.unwrap();
+    assert_eq!((written.version, written.changed), (1, 1));
+    assert_eq!(
+        f.engine.blocklist_get("known", &hash).await.unwrap(),
+        Some(apollo_domain::BlockedHash {
+            hash: hash.clone(),
+            category: 1,
+            reference: Some("case 9".into()),
+        })
+    );
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &image)).await,
+        ["known"]
+    );
+    // Again: left alone.
+    let again = add(1, TaskHashes::default()).await.unwrap();
+    assert_eq!((again.version, again.changed), (1, 0));
+}
+
+#[tokio::test]
+async fn a_videos_frame_hashes_go_on_a_list_by_time() {
+    use crate::TaskHashes;
+
+    if !apollo_media::testing::have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let f = fixture_with(&pdq_db_emitting_config()).await;
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let video = apollo_media::testing::sample_video(f._dir.path());
+    let path = f.engine.ensure_upload_dir().unwrap().join("clip.mp4");
+    std::fs::copy(&video, &path).unwrap();
+    let input = Input::Bytes {
+        path,
+        kind: MediaKind::Video,
+    };
+    let task = run_to_end(
+        &f.engine,
+        &f.storage,
+        input,
+        Run::Models(vec!["hash".into()]),
+    )
+    .await;
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &task.items[0].results["hash"].output else {
+        panic!("no scan in {task:?}");
+    };
+    let frames = &scan.aggregated.hashes;
+    assert!(frames.len() > 2, "{frames:?}");
+
+    // The frames up to the second hash's time, both ends included.
+    let to = frames[1].at;
+    let early: Vec<String> = frames
+        .iter()
+        .filter(|h| h.at <= to)
+        .map(|h| h.hash.clone())
+        .collect();
+    assert!(early.len() >= 2 && early.len() < frames.len(), "{frames:?}");
+    let between = TaskHashes {
+        between: Some((0.0, to)),
+        ..TaskHashes::default()
+    };
+    assert_eq!(crate::task_hashes(&task, &between).unwrap(), early);
+    // From the first hash's time exactly: one fewer.
+    let later = TaskHashes {
+        between: Some((frames[1].at, to)),
+        ..TaskHashes::default()
+    };
+    assert_eq!(
+        crate::task_hashes(&task, &later).unwrap(),
+        early[early.len() - 1..]
+    );
+    // A hash outside the range is refused, by its place.
+    let outside = TaskHashes {
+        hashes: vec![frames[frames.len() - 1].hash.clone()],
+        ..between.clone()
+    };
+    let e = crate::task_hashes(&task, &outside).unwrap_err();
+    assert!(e.to_string().contains("hashes[0]"), "{e}");
+
+    let written = f
+        .engine
+        .blocklist_add_task("known", &task, &between, 2, None, "admin")
+        .await
+        .unwrap();
+    assert_eq!((written.version, written.changed), (1, early.len() as u64));
+    let (page, _) = f.engine.blocklist_page("known", None, 100).await.unwrap();
+    let mut stored: Vec<String> = page.into_iter().map(|e| e.hash).collect();
+    let mut want = early.clone();
+    stored.sort();
+    want.sort();
+    assert_eq!(stored, want);
+}
+
 /// The task `id` once it finished.
 async fn wait_terminal(storage: &Arc<dyn Storage>, id: &str) -> Task {
     let deadline = Instant::now() + Duration::from_secs(20);

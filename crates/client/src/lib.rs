@@ -8,6 +8,7 @@
 //!   and, as a subject in the server's `[auth].blocklist_subjects`, the
 //!   `Blocklist` service: [`Client::create_blocklist`],
 //!   [`Client::add_blocked_hashes`], [`Client::remove_blocked_hashes`],
+//!   [`Client::remove_blocked_reference`], [`Client::add_task_hashes`],
 //!   [`Client::list_blocked_hashes`], [`Client::blocklist_version`],
 //!   [`Client::get_blocked_hash`].
 //!   `https://` endpoints use TLS.

@@ -184,7 +184,7 @@ const SCHEMA: &[&str] = &[
     )",
     // PDQ blocklists: a header per list, and an entry per (list, hash),
     // stamped with the list version that last changed it (`removed` entries
-    // are tombstones).
+    // are tombstones, without a reference).
     "CREATE TABLE IF NOT EXISTS pdq_list (
         list           TEXT PRIMARY KEY,
         version        INTEGER NOT NULL,
@@ -474,9 +474,28 @@ impl Storage for SqliteStorage {
         ] {
             add_column_if_missing(&mut tx, "model_results", column, decl).await?;
         }
+        // Tombstones written before removals dropped their reference, cleared
+        // once: the reference index came with that change, so a database
+        // without it has not been through it. Both happen in this
+        // transaction, so the index is there only once they are cleared, and
+        // later starts don't read the whole table again.
+        let referenced: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+             WHERE type = 'index' AND name = 'idx_pdq_entry_reference')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !referenced {
+            sqlx::query(
+                "UPDATE pdq_entry SET reference = NULL WHERE removed = 1 AND reference IS NOT NULL",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         for stmt in [
             "CREATE INDEX IF NOT EXISTS idx_tasks_request ON tasks(request_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)",
         ] {
             sqlx::query(stmt).execute(&mut *tx).await?;
         }
@@ -1585,7 +1604,8 @@ impl Storage for SqliteStorage {
         }
         for hash in &removes {
             let n = sqlx::query(
-                "UPDATE pdq_entry SET removed = 1, version = ?, updated_by = ?, updated_at = ?
+                "UPDATE pdq_entry SET removed = 1, reference = NULL, version = ?, updated_by = ?,
+                    updated_at = ?
                  WHERE list = ? AND hash = ? AND removed = 0",
             )
             .bind(version)
@@ -1618,6 +1638,68 @@ impl Storage for SqliteStorage {
             epoch,
             changed,
         })
+    }
+
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(ListVersion, Vec<String>)> {
+        if reference.is_empty() {
+            return Err(StorageError::Invalid("the reference is empty".into()));
+        }
+        let mut tx = self.pool.begin().await?;
+        // The bump first, as in `blocklist_apply`.
+        let Some((version, epoch)) = sqlx::query_as::<_, (i64, String)>(
+            "UPDATE pdq_list SET version = version + 1 WHERE list = ? RETURNING version, epoch",
+        )
+        .bind(list)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Err(StorageError::NoSuchList(list.to_string()));
+        };
+        // One range of `idx_pdq_entry_reference`.
+        let mut removed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "UPDATE pdq_entry SET removed = 1, reference = NULL, version = ?, updated_by = ?,
+                updated_at = ?
+             WHERE list = ? AND reference = ? AND removed = 0 AND {PDQ_ENTRY_VALID}
+             RETURNING hash"
+        )))
+        .bind(version)
+        .bind(actor)
+        .bind(now())
+        .bind(list)
+        .bind(reference)
+        .fetch_all(&mut *tx)
+        .await?;
+        if removed.is_empty() {
+            tx.rollback().await?;
+            return Ok((
+                ListVersion {
+                    version: (version - 1) as u64,
+                    epoch,
+                    changed: 0,
+                },
+                removed,
+            ));
+        }
+        sqlx::query("UPDATE pdq_list SET count = count - ? WHERE list = ?")
+            .bind(removed.len() as i64)
+            .bind(list)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        removed.sort();
+        Ok((
+            ListVersion {
+                version: version as u64,
+                epoch,
+                changed: removed.len() as u64,
+            },
+            removed,
+        ))
     }
 
     async fn blocklist_changes(
@@ -1967,6 +2049,78 @@ mod tests {
         store.create_task(&t, None, None).await.unwrap();
         let t = store.get_task("task-1").await.unwrap().unwrap();
         assert_eq!(t.owner.as_deref(), Some("alice"));
+        cleanup(&cfg);
+    }
+
+    #[tokio::test]
+    async fn blocklist_tombstones_lose_their_reference_and_references_are_indexed() {
+        let cfg = temp_cfg();
+        let (gone, kept) = ("a".repeat(64), "b".repeat(64));
+        // Blocklist tables from before the reference index, with a
+        // tombstone that kept its reference.
+        {
+            let store = SqliteStorage::connect(&cfg).await.unwrap();
+            sqlx::query(
+                "CREATE TABLE pdq_entry (list TEXT NOT NULL, hash TEXT NOT NULL,
+                 category INTEGER NOT NULL, reference TEXT, removed INTEGER NOT NULL DEFAULT 0,
+                 version INTEGER NOT NULL, updated_by TEXT, updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (list, hash))",
+            )
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pdq_entry VALUES ('bl', ?, 1, 'case-1', 1, 2, 'admin', 0),
+                 ('bl', ?, 1, 'case-1', 0, 1, 'admin', 0)",
+            )
+            .bind(&gone)
+            .bind(&kept)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        let store = SqliteStorage::connect(&cfg).await.unwrap();
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap(); // still idempotent
+        let indexed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'idx_pdq_entry_reference'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(indexed, 1);
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT hash, reference FROM pdq_entry ORDER BY hash")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(gone, None), (kept.clone(), Some("case-1".into()))]);
+        // Once: with the index there, later starts leave the table alone.
+        sqlx::query("UPDATE pdq_entry SET removed = 1")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let kept_reference: Option<String> =
+            sqlx::query_scalar("SELECT reference FROM pdq_entry WHERE hash = ?")
+                .bind(&kept)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept_reference.as_deref(), Some("case-1"));
+        // Removal by reference reads the index.
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT hash FROM pdq_entry
+             WHERE list = 'bl' AND reference = 'case-1' AND removed = 0",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|r| r.3.contains("idx_pdq_entry_reference")),
+            "{plan:?}"
+        );
         cleanup(&cfg);
     }
 

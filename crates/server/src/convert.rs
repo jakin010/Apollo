@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use apollo_domain::{self as dom, MAX_WAIT_SECONDS};
-use apollo_engine::{Catalog, ListVersion, Run, TaskCursor, TaskQuery};
+use apollo_engine::{Catalog, ListVersion, Run, TaskCursor, TaskHashes, TaskQuery};
 use apollo_proto as pb;
 
 /// Metadata limits (see `ClassifyRequest.metadata`).
@@ -20,9 +20,10 @@ const MAX_REQUEST_ID: usize = 128;
 /// `ListTasks` page sizes.
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 500;
-/// Most hashes one `AddHashes` or `RemoveHashes` may carry. With the longest
-/// references that is about 1.7 MB, well under gRPC's 4 MiB message limit.
-const MAX_HASH_BATCH: usize = 5_000;
+/// Most hashes one `AddHashes`, `RemoveHashes` or `AddTaskHashes` may carry
+/// (or, for `AddTaskHashes`, select). With the longest references that is
+/// about 1.7 MB, well under gRPC's 4 MiB message limit.
+const MAX_HASH_BATCH: usize = apollo_engine::BLOCKLIST_WRITE_MAX;
 /// Longest accepted `BlockedHash.reference`, in bytes.
 const MAX_REFERENCE: usize = 256;
 /// `ListHashes` page sizes.
@@ -312,6 +313,69 @@ fn parse_hash(
     Ok(hash)
 }
 
+/// A `RemoveByReference` request's reference: 1 to [`MAX_REFERENCE`] bytes.
+pub(crate) fn removal_reference(reference: String) -> Result<String, String> {
+    if reference.is_empty() {
+        return Err("`reference` is empty".into());
+    }
+    if reference.len() > MAX_REFERENCE {
+        return Err(format!("`reference` is over {MAX_REFERENCE} bytes"));
+    }
+    Ok(reference)
+}
+
+/// An `AddTaskHashes` request, checked.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TaskHashesWrite {
+    pub list: String,
+    pub task_id: String,
+    pub category: u32,
+    pub reference: Option<String>,
+    pub pick: TaskHashes,
+}
+
+/// An `AddTaskHashes` request: the reference at most [`MAX_REFERENCE`]
+/// bytes; `hashes` normalized (lowercase), each once, at most
+/// [`MAX_HASH_BATCH`]; `from` and `to` seconds with `0 <= from <= to`, both
+/// 0 for no time filter.
+pub(crate) fn task_hashes_from_proto(
+    req: pb::AddTaskHashesRequest,
+) -> Result<TaskHashesWrite, String> {
+    let list = list_name(req.list)?;
+    if req.reference.len() > MAX_REFERENCE {
+        return Err(format!("`reference` is over {MAX_REFERENCE} bytes"));
+    }
+    let hashes = if req.hashes.is_empty() {
+        Vec::new()
+    } else {
+        removals_from_proto(req.hashes)?
+    };
+    let between = match (req.from, req.to) {
+        (from, to) if from == 0.0 && to == 0.0 => None,
+        (from, to) if from.is_finite() && to.is_finite() && 0.0 <= from && from <= to => {
+            Some((from, to))
+        }
+        _ => {
+            return Err(
+                "`from` and `to` must be seconds into the video, with 0 <= from <= to \
+                 (both 0 for no time filter)"
+                    .into(),
+            );
+        }
+    };
+    Ok(TaskHashesWrite {
+        list,
+        task_id: req.task_id,
+        category: req.category,
+        reference: (!req.reference.is_empty()).then_some(req.reference),
+        pick: TaskHashes {
+            model: (!req.model.is_empty()).then_some(req.model),
+            hashes,
+            between,
+        },
+    })
+}
+
 /// A `GetHash` request's hash, normalized (lowercase).
 pub(crate) fn lookup_hash(hash: &str) -> Result<String, String> {
     dom::blocklist::normalize_hash(hash)
@@ -374,7 +438,8 @@ pub(crate) fn list_info_to_proto(header: dom::ListHeader) -> pb::BlocklistInfo {
     }
 }
 
-/// A write's outcome, as `AddHashes` and `RemoveHashes` return it.
+/// A write's outcome, as `AddHashes`, `RemoveHashes`, `RemoveByReference`
+/// and `AddTaskHashes` return it.
 pub(crate) fn list_version_to_proto(written: ListVersion) -> pb::WriteHashesResponse {
     pb::WriteHashesResponse {
         version: written.version,
@@ -1307,6 +1372,113 @@ mod tests {
         assert!(hashes_from_proto(vec![entry(&other, &"r".repeat(MAX_REFERENCE))]).is_ok());
 
         assert_eq!(list_name(String::new()).unwrap_err(), "`list` is empty");
+    }
+
+    #[test]
+    fn blocklist_writes_by_reference_and_from_a_task_are_checked() {
+        assert_eq!(removal_reference("case 7".into()).unwrap(), "case 7");
+        assert_eq!(
+            removal_reference(String::new()).unwrap_err(),
+            "`reference` is empty"
+        );
+        assert!(removal_reference("r".repeat(MAX_REFERENCE)).is_ok());
+        assert_eq!(
+            removal_reference("r".repeat(MAX_REFERENCE + 1)).unwrap_err(),
+            "`reference` is over 256 bytes"
+        );
+
+        let hash = "ab".repeat(32);
+        let req = |f: &dyn Fn(&mut pb::AddTaskHashesRequest)| {
+            let mut r = pb::AddTaskHashesRequest {
+                list: "known".into(),
+                task_id: "t".into(),
+                category: 2,
+                ..Default::default()
+            };
+            f(&mut r);
+            task_hashes_from_proto(r)
+        };
+        // Empty fields select everything, with no reference.
+        assert_eq!(
+            req(&|_| {}).unwrap(),
+            TaskHashesWrite {
+                list: "known".into(),
+                task_id: "t".into(),
+                category: 2,
+                reference: None,
+                pick: TaskHashes::default(),
+            }
+        );
+        let full = req(&|r| {
+            r.reference = "case 7".into();
+            r.model = "hash".into();
+            r.hashes = vec![hash.to_uppercase()];
+            r.from = 1.5;
+            r.to = 1.5;
+        })
+        .unwrap();
+        assert_eq!(full.reference.as_deref(), Some("case 7"));
+        assert_eq!(
+            full.pick,
+            TaskHashes {
+                model: Some("hash".into()),
+                hashes: vec![hash.clone()],
+                between: Some((1.5, 1.5)),
+            }
+        );
+        // `to` alone is a range from the start.
+        assert_eq!(req(&|r| r.to = 3.0).unwrap().pick.between, Some((0.0, 3.0)));
+
+        for (f, needle) in [
+            (
+                &(|r: &mut pb::AddTaskHashesRequest| r.list.clear())
+                    as &dyn Fn(&mut pb::AddTaskHashesRequest),
+                "`list` is empty",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.reference = "r".repeat(MAX_REFERENCE + 1),
+                "`reference` is over 256 bytes",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.hashes = vec![hash.clone(), "x".into()],
+                "hashes[1] is not a PDQ hash",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| {
+                    r.hashes = vec![hash.clone(), hash.to_uppercase()]
+                },
+                "hashes[1] repeats an earlier hash",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| {
+                    r.hashes = (0..=MAX_HASH_BATCH).map(|i| format!("{i:064x}")).collect()
+                },
+                "5001 hashes in one call",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| {
+                    r.from = 5.0;
+                    r.to = 1.0;
+                },
+                "0 <= from <= to",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.from = -1.0,
+                "0 <= from <= to",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.to = f64::INFINITY,
+                "0 <= from <= to",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.to = f64::NAN,
+                "0 <= from <= to",
+            ),
+        ] {
+            let err = req(f).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(!err.contains(&hash), "{err}");
+        }
     }
 
     #[test]
