@@ -24,3 +24,6 @@ prost = "0.14"
 [features]
 # Advertise the served gRPC services (for grpcurl, etc.) on the webhook receiver.
 reflection = ["dep:tonic-reflection"]
+
+[lints]
+workspace = true

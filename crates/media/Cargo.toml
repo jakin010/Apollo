@@ -19,3 +19,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [features]
 # `apollo_media::testing`, for other crates' tests only.
 test-util = []
+
+[lints]
+workspace = true

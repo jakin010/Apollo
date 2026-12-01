@@ -53,3 +53,6 @@ cuda = ["apollo-engine/cuda", "apollo-server/cuda"]
 accelerate = ["apollo-inference/accelerate"]
 avx512 = ["apollo-inference/avx512"]
 fast-gelu = ["apollo-inference/fast-gelu"]
+
+[lints]
+workspace = true
