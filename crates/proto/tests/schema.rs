@@ -255,7 +255,8 @@ fn model_discovery() {
     message(&mi["trigger"], 8, ".apollo.v1.Trigger", Optional);
     scalar(&mi["video_strategy"], 9, Type::String, Optional);
     enumeration(&mi["output"], 10, ".apollo.v1.ModelOutputKind", Optional);
-    assert_eq!(mi.len(), 10);
+    scalar(&mi["config_revision"], 11, Type::String, Optional);
+    assert_eq!(mi.len(), 11);
 
     let l = fields_by_name(&msgs["Label"]);
     scalar(&l["id"], 1, Type::Uint32, Optional);
@@ -270,7 +271,8 @@ fn model_discovery() {
     let p = fields_by_name(&msgs["PipelineInfo"]);
     scalar(&p["name"], 1, Type::String, Optional);
     message(&p["steps"], 2, ".apollo.v1.PipelineStepInfo", Repeated);
-    assert_eq!(p.len(), 2);
+    scalar(&p["revision"], 3, Type::String, Optional);
+    assert_eq!(p.len(), 3);
 
     let ps = fields_by_name(&msgs["PipelineStepInfo"]);
     scalar(&ps["models"], 1, Type::String, Repeated);
@@ -308,7 +310,8 @@ fn task_and_results() {
     scalar(&t["retries"], 12, Type::Uint32, Optional);
     scalar(&t["content_hash"], 13, Type::String, Optional);
     scalar(&t["stopped_by"], 14, Type::String, Optional);
-    assert_eq!(t.len(), 14);
+    scalar(&t["pipeline_revision"], 15, Type::String, Optional);
+    assert_eq!(t.len(), 15);
 
     let p = fields_by_name(&msgs["Progress"]);
     scalar(&p["models_total"], 1, Type::Uint32, Optional);
@@ -332,7 +335,8 @@ fn task_and_results() {
     scalar(&m["triggered"], 9, Type::Bool, Optional);
     scalar(&m["triggered_labels"], 10, Type::Uint32, Repeated);
     scalar(&m["low_quality"], 11, Type::Bool, Optional);
-    assert_eq!(m.len(), 11);
+    scalar(&m["config_revision"], 12, Type::String, Optional);
+    assert_eq!(m.len(), 12);
     // Outside the oneof: they come alongside any output.
     for field in [
         "hashes",
@@ -340,6 +344,7 @@ fn task_and_results() {
         "triggered",
         "triggered_labels",
         "low_quality",
+        "config_revision",
     ] {
         assert_eq!(m[field].oneof_index, None, "{field}");
     }
@@ -765,13 +770,28 @@ fn wire_tags_cover_each_type() {
         }),
         (11, VARINT)
     );
-    // string field 14 on Task
+    // string field 12 on ModelResult
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            config_revision: "cfg1:00".into(),
+            ..Default::default()
+        }),
+        (12, LEN)
+    );
+    // string fields 14 and 15 on Task
     assert_eq!(
         first_wire_tag(&Task {
             stopped_by: "nsfw".into(),
             ..Default::default()
         }),
         (14, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&Task {
+            pipeline_revision: "pl1:00".into(),
+            ..Default::default()
+        }),
+        (15, LEN)
     );
     // uint64 (varint) field 3 on ListHashesResponse
     assert_eq!(
@@ -851,6 +871,7 @@ fn full_task_round_trips() {
                 triggered: true,
                 triggered_labels: vec![3],
                 low_quality: false,
+                config_revision: format!("cfg1:{}", "1".repeat(64)),
             },
             ModelResult {
                 model: "nsfw".into(),
@@ -886,6 +907,7 @@ fn full_task_round_trips() {
                 triggered: true,
                 triggered_labels: vec![1],
                 low_quality: false,
+                config_revision: format!("cfg1:{}", "2".repeat(64)),
             },
             ModelResult {
                 model: "siglip".into(),
@@ -900,6 +922,7 @@ fn full_task_round_trips() {
                 triggered: false,
                 triggered_labels: Vec::new(),
                 low_quality: false,
+                config_revision: format!("cfg1:{}", "3".repeat(64)),
             },
         ],
         pipeline: "moderation".into(),
@@ -924,6 +947,7 @@ fn full_task_round_trips() {
         retries: 1,
         content_hash: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262".into(),
         stopped_by: "nsfw".into(),
+        pipeline_revision: format!("pl1:{}", "4".repeat(64)),
     };
 
     let decoded = Task::decode(&task.encode_to_vec()[..]).expect("decode");

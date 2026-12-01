@@ -291,6 +291,13 @@ pub struct ModelResult {
     /// because it could not be checked.
     #[serde(default)]
     pub low_quality: bool,
+    /// The model's config revision (`cfg1:<sha-256 hex>`, see
+    /// `apollo_inference::config_revision`) in the config the run used:
+    /// recorded when the result is written, when `state` is
+    /// `ModelState::Done`, or `ModelState::Failed` from the model's own run.
+    /// `None` otherwise, and on results from before it was recorded.
+    #[serde(default)]
+    pub config_revision: Option<String>,
 }
 
 impl ModelResult {
@@ -301,6 +308,7 @@ impl ModelResult {
             error,
             triggered_labels: Vec::new(),
             low_quality: false,
+            config_revision: None,
         }
     }
 
@@ -361,6 +369,12 @@ pub struct Item {
     /// the later steps. `None` otherwise.
     #[serde(default)]
     pub stopped_by: Option<String>,
+    /// For a pipeline item: the revision of the pipeline's definition
+    /// (`pl1:<sha-256 hex>`, see `apollo_inference::pipeline_revision`) the
+    /// last run used, stored as that run starts. `None` for a plain set of
+    /// models, and before a run.
+    #[serde(default)]
+    pub pipeline_revision: Option<String>,
 }
 
 impl Item {
@@ -376,6 +390,7 @@ impl Item {
             retries: 0,
             content_hash: None,
             stopped_by: None,
+            pipeline_revision: None,
         }
     }
 }

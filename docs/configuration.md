@@ -364,7 +364,7 @@ Models are keyed by a **label** (how requests refer to them). `architecture` and
 |-------|------|---------|---------|
 | `architecture` | enum | *(required)* | Image models: `vit` (fixed‑head classifier), `siglip` (open‑vocabulary), or `pdq` (perceptual-hash block list; see [below](#perceptual-hash-block-lists-pdq)). Text models: `bert`, `distilbert`, `xlm_roberta` (also RoBERTa checkpoints; `roberta` is an alias), `modernbert`, `deberta_v2` (also DeBERTa-v3); see [text models](#text-models). Reading text in images: `paddleocr_vl`; see [reading text](#reading-text-in-images-paddleocr_vl). |
 | `repo` | string | *(required, except for `pdq`)* | Hugging Face repo. `pdq` has none. |
-| `revision` | string | `"main"` | Repo revision/branch/tag. Pin a commit sha when instances share a database: a branch can move between their downloads, and the result cache can't tell. |
+| `revision` | string | `"main"` | Repo revision/branch/tag. Pin a commit sha (see [Pinning the weights](#pinning-the-weights)): a branch can move between downloads, and neither the result cache nor a result's config revision can tell. |
 | `enabled` | bool | `true` | If `false`, the model is rejected at submit time. |
 | `keep_in_memory` | bool | `false` | Load the weights at startup and keep them resident (skip idle‑unload). |
 | `max_concurrent` | u32 | `8` | GPU **batch size** for this model's worker. |
@@ -390,6 +390,10 @@ Models are keyed by a **label** (how requests refer to them). `architecture` and
 | `multi_label` | bool | *(from `config.json`)* | Text models: score each label on its own (sigmoid) instead of as one choice among them (softmax). |
 | `max_pixels` | u64 | `602112` | `paddleocr_vl`: images and video frames are read at up to this many pixels, larger ones scaled down keeping their shape (1008×560 for a 16:9 frame). Unlike `[limits].max_pixels`, nothing is refused. At least 147384, at most 2822400 (the model's range). |
 | `min_confidence` | f32 | `0.2` | `paddleocr_vl`: keep a read only when its first token is at least this likely (0–1); see [reading text](#reading-text-in-images-paddleocr_vl). `0` keeps everything. |
+
+### Pinning the weights
+
+Each result records the model's [config revision](./grpc-api.md#config-revisions) (`ModelResult.config_revision`), a hash of the settings that change its output, and `ListModels` reports the current one, so a client can find the results given under an older config. The weights are part of it by the `revision` **as written**, not by the commit it resolves to: Apollo resolves a branch or tag only when it downloads the weights (on a model's first use, once per cache), and never checks it again, so it cannot tell when the branch moved. Set `revision` to a full commit sha (`revision = "4d0f2a…"`) for the config revision, and the result cache, to change exactly when the weights do; with a branch such as the default `"main"`, updating the weights (clearing the Hub cache, or an instance downloading later than another) gives results under the same revision.
 
 ### `[models.<label>.trigger]`
 

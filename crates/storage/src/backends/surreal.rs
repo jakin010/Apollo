@@ -191,7 +191,7 @@ const FAIL_ITEM: &str = concat!(
                 UPSERT type::record('model_result', [$tid, $idx, $label]) SET
                     task_id = $tid, item_idx = $idx, label = $label,
                     state = $mstate, output_json = NONE, error = $error,
-                    triggered_labels = NONE, low_quality = NONE;
+                    triggered_labels = NONE, low_quality = NONE, config_revision = NONE;
             };
             UPDATE type::record('task', $tid) SET updated_at = $ts;
         };
@@ -209,7 +209,8 @@ const UPSERT_RESULT: &str = concat!(
         UPSERT type::record('model_result', [$tid, $idx, $label]) SET
             task_id = $tid, item_idx = $idx, label = $label,
             state = $state, output_json = $output, error = $error,
-            triggered_labels = $triggered, low_quality = $low_quality;
+            triggered_labels = $triggered, low_quality = $low_quality,
+            config_revision = $config_revision;
         UPDATE type::record('task', $tid) SET updated_at = $ts;
         true
     } ELSE { false }"
@@ -244,6 +245,18 @@ const SET_STOPPED_BY: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET stopped_by = $model RETURN VALUE idx);
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        array::len($set) > 0
+    } ELSE { false }"
+);
+
+/// Record the revision of the pipeline definition an item's run uses while
+/// the fence holds.
+const SET_PIPELINE_REVISION: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        LET $set = (UPDATE type::record('item', [$tid, $idx]) SET pipeline_revision = $rev RETURN VALUE idx);
         IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
         array::len($set) > 0
     } ELSE { false }"
@@ -319,7 +332,7 @@ const CREATE_TASK: &str = "
             task_id = $tid, item_idx = $mr.item_idx, label = $mr.label,
             state = $mr.state, output_json = $mr.output_json, error = $mr.error,
             triggered_labels = $mr.triggered_labels, low_quality = $mr.low_quality,
-            steps_completed = 0;
+            config_revision = $mr.config_revision, steps_completed = 0;
     };
     COMMIT TRANSACTION;
 ";
@@ -471,10 +484,12 @@ struct ItemRow {
     retries: i64,
     content_hash: Option<String>,
     stopped_by: Option<String>,
+    pipeline_revision: Option<String>,
 }
 
 /// A stored result; rows from before triggers were stored have neither
-/// `triggered_labels` nor `low_quality` (read back as none fired).
+/// `triggered_labels` nor `low_quality` (read back as none fired), and rows
+/// from before config revisions were, no `config_revision`.
 #[derive(SurrealValue)]
 struct ModelRow {
     label: String,
@@ -483,6 +498,7 @@ struct ModelRow {
     error: Option<String>,
     triggered_labels: Option<Vec<i64>>,
     low_quality: Option<bool>,
+    config_revision: Option<String>,
 }
 
 #[derive(SurrealValue)]
@@ -545,6 +561,7 @@ struct ModelInsert {
     error: Option<String>,
     triggered_labels: Option<Vec<i64>>,
     low_quality: Option<bool>,
+    config_revision: Option<String>,
 }
 
 /// A result's `triggered_labels` field: `NONE` (left out) when empty.
@@ -612,7 +629,7 @@ impl SurrealStorage {
             .db
             .query(
                 "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash,
-                        stopped_by
+                        stopped_by, pipeline_revision
                  FROM item WHERE task_id = $tid ORDER BY idx",
             )
             .bind(("tid", id.to_string()))
@@ -632,7 +649,8 @@ impl SurrealStorage {
             let mut resp = self
                 .db
                 .query(
-                    "SELECT label, state, output_json, error, triggered_labels, low_quality
+                    "SELECT label, state, output_json, error, triggered_labels, low_quality,
+                            config_revision
                      FROM model_result WHERE task_id = $tid AND item_idx = $idx",
                 )
                 .bind(("tid", id.to_string()))
@@ -657,6 +675,7 @@ impl SurrealStorage {
                             .map(|id| id as u32)
                             .collect(),
                         low_quality: mr.low_quality.unwrap_or(false),
+                        config_revision: mr.config_revision,
                     },
                 );
             }
@@ -671,6 +690,7 @@ impl SurrealStorage {
                 retries: ir.retries as u32,
                 content_hash: ir.content_hash,
                 stopped_by: ir.stopped_by,
+                pipeline_revision: ir.pipeline_revision,
             });
         }
 
@@ -728,6 +748,7 @@ impl Storage for SurrealStorage {
                     error: crate::error_to_json(mr.error.as_ref())?,
                     triggered_labels: triggered(&mr.triggered_labels),
                     low_quality: mr.low_quality.then_some(true),
+                    config_revision: mr.config_revision.clone(),
                 });
             }
         }
@@ -912,6 +933,7 @@ impl Storage for SurrealStorage {
             .bind(("error", crate::error_to_json(result.error.as_ref())?))
             .bind(("triggered", triggered(&result.triggered_labels)))
             .bind(("low_quality", result.low_quality.then_some(true)))
+            .bind(("config_revision", result.config_revision.clone()))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
             .await?;
@@ -1574,6 +1596,26 @@ impl Storage for SurrealStorage {
             .bind(("tid", task_id.to_string()))
             .bind(("idx", item as i64))
             .bind(("model", model.map(str::to_string)))
+            .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
+    }
+
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let mut resp = self
+            .db
+            .query(SET_PIPELINE_REVISION)
+            .bind(("tid", task_id.to_string()))
+            .bind(("idx", item as i64))
+            .bind(("rev", revision.to_string()))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
             .await?;

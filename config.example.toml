@@ -290,7 +290,7 @@ steps = [
 [models.general]
 architecture   = "vit"
 repo           = "google/vit-base-patch16-224"
-revision       = "main"         # pin a commit sha when instances share a database
+revision       = "main"         # pin a commit sha: a branch can move, and config_revision can't tell
 enabled        = true
 keep_in_memory = true
 max_concurrent = 8              # GPU batch size

@@ -1,11 +1,19 @@
-//! A model's output fingerprint: what its results depend on, as the key its
-//! results are cached under. Two models with the same fingerprint give the same
-//! output for the same bytes, so they may share cached results (across
-//! restarts, and across instances sharing a database).
+//! What a model's results depend on, hashed two ways.
+//!
+//! - The output fingerprint ([`output_fingerprint`]), the key its results are
+//!   cached under. Two models with the same fingerprint give the same output
+//!   for the same bytes, so they may share cached results (across restarts,
+//!   and across instances sharing a database). It names what computes the
+//!   numbers, so it differs between devices and CPUs.
+//! - The config revision ([`config_revision`]), reported with each result, so
+//!   a client can find the results given under an older config. The same
+//!   settings, without what computes the numbers.
+//!
+//! And a pipeline's definition, hashed ([`pipeline_revision`]).
 
 use sha2::{Digest, Sha256};
 
-use apollo_config::{ModelConfig, StrategyConfig};
+use apollo_config::{ModelConfig, PipelineConfig, PipelineStep, StopIf, StrategyConfig};
 use apollo_domain::Architecture;
 
 use crate::{DeviceKind, ModelFiles};
@@ -25,17 +33,67 @@ const PDQ_OUTPUT_VERSION: u32 = 1;
 
 /// The fingerprint of `cfg` with its `files` (as the worker loads them), its
 /// video `strategy`, on `device`: `fp<OUTPUT_VERSION>:<sha-256 hex>`. Built
-/// from the settings that change outputs only; scheduling settings (`timeout`,
-/// `priority`, ...), file paths and the strategy's name are left out. `None`
-/// when its results aren't to be cached: a file it names couldn't be read
-/// (the model can't load), or it is a `pdq` model whose list is in the
-/// database (`hash_source = "database"`), which changes under it.
+/// from the settings that change outputs only (scheduling settings —
+/// `timeout`, `priority`, ... — file paths and the strategy's name are left
+/// out), and what computes the numbers on `device`. `None` when its results aren't to
+/// be cached: a file it names couldn't be read (the model can't load), or it
+/// is a `pdq` model whose list is in the database (`hash_source =
+/// "database"`), which changes under it.
 pub fn output_fingerprint(
     cfg: &ModelConfig,
     files: &ModelFiles,
     strategy: Option<&StrategyConfig>,
     device: DeviceKind,
 ) -> Option<String> {
+    if cfg.hash_source == Some(apollo_config::HashSource::Database) {
+        return None;
+    }
+    let mut v = output_settings(cfg, files, strategy)?;
+    if let Some(numerics) = numerics(cfg.architecture, device) {
+        v.insert("numerics".into(), numerics.into());
+    }
+    Some(format!("fp{OUTPUT_VERSION}:{}", digest(v)))
+}
+
+/// The version of the [`config_revision`] and [`pipeline_revision`] formats,
+/// in their prefixes: bump it only when the same config would hash
+/// differently (a key renamed, a value written another way).
+const REVISION_VERSION: u32 = 1;
+
+/// The config revision of `cfg` with its `files` and its video `strategy`:
+/// `cfg<REVISION_VERSION>:<sha-256 hex>`, reported with each of its results
+/// so a client can tell which were given under an older config. Built from
+/// the same settings as [`output_fingerprint`], and Apollo's own output
+/// version, but not what computes the numbers: two
+/// instances with the same config get the same revision, whatever their
+/// device or CPU. A `pdq` model whose list is in the database has one too:
+/// its list's name is part of it (its contents change under it; a result
+/// says which versions of the list it was matched against). The weights are
+/// named by the configured `revision` as written, not the commit it
+/// resolves to: pin it to a commit for the revision to follow weight
+/// updates. `None` when a file it names couldn't be read (the model can't
+/// load, so it gives no results).
+pub fn config_revision(
+    cfg: &ModelConfig,
+    files: &ModelFiles,
+    strategy: Option<&StrategyConfig>,
+) -> Option<String> {
+    let mut v = output_settings(cfg, files, strategy)?;
+    v.insert("output".into(), OUTPUT_VERSION.into());
+    Some(format!("cfg{REVISION_VERSION}:{}", digest(v)))
+}
+
+/// The settings `cfg`'s outputs depend on, with its `files` (by their
+/// contents) and its video `strategy`, as a JSON object without unset
+/// settings: what both [`output_fingerprint`] and [`config_revision`] hash.
+/// Scheduling settings (`timeout`, `priority`, ...), file paths and the
+/// strategy's name are left out. `None` when a file it names couldn't be
+/// read.
+fn output_settings(
+    cfg: &ModelConfig,
+    files: &ModelFiles,
+    strategy: Option<&StrategyConfig>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     // Every field, so a new one can't be added without deciding whether it
     // changes outputs.
     let ModelConfig {
@@ -60,18 +118,15 @@ pub fn output_fingerprint(
         max_distance,
         min_quality,
         match_rotations,
-        // `file` is what `hash_list` covers; `database` isn't cached (below).
+        // `file` is what `hash_list` covers; `database`, what `list` does.
         hash_source,
-        list: _,
+        list,
         emit_hashes,
         max_tokens,
         multi_label,
         max_pixels,
         min_confidence,
     } = cfg;
-    if *hash_source == Some(apollo_config::HashSource::Database) {
-        return None;
-    }
     // A file by its contents, not its path.
     let contents = |path: &Option<String>, text: &Option<std::sync::Arc<str>>| match (path, text) {
         (None, _) => Some(None),
@@ -94,6 +149,11 @@ pub fn output_fingerprint(
         "max_results": max_results,
         "taxonomy": taxonomy,
         "hash_list": hash_list,
+        // The list a `pdq` model matches against in the database (never in
+        // a fingerprint: those models have none).
+        "list": (*hash_source == Some(apollo_config::HashSource::Database))
+            .then_some(list.as_ref())
+            .flatten(),
         "categories": categories,
         "max_distance": max_distance,
         "min_quality": min_quality,
@@ -107,15 +167,78 @@ pub fn output_fingerprint(
         // A scan that confirms its triggers classifies whole batches before it
         // looks, so which frames it samples depends on the batch size.
         "batch": strategy.filter(|s| s.confirm > 0).map(|_| max_concurrent),
-        "numerics": numerics(*architecture, device),
         "pdq_output": (*architecture == Architecture::Pdq).then_some(PDQ_OUTPUT_VERSION),
     });
     // Unset settings leave no trace, so one added later keeps every
-    // fingerprint while it is unset.
+    // fingerprint and revision while it is unset.
     prune(&mut v);
-    // serde_json's map is ordered by key, so this is canonical.
-    let bytes = serde_json::to_vec(&v).expect("a JSON value serializes");
-    Some(format!("fp{OUTPUT_VERSION}:{}", sha256_hex(&bytes)))
+    match v {
+        serde_json::Value::Object(map) => Some(map),
+        _ => unreachable!("built as an object"),
+    }
+}
+
+/// The revision of a pipeline's definition: `pl<REVISION_VERSION>:<sha-256
+/// hex>` of its steps in run order, each with its models, the model whose
+/// text it classifies (`input`) and its gate (`stop_if`, naming the model it
+/// checks). Not the step numbers (only their order counts), nor the order
+/// models of a step are written in (they run together), nor the models' own
+/// settings (each result carries its model's [`config_revision`]).
+pub fn pipeline_revision(pipeline: &PipelineConfig) -> String {
+    // Every field, so a new one can't be added without deciding whether it
+    // changes what the pipeline does.
+    let PipelineConfig { steps: _ } = pipeline;
+    let steps: Vec<serde_json::Value> = pipeline
+        .ordered_steps()
+        .into_iter()
+        .map(|step| {
+            // `model` counts through `models()` (normalised), `order` through
+            // the run order of `ordered_steps`.
+            let PipelineStep {
+                model: _,
+                order: _,
+                input,
+                stop_if,
+            } = step;
+            let mut models = step.models().to_vec();
+            models.sort();
+            models.dedup();
+            let stop_if = stop_if.as_ref().map(|stop| {
+                // `model` counts through `gate_model()` (resolved).
+                let StopIf {
+                    model: _,
+                    labels,
+                    threshold,
+                } = stop;
+                let mut labels = labels.clone();
+                labels.sort_unstable();
+                labels.dedup();
+                serde_json::json!({
+                    "model": step.gate_model(),
+                    "labels": labels,
+                    "threshold": threshold,
+                })
+            });
+            serde_json::json!({
+                "models": models,
+                "input": input,
+                "stop_if": stop_if,
+            })
+        })
+        .collect();
+    let mut v = serde_json::json!({ "steps": steps });
+    prune(&mut v);
+    let serde_json::Value::Object(map) = v else {
+        unreachable!("built as an object")
+    };
+    format!("pl{REVISION_VERSION}:{}", digest(map))
+}
+
+/// The sha-256 hex of `v` serialized: serde_json's map is ordered by key, so
+/// this is canonical.
+fn digest(v: serde_json::Map<String, serde_json::Value>) -> String {
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(v)).expect("a JSON value serializes");
+    sha256_hex(&bytes)
 }
 
 /// What computes the numbers: the device, and on the CPU its architecture
@@ -486,5 +609,205 @@ mod tests {
             output_fingerprint(&model(PDQ), &ModelFiles::default(), None, DeviceKind::Cpu),
             None
         );
+        assert_eq!(
+            config_revision(&model(PDQ), &ModelFiles::default(), None),
+            None
+        );
+    }
+
+    fn rev(cfg: &ModelConfig, files: &ModelFiles, s: Option<&StrategyConfig>) -> String {
+        config_revision(cfg, files, s).unwrap()
+    }
+
+    #[test]
+    fn a_config_revision_is_stable() {
+        // The same in every build, on every device: a client compares it with
+        // the revisions stored with results. Bump REVISION_VERSION only when
+        // the same config hashes differently, and expect this to move with
+        // OUTPUT_VERSION and PDQ_OUTPUT_VERSION.
+        assert_eq!(
+            rev(&model(PDQ), &list("ab 1\n"), None),
+            "cfg1:dce3de2ec92df3876867a4a27fa977167a94cd1e1ba88e61b7b0429c50fcf2ec"
+        );
+        // A model computed on the device, whatever this build's CPU features.
+        assert_eq!(
+            rev(&model(VIT), &ModelFiles::default(), None),
+            "cfg1:0aada7424dbc1d19d2d687174db05e703b52fa5b305bbd29b0527bb2079f5acb"
+        );
+    }
+
+    #[test]
+    fn a_config_revision_leaves_out_the_device() {
+        let vit = model(VIT);
+        let files = ModelFiles::default();
+        let r = rev(&vit, &files, None);
+        assert!(r.starts_with("cfg1:") && r.len() == 5 + 64, "{r}");
+        // The fingerprint names what computes the numbers; the revision does
+        // not, so instances on other devices or CPUs agree on it.
+        assert_ne!(
+            output_fingerprint(&vit, &files, None, DeviceKind::Cuda),
+            output_fingerprint(&vit, &files, None, DeviceKind::Cpu)
+        );
+        for device in [DeviceKind::Cpu, DeviceKind::Cuda, DeviceKind::Metal] {
+            let fp = output_fingerprint(&vit, &files, None, device).unwrap();
+            assert_ne!(fp, r, "a revision is not a fingerprint");
+        }
+        assert_eq!(config_revision(&vit, &files, None), Some(r));
+    }
+
+    #[test]
+    fn output_settings_change_the_config_revision() {
+        let base = rev(&model(VIT), &ModelFiles::default(), None);
+        for change in [
+            "revision = \"0123abc\"\n",
+            "score_threshold = 0.4\n",
+            "trigger = { labels = [1] }\n",
+            "labels = [\"a\"]\n",
+        ] {
+            assert_ne!(
+                rev(
+                    &model(&format!("{VIT}{change}")),
+                    &ModelFiles::default(),
+                    None
+                ),
+                base,
+                "{change}"
+            );
+        }
+        // A trigger's threshold on its own.
+        assert_ne!(
+            rev(
+                &model(&format!(
+                    "{VIT}trigger = {{ labels = [1], threshold = 0.8 }}\n"
+                )),
+                &ModelFiles::default(),
+                None
+            ),
+            rev(
+                &model(&format!(
+                    "{VIT}trigger = {{ labels = [1], threshold = 0.9 }}\n"
+                )),
+                &ModelFiles::default(),
+                None
+            ),
+        );
+        // The video strategy's contents, and the files' contents.
+        assert_ne!(
+            rev(
+                &model(VIT),
+                &ModelFiles::default(),
+                Some(&strategy(SAMPLING))
+            ),
+            base
+        );
+        assert_ne!(
+            rev(&model(PDQ), &list("ab 2\n"), None),
+            rev(&model(PDQ), &list("ab 1\n"), None)
+        );
+    }
+
+    #[test]
+    fn other_settings_keep_the_config_revision() {
+        let base = rev(&model(VIT), &ModelFiles::default(), None);
+        for change in [
+            "enabled = true\n",
+            "keep_in_memory = true\n",
+            "max_concurrent = 7\n",
+            "timeout = 5\n",
+            "max_pending = 3\n",
+            "priority = 9\n",
+            "video_strategy = \"s\"\n",
+        ] {
+            assert_eq!(
+                rev(
+                    &model(&format!("{VIT}{change}")),
+                    &ModelFiles::default(),
+                    None
+                ),
+                base,
+                "{change}"
+            );
+        }
+        // A file at another path, with the same contents.
+        let files = list("ab 1\n");
+        assert_eq!(
+            rev(
+                &model(&PDQ.replace("/a/list.txt", "/b/other.txt")),
+                &files,
+                None
+            ),
+            rev(&model(PDQ), &files, None)
+        );
+    }
+
+    #[test]
+    fn a_list_in_the_database_has_a_config_revision() {
+        let db = |list: &str, distance: u32| {
+            model(&format!(
+                "architecture = \"pdq\"\nhash_source = \"database\"\nlist = \"{list}\"\n\
+                 categories = {{ 1 = \"known\" }}\nmax_distance = {distance}\n"
+            ))
+        };
+        let files = ModelFiles::default();
+        let known = rev(&db("known", 31), &files, None);
+        // The list it is matched against, and its settings, change it.
+        assert_ne!(rev(&db("other", 31), &files, None), known);
+        assert_ne!(rev(&db("known", 20), &files, None), known);
+        // Its results are still not cached.
+        assert_eq!(
+            output_fingerprint(&db("known", 31), &files, None, DeviceKind::Cpu),
+            None
+        );
+    }
+
+    fn pipeline(toml: &str) -> PipelineConfig {
+        apollo_config::load::from_str(&format!(
+            "[models.a]\narchitecture = \"vit\"\nrepo = \"r\"\n\
+             [models.b]\narchitecture = \"vit\"\nrepo = \"r\"\n\
+             [models.c]\narchitecture = \"vit\"\nrepo = \"r\"\n{toml}"
+        ))
+        .unwrap()
+        .pipelines
+        .remove("p")
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pipeline_revision_follows_its_steps() {
+        let base = pipeline(
+            "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
+             stop_if = { labels = [1, 2], threshold = 0.9 }\n\
+             [[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 2\n",
+        );
+        let r = pipeline_revision(&base);
+        assert!(r.starts_with("pl1:") && r.len() == 4 + 64, "{r}");
+        // Written another way, the same pipeline: steps renumbered and listed
+        // out of order, a step's models in another order, the gate naming
+        // the step's only model, its labels in another order.
+        let same = pipeline(
+            "[[pipelines.p.steps]]\nmodel = [\"c\", \"b\"]\norder = 20\n\
+             [[pipelines.p.steps]]\nmodel = \"a\"\norder = 10\n\
+             stop_if = { model = \"a\", labels = [2, 1], threshold = 0.9 }\n",
+        );
+        assert_eq!(pipeline_revision(&same), r);
+        for other in [
+            // Another threshold.
+            "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
+             stop_if = { labels = [1, 2], threshold = 0.8 }\n\
+             [[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 2\n",
+            // No gate.
+            "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
+             [[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 2\n",
+            // Another order.
+            "[[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 1\n\
+             [[pipelines.p.steps]]\nmodel = \"a\"\norder = 2\n\
+             stop_if = { labels = [1, 2], threshold = 0.9 }\n",
+            // A model fewer.
+            "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
+             stop_if = { labels = [1, 2], threshold = 0.9 }\n\
+             [[pipelines.p.steps]]\nmodel = \"b\"\norder = 2\n",
+        ] {
+            assert_ne!(pipeline_revision(&pipeline(other)), r, "{other}");
+        }
     }
 }

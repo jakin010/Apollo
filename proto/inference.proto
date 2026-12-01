@@ -169,6 +169,10 @@ message ModelInfo {
   string video_strategy = 9;
   // What the model gives: scores for its labels, or the text it read.
   ModelOutputKind output = 10;
+  // Its config revision in the current config: what its new results carry
+  // as `ModelResult.config_revision`. Empty for a disabled model, and for one
+  // whose taxonomy or hash list cannot be read.
+  string config_revision = 11;
 }
 
 enum ModelOutputKind {
@@ -194,6 +198,9 @@ message PipelineInfo {
   string name = 1;
   // In run order; each step's models run concurrently.
   repeated PipelineStepInfo steps = 2;
+  // The revision of its definition in the current config: what a task that
+  // runs it now carries as `Task.pipeline_revision`.
+  string revision = 3;
 }
 
 message PipelineStepInfo {

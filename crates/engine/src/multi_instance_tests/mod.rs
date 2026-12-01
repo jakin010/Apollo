@@ -1049,6 +1049,17 @@ impl Storage for Probe {
             .set_item_stopped_by(task_id, item, model, fence)
             .await
     }
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_pipeline_revision(task_id, item, revision, fence)
+            .await
+    }
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }

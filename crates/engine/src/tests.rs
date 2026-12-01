@@ -495,6 +495,22 @@ async fn the_catalog_lists_models_labels_and_pipelines() {
     assert_eq!(gate.trigger.labels, [1]);
     assert_eq!(p.steps[1].models, ["category"]);
     assert!(p.steps[1].stop_if.is_none());
+
+    // The revisions new results and tasks would record; none for a disabled
+    // model (it gives none).
+    let config = f.engine.config();
+    for m in [&catalog.models[0], nsfw] {
+        assert_eq!(
+            m.config_revision.as_deref(),
+            f.engine.config_revision(&m.name).as_deref(),
+        );
+        assert!(m.config_revision.as_deref().unwrap().starts_with("cfg1:"));
+    }
+    assert_eq!(catalog.models[1].config_revision, None);
+    assert_eq!(
+        p.revision,
+        apollo_inference::pipeline_revision(&config.pipelines["moderation"])
+    );
 }
 
 #[tokio::test]
@@ -3601,6 +3617,13 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
     );
     let error = result.error.clone().unwrap();
     assert_eq!(error.kind, ErrorKind::ModelUnavailable, "{error:?}");
+    // A failure of the model's own run carries its config revision, kept
+    // through the item's failure.
+    assert!(result.config_revision.is_some(), "{result:?}");
+    assert_eq!(
+        result.config_revision.as_deref(),
+        f.engine.config_revision("hash").as_deref()
+    );
 
     // Creating it through this instance loads it here.
     let header = f.engine.blocklist_create("known", "admin").await.unwrap();
@@ -4114,6 +4137,10 @@ async fn a_result_from_the_url_cache_says_what_fired() {
         let r = &task.items[0].results["hash"];
         assert_eq!(r.state, ModelState::Done);
         assert_eq!((r.triggered_labels.clone(), r.low_quality), want, "{url}");
+        assert_eq!(
+            r.config_revision.as_deref(),
+            engine.config_revision("hash").as_deref()
+        );
     }
 }
 
@@ -4259,4 +4286,188 @@ async fn a_pdq_scan_fires_on_frames_that_matched_and_says_when_none_could_be_has
     let r = &task.items[0].results["hash"];
     assert_eq!(r.state, ModelState::Done);
     assert!(r.triggered_labels.is_empty() && r.low_quality, "{r:?}");
+}
+
+// --------------------------- config revisions ---------------------------
+
+#[tokio::test]
+async fn a_scan_resumed_from_saved_frames_carries_no_config_revision() {
+    if !apollo_media::testing::have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "{}video_strategy = \"s\"\n\
+         [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 4\n",
+        pdq_config(dir.path(), 1).replace("[cache]\n", "")
+    );
+    let config = config_in(&dir, &toml);
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let video = apollo_media::testing::sample_video(dir.path());
+    let clip = |name: &str| {
+        let path = engine.ensure_upload_dir().unwrap().join(name);
+        std::fs::copy(&video, &path).unwrap();
+        Input::Bytes {
+            path,
+            kind: MediaKind::Video,
+        }
+    };
+
+    // A whole scan records the revision.
+    let task = run_to_end(
+        &engine,
+        &storage,
+        clip("a.mp4"),
+        Run::Models(vec!["hash".into()]),
+    )
+    .await;
+    let r = &task.items[0].results["hash"];
+    assert_eq!(r.state, ModelState::Done);
+    assert!(r.config_revision.is_some(), "{r:?}");
+    assert_eq!(
+        r.config_revision.as_deref(),
+        engine.config_revision("hash").as_deref()
+    );
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &r.output else {
+        panic!("no scan in {task:?}");
+    };
+
+    // One that resumes from a frame an interrupted run saved (whose config
+    // nothing records) carries none.
+    let mut resumed = Task::new(
+        "resumed",
+        vec![Item::new(clip("b.mp4"), vec!["hash".into()], None)],
+        None,
+    );
+    resumed.state = TaskState::Processing;
+    storage.create_task(&resumed, None, None).await.unwrap();
+    storage
+        .upsert_model_result(
+            "resumed",
+            0,
+            "hash",
+            &ModelResult::processing(),
+            Fence::Unchecked,
+        )
+        .await
+        .unwrap();
+    storage
+        .append_samples("resumed", 0, "hash", &scan.samples[..1])
+        .await
+        .unwrap();
+    let resumed = storage.get_task("resumed").await.unwrap().unwrap();
+    run_resumed(&engine, resumed).await;
+    let task = storage.get_task("resumed").await.unwrap().unwrap();
+    let r = &task.items[0].results["hash"];
+    assert_eq!(r.state, ModelState::Done, "{task:?}");
+    assert_eq!(r.config_revision, None, "{r:?}");
+}
+
+#[tokio::test]
+async fn a_result_records_the_config_revision_it_was_given_under() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = |threshold: f32| {
+        format!(
+            "{}trigger = {{ labels = [1], threshold = {threshold} }}\n",
+            pdq_config(dir.path(), 1)
+        )
+    };
+    let config = config_in(&dir, &toml(0.5));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let hash = || Run::Models(vec!["hash".into()]);
+    let revision = |task: &Task| task.items[0].results["hash"].config_revision.clone();
+
+    let first = engine.config_revision("hash").unwrap().to_string();
+    assert!(first.starts_with("cfg1:"), "{first}");
+    let fresh = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(fresh.items[0].results["hash"].state, ModelState::Done);
+    assert_eq!(revision(&fresh).as_deref(), Some(first.as_str()));
+    // From the cache: the same.
+    let cached = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert_eq!(revision(&cached), revision(&fresh));
+    // A plain set of models follows no pipeline.
+    assert_eq!(fresh.items[0].pipeline_revision, None);
+
+    // Another threshold: new results carry another revision, the ones given
+    // before keep theirs.
+    engine
+        .reload(config_in(&dir, &toml(0.9)), None)
+        .await
+        .unwrap();
+    let second = engine.config_revision("hash").unwrap().to_string();
+    assert_ne!(second, first);
+    let after = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(revision(&after).as_deref(), Some(second.as_str()));
+    let before = storage.get_task(&fresh.id).await.unwrap().unwrap();
+    assert_eq!(revision(&before).as_deref(), Some(first.as_str()));
+    // ListModels reports the current one.
+    let catalog = engine.catalog().await.unwrap();
+    assert_eq!(
+        catalog.models[0].config_revision.as_deref(),
+        Some(second.as_str())
+    );
+
+    // A scheduling setting leaves it as it was.
+    engine
+        .reload(
+            config_in(&dir, &format!("{}priority = 5\ntimeout = 9\n", toml(0.9))),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.config_revision("hash").as_deref(),
+        Some(second.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &gated_pipeline(dir.path(), 1));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let pipeline = || Run::Pipeline("p".into());
+    let current =
+        |engine: &Engine| apollo_inference::pipeline_revision(&engine.config().pipelines["p"]);
+
+    let first = current(&engine);
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let item = &task.items[0];
+    assert_eq!(item.pipeline_revision.as_deref(), Some(first.as_str()));
+    // Each result, its model's revision; a skipped one, none.
+    assert_eq!(
+        item.results["first"].config_revision.as_deref(),
+        engine.config_revision("first").as_deref()
+    );
+    assert_eq!(item.results["second"].state, ModelState::Skipped);
+    assert_eq!(item.results["second"].config_revision, None);
+    let catalog = engine.catalog().await.unwrap();
+    assert_eq!(catalog.pipelines[0].revision, first);
+
+    // Another gate: another revision for new tasks, not for the one before.
+    engine
+        .reload(config_in(&dir, &gated_pipeline(dir.path(), 2)), None)
+        .await
+        .unwrap();
+    let second = current(&engine);
+    assert_ne!(second, first);
+    let after = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    assert_eq!(
+        after.items[0].pipeline_revision.as_deref(),
+        Some(second.as_str())
+    );
+    assert_eq!(
+        after.items[0].results["second"].config_revision.as_deref(),
+        engine.config_revision("second").as_deref()
+    );
+    let before = storage.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(
+        before.items[0].pipeline_revision.as_deref(),
+        Some(first.as_str())
+    );
 }

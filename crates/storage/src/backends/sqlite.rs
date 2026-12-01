@@ -278,7 +278,7 @@ impl SqliteStorage {
 
         let irows = sqlx::query(
             "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash,
-                    stopped_by
+                    stopped_by, pipeline_revision
              FROM items WHERE task_id = ? ORDER BY idx",
         )
         .bind(id)
@@ -296,6 +296,7 @@ impl SqliteStorage {
             let iretries: i64 = ir.try_get("retries")?;
             let icontent_hash: Option<String> = ir.try_get("content_hash")?;
             let istopped_by: Option<String> = ir.try_get("stopped_by")?;
+            let ipipeline_revision: Option<String> = ir.try_get("pipeline_revision")?;
 
             let input = serde_json::from_str(&input_json)?;
             let models: Vec<String> = serde_json::from_str(&models_json)?;
@@ -306,7 +307,8 @@ impl SqliteStorage {
                 results.insert(label.clone(), ModelResult::queued());
             }
             let mrows = sqlx::query(
-                "SELECT label, state, output_json, error, triggered_labels, low_quality
+                "SELECT label, state, output_json, error, triggered_labels, low_quality,
+                        config_revision
                  FROM model_results WHERE task_id = ? AND item_idx = ?",
             )
             .bind(id)
@@ -331,6 +333,7 @@ impl SqliteStorage {
                         error: crate::error_from_stored(merror),
                         triggered_labels: triggered_from_json(triggered)?,
                         low_quality: mr.try_get("low_quality")?,
+                        config_revision: mr.try_get("config_revision")?,
                     },
                 );
             }
@@ -345,6 +348,7 @@ impl SqliteStorage {
                 retries: iretries as u32,
                 content_hash: icontent_hash,
                 stopped_by: istopped_by,
+                pipeline_revision: ipipeline_revision,
             });
         }
 
@@ -456,15 +460,17 @@ impl Storage for SqliteStorage {
             ("webhook_claim_until", "INTEGER"),
             ("content_hash", "TEXT"),
             ("stopped_by", "TEXT"),
+            ("pipeline_revision", "TEXT"),
         ] {
             add_column_if_missing(&mut tx, "items", column, decl).await?;
         }
         // What fired, worked out when the model ran: a JSON array of label
         // ids (`NULL` when none did), and whether a pdq model had no usable
-        // hash of the input.
+        // hash of the input; and the model's config revision in that run.
         for (column, decl) in [
             ("triggered_labels", "TEXT"),
             ("low_quality", "INTEGER NOT NULL DEFAULT 0"),
+            ("config_revision", "TEXT"),
         ] {
             add_column_if_missing(&mut tx, "model_results", column, decl).await?;
         }
@@ -541,8 +547,8 @@ impl Storage for SqliteStorage {
                 sqlx::query(
                     "INSERT INTO model_results
                         (task_id, item_idx, label, state, output_json, error,
-                         triggered_labels, low_quality)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         triggered_labels, low_quality, config_revision)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&task.id)
                 .bind(idx as i64)
@@ -552,6 +558,7 @@ impl Storage for SqliteStorage {
                 .bind(crate::error_to_json(mr.error.as_ref())?)
                 .bind(triggered_to_json(&mr.triggered_labels)?)
                 .bind(mr.low_quality)
+                .bind(mr.config_revision.as_deref())
                 .execute(&mut *tx)
                 .await?;
             }
@@ -757,7 +764,8 @@ impl Storage for SqliteStorage {
                     output_json = excluded.output_json,
                     error = excluded.error,
                     triggered_labels = NULL,
-                    low_quality = 0",
+                    low_quality = 0,
+                    config_revision = NULL",
             )
             .bind(task_id)
             .bind(item as i64)
@@ -791,15 +799,17 @@ impl Storage for SqliteStorage {
         // INSERT … SELECT … WHERE, so a fenced-out write inserts nothing.
         let res = sqlx::query(
             "INSERT INTO model_results
-                (task_id, item_idx, label, state, output_json, error, triggered_labels, low_quality)
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                (task_id, item_idx, label, state, output_json, error, triggered_labels, low_quality,
+                 config_revision)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
              WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
              ON CONFLICT(task_id, item_idx, label) DO UPDATE SET
                 state = excluded.state,
                 output_json = excluded.output_json,
                 error = excluded.error,
                 triggered_labels = excluded.triggered_labels,
-                low_quality = excluded.low_quality",
+                low_quality = excluded.low_quality,
+                config_revision = excluded.config_revision",
         )
         .bind(task_id)
         .bind(item as i64)
@@ -809,6 +819,7 @@ impl Storage for SqliteStorage {
         .bind(crate::error_to_json(result.error.as_ref())?)
         .bind(triggered_to_json(&result.triggered_labels)?)
         .bind(result.low_quality)
+        .bind(result.config_revision.as_deref())
         .bind(fence.token())
         .bind(task_id)
         .bind(fence.token())
@@ -1273,6 +1284,31 @@ impl Storage for SqliteStorage {
         Ok(true)
     }
 
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let res = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE items SET pipeline_revision = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
+        )))
+        .bind(revision)
+        .bind(task_id)
+        .bind(item as i64)
+        .bind(fence.token())
+        .bind(task_id)
+        .bind(fence.token())
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Ok(false);
+        }
+        self.touch(task_id).await?;
+        Ok(true)
+    }
+
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
         let res =
             sqlx::query("DELETE FROM tasks WHERE state IN ('completed', 'failed', 'cancelled') AND updated_at < ?")
@@ -1714,6 +1750,7 @@ mod tests {
             retries: 0,
             content_hash: None,
             stopped_by: None,
+            pipeline_revision: None,
         };
         Task::new("task-1", vec![item], None)
     }
@@ -1891,6 +1928,9 @@ mod tests {
         assert_eq!(r.state, ModelState::Done);
         assert!(r.triggered_labels.is_empty() && !r.low_quality);
         assert_eq!(old.items[0].stopped_by, None);
+        // Nor which config it was given under.
+        assert_eq!(r.config_revision, None);
+        assert_eq!(old.items[0].pipeline_revision, None);
         // Its pending event is for any receiver, and nobody's to deliver.
         let ttl = Duration::from_secs(30);
         let claimed = store

@@ -70,7 +70,7 @@ Requests cooperative cancellation and returns the task **after** the request: `C
 
 ### `ListModels(ListModelsRequest) → ListModelsResponse`
 
-The configured models and pipelines, so clients need not hard-code them. Each model lists the input kinds it accepts, what it outputs (a classification, or the text it read), whether it is enabled and currently loaded, its labels (id and name, as in predictions), its trigger (`[models.<name>.trigger]`) and its video strategy. Labels are read without loading or downloading the model: from the config for `siglip` and `pdq` (its `categories`), from the cached `config.json` for `vit` and the text models. A `vit` or text model that was never downloaded has no labels listed until its first use; a model that reads text (`paddleocr_vl`) has none.
+The configured models and pipelines, so clients need not hard-code them. Each model lists the input kinds it accepts, what it outputs (a classification, or the text it read), whether it is enabled and currently loaded, its labels (id and name, as in predictions), its trigger (`[models.<name>.trigger]`) and its video strategy. Labels are read without loading or downloading the model: from the config for `siglip` and `pdq` (its `categories`), from the cached `config.json` for `vit` and the text models. A `vit` or text model that was never downloaded has no labels listed until its first use; a model that reads text (`paddleocr_vl`) has none. Each model also has its current `config_revision`, and each pipeline its `revision`: compare them with the revisions stored with results (see [Config revisions](#config-revisions)) to find the results given under an older config, without submitting anything.
 
 ---
 
@@ -156,6 +156,7 @@ message Task {
   uint32    retries  = 12;                  // retries after transient failures
   string    content_hash = 13;              // BLAKE3 of the input, once read
   string    stopped_by = 14;                // the model whose stop_if gate fired, if one did
+  string    pipeline_revision = 15;         // "pl1:…": the pipeline definition the run followed
 }
 
 message Progress { uint32 models_total = 1; uint32 models_finished = 2; }
@@ -175,6 +176,8 @@ message ModelResult {
   bool triggered = 9;                       // the model fired (see Triggers), when COMPLETED
   repeated uint32 triggered_labels = 10;    // the label ids it fired on, sorted, each once
   bool low_quality = 11;                    // pdq: the input could not be hashed (not checked)
+  string config_revision = 12;              // "cfg1:…": the model's config the result was given
+                                            // under, when COMPLETED or FAILED
 }
 
 message ListVersions {                      // the list versions a result was matched against
@@ -258,6 +261,25 @@ A model without a trigger (other than `pdq`) never fires. What fired is worked o
 
 `low_quality` is set on a `COMPLETED` result of a `pdq` model when no usable hash could be made of the input: an image whose hash quality is below the model's `min_quality`, or a video none of whose sampled frames reached it. Such an input matches nothing because it could not be checked, not because it is clean.
 
+### Config revisions
+
+Every `COMPLETED` result, and every `FAILED` one whose model ran, carries the model's **config revision**, `config_revision`: `cfg1:` and the SHA-256 (64 lowercase hex digits) of every setting that changes what the model outputs, as configured when the result was given. It is recorded with the result, so a later change of the config leaves the results already given with the revision they were given under. Compare it with `ModelInfo.config_revision` from `ListModels`: a result whose revision differs was given under another config, and is the one to check again after changing a model, a threshold or a trigger.
+
+It covers:
+
+- the model itself: `architecture`, `repo` and `revision` (the weights, by the configured `revision` as written: pin it to a commit for the config revision to follow weight updates, see [configuration → Pinning the weights](./configuration.md#pinning-the-weights));
+- its output settings: `labels`, `prompt_template`, `score_threshold`, `max_results`, `max_tokens`, `multi_label`, `max_pixels`, `min_confidence`, and a `pdq` model's `categories`, `max_distance`, `min_quality`, `match_rotations` and `emit_hashes`;
+- its `trigger` (what its results report as fired, and what its video scans act on);
+- the contents of its video strategy (not its name), and with a strategy that confirms triggers, `max_concurrent`;
+- the contents of its `taxonomy_file` or `hash_list` (not their paths), or for a list in the database (`hash_source = "database"`) the list's name: the list's entries change under it, and each result says which versions it was matched against (`list_versions`);
+- Apollo's own output version: an upgrade that changes what models output changes every revision.
+
+It leaves out scheduling settings (`enabled`, `keep_in_memory`, `timeout`, `priority`, `max_pending`, and `max_concurrent` otherwise) and the device or CPU the model runs on: instances with the same config give the same revision, whatever hardware they run on. (Results computed on another device can still differ in the last digits of their scores.) A result that is not `COMPLETED` or `FAILED`, a `FAILED` result of a model that never ran (the input could not be fetched, say), a video scan resumed from frames an interrupted run saved (they may have been classified under another config), and a result stored before revisions were recorded have none: check those again.
+
+A pipeline step that classifies the text an earlier step read (its `input`) gives output that also depends on that model: its result's revision covers only its own model's settings. Check it again when either its own model's revision or its `input` model's revision differs.
+
+A pipeline task carries the revision of the pipeline's definition its run followed, `Task.pipeline_revision`: `pl1:` and the SHA-256 of its steps in run order, each with its models, `input` and `stop_if` gate (the model it checks, its labels and threshold). Renumbering the steps without changing their order, or listing a step's models in another order, keeps it. The models' own settings are not part of it: each result carries its model's revision. Compare it with `PipelineInfo.revision`. It is empty for a plain set of models, and until the pipeline starts; a run resumed under another config (after a reload, or on another instance) records the definition it follows.
+
 ### Segments
 
 A segment is a stretch of the video where one of the model's trigger labels (`[models.<name>.trigger] labels`) scored at or above its `threshold` on consecutive sampled frames, in time order, with no frame below the threshold in between. With the strategy's `confirm` set, a frame only counts once confirmed, the same rule that decides the aggregated result. Models without a trigger produce no segments.
@@ -337,6 +359,7 @@ message ModelInfo {
   Trigger trigger = 8;                      // the model's trigger, if any
   string video_strategy = 9;
   ModelOutputKind output = 10;              // CLASSIFICATION, or TEXT (it reads text)
+  string config_revision = 11;              // what its new results record; empty when disabled
 }
 enum ModelOutputKind {
   MODEL_OUTPUT_KIND_UNSPECIFIED = 0;
@@ -346,7 +369,11 @@ enum ModelOutputKind {
 message Label   { uint32 id = 1; string name = 2; }
 message Trigger { repeated uint32 labels = 1; float threshold = 2; }
 
-message PipelineInfo     { string name = 1; repeated PipelineStepInfo steps = 2; }  // in run order
+message PipelineInfo {
+  string name = 1;
+  repeated PipelineStepInfo steps = 2;      // in run order
+  string revision = 3;                      // what a task that runs it now records
+}
 message PipelineStepInfo {
   repeated string models = 1;  StopIf stop_if = 2;
   string input = 3;                         // the earlier model whose text it classifies

@@ -31,6 +31,7 @@ Models are loaded from [Hugging Face](https://huggingface.co/) and executed with
 | **Prediction** | A `(label, name, score)` triple. `label` is an integer id (a class index for `vit` and text models, a label‑list index or taxonomy child id for `siglip`, a category id for `pdq`), `name` its readable name. |
 | **Trigger** | A model's `[models.<label>.trigger]`: the labels and threshold at which it **fires**. Every completed result says whether the model fired and on which labels (a `pdq` model fires on every match); in a video scan the trigger also marks segments and can stop the scan early. |
 | **Segment** | A stretch of a video where one of a model's trigger labels scored at or above its threshold on consecutive sampled frames. |
+| **Config revision** | A hash of the settings that change a model's output (`cfg1:…`), recorded with each result and reported by `ListModels`, so results given under an older config can be found; a pipeline's definition has one too (`pl1:…`). See [grpc-api.md → Config revisions](./grpc-api.md#config-revisions). |
 
 There is **no separate video architecture** — video is always "an image classifier run over sampled frames."
 

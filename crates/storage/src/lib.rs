@@ -477,6 +477,18 @@ pub trait Storage: Send + Sync {
         fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
+    /// Record the revision of the pipeline definition a run of the item uses
+    /// (see [`Item::pipeline_revision`](apollo_domain::Item::pipeline_revision)),
+    /// while its task is claimed as `fence` says. Returns whether it was
+    /// written.
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
+
     // ------------------------------ retention ----------------------------
 
     /// Delete finished tasks last updated before `cutoff` (unix seconds).

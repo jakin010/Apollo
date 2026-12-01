@@ -590,7 +590,8 @@ impl Engine {
 
         // A video scan resuming from frames a previous run saved may mix in
         // frames of another config (they carry no key): its result isn't
-        // cached. (Before the run: its own frames are saved as it goes.)
+        // cached, and carries no config revision. (Before the run: its own
+        // frames are saved as it goes.)
         let resumed = ctx.text_input.is_none()
             && ctx.item.input.modality() == Modality::Video
             && !matches!(
@@ -622,11 +623,15 @@ impl Engine {
                     )
                     .await;
                 }
-                SetOutcome::Finished(self.done_result(label, output))
+                let mut done = self.done_result(label, output);
+                if resumed {
+                    done.config_revision = None;
+                }
+                SetOutcome::Finished(done)
             }
             Err(EngineError::Cancelled) => return SetOutcome::Cancelled,
             Err(e) => SetOutcome::Failed {
-                result: ModelResult::failed(e.to_model_error()),
+                result: self.failed_result(label, e.to_model_error()),
                 transient: e.is_transient(),
             },
         };
@@ -699,6 +704,19 @@ impl Engine {
         };
         let steps = config.ordered_steps();
         let max_retries = self.config().app.max_retries;
+
+        // The definition this run follows (a resumed run, after a reload or
+        // on another instance, may follow another than the run before).
+        let revision = apollo_inference::pipeline_revision(config);
+        if item.pipeline_revision.as_deref() != Some(revision.as_str())
+            && let Err(e) = self
+                .inner
+                .storage
+                .set_item_pipeline_revision(task_id, idx, &revision, self.fence())
+                .await
+        {
+            tracing::warn!(task = %task_id, item = idx, error = %e, "store the pipeline revision");
+        }
 
         let stopped_at = 'attempt: loop {
             for (i, step) in steps.iter().enumerate() {
@@ -2034,10 +2052,32 @@ impl Engine {
     // ------------------------- small config lookups -------------------------
 
     /// `label`'s done result for `output`, with what fired (see
-    /// [`crate::fired`]), by the config this item runs with (its handle is
-    /// pinned to one for the whole task).
+    /// [`crate::fired`]) and the model's config revision, by the config this
+    /// item runs with (its handle is pinned to one for the whole task).
     fn done_result(&self, label: &str, output: ModelOutput) -> ModelResult {
-        crate::fired::done(self.config().models.get(label), output)
+        let live = self.live();
+        let mut result = crate::fired::done(live.config.models.get(label), output);
+        result.config_revision = live
+            .registry
+            .config_revision(label)
+            .as_deref()
+            .map(str::to_string);
+        result
+    }
+
+    /// `label`'s failed result for `error`, a failure of its own run, with
+    /// its config revision in the config this item runs with.
+    fn failed_result(&self, label: &str, error: TaskError) -> ModelResult {
+        let mut result = ModelResult::failed(error);
+        result.config_revision = self.config_revision(label).as_deref().map(str::to_string);
+        result
+    }
+
+    /// The model's config revision (see
+    /// [`apollo_inference::config_revision`]) in the config this handle
+    /// uses; `None` when it has no worker, or its files couldn't be read.
+    pub(crate) fn config_revision(&self, label: &str) -> Option<Arc<str>> {
+        self.live().registry.config_revision(label)
     }
 
     pub(crate) fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {

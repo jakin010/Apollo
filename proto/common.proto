@@ -89,6 +89,14 @@ message Task {
   // model of the later steps SKIPPED. Empty when no gate fired (or before
   // one did), and for a plain set of models.
   string stopped_by = 14;
+  // For a pipeline: the revision of its definition the last run followed,
+  // "pl1:" and the SHA-256 (lowercase hex) of its steps in run order, each
+  // with its models, `input` and `stop_if` gate. It changes when the
+  // pipeline's steps do, not with the models' own settings (each result
+  // carries its model's `config_revision`). Compare it with
+  // `PipelineInfo.revision` from ListModels. Empty for a plain set of models,
+  // and until the pipeline starts.
+  string pipeline_revision = 15;
 }
 
 enum TaskState {
@@ -155,6 +163,21 @@ message ModelResult {
   // it matched nothing because it could not be checked, not because it is
   // clean.
   bool low_quality = 11;
+  // The model's config revision in the config the result was given under:
+  // "cfg1:" and the SHA-256 (lowercase hex) of every setting that changes
+  // its output (architecture, repo and `revision`, the trigger, thresholds,
+  // labels, the video strategy's contents, the contents of its taxonomy or
+  // hash list, a database list's name, ...) and Apollo's own output
+  // version, but not the device or CPU it ran on: instances with the same
+  // config give the same revision. Compare it with `ModelInfo.config_revision`
+  // from ListModels to find results to check again after a change. A
+  // pipeline step that classifies text an earlier step read (`input`) also
+  // depends on that model: check it again when either revision differs. Set
+  // when `state` is COMPLETED, and when FAILED in the model's own run; empty
+  // otherwise, for a video scan resumed from frames an interrupted run saved
+  // (they may come from another config), and on results stored before it was
+  // recorded.
+  string config_revision = 12;
 }
 
 // The versions of a blocklist a result was matched against. An image is

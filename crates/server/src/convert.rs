@@ -393,53 +393,56 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         ..
     } = t;
     let item = items.into_iter().next();
-    let (results, pipeline, progress, retries, content_hash, stopped_by) = match item {
-        Some(item) => {
-            let total = item.models.len() as u32;
-            let mut stored = item.results;
-            let results: Vec<pb::ModelResult> = item
-                .models
-                .iter()
-                .map(|model| {
-                    let result = stored
-                        .remove(model)
-                        .unwrap_or_else(dom::ModelResult::queued);
-                    model_to_proto(model.clone(), result, cancelled, view)
-                })
-                .collect();
-            let finished = results
-                .iter()
-                .filter(|r| {
-                    [
-                        pb::ModelState::Completed,
-                        pb::ModelState::Failed,
-                        pb::ModelState::Skipped,
-                    ]
-                    .contains(&r.state())
-                })
-                .count() as u32;
-            let progress = pb::Progress {
-                models_total: total,
-                models_finished: finished,
-            };
-            (
-                results,
-                item.pipeline.unwrap_or_default(),
-                Some(progress),
-                item.retries,
-                item.content_hash.unwrap_or_default(),
-                item.stopped_by.unwrap_or_default(),
-            )
-        }
-        None => (
-            Vec::new(),
-            String::new(),
-            None,
-            0,
-            String::new(),
-            String::new(),
-        ),
-    };
+    let (results, pipeline, progress, retries, content_hash, stopped_by, pipeline_revision) =
+        match item {
+            Some(item) => {
+                let total = item.models.len() as u32;
+                let mut stored = item.results;
+                let results: Vec<pb::ModelResult> = item
+                    .models
+                    .iter()
+                    .map(|model| {
+                        let result = stored
+                            .remove(model)
+                            .unwrap_or_else(dom::ModelResult::queued);
+                        model_to_proto(model.clone(), result, cancelled, view)
+                    })
+                    .collect();
+                let finished = results
+                    .iter()
+                    .filter(|r| {
+                        [
+                            pb::ModelState::Completed,
+                            pb::ModelState::Failed,
+                            pb::ModelState::Skipped,
+                        ]
+                        .contains(&r.state())
+                    })
+                    .count() as u32;
+                let progress = pb::Progress {
+                    models_total: total,
+                    models_finished: finished,
+                };
+                (
+                    results,
+                    item.pipeline.unwrap_or_default(),
+                    Some(progress),
+                    item.retries,
+                    item.content_hash.unwrap_or_default(),
+                    item.stopped_by.unwrap_or_default(),
+                    item.pipeline_revision.unwrap_or_default(),
+                )
+            }
+            None => (
+                Vec::new(),
+                String::new(),
+                None,
+                0,
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
     pb::Task {
         id,
         state: state as i32,
@@ -455,6 +458,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         retries,
         content_hash,
         stopped_by,
+        pipeline_revision,
     }
 }
 
@@ -515,6 +519,11 @@ fn model_to_proto(
         true => (m.triggered_labels, m.low_quality),
         false => (Vec::new(), false),
     };
+    // The config it was given under: a completed or failed result's only.
+    let config_revision = match m.state {
+        dom::ModelState::Done | dom::ModelState::Failed => m.config_revision.unwrap_or_default(),
+        _ => String::new(),
+    };
     let output = m.output.map(|output| match output {
         dom::ModelOutput::Classification(c) => Output::Classification(classification_to_proto(c)),
         dom::ModelOutput::Scan(s) => Output::Scan(scan_to_proto(s, view)),
@@ -530,6 +539,7 @@ fn model_to_proto(
         triggered: !triggered_labels.is_empty(),
         triggered_labels,
         low_quality,
+        config_revision,
     }
 }
 
@@ -678,6 +688,7 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
                 dom::OutputKind::Classification => pb::ModelOutputKind::Classification,
                 dom::OutputKind::Text => pb::ModelOutputKind::Text,
             } as i32,
+            config_revision: m.config_revision.unwrap_or_default(),
         })
         .collect();
     let pipelines = catalog
@@ -697,6 +708,7 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
                     input: s.input.unwrap_or_default(),
                 })
                 .collect(),
+            revision: p.revision,
         })
         .collect();
     pb::ListModelsResponse { models, pipelines }
@@ -989,6 +1001,81 @@ mod tests {
         );
         assert!(!pt.results[0].triggered && pt.results[0].triggered_labels.is_empty());
         assert_eq!(pt.stopped_by, "");
+    }
+
+    #[test]
+    fn results_carry_their_config_revision_and_the_task_its_pipeline_revision() {
+        let revised = |mut r: dom::ModelResult, revision: &str| {
+            r.config_revision = Some(revision.into());
+            r
+        };
+        let mut t = task(
+            dom::TaskState::Completed,
+            vec![
+                ("nsfw", revised(dom::ModelResult::done(scan()), "cfg1:a")),
+                (
+                    "general",
+                    revised(
+                        dom::ModelResult::failed(dom::TaskError::internal("boom")),
+                        "cfg1:b",
+                    ),
+                ),
+                // A result still running reports none, whatever is stored.
+                ("extra", revised(dom::ModelResult::processing(), "cfg1:c")),
+            ],
+        );
+        t.items[0].pipeline_revision = Some("pl1:p".into());
+        for view in [View::Summary, View::Full] {
+            let pt = task_to_proto(t.clone(), view);
+            assert_eq!(pt.pipeline_revision, "pl1:p");
+            let got: Vec<&str> = pt
+                .results
+                .iter()
+                .map(|r| r.config_revision.as_str())
+                .collect();
+            assert_eq!(got, ["cfg1:a", "cfg1:b", ""], "{view:?}");
+        }
+        // None recorded: empty.
+        let pt = task_to_proto(
+            task(
+                dom::TaskState::Completed,
+                vec![("nsfw", dom::ModelResult::done(scan()))],
+            ),
+            View::Summary,
+        );
+        assert_eq!(pt.results[0].config_revision, "");
+        assert_eq!(pt.pipeline_revision, "");
+    }
+
+    #[test]
+    fn the_catalog_carries_the_current_revisions() {
+        let catalog = Catalog {
+            models: vec![apollo_engine::ModelInfo {
+                name: "nsfw".into(),
+                architecture: dom::Architecture::Vit,
+                repo: "org/nsfw".into(),
+                accepts: vec![dom::MediaKind::Image],
+                output: dom::OutputKind::Classification,
+                enabled: true,
+                loaded: false,
+                labels: Vec::new(),
+                trigger: None,
+                video_strategy: None,
+                config_revision: Some("cfg1:a".into()),
+            }],
+            pipelines: vec![apollo_engine::PipelineInfo {
+                name: "moderation".into(),
+                steps: Vec::new(),
+                revision: "pl1:p".into(),
+            }],
+        };
+        let mut disabled = catalog.clone();
+        disabled.models[0].enabled = false;
+        disabled.models[0].config_revision = None;
+        let resp = catalog_to_proto(catalog);
+        assert_eq!(resp.models[0].config_revision, "cfg1:a");
+        assert_eq!(resp.pipelines[0].revision, "pl1:p");
+        assert_eq!(catalog_to_proto(disabled).models[0].config_revision, "");
     }
 
     #[test]

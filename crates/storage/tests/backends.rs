@@ -58,6 +58,7 @@ fn sample_task(id: &str) -> Task {
             retries: 0,
             content_hash: None,
             stopped_by: None,
+            pipeline_revision: None,
         }],
         Some(format!("owner-of-{id}")),
     )
@@ -166,6 +167,7 @@ async fn exercise(store: &dyn Storage) {
     let mut done = ModelResult::done(out.clone());
     done.triggered_labels = vec![1, 7];
     done.low_quality = true;
+    done.config_revision = Some(format!("cfg1:{}", "a".repeat(64)));
     store
         .upsert_model_result("t1", 0, "general", &done, Fence::Unchecked)
         .await
@@ -186,6 +188,7 @@ async fn exercise(store: &dyn Storage) {
     let t = store.get_task("t1").await.unwrap().unwrap();
     assert!(t.items[0].results["general"].triggered_labels.is_empty());
     assert!(!t.items[0].results["general"].low_quality);
+    assert_eq!(t.items[0].results["general"].config_revision, None);
     // A result write keeps the steps marker, and a marker write keeps the result.
     assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 5);
     store
@@ -284,6 +287,24 @@ async fn exercise(store: &dyn Storage) {
             .as_deref(),
         Some("nsfw")
     );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].pipeline_revision,
+        None
+    );
+    for revision in ["pl1:one", "pl1:two"] {
+        assert!(
+            store
+                .set_item_pipeline_revision("t1", 0, revision, Fence::Unchecked)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap().items[0]
+                .pipeline_revision
+                .as_deref(),
+            Some(revision)
+        );
+    }
 
     // --- counts by state (t1 processing, anon + anon2 queued)
     let mut counts = store.count_tasks_by_state().await.unwrap();
@@ -798,6 +819,14 @@ async fn exercise_leases(store: &dyn Storage) {
             ours,
             "{fence:?}"
         );
+        assert_eq!(
+            store
+                .set_item_pipeline_revision("L1", 0, "pl1:x", fence)
+                .await
+                .unwrap(),
+            ours,
+            "{fence:?}"
+        );
     }
     assert!(
         !store
@@ -1140,14 +1169,15 @@ async fn exercise_leases(store: &dyn Storage) {
     );
 }
 
-/// What fired on a result, and whose gate stopped a pipeline, through
-/// creation, updates and failure.
+/// What fired on a result, the config revision it was given under, and
+/// whose gate stopped a pipeline, through creation, updates and failure.
 async fn exercise_results(store: &dyn Storage) {
-    // Results a task is created with keep what fired.
+    // Results a task is created with keep what fired, and their revision.
     let mut r1 = sample_task("R1");
     let mut fired = ModelResult::done(ModelOutput::Classification(Classification::default()));
     fired.triggered_labels = vec![2, 9];
     fired.low_quality = true;
+    fired.config_revision = Some(format!("cfg1:{}", "b".repeat(64)));
     r1.items[0].results.insert("general".into(), fired.clone());
     store.create_task(&r1, None, None).await.unwrap();
     let got = store.get_task("R1").await.unwrap().unwrap();
@@ -1159,6 +1189,7 @@ async fn exercise_results(store: &dyn Storage) {
     // with it has nothing fired, whatever an earlier write of it said.
     let mut half = ModelResult::done(ModelOutput::Classification(Classification::default()));
     half.triggered_labels = vec![4];
+    half.config_revision = Some("cfg1:half".into());
     store
         .upsert_model_result("R1", 0, "nsfw", &half, Fence::Unchecked)
         .await
@@ -1179,7 +1210,18 @@ async fn exercise_results(store: &dyn Storage) {
     let failed = &got.items[0].results["nsfw"];
     assert_eq!(failed.state, ModelState::Failed);
     assert!(failed.triggered_labels.is_empty() && !failed.low_quality);
+    assert_eq!(failed.config_revision, None);
     assert_eq!(got.items[0].stopped_by.as_deref(), Some("general"));
+
+    // A failed result keeps the revision its run recorded.
+    let mut own = ModelResult::failed(TaskError::custom("model errored"));
+    own.config_revision = Some("cfg1:own".into());
+    store
+        .upsert_model_result("R1", 0, "general", &own, Fence::Unchecked)
+        .await
+        .unwrap();
+    let got = store.get_task("R1").await.unwrap().unwrap();
+    assert_eq!(got.items[0].results["general"], own);
 
     // A name stored can be cleared again.
     assert!(

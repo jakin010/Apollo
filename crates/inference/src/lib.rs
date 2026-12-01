@@ -35,7 +35,7 @@ pub use arch::pdq::{
 };
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
-pub use fingerprint::{OUTPUT_VERSION, output_fingerprint};
+pub use fingerprint::{OUTPUT_VERSION, config_revision, output_fingerprint, pipeline_revision};
 pub use preprocess::{Normalization, resize_to_input};
 
 /// An image classifier: independent per-image classification, batched.

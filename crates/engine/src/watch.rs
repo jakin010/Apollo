@@ -411,6 +411,22 @@ impl Storage for Notifying {
         }
         Ok(written)
     }
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let written = self
+            .inner
+            .set_item_pipeline_revision(task_id, item, revision, fence)
+            .await?;
+        if written {
+            self.changed(task_id);
+        }
+        Ok(written)
+    }
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
