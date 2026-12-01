@@ -16,6 +16,13 @@ use crate::{DeviceKind, ModelFiles};
 /// results cached before it are no longer served.
 pub const OUTPUT_VERSION: u32 = 1;
 
+/// The version of a `pdq` model's own output, on top of [`OUTPUT_VERSION`]
+/// (part of its fingerprints only, so a change to it leaves the cached
+/// results of the other models, costly to compute again, in place). 1: a
+/// classification says when the image had no usable hash (`low_quality`);
+/// results cached before it can't tell that from a clean image.
+const PDQ_OUTPUT_VERSION: u32 = 1;
+
 /// The fingerprint of `cfg` with its `files` (as the worker loads them), its
 /// video `strategy`, on `device`: `fp<OUTPUT_VERSION>:<sha-256 hex>`. Built
 /// from the settings that change outputs only; scheduling settings (`timeout`,
@@ -42,7 +49,7 @@ pub fn output_fingerprint(
         max_pending: _,
         priority: _,
         video_strategy: _,
-        early_exit,
+        trigger,
         labels,
         prompt_template,
         score_threshold,
@@ -77,7 +84,10 @@ pub fn output_fingerprint(
         "architecture": architecture,
         "repo": repo,
         "revision": revision,
-        "early_exit": early_exit,
+        // Still under its old name, `early_exit`: renaming the key would
+        // change the fingerprint of every model with a trigger, and so drop
+        // their cached results, for nothing.
+        "early_exit": trigger,
         "labels": labels,
         "prompt_template": prompt_template,
         "score_threshold": score_threshold,
@@ -98,6 +108,7 @@ pub fn output_fingerprint(
         // looks, so which frames it samples depends on the batch size.
         "batch": strategy.filter(|s| s.confirm > 0).map(|_| max_concurrent),
         "numerics": numerics(*architecture, device),
+        "pdq_output": (*architecture == Architecture::Pdq).then_some(PDQ_OUTPUT_VERSION),
     });
     // Unset settings leave no trace, so one added later keeps every
     // fingerprint while it is unset.
@@ -238,11 +249,21 @@ mod tests {
     #[test]
     fn a_fingerprint_is_stable() {
         // pdq has no numerics, so this holds in every build. A change here
-        // changes every model's cache key: bump OUTPUT_VERSION only when
-        // outputs change, and expect this value to move with it.
+        // changes every model's cache key: bump OUTPUT_VERSION (or, for pdq
+        // alone, PDQ_OUTPUT_VERSION) only when outputs change, and expect
+        // this value to move with it.
         assert_eq!(
             fp(&model(PDQ), &list("ab 1\n"), None),
-            "fp1:85f5dc07819903bd61c25fb511605e2da0955254859ef0af3864585e87c70360"
+            "fp1:edc086daeeac588eb2b759d3f2425163cda3266f9fc1d785f9b62257bd149c60"
+        );
+        // A trigger, with the key it has always had.
+        assert_eq!(
+            fp(
+                &model(&format!("{PDQ}trigger = {{ labels = [1] }}\n")),
+                &list("ab 1\n"),
+                None
+            ),
+            "fp1:00b11aa8e4d88b856ee44ce3f3ae683f01818d9331c68436bc1899f73b45be31"
         );
     }
 
@@ -282,8 +303,8 @@ mod tests {
             "multi_label = false\n",
             "max_pixels = 1000\n",
             "min_confidence = 0.3\n",
-            "early_exit = { labels = [1] }\n",
-            "early_exit = { labels = [1], threshold = 0.9 }\n",
+            "trigger = { labels = [1] }\n",
+            "trigger = { labels = [1], threshold = 0.9 }\n",
         ] {
             let toml = if change.starts_with("architecture") {
                 change.to_string()
@@ -296,15 +317,15 @@ mod tests {
                 "{change}"
             );
         }
-        // Each early_exit field on its own.
+        // Each trigger field on its own.
         assert_ne!(
             fp(
-                &model(&format!("{VIT}early_exit = {{ labels = [1] }}\n")),
+                &model(&format!("{VIT}trigger = {{ labels = [1] }}\n")),
                 &ModelFiles::default(),
                 None
             ),
             fp(
-                &model(&format!("{VIT}early_exit = {{ labels = [2] }}\n")),
+                &model(&format!("{VIT}trigger = {{ labels = [2] }}\n")),
                 &ModelFiles::default(),
                 None
             ),

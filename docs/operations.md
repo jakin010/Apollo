@@ -490,9 +490,9 @@ config reloaded (generation 3)
 
 The new config is read the way `start` read it, with the same file and the same `--endpoint` / `--port` / `--webhook-url` / `--health-port` / `--metrics-port` overrides. It is validated first; an invalid config (or one without models) is rejected with its errors, and **the running config stays**. `apollo status` shows the generation and when the running config was applied.
 
-**What applies at once:** thresholds and `early_exit`, strategies, pipelines, model `timeout` and `priority`, `[limits]`, `[cache]`, `[webhook]` (URL, secret, redelivery interval), `max_retries`, `max_pending`, `max_memory`, `idle_timeout`, `drain_delay_secs`, `drain_timeout_secs`, `database.retention`, `database.timeout` (for calls from then on), `metrics.allow`, `health.degraded_at`, and `log_level` (unless `RUST_LOG` is set, which keeps winning). A `metrics.allow` that can't match the running listener's address rejects the reload.
+**What applies at once:** thresholds and `trigger` (for results from then on: a result keeps what it fired on when it ran), strategies, pipelines, model `timeout` and `priority`, `[limits]`, `[cache]`, `[webhook]` (URL, secret, redelivery interval), `max_retries`, `max_pending`, `max_memory`, `idle_timeout`, `drain_delay_secs`, `drain_timeout_secs`, `database.retention`, `database.timeout` (for calls from then on), `metrics.allow`, `health.degraded_at`, and `log_level` (unless `RUST_LOG` is set, which keeps winning). A `metrics.allow` that can't match the running listener's address rejects the reload.
 
-**Models:** each model's worker is kept, loaded weights included, unless something its weights depend on changed: `architecture`, `repo`, `revision`, `labels`, `prompt_template`, `score_threshold`, `max_results`, `taxonomy_file` (or the taxonomy file's contents), `keep_in_memory` or `max_concurrent`. A model with such a change gets a new worker, which loads on first use (or at once with `keep_in_memory`). Added or newly enabled models get a worker. Removed or disabled models are rejected for new requests at once; their workers finish the work they have, then unload. A change to any setting that changes outputs (including `early_exit`, the video strategy and a list's contents) starts new result-cache entries, even when the worker is kept.
+**Models:** each model's worker is kept, loaded weights included, unless something its weights depend on changed: `architecture`, `repo`, `revision`, `labels`, `prompt_template`, `score_threshold`, `max_results`, `taxonomy_file` (or the taxonomy file's contents), `keep_in_memory` or `max_concurrent`. A model with such a change gets a new worker, which loads on first use (or at once with `keep_in_memory`). Added or newly enabled models get a worker. Removed or disabled models are rejected for new requests at once; their workers finish the work they have, then unload. A change to any setting that changes outputs (including `trigger`, the video strategy and a list's contents) starts new result-cache entries, even when the worker is kept.
 
 **Files a model reads** — a SigLIP taxonomy, a PDQ hash list — are read when the config is applied, at startup or on a reload; the model loads from that copy (also after an idle unload), so editing a file takes effect on the next reload, and a broken file is rejected with the config.
 
@@ -530,7 +530,7 @@ apollo calibrate --model nsfw --data ./labelled --write   # then: apollo reload
 
 Images (`jpg`, `png`, `webp`, `gif`, `bmp`, `tiff`), videos (`mp4`, `m4v`, `mov`, `mkv`, `webm`, `avi`) and texts (`txt`, UTF-8, for text models) are recognised by extension. A model that reads text (`paddleocr_vl`) has no thresholds to calibrate; calibrate the text model that classifies what it reads, on texts. A `pdq` model matching against a [list in the database](./configuration.md#lists-in-the-database) is refused, since calibration runs on a scratch database: calibrate a copy of it with `hash_list` set to a file of the list.
 
-By default every label that appears in the data is reported, or the model's `early_exit` labels if the data has only negatives. `--label` (repeatable) picks labels instead. An example counts as positive for a label when it is listed under it; every other example is a negative for it.
+By default every label that appears in the data is reported, or the model's `trigger` labels if the data has only negatives. `--label` (repeatable) picks labels instead. An example counts as positive for a label when it is listed under it; every other example is a negative for it.
 
 **How it runs.** Calibration starts an engine in the same process, with a throwaway database, the model from your config and nothing else. Each example is classified exactly as the server would classify it: a video through the model's strategy, its score being the scan's aggregated result. A few settings change for the run, so that every score is seen:
 
@@ -542,10 +542,10 @@ Failed examples (unreadable, too large, …) are listed and left out of the coun
 
 **`--write`** stores the recommended thresholds, keeping the files' comments and formatting:
 
-- **Trigger labels:** for the model's `early_exit` labels, the highest of their recommended thresholds becomes `[models.<name>.early_exit].threshold`. One threshold covers all of a model's trigger labels, so the highest keeps each of them at the target precision. If any trigger label reaches no threshold at the target precision, nothing is written.
+- **Trigger labels:** for the model's `trigger` labels, the highest of their recommended thresholds becomes `[models.<name>.trigger].threshold`. One threshold covers all of a model's trigger labels, so the highest keeps each of them at the target precision. If any trigger label reaches no threshold at the target precision, nothing is written.
 - **Taxonomy categories:** for a model with a `taxonomy_file`, each evaluated category with a recommendation gets its own `threshold` in the taxonomy file (see [taxonomy files](./configuration.md#taxonomy-files-siglip)).
 
-Run `apollo reload` (or restart) to apply them.
+Run `apollo reload` (or restart) to apply them. Results given before keep what they fired on.
 
 Calibration loads the model on the machine you run it on, with the config's `device` and `cache_dir`, so run it where the weights are already cached to avoid a download.
 

@@ -160,8 +160,10 @@ message ModelInfo {
   bool loaded = 6;
   // The model's labels; empty if they could not be read.
   repeated Label labels = 7;
-  // What counts as a trigger for this model (stops video scans early when the
-  // strategy allows it; defines segments). Unset when it has none.
+  // What counts as this model firing (`[models.<name>.trigger]`): what its
+  // results report as `triggered`, and, in video scans, what stops them early
+  // when the strategy allows it and defines segments. Unset when it has none
+  // (a `pdq` model then still reports its matches as triggered).
   Trigger trigger = 8;
   // Strategy used for video input; empty if the model takes no video.
   string video_strategy = 9;

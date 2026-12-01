@@ -38,6 +38,7 @@ mod aggregate;
 mod blocklist;
 mod catalog;
 mod error;
+mod fired;
 mod gate;
 mod lease;
 mod lifecycle;

@@ -307,7 +307,8 @@ fn task_and_results() {
     message(&t["progress"], 11, ".apollo.v1.Progress", Optional);
     scalar(&t["retries"], 12, Type::Uint32, Optional);
     scalar(&t["content_hash"], 13, Type::String, Optional);
-    assert_eq!(t.len(), 13);
+    scalar(&t["stopped_by"], 14, Type::String, Optional);
+    assert_eq!(t.len(), 14);
 
     let p = fields_by_name(&msgs["Progress"]);
     scalar(&p["models_total"], 1, Type::Uint32, Optional);
@@ -328,10 +329,20 @@ fn task_and_results() {
     message(&m["text"], 6, ".apollo.v1.TextOutput", Optional);
     message(&m["hashes"], 7, ".apollo.v1.PerceptualHash", Repeated);
     message(&m["list_versions"], 8, ".apollo.v1.ListVersions", Optional);
-    assert_eq!(m.len(), 8);
-    // Outside the oneof: a hash comes alongside any output.
-    assert_eq!(m["hashes"].oneof_index, None);
-    assert_eq!(m["list_versions"].oneof_index, None);
+    scalar(&m["triggered"], 9, Type::Bool, Optional);
+    scalar(&m["triggered_labels"], 10, Type::Uint32, Repeated);
+    scalar(&m["low_quality"], 11, Type::Bool, Optional);
+    assert_eq!(m.len(), 11);
+    // Outside the oneof: they come alongside any output.
+    for field in [
+        "hashes",
+        "list_versions",
+        "triggered",
+        "triggered_labels",
+        "low_quality",
+    ] {
+        assert_eq!(m[field].oneof_index, None, "{field}");
+    }
 
     let lv = fields_by_name(&msgs["ListVersions"]);
     scalar(&lv["min"], 1, Type::Uint64, Optional);
@@ -732,6 +743,36 @@ fn wire_tags_cover_each_type() {
         }),
         (8, LEN)
     );
+    // bool (varint) field 9 and packed repeated uint32 field 10 on ModelResult
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            triggered: true,
+            ..Default::default()
+        }),
+        (9, VARINT)
+    );
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            triggered_labels: vec![1, 2],
+            ..Default::default()
+        }),
+        (10, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            low_quality: true,
+            ..Default::default()
+        }),
+        (11, VARINT)
+    );
+    // string field 14 on Task
+    assert_eq!(
+        first_wire_tag(&Task {
+            stopped_by: "nsfw".into(),
+            ..Default::default()
+        }),
+        (14, LEN)
+    );
     // uint64 (varint) field 3 on ListHashesResponse
     assert_eq!(
         first_wire_tag(&ListHashesResponse {
@@ -807,6 +848,9 @@ fn full_task_round_trips() {
                     at: 0.0,
                 }],
                 list_versions: None,
+                triggered: true,
+                triggered_labels: vec![3],
+                low_quality: false,
             },
             ModelResult {
                 model: "nsfw".into(),
@@ -839,6 +883,9 @@ fn full_task_round_trips() {
                     at: 5.0,
                 }],
                 list_versions: Some(ListVersions { min: 3, max: 4 }),
+                triggered: true,
+                triggered_labels: vec![1],
+                low_quality: false,
             },
             ModelResult {
                 model: "siglip".into(),
@@ -850,6 +897,9 @@ fn full_task_round_trips() {
                 output: None,
                 hashes: Vec::new(),
                 list_versions: None,
+                triggered: false,
+                triggered_labels: Vec::new(),
+                low_quality: false,
             },
         ],
         pipeline: "moderation".into(),
@@ -873,6 +923,7 @@ fn full_task_round_trips() {
         }),
         retries: 1,
         content_hash: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262".into(),
+        stopped_by: "nsfw".into(),
     };
 
     let decoded = Task::decode(&task.encode_to_vec()[..]).expect("decode");

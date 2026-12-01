@@ -465,6 +465,18 @@ pub trait Storage: Send + Sync {
         fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
+    /// Record the model whose pipeline gate fired on the item (see
+    /// [`Item::stopped_by`](apollo_domain::Item::stopped_by)), or clear it
+    /// (`None`), while its task is claimed as `fence` says. Returns whether
+    /// it was written.
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
+
     // ------------------------------ retention ----------------------------
 
     /// Delete finished tasks last updated before `cutoff` (unix seconds).

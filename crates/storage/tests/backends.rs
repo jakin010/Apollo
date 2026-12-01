@@ -57,6 +57,7 @@ fn sample_task(id: &str) -> Task {
             error: None,
             retries: 0,
             content_hash: None,
+            stopped_by: None,
         }],
         Some(format!("owner-of-{id}")),
     )
@@ -162,6 +163,16 @@ async fn exercise(store: &dyn Storage) {
     let mut class = Classification::new(vec![Prediction::new(7, "seven", 0.99)]);
     class.hashes = vec![hash(0.0)];
     let out = ModelOutput::Classification(class);
+    let mut done = ModelResult::done(out.clone());
+    done.triggered_labels = vec![1, 7];
+    done.low_quality = true;
+    store
+        .upsert_model_result("t1", 0, "general", &done, Fence::Unchecked)
+        .await
+        .unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.items[0].results["general"], done);
+    // A later write of the result replaces what fired with its own.
     store
         .upsert_model_result(
             "t1",
@@ -172,6 +183,9 @@ async fn exercise(store: &dyn Storage) {
         )
         .await
         .unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert!(t.items[0].results["general"].triggered_labels.is_empty());
+    assert!(!t.items[0].results["general"].low_quality);
     // A result write keeps the steps marker, and a marker write keeps the result.
     assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 5);
     store
@@ -253,6 +267,22 @@ async fn exercise(store: &dyn Storage) {
             .content_hash
             .as_deref(),
         Some("ab12")
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].stopped_by,
+        None
+    );
+    assert!(
+        store
+            .set_item_stopped_by("t1", 0, Some("nsfw"), Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0]
+            .stopped_by
+            .as_deref(),
+        Some("nsfw")
     );
 
     // --- counts by state (t1 processing, anon + anon2 queued)
@@ -760,6 +790,14 @@ async fn exercise_leases(store: &dyn Storage) {
             ours,
             "{fence:?}"
         );
+        assert_eq!(
+            store
+                .set_item_stopped_by("L1", 0, Some("general"), fence)
+                .await
+                .unwrap(),
+            ours,
+            "{fence:?}"
+        );
     }
     assert!(
         !store
@@ -1099,6 +1137,60 @@ async fn exercise_leases(store: &dyn Storage) {
         claims.iter().filter(|c| c.is_some()).count(),
         1,
         "{claims:?}"
+    );
+}
+
+/// What fired on a result, and whose gate stopped a pipeline, through
+/// creation, updates and failure.
+async fn exercise_results(store: &dyn Storage) {
+    // Results a task is created with keep what fired.
+    let mut r1 = sample_task("R1");
+    let mut fired = ModelResult::done(ModelOutput::Classification(Classification::default()));
+    fired.triggered_labels = vec![2, 9];
+    fired.low_quality = true;
+    r1.items[0].results.insert("general".into(), fired.clone());
+    store.create_task(&r1, None, None).await.unwrap();
+    let got = store.get_task("R1").await.unwrap().unwrap();
+    assert_eq!(got.items[0].results["general"], fired);
+    assert_eq!(got.items[0].results["nsfw"], ModelResult::queued());
+    assert_eq!(got.items[0].stopped_by, None);
+
+    // Failing the item keeps the results it leaves alone; a model failed
+    // with it has nothing fired, whatever an earlier write of it said.
+    let mut half = ModelResult::done(ModelOutput::Classification(Classification::default()));
+    half.triggered_labels = vec![4];
+    store
+        .upsert_model_result("R1", 0, "nsfw", &half, Fence::Unchecked)
+        .await
+        .unwrap();
+    store
+        .set_item_stopped_by("R1", 0, Some("general"), Fence::Unchecked)
+        .await
+        .unwrap();
+    let err = TaskError::custom("boom");
+    assert!(
+        store
+            .set_item_failed("R1", 0, &err, &["nsfw".to_string()], Fence::Unchecked, OPEN)
+            .await
+            .unwrap()
+    );
+    let got = store.get_task("R1").await.unwrap().unwrap();
+    assert_eq!(got.items[0].results["general"], fired);
+    let failed = &got.items[0].results["nsfw"];
+    assert_eq!(failed.state, ModelState::Failed);
+    assert!(failed.triggered_labels.is_empty() && !failed.low_quality);
+    assert_eq!(got.items[0].stopped_by.as_deref(), Some("general"));
+
+    // A name stored can be cleared again.
+    assert!(
+        store
+            .set_item_stopped_by("R1", 0, None, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("R1").await.unwrap().unwrap().items[0].stopped_by,
+        None
     );
 }
 
@@ -1839,6 +1931,7 @@ async fn sqlite_backend_contract() {
     let store = SqliteStorage::connect(&cfg).await.unwrap();
     exercise(&store).await;
     exercise_leases(&store).await;
+    exercise_results(&store).await;
     exercise_webhook_claims(&store).await;
     exercise_auth(&store).await;
     let other = SqliteStorage::connect(&cfg).await.unwrap();
@@ -1919,6 +2012,7 @@ async fn surreal_backend_contract() {
     let outcome = tokio::spawn(async move {
         exercise(&store).await;
         exercise_leases(&store).await;
+        exercise_results(&store).await;
         exercise_webhook_claims(&store).await;
         exercise_auth(&store).await;
         let other = SurrealStorage::connect(&other_cfg).await.unwrap();

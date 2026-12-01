@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use apollo_config::{Aggregation, EarlyExit, ModelConfig, SamplingKind, StrategyConfig};
+use apollo_config::{Aggregation, ModelConfig, SamplingKind, StrategyConfig, TriggerConfig};
 use apollo_domain::{
     Classification, DecodedImage, Input, Item, ItemState, MediaKind, Modality, ModelOutput,
     ModelResult, ModelState, OutputKind, Sample, TaskError, TextOutput, Url,
@@ -553,7 +553,7 @@ impl Engine {
                     tracing::debug!(task = %task_id, model = %label, "cached output of another kind; ignored");
                 }
                 Ok(Some(output)) => {
-                    let done = ModelResult::done(output);
+                    let done = self.done_result(label, output);
                     let _ = self
                         .inner
                         .storage
@@ -622,7 +622,7 @@ impl Engine {
                     )
                     .await;
                 }
-                SetOutcome::Finished(ModelResult::done(output))
+                SetOutcome::Finished(self.done_result(label, output))
             }
             Err(EngineError::Cancelled) => return SetOutcome::Cancelled,
             Err(e) => SetOutcome::Failed {
@@ -803,7 +803,32 @@ impl Engine {
             break 'attempt None;
         };
 
-        // A gate fired: mark every model of the later steps Skipped.
+        // Record whose gate fired, if one did, then mark every model of the
+        // later steps Skipped. A resumed run whose gate no longer fires (its
+        // config changed since: a reload, or another instance took the task
+        // over) ran the later steps, so it clears the name an earlier run
+        // stored, unless that run had already skipped some of them (skipped
+        // models are not re-run): those were skipped by that gate.
+        let stopped_by = match stopped_at {
+            Some(i) => steps[i].gate_model(),
+            None if item
+                .results
+                .values()
+                .any(|r| r.state == ModelState::Skipped) =>
+            {
+                item.stopped_by.as_deref()
+            }
+            None => None,
+        };
+        if stopped_by != item.stopped_by.as_deref()
+            && let Err(e) = self
+                .inner
+                .storage
+                .set_item_stopped_by(task_id, idx, stopped_by, self.fence())
+                .await
+        {
+            tracing::warn!(task = %task_id, item = idx, error = %e, "store the gate that stopped the pipeline");
+        }
         if let Some(i) = stopped_at {
             for model in steps.iter().skip(i + 1).flat_map(|s| s.models()) {
                 if !model_done(&item, model) {
@@ -996,7 +1021,7 @@ impl Engine {
                     task_id,
                     idx,
                     &label,
-                    &ModelResult::done(output),
+                    &self.done_result(&label, output),
                     self.fence(),
                 )
                 .await;
@@ -1352,7 +1377,7 @@ impl Engine {
     /// Classify text an earlier pipeline step read (`input = "<model>"`): an
     /// image's text once, giving a classification (with no predictions when
     /// there is no text); a video's parts one by one, giving a scan of them —
-    /// each label's highest score, and segments where the model's `early_exit`
+    /// each label's highest score, and segments where the model's `trigger`
     /// labels reach its threshold. The video's frames without text count as
     /// clear samples for the segments (ending one, and bounding it), but are
     /// not listed. Parts go to the model a batch at a time, each
@@ -1404,9 +1429,9 @@ impl Engine {
                 ));
             }
             let flagging = model
-                .early_exit
+                .trigger
                 .as_ref()
-                .map(|EarlyExit { labels, threshold }| aggregate::Flagging {
+                .map(|TriggerConfig { labels, threshold }| aggregate::Flagging {
                     labels,
                     threshold: *threshold,
                     rule: None,
@@ -2008,6 +2033,13 @@ impl Engine {
 
     // ------------------------- small config lookups -------------------------
 
+    /// `label`'s done result for `output`, with what fired (see
+    /// [`crate::fired`]), by the config this item runs with (its handle is
+    /// pinned to one for the whole task).
+    fn done_result(&self, label: &str, output: ModelOutput) -> ModelResult {
+        crate::fired::done(self.config().models.get(label), output)
+    }
+
     pub(crate) fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {
         self.config()
             .models
@@ -2200,7 +2232,7 @@ fn blake3_file(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 /// How a frame scan treats triggers: the model's trigger labels and threshold
-/// (`[models.<l>.early_exit]`), whether the strategy stops on one, and its
+/// (`[models.<l>.trigger]`), whether the strategy stops on one, and its
 /// confirmation rule.
 struct Trigger {
     labels: Vec<u32>,
@@ -2213,8 +2245,8 @@ struct Trigger {
 impl Trigger {
     /// `None` when the model defines no trigger labels.
     fn for_scan(strategy: &StrategyConfig, model: &ModelConfig) -> Option<Self> {
-        match &model.early_exit {
-            Some(EarlyExit { labels, threshold }) if !labels.is_empty() => Some(Self {
+        match &model.trigger {
+            Some(TriggerConfig { labels, threshold }) if !labels.is_empty() => Some(Self {
                 labels: labels.clone(),
                 threshold: *threshold,
                 stop: strategy.early_exit,

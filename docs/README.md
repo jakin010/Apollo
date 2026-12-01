@@ -29,6 +29,7 @@ Models are loaded from [Hugging Face](https://huggingface.co/) and executed with
 | **Strategy** | A reusable `[strategies.<name>]` recipe describing how an image classifier is applied to a video: which frames to sample, how to aggregate per‑frame scores (`max`/`mean`), and whether to early‑exit. |
 | **Pipeline** | A reusable `[pipelines.<name>]` sequence of steps run in order (a step's models concurrently), with optional per‑step gates. A step can classify the text an earlier step read instead of the input. |
 | **Prediction** | A `(label, name, score)` triple. `label` is an integer id (a class index for `vit` and text models, a label‑list index or taxonomy child id for `siglip`, a category id for `pdq`), `name` its readable name. |
+| **Trigger** | A model's `[models.<label>.trigger]`: the labels and threshold at which it **fires**. Every completed result says whether the model fired and on which labels (a `pdq` model fires on every match); in a video scan the trigger also marks segments and can stop the scan early. |
 | **Segment** | A stretch of a video where one of a model's trigger labels scored at or above its threshold on consecutive sampled frames. |
 
 There is **no separate video architecture** — video is always "an image classifier run over sampled frames."

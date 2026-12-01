@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use apollo_config::EarlyExit;
+use apollo_config::TriggerConfig;
 use apollo_domain::{Architecture, Label, MediaKind, ModelInput, OutputKind};
 
 use crate::Engine;
@@ -33,7 +33,7 @@ pub struct ModelInfo {
     pub loaded: bool,
     /// Empty when they cannot be read without downloading the model.
     pub labels: Vec<Label>,
-    /// What counts as a trigger (`[models.<l>.early_exit]`).
+    /// What counts as a trigger (`[models.<l>.trigger]`).
     pub trigger: Option<Trigger>,
     pub video_strategy: Option<String>,
 }
@@ -115,9 +115,9 @@ impl Engine {
                     loaded,
                     labels,
                     trigger: cfg
-                        .early_exit
+                        .trigger
                         .as_ref()
-                        .map(|EarlyExit { labels, threshold }| Trigger {
+                        .map(|TriggerConfig { labels, threshold }| Trigger {
                             labels: labels.clone(),
                             threshold: *threshold,
                         }),

@@ -85,6 +85,10 @@ message Task {
   // `fallback_url` when that was used) or uploaded, or the UTF-8 text. Empty
   // until the input has been read (and when it could not be).
   string content_hash = 13;
+  // For a pipeline: the model whose `stop_if` gate fired, which made every
+  // model of the later steps SKIPPED. Empty when no gate fired (or before
+  // one did), and for a plain set of models.
+  string stopped_by = 14;
 }
 
 enum TaskState {
@@ -131,6 +135,26 @@ message ModelResult {
   // list the input was matched against. Set only then, when `state` is
   // COMPLETED, in every view.
   ListVersions list_versions = 8;
+  // Whether the model fired on this input: `triggered_labels` is not empty.
+  // Set only when `state` is COMPLETED, in every view.
+  bool triggered = 9;
+  // The label ids the model fired on, sorted, each once. Worked out when the
+  // model ran, with its config of then, so a later change of its trigger
+  // leaves the result as it was:
+  // - a classification: the model's trigger labels (`[models.<name>.trigger]`)
+  //   scoring at or above its threshold;
+  // - a scan (a video, or a video's text): the labels of its `segments`;
+  // - a `pdq` model: the categories it matched (on any sampled frame of a
+  //   video), with or without a trigger;
+  // - text a model read (OCR): none.
+  // A model without a trigger (other than `pdq`) never fires.
+  repeated uint32 triggered_labels = 10;
+  // From a `pdq` model, when `state` is COMPLETED: no usable hash could be
+  // made of the input (an image whose hash quality is below the model's
+  // `min_quality`, or a video none of whose sampled frames reached it), so
+  // it matched nothing because it could not be checked, not because it is
+  // clean.
+  bool low_quality = 11;
 }
 
 // The versions of a blocklist a result was matched against. An image is
@@ -244,7 +268,7 @@ message Sample {
   Classification classification = 4;
 }
 
-// A stretch of the media where a trigger label (the model's `early_exit`
+// A stretch of the media where a trigger label (the model's `trigger`
 // labels) reached its threshold on consecutive samples.
 message Segment {
   uint32 label = 1;

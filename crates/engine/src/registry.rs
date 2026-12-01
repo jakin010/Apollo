@@ -27,13 +27,13 @@ struct Worker {
     /// [`apollo_inference::output_fingerprint`]); `None` when its results
     /// aren't cached (its files couldn't be read, or its `pdq` list is in the
     /// database). Not part of [`LoadKey`] on purpose: a change of
-    /// strategy or `early_exit` keeps the loaded model, not its cached results.
+    /// strategy or `trigger` keeps the loaded model, not its cached results.
     fingerprint: Option<Arc<str>>,
 }
 
 /// The parts of a model's config (and the files it reads: a taxonomy, a hash
 /// list) its loaded state depends on. Fields read per use — `timeout`,
-/// `priority`, `max_pending`, `video_strategy`, `early_exit` — are left out,
+/// `priority`, `max_pending`, `video_strategy`, `trigger` — are left out,
 /// so changing them keeps the loaded model.
 #[derive(PartialEq)]
 struct LoadKey {
@@ -49,7 +49,7 @@ impl LoadKey {
         config.priority = 0;
         config.max_pending = 0;
         config.video_strategy = None;
-        config.early_exit = None;
+        config.trigger = None;
         Self {
             config,
             files: apollo_inference::ModelFiles::read(model),

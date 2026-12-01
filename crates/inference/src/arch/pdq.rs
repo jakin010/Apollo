@@ -527,7 +527,7 @@ fn predictions(matches: BTreeMap<u32, u32>, labels: &[Label]) -> Vec<Prediction>
 /// [`Classification::match_hashes`] become its predictions, as a
 /// `hash_list` model's worker would give them for the same entries, and
 /// `list_version` says which version of the list it was. One without hashes
-/// (below `min_quality`) matches nothing.
+/// (below `min_quality`, so `low_quality`) matches nothing.
 pub fn match_hashes(
     cfg: &ModelConfig,
     index: &HashIndex,
@@ -562,7 +562,10 @@ impl ImageClassifier for PdqClassifier {
                 // `min_quality` is not returned either: it matches unreliably.
                 let hash = hashes[0];
                 if quality < self.min_quality {
-                    return Classification::default();
+                    return Classification {
+                        low_quality: true,
+                        ..Classification::default()
+                    };
                 }
                 let emitted = self
                     .emit_hashes
@@ -956,6 +959,9 @@ mod tests {
         assert!(p.score > 1.0 - 31.0 / 256.0 && p.score < 1.0, "{}", p.score);
         assert!(out[2].predictions.is_empty(), "{:?}", out[2]);
         assert!(out[3].predictions.is_empty(), "low quality never matches");
+        // ... and says so, unlike an image that was checked and is clean.
+        assert!(out[3].low_quality);
+        assert!(out[..3].iter().all(|c| !c.low_quality));
         assert!(out.iter().all(|c| c.hashes.is_empty()), "not asked to");
     }
 
@@ -1007,7 +1013,11 @@ mod tests {
             assert!(out[1].predictions.is_empty());
             assert_eq!(out[1].hashes[0].hash, other.to_string());
             // Below `min_quality`: no hash.
-            assert_eq!(out[2], Classification::default(), "rotations {rotations}");
+            let low = Classification {
+                low_quality: true,
+                ..Classification::default()
+            };
+            assert_eq!(out[2], low, "rotations {rotations}");
         }
     }
 
@@ -1050,7 +1060,11 @@ mod tests {
         assert_eq!(out[0].match_hashes.len(), 8);
         assert_eq!(out[0].match_hashes[0], ha.0);
         assert_eq!(out[0].hashes[0].hash, ha.to_string());
-        assert_eq!(out[3], Classification::default(), "below min_quality");
+        let low = Classification {
+            low_quality: true,
+            ..Classification::default()
+        };
+        assert_eq!(out[3], low, "below min_quality");
 
         // Matched against the index, as the same list in a file matches.
         let file = PdqClassifier {
@@ -1070,7 +1084,9 @@ mod tests {
             assert_eq!(c.list_version, Some(7));
             assert_eq!(c.predictions, want.predictions);
             assert_eq!(c.hashes, want.hashes);
+            assert_eq!(c.low_quality, want.low_quality);
         }
+        assert!(out[3].low_quality);
         assert_eq!(out[0].predictions, [Prediction::new(1, "known", 1.0)]);
         // A category the model doesn't name keeps its id, with no name.
         let mut b = worker.classify(&[&picture(640, 480, 5)]).unwrap();

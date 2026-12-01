@@ -393,7 +393,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         ..
     } = t;
     let item = items.into_iter().next();
-    let (results, pipeline, progress, retries, content_hash) = match item {
+    let (results, pipeline, progress, retries, content_hash, stopped_by) = match item {
         Some(item) => {
             let total = item.models.len() as u32;
             let mut stored = item.results;
@@ -428,9 +428,17 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
                 Some(progress),
                 item.retries,
                 item.content_hash.unwrap_or_default(),
+                item.stopped_by.unwrap_or_default(),
             )
         }
-        None => (Vec::new(), String::new(), None, 0, String::new()),
+        None => (
+            Vec::new(),
+            String::new(),
+            None,
+            0,
+            String::new(),
+            String::new(),
+        ),
     };
     pb::Task {
         id,
@@ -446,6 +454,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         progress,
         retries,
         content_hash,
+        stopped_by,
     }
 }
 
@@ -500,6 +509,12 @@ fn model_to_proto(
         ),
         Some(dom::ModelOutput::Text(_)) | None => None,
     };
+    // What fired, as stored when the model ran; a completed result's only.
+    let done = m.state == dom::ModelState::Done;
+    let (triggered_labels, low_quality) = match done {
+        true => (m.triggered_labels, m.low_quality),
+        false => (Vec::new(), false),
+    };
     let output = m.output.map(|output| match output {
         dom::ModelOutput::Classification(c) => Output::Classification(classification_to_proto(c)),
         dom::ModelOutput::Scan(s) => Output::Scan(scan_to_proto(s, view)),
@@ -512,6 +527,9 @@ fn model_to_proto(
         output,
         hashes,
         list_versions,
+        triggered: !triggered_labels.is_empty(),
+        triggered_labels,
+        low_quality,
     }
 }
 
@@ -925,6 +943,52 @@ mod tests {
         assert_eq!(s.segments[0].name, "nsfw");
         assert_eq!(s.aggregated.as_ref().unwrap().predictions[0].name, "nsfw");
         assert!(pt.results[0].hashes.is_empty());
+    }
+
+    #[test]
+    fn results_say_what_fired_and_the_task_whose_gate_stopped_it() {
+        let mut fired = dom::ModelResult::done(scan());
+        fired.triggered_labels = vec![1, 4];
+        let mut unreadable = dom::ModelResult::done(dom::ModelOutput::Classification(
+            dom::Classification::new(Vec::new()),
+        ));
+        unreadable.low_quality = true;
+        for view in [View::Summary, View::Full] {
+            let mut t = task(
+                dom::TaskState::Completed,
+                vec![
+                    ("nsfw", fired.clone()),
+                    ("general", unreadable.clone()),
+                    ("extra", dom::ModelResult::skipped()),
+                ],
+            );
+            t.items[0].stopped_by = Some("nsfw".into());
+            let pt = task_to_proto(t, view);
+            assert_eq!(pt.stopped_by, "nsfw");
+            let got: Vec<(bool, Vec<u32>, bool)> = pt
+                .results
+                .iter()
+                .map(|r| (r.triggered, r.triggered_labels.clone(), r.low_quality))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (true, vec![1, 4], false),
+                    (false, vec![], true),
+                    (false, vec![], false),
+                ],
+                "{view:?}"
+            );
+        }
+        // Only a completed result reports what fired; no gate, no name.
+        let mut stale = fired;
+        stale.state = dom::ModelState::Failed;
+        let pt = task_to_proto(
+            task(dom::TaskState::Completed, vec![("nsfw", stale)]),
+            View::Summary,
+        );
+        assert!(!pt.results[0].triggered && pt.results[0].triggered_labels.is_empty());
+        assert_eq!(pt.stopped_by, "");
     }
 
     #[test]

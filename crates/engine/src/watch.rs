@@ -395,6 +395,22 @@ impl Storage for Notifying {
         }
         Ok(written)
     }
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let written = self
+            .inner
+            .set_item_stopped_by(task_id, item, model, fence)
+            .await?;
+        if written {
+            self.changed(task_id);
+        }
+        Ok(written)
+    }
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await

@@ -70,7 +70,7 @@ Requests cooperative cancellation and returns the task **after** the request: `C
 
 ### `ListModels(ListModelsRequest) → ListModelsResponse`
 
-The configured models and pipelines, so clients need not hard-code them. Each model lists the input kinds it accepts, what it outputs (a classification, or the text it read), whether it is enabled and currently loaded, its labels (id and name, as in predictions), its trigger (`[models.<name>.early_exit]`) and its video strategy. Labels are read without loading or downloading the model: from the config for `siglip` and `pdq` (its `categories`), from the cached `config.json` for `vit` and the text models. A `vit` or text model that was never downloaded has no labels listed until its first use; a model that reads text (`paddleocr_vl`) has none.
+The configured models and pipelines, so clients need not hard-code them. Each model lists the input kinds it accepts, what it outputs (a classification, or the text it read), whether it is enabled and currently loaded, its labels (id and name, as in predictions), its trigger (`[models.<name>.trigger]`) and its video strategy. Labels are read without loading or downloading the model: from the config for `siglip` and `pdq` (its `categories`), from the cached `config.json` for `vit` and the text models. A `vit` or text model that was never downloaded has no labels listed until its first use; a model that reads text (`paddleocr_vl`) has none.
 
 ---
 
@@ -155,6 +155,7 @@ message Task {
   Progress  progress = 11;
   uint32    retries  = 12;                  // retries after transient failures
   string    content_hash = 13;              // BLAKE3 of the input, once read
+  string    stopped_by = 14;                // the model whose stop_if gate fired, if one did
 }
 
 message Progress { uint32 models_total = 1; uint32 models_finished = 2; }
@@ -171,6 +172,9 @@ message ModelResult {
   }
   repeated PerceptualHash hashes = 7;       // pdq with `emit_hashes`, in every view
   ListVersions list_versions = 8;           // pdq with hash_source = "database", in every view
+  bool triggered = 9;                       // the model fired (see Triggers), when COMPLETED
+  repeated uint32 triggered_labels = 10;    // the label ids it fired on, sorted, each once
+  bool low_quality = 11;                    // pdq: the input could not be hashed (not checked)
 }
 
 message ListVersions {                      // the list versions a result was matched against
@@ -231,15 +235,32 @@ message Segment {
 - A `Classification` returns the **top 5 predictions unioned with any label scoring above 0.90**, so a confident sixth label is never dropped (models with a `score_threshold` return the labels at or above it instead).
 - Each prediction has the label's `id` (a class index for `vit` and the text models, a label‑list index for `siglip` with `labels`, a taxonomy child id for `siglip` with a taxonomy, a category id for `pdq`) and its `name` (e.g. `nsfw`, or `food_and_drink.drinks` for a taxonomy child). `ListModels` lists every label a model can predict.
 - For `siglip`, `score` is an independent, calibrated score from 0 to 1: SigLIP's sigmoid shifted so that a clear match scores about 0.5–0.9 (see [configuration → SigLIP scores](./configuration.md#siglip-scores)).
-- Video results come back as a `Scan`: `aggregated` is the roll-up across the classified frames (the strategy's `max` or `mean`), `segments` the stretches where a trigger label fired, and `samples` the individual frames (`FULL` view only). A scan that stopped early (`early_exit`) has only the frames classified up to then.
+- Video results come back as a `Scan`: `aggregated` is the roll-up across the classified frames (the strategy's `max` or `mean`), `segments` the stretches where a trigger label fired, and `samples` the individual frames (`FULL` view only). A scan that stopped early (the strategy's `early_exit`) has only the frames classified up to then.
 - A `pdq` model with `emit_hashes` also returns the input's PDQ hashes in `ModelResult.hashes`, in every view (webhooks included), whether or not anything matched: an image's hash, of the image upright (EXIF orientation applied, the hash `apollo hash` prints), or for a video the distinct hashes of its sampled frames with their times (a frame within 8 bits of the last hash returned is left out). Hashes below the model's `min_quality` are left out. See [configuration → Returning hashes](./configuration.md#returning-hashes).
 - A `pdq` model whose list is in the database (`hash_source = "database"`) also returns the versions of the list the input was matched against in `ModelResult.list_versions`, in every view (webhooks included): for an image, the one version (`min` = `max`); for a video, every frame is matched against the version the scan started with, but a scan resumed after a retry or a restart keeps the frames it had, so `min` is the oldest version any frame saw and `max` the newest. A hash added at version `v` was in force for the whole input when `min` ≥ `v`. See [configuration → Lists in the database](./configuration.md#lists-in-the-database).
 - A model that reads text (`paddleocr_vl`) gives a `TextOutput`. For an image, `text` is what it read, empty when there is none. For a video, each sampled frame is read and text repeated on consecutive frames becomes one of the `parts`, with the first and last frame it was read on; `text` is the parts joined by newlines. The `SUMMARY` view keeps all of it.
-- A pipeline step with an `input` (see [configuration → pipelines](./configuration.md#pipelinesname--ordered-gated-model-execution)) classifies the text an earlier step read. For an image it gives a `Classification` of that text (with no predictions when there is none). For a video it gives a `Scan` whose samples are the text's parts (`start` to `end` as read), `aggregated` each label's highest score over the parts, and `segments` the parts where the model's `early_exit` labels reached their threshold. Sampled frames on which no text was read count as clear, like a part below the threshold: a segment never spans one, and the nearest clear sample on each side (or the video's start or end) is its bound.
+- A pipeline step with an `input` (see [configuration → pipelines](./configuration.md#pipelinesname--ordered-gated-model-execution)) classifies the text an earlier step read. For an image it gives a `Classification` of that text (with no predictions when there is none). For a video it gives a `Scan` whose samples are the text's parts (`start` to `end` as read), `aggregated` each label's highest score over the parts, and `segments` the parts where the model's `trigger` labels reached their threshold. Sampled frames on which no text was read count as clear, like a part below the threshold: a segment never spans one, and the nearest clear sample on each side (or the video's start or end) is its bound.
+
+- A pipeline whose `stop_if` gate fired names the gating model in `Task.stopped_by`; the models of the later steps are `SKIPPED`. It is empty when no gate fired, and for a plain set of models.
+
+### Triggers
+
+Every `COMPLETED` result says whether the model **fired** on the input (`triggered`) and on which label ids (`triggered_labels`, sorted, each once; `triggered` is set exactly when it is not empty). They come in every view, webhooks included, and are not set on a result that isn't `COMPLETED`.
+
+| The result | `triggered_labels` |
+|------------|--------------------|
+| A `Classification` (an image or a text) | The model's trigger labels (`[models.<name>.trigger] labels`) scoring at or above its `threshold`. |
+| A `Scan` (a video, or the text read from one) | The labels of its `segments`, which honour the strategy's `confirm`. |
+| From a `pdq` model | The categories it matched: an image's predictions, or for a video the categories matched on any sampled frame. With or without a trigger; its trigger acts on video scans only. |
+| A `TextOutput` (OCR) | None. |
+
+A model without a trigger (other than `pdq`) never fires. What fired is worked out when the model runs, with the trigger it ran with, and stored with the result: a later change of the trigger (a reload, `apollo calibrate --write`) leaves results already given as they were. A result served from the [result cache](./database.md#result-cache) was cached under the same trigger, which is part of the cache key.
+
+`low_quality` is set on a `COMPLETED` result of a `pdq` model when no usable hash could be made of the input: an image whose hash quality is below the model's `min_quality`, or a video none of whose sampled frames reached it. Such an input matches nothing because it could not be checked, not because it is clean.
 
 ### Segments
 
-A segment is a stretch of the video where one of the model's trigger labels (`[models.<name>.early_exit] labels`) scored at or above its `threshold` on consecutive sampled frames, in time order, with no frame below the threshold in between. With the strategy's `confirm` set, a frame only counts once confirmed, the same rule that decides the aggregated result. Models without `early_exit` produce no segments.
+A segment is a stretch of the video where one of the model's trigger labels (`[models.<name>.trigger] labels`) scored at or above its `threshold` on consecutive sampled frames, in time order, with no frame below the threshold in between. With the strategy's `confirm` set, a frame only counts once confirmed, the same rule that decides the aggregated result. Models without a trigger produce no segments.
 
 `start`/`end` are the first and last flagged frame. Frames are only sampled every so often, so the content may extend further; `bound_start`/`bound_end` are the nearest frames on either side that were checked and found clear (or the start/end of the video), the furthest it can extend.
 
@@ -313,7 +334,7 @@ message ModelInfo {
   repeated MediaKind accepts = 4;           // IMAGE (+ VIDEO with a video strategy), or TEXT
   bool enabled = 5;  bool loaded = 6;       // loaded = weights in memory now
   repeated Label labels = 7;                // empty if not readable offline
-  Trigger trigger = 8;                      // the model's early_exit, if any
+  Trigger trigger = 8;                      // the model's trigger, if any
   string video_strategy = 9;
   ModelOutputKind output = 10;              // CLASSIFICATION, or TEXT (it reads text)
 }

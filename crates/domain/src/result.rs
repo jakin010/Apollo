@@ -77,6 +77,11 @@ pub struct Classification {
     /// returned, and never serialized.
     #[serde(skip)]
     pub match_hashes: Vec<[u64; 4]>,
+    /// From a `pdq` model: no usable hash could be made of the input (its
+    /// quality is below `min_quality`), so it was matched against nothing.
+    /// False otherwise (and left out when stored).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_quality: bool,
 }
 
 impl Classification {

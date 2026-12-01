@@ -141,7 +141,7 @@ fps    = 0.125
 [[strategies.coverage_scan.sampling]]
 step      = 4
 method    = "refine"            # look closer: dense frames around any frame the model was
-min_score = 0.1                 # unsure about (from here up to the model's early_exit
+min_score = 0.1                 # unsure about (from here up to the model's trigger
 window    = 4.0                 # threshold), +-window seconds at fps
 fps       = 5
 
@@ -170,13 +170,15 @@ fps    = 5
 # images by their PDQ hashes; no weights, CPU only. One `<hash> <category id>`
 # per line in `hash_list` (build it with `apollo hash --category 1 DIR`). A
 # match scores 1 - distance/256, so a threshold of 0.87 fires on any match
-# within the default max_distance of 31 bits. See docs/configuration.md.
+# within the default max_distance of 31 bits. Every match is reported as
+# `triggered`, with or without a `trigger`; the trigger acts on video scans
+# (stopping early, segments). See docs/configuration.md.
 # [models.blocklist]
 # architecture   = "pdq"
 # hash_list      = "blocklist.txt"
 # categories     = { 1 = "known" }
 # video_strategy = "representative"
-# early_exit     = { labels = [1], threshold = 0.87 }
+# trigger        = { labels = [1], threshold = 0.87 }
 # match_rotations = true          # default: rotated/mirrored copies match too
 # emit_hashes    = true           # return the PDQ hash(es) with the result (videos: distinct frame hashes)
 #
@@ -198,6 +200,7 @@ fps    = 5
 # architecture = "bert"
 # repo         = "unitary/toxic-bert"
 # max_tokens   = 128
+# trigger      = { labels = [0], threshold = 0.5 }  # results say when "toxic" fired
 
 # --- Reading text in images (OCR) --------------------------------------------
 # PaddleOCR-VL (1.9 GB download) reads the text in images and video frames; a
@@ -299,8 +302,9 @@ architecture   = "vit"
 repo           = "Falconsai/nsfw_image_detection"
 video_strategy = "coverage_scan"
 
-[models.nsfw.early_exit]        # model-side: what counts as a trigger. Absent -> no early exit
-                                # and no segments in video results.
+[models.nsfw.trigger]           # what counts as the model firing: reported with each result
+                                # (`triggered`). Absent -> never triggered, no early exit and
+                                # no segments in video results.
 labels    = [1]
 threshold = 0.85
 

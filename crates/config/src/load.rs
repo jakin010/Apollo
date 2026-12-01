@@ -24,7 +24,19 @@ pub fn default_path() -> PathBuf {
 
 /// Parse a config from TOML text (no path resolution).
 pub fn from_str(text: &str) -> Result<Config, ConfigError> {
-    toml::from_str::<Config>(text).map_err(|e| ConfigError::Parse(e.to_string()))
+    toml::from_str::<Config>(text).map_err(|e| {
+        let mut msg = e.to_string();
+        // A model's `early_exit` was renamed; say what it is now. (A
+        // strategy's `early_exit = true` is a field, so never unknown.)
+        if msg.contains("unknown field `early_exit`") {
+            msg.push_str(
+                "a model's `early_exit` is now `trigger`: write `[models.<name>.trigger]` \
+                 (or `trigger = { labels = [...], threshold = ... }`); a strategy's \
+                 `early_exit = true` is unchanged\n",
+            );
+        }
+        ConfigError::Parse(msg)
+    })
 }
 
 /// Read and parse a config from a specific file.

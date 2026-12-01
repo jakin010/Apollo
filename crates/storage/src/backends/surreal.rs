@@ -190,7 +190,8 @@ const FAIL_ITEM: &str = concat!(
             FOR $label IN $models {
                 UPSERT type::record('model_result', [$tid, $idx, $label]) SET
                     task_id = $tid, item_idx = $idx, label = $label,
-                    state = $mstate, output_json = NONE, error = $error;
+                    state = $mstate, output_json = NONE, error = $error,
+                    triggered_labels = NONE, low_quality = NONE;
             };
             UPDATE type::record('task', $tid) SET updated_at = $ts;
         };
@@ -207,7 +208,8 @@ const UPSERT_RESULT: &str = concat!(
     " {
         UPSERT type::record('model_result', [$tid, $idx, $label]) SET
             task_id = $tid, item_idx = $idx, label = $label,
-            state = $state, output_json = $output, error = $error;
+            state = $state, output_json = $output, error = $error,
+            triggered_labels = $triggered, low_quality = $low_quality;
         UPDATE type::record('task', $tid) SET updated_at = $ts;
         true
     } ELSE { false }"
@@ -230,6 +232,19 @@ const SET_CONTENT_HASH: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET content_hash = $ch RETURN VALUE idx);
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        array::len($set) > 0
+    } ELSE { false }"
+);
+
+/// Record (or clear, `$model = NONE`) the model whose pipeline gate fired on
+/// an item while the fence holds.
+const SET_STOPPED_BY: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        LET $set = (UPDATE type::record('item', [$tid, $idx]) SET stopped_by = $model RETURN VALUE idx);
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
         array::len($set) > 0
     } ELSE { false }"
 );
@@ -303,6 +318,7 @@ const CREATE_TASK: &str = "
         CREATE type::record('model_result', [$tid, $mr.item_idx, $mr.label]) SET
             task_id = $tid, item_idx = $mr.item_idx, label = $mr.label,
             state = $mr.state, output_json = $mr.output_json, error = $mr.error,
+            triggered_labels = $mr.triggered_labels, low_quality = $mr.low_quality,
             steps_completed = 0;
     };
     COMMIT TRANSACTION;
@@ -454,14 +470,19 @@ struct ItemRow {
     error: Option<String>,
     retries: i64,
     content_hash: Option<String>,
+    stopped_by: Option<String>,
 }
 
+/// A stored result; rows from before triggers were stored have neither
+/// `triggered_labels` nor `low_quality` (read back as none fired).
 #[derive(SurrealValue)]
 struct ModelRow {
     label: String,
     state: String,
     output_json: Option<String>,
     error: Option<String>,
+    triggered_labels: Option<Vec<i64>>,
+    low_quality: Option<bool>,
 }
 
 #[derive(SurrealValue)]
@@ -522,6 +543,13 @@ struct ModelInsert {
     state: String,
     output_json: Option<String>,
     error: Option<String>,
+    triggered_labels: Option<Vec<i64>>,
+    low_quality: Option<bool>,
+}
+
+/// A result's `triggered_labels` field: `NONE` (left out) when empty.
+fn triggered(labels: &[u32]) -> Option<Vec<i64>> {
+    (!labels.is_empty()).then(|| labels.iter().map(|&id| i64::from(id)).collect())
 }
 
 /// SurrealDB-backed [`Storage`].
@@ -583,7 +611,8 @@ impl SurrealStorage {
         let mut resp = self
             .db
             .query(
-                "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash
+                "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash,
+                        stopped_by
                  FROM item WHERE task_id = $tid ORDER BY idx",
             )
             .bind(("tid", id.to_string()))
@@ -603,7 +632,7 @@ impl SurrealStorage {
             let mut resp = self
                 .db
                 .query(
-                    "SELECT label, state, output_json, error
+                    "SELECT label, state, output_json, error, triggered_labels, low_quality
                      FROM model_result WHERE task_id = $tid AND item_idx = $idx",
                 )
                 .bind(("tid", id.to_string()))
@@ -621,6 +650,13 @@ impl SurrealStorage {
                         state: mr.state.parse::<ModelState>()?,
                         output,
                         error: crate::error_from_stored(mr.error),
+                        triggered_labels: mr
+                            .triggered_labels
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|id| id as u32)
+                            .collect(),
+                        low_quality: mr.low_quality.unwrap_or(false),
                     },
                 );
             }
@@ -634,6 +670,7 @@ impl SurrealStorage {
                 error: crate::error_from_stored(ir.error),
                 retries: ir.retries as u32,
                 content_hash: ir.content_hash,
+                stopped_by: ir.stopped_by,
             });
         }
 
@@ -689,6 +726,8 @@ impl Storage for SurrealStorage {
                         None => None,
                     },
                     error: crate::error_to_json(mr.error.as_ref())?,
+                    triggered_labels: triggered(&mr.triggered_labels),
+                    low_quality: mr.low_quality.then_some(true),
                 });
             }
         }
@@ -871,6 +910,8 @@ impl Storage for SurrealStorage {
             .bind(("state", result.state.as_str().to_string()))
             .bind(("output", output_json))
             .bind(("error", crate::error_to_json(result.error.as_ref())?))
+            .bind(("triggered", triggered(&result.triggered_labels)))
+            .bind(("low_quality", result.low_quality.then_some(true)))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
             .await?;
@@ -1514,6 +1555,27 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("ch", content_hash.to_string()))
             .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
+    }
+
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let mut resp = self
+            .db
+            .query(SET_STOPPED_BY)
+            .bind(("tid", task_id.to_string()))
+            .bind(("idx", item as i64))
+            .bind(("model", model.map(str::to_string)))
+            .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))

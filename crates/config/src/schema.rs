@@ -542,10 +542,10 @@ pub struct StrategyConfig {
     #[serde(default = "crate::defaults::aggregation")]
     pub aggregation: Aggregation,
     /// Whether this strategy stops as soon as a model's trigger fires. Requires
-    /// the model to define `early_exit.labels`, else it has no effect.
+    /// the model to define `trigger.labels`, else it has no effect.
     #[serde(default)]
     pub early_exit: bool,
-    /// Don't trust a single frame: one reaching the model's `early_exit`
+    /// Don't trust a single frame: one reaching the model's `trigger`
     /// threshold only counts as a trigger if at least this many *other* frames
     /// within `confirm_window` seconds of it reach it too (frames are sampled
     /// there when the plan has none). An unconfirmed frame doesn't stop the scan
@@ -619,7 +619,7 @@ pub struct SamplingStep {
     #[serde(default)]
     pub min_gap: Option<f64>,
     /// Lowest trigger-label score that counts as ambiguous (`method = "refine"`):
-    /// frames scoring from here up to the model's `early_exit` threshold get a
+    /// frames scoring from here up to the model's `trigger` threshold get a
     /// closer look.
     #[serde(default)]
     pub min_score: Option<f32>,
@@ -678,12 +678,14 @@ pub struct ModelConfig {
     /// Opts an image-classifier into video input via the named strategy.
     #[serde(default)]
     pub video_strategy: Option<String>,
-    /// Early-exit trigger for video scans (model-specific labels + threshold),
-    /// which also marks a scan's segments. For a text model, the labels that
-    /// mark segments when it classifies text read from a video (a pipeline
-    /// step's `input`).
+    /// What counts as this model firing (labels + threshold): reported with
+    /// each of its results (`triggered`), and, in a video scan, what stops the
+    /// scan early (with the strategy's `early_exit`), what `confirm` and
+    /// `refine` act on, and what marks the scan's segments. For a text model
+    /// classifying text read from a video (a pipeline step's `input`), the
+    /// labels that mark the segments. Not for a model that reads text.
     #[serde(default)]
-    pub early_exit: Option<EarlyExit>,
+    pub trigger: Option<TriggerConfig>,
     /// Candidate labels for open-vocabulary architectures (siglip). Each is
     /// embedded via the text tower and scored against the image; ignored by
     /// fixed-head architectures (vit) that get their labels from the weights.
@@ -775,15 +777,15 @@ pub struct ModelConfig {
     pub min_confidence: Option<f32>,
 }
 
-/// `[models.<label>.early_exit]` — what counts as a trigger for this model.
+/// `[models.<label>.trigger]` — what counts as this model firing.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EarlyExit {
-    /// Stop the scan when any of these category ids crosses `threshold` on a
-    /// frame (a class index for vit; a label index or taxonomy child id for
-    /// siglip).
+pub struct TriggerConfig {
+    /// The model fires when any of these category ids scores at or above
+    /// `threshold` (a class index for vit; a label index or taxonomy child id
+    /// for siglip; a class index for a text model).
     pub labels: Vec<u32>,
-    #[serde(default = "crate::defaults::early_exit_threshold")]
+    #[serde(default = "crate::defaults::trigger_threshold")]
     pub threshold: f32,
 }
 
@@ -832,8 +834,8 @@ pub struct PipelineStep {
     pub input: Option<String>,
     /// If set and the gating model's output triggers it (any listed id at or
     /// above the threshold), the pipeline early-exits and later steps are
-    /// skipped. Independent of a model's own `[models.<l>.early_exit]` (which
-    /// governs video frame scans).
+    /// skipped. Independent of a model's own `[models.<l>.trigger]` (which
+    /// governs video frame scans and what its results report as triggered).
     #[serde(default)]
     pub stop_if: Option<StopIf>,
 }
@@ -883,6 +885,6 @@ pub struct StopIf {
     #[serde(default)]
     pub model: Option<String>,
     pub labels: Vec<u32>,
-    #[serde(default = "crate::defaults::early_exit_threshold")]
+    #[serde(default = "crate::defaults::trigger_threshold")]
     pub threshold: f32,
 }
