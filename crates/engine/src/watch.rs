@@ -311,6 +311,43 @@ impl Storage for Notifying {
     async fn revocations(&self) -> Result<Vec<apollo_domain::Revocation>, StorageError> {
         self.inner.revocations().await
     }
+    async fn blocklist_create(
+        &self,
+        list: &str,
+    ) -> Result<apollo_domain::ListHeader, StorageError> {
+        self.inner.blocklist_create(list).await
+    }
+    async fn blocklist_header(
+        &self,
+        list: &str,
+    ) -> Result<Option<apollo_domain::ListHeader>, StorageError> {
+        self.inner.blocklist_header(list).await
+    }
+    async fn blocklist_apply(
+        &self,
+        list: &str,
+        adds: &[apollo_domain::BlockedHash],
+        removes: &[String],
+        actor: &str,
+    ) -> Result<apollo_storage::ListVersion, StorageError> {
+        self.inner.blocklist_apply(list, adds, removes, actor).await
+    }
+    async fn blocklist_changes(
+        &self,
+        list: &str,
+        after: (u64, &str),
+        limit: usize,
+    ) -> Result<Vec<apollo_domain::BlocklistChange>, StorageError> {
+        self.inner.blocklist_changes(list, after, limit).await
+    }
+    async fn blocklist_page(
+        &self,
+        list: &str,
+        after_hash: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_page(list, after_hash, limit).await
+    }
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>, StorageError> {
         self.inner.items_pending_webhook().await
     }

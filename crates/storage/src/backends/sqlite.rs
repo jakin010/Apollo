@@ -14,16 +14,16 @@ use sqlx::{Row, SqlitePool};
 
 use apollo_config::SqliteConfig;
 use apollo_domain::{
-    Classification, Item, ItemState, ModelOutput, ModelResult, ModelState, Revocation, Sample,
-    Task, TaskError, TaskState,
+    BlockedHash, BlocklistChange, Classification, Item, ItemState, ListHeader, ModelOutput,
+    ModelResult, ModelState, Revocation, Sample, Task, TaskError, TaskState,
 };
 
 use crate::error::StorageError;
 use crate::now;
 use crate::resume::PendingWebhook;
 use crate::{
-    ClaimMode, Claimable, Delivery, Fence, Held, Lease, Renewal, SharedKey, Storage, TaskCursor,
-    TaskPage, TaskQuery,
+    ClaimMode, Claimable, Delivery, Fence, Held, Lease, ListVersion, Renewal, SharedKey, Storage,
+    TaskCursor, TaskPage, TaskQuery,
 };
 
 type Result<T> = std::result::Result<T, StorageError>;
@@ -182,7 +182,38 @@ const SCHEMA: &[&str] = &[
         revoked_at INTEGER NOT NULL,
         PRIMARY KEY (kind, value)
     )",
+    // PDQ blocklists: a header per list, and an entry per (list, hash),
+    // stamped with the list version that last changed it (`removed` entries
+    // are tombstones).
+    "CREATE TABLE IF NOT EXISTS pdq_list (
+        list           TEXT PRIMARY KEY,
+        version        INTEGER NOT NULL,
+        epoch          TEXT NOT NULL,
+        count          INTEGER NOT NULL,
+        purged_version INTEGER NOT NULL DEFAULT 0,
+        created_at     INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS pdq_entry (
+        list       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        category   INTEGER NOT NULL,
+        reference  TEXT,
+        removed    INTEGER NOT NULL DEFAULT 0,
+        version    INTEGER NOT NULL,
+        updated_by TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (list, hash)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_pdq_entry_version ON pdq_entry(list, version, hash)",
 ];
+
+/// A blocklist entry row of the stored shape (rows written by hand may not
+/// be): a lowercase PDQ hash, a `u32` category, an integer version.
+const PDQ_ENTRY_VALID: &str = "typeof(hash) = 'text' AND length(hash) = 64
+    AND hash NOT GLOB '*[^0-9a-f]*'
+    AND typeof(category) = 'integer' AND category BETWEEN 0 AND 4294967295
+    AND typeof(version) = 'integer' AND removed IN (0, 1)
+    AND (reference IS NULL OR typeof(reference) = 'text')";
 
 /// SQLite-backed [`Storage`].
 pub struct SqliteStorage {
@@ -1338,6 +1369,205 @@ impl Storage for SqliteStorage {
             .filter_map(|(kind, value)| Revocation::from_parts(&kind, &value))
             .collect())
     }
+
+    async fn blocklist_create(&self, list: &str) -> Result<ListHeader> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO pdq_list (list, version, epoch, count, purged_version, created_at)
+             VALUES (?, 0, lower(hex(randomblob(16))), 0, 0, ?) ON CONFLICT(list) DO NOTHING",
+        )
+        .bind(list)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        let header = list_header(&mut tx, list).await?;
+        tx.commit().await?;
+        header.ok_or_else(|| StorageError::NoSuchList(list.to_string()))
+    }
+
+    async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
+        let mut conn = self.pool.acquire().await?;
+        list_header(&mut conn, list).await
+    }
+
+    async fn blocklist_apply(
+        &self,
+        list: &str,
+        adds: &[BlockedHash],
+        removes: &[String],
+        actor: &str,
+    ) -> Result<ListVersion> {
+        let (adds, removes) = crate::blocklist_write(adds, removes)?;
+        let ts = now();
+        let mut tx = self.pool.begin().await?;
+        // The bump first: a transaction that reads before it writes fails
+        // with SQLITE_BUSY_SNAPSHOT (no busy wait) when another writer
+        // commits in between. A write that changes nothing rolls it back.
+        let Some(version) = sqlx::query_scalar::<_, i64>(
+            "UPDATE pdq_list SET version = version + 1 WHERE list = ? RETURNING version",
+        )
+        .bind(list)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Err(StorageError::NoSuchList(list.to_string()));
+        };
+        let (mut changed, mut gained) = (0u64, 0i64);
+        for add in &adds {
+            let old: Option<(bool, bool)> = sqlx::query_as(
+                "SELECT removed = 0, removed = 0 AND category = ? AND reference IS ?
+                 FROM pdq_entry WHERE list = ? AND hash = ?",
+            )
+            .bind(i64::from(add.category))
+            .bind(add.reference.as_deref())
+            .bind(list)
+            .bind(&add.hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let active = match old {
+                Some((_, true)) => continue,
+                Some((active, _)) => active,
+                None => false,
+            };
+            sqlx::query(
+                "INSERT INTO pdq_entry
+                    (list, hash, category, reference, removed, version, updated_by, updated_at)
+                 VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+                 ON CONFLICT(list, hash) DO UPDATE SET category = excluded.category,
+                    reference = excluded.reference, removed = 0, version = excluded.version,
+                    updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            )
+            .bind(list)
+            .bind(&add.hash)
+            .bind(i64::from(add.category))
+            .bind(add.reference.as_deref())
+            .bind(version)
+            .bind(actor)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await?;
+            changed += 1;
+            if !active {
+                gained += 1;
+            }
+        }
+        for hash in &removes {
+            let n = sqlx::query(
+                "UPDATE pdq_entry SET removed = 1, version = ?, updated_by = ?, updated_at = ?
+                 WHERE list = ? AND hash = ? AND removed = 0",
+            )
+            .bind(version)
+            .bind(actor)
+            .bind(ts)
+            .bind(list)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            changed += n;
+            gained -= n as i64;
+        }
+        if changed == 0 {
+            tx.rollback().await?;
+            return Ok(ListVersion {
+                version: (version - 1) as u64,
+                changed: 0,
+            });
+        }
+        sqlx::query("UPDATE pdq_list SET count = count + ? WHERE list = ?")
+            .bind(gained)
+            .bind(list)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(ListVersion {
+            version: version as u64,
+            changed,
+        })
+    }
+
+    async fn blocklist_changes(
+        &self,
+        list: &str,
+        after: (u64, &str),
+        limit: usize,
+    ) -> Result<Vec<BlocklistChange>> {
+        let Some((version, hash, limit)) = crate::blocklist_cursor(after, limit) else {
+            return Ok(Vec::new());
+        };
+        // The row-value comparison is one range of `idx_pdq_entry_version`.
+        let rows: Vec<(String, i64, Option<String>, bool, i64)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT hash, category, reference, removed, version FROM pdq_entry
+                 WHERE list = ? AND (version, hash) > (?, ?) AND {PDQ_ENTRY_VALID}
+                 ORDER BY version, hash LIMIT ?"
+            )))
+            .bind(list)
+            .bind(version)
+            .bind(hash)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(hash, category, reference, removed, version)| BlocklistChange {
+                    entry: BlockedHash {
+                        hash,
+                        category: category as u32,
+                        reference,
+                    },
+                    removed,
+                    version: version as u64,
+                },
+            )
+            .collect())
+    }
+
+    async fn blocklist_page(
+        &self,
+        list: &str,
+        after_hash: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BlockedHash>> {
+        let (after, limit) = crate::blocklist_page_cursor(after_hash, limit);
+        let rows: Vec<(String, i64, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT hash, category, reference FROM pdq_entry
+                 WHERE list = ? AND hash > ? AND removed = 0 AND {PDQ_ENTRY_VALID}
+                 ORDER BY hash LIMIT ?"
+            )))
+            .bind(list)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(hash, category, reference)| BlockedHash {
+                hash,
+                category: category as u32,
+                reference,
+            })
+            .collect())
+    }
+}
+
+/// The header of `list`, if it exists.
+async fn list_header(conn: &mut sqlx::SqliteConnection, list: &str) -> Result<Option<ListHeader>> {
+    let row: Option<(i64, String, i64, i64)> =
+        sqlx::query_as("SELECT version, epoch, count, purged_version FROM pdq_list WHERE list = ?")
+            .bind(list)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(
+        row.map(|(version, epoch, count, purged_version)| ListHeader {
+            version: version as u64,
+            epoch,
+            count: count as u64,
+            purged_version: purged_version as u64,
+        }),
+    )
 }
 
 #[cfg(test)]

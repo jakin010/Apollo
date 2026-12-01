@@ -51,7 +51,7 @@ Values are stored in backend‑native columns where it helps queries (ids, state
 
 ## SQLite schema
 
-Six tables. `tasks → items → model_results → frames` form a cascade (deleting a task removes everything under it); `cache` and `url_cache` are independent.
+Ten tables. `tasks → items → model_results → frames` form a cascade (deleting a task removes everything under it); `cache` and `url_cache`, `auth_key` and `revocations`, and `pdq_list` and `pdq_entry` are independent.
 
 ### `tasks`
 
@@ -147,16 +147,42 @@ Where instances share the database (SurrealDB), the public key they all verify t
 
 `auth_key` holds one row (`slot = 'current'`); `revocations` is keyed by `(kind, value)`.
 
+### `pdq_list` and `pdq_entry`
+
+Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_list` file, so every instance matches against the same entries. A list exists only once it has been created explicitly; a list that is missing (a wrong database, or a renamed list) is never read as an empty one. Each write to a list that changes something gets the list's next `version`, and stamps every entry it changed with it, so an instance that has read the list up to some version reads only the entries changed after it. A removed entry stays as a tombstone (`removed = 1`) for that reason. A write that changes nothing (adding entries that are there already, removing ones that aren't) leaves the version alone. Hashes are stored as 64 lowercase hex digits, so `ABC…` and `abc…` are one entry. Rows of the wrong shape (written by hand) are left out when the list is read.
+
+| `pdq_list` column | Type | Notes |
+|-------------------|------|-------|
+| `list` | TEXT | Primary key (the list's name). |
+| `version` | INTEGER | Bumped by each write that changed an entry; 0 for a new list. |
+| `epoch` | TEXT | Random, set when the list is created. A different epoch means a different list, whatever its version. |
+| `count` | INTEGER | Active (not removed) entries. |
+| `purged_version` | INTEGER | Reserved for purging old tombstones (removals up to it may be gone); always 0 for now. |
+| `created_at` | INTEGER | UNIX seconds. |
+
+| `pdq_entry` column | Type | Notes |
+|--------------------|------|-------|
+| `list` | TEXT | The list. |
+| `hash` | TEXT | The PDQ hash, 64 lowercase hex digits. |
+| `category` | INTEGER | The category id it blocks. |
+| `reference` | TEXT | What the entry refers to (e.g. a case id), if given. Never logged. |
+| `removed` | INTEGER | 0/1 — removed (a tombstone). |
+| `version` | INTEGER | The list version that last changed it. |
+| `updated_by` | TEXT | Who made that change (the token's subject). |
+| `updated_at` | INTEGER | UNIX seconds. |
+
+`pdq_entry` is keyed by `(list, hash)`, and indexed on `(list, version, hash)` (`idx_pdq_entry_version`) for reading the changes after a version.
+
 ---
 
 ## SurrealDB schema
 
 The SurrealDB backend models the same data with `SCHEMALESS` tables and explicit indexes:
 
-- **Tables:** `task`, `item`, `model_result`, `frame`, `cache`, `url_cache`, `auth_key` (one record, `auth_key:current`), `revocation` (records `revocation:[kind, value]`).
-- **Indexes:** `task(state)`, `task(created_at)`, `task(request_id)`, `item(task_id)`, `item(webhook_delivered, state)`, `model_result(task_id, item_idx)`, `frame(task_id, item_idx, label)`.
+- **Tables:** `task`, `item`, `model_result`, `frame`, `cache`, `url_cache`, `auth_key` (one record, `auth_key:current`), `revocation` (records `revocation:[kind, value]`), `pdq_list` (records `pdq_list:⟨list⟩`), `pdq_entry` (records `pdq_entry:[list, hash]`).
+- **Indexes:** `task(state)`, `task(created_at)`, `task(request_id)`, `item(task_id)`, `item(webhook_delivered, state)`, `model_result(task_id, item_idx)`, `frame(task_id, item_idx, label)`, `pdq_entry(list, version, hash)`.
 
-Records use composite record ids (e.g. `item:[task_id, idx]`, `model_result:[task_id, item_idx, label]`) mirroring the SQLite primary keys, so the same lifecycle, checkpointing, and cache semantics apply. Item records carry the same delivery-claim fields (`webhook_target`, `webhook_claim`, `webhook_claim_until`, the last a datetime).
+Records use composite record ids (e.g. `item:[task_id, idx]`, `model_result:[task_id, item_idx, label]`) mirroring the SQLite primary keys, so the same lifecycle, checkpointing, and cache semantics apply. Item records carry the same delivery-claim fields (`webhook_target`, `webhook_claim`, `webhook_claim_until`, the last a datetime). A blocklist write is one transaction that bumps its list's record, so writes to one list from several instances at once conflict: SurrealDB refuses all but one, and the others are retried a little later (up to 8 times) and get the following versions. Only a conflict is retried: a write that fails for any other reason (say, a list record edited by hand) fails at once with SurrealDB's own error. Reading the changes after `(version, hash)` is two ranges of the `pdq_entry(list, version, hash)` index (the rest of that version, then the later versions), each read in index order only as far as the limit, so an instance polling a list that hasn't changed reads nothing; a single `version > … OR …` condition would read and sort every entry of the list. Reading a list's active entries in hash order is a range of `pdq_entry` record ids, for the same reason.
 
 ### SurrealDB versions and upgrades
 

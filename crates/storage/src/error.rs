@@ -27,6 +27,19 @@ pub enum StorageError {
     #[error("invalid stored state: {0}")]
     State(#[from] apollo_domain::ParseStateError),
 
+    /// [`crate::Storage::blocklist_apply`]: the list was never created.
+    #[error("blocklist '{0}' does not exist")]
+    NoSuchList(String),
+
+    /// A write's input was refused before anything was written.
+    #[error("invalid input: {0}")]
+    Invalid(String),
+
+    /// A write kept conflicting with other instances' writes, through every
+    /// retry; nothing was written. Worth retrying later.
+    #[error("the write kept conflicting with concurrent writes: {0}")]
+    Contended(String),
+
     #[error("unsupported backend '{0}' (not implemented in this version)")]
     UnsupportedBackend(String),
 }

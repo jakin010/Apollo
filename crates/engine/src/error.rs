@@ -91,8 +91,13 @@ impl EngineError {
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             EngineError::Media(e) => e.is_transient(),
-            EngineError::Storage(_)
-            | EngineError::Inference(_)
+            // A missing blocklist or a refused write stays that way.
+            EngineError::Storage(e) => !matches!(
+                e,
+                apollo_storage::StorageError::NoSuchList(_)
+                    | apollo_storage::StorageError::Invalid(_)
+            ),
+            EngineError::Inference(_)
             | EngineError::ModelUnavailable(_)
             | EngineError::Timeout(_)
             | EngineError::WorkerGone
