@@ -208,9 +208,11 @@ fn task_requests() {
         enumeration(&f["view"], 2, ".apollo.v1.ResultView", Optional);
         assert_eq!(f.len(), 2, "{name}");
     }
-    let c = fields_by_name(&msgs["CancelTaskRequest"]);
-    scalar(&c["task_id"], 1, Type::String, Optional);
-    assert_eq!(c.len(), 1);
+    for name in ["CancelTaskRequest", "DeleteTaskRequest"] {
+        let c = fields_by_name(&msgs[name]);
+        scalar(&c["task_id"], 1, Type::String, Optional);
+        assert_eq!(c.len(), 1, "{name}");
+    }
 
     let lt = fields_by_name(&msgs["ListTasksRequest"]);
     enumeration(&lt["states"], 1, ".apollo.v1.TaskState", Repeated);
@@ -572,11 +574,40 @@ fn services_and_methods() {
         ])
     );
 
+    let inference = services(INFERENCE_DESCRIPTOR_SET);
+    assert_eq!(inference.keys().collect::<Vec<_>>(), ["Inference"]);
+    let streaming = |input: &str, output: &str, client: bool, server: bool| {
+        (
+            format!(".apollo.v1.{input}"),
+            format!(".apollo.v1.{output}"),
+            client,
+            server,
+        )
+    };
     assert_eq!(
-        services(INFERENCE_DESCRIPTOR_SET)
-            .keys()
-            .collect::<Vec<_>>(),
-        ["Inference"]
+        inference["Inference"],
+        BTreeMap::from([
+            ("Classify".to_string(), unary("ClassifyRequest", "Task")),
+            (
+                "ClassifyStream".to_string(),
+                streaming("ClassifyChunk", "Task", true, false)
+            ),
+            ("GetTask".to_string(), unary("GetTaskRequest", "Task")),
+            (
+                "WatchTask".to_string(),
+                streaming("WatchTaskRequest", "Task", false, true)
+            ),
+            (
+                "ListTasks".to_string(),
+                unary("ListTasksRequest", "ListTasksResponse")
+            ),
+            ("CancelTask".to_string(), unary("CancelTaskRequest", "Task")),
+            ("DeleteTask".to_string(), unary("DeleteTaskRequest", "Task")),
+            (
+                "ListModels".to_string(),
+                unary("ListModelsRequest", "ListModelsResponse")
+            ),
+        ])
     );
     assert_eq!(
         services(WEBHOOK_DESCRIPTOR_SET).keys().collect::<Vec<_>>(),
@@ -633,6 +664,7 @@ fn enum_values() {
     assert_eq!(TaskState::Completed as i32, 3);
     assert_eq!(TaskState::Failed as i32, 4);
     assert_eq!(TaskState::Cancelled as i32, 5);
+    assert_eq!(TaskState::Deleted as i32, 6);
 
     assert_eq!(ModelState::Unspecified as i32, 0);
     assert_eq!(ModelState::Queued as i32, 1);

@@ -14,10 +14,10 @@ use apollo_proto::classify_stream_init::Run;
 use apollo_proto::inference_client::InferenceClient;
 use apollo_proto::{
     AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest,
-    ClassifyChunk, ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetHashRequest,
-    GetTaskRequest, GetVersionRequest, ListHashesRequest, ListHashesResponse, ListModelsRequest,
-    ListModelsResponse, ListTasksRequest, ListTasksResponse, MediaKind, ModelList,
-    RemoveByReferenceRequest, RemoveHashesRequest, ResultView, Task, WatchTaskRequest,
+    ClassifyChunk, ClassifyRequest, ClassifyStreamInit, CreateListRequest, DeleteTaskRequest,
+    GetHashRequest, GetTaskRequest, GetVersionRequest, ListHashesRequest, ListHashesResponse,
+    ListModelsRequest, ListModelsResponse, ListTasksRequest, ListTasksResponse, MediaKind,
+    ModelList, RemoveByReferenceRequest, RemoveHashesRequest, ResultView, Task, WatchTaskRequest,
     WriteHashesResponse,
 };
 
@@ -70,7 +70,9 @@ pub struct StreamInit {
     pub pipeline: Option<String>,
     /// Echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
-    /// Idempotency key: resubmitting with it returns the existing task.
+    /// Idempotency key: resubmitting with it returns the existing task. A
+    /// repeat whose task was deleted is refused (`FAILED_PRECONDITION`) until
+    /// retention removes the tombstone.
     pub request_id: Option<String>,
     /// Wait up to this many seconds (at most 300) for the task to finish.
     pub wait_seconds: u32,
@@ -333,7 +335,7 @@ impl Client {
     }
 
     /// Follow a task: the task now, then again each time it changes; the
-    /// stream ends once the task is completed, failed or cancelled.
+    /// stream ends once the task is completed, failed, cancelled or deleted.
     pub async fn watch_task(
         &self,
         task_id: impl Into<String>,
@@ -365,6 +367,20 @@ impl Client {
             task_id: task_id.into(),
         })?;
         let resp = self.inner.clone().cancel_task(req).await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Delete a task's data now rather than at retention: its results,
+    /// samples, upload and the result-cache entries made from its content
+    /// (stopping it first if it still runs). Returns the tombstone left in
+    /// its place (`DELETED`, no results), which keeps its `request_id`: a
+    /// resubmission with that key is refused with `FAILED_PRECONDITION` until
+    /// retention removes the tombstone. Deleting it again returns it again.
+    pub async fn delete_task(&self, task_id: impl Into<String>) -> Result<Task, ClientError> {
+        let req = self.request(DeleteTaskRequest {
+            task_id: task_id.into(),
+        })?;
+        let resp = self.inner.clone().delete_task(req).await?;
         Ok(resp.into_inner())
     }
 

@@ -124,7 +124,9 @@ pub trait ClassifyRequestExt: Sized {
     fn fallback(self, url: impl Into<String>) -> Self;
     /// Add a metadata entry, echoed back on the task and in webhooks.
     fn metadata(self, key: impl Into<String>, value: impl Into<String>) -> Self;
-    /// Idempotency key: resubmitting with it returns the existing task.
+    /// Idempotency key: resubmitting with it returns the existing task. A
+    /// repeat whose task was deleted is refused (`FAILED_PRECONDITION`) until
+    /// retention removes the tombstone.
     fn request_id(self, id: impl Into<String>) -> Self;
     /// Wait up to `secs` (at most 300) for the task to finish before returning.
     fn wait_seconds(self, secs: u32) -> Self;

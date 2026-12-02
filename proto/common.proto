@@ -76,7 +76,8 @@ message Task {
   string request_id = 7;
   google.protobuf.Timestamp created_at = 8;
   google.protobuf.Timestamp updated_at = 9;
-  // Unset until the task is COMPLETED, FAILED or CANCELLED.
+  // Unset until the task is COMPLETED, FAILED or CANCELLED (and once it is
+  // DELETED).
   google.protobuf.Timestamp finished_at = 10;
   Progress progress = 11;
   // Times the task was retried after a transient failure.
@@ -111,6 +112,9 @@ enum TaskState {
   TASK_STATE_FAILED = 4;
   // Cancelled by a client.
   TASK_STATE_CANCELLED = 5;
+  // Its data was removed with DeleteTask; only the id, request_id,
+  // created_at and updated_at (when it was deleted) remain.
+  TASK_STATE_DELETED = 6;
 }
 
 // How many of the task's models have finished (completed, failed or skipped).

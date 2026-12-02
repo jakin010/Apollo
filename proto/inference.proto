@@ -39,7 +39,7 @@ service Inference {
   rpc GetTask (GetTaskRequest) returns (Task);
 
   // The task now, then again each time it changes, ending once it is
-  // COMPLETED, FAILED or CANCELLED.
+  // COMPLETED, FAILED, CANCELLED or DELETED.
   rpc WatchTask (WatchTaskRequest) returns (stream Task);
 
   // Your tasks, newest first, a page at a time.
@@ -49,6 +49,16 @@ service Inference {
   // (CANCELLED unless it had already finished). Running work stops at the next
   // checkpoint (between models, or between sampled video frames).
   rpc CancelTask (CancelTaskRequest) returns (Task);
+
+  // Remove a task's data now instead of at retention: its results, samples,
+  // staged upload, and the result-cache entries made from its content. A task
+  // still running is stopped (no CANCELLED state and no webhook event). What
+  // remains is a tombstone (state DELETED, no results) keeping the task id and
+  // request_id, so a resubmission with that request_id is refused with
+  // FAILED_PRECONDITION until retention removes the tombstone. Returns the
+  // tombstone; deleting a deleted task returns it again. Blocklist entries are
+  // not touched (see Blocklist.RemoveByReference).
+  rpc DeleteTask (DeleteTaskRequest) returns (Task);
 
   // The configured models (with their labels) and pipelines.
   rpc ListModels (ListModelsRequest) returns (ListModelsResponse);
@@ -74,7 +84,8 @@ message ClassifyRequest {
   // Idempotency key: submitting again with the same request_id (as the same
   // caller) returns the existing task instead of creating a new one. A repeat
   // with `expected_blake3` set whose existing task holds other content is
-  // refused with FAILED_PRECONDITION.
+  // refused with FAILED_PRECONDITION. So is a repeat whose task was deleted,
+  // until retention removes the tombstone.
   string request_id = 5;
   // Wait up to this many seconds (at most 300) for the task to finish before
   // returning. 0 returns the queued task immediately.
@@ -136,8 +147,13 @@ message CancelTaskRequest {
   string task_id = 1;
 }
 
+message DeleteTaskRequest {
+  string task_id = 1;
+}
+
 message ListTasksRequest {
-  // Only tasks in these states (all states when empty).
+  // Only tasks in these states (all but DELETED when empty: deleted tasks are
+  // listed only when DELETED is named).
   repeated TaskState states = 1;
   // Only tasks created at or after / before these times.
   google.protobuf.Timestamp created_after = 2;

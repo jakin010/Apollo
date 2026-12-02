@@ -60,7 +60,7 @@ pub struct AuthConfig {
     /// if no key is, and a different stored key refuses the start.
     #[serde(default)]
     pub public_key: Option<String>,
-    /// Token subjects (`sub`) that may read and cancel every task. Everyone else
+    /// Token subjects (`sub`) that may read, cancel and delete every task. Everyone else
     /// only sees the tasks their own subject created.
     #[serde(default)]
     pub admin_subjects: Vec<String>,
@@ -432,7 +432,8 @@ impl LimitsConfig {
 pub struct DatabaseConfig {
     #[serde(default)]
     pub backend: Backend,
-    /// How long to keep finished tasks (e.g. "30d"); `None` keeps forever.
+    /// How long to keep finished tasks, and the tombstones of deleted ones
+    /// (e.g. "30d"); `None` keeps forever.
     #[serde(default)]
     pub retention: Option<String>,
     /// Seconds a task's claim lasts unless its runner renews it (every third

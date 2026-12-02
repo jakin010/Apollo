@@ -1,5 +1,7 @@
 //! Task submission lifecycle, startup recovery, and the maintenance timer.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
@@ -14,6 +16,25 @@ use crate::{Engine, Phase, Reservation};
 /// Upload files younger than this are never swept: one may still be arriving
 /// (a `ClassifyStream`), here or at another instance sharing the directory.
 const UPLOAD_SWEEP_AGE: Duration = Duration::from_secs(3600);
+
+/// The upload files `task`'s items read.
+fn upload_paths(task: &Task) -> impl Iterator<Item = PathBuf> + '_ {
+    task.items.iter().filter_map(|item| match &item.input {
+        Input::Bytes { path, .. } => Some(path.clone()),
+        _ => None,
+    })
+}
+
+/// Whether an upload sweep may remove a file: an old plain one. One that
+/// can't be dated stays.
+fn sweepable(meta: &std::fs::Metadata) -> bool {
+    meta.is_file()
+        && meta
+            .modified()
+            .ok()
+            .and_then(|at| SystemTime::now().duration_since(at).ok())
+            .is_some_and(|age| age >= UPLOAD_SWEEP_AGE)
+}
 
 impl Engine {
     /// Startup recovery, run once before serving:
@@ -87,6 +108,9 @@ impl Engine {
         // crashed before its upload was deleted. Every unfinished task in the
         // database keeps its file, and young files are kept anyway.
         let tasks = self.inner.storage.load_incomplete_tasks().await?;
+        for task in &tasks {
+            self.note_uploads(task);
+        }
         self.sweep_uploads(&tasks);
 
         // As long as `[database].timeout` says, like opening the database.
@@ -151,26 +175,14 @@ impl Engine {
                 return;
             }
         };
-        let keep: std::collections::HashSet<std::path::PathBuf> = keep_tasks
-            .iter()
-            .flat_map(|t| &t.items)
-            .filter_map(|it| match &it.input {
-                Input::Bytes { path, .. } => Some(path.clone()),
-                _ => None,
-            })
-            .collect();
+        let keep: HashSet<PathBuf> = keep_tasks.iter().flat_map(upload_paths).collect();
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
             if keep.contains(&path) {
                 continue;
             }
-            // Only old plain files; one we can't date stays.
-            let old = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| {
-                let age = SystemTime::now().duration_since(m.modified().ok()?).ok()?;
-                Some(age >= UPLOAD_SWEEP_AGE)
-            });
-            if old != Some(true) {
+            if !entry.metadata().is_ok_and(|m| sweepable(&m)) {
                 continue;
             }
             match std::fs::remove_file(&path) {
@@ -185,12 +197,95 @@ impl Engine {
         }
     }
 
+    /// Remember `task`'s uploads that are staged on this node, for
+    /// [`Engine::sweep_own_uploads`].
+    pub(crate) fn note_uploads(&self, task: &Task) {
+        let mut known = self.inner.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        known.extend(upload_paths(task).filter(|p| self.is_staged_upload(p)));
+    }
+
+    /// Remove the old uploads of this process's tasks ([`Engine::note_uploads`])
+    /// that no unfinished task reads any more: those of a task deleted through
+    /// another instance while it wasn't running here. Runs hourly. Unlike
+    /// [`Engine::sweep_uploads`] it leaves every other file alone, so it can't
+    /// remove the uploads of a server with another database that shares the
+    /// directory.
+    pub(crate) async fn sweep_own_uploads(&self) {
+        let known: Vec<PathBuf> = {
+            let known = self.inner.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            known.iter().cloned().collect()
+        };
+        let mut gone = Vec::new();
+        let mut old = Vec::new();
+        for path in known {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if sweepable(&meta) => old.push(path),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(path),
+                Err(_) => {}
+            }
+        }
+        {
+            let mut known = self.inner.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            for path in &gone {
+                known.remove(path);
+            }
+        }
+        if old.is_empty() {
+            return;
+        }
+        // Read after the paths: a path is noted once its task is stored, so
+        // any that is still needed is found here.
+        let tasks = match self.inner.storage.load_incomplete_tasks().await {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                tracing::warn!(error = %e, "upload sweep: could not load the tasks");
+                return;
+            }
+        };
+        let keep: HashSet<PathBuf> = tasks.iter().flat_map(upload_paths).collect();
+        old.retain(|p| !keep.contains(p));
+        if !old.is_empty() {
+            self.remove_uploads(old.iter().map(|p| p.as_path()));
+            tracing::info!(removed = old.len(), "swept orphaned upload files");
+        }
+    }
+
     /// Drive one task to completion under the claim `run` holds: mark it
     /// processing, run every item concurrently (each bounded by the global
     /// semaphore), then mark it completed once all items are terminal.
     /// `reservations` holds one per item, in item order; each item gives its
     /// own back when it ends. Every write is fenced by the claim.
     pub(crate) async fn run_task(&self, task: Task, run: Running, reservations: Vec<Reservation>) {
+        let task_id = task.id.clone();
+        let uploads: Vec<PathBuf> = upload_paths(&task).collect();
+        self.run_claimed(task, run, reservations).await;
+        // A task deleted meanwhile (through any instance) leaves its upload
+        // here, on the node its input is local to: the deleting instance
+        // could only remove its own, and the tombstone no longer names it.
+        // The run has ended, so nothing reads the file any more. (A run that
+        // finished its task has removed it already.)
+        if uploads.iter().any(|p| p.exists()) && self.deleted(&task_id).await {
+            tracing::info!(task = %task_id, "task deleted; removing its upload");
+            self.remove_uploads(uploads.iter().map(|p| p.as_path()));
+        }
+    }
+
+    /// Whether task `id` is deleted: a tombstone, or gone. `false` when the
+    /// database can't say.
+    pub(crate) async fn deleted(&self, id: &str) -> bool {
+        match self.inner.storage.get_task(id).await {
+            Ok(Some(task)) => task.state == TaskState::Deleted,
+            Ok(None) => true,
+            Err(e) => {
+                tracing::warn!(task = %id, error = %e, "could not check whether the task was deleted");
+                false
+            }
+        }
+    }
+
+    /// [`Engine::run_task`], once its uploads are noted.
+    async fn run_claimed(&self, task: Task, run: Running, reservations: Vec<Reservation>) {
         let task_id = task.id.clone();
         let n_items = task.items.len();
         // The items run on the config in effect now, even if it is reloaded
@@ -258,13 +353,14 @@ impl Engine {
 
     /// Start the hourly maintenance loop: purge finished tasks older than
     /// `database.retention` (when set) and result-cache entries older than
-    /// `cache.ttl_secs` (when the cache is enabled with a TTL). Both are read
-    /// from the current config on every pass, so a reload applies to the next
-    /// one.
+    /// `cache.ttl_secs` (when the cache is enabled with a TTL), and sweep this
+    /// process's orphaned uploads. The settings are read from the current config on every
+    /// pass, so a reload applies to the next one.
     pub(crate) fn spawn_maintenance(&self) {
         let engine = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            let mut first = true;
             loop {
                 tick.tick().await;
                 let config = engine.config();
@@ -296,6 +392,12 @@ impl Engine {
                         Err(e) => tracing::warn!(error = %e, "cache purge failed"),
                     }
                 }
+                // The first pass is right at startup, where `recover` sweeps.
+                if first {
+                    first = false;
+                    continue;
+                }
+                engine.sweep_own_uploads().await;
             }
         });
     }

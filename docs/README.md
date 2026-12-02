@@ -42,7 +42,7 @@ There is **no separate video architecture** — video is always "an image classi
    gRPC client ─────────▶│  apollo-server   (Inference, Blocklist)      │
    (Classify, GetTask,   │   • auth interceptor (PASETO, optional)      │
     WatchTask, List…,    │   • proto ⇄ domain conversion                │
-    CancelTask)          └───────────────────────┬──────────────────────┘
+    CancelTask, Delete…) └───────────────────────┬──────────────────────┘
                                                  │ submit / query
                                                  ▼
    ┌──────────────────────────────────────────────────────────────────────┐
@@ -137,4 +137,4 @@ The server exits at startup if **no models are configured** — there would be n
 | [webhooks.md](./webhooks.md) | The `Webhook` service you implement to receive task events, delivery semantics, and payload signing. |
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |
-| [database.md](./database.md) | Persistence: backends, schema, migrations, retention, and the result cache. |
+| [database.md](./database.md) | Persistence: backends, schema, migrations, retention, deleted tasks, and the result cache. |

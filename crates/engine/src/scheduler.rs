@@ -313,18 +313,24 @@ impl Engine {
         if let Some(ch) = &content_hash
             && item.content_hash.as_ref() != Some(ch)
         {
-            item.content_hash = Some(ch.clone());
-            if let Err(e) = self
+            match self
                 .inner
                 .storage
                 .set_item_content_hash(&task_id, idx, ch, self.fence())
                 .await
             {
-                tracing::warn!(task = %task_id, item = idx, error = %e, "store content hash");
+                Ok(true) => item.content_hash = Some(ch.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(task = %task_id, item = idx, error = %e, "store content hash")
+                }
             }
         }
-        // The cache is keyed by the content hash only when it is enabled.
-        let content_hash = content_hash.filter(|_| self.cache_enabled());
+        // The cache is keyed by the content hash, only when it is enabled, and
+        // only by a hash stored with the item: a delete of the task finds the
+        // content's cache entries by it.
+        let content_hash = content_hash
+            .filter(|ch| self.cache_enabled() && item.content_hash.as_ref() == Some(ch));
 
         let fresh_after = self.cache_fresh_after();
         // The url->content hint is keyed by `main`, so only record it when the
@@ -559,13 +565,17 @@ impl Engine {
                 }
                 Ok(Some(output)) => {
                     let done = self.done_result(label, output);
-                    let _ = self
+                    let stored = self
                         .inner
                         .storage
                         .upsert_model_result(task_id, idx, label, &done, self.fence())
                         .await;
-                    if let Some(uh) = url_hash {
-                        let _ = self.inner.storage.url_cache_store(uh, label, rev, ch).await;
+                    // A result that wasn't stored (its task was deleted, say)
+                    // leaves no hint either.
+                    if let Some(uh) = url_hash
+                        && matches!(stored, Ok(true))
+                    {
+                        self.store_url_hint(task_id, label, rev, uh, ch).await;
                     }
                     tracing::debug!(task = %task_id, item = idx, model = %label, "cache hit");
                     self.inner
@@ -617,17 +627,6 @@ impl Engine {
         };
         let outcome = match run {
             Ok(output) => {
-                if !resumed {
-                    self.store_in_cache(
-                        task_id,
-                        label,
-                        key.as_deref(),
-                        content_hash,
-                        url_hash,
-                        &output,
-                    )
-                    .await;
-                }
                 let mut done = self.done_result(label, output);
                 if resumed {
                     done.config_revision = None;
@@ -644,11 +643,32 @@ impl Engine {
             SetOutcome::Finished(r) | SetOutcome::Failed { result: r, .. } => r,
             SetOutcome::Cancelled => unreachable!("returned above"),
         };
-        let _ = self
+        let stored = self
             .inner
             .storage
             .upsert_model_result(task_id, idx, label, result, self.fence())
             .await;
+        // Cached only once its result is stored under the claim, and by writes
+        // under the claim too: a run whose task was deleted (or taken over)
+        // meanwhile doesn't cache the deleted content again, even before it
+        // learns that its claim is gone.
+        if let SetOutcome::Finished(ModelResult {
+            output: Some(output),
+            ..
+        }) = &outcome
+            && !resumed
+            && matches!(stored, Ok(true))
+        {
+            self.store_in_cache(
+                task_id,
+                label,
+                key.as_deref(),
+                content_hash,
+                url_hash,
+                output,
+            )
+            .await;
+        }
         outcome
     }
 
@@ -666,12 +686,32 @@ impl Engine {
         let (Some(ch), Some(rev)) = (content_hash, key) else {
             return;
         };
-        if let Err(e) = self.inner.storage.cache_store(ch, label, rev, output).await {
-            tracing::warn!(task = %task_id, model = %label, error = %e, "cache store failed");
+        match self
+            .inner
+            .storage
+            .cache_store(task_id, ch, label, rev, output, self.fence())
+            .await
+        {
+            Ok(true) => {}
+            // The claim is gone: no hint either.
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(task = %task_id, model = %label, error = %e, "cache store failed")
+            }
         }
         if let Some(uh) = url_hash {
-            let _ = self.inner.storage.url_cache_store(uh, label, rev, ch).await;
+            self.store_url_hint(task_id, label, rev, uh, ch).await;
         }
+    }
+
+    /// Record the content a URL resolved to. Best-effort, fenced like the
+    /// cached output.
+    async fn store_url_hint(&self, task_id: &str, label: &str, rev: &str, url: &str, ch: &str) {
+        let _ = self
+            .inner
+            .storage
+            .url_cache_store(task_id, url, label, rev, ch, self.fence())
+            .await;
     }
 
     /// Run an item through a named pipeline: its steps in `order`, each step's
@@ -1025,12 +1065,18 @@ impl Engine {
                 Some(_) => Some(None),
             };
         }
-        if let Some(Some(ch)) = content {
-            let _ = self
-                .inner
-                .storage
-                .set_item_content_hash(task_id, idx, &ch, self.fence())
-                .await;
+        // Not stored: the item is fetched, rather than finished without its
+        // content's hash.
+        if let Some(Some(ch)) = content
+            && !matches!(
+                self.inner
+                    .storage
+                    .set_item_content_hash(task_id, idx, &ch, self.fence())
+                    .await,
+                Ok(true)
+            )
+        {
+            return false;
         }
         for (label, output) in resolved {
             self.inner
@@ -1184,20 +1230,36 @@ impl Engine {
 
     /// Best-effort removal of `Input::Bytes` upload files for a finished task.
     fn cleanup_uploads(&self, items: &[Item]) {
-        for item in items {
-            if let Input::Bytes { path, .. } = &item.input
-                && self.is_staged_upload(path)
-            {
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!(
+        self.remove_uploads(items.iter().filter_map(|item| match &item.input {
+            Input::Bytes { path, .. } => Some(path.as_path()),
+            _ => None,
+        }));
+    }
+
+    /// Best-effort removal of the files among `paths` that are staged uploads
+    /// in this node's upload directory (any other path is left alone).
+    pub(crate) fn remove_uploads<'a>(&self, paths: impl IntoIterator<Item = &'a std::path::Path>) {
+        for path in paths {
+            if !self.is_staged_upload(path) {
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
                         path = %path.display(),
                         error = %e,
                         "failed to remove upload file"
-                    ),
+                    );
+                    continue;
                 }
             }
+            self.inner
+                .uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(path);
         }
     }
 
@@ -2061,15 +2123,16 @@ impl Engine {
     /// Persist classified frames as one checkpoint; a failure is logged, not
     /// fatal (the frames are only re-done on resume).
     async fn save_checkpoint(&self, scan: &FrameScanRun<'_>, frames: &[Sample]) {
-        // A run that lost its claim writes nothing more (checkpoints aren't
-        // fenced).
+        // A run that lost its claim writes nothing more; the write is fenced
+        // too, so it doesn't land once the claim is gone (taken over, or the
+        // task deleted) either.
         if self.lost() {
             return;
         }
         if let Err(e) = self
             .inner
             .storage
-            .append_samples(scan.task_id, scan.idx, scan.label, frames)
+            .append_samples(scan.task_id, scan.idx, scan.label, frames, self.fence())
             .await
         {
             tracing::warn!(task = %scan.task_id, model = %scan.label, error = %e, "frame checkpoint failed");

@@ -22,6 +22,7 @@ Work is asynchronous: `Classify` returns the queued task right away. Get the res
 | `WatchTask` | `WatchTaskRequest` | stream of `Task` | The task now, then again each time it changes; ends once it is finished. |
 | `ListTasks` | `ListTasksRequest` | `ListTasksResponse` | Your tasks, newest first, a page at a time. |
 | `CancelTask` | `CancelTaskRequest` | `Task` | Request cooperative cancellation; returns the task afterwards. |
+| `DeleteTask` | `DeleteTaskRequest` | `Task` | Remove a task's data now; returns the tombstone left in its place. |
 | `ListModels` | `ListModelsRequest` | `ListModelsResponse` | The configured models (with their labels) and pipelines. |
 
 ### `Classify(ClassifyRequest) → Task`
@@ -37,7 +38,7 @@ A validation failure returns `INVALID_ARGUMENT` and no task is created. On succe
 - with `wait_seconds = 0` (the default), as it is now (usually `QUEUED`);
 - otherwise once it finishes, or after `wait_seconds` with whatever state it reached by then, or sooner when the server stops. Either way you get a `Task` back; check `state`.
 
-**Idempotency:** with a `request_id`, submitting again with the same `request_id` (as the same caller) returns the existing task instead of creating a new one, whatever the new request contains, with one exception: a repeat that sets `expected_blake3` is refused with `FAILED_PRECONDITION` (`request_id '<id>' was already used for other content`) when the existing task's `content_hash` is known and differs, so reusing a key for other content shows up instead of silently answering with the earlier task. An upload's hash is known from the moment its task is stored; a URL's only once it has been fetched, and until then the repeat gets the task. Use it to retry a `Classify` that timed out without risking a duplicate. Keys are scoped to the caller (token subject), so two callers can use the same key. The task's id is made from the caller and the key, so a retry through another instance sharing the database gets the same task. A key is remembered while its task is stored: once [retention](./database.md#retention) removes the task, the same key makes a new task, with the same id.
+**Idempotency:** with a `request_id`, submitting again with the same `request_id` (as the same caller) returns the existing task instead of creating a new one, whatever the new request contains, with two exceptions: a repeat whose task was deleted is refused (see below), and a repeat that sets `expected_blake3` is refused with `FAILED_PRECONDITION` (`request_id '<id>' was already used for other content`) when the existing task's `content_hash` is known and differs, so reusing a key for other content shows up instead of silently answering with the earlier task. An upload's hash is known from the moment its task is stored; a URL's only once it has been fetched, and until then the repeat gets the task. Use it to retry a `Classify` that timed out without risking a duplicate. Keys are scoped to the caller (token subject), so two callers can use the same key. The task's id is made from the caller and the key, so a retry through another instance sharing the database gets the same task. A key is remembered while its task is stored: once [retention](./database.md#retention) removes the task, the same key makes a new task, with the same id. A key whose task was [deleted](#deletetaskdeletetaskrequest--task) is refused with `FAILED_PRECONDITION` (`task '<id>' was deleted; use a new request_id`) until retention removes the tombstone, so a retry never runs deleted content again.
 
 **Inline content:** `media.data` carries the bytes themselves instead of a `url`. It is bounded by the gRPC message size (4 MiB by default) and by `[limits].max_download`; stream larger files with `ClassifyStream`. The server hashes the bytes (the task's `content_hash`, set from the start), stages them to a private upload file and removes it when the task finishes.
 
@@ -50,27 +51,43 @@ Submits one input as a byte stream instead of a URL, useful for local content yo
 - The **first** message MUST be the `init` frame (`ClassifyStreamInit`): the input's `kind`, what to `run` (models or a pipeline), and the same optional fields as `Classify` (`metadata`, `request_id`, `wait_seconds`, `view`, `expected_blake3`, `expected_size`).
 - Every later message carries `data` bytes, **in order**. Send as many `data` frames as you like; the server appends each to its staging file as it arrives, so neither side holds the whole input in memory.
 
-The `init` frame is validated (kind, models or pipeline, a well-formed `expected_blake3`, server capacity) **before** any content is accepted, so a bad request fails fast without uploading anything. A `request_id` already used by the caller returns the existing task without reading the content (or `FAILED_PRECONDITION` when `expected_blake3` shows it is other content; see [idempotency](#classifyclassifyrequest--task)). An `expected_size` over the upload cap is refused with `RESOURCE_EXHAUSTED` at once, before any content is sent. The server streams the bytes to an owner‑only staging file (under `[app].cache_dir/uploads`, or a per‑user cache directory), hashing them with BLAKE3 as they arrive and enforcing the upload byte cap (`[limits].max_download`) **incrementally**, then submits it exactly like `Classify`, with its `content_hash` set from the start (the worker does not read the file again for it).
+The `init` frame is validated (kind, models or pipeline, a well-formed `expected_blake3`, server capacity) **before** any content is accepted, so a bad request fails fast without uploading anything. A `request_id` already used by the caller returns the existing task without reading the content (or `FAILED_PRECONDITION` when `expected_blake3` shows it is other content, or when its task was deleted; see [idempotency](#classifyclassifyrequest--task)). An `expected_size` over the upload cap is refused with `RESOURCE_EXHAUSTED` at once, before any content is sent. The server streams the bytes to an owner‑only staging file (under `[app].cache_dir/uploads`, or a per‑user cache directory), hashing them with BLAKE3 as they arrive and enforcing the upload byte cap (`[limits].max_download`) **incrementally**, then submits it exactly like `Classify`, with its `content_hash` set from the start (the worker does not read the file again for it).
 
 With `expected_size`, the stream is refused with `INVALID_ARGUMENT` as soon as more bytes than that arrive, or once it ends short of it; with `expected_blake3`, once it ends with content that hashes differently (the message gives the BLAKE3 received). Either way nothing is queued. A second `init`, a stream with no data, or exceeding the cap is rejected too (`INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED`). Every refused upload's staging file is removed at once; an accepted one's once its task finishes.
 
 ### `GetTask(GetTaskRequest) → Task`
 
-Returns the current `Task`. `view` picks the result detail: `SUMMARY` (the default) leaves out the per-sample results of a scan, `FULL` includes them (see [`ResultView`](#resultview)). Returns `NOT_FOUND` for an unknown id. Because task state is persisted, this works across restarts and for finished tasks (until [retention](./database.md#retention) purges them).
+Returns the current `Task`. `view` picks the result detail: `SUMMARY` (the default) leaves out the per-sample results of a scan, `FULL` includes them (see [`ResultView`](#resultview)). Returns `NOT_FOUND` for an unknown id. Because task state is persisted, this works across restarts and for finished tasks (until [retention](./database.md#retention) purges them). A deleted task reads as its tombstone: `DELETED`, with no results.
 
 ### `WatchTask(WatchTaskRequest) → stream Task`
 
-Sends the task as it is now, then again each time it changes (it starts processing, a model finishes, a retry begins, …), and ends the stream after sending it `COMPLETED`, `FAILED` or `CANCELLED`. Updates may be coalesced: a burst of changes can arrive as one message carrying the latest state. A change made by another instance sharing the database shows up within about 2 seconds. Use it when you can't receive webhooks and don't want to poll. `view` works as for `GetTask`. When the server stops, the stream ends with `UNAVAILABLE` (`server stopping; watch again`): watch again, through another instance if there is one.
+Sends the task as it is now, then again each time it changes (it starts processing, a model finishes, a retry begins, …), and ends the stream after sending it `COMPLETED`, `FAILED`, `CANCELLED` or `DELETED`. Updates may be coalesced: a burst of changes can arrive as one message carrying the latest state. A change made by another instance sharing the database shows up within about 2 seconds. Use it when you can't receive webhooks and don't want to poll. `view` works as for `GetTask`. When the server stops, the stream ends with `UNAVAILABLE` (`server stopping; watch again`): watch again, through another instance if there is one.
 
 ### `ListTasks(ListTasksRequest) → ListTasksResponse`
 
-Lists tasks newest first, with summary results. Filter by `states` (any of them; all states when empty) and by creation time (`created_after` inclusive, `created_before` exclusive). `page_size` defaults to 50 (at most 500); pass the response's `next_page_token` as the next request's `page_token` to continue, until it comes back empty.
+Lists tasks newest first, with summary results. Filter by `states` (any of them; all states but `DELETED` when empty: deleted tasks are listed only when `DELETED` is named) and by creation time (`created_after` inclusive, `created_before` exclusive). `page_size` defaults to 50 (at most 500); pass the response's `next_page_token` as the next request's `page_token` to continue, until it comes back empty.
 
 With authentication on, a caller lists only its own tasks; [admin subjects](./configuration.md#auth--authentication) (and a server with authentication off) list every task.
 
 ### `CancelTask(CancelTaskRequest) → Task`
 
-Requests cooperative cancellation and returns the task **after** the request: `CANCELLED`, unless it had already finished. Running work stops at the next checkpoint: between models, or between sampled video frames. With instances sharing one database, a cancel through another instance than the one running the task reaches it when that one next renews its lease (within a third of `[database].lease_secs`). Results of models that finished before are kept; models that had not finished are reported `CANCELLED`. Returns `NOT_FOUND` for an unknown id.
+Requests cooperative cancellation and returns the task **after** the request: `CANCELLED`, unless it had already finished. Running work stops at the next checkpoint: between models, or between sampled video frames. With instances sharing one database, a cancel through another instance than the one running the task reaches it when that one next renews its lease (within a third of `[database].lease_secs`). Results of models that finished before are kept; models that had not finished are reported `CANCELLED`. Returns `NOT_FOUND` for an unknown id. A deleted task is returned as it is.
+
+### `DeleteTask(DeleteTaskRequest) → Task`
+
+Removes a task's data now, instead of when [retention](./database.md#retention) would, and returns the **tombstone** left in its place. Who may delete a task is who may read it: another caller's task (unless the caller is an admin) answers `NOT_FOUND`, as an unknown id does.
+
+What is removed:
+
+- its results, the classified samples of its scans, and its finished webhook if it was still pending;
+- the result-cache entries made from its content (every model's and revision's entry under the task's `content_hash`, and the URL hints pointing at that content), so the same content is classified afresh next time;
+- its staged upload (`media.data`, `ClassifyStream`), on the instance it was uploaded to.
+
+A task still queued or running is stopped first, and writes nothing more: no `CANCELLED` state, no webhook event. Through the instance running it, it stops at once; through another instance sharing the database, when the one running it next renews its lease (within a third of `[database].lease_secs`), which then also removes the upload staged there. A model that finishes on that instance in between stores no result and no cache entry. An upload on an instance that isn't running the task (it was stopped, say) goes with its hourly upload sweep, or the one at its next start, once the file is over an hour old.
+
+What stays, until retention removes it (counted from when the task was deleted): the tombstone, with the task's `id`, `request_id`, `created_at`, and `updated_at` (when it was deleted), in state `DELETED` with no results, metadata, `finished_at` or `content_hash`. It keeps the key taken: a `Classify` or `ClassifyStream` with its `request_id` is refused with `FAILED_PRECONDITION` (see [idempotency](#classifyclassifyrequest--task)), and nothing runs it again. `GetTask` reads it, `WatchTask` sends it once and ends, `CancelTask` returns it unchanged, and `ListTasks` lists it only when asked for `DELETED`.
+
+Deleting a deleted task returns the tombstone again. A delete that answers `UNAVAILABLE` (the database didn't answer in time, or on SurrealDB kept conflicting with other writes) may have made the tombstone with some of the data still stored, unread by any call: send it again, and it removes the rest. **Blocklist entries are not touched:** hashes added from the task (`AddTaskHashes`) stay on their list; remove them with [`RemoveByReference`](#blocklist) (by the `reference` they were added with) or `RemoveHashes`. Cache entries made from text a pipeline step read (keyed by that text, not the task's content) are left to the cache's TTL.
 
 ### `ListModels(ListModelsRequest) → ListModelsResponse`
 
@@ -125,6 +142,7 @@ message ClassifyChunk { oneof payload { ClassifyStreamInit init = 1; bytes data 
 message GetTaskRequest    { string task_id = 1; ResultView view = 2; }
 message WatchTaskRequest  { string task_id = 1; ResultView view = 2; }
 message CancelTaskRequest { string task_id = 1; }
+message DeleteTaskRequest { string task_id = 1; }
 
 message ListTasksRequest {
   repeated TaskState states = 1;
@@ -160,7 +178,7 @@ message Task {
   string    request_id = 7;                 // from the request
   google.protobuf.Timestamp created_at  = 8;
   google.protobuf.Timestamp updated_at  = 9;
-  google.protobuf.Timestamp finished_at = 10; // unset until finished
+  google.protobuf.Timestamp finished_at = 10; // unset until finished (and once deleted)
   Progress  progress = 11;
   uint32    retries  = 12;                  // retries after transient failures
   string    content_hash = 13;              // BLAKE3 of the input (uploads: from the start; otherwise once read)
@@ -349,6 +367,8 @@ enum TaskState {
   TASK_STATE_COMPLETED   = 3;   // every model attempted (check each result)
   TASK_STATE_FAILED      = 4;   // the task as a whole failed; see Task.error
   TASK_STATE_CANCELLED   = 5;
+  TASK_STATE_DELETED     = 6;   // removed with DeleteTask: a tombstone with only
+                                // id, request_id, created_at and updated_at
 }
 
 enum ModelState {
@@ -504,7 +524,7 @@ message BlocklistInfo {
 |-----------|-------------|
 | Missing `media` / `run`, unknown/disabled/duplicate model, incompatible input, unknown pipeline, metadata or `wait_seconds` over its limit, bad `page_token` | `INVALID_ARGUMENT` |
 | Uploaded content that differs from `expected_size` or `expected_blake3`; an `expected_blake3` that isn't 64 hex digits; either set on a `Classify` with a `url` or `text` | `INVALID_ARGUMENT` |
-| A repeated `request_id` with an `expected_blake3` its existing task's content doesn't have | `FAILED_PRECONDITION` |
+| A repeated `request_id` with an `expected_blake3` its existing task's content doesn't have, or whose task was deleted | `FAILED_PRECONDITION` |
 | `Blocklist`: no `list`, no hashes or over 5000, a hash that isn't one or is repeated, a reference over 256 bytes, a category the models don't name; `GetHash` with a `hash` that isn't one; `RemoveByReference` with no `reference`; `AddTaskHashes` with a bad time range, a `model` the task has no result of, a hash the task's selected results don't have, or over 5000 selected | `INVALID_ARGUMENT` |
 | Unknown task id, or a task that belongs to another caller | `NOT_FOUND` |
 | `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have; `AddTaskHashes` for a task the caller may not read | `NOT_FOUND` |
@@ -515,6 +535,7 @@ message BlocklistInfo {
 | The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |
 | The server is stopping (ends an open `WatchTask`) | `UNAVAILABLE` |
 | `Blocklist`: a write kept conflicting with other instances' writes to the list; nothing was written, so retry it | `UNAVAILABLE` |
+| `DeleteTask`: the delete kept conflicting with other writes; send it again to remove what is left | `UNAVAILABLE` |
 | Missing/invalid auth token (when auth is enabled) | `UNAUTHENTICATED` |
 | Everything else | `INTERNAL` |
 
@@ -557,7 +578,7 @@ By default every `Inference` and `Blocklist` RPC must carry a valid **PASETO v4*
 - The server verifies the signature and any `iat`/`nbf`/`exp` claims; non‑expiring tokens are accepted.
 - With `apollo-client`, pass the token via `Client::builder(url).token("v4.public.…")`.
 - A missing, invalid, or **revoked** token is rejected with `UNAUTHENTICATED`. Tokens carry an id; `apollo revoke --id …` (or `--subject …`) revokes them without rotating the keypair, effective within ~10 s, on every instance sharing the database.
-- Tasks belong to the token subject that submitted them: `GetTask`, `WatchTask` and `CancelTask` by any other subject return `NOT_FOUND` (as for an unknown id), and `ListTasks` lists only the caller's own tasks, unless the subject is listed in `[auth].admin_subjects`.
+- Tasks belong to the token subject that submitted them: `GetTask`, `WatchTask`, `CancelTask` and `DeleteTask` by any other subject return `NOT_FOUND` (as for an unknown id), and `ListTasks` lists only the caller's own tasks, unless the subject is listed in `[auth].admin_subjects`.
 - `Blocklist` is only for the subjects listed in `[auth].blocklist_subjects`: anyone else gets `PERMISSION_DENIED`, admins included. Being listed there gives no access to other subjects' tasks.
 
 See [configuration.md → Authentication](./configuration.md#auth--authentication) for the full setup.
@@ -623,6 +644,10 @@ grpcurl -plaintext -H "authorization: $TOKEN" \
 # Cancel a task.
 grpcurl -plaintext -H "authorization: $TOKEN" -d '{"task_id": "6f1c…"}' \
   localhost:8080 apollo.v1.Inference/CancelTask
+
+# Delete a task's data (its request_id stays taken until retention).
+grpcurl -plaintext -H "authorization: $TOKEN" -d '{"task_id": "6f1c…"}' \
+  localhost:8080 apollo.v1.Inference/DeleteTask
 
 # What can I run?
 grpcurl -plaintext -H "authorization: $TOKEN" localhost:8080 apollo.v1.Inference/ListModels

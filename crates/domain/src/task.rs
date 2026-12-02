@@ -82,6 +82,10 @@ pub enum TaskState {
     Failed,
     /// Cancelled by a client request before completing.
     Cancelled,
+    /// Its data was removed by a client (`DeleteTask`): a tombstone keeping
+    /// only the id, owner, request id and timestamps, so the request id is
+    /// not run again until retention forgets it.
+    Deleted,
 }
 
 /// Lifecycle state of one input within a task.
@@ -133,6 +137,7 @@ impl TaskState {
             TaskState::Completed => "completed",
             TaskState::Failed => "failed",
             TaskState::Cancelled => "cancelled",
+            TaskState::Deleted => "deleted",
         }
     }
 }
@@ -146,6 +151,7 @@ impl FromStr for TaskState {
             "completed" => TaskState::Completed,
             "failed" => TaskState::Failed,
             "cancelled" => TaskState::Cancelled,
+            "deleted" => TaskState::Deleted,
             _ => {
                 return Err(ParseStateError {
                     kind: "task",

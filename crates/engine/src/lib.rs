@@ -22,7 +22,7 @@
 //! [`live::Live`] snapshot that a reload swaps out; each task runs on the
 //! snapshot it started with.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -62,7 +62,7 @@ pub mod testing;
 mod tests;
 
 pub use aggregate::task_error;
-pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
+pub use apollo_storage::{DeletedTask, ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
 pub use blocklist::{BLOCKLIST_WRITE_MAX, BlocklistStatus, TaskHashes, task_hashes};
 pub use catalog::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
 pub use error::{EngineError, Overload};
@@ -96,7 +96,8 @@ pub struct Submission {
     /// Echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
     /// Idempotency key: the same owner submitting it again gets the existing
-    /// task back.
+    /// task back. A repeat whose task was deleted is refused
+    /// ([`EngineError::Precondition`]) until retention removes the tombstone.
     pub request_id: Option<String>,
     /// BLAKE3 of an [`Input::Bytes`] upload (lowercase hex), when the caller
     /// already hashed it while staging. Stored on the item with the task, and
@@ -158,6 +159,10 @@ struct Inner {
     /// yet handed back: the renewal loop hands them back once the database
     /// answers.
     unreleased: Mutex<Vec<apollo_storage::Held>>,
+    /// Upload files in this node's upload directory of tasks this process
+    /// stored or read unfinished: those the hourly sweep may remove once no
+    /// unfinished task reads them (see [`Engine::sweep_own_uploads`]).
+    uploads: Mutex<HashSet<PathBuf>>,
     /// Woken on every cancel, so items waiting for a slot can check theirs.
     cancelled: tokio::sync::Notify,
     /// Woken as a run registers, for the deadline watch.
@@ -330,6 +335,7 @@ impl Engine {
                 admitted: Mutex::new(HashMap::new()),
                 runs: Mutex::new(HashMap::new()),
                 unreleased: Mutex::new(Vec::new()),
+                uploads: Mutex::new(HashSet::new()),
                 cancelled: tokio::sync::Notify::new(),
                 registered: tokio::sync::Notify::new(),
                 changes,
@@ -514,10 +520,14 @@ impl Engine {
                 metrics.overloaded(*reason);
                 "overloaded"
             }
+            // `Precondition`: a repeat of a deleted task's key. (One whose task
+            // was deleted before the call came in is refused by the server
+            // before it is submitted, and isn't counted.)
             Err(
                 EngineError::UnknownModel(_)
                 | EngineError::Incompatible(_)
-                | EngineError::Config(_),
+                | EngineError::Config(_)
+                | EngineError::Precondition(_),
             ) => "invalid",
             Err(_) => "error",
         });
@@ -543,6 +553,7 @@ impl Engine {
             })
             .await?;
         if let Some(id) = earlier {
+            self.refuse_deleted(&id).await?;
             return Ok(Submitted { id, existing: true });
         }
 
@@ -596,6 +607,7 @@ impl Engine {
                 }
                 Err(e) => return Err(e.into()),
             }
+            engine.note_uploads(&task);
             tracing::info!(task = %task.id, "task submitted");
             match engine.register(&task.id, token.clone(), claimed_at) {
                 Some(run) => {
@@ -610,7 +622,22 @@ impl Engine {
             Ok::<bool, EngineError>(false)
         });
         let existing = self.within(joined(stored)).await?;
+        if existing {
+            self.refuse_deleted(&id).await?;
+        }
         Ok(Submitted { id, existing })
+    }
+
+    /// Refuse a repeat of a `request_id` whose task `id` was deleted
+    /// ([`EngineError::Precondition`]): the key is not run again until
+    /// retention forgets the tombstone.
+    pub async fn refuse_deleted(&self, id: &str) -> Result<(), EngineError> {
+        match self.get_task(id).await? {
+            Some(task) if task.state == apollo_domain::TaskState::Deleted => Err(
+                EngineError::Precondition(format!("task '{id}' was deleted; use a new request_id")),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Room for one more item that runs `models`: refused when `[app].max_pending`
@@ -902,6 +929,48 @@ impl Engine {
             Ok(())
         });
         self.within(joined(cancelled)).await
+    }
+
+    /// Delete a task's data (backs `DeleteTask`): its results and samples, its
+    /// upload when it is staged on this node, and the result-cache entries
+    /// made from its content, leaving a tombstone that keeps its id, owner
+    /// and request id until retention (see
+    /// [`Storage::delete_task`](apollo_storage::Storage::delete_task)). A run
+    /// of it here stops at once and writes nothing more: no cancelled state,
+    /// no webhook. A run on another instance stops when its next lease
+    /// renewal finds the claim gone (within a third of the lease), and
+    /// removes the upload staged there. Returns the tombstone. Idempotent:
+    /// deleting a deleted task returns it again, so a failed delete can just
+    /// be repeated.
+    pub async fn delete_task(&self, task_id: &str) -> Result<Task, EngineError> {
+        // The rest runs in a task of its own, so a caller that stops waiting
+        // doesn't cut it short between the write and stopping the run here.
+        let engine = self.clone();
+        let id = task_id.to_string();
+        let deleted = tokio::spawn(async move {
+            let deleted = match engine.inner.storage.delete_task(&id).await {
+                Ok(Some(deleted)) => deleted,
+                Ok(None) => return Err(EngineError::UnknownTask(id)),
+                Err(e) => {
+                    // It may be a tombstone already, with data left that a
+                    // repeat removes: its run stops now all the same.
+                    if engine.deleted(&id).await {
+                        engine.stop_run(&id);
+                    }
+                    return Err(e.into());
+                }
+            };
+            if deleted.deleted_now {
+                engine.stop_run(&id);
+                engine.remove_uploads(deleted.uploads.iter().map(|p| p.as_path()));
+                tracing::info!(task = %id, cache_entries = deleted.cache_entries, "task deleted");
+            }
+            Ok(())
+        });
+        self.within(joined(deleted)).await?;
+        self.get_task(task_id)
+            .await?
+            .ok_or_else(|| EngineError::UnknownTask(task_id.to_string()))
     }
 
     /// Reject new work while process memory is over the configured soft cap.

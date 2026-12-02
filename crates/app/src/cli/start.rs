@@ -881,6 +881,7 @@ async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::Stat
             completed: c.tasks.completed,
             failed: c.tasks.failed,
             cancelled: c.tasks.cancelled,
+            deleted: c.tasks.deleted,
         }),
         webhook: config
             .webhook

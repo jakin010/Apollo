@@ -4,7 +4,8 @@
 //!
 //! * [`Client`] — call the `Inference` service: [`Client::classify`],
 //!   [`Client::classify_stream`], [`Client::get_task`], [`Client::watch_task`],
-//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::list_models`];
+//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`],
+//!   [`Client::list_models`];
 //!   and, as a subject in the server's `[auth].blocklist_subjects`, the
 //!   `Blocklist` service: [`Client::create_blocklist`],
 //!   [`Client::add_blocked_hashes`], [`Client::remove_blocked_hashes`],

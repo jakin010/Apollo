@@ -18,11 +18,12 @@ pub(crate) fn item_terminal(state: ItemState) -> bool {
     )
 }
 
-/// Whether a task has reached a terminal (final) state.
+/// Whether a task has reached a terminal (final) state. A deleted task (a
+/// tombstone) is terminal too: nothing about it changes any more.
 pub(crate) fn task_terminal(state: TaskState) -> bool {
     matches!(
         state,
-        TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+        TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Deleted
     )
 }
 

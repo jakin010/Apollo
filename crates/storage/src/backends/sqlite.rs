@@ -22,8 +22,8 @@ use crate::error::StorageError;
 use crate::now;
 use crate::resume::PendingWebhook;
 use crate::{
-    ClaimMode, Claimable, Delivery, Fence, Held, Lease, ListVersion, Renewal, SharedKey, Storage,
-    TaskCursor, TaskPage, TaskQuery,
+    ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
+    SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
 };
 
 type Result<T> = std::result::Result<T, StorageError>;
@@ -257,13 +257,16 @@ impl SqliteStorage {
     }
 
     /// Shared reconstruction used by `get_task` and `load_incomplete_tasks`.
+    /// One read transaction, so it is the task as it was at one moment: never
+    /// half of one deleted meanwhile.
     async fn load_task(&self, id: &str) -> Result<Option<Task>> {
+        let mut tx = self.pool.begin().await?;
         let Some(trow) = sqlx::query(
             "SELECT state, owner, metadata_json, request_id, created_at, updated_at, finished_at
              FROM tasks WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         else {
             return Ok(None);
@@ -282,7 +285,7 @@ impl SqliteStorage {
              FROM items WHERE task_id = ? ORDER BY idx",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         let mut items = Vec::with_capacity(irows.len());
@@ -313,7 +316,7 @@ impl SqliteStorage {
             )
             .bind(id)
             .bind(idx)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
             for mr in mrows {
                 let label: String = mr.try_get("label")?;
@@ -352,6 +355,7 @@ impl SqliteStorage {
             });
         }
 
+        tx.commit().await?;
         Ok(Some(Task {
             id: id.to_string(),
             state,
@@ -496,6 +500,9 @@ impl Storage for SqliteStorage {
             "CREATE INDEX IF NOT EXISTS idx_tasks_request ON tasks(request_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
             "CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)",
+            // URL hints by the content they point at (removed with a deleted
+            // task's content).
+            "CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash)",
         ] {
             sqlx::query(stmt).execute(&mut *tx).await?;
         }
@@ -647,7 +654,11 @@ impl Storage for SqliteStorage {
             sql.push_str(" AND owner IS ?");
             binds.push(Bind::Text(owner.clone()));
         }
-        if !query.states.is_empty() {
+        if query.states.is_empty() {
+            // Tombstones only when asked for by name.
+            sql.push_str(" AND state != ?");
+            binds.push(Bind::Text(Some(TaskState::Deleted.as_str().into())));
+        } else {
             let marks = vec!["?"; query.states.len()].join(", ");
             sql.push_str(&format!(" AND state IN ({marks})"));
             binds.extend(
@@ -690,17 +701,21 @@ impl Storage for SqliteStorage {
         let rows = q.fetch_all(&self.pool).await?;
         let more = rows.len() > limit;
         let mut page = TaskPage::default();
+        let mut last = None;
         for r in rows.into_iter().take(limit) {
             let id: String = r.try_get("id")?;
-            if let Some(task) = self.load_task(&id).await? {
+            if let Some(task) = self.load_task(&id).await?
+                && query.lists(task.state)
+            {
                 page.tasks.push(task);
             }
-        }
-        if more && let Some(last) = page.tasks.last() {
-            page.next = Some(TaskCursor {
-                created_at: last.created_at,
-                id: last.id.clone(),
+            last = Some(TaskCursor {
+                created_at: r.try_get("created_at")?,
+                id,
             });
+        }
+        if more {
+            page.next = last;
         }
         Ok(page)
     }
@@ -853,19 +868,92 @@ impl Storage for SqliteStorage {
         Ok(true)
     }
 
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
+        // `BEGIN IMMEDIATE`: the write lock from the start, so nothing
+        // changes the task between the reads and the writes.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(state) = state else {
+            return Ok(None);
+        };
+        if state == TaskState::Deleted.as_str() {
+            return Ok(Some(DeletedTask::default()));
+        }
+        let items: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT input_json, content_hash FROM items WHERE task_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        // Children first: the cascades would do it, but this doesn't depend
+        // on them.
+        for stmt in [
+            "DELETE FROM frames WHERE task_id = ?",
+            "DELETE FROM model_results WHERE task_id = ?",
+            "DELETE FROM items WHERE task_id = ?",
+        ] {
+            sqlx::query(stmt).bind(id).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "UPDATE tasks SET state = ?, metadata_json = NULL, claim = NULL, claimed_by = NULL,
+                lease_until = NULL, pin = NULL, finished_at = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(TaskState::Deleted.as_str())
+        .bind(now())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let mut hashes: Vec<&str> = items.iter().filter_map(|(_, h)| h.as_deref()).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        let mut cache_entries = 0;
+        if !hashes.is_empty() {
+            let hashes = serde_json::to_string(&hashes)?;
+            for stmt in [
+                "DELETE FROM url_cache WHERE content_hash IN (SELECT value FROM json_each(?))",
+                "DELETE FROM cache WHERE content_hash IN (SELECT value FROM json_each(?))",
+            ] {
+                cache_entries += sqlx::query(stmt)
+                    .bind(&hashes)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            }
+        }
+        tx.commit().await?;
+        Ok(Some(DeletedTask {
+            deleted_now: true,
+            uploads: items
+                .iter()
+                .filter_map(|(input, _)| crate::upload_path(input))
+                .collect(),
+            cache_entries,
+        }))
+    }
+
     async fn append_samples(
         &self,
         task_id: &str,
         item: usize,
         label: &str,
         samples: &[Sample],
-    ) -> Result<()> {
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        if samples.is_empty() {
+            return Ok(false);
+        }
         let mut tx = self.pool.begin().await?;
         for sample in samples {
             let class_json = serde_json::to_string(&sample.classification)?;
-            sqlx::query(
+            // INSERT … SELECT … WHERE, so a fenced-out write inserts nothing
+            // (and a deleted task's frames are not written again).
+            let res = sqlx::query(
                 "INSERT INTO frames (task_id, item_idx, label, frame_index, timestamp, class_json)
-                 VALUES (?, ?, ?, ?, ?, ?)
+                 SELECT ?, ?, ?, ?, ?, ?
+                 WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
                  ON CONFLICT(task_id, item_idx, label, frame_index) DO UPDATE SET
                     timestamp = excluded.timestamp,
                     class_json = excluded.class_json",
@@ -876,11 +964,17 @@ impl Storage for SqliteStorage {
             .bind(sample.index as i64)
             .bind(sample.start)
             .bind(class_json)
+            .bind(fence.token())
+            .bind(task_id)
+            .bind(fence.token())
             .execute(&mut *tx)
             .await?;
+            if res.rows_affected() == 0 {
+                return Ok(false); // dropping `tx` rolls it back
+            }
         }
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn load_samples(&self, task_id: &str, item: usize, label: &str) -> Result<Vec<Sample>> {
@@ -912,11 +1006,14 @@ impl Storage for SqliteStorage {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<()> {
-        // Upsert so a scan that hasn't recorded a result row yet still works.
-        sqlx::query(
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        // Upsert so a scan that hasn't recorded a result row yet still works;
+        // INSERT … SELECT … WHERE, so a fenced-out write inserts nothing.
+        let res = sqlx::query(
             "INSERT INTO model_results (task_id, item_idx, label, state, steps_completed)
-             VALUES (?, ?, ?, 'processing', ?)
+             SELECT ?, ?, ?, 'processing', ?
+             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
              ON CONFLICT(task_id, item_idx, label) DO UPDATE SET
                 steps_completed = excluded.steps_completed",
         )
@@ -924,9 +1021,12 @@ impl Storage for SqliteStorage {
         .bind(item as i64)
         .bind(label)
         .bind(steps as i64)
+        .bind(fence.token())
+        .bind(task_id)
+        .bind(fence.token())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn steps_completed(&self, task_id: &str, item: usize, label: &str) -> Result<u32> {
@@ -1332,7 +1432,7 @@ impl Storage for SqliteStorage {
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
         let res =
-            sqlx::query("DELETE FROM tasks WHERE state IN ('completed', 'failed', 'cancelled') AND updated_at < ?")
+            sqlx::query("DELETE FROM tasks WHERE state IN ('completed', 'failed', 'cancelled', 'deleted') AND updated_at < ?")
                 .bind(cutoff_unix_secs)
                 .execute(&self.pool)
                 .await?;
@@ -1367,15 +1467,18 @@ impl Storage for SqliteStorage {
 
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &ModelOutput,
-    ) -> Result<()> {
+        fence: Fence<'_>,
+    ) -> Result<bool> {
         let json = serde_json::to_string(output)?;
-        sqlx::query(
+        let res = sqlx::query(
             "INSERT INTO cache (content_hash, model, revision, output_json, created_at)
-             VALUES (?, ?, ?, ?, ?)
+             SELECT ?, ?, ?, ?, ?
+             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
              ON CONFLICT(content_hash, model, revision) DO UPDATE SET
                 output_json = excluded.output_json, created_at = excluded.created_at",
         )
@@ -1384,9 +1487,12 @@ impl Storage for SqliteStorage {
         .bind(revision)
         .bind(json)
         .bind(now())
+        .bind(fence.token())
+        .bind(task_id)
+        .bind(fence.token())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn url_cache_lookup(
@@ -1411,14 +1517,17 @@ impl Storage for SqliteStorage {
 
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<()> {
-        sqlx::query(
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let res = sqlx::query(
             "INSERT INTO url_cache (url_hash, model, revision, content_hash, created_at)
-             VALUES (?, ?, ?, ?, ?)
+             SELECT ?, ?, ?, ?, ?
+             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
              ON CONFLICT(url_hash, model, revision) DO UPDATE SET
                 content_hash = excluded.content_hash, created_at = excluded.created_at",
         )
@@ -1427,9 +1536,12 @@ impl Storage for SqliteStorage {
         .bind(revision)
         .bind(content_hash)
         .bind(now())
+        .bind(fence.token())
+        .bind(task_id)
+        .bind(fence.token())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
@@ -1896,7 +2008,7 @@ mod tests {
 
         // Frame checkpoint + steps marker.
         store
-            .set_steps_completed("task-1", 0, "nsfw", 1)
+            .set_steps_completed("task-1", 0, "nsfw", 1, Fence::Unchecked)
             .await
             .unwrap();
         store
@@ -1909,6 +2021,7 @@ mod tests {
                     1.5,
                     Classification::new(vec![Prediction::new(0, "normal", 0.8)]),
                 )],
+                Fence::Unchecked,
             )
             .await
             .unwrap();
@@ -2220,8 +2333,14 @@ mod tests {
         let store = SqliteStorage::connect(&cfg).await.unwrap();
         store.migrate().await.unwrap();
         let out = ModelOutput::Classification(Classification::default());
-        store.cache_store("h", "m", "main", &out).await.unwrap();
-        store.url_cache_store("u", "m", "main", "h").await.unwrap();
+        store
+            .cache_store("t", "h", "m", "main", &out, Fence::Unchecked)
+            .await
+            .unwrap();
+        store
+            .url_cache_store("t", "u", "m", "main", "h", Fence::Unchecked)
+            .await
+            .unwrap();
 
         // Nothing is older than an hour ago.
         assert_eq!(store.purge_cache_before(now() - 3600).await.unwrap(), 0);

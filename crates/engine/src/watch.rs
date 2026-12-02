@@ -14,8 +14,8 @@ use tokio::sync::broadcast;
 
 use apollo_domain::{ItemState, ModelOutput, ModelResult, Sample, Task, TaskError, TaskState};
 use apollo_storage::{
-    ClaimMode, Claimable, Fence, Held, Lease, PendingWebhook, Renewal, Storage, StorageError,
-    TaskCursor, TaskPage, TaskQuery,
+    ClaimMode, Claimable, DeletedTask, Fence, Held, Lease, PendingWebhook, Renewal, Storage,
+    StorageError, TaskCursor, TaskPage, TaskQuery,
 };
 
 use crate::aggregate;
@@ -161,9 +161,10 @@ impl Storage for Notifying {
         item: usize,
         label: &str,
         samples: &[Sample],
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .append_samples(task_id, item, label, samples)
+            .append_samples(task_id, item, label, samples, fence)
             .await
     }
 
@@ -182,9 +183,10 @@ impl Storage for Notifying {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .set_steps_completed(task_id, item, label, steps)
+            .set_steps_completed(task_id, item, label, steps, fence)
             .await
     }
 
@@ -445,6 +447,17 @@ impl Storage for Notifying {
         Ok(written)
     }
 
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
+        let deleted = self.inner.delete_task(id).await;
+        // A failed delete may have made the tombstone already.
+        match &deleted {
+            Ok(Some(d)) if d.deleted_now => self.changed(id),
+            Ok(_) => {}
+            Err(_) => self.changed(id),
+        }
+        deleted
+    }
+
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
@@ -463,13 +476,15 @@ impl Storage for Notifying {
 
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &ModelOutput,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .cache_store(content_hash, model, revision, output)
+            .cache_store(task_id, content_hash, model, revision, output, fence)
             .await
     }
 
@@ -487,13 +502,15 @@ impl Storage for Notifying {
 
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .url_cache_store(url_hash, model, revision, content_hash)
+            .url_cache_store(task_id, url_hash, model, revision, content_hash, fence)
             .await
     }
 

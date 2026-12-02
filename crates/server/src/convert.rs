@@ -234,6 +234,7 @@ fn task_state_from_proto(state: i32) -> Result<dom::TaskState, String> {
         Ok(pb::TaskState::Completed) => Ok(dom::TaskState::Completed),
         Ok(pb::TaskState::Failed) => Ok(dom::TaskState::Failed),
         Ok(pb::TaskState::Cancelled) => Ok(dom::TaskState::Cancelled),
+        Ok(pb::TaskState::Deleted) => Ok(dom::TaskState::Deleted),
         Ok(pb::TaskState::Unspecified) | Err(_) => Err(format!("unknown task state {state}")),
     }
 }
@@ -561,6 +562,7 @@ fn task_state_to_proto(s: dom::TaskState) -> pb::TaskState {
         dom::TaskState::Completed => pb::TaskState::Completed,
         dom::TaskState::Failed => pb::TaskState::Failed,
         dom::TaskState::Cancelled => pb::TaskState::Cancelled,
+        dom::TaskState::Deleted => pb::TaskState::Deleted,
     }
 }
 
@@ -1566,6 +1568,43 @@ mod tests {
             (pb::ErrorType::Fetch, "unreachable")
         );
         assert_eq!(pt.finished_at.unwrap().seconds, 110);
+    }
+
+    #[test]
+    fn a_tombstone_is_deleted_with_nothing_but_its_key_and_times() {
+        let mut t = dom::Task::new("gone", Vec::new(), Some("alice".into()));
+        t.state = dom::TaskState::Deleted;
+        t.request_id = Some("order-1".into());
+        t.created_at = 100;
+        t.updated_at = 120;
+        let pt = task_to_proto(t, View::Full);
+        assert_eq!(
+            pt,
+            pb::Task {
+                id: "gone".into(),
+                state: pb::TaskState::Deleted as i32,
+                request_id: "order-1".into(),
+                created_at: Some(pb::Timestamp {
+                    seconds: 100,
+                    nanos: 0
+                }),
+                updated_at: Some(pb::Timestamp {
+                    seconds: 120,
+                    nanos: 0
+                }),
+                ..Default::default()
+            }
+        );
+        // ListTasks takes DELETED as a filter.
+        let query = task_query(
+            pb::ListTasksRequest {
+                states: vec![pb::TaskState::Deleted as i32],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(query.states, [dom::TaskState::Deleted]);
     }
 
     #[test]

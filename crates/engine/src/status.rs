@@ -82,6 +82,9 @@ pub struct TaskCounts {
     pub completed: u64,
     pub failed: u64,
     pub cancelled: u64,
+    /// Tombstones of tasks deleted with `DeleteTask`, until retention
+    /// removes them.
+    pub deleted: u64,
 }
 
 impl Engine {
@@ -115,6 +118,7 @@ impl Engine {
                     TaskState::Completed => tasks.completed = n,
                     TaskState::Failed => tasks.failed = n,
                     TaskState::Cancelled => tasks.cancelled = n,
+                    TaskState::Deleted => tasks.deleted = n,
                 }
             }
             let webhooks_pending = match live.webhook {
