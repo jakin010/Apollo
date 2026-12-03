@@ -3,10 +3,9 @@ use std::time::Duration;
 use apollo_domain::{BlockedHash, BlocklistChange, BlocklistWrite, ListHeader};
 
 use super::SurrealStorage;
-use super::conflict::{jitter_ms, transaction_error};
+use super::conflict::{jitter_ms, retry_contended, transaction_error};
 use super::dto::{AppliedRow, ChangeRow, EntryInsert, EntryRow, ListHeaderRow, RemovedRow};
 use crate::error::{Result, StorageError};
-use crate::ext::SurrealErrorExt;
 use crate::{ChangeCursor, ListVersion, PageCursor};
 
 /// Apply a blocklist write (`$adds`, `$removes`) to `$list` as `$actor`, in
@@ -159,33 +158,22 @@ impl SurrealStorage {
         // happens again, and goes back as it is. (A write whose answer was
         // lost may have landed; the trait docs say what running it again
         // reports.)
-        let mut tries = 0u64;
-        let applied = loop {
-            let attempt = async {
-                let mut resp = self
-                    .db
-                    .query(BLOCKLIST_APPLY)
-                    .bind(("list", list.to_string()))
-                    .bind(("adds", adds.clone()))
-                    .bind(("removes", removes.clone()))
-                    .bind(("actor", actor.to_string()))
-                    .await?;
-                if let Some(e) = transaction_error(resp.take_errors()) {
-                    return Err(e);
-                }
-                let last = resp.num_statements().saturating_sub(2);
-                resp.take::<Option<AppliedRow>>(last)
-            };
-            match attempt.await {
-                Ok(row) => break row,
-                Err(e) if e.is_conflict() && tries < 8 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
-                }
-                Err(e) if e.is_conflict() => return Err(StorageError::Contended(e.to_string())),
-                Err(e) => return Err(e.into()),
+        let applied = retry_contended(|| async {
+            let mut resp = self
+                .db
+                .query(BLOCKLIST_APPLY)
+                .bind(("list", list.to_string()))
+                .bind(("adds", adds.clone()))
+                .bind(("removes", removes.clone()))
+                .bind(("actor", actor.to_string()))
+                .await?;
+            if let Some(e) = transaction_error(resp.take_errors()) {
+                return Err(e);
             }
-        };
+            let last = resp.num_statements().saturating_sub(2);
+            resp.take::<Option<AppliedRow>>(last)
+        })
+        .await?;
         match applied {
             Some(r) if r.found => Ok(ListVersion {
                 version: r.version as u64,
@@ -206,32 +194,21 @@ impl SurrealStorage {
             return Err(StorageError::Invalid("the reference is empty".into()));
         }
         // Retried on a write conflict, as `blocklist_apply` is.
-        let mut tries = 0u64;
-        let removed = loop {
-            let attempt = async {
-                let mut resp = self
-                    .db
-                    .query(BLOCKLIST_REMOVE_REFERENCE)
-                    .bind(("list", list.to_string()))
-                    .bind(("reference", reference.to_string()))
-                    .bind(("actor", actor.to_string()))
-                    .await?;
-                if let Some(e) = transaction_error(resp.take_errors()) {
-                    return Err(e);
-                }
-                let last = resp.num_statements().saturating_sub(2);
-                resp.take::<Option<RemovedRow>>(last)
-            };
-            match attempt.await {
-                Ok(row) => break row,
-                Err(e) if e.is_conflict() && tries < 8 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
-                }
-                Err(e) if e.is_conflict() => return Err(StorageError::Contended(e.to_string())),
-                Err(e) => return Err(e.into()),
+        let removed = retry_contended(|| async {
+            let mut resp = self
+                .db
+                .query(BLOCKLIST_REMOVE_REFERENCE)
+                .bind(("list", list.to_string()))
+                .bind(("reference", reference.to_string()))
+                .bind(("actor", actor.to_string()))
+                .await?;
+            if let Some(e) = transaction_error(resp.take_errors()) {
+                return Err(e);
             }
-        };
+            let last = resp.num_statements().saturating_sub(2);
+            resp.take::<Option<RemovedRow>>(last)
+        })
+        .await?;
         match removed {
             Some(r) if r.found => {
                 let mut hashes = r.hashes;
