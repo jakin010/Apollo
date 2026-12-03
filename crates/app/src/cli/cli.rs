@@ -55,10 +55,10 @@ impl Cli {
             Command::Config(cmd) => config::run(cmd),
             Command::Calibrate(args) => calibrate::run(args),
             Command::Hash(args) => hash::run(&args),
-            Command::Keygen(args) => keys::run_keygen(args),
-            Command::Token(args) => keys::run_token(&args),
-            Command::Revoke(args) => keys::run_revoke(args),
-            Command::PublishKey(args) => keys::run_publish_key(&args),
+            Command::Keygen(args) => args.run(),
+            Command::Token(args) => args.run(),
+            Command::Revoke(args) => args.run(),
+            Command::PublishKey(args) => args.run(),
         }
     }
 }
