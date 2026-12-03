@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::name::{Name, ParseNameError};
+use super::{Name, ParseNameError};
 
 /// The id of an instance on a shared database: 1 to 64 letters, digits, `.`, `_` or
 /// `-`.

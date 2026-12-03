@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::Url;
-use crate::modality::Modality;
+use crate::model::Modality;
 
 /// A submitted input, tagged by modality. URL-bearing inputs carry a [`Url`]
 /// (with optional fallback); `Text` is inline and has neither.

@@ -2,6 +2,7 @@
 //! flagged `Segment`s, and per-sample `Sample`s with times), and `TextOutput`
 //! (text a model read, with where it appears in a video).
 
+mod aggregation;
 mod classification;
 mod label;
 mod list_match;
@@ -16,6 +17,7 @@ mod text_output;
 #[cfg(test)]
 mod tests;
 
+pub use aggregation::Aggregation;
 pub use classification::Classification;
 pub use label::Label;
 pub use list_match::ListMatch;
