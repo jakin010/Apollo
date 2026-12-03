@@ -3,80 +3,12 @@
 use std::path::PathBuf;
 
 use apollo_config::TriggerConfig;
-use apollo_domain::{Architecture, Label, MediaKind, ModelInput, OutputKind};
+use apollo_domain::{MediaKind, ModelInput};
 use apollo_inference::{ModelConfigExt, PipelineConfigExt};
 
 use crate::Engine;
+use crate::dto::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
 use crate::error::EngineError;
-
-/// Everything a client can run.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Catalog {
-    /// By name.
-    pub models: Vec<ModelInfo>,
-    /// By name.
-    pub pipelines: Vec<PipelineInfo>,
-}
-
-/// One configured model.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelInfo {
-    pub name: String,
-    pub architecture: Architecture,
-    pub repo: String,
-    /// Input kinds it accepts: images (and video, with a video strategy), or
-    /// text.
-    pub accepts: Vec<MediaKind>,
-    /// What it gives: scores for its labels, or the text it read.
-    pub output: OutputKind,
-    pub enabled: bool,
-    /// Weights currently in memory.
-    pub loaded: bool,
-    /// Empty when they cannot be read without downloading the model.
-    pub labels: Vec<Label>,
-    /// What counts as a trigger (`[models.<l>.trigger]`).
-    pub trigger: Option<Trigger>,
-    pub video_strategy: Option<String>,
-    /// Its config revision (see [`ModelConfigExt::config_revision`]): what
-    /// its new results record. `None` when it is disabled, or its files
-    /// can't be read.
-    pub config_revision: Option<String>,
-}
-
-/// One configured pipeline, its steps in run order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PipelineInfo {
-    pub name: String,
-    pub steps: Vec<PipelineStepInfo>,
-    /// The revision of its definition (see
-    /// [`PipelineConfigExt::revision`]): what a task that runs it
-    /// now records.
-    pub revision: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PipelineStepInfo {
-    pub models: Vec<String>,
-    /// The earlier model whose text the step classifies, instead of the
-    /// item's input.
-    pub input: Option<String>,
-    /// The step's gate.
-    pub stop_if: Option<Gate>,
-}
-
-/// Any of `labels` scoring at or above `threshold`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Trigger {
-    pub labels: Vec<u32>,
-    pub threshold: f32,
-}
-
-/// A pipeline step's gate: `model`'s output reaching `trigger`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Gate {
-    pub model: String,
-    pub trigger: Trigger,
-}
 
 impl Engine {
     /// The configured models (with their labels, read without loading or

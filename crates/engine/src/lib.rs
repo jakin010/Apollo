@@ -12,6 +12,7 @@
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
 //! - `catalog`   — the configured models and pipelines (`ListModels`)
 //! - `live`      — the reloadable part of the engine, and config reload
+//! - `dto`       — data types: submissions, status, catalog, load, events
 //! - `lifecycle` — starting, serving, draining and stopping
 //! - `load`      — the load figure and database contact load balancers read
 //! - `metrics`   — Prometheus counters, histograms and the text format
@@ -22,7 +23,7 @@
 //! [`live::Live`] snapshot that a reload swaps out; each task runs on the
 //! snapshot it started with.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -36,6 +37,7 @@ use tokio::sync::broadcast;
 
 mod blocklist;
 mod catalog;
+mod dto;
 mod error;
 mod ext;
 mod gate;
@@ -63,58 +65,22 @@ pub mod testing;
 mod tests;
 
 pub use apollo_storage::{DeletedTask, ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
-pub use blocklist::{BLOCKLIST_WRITE_MAX, BlocklistStatus, TaskHashes, task_hashes};
-pub use catalog::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
+pub use blocklist::{BLOCKLIST_WRITE_MAX, task_hashes};
+pub use dto::{
+    BlocklistStatus, Catalog, Database, EngineStatus, EventKind, Gate, ModelInfo, ModelLoad,
+    ModelStatus, PipelineInfo, PipelineStepInfo, Preload, RegistryChanges, ReloadReport, Run,
+    StoredCounts, Submission, Submitted, TaskCounts, TaskEvent, TaskHashes, Trigger,
+};
 pub use error::{EngineError, Overload};
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle, Phase, Step};
-pub use live::ReloadReport;
-pub use load::{DEGRADED, Database, LoadSnapshot, ModelLoad, Preload};
-pub use registry::RegistryChanges;
-pub use status::{EngineStatus, ModelStatus, StoredCounts, TaskCounts};
+pub use load::{DEGRADED, LoadSnapshot};
 pub use watch::TaskWatch;
-pub use webhook::{EventKind, TaskEvent, WebhookError, WebhookSink};
+pub use webhook::{WebhookError, WebhookSink};
 
 use crate::ext::{ConfigExt, TaskExt};
 use crate::gate::PriorityGate;
 use live::Live;
 use registry::{Registry, WorkerEnv};
-
-/// What to run on an input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Run {
-    /// These models, concurrently.
-    Models(Vec<String>),
-    /// A named `[pipelines.<name>]`: its steps in order, each step's models
-    /// concurrently, gated by `stop_if`.
-    Pipeline(String),
-}
-
-/// One input, what to run on it, and the client's task fields.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Submission {
-    pub input: Input,
-    pub run: Run,
-    /// Echoed back on the task and in webhooks.
-    pub metadata: BTreeMap<String, String>,
-    /// Idempotency key: the same owner submitting it again gets the existing
-    /// task back. A repeat whose task was deleted is refused
-    /// ([`EngineError::Precondition`]) until retention removes the tombstone.
-    pub request_id: Option<String>,
-    /// BLAKE3 of an [`Input::Bytes`] upload (lowercase hex), when the caller
-    /// already hashed it while staging. Stored on the item with the task, and
-    /// the worker then does not hash the upload again. Ignored for other
-    /// inputs, whose content is only known once fetched.
-    pub content_hash: Option<String>,
-}
-
-/// The task a submission resulted in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Submitted {
-    pub id: String,
-    /// The submission's `request_id` matched an earlier task, which is
-    /// returned instead of creating one (the submission's input is unused).
-    pub existing: bool,
-}
 
 /// The orchestration engine. Clone freely — all clones share one core.
 #[derive(Clone)]

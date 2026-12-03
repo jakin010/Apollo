@@ -16,8 +16,9 @@ use std::time::{Duration, SystemTime};
 use apollo_config::Config;
 use apollo_media::FetchLimits;
 
+use crate::dto::ReloadReport;
 use crate::ext::ConfigExt;
-use crate::registry::{Registry, RegistryChanges, WorkerEnv};
+use crate::registry::{Registry, WorkerEnv};
 use crate::{Engine, EngineError, WebhookSink};
 
 /// One config and everything derived from it.
@@ -77,17 +78,6 @@ impl Live {
 /// A timeout setting in seconds; `0` = no limit.
 fn timeout(secs: u32) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs.into()))
-}
-
-/// What a reload did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReloadReport {
-    /// The new config's generation (the startup config is 1).
-    pub generation: u64,
-    pub models: RegistryChanges,
-    /// Settings that changed but only take effect after a restart (they keep
-    /// their running values until then), e.g. `app.port`.
-    pub restart_required: Vec<String>,
 }
 
 impl Engine {

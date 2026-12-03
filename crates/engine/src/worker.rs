@@ -30,6 +30,7 @@ use tokio::sync::oneshot;
 use apollo_domain::{Classification, DecodedImage, SystemTimeExt};
 use apollo_inference::LoadedModel;
 
+use crate::dto::WorkerSnapshot;
 use crate::error::EngineError;
 use crate::metrics::ModelMetrics;
 
@@ -100,18 +101,6 @@ struct WorkerStats {
     classified: AtomicU64,
     /// Unix milliseconds of the last classification (0 = never).
     last_used_ms: AtomicU64,
-}
-
-/// A point-in-time view of one worker.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WorkerSnapshot {
-    pub(crate) loaded: bool,
-    pub(crate) input_size: Option<u32>,
-    pub(crate) loads: u64,
-    pub(crate) classified: u64,
-    pub(crate) last_used: Option<SystemTime>,
-    /// Classification / load requests waiting for the worker.
-    pub(crate) queued_jobs: usize,
 }
 
 impl ModelHandle {

@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use apollo_domain::{Task, TaskState};
 use apollo_storage::{ClaimMode, Delivery, PendingWebhook};
 
+use crate::dto::{EventKind, TaskEvent};
 use crate::live::Live;
 use crate::{Engine, Inner};
 
@@ -28,24 +29,6 @@ impl From<String> for WebhookError {
     fn from(s: String) -> Self {
         WebhookError(s)
     }
-}
-
-/// What a [`TaskEvent`] reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventKind {
-    /// The task moved on but has not finished.
-    Progress,
-    /// The task is completed, failed or cancelled.
-    Finished,
-}
-
-/// One webhook notification: the task as it is now.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TaskEvent {
-    pub kind: EventKind,
-    pub task: Task,
-    /// Delivery attempt for this event, from 1 (counted again after a restart).
-    pub attempt: u32,
 }
 
 /// Receives task events. Finished events are at-least-once (a failed delivery

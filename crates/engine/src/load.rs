@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::dto::{Database, ModelLoad, Preload};
 use crate::{Engine, Lifecycle, memory};
 
 /// How often the load is sampled.
@@ -99,75 +100,6 @@ impl LoadSnapshot {
             1
         } else {
             weight(self.utilization)
-        }
-    }
-}
-
-/// Whether this instance is in touch with its database.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Database {
-    /// Not shared (SQLite), or not open yet.
-    #[default]
-    NotShared,
-    /// In touch; it last answered at `last_contact`.
-    Ok { last_contact: std::time::Instant },
-    /// Out of touch since about `last_contact`, its last answer.
-    Stale { last_contact: std::time::Instant },
-}
-
-impl Database {
-    /// `ok`, `stale` or `n/a`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Database::NotShared => "n/a",
-            Database::Ok { .. } => "ok",
-            Database::Stale { .. } => "stale",
-        }
-    }
-
-    pub fn is_stale(self) -> bool {
-        matches!(self, Database::Stale { .. })
-    }
-
-    /// When a shared database last answered.
-    pub fn last_contact(self) -> Option<std::time::Instant> {
-        match self {
-            Database::NotShared => None,
-            Database::Ok { last_contact } | Database::Stale { last_contact } => Some(last_contact),
-        }
-    }
-}
-
-/// One model, as the verbose readiness answer shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelLoad {
-    pub label: String,
-    /// `keep_in_memory`: loaded at startup, and readiness waits for it.
-    pub pinned: bool,
-    pub preload: Preload,
-    /// Inputs in flight that run it, and its `max_pending` (0 = none).
-    pub admitted: usize,
-    pub max_pending: usize,
-}
-
-/// Where a model's load at startup stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preload {
-    /// Not pinned: it loads on first use.
-    Lazy,
-    Loading,
-    Loaded,
-    /// The first load failed; a later use tries again.
-    Failed,
-}
-
-impl Preload {
-    pub fn name(self) -> &'static str {
-        match self {
-            Preload::Lazy => "lazy",
-            Preload::Loading => "loading",
-            Preload::Loaded => "loaded",
-            Preload::Failed => "failed",
         }
     }
 }

@@ -53,6 +53,7 @@ use apollo_domain::{
 use apollo_inference::{PdqHash, PdqHashIndex, PdqListEntry};
 use apollo_storage::{ListVersion, Storage, StorageError};
 
+use crate::dto::{BlocklistStatus, TaskHashes};
 use crate::error::EngineError;
 use crate::ext::{ConfigExt, ModelConfigExt, PdqHashIndexExt};
 use crate::{Engine, joined};
@@ -63,22 +64,6 @@ const SYNC_PAGE: usize = 5_000;
 /// Most hashes one blocklist write from a client adds or removes by hash
 /// (`AddHashes`, `RemoveHashes`, `AddTaskHashes`).
 pub const BLOCKLIST_WRITE_MAX: usize = 5_000;
-
-/// Which of a finished task's PDQ hashes [`Engine::blocklist_add_task`]
-/// adds; the default selects all of them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TaskHashes {
-    /// Only the hashes of this model's results (by label); `None` for every
-    /// result's.
-    pub model: Option<String>,
-    /// Only these of the selected hashes, in this order (either case, each
-    /// once); empty for all of them.
-    pub hashes: Vec<String>,
-    /// Only a video's frame hashes taken from `.0` to `.1` seconds into it
-    /// (both included), leaving out an image's hash; `None` for no time
-    /// filter.
-    pub between: Option<(f64, f64)>,
-}
 
 /// The PDQ hashes of `task`'s results that `pick` selects, normalized
 /// (lowercase), each once, in the order the task has them (items in order,
@@ -273,20 +258,6 @@ impl ListHandle {
 pub(crate) struct RunList {
     model: Arc<ModelConfig>,
     copy: Arc<PdqHashIndex>,
-}
-
-/// One list's state, for `apollo status` and the metrics.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlocklistStatus {
-    pub list: String,
-    /// The version of this instance's copy; `None` until it loads.
-    pub version: Option<u64>,
-    /// Entries in the copy.
-    pub entries: usize,
-    /// The list's version in the database, when status could read it.
-    pub stored_version: Option<u64>,
-    /// Syncs that failed since start.
-    pub sync_failures: u64,
 }
 
 /// The error for a list that isn't in the database.

@@ -1,91 +1,15 @@
 //! A point-in-time view of the engine, for `apollo status`.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use apollo_domain::TaskState;
 
+use crate::dto::{EngineStatus, ModelStatus, StoredCounts, TaskCounts};
 use crate::{Engine, EngineError, memory};
 
 /// The longest status and metrics wait for the database: `[database].timeout`
 /// up to this, and this when it is 0 (no limit).
 const DATABASE_LIMIT: Duration = Duration::from_secs(5);
-
-/// Live engine state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EngineStatus {
-    /// Compute backend the model workers use (`cuda`, `metal`, `cpu`).
-    pub device: String,
-    /// Items accepted and not yet finished (queued, fetching, or running).
-    pub items_in_flight: usize,
-    /// Backpressure limit on `items_in_flight` (`0` = unlimited).
-    pub max_pending: usize,
-    /// Concurrency slots (`[app].max_concurrent`).
-    pub slots_total: usize,
-    /// Slots held by items being processed.
-    pub slots_busy: usize,
-    /// Items waiting for a slot.
-    pub slots_waiting: usize,
-    /// Memory the process is using (`phys_footprint` on macOS, which includes
-    /// Metal buffers; resident set size elsewhere), when the platform reports it.
-    pub memory_bytes: Option<u64>,
-    /// Soft memory cap (`[app].max_memory`), when set.
-    pub max_memory_bytes: Option<u64>,
-    pub models: Vec<ModelStatus>,
-    /// The blocklists in the database the models match against.
-    pub blocklists: Vec<crate::BlocklistStatus>,
-    /// What was read from the database; `None` when it failed or did not
-    /// answer in time.
-    pub stored: Option<StoredCounts>,
-}
-
-/// The counts status reads from the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StoredCounts {
-    pub tasks: TaskCounts,
-    /// Terminal items whose webhook is not yet delivered; `None` when no
-    /// webhook is configured.
-    pub webhooks_pending: Option<usize>,
-}
-
-/// One configured model.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelStatus {
-    pub label: String,
-    pub repo: String,
-    pub architecture: String,
-    /// `false` when the model is disabled in the config (no worker).
-    pub enabled: bool,
-    /// Weights currently resident.
-    pub loaded: bool,
-    pub keep_in_memory: bool,
-    /// Max images per forward pass.
-    pub batch: usize,
-    /// Square input side, once the model has been loaded.
-    pub input_size: Option<u32>,
-    /// Requests waiting for the worker.
-    pub queued_jobs: usize,
-    /// Inputs accepted and not finished that run this model (what its
-    /// `max_pending` is checked against).
-    pub admitted: usize,
-    /// Times the weights were loaded (idle unloads make this grow).
-    pub loads: u64,
-    /// Images (and video frames) classified.
-    pub classified: u64,
-    pub last_used: Option<SystemTime>,
-}
-
-/// Tasks in storage by state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TaskCounts {
-    pub queued: u64,
-    pub processing: u64,
-    pub completed: u64,
-    pub failed: u64,
-    pub cancelled: u64,
-    /// Tombstones of tasks deleted with `DeleteTask`, until retention
-    /// removes them.
-    pub deleted: u64,
-}
 
 impl Engine {
     /// Collect the engine's current state. The database counts, and the
