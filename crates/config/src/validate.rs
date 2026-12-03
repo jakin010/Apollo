@@ -4,10 +4,12 @@
 //! (a default `[app]`-only config is valid for the `config` command); see
 //! [`Config::has_models`].
 
+use crate::config::Config;
+use crate::database::Backend;
 use crate::error::ConfigError;
-use crate::schema::{
-    Backend, Config, HashSource, ModelConfig, PipelineConfig, PipelineStep, SamplingKind,
-};
+use crate::model::{HashSource, ModelConfig};
+use crate::pipeline::{PipelineConfig, PipelineStep};
+use crate::strategy::SamplingKind;
 use apollo_domain::{
     Architecture, HashList, ListName, MAX_WAIT_SECONDS, ModelInput, NodeId, OutputKind,
     ParseHashListError,

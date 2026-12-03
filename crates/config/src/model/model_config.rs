@@ -1,0 +1,150 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::trigger_config::TriggerConfig;
+use apollo_domain::Architecture;
+
+/// `[models.<label>]` — a registered model.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    pub architecture: Architecture,
+    /// Hugging Face repo. Required for `vit` and `siglip`; `pdq` has none.
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default = "crate::defaults::revision")]
+    pub revision: String,
+    #[serde(default = "crate::defaults::enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub keep_in_memory: bool,
+    /// GPU batch size for this model's worker.
+    #[serde(default = "crate::defaults::model_max_concurrent")]
+    pub max_concurrent: u32,
+    /// Max processing seconds per (input, model); queue wait excluded.
+    #[serde(default = "crate::defaults::timeout")]
+    pub timeout: u32,
+    /// Most accepted, unfinished inputs that run this model. Past it, a
+    /// submission is refused as overloaded, like `[app].max_pending` but per
+    /// model, so a proxy or client can send it to another instance. The model
+    /// works through its inputs one batch at a time, so this is how many it
+    /// can start soon (OCR reads one image at a time). 0 (the default) is no
+    /// limit of its own.
+    #[serde(default)]
+    pub max_pending: u32,
+    /// Scheduling priority: higher is admitted from the queue ahead of
+    /// earlier-submitted lower-priority work. Defaults to 0; may be negative.
+    #[serde(default)]
+    pub priority: i32,
+    /// Opts an image-classifier into video input via the named strategy.
+    #[serde(default)]
+    pub video_strategy: Option<String>,
+    /// What counts as this model firing (labels + threshold): reported with
+    /// each of its results (`triggered`), and, in a video scan, what stops the
+    /// scan early (with the strategy's `early_exit`), what `confirm` and
+    /// `refine` act on, and what marks the scan's segments. For a text model
+    /// classifying text read from a video (a pipeline step's `input`), the
+    /// labels that mark the segments. Not for a model that reads text.
+    #[serde(default)]
+    pub trigger: Option<TriggerConfig>,
+    /// Candidate labels for open-vocabulary architectures (siglip). Each is
+    /// embedded via the text tower and scored against the image; ignored by
+    /// fixed-head architectures (vit) that get their labels from the weights.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Optional prompt template wrapping each label before encoding, e.g.
+    /// `"a photo of a {}"` (a `{}` placeholder is substituted; otherwise the
+    /// template is prefixed). The bare label is what's returned in results.
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    /// Keep labels scoring at or above this (siglip sigmoid probability). For a
+    /// video frame scan, set this low so true peaks survive into the temporal
+    /// pool. Defaults to 0.5 when unset.
+    #[serde(default)]
+    pub score_threshold: Option<f32>,
+    /// Cap on the number of labels returned (highest-scoring first). `None`
+    /// returns every label above the threshold.
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    /// Path to a taxonomy file (TOML) defining grouped, prompt-backed categories
+    /// for a siglip model. Relative paths resolve from the config file's
+    /// directory. Mutually exclusive with `labels`.
+    #[serde(default)]
+    pub taxonomy_file: Option<String>,
+    /// `pdq`: the block list, one `<hash> <category id>` per line (`#`
+    /// comments allowed). Relative paths resolve from the config file's
+    /// directory. Re-read when the model reloads.
+    #[serde(default)]
+    pub hash_list: Option<String>,
+    /// `pdq`: category names by id, e.g. `categories = { 1 = "csam" }`. The
+    /// ids are what the list's entries carry and predictions report.
+    #[serde(default)]
+    pub categories: BTreeMap<String, String>,
+    /// `pdq`: the most bits (of 256) an image's hash may differ from a listed
+    /// one and still match. Defaults to 31.
+    #[serde(default)]
+    pub max_distance: Option<u32>,
+    /// `pdq`: images whose hash quality (0–100) is below this never match;
+    /// flat or nearly blank images hash unreliably. Defaults to 50.
+    #[serde(default)]
+    pub min_quality: Option<u32>,
+    /// `pdq`: also match rotated (90°, 180°, 270°) and mirrored copies, by
+    /// comparing all 8 of an image's dihedral hashes. Defaults to true; it
+    /// also makes matching independent of EXIF orientation.
+    #[serde(default)]
+    pub match_rotations: Option<bool>,
+    /// `pdq`: where the list comes from: `file` (the `hash_list`, the
+    /// default) or `database` (the list named `list`, which every instance
+    /// sharing the database matches against, and which changes while they
+    /// run).
+    #[serde(default)]
+    pub hash_source: Option<HashSource>,
+    /// `pdq`: the name of the list in the database, with `hash_source =
+    /// "database"`. Models naming one list share it, and must have the same
+    /// `categories`.
+    #[serde(default)]
+    pub list: Option<String>,
+    /// `pdq`: also return each image's hash (and each distinct hash of a
+    /// video's frames) with the results, so a client can add it to a list
+    /// later. Defaults to false.
+    #[serde(default)]
+    pub emit_hashes: Option<bool>,
+    /// Text models: tokens per window. Longer text is classified in
+    /// overlapping windows, each label's score being its highest. Defaults to
+    /// 128; at most the model's own limit. Smaller windows find a short
+    /// passage in a long text better; larger ones give each window more
+    /// context.
+    ///
+    /// `paddleocr_vl`: the most tokens read from one image (or video frame);
+    /// reading stops there. Defaults to 512.
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    /// Text models: score each label independently (sigmoid) instead of as
+    /// one choice among all labels (softmax). Defaults to what the model's
+    /// `config.json` says (`problem_type = "multi_label_classification"`).
+    #[serde(default)]
+    pub multi_label: Option<bool>,
+    /// `paddleocr_vl`: images (and video frames) are read at up to this many
+    /// pixels, larger ones scaled down keeping their shape. Smaller is faster
+    /// but loses small text. Defaults to 602112 (1008x560 for a 16:9 frame);
+    /// unlike `[limits].max_pixels`, nothing is refused.
+    #[serde(default)]
+    pub max_pixels: Option<u64>,
+    /// `paddleocr_vl`: keep text only when the model is at least this sure
+    /// (0–1) of its first token. On images without text the model makes text
+    /// up, unsure from the start; that is dropped. Defaults to 0.2; 0 keeps
+    /// everything.
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+}
+
+/// Where a `pdq` model's list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashSource {
+    /// The `hash_list` file.
+    File,
+    /// A list kept in the database (`list`).
+    Database,
+}

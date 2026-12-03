@@ -3,7 +3,7 @@
 
 use toml_edit::DocumentMut;
 
-use crate::schema::{Backend, SamplingKind};
+use crate::{Backend, SamplingKind};
 use crate::{edit, load};
 
 #[test]

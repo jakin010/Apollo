@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::config::Config;
 use crate::error::ConfigError;
-use crate::schema::Config;
 
 /// Built-in default config path: the per-user application config directory
 /// (`~/.config/apollo/config.toml` on Linux, `~/Library/Application
@@ -125,7 +125,7 @@ impl Config {
                 // No [webhook] section: the flag alone enables delivery for this
                 // run (unsigned, default redelivery interval).
                 None => {
-                    self.webhook = Some(crate::schema::WebhookConfig {
+                    self.webhook = Some(crate::WebhookConfig {
                         enabled: true,
                         url: u.clone(),
                         secret: None,

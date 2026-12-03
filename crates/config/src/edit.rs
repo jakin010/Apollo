@@ -36,7 +36,7 @@ pub fn create_default_if_missing(path: &Path) -> Result<bool, ConfigError> {
 }
 
 fn default_app_toml() -> String {
-    let app = crate::schema::AppConfig::default();
+    let app = crate::AppConfig::default();
     let mut s = String::new();
     s.push_str("[app]\n");
     // Writing to a String cannot fail.

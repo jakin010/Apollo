@@ -1,7 +1,7 @@
 //! Default values for optional config fields.
 //!
-//! Referenced from `schema` via `#[serde(default = "crate::defaults::...")]` and
-//! mirrored in the `Default` impls there, so a missing field and a missing
+//! Referenced from the config types via `#[serde(default = "crate::defaults::...")]` and
+//! mirrored in the `Default` impls beside them, so a missing field and a missing
 //! section resolve to the same value.
 
 use apollo_domain::Aggregation;

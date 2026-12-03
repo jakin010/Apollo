@@ -62,6 +62,15 @@ pub fn parse_size(s: &str) -> Result<Option<u64>, String> {
     Ok(Some(bytes))
 }
 
+/// A size that doesn't parse never turns a cap off: it falls back to the
+/// built-in default, which always parses.
+pub(crate) fn size_or_default(value: &str, default: fn() -> String) -> Option<u64> {
+    parse_size(value)
+        .or_else(|_| parse_size(&default()))
+        .ok()
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_size;
