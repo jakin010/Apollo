@@ -171,3 +171,50 @@ impl fmt::Display for ConfigDocument {
         self.0.fmt(f)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigDocument;
+
+    #[test]
+    fn set_get_remove_roundtrip() {
+        let mut doc: ConfigDocument = "[app]\nport = 8080\n".parse().unwrap();
+
+        doc.set("app.port", "9090").unwrap();
+        assert_eq!(doc.get("app.port").as_deref(), Some("9090"));
+
+        doc.set("models.nsfw.repo", "Falconsai/nsfw_image_detection")
+            .unwrap();
+        assert_eq!(
+            doc.get("models.nsfw.repo").as_deref(),
+            Some("\"Falconsai/nsfw_image_detection\"")
+        );
+
+        assert!(doc.remove("app.port").unwrap());
+        assert!(doc.get("app.port").is_none());
+    }
+
+    #[test]
+    fn set_reaches_into_inline_tables_and_keeps_comments() {
+        let text = r#"
+[models.nsfw]
+repo = "a/b"
+trigger = { labels = [1], threshold = 0.85 }
+
+[models.general.trigger]
+labels    = [3]
+threshold = 0.5   # tuned by hand
+"#;
+        let mut doc: ConfigDocument = text.parse().unwrap();
+        doc.set_value("models.nsfw.trigger.threshold", 0.7.into())
+            .unwrap();
+        doc.set_value("models.general.trigger.threshold", 0.65.into())
+            .unwrap();
+        let out = doc.to_string();
+        assert!(
+            out.contains("trigger = { labels = [1], threshold = 0.7 }"),
+            "{out}"
+        );
+        assert!(out.contains("threshold = 0.65   # tuned by hand"), "{out}");
+    }
+}

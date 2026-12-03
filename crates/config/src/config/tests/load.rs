@@ -1,0 +1,329 @@
+use crate::{Backend, Config, Overrides, SamplingKind};
+
+#[test]
+fn parses_and_validates_example() {
+    let cfg = Config::load_from("../../config.example.toml".as_ref())
+        .expect("example config should parse");
+    cfg.validate().expect("example config should be valid");
+
+    assert!(cfg.has_models());
+    assert_eq!(cfg.database.backend, Backend::Sqlite);
+
+    let nsfw = cfg.models.get("nsfw").expect("nsfw model");
+    assert_eq!(nsfw.video_strategy.as_deref(), Some("coverage_scan"));
+    let ee = nsfw.trigger.as_ref().expect("nsfw trigger");
+    assert_eq!(ee.labels, vec![1u32]);
+
+    let coverage = cfg.strategies.get("coverage_scan").expect("strategy");
+    assert!(coverage.early_exit);
+    assert_eq!(
+        coverage.sampling.last().map(|s| s.method),
+        Some(SamplingKind::Refine)
+    );
+    // The early look is random, so there are no fixed gaps to place content in.
+    let uniform = coverage
+        .sampling
+        .iter()
+        .find(|s| s.method == SamplingKind::Uniform)
+        .expect("uniform step");
+    assert!(uniform.random);
+    // Every scene cut: a min_gap skips about half the inserts shorter than it.
+    let scene = coverage
+        .sampling
+        .iter()
+        .find(|s| s.method == SamplingKind::Scene)
+        .expect("scene step");
+    assert_eq!(scene.min_gap.unwrap_or(0.0), 0.0);
+    let scan = cfg.strategies.get("progressive_scan").expect("strategy");
+    assert_eq!(scan.sampling[0].method, SamplingKind::Iframes);
+    assert!(scan.early_exit);
+
+    let moderation = cfg.pipelines.get("moderation").expect("pipeline");
+    assert_eq!(moderation.models(), ["nsfw", "category", "general"]);
+
+    // Health checks on, and a stop that waits for load balancers.
+    assert!(cfg.health.enabled);
+    assert_eq!(cfg.health.allow, None);
+    assert_eq!(
+        (cfg.app.drain_delay_secs, cfg.app.drain_timeout_secs),
+        (5, 15)
+    );
+}
+
+#[test]
+fn defaults_apply_to_minimal_model() {
+    let cfg = r#"
+        [models.m]
+        architecture = "vit"
+        repo = "a/b"
+        "#
+    .parse::<Config>()
+    .unwrap();
+    let m = cfg.models.get("m").unwrap();
+    assert_eq!(m.revision, "main");
+    assert!(m.enabled);
+    assert_eq!(m.max_concurrent, 8);
+    assert_eq!(m.timeout, 30);
+    assert_eq!(m.max_pending, 0, "no per-model admission limit by default");
+    assert_eq!(cfg.app.port, 8080);
+
+    let limited = r#"
+        [models.ocr]
+        architecture = "paddleocr_vl"
+        repo = "a/b"
+        max_pending = 2
+        "#
+    .parse::<Config>()
+    .unwrap();
+    assert_eq!(limited.models["ocr"].max_pending, 2);
+}
+
+#[test]
+fn device_defaults_to_auto_and_parses_overrides() {
+    use crate::DevicePreference;
+
+    assert_eq!(
+        "".parse::<Config>().unwrap().app.device,
+        DevicePreference::Auto
+    );
+    let cfg = "[app]\ndevice = \"cpu\"\n".parse::<Config>().unwrap();
+    assert_eq!(cfg.app.device, DevicePreference::Cpu);
+    assert!("[app]\ndevice = \"tpu\"\n".parse::<Config>().is_err());
+}
+
+#[test]
+fn database_timeout_defaults_to_30_seconds() {
+    assert_eq!("".parse::<Config>().unwrap().database.timeout, 30);
+    let off = "[database]\ntimeout = 0\n".parse::<Config>().unwrap();
+    assert_eq!(off.database.timeout, 0);
+}
+
+#[test]
+fn webhooks_turn_off_and_the_url_flag_turns_them_back_on() {
+    let section = "[webhook]\nurl = \"http://hooks:1\"\n";
+    assert!(section.parse::<Config>().unwrap().webhook.unwrap().enabled);
+    let off = format!("{section}enabled = false\n");
+    let mut cfg = off.parse::<Config>().unwrap();
+    assert!(!cfg.webhook.as_ref().unwrap().enabled);
+    cfg.apply_overrides(&Overrides {
+        webhook_url: Some("http://other:2".into()),
+        ..Default::default()
+    });
+    let w = cfg.webhook.unwrap();
+    assert_eq!((w.enabled, w.url.as_str()), (true, "http://other:2"));
+}
+
+#[test]
+fn webhook_url_override_creates_section() {
+    let mut cfg = "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\n"
+        .parse::<Config>()
+        .unwrap();
+    assert!(cfg.webhook.is_none());
+    cfg.apply_overrides(&crate::Overrides {
+        webhook_url: Some("http://127.0.0.1:9090".into()),
+        ..Default::default()
+    });
+    let w = cfg.webhook.expect("override should enable the webhook");
+    assert_eq!(w.url, "http://127.0.0.1:9090");
+    assert!(w.secret.is_none());
+    assert_eq!(w.redelivery_secs, 60);
+}
+
+#[test]
+fn rejects_typos_in_security_sections() {
+    // A misspelt key must fail loudly rather than silently keep the default.
+    assert!(
+        "[limits]\nallow_local_file = true\n"
+            .parse::<Config>()
+            .is_err()
+    );
+    assert!("[cache]\nttl = 60\n".parse::<Config>().is_err());
+    assert!(
+        "[auth]\npublic_key = \"k\"\nextra = 1\n"
+            .parse::<Config>()
+            .is_err()
+    );
+    assert!(
+        "[limits]\nallow_local_files = true\n"
+            .parse::<Config>()
+            .is_ok()
+    );
+}
+
+#[test]
+fn auth_is_on_by_default() {
+    let cfg = "".parse::<Config>().unwrap();
+    assert!(cfg.auth.enabled);
+    assert!(cfg.auth.public_key.is_none());
+    // Nobody may use the Blocklist service until someone is named.
+    assert!(cfg.auth.blocklist_subjects.is_empty());
+
+    let cfg = "[auth]\npublic_key = \"k4.public.x\"\n"
+        .parse::<Config>()
+        .unwrap();
+    assert!(cfg.auth.enabled);
+    assert_eq!(cfg.auth.public_key.as_deref(), Some("k4.public.x"));
+
+    let cfg = "[auth]\nenabled = false\n".parse::<Config>().unwrap();
+    assert!(!cfg.auth.enabled);
+
+    let err = "[auth]\nblocklist_subjects = [\"lists\", \"\"]\n"
+        .parse::<Config>()
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("auth.blocklist_subjects: a subject can't be empty"),
+        "{err}"
+    );
+}
+
+#[test]
+fn tls_and_auth_paths_resolve_from_the_config_dir() {
+    let dir = std::env::temp_dir().join(format!("apollo-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["cert.pem", "key.pem"] {
+        std::fs::write(dir.join(f), "x").unwrap();
+    }
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "[tls]\ncert_file = \"cert.pem\"\nkey_file = \"key.pem\"\n\n\
+         [auth]\nadmin_subjects = [\"ops\"]\nblocklist_subjects = [\"lists\"]\n\
+         revocation_file = \"revoked\"\n",
+    )
+    .unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    let tls = cfg.tls.as_ref().unwrap();
+    assert_eq!(std::path::Path::new(&tls.cert_file), dir.join("cert.pem"));
+    assert!(tls.client_ca_file.is_none());
+    assert_eq!(cfg.auth.admin_subjects, vec!["ops".to_string()]);
+    assert_eq!(cfg.auth.blocklist_subjects, vec!["lists".to_string()]);
+    assert_eq!(
+        std::path::Path::new(cfg.auth.revocation_file.as_deref().unwrap()),
+        dir.join("revoked")
+    );
+
+    // A missing certificate is a validation error, not a startup surprise.
+    let cfg = "[tls]\ncert_file = \"/nope/c.pem\"\nkey_file = \"/nope/k.pem\"\n"
+        .parse::<Config>()
+        .unwrap();
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("tls.cert_file") && err.contains("tls.key_file"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_models_early_exit_is_refused_with_its_new_name() {
+    for toml in [
+        "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\nearly_exit = { labels = [1] }\n",
+        "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\n[models.m.early_exit]\nlabels = [1]\n",
+    ] {
+        let err = toml.parse::<Config>().unwrap_err().to_string();
+        assert!(err.contains("unknown field `early_exit`"), "{err}");
+        assert!(err.contains("[models.<name>.trigger]"), "{err}");
+    }
+    // A strategy's `early_exit` is still the strategy's.
+    let cfg = "[strategies.s]\nearly_exit = true\n"
+        .parse::<Config>()
+        .unwrap();
+    assert!(cfg.strategies["s"].early_exit);
+}
+
+#[test]
+fn health_and_drain_defaults() {
+    let cfg = "".parse::<Config>().unwrap();
+    let h = &cfg.health;
+    assert!(!h.enabled, "off unless asked for");
+    assert_eq!(
+        (h.endpoint.as_deref(), h.port, h.allow.as_deref()),
+        (None, 9465, None)
+    );
+    // Unset binds where the gRPC port does.
+    assert_eq!(h.bind_host(&cfg.app), "0.0.0.0");
+    assert_eq!(h.allowlist(), Ok(None));
+    assert_eq!(h.agent_port, 0, "no agent unless asked for");
+    assert_eq!(h.degraded_at, 0.9);
+    assert_eq!(
+        (cfg.app.drain_delay_secs, cfg.app.drain_timeout_secs),
+        (0, 15)
+    );
+    cfg.validate().expect("valid");
+
+    let cfg = "[app]\ndrain_delay_secs = 5\ndrain_timeout_secs = 0\n[health]\n\
+        enabled = true\nendpoint = \"10.0.0.5\"\nport = 9500\n\
+        allow = [\"10.0.0.0/8\"]\nagent_port = 9501\n"
+        .parse::<Config>()
+        .unwrap();
+    cfg.validate().expect("valid");
+    assert_eq!(cfg.health.bind_host(&cfg.app), "10.0.0.5");
+    assert_eq!(cfg.health.port, 9500);
+    assert_eq!(cfg.health.agent_port, 9501);
+    assert!(cfg.health.allowlist().unwrap().is_some());
+    assert_eq!(
+        (cfg.app.drain_delay_secs, cfg.app.drain_timeout_secs),
+        (5, 0)
+    );
+
+    // Typos are rejected, not ignored.
+    assert!("[health]\nenable = true\n".parse::<Config>().is_err());
+    assert!("[app]\ndrain_delay = 5\n".parse::<Config>().is_err());
+}
+
+#[test]
+fn the_health_port_flag_overrides_the_port_only() {
+    let mut cfg = "[health]\nport = 9500\n".parse::<Config>().unwrap();
+    cfg.apply_overrides(&Overrides {
+        health_port: Some(9600),
+        ..Default::default()
+    });
+    assert_eq!(cfg.health.port, 9600);
+    assert!(!cfg.health.enabled);
+}
+
+#[test]
+fn the_metrics_port_flag_overrides_the_port_only() {
+    let mut cfg = "[metrics]\nport = 9500\n".parse::<Config>().unwrap();
+    cfg.apply_overrides(&Overrides {
+        metrics_port: Some(9600),
+        ..Default::default()
+    });
+    assert_eq!(cfg.metrics.port, 9600);
+    assert!(!cfg.metrics.enabled);
+    // Validated like the port in the file.
+    let mut cfg = "[metrics]\nenabled = true\n".parse::<Config>().unwrap();
+    cfg.apply_overrides(&Overrides {
+        metrics_port: Some(8080),
+        ..Default::default()
+    });
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(err.contains("metrics.port 8080 is also app.port"), "{err}");
+}
+
+#[test]
+fn a_negative_cache_ttl_is_rejected_at_load() {
+    assert!("[cache]\nttl_secs = -1\n".parse::<Config>().is_err());
+}
+
+#[test]
+fn the_download_timeouts_have_defaults_and_take_0() {
+    let timeouts = |toml: &str| {
+        let limits = toml.parse::<Config>().unwrap().limits;
+        (
+            limits.connect_timeout,
+            limits.read_timeout,
+            limits.download_timeout,
+        )
+    };
+    assert_eq!(timeouts(""), (10, 30, 600));
+    assert_eq!(
+        timeouts("[limits]\nconnect_timeout = 0\nread_timeout = 0\ndownload_timeout = 0\n"),
+        (0, 0, 0)
+    );
+    assert_eq!(timeouts("[limits]\nread_timeout = 5\n"), (10, 5, 600));
+}

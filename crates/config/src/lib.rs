@@ -29,9 +29,6 @@ mod tls_config;
 pub mod units;
 mod webhook_config;
 
-#[cfg(test)]
-mod tests;
-
 pub use allow::Allowlist;
 pub use app_config::{AppConfig, DevicePreference};
 pub use auth_config::AuthConfig;
