@@ -188,9 +188,11 @@ async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, Med
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if limits.block_private_ips {
         let port = url.port_or_known_default().unwrap_or(443);
-        let addr = vet_host(&host, port).await?;
-        // Pin the host to the vetted address (defeats DNS rebinding to internal IPs).
-        builder = builder.resolve(&host, addr);
+        // Pin a domain to the vetted address (defeats DNS rebinding to internal
+        // IPs). An IP literal is connected to as written, so it needs no pin.
+        if let Some(addr) = vet_host(&host, port).await? {
+            builder = builder.resolve(&host, addr);
+        }
     }
     let client = builder
         .build()
@@ -285,13 +287,32 @@ fn safe_file_name(url_path: &str) -> String {
     }
 }
 
-/// Resolve `host`, rejecting any private/loopback/link-local result, and return a
-/// vetted public socket address to pin the connection to.
-async fn vet_host(host: &str, port: u16) -> Result<SocketAddr, MediaError> {
+/// The IP address a URL host names literally: `1.2.3.4`, or `[2606::1]` with the
+/// brackets a URL puts around an IPv6 address.
+fn literal_ip(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()
+}
+
+/// Vet a URL host, rejecting any private/loopback/link-local address. A domain is
+/// resolved and a vetted public socket address returned to pin the connection
+/// to; an IP literal is checked as written and returns `None`.
+async fn vet_host(host: &str, port: u16) -> Result<Option<SocketAddr>, MediaError> {
     if host.eq_ignore_ascii_case("localhost") {
         return Err(MediaError::Refused(
             "refusing to fetch from 'localhost'".into(),
         ));
+    }
+    if let Some(ip) = literal_ip(host) {
+        if is_blocked_ip(ip) {
+            return Err(MediaError::Refused(format!(
+                "refusing to fetch from non-public address ({host})"
+            )));
+        }
+        return Ok(None);
     }
     let mut chosen: Option<SocketAddr> = None;
     let addrs = tokio::net::lookup_host((host, port))
@@ -305,7 +326,9 @@ async fn vet_host(host: &str, port: u16) -> Result<SocketAddr, MediaError> {
         }
         chosen.get_or_insert(addr);
     }
-    chosen.ok_or_else(|| MediaError::Http(format!("{host} did not resolve to any address")))
+    chosen
+        .map(Some)
+        .ok_or_else(|| MediaError::Http(format!("{host} did not resolve to any address")))
 }
 
 /// Whether an address is private, loopback, link-local, or otherwise non-public.
@@ -428,6 +451,64 @@ mod tests {
             missing.replace(missing_path, "<p>"),
             outside.replace(outside_path, "<p>")
         );
+    }
+
+    fn url_host(url: &str) -> String {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn literal_ip_reads_ipv4_and_bracketed_ipv6_hosts_but_not_domains() {
+        assert_eq!(literal_ip("93.184.216.34"), "93.184.216.34".parse().ok());
+        assert_eq!(literal_ip("[2606:4700::1]"), "2606:4700::1".parse().ok());
+        assert_eq!(literal_ip("example.com"), None);
+        assert_eq!(literal_ip("[example.com]"), None);
+        assert_eq!(literal_ip("[2606:4700::1"), None);
+        assert_eq!(literal_ip(""), None);
+    }
+
+    #[tokio::test]
+    async fn a_public_ipv6_literal_host_is_accepted_without_dns() {
+        let host = url_host("http://[2606:4700:4700::1111]/a.png");
+        assert_eq!(vet_host(&host, 80).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_public_ipv4_literal_host_is_accepted_without_a_pin() {
+        let host = url_host("http://93.184.216.34/a.png");
+        assert_eq!(vet_host(&host, 80).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn non_public_ip_literal_urls_are_refused_and_not_retried() {
+        for url in [
+            "http://[::1]:1/a.png",
+            "http://[::ffff:127.0.0.1]:1/a.png",
+            "http://[fe80::1]:1/a.png",
+            "http://[fd00:ec2::254]/a.png",
+            "http://127.0.0.1:1/a.png",
+            "http://169.254.169.254/a.png",
+        ] {
+            let err = fetch(
+                &Url {
+                    main: url.into(),
+                    fallback: None,
+                },
+                &FetchLimits::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(!err.is_transient(), "{url}: {err}");
+            assert!(
+                err.to_string().contains("non-public address"),
+                "{url}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
