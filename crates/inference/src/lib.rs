@@ -13,18 +13,18 @@
 //! the async engine runs them on blocking threads.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use candle_core::Device;
 
 use apollo_config::ModelConfig;
-use apollo_domain::{Architecture, Classification, DecodedImage, Label};
+use apollo_domain::{Architecture, Label};
 
 mod arch;
 mod device;
 mod error;
 mod fingerprint;
 mod loader;
+mod model;
 mod preprocess;
 #[cfg(test)]
 mod testing;
@@ -38,90 +38,8 @@ pub use arch::pdq::{
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
 pub use fingerprint::{OUTPUT_VERSION, config_revision, output_fingerprint, pipeline_revision};
+pub use model::{ImageClassifier, ImageToText, LoadedModel, ModelFiles, TextClassifier};
 pub use preprocess::{Normalization, resize_to_input};
-
-/// An image classifier: independent per-image classification, batched.
-pub trait ImageClassifier: Send + Sync {
-    /// Classify a batch of images, one [`Classification`] per input. Label
-    /// selection is architecture-specific (vit: top-5 ∪ >0.90; siglip: a sigmoid
-    /// threshold).
-    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError>;
-    /// The labels the model can predict (ids as in its predictions).
-    fn labels(&self) -> &[Label];
-    /// Side of the square input the model is fed; images of exactly this size
-    /// skip resizing (video frames are extracted at this size).
-    fn input_size(&self) -> u32;
-    /// Whether `classify` only uses an image after resizing it to
-    /// `input_size` with [`resize_to_input`], so a caller may resize ahead of
-    /// time, off the model's thread, and get the same result. `false` for a
-    /// model that reads the full image (`pdq`).
-    fn resizes_to_input(&self) -> bool {
-        false
-    }
-}
-
-/// A text classifier: independent per-text classification, batched.
-pub trait TextClassifier: Send + Sync {
-    /// Classify a batch of texts, one [`Classification`] per input: the top 5
-    /// labels plus any above 0.90.
-    fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError>;
-    /// The labels the model can predict (ids as in its predictions).
-    fn labels(&self) -> &[Label];
-}
-
-/// A model that reads the text in images (OCR), one image at a time.
-pub trait ImageToText: Send + Sync {
-    /// The text in each image, one string per input (empty when there is
-    /// none). Each image is scaled by the model itself (see [`read_size`]).
-    fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError>;
-    /// A short run that gets the device ready (GPU kernels compiled, buffers
-    /// allocated), so the first real image doesn't pay for it.
-    fn warm_up(&self) -> Result<(), InferenceError> {
-        let blank = DecodedImage {
-            width: 1,
-            height: 1,
-            data: vec![0; 3],
-        };
-        self.read(&[&blank]).map(drop)
-    }
-}
-
-/// A loaded model, by what it takes and gives.
-pub enum LoadedModel {
-    Image(Box<dyn ImageClassifier>),
-    Text(Box<dyn TextClassifier>),
-    /// Reads the text in images.
-    ImageToText(Box<dyn ImageToText>),
-}
-
-impl LoadedModel {
-    /// The labels it predicts; none for a model that reads text.
-    pub fn labels(&self) -> &[Label] {
-        match self {
-            LoadedModel::Image(m) => m.labels(),
-            LoadedModel::Text(m) => m.labels(),
-            LoadedModel::ImageToText(_) => &[],
-        }
-    }
-
-    /// Run a tiny input through the model: the first run compiles GPU kernels
-    /// and allocates buffers, and can take seconds that would otherwise come
-    /// out of the first real request's timeout.
-    pub fn warm_up(&self) -> Result<(), InferenceError> {
-        match self {
-            LoadedModel::Image(m) => {
-                let warm = DecodedImage {
-                    width: 1,
-                    height: 1,
-                    data: vec![0; 3],
-                };
-                m.classify(&[&warm]).map(drop)
-            }
-            LoadedModel::Text(m) => m.classify(&["warm up"]).map(drop),
-            LoadedModel::ImageToText(m) => m.warm_up(),
-        }
-    }
-}
 
 /// The size a model that reads text (`paddleocr_vl`) reads an image of
 /// `width`×`height` at: its shape kept, scaled to the model's pixel range
@@ -172,32 +90,6 @@ pub fn labels(cfg: &ModelConfig, cache_dir: Option<&Path>) -> Option<Vec<Label>>
             let bytes = std::fs::read(path).ok()?;
             let names = loader::labels_from_config(&bytes).ok()?;
             Some(Label::indexed(&names))
-        }
-    }
-}
-
-/// The contents of the files a model reads besides its weights (a taxonomy,
-/// a hash list), read when the config is applied. A model loads from these,
-/// not from disk, so it always loads what was validated, also after an idle
-/// unload, until a reload reads the files again.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ModelFiles {
-    pub taxonomy: Option<Arc<str>>,
-    pub hash_list: Option<Arc<str>>,
-}
-
-impl ModelFiles {
-    /// Read `cfg`'s files now. One that cannot be read is left out, and
-    /// loading the model then fails with the reason.
-    pub fn read(cfg: &ModelConfig) -> Self {
-        let read = |path: &Option<String>| {
-            path.as_deref()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(Arc::from)
-        };
-        Self {
-            taxonomy: read(&cfg.taxonomy_file),
-            hash_list: read(&cfg.hash_list),
         }
     }
 }
