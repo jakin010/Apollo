@@ -10,8 +10,8 @@ use tokenizers::Tokenizer;
 use apollo_config::ModelConfig;
 use apollo_domain::DecodedImage;
 
-use super::line::{Line, merge_lines};
-use super::sizing::{FACTOR, MAX_ASPECT, PATCH, banded, bands, fit, max_pixels};
+use super::line::Line;
+use super::sizing::{FACTOR, MAX_ASPECT, PATCH};
 use crate::ImageToText;
 use crate::error::InferenceError;
 use crate::loader::Hub;
@@ -46,55 +46,6 @@ pub(crate) struct PaddleOcrVl {
     end_token: u32,
 }
 
-/// Load PaddleOCR-VL from its Hub repo.
-pub(crate) fn load(
-    hub: &Hub, cfg: &ModelConfig, device: &Device,
-) -> Result<PaddleOcrVl, InferenceError> {
-    let config: Config = serde_json::from_slice(&std::fs::read(hub.file("config.json")?)?)
-        .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
-    let tokenizer = Tokenizer::from_file(hub.file("tokenizer.json")?)
-        .map_err(|e| InferenceError::Config(format!("tokenizer.json: {e}")))?;
-    let weights = hub.file("model.safetensors")?;
-    // The weights are bf16; they are read as f32, which every device runs
-    // and which reads the same as the reference implementation.
-    let dtype = DType::F32;
-    // SAFETY: mmap of a trusted, locally-cached safetensors file.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], dtype, device)? };
-    let model = PaddleOCRVLModel::new(&config, vb)?;
-
-    let token = |name: &str| {
-        tokenizer
-            .token_to_id(name)
-            .ok_or_else(|| InferenceError::Config(format!("the tokenizer has no '{name}' token")))
-    };
-    let encode = |text: &str| {
-        tokenizer
-            .encode(text, false)
-            .map(|e| e.get_ids().to_vec())
-            .map_err(|e| InferenceError::Config(format!("tokenizer: {e}")))
-    };
-    let mut before_image = vec![token("<|begin_of_sentence|>")?];
-    before_image.extend(encode("User: ")?);
-    before_image.push(config.vision_start_token_id);
-    let mut after_image = vec![config.vision_end_token_id];
-    after_image.extend(encode(TASK)?);
-    after_image.extend(encode("\nAssistant: ")?);
-
-    Ok(PaddleOcrVl {
-        model: Mutex::new(model),
-        tokenizer: tokenizer.clone(),
-        device: device.clone(),
-        dtype,
-        max_pixels: max_pixels(cfg),
-        max_tokens: cfg.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-        min_confidence: cfg.min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE),
-        before_image,
-        after_image,
-        image_token: config.image_token_id,
-        end_token: token("</s>")?,
-    })
-}
-
 /// What one read gave: its tokens with their probabilities, and the first
 /// token's probability (1 with none).
 struct Read {
@@ -103,15 +54,65 @@ struct Read {
 }
 
 impl PaddleOcrVl {
+    /// Load PaddleOCR-VL from its Hub repo.
+    pub(crate) fn load(
+        hub: &Hub, cfg: &ModelConfig, device: &Device,
+    ) -> Result<Self, InferenceError> {
+        let config: Config = serde_json::from_slice(&std::fs::read(hub.file("config.json")?)?)
+            .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
+        let tokenizer = Tokenizer::from_file(hub.file("tokenizer.json")?)
+            .map_err(|e| InferenceError::Config(format!("tokenizer.json: {e}")))?;
+        let weights = hub.file("model.safetensors")?;
+        // The weights are bf16; they are read as f32, which every device runs
+        // and which reads the same as the reference implementation.
+        let dtype = DType::F32;
+        // SAFETY: mmap of a trusted, locally-cached safetensors file.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], dtype, device)? };
+        let model = PaddleOCRVLModel::new(&config, vb)?;
+
+        let token = |name: &str| {
+            tokenizer.token_to_id(name).ok_or_else(|| {
+                InferenceError::Config(format!("the tokenizer has no '{name}' token"))
+            })
+        };
+        let encode = |text: &str| {
+            tokenizer
+                .encode(text, false)
+                .map(|e| e.get_ids().to_vec())
+                .map_err(|e| InferenceError::Config(format!("tokenizer: {e}")))
+        };
+        let mut before_image = vec![token("<|begin_of_sentence|>")?];
+        before_image.extend(encode("User: ")?);
+        before_image.push(config.vision_start_token_id);
+        let mut after_image = vec![config.vision_end_token_id];
+        after_image.extend(encode(TASK)?);
+        after_image.extend(encode("\nAssistant: ")?);
+
+        Ok(Self {
+            model: Mutex::new(model),
+            tokenizer: tokenizer.clone(),
+            device: device.clone(),
+            dtype,
+            max_pixels: Self::max_pixels(cfg),
+            max_tokens: cfg.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            min_confidence: cfg.min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE),
+            before_image,
+            after_image,
+            image_token: config.image_token_id,
+            end_token: token("</s>")?,
+        })
+    }
+
     /// The text in an image: read in bands, or whole when it is short.
     fn read_image(&self, image: &DecodedImage) -> Result<String, InferenceError> {
-        let (width, height) = fit(image.width, image.height, self.max_pixels).ok_or_else(|| {
-            InferenceError::Preprocess(format!(
-                "a {}x{} image is too long and thin to read (sides more than {MAX_ASPECT}x apart)",
-                image.width, image.height
-            ))
-        })?;
-        if !banded(width, height) {
+        let (width, height) =
+            Self::fit(image.width, image.height, self.max_pixels).ok_or_else(|| {
+                InferenceError::Preprocess(format!(
+                    "a {}x{} image is too long and thin to read (sides more than {MAX_ASPECT}x apart)",
+                    image.width, image.height
+                ))
+            })?;
+        if !Self::banded(width, height) {
             let read =
                 self.read_region(image, self.max_pixels, self.max_tokens, self.min_confidence)?;
             return self.decode(&read.tokens);
@@ -121,7 +122,7 @@ impl PaddleOcrVl {
         // `max_tokens` is for the whole image: what a band reads, the next
         // band has less of.
         let mut budget = self.max_tokens;
-        for (band, (top, rows)) in bands(image.height).into_iter().enumerate() {
+        for (band, (top, rows)) in Self::bands(image.height).into_iter().enumerate() {
             if budget == 0 {
                 break;
             }
@@ -137,7 +138,7 @@ impl PaddleOcrVl {
             budget = budget.saturating_sub(read.tokens.len());
             lines.extend(self.lines(band, &read.tokens)?);
         }
-        Ok(merge_lines(lines).join("\n"))
+        Ok(Line::merge(lines).join("\n"))
     }
 
     /// The text of `tokens`, trimmed.
@@ -179,12 +180,13 @@ impl PaddleOcrVl {
     fn read_region(
         &self, image: &DecodedImage, max_pixels: u64, max_tokens: usize, min_confidence: f32,
     ) -> Result<Read, InferenceError> {
-        let (width, height) = fit(image.width, image.height, max_pixels).ok_or_else(|| {
-            InferenceError::Preprocess(format!(
-                "a {}x{} image is too long and thin to read (sides more than {MAX_ASPECT}x apart)",
-                image.width, image.height
-            ))
-        })?;
+        let (width, height) =
+            Self::fit(image.width, image.height, max_pixels).ok_or_else(|| {
+                InferenceError::Preprocess(format!(
+                    "a {}x{} image is too long and thin to read (sides more than {MAX_ASPECT}x apart)",
+                    image.width, image.height
+                ))
+            })?;
         let pixels = self.pixels(image, width, height)?;
         let grid = Tensor::new(&[[1u32, height / PATCH, width / PATCH]], &self.device)?;
         let image_tokens = ((width / FACTOR) * (height / FACTOR)) as usize;

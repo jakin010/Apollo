@@ -19,6 +19,8 @@ use candle_core::Device;
 use apollo_config::ModelConfig;
 use apollo_domain::{Architecture, Label};
 
+use crate::arch::paddleocr_vl::PaddleOcrVl;
+
 mod arch;
 mod device;
 mod error;
@@ -48,9 +50,7 @@ pub use preprocess::{Normalization, resize_to_input};
 /// image is too long and thin for the model.
 pub fn read_size(cfg: &ModelConfig, width: u32, height: u32) -> Option<(u32, u32)> {
     match cfg.architecture {
-        Architecture::PaddleocrVl => {
-            arch::paddleocr_vl::fit(width, height, arch::paddleocr_vl::max_pixels(cfg))
-        }
+        Architecture::PaddleocrVl => PaddleOcrVl::fit(width, height, PaddleOcrVl::max_pixels(cfg)),
         _ => None,
     }
 }
@@ -123,9 +123,9 @@ pub fn load(
         }
         Architecture::PaddleocrVl => {
             let hub = loader::Hub::open(cfg, cache_dir)?;
-            Ok(LoadedModel::ImageToText(Box::new(
-                arch::paddleocr_vl::load(&hub, cfg, device)?,
-            )))
+            Ok(LoadedModel::ImageToText(Box::new(PaddleOcrVl::load(
+                &hub, cfg, device,
+            )?)))
         }
     }
 }

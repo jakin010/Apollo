@@ -4,7 +4,7 @@
 //!
 //! - **Size:** an image keeps its shape and is scaled so each side is a
 //!   multiple of 28 (a 14-pixel patch, merged 2×2) and its pixels fall in the
-//!   model's range, capped by the config's `max_pixels` ([`fit`]).
+//!   model's range, capped by the config's `max_pixels` ([`PaddleOcrVl::fit`]).
 //! - **Bands:** the model is made to read text regions, not whole scenes:
 //!   given a busy video frame it missed a clear caption, or made text up,
 //!   that it read at once from a band holding it. So an image is read in
@@ -24,7 +24,7 @@
 //!   `min_confidence` is dropped, and reading stops there.
 //! - **Merging bands:** a line cut by a band's edge reads as a fragment or
 //!   with garbled characters, which the model is unsure of. Copies of a line
-//!   read in neighbouring bands are grouped ([`merge_lines`](line::merge_lines)), and each group
+//!   read in neighbouring bands are grouped ([`Line::merge`](line::Line::merge)), and each group
 //!   gives one line: not a fragment of another copy, and of those the one
 //!   whose least likely token is likelier.
 
@@ -35,5 +35,4 @@ mod sizing;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use paddle_ocr_vl::load;
-pub(crate) use sizing::{fit, max_pixels};
+pub(crate) use paddle_ocr_vl::PaddleOcrVl;
