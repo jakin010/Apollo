@@ -40,16 +40,10 @@ use apollo_domain::{
 };
 
 use crate::error::{Result, StorageError};
-use crate::resume::PendingWebhook;
 use crate::{
-    ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
-    SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
+    ChangeCursor, ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion,
+    PageCursor, PendingWebhook, Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
 };
-
-/// Who holds a claim, for operators: `<node>/<process>`.
-fn holder(lease: &Lease<'_>) -> String {
-    format!("{}/{}", lease.node, lease.process)
-}
 
 /// The shared auth tables: the public key (one record, `auth_key:current`)
 /// and the token revocations (`revocation:[kind, value]`).
@@ -984,7 +978,7 @@ impl Storage for SurrealStorage {
                 .bind(("items", items.clone()))
                 .bind(("mrs", mrs.clone()))
                 .bind(("claim", lease.map(|l| l.token.to_string())))
-                .bind(("holder", lease.map(holder)))
+                .bind(("holder", lease.map(Lease::holder)))
                 .bind(("ttl", lease.map_or(Duration::ZERO, |l| l.ttl)))
                 .bind(("pin", pin.map(str::to_string)))
                 .await
@@ -1501,7 +1495,7 @@ impl Storage for SurrealStorage {
             .query(sql)
             .bind(("tid", id.to_string()))
             .bind(("claim", lease.token.to_string()))
-            .bind(("holder", holder(lease)))
+            .bind(("holder", lease.holder()))
             .bind(("ttl", lease.ttl))
             .bind(("node", lease.node.to_string()))
             .bind(("grace", grace))
@@ -2230,7 +2224,7 @@ impl Storage for SurrealStorage {
     async fn blocklist_changes(
         &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
-        let Some((v, h, limit)) = crate::blocklist_cursor(after, limit) else {
+        let Some(cursor) = ChangeCursor::new(after, limit) else {
             return Ok(Vec::new());
         };
         // Two ranges of the (list, version, hash) index, each read in index
@@ -2250,15 +2244,15 @@ impl Storage for SurrealStorage {
                 " ORDER BY version, hash LIMIT $limit;"
             ))
             .bind(("list", list.to_string()))
-            .bind(("v", v))
-            .bind(("h", h))
-            .bind(("limit", limit))
+            .bind(("v", cursor.version))
+            .bind(("h", cursor.hash))
+            .bind(("limit", cursor.limit))
             .await?;
         let mut rows: Vec<ChangeRow> = resp.take(0)?;
         rows.extend(resp.take::<Vec<ChangeRow>>(1)?);
         Ok(rows
             .into_iter()
-            .take(limit as usize)
+            .take(cursor.limit as usize)
             .map(|r| BlocklistChange {
                 entry: BlockedHash {
                     hash: r.hash,
@@ -2274,7 +2268,7 @@ impl Storage for SurrealStorage {
     async fn blocklist_page(
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
-        let (after, limit) = crate::blocklist_page_cursor(after_hash, limit);
+        let cursor = PageCursor::new(after_hash, limit);
         // A range of record ids reads in id order, and only as far as the
         // limit (an ORDER BY would read the whole list first). Strings sort
         // before objects, so `[$list, {}]` is past every hash. A row whose
@@ -2289,8 +2283,8 @@ impl Storage for SurrealStorage {
                 " LIMIT $limit"
             ))
             .bind(("list", list.to_string()))
-            .bind(("after", after))
-            .bind(("limit", limit))
+            .bind(("after", cursor.after))
+            .bind(("limit", cursor.limit))
             .await?;
         let rows: Vec<EntryRow> = resp.take(0)?;
         Ok(rows

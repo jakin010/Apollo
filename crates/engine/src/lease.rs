@@ -1,6 +1,6 @@
 //! Task leases on the engine's side: which tasks this process runs (and keeps
 //! renewing), taking over tasks of instances that stopped, and handing tasks
-//! back on a graceful stop. The storage side is `apollo_storage::lease`.
+//! back on a graceful stop. The storage side is `apollo_storage::Lease`.
 //!
 //! Every run holds a claim: a token written with the task (by the instance
 //! that created it, or took it over). Its writes only apply while the claim is

@@ -12,11 +12,3 @@
 //! steps be skipped outright. A per-task attempt counter
 //! ([`increment_attempts`](crate::Storage::increment_attempts)) caps retries so a
 //! poison task can't crash-loop.
-
-/// A terminal item awaiting webhook delivery, returned by
-/// [`items_pending_webhook`](crate::Storage::items_pending_webhook).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingWebhook {
-    pub task_id: String,
-    pub item_index: usize,
-}

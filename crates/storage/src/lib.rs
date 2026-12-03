@@ -15,8 +15,9 @@ use apollo_domain::{
 };
 
 pub mod backends;
+mod dto;
 pub mod error;
-pub mod lease;
+mod lease;
 pub mod resume;
 pub mod retention;
 #[cfg(feature = "test-util")]
@@ -25,8 +26,13 @@ pub mod retention;
 pub mod testing;
 
 pub use backends::{SqliteStorage, SurrealStorage};
+pub(crate) use dto::{ChangeCursor, PageCursor};
+pub use dto::{
+    Claimable, DeletedTask, Held, ListVersion, PendingWebhook, Renewal, SharedKey, TaskCursor,
+    TaskPage, TaskQuery,
+};
 pub use error::StorageError;
-pub use lease::{ClaimMode, Claimable, Delivery, Fence, Held, Lease, Renewal};
+pub use lease::{ClaimMode, Delivery, Fence, Lease};
 
 /// Serialize a task error to the JSON stored in an `error` column.
 fn error_to_json(error: Option<&TaskError>) -> Result<Option<String>, StorageError> {
@@ -42,103 +48,6 @@ fn error_from_stored(raw: Option<String>) -> Option<TaskError> {
     raw.map(|s| serde_json::from_str::<TaskError>(&s).unwrap_or_else(|_| TaskError::custom(s)))
 }
 
-pub use resume::PendingWebhook;
-
-/// Which tasks [`Storage::list_tasks`] returns.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TaskQuery {
-    /// `Some(owner)`: only that owner's tasks (`Some(None)` = tasks submitted
-    /// without authentication). `None`: everyone's.
-    pub owner: Option<Option<String>>,
-    /// Only these states; all but deleted ones (tombstones) when empty.
-    pub states: Vec<TaskState>,
-    /// Created at or after / before these unix seconds.
-    pub created_after: Option<i64>,
-    pub created_before: Option<i64>,
-    /// Page size (at least 1).
-    pub limit: usize,
-    /// Continue after this task (the last one of the previous page).
-    pub after: Option<TaskCursor>,
-}
-
-impl TaskQuery {
-    /// Whether a task read in `state` is listed: a tombstone only when asked
-    /// for by name (a task may be deleted after its row matched the query).
-    pub(crate) fn lists(&self, state: TaskState) -> bool {
-        state != TaskState::Deleted || self.states.contains(&TaskState::Deleted)
-    }
-}
-
-/// A position in the newest-first task order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskCursor {
-    pub created_at: i64,
-    pub id: String,
-}
-
-/// The public key every instance sharing a database verifies tokens with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SharedKey {
-    /// PASERK (`k4.public.…`).
-    pub public_key: String,
-    /// The node that stored it, if known.
-    pub node: Option<String>,
-}
-
-/// What [`Storage::blocklist_apply`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListVersion {
-    /// The list's version after the write: the one this write made, or the
-    /// current one when it changed nothing.
-    pub version: u64,
-    /// The list's epoch, read in the write's transaction: which list (of
-    /// those ever made under this name) the version belongs to.
-    pub epoch: String,
-    /// Entries the write changed (added, changed or removed); 0 when every
-    /// entry already was as asked, and the version was left alone. A write
-    /// run again (say, after its answer was lost) reads 0 here too, though
-    /// the first run made a version: `changed: 0` says the list now holds
-    /// what was asked, not that it did before.
-    pub changed: u64,
-}
-
-/// A [`Storage::blocklist_changes`] cursor and limit as stored values: the
-/// hash lowercased like the keys, the limit bounded. `None` for a version
-/// past any that can be stored (an `i64`): nothing comes after it.
-pub(crate) fn blocklist_cursor(after: (u64, &str), limit: usize) -> Option<(i64, String, i64)> {
-    let version = i64::try_from(after.0).ok()?;
-    Some((version, after.1.to_ascii_lowercase(), stored_limit(limit)))
-}
-
-/// A [`Storage::blocklist_page`] cursor and limit as stored values (see
-/// [`blocklist_cursor`]).
-pub(crate) fn blocklist_page_cursor(after_hash: Option<&str>, limit: usize) -> (String, i64) {
-    (
-        after_hash.unwrap_or("").to_ascii_lowercase(),
-        stored_limit(limit),
-    )
-}
-
-/// `limit` as a query's `LIMIT`: at least 1, at most `u32::MAX` (the most
-/// SurrealDB takes).
-fn stored_limit(limit: usize) -> i64 {
-    i64::from(u32::try_from(limit.max(1)).unwrap_or(u32::MAX))
-}
-
-/// What [`Storage::delete_task`] did.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DeletedTask {
-    /// Whether this call deleted anything: `false` when the task was deleted
-    /// already (a tombstone is left as it is).
-    pub deleted_now: bool,
-    /// The files its items read as uploads (the paths of
-    /// [`Input::Bytes`](apollo_domain::Input::Bytes) inputs), for the caller
-    /// to remove where they are local.
-    pub uploads: Vec<std::path::PathBuf>,
-    /// Result-cache entries removed: content entries and URL hints.
-    pub cache_entries: u64,
-}
-
 /// The upload file an item's stored input (`input_json`) reads, if any. An
 /// input that doesn't parse reads none.
 pub(crate) fn upload_path(input_json: &str) -> Option<std::path::PathBuf> {
@@ -146,14 +55,6 @@ pub(crate) fn upload_path(input_json: &str) -> Option<std::path::PathBuf> {
         apollo_domain::Input::Bytes { path, .. } => Some(path),
         _ => None,
     }
-}
-
-/// One page of [`Storage::list_tasks`].
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct TaskPage {
-    pub tasks: Vec<Task>,
-    /// Where the next page starts; `None` on the last page.
-    pub next: Option<TaskCursor>,
 }
 
 /// The stored form of a task's metadata (`None` when empty).

@@ -21,10 +21,9 @@ use apollo_domain::{
 };
 
 use crate::error::{Result, StorageError};
-use crate::resume::PendingWebhook;
 use crate::{
-    ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
-    SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
+    ChangeCursor, ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion,
+    PageCursor, PendingWebhook, Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
 };
 
 /// A value bound into a dynamically built query.
@@ -420,15 +419,6 @@ fn bind_delivery<'q>(
         .bind(ttl.as_millis() as i64)
 }
 
-/// Who holds a claim, for operators: `<node>/<process>`.
-fn holder(lease: &Lease<'_>) -> String {
-    format!("{}/{}", lease.node, lease.process)
-}
-
-fn ttl_ms(lease: &Lease<'_>) -> i64 {
-    lease.ttl.as_millis() as i64
-}
-
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn migrate(&self) -> Result<()> {
@@ -526,9 +516,9 @@ impl Storage for SqliteStorage {
         .bind(crate::metadata_to_json(&task.metadata)?)
         .bind(task.request_id.as_deref())
         .bind(lease.map(|l| l.token))
-        .bind(lease.map(holder))
+        .bind(lease.map(Lease::holder))
         .bind(lease.map(|l| l.token))
-        .bind(lease.map_or(0, ttl_ms))
+        .bind(lease.map_or(0, Lease::ttl_ms))
         .bind(pin)
         .execute(&mut *tx)
         .await
@@ -1123,8 +1113,8 @@ impl Storage for SqliteStorage {
         sql.push_str(" RETURNING attempts");
         let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
             .bind(lease.token)
-            .bind(holder(lease))
-            .bind(ttl_ms(lease))
+            .bind(lease.holder())
+            .bind(lease.ttl_ms())
             .bind(id);
         if mode != ClaimMode::Force {
             q = q.bind(lease.node).bind(grace.as_millis() as i64);
@@ -1722,7 +1712,7 @@ impl Storage for SqliteStorage {
     async fn blocklist_changes(
         &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
-        let Some((version, hash, limit)) = crate::blocklist_cursor(after, limit) else {
+        let Some(cursor) = ChangeCursor::new(after, limit) else {
             return Ok(Vec::new());
         };
         // The row-value comparison is one range of `idx_pdq_entry_version`.
@@ -1733,9 +1723,9 @@ impl Storage for SqliteStorage {
                  ORDER BY version, hash LIMIT ?"
             )))
             .bind(list)
-            .bind(version)
-            .bind(hash)
-            .bind(limit)
+            .bind(cursor.version)
+            .bind(cursor.hash)
+            .bind(cursor.limit)
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
@@ -1757,7 +1747,7 @@ impl Storage for SqliteStorage {
     async fn blocklist_page(
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
-        let (after, limit) = crate::blocklist_page_cursor(after_hash, limit);
+        let cursor = PageCursor::new(after_hash, limit);
         let rows: Vec<(String, i64, Option<String>)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT hash, category, reference FROM pdq_entry
@@ -1765,8 +1755,8 @@ impl Storage for SqliteStorage {
                  ORDER BY hash LIMIT ?"
             )))
             .bind(list)
-            .bind(after)
-            .bind(limit)
+            .bind(cursor.after)
+            .bind(cursor.limit)
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
