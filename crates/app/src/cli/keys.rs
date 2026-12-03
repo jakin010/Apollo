@@ -770,13 +770,16 @@ fn parse_duration(s: &str) -> Result<Duration> {
     let n: u64 = num
         .parse()
         .with_context(|| format!("invalid number in duration '{s}'"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    let unit_secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
         other => return Err(anyhow!("unknown duration unit '{other}' (use s/m/h/d)")),
     };
+    let secs = n
+        .checked_mul(unit_secs)
+        .ok_or_else(|| anyhow!("duration '{s}' is too large"))?;
     Ok(Duration::from_secs(secs))
 }
 
@@ -1179,6 +1182,24 @@ mod tests {
         let err = token_id_of(&mint(None)).unwrap_err().to_string();
         assert!(err.contains("--subject ci"), "{err}");
         assert!(token_id_of("garbage").is_err());
+    }
+
+    #[test]
+    fn a_duration_past_u64_seconds_is_an_error_naming_it() {
+        assert_eq!(
+            parse_duration(" 2d ").unwrap(),
+            Duration::from_secs(172_800)
+        );
+        for spec in [
+            "213503982334602d",
+            "5124095576030432h",
+            "307445734561825861m",
+        ] {
+            let err = parse_duration(spec).unwrap_err().to_string();
+            assert_eq!(err, format!("duration '{spec}' is too large"));
+        }
+        assert!(parse_duration("213503982334601d").is_ok());
+        assert!(parse_duration("18446744073709551615s").is_ok());
     }
 
     #[test]
