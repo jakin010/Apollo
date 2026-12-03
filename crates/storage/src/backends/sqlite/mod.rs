@@ -6,6 +6,17 @@
 //! per-model progress and are overlaid onto a queued baseline when reconstructing
 //! a task, so a model that hasn't started yet still reads back as `Queued`.
 
+mod auth;
+mod bind;
+mod blocklist;
+mod cache;
+mod clock;
+mod item;
+mod lease;
+mod sample;
+mod schema;
 mod sqlite_storage;
+mod task;
+mod webhook;
 
 pub use sqlite_storage::SqliteStorage;

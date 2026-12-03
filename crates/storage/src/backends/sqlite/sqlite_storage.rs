@@ -1,214 +1,24 @@
-use std::fmt::Write as _;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqlitePool};
 
 use apollo_config::SqliteConfig;
 use apollo_domain::{
-    BlockedHash, BlocklistChange, BlocklistWrite, Classification, Input, Item, ItemState,
-    ListHeader, ModelOutput, ModelResult, ModelState, Revocation, Sample, SystemTimeExt, Task,
-    TaskError, TaskState,
+    BlockedHash, BlocklistChange, ItemState, ListHeader, ModelOutput, ModelResult, Revocation,
+    Sample, Task, TaskError, TaskState,
 };
 
-use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, SqliteQueryExt, TaskErrorExt, TaskExt};
+use crate::error::Result;
 use crate::{
-    ChangeCursor, ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion,
-    PageCursor, PendingWebhook, Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
+    ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, PendingWebhook,
+    Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
 };
-
-/// A value bound into a dynamically built query.
-enum Bind {
-    Text(Option<String>),
-    Int(i64),
-}
-
-/// Now on the database's clock, in milliseconds (lease times never come from
-/// the host).
-macro_rules! now_ms {
-    () => {
-        "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
-    };
-}
-
-/// A runner's fence on an item row: no fence, or its task's claim is the
-/// token. Binds: the token, the task id, the token.
-const ITEM_FENCE: &str =
-    "(? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE tasks.id = ? AND tasks.claim = ?))";
-
-/// Which tasks a claim may take: unfinished ones, and cancelled ones with
-/// unfinished items. Prefix it with the task table's alias-free columns.
-const CLAIMABLE_STATE: &str = "(state IN ('queued', 'processing')
-     OR (state = 'cancelled' AND EXISTS (SELECT 1 FROM items
-         WHERE items.task_id = tasks.id AND items.state IN ('queued', 'processing', 'retrying'))))";
-
-/// The finished-webhook columns a finishing write sets. Binds: delivered,
-/// target, holder, holder, ttl (ms).
-const DELIVERY_SET: &str = concat!(
-    "webhook_delivered = ?, webhook_target = ?, webhook_claim = ?,
-     webhook_claim_until = CASE WHEN ? IS NULL THEN NULL ELSE ",
-    now_ms!(),
-    " + ? END"
-);
-
-/// The delivery-claim condition for `mode`, on an item.
-fn delivery_clause(mode: ClaimMode) -> &'static str {
-    match mode {
-        ClaimMode::Force => "1 = 1",
-        ClaimMode::Open => "webhook_claim IS NULL",
-        ClaimMode::Expired => concat!(
-            "(webhook_claim IS NULL OR webhook_claim_until < ",
-            now_ms!(),
-            ")"
-        ),
-    }
-}
-
-/// The lease condition for `mode`.
-fn lease_clause(mode: ClaimMode) -> &'static str {
-    match mode {
-        ClaimMode::Force => "1 = 1",
-        ClaimMode::Open => "claim IS NULL",
-        ClaimMode::Expired => concat!(
-            "(claim IS NULL OR (lease_until IS NOT NULL AND lease_until < ",
-            now_ms!(),
-            "))"
-        ),
-    }
-}
-
-/// Pinned to another node, and that node's lease ended less than the grace
-/// ago: not claimable, unless it's cancelled (finishing it reads no input).
-/// Binds: this node, the grace in ms.
-const PIN_CLAUSE: &str = concat!(
-    "(state = 'cancelled' OR pin IS NULL OR pin = ? OR (lease_until IS NOT NULL AND lease_until < ",
-    now_ms!(),
-    " - ?))"
-);
-
-/// What [`Claimable`] reports beyond the row. Binds: this node (twice), the
-/// grace in ms.
-const CLAIMABLE_FIELDS: &str = concat!(
-    "id, state, created_at,
-     CASE WHEN state != 'cancelled' AND pin IS NOT NULL AND pin != ? THEN pin END AS abandoned_pin,
-     COALESCE(pin = ?, 0) AS pinned_here,
-     ((claim IS NULL AND lease_until IS NULL)
-        OR (lease_until IS NOT NULL AND lease_until < ",
-    now_ms!(),
-    " - ?)) AS stale"
-);
-
-const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS tasks (
-        id          TEXT PRIMARY KEY,
-        state       TEXT NOT NULL,
-        attempts    INTEGER NOT NULL DEFAULT 0,
-        created_at  INTEGER NOT NULL,
-        updated_at  INTEGER NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS items (
-        task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        idx               INTEGER NOT NULL,
-        input_json        TEXT NOT NULL,
-        models_json       TEXT NOT NULL,
-        pipeline          TEXT,
-        state             TEXT NOT NULL,
-        error             TEXT,
-        webhook_delivered INTEGER NOT NULL DEFAULT 0,
-        retries           INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (task_id, idx)
-    )",
-    "CREATE TABLE IF NOT EXISTS model_results (
-        task_id         TEXT NOT NULL,
-        item_idx        INTEGER NOT NULL,
-        label           TEXT NOT NULL,
-        state           TEXT NOT NULL,
-        output_json     TEXT,
-        error           TEXT,
-        steps_completed INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (task_id, item_idx, label),
-        FOREIGN KEY (task_id, item_idx) REFERENCES items(task_id, idx) ON DELETE CASCADE
-    )",
-    "CREATE TABLE IF NOT EXISTS frames (
-        task_id     TEXT NOT NULL,
-        item_idx    INTEGER NOT NULL,
-        label       TEXT NOT NULL,
-        frame_index INTEGER NOT NULL,
-        timestamp   REAL NOT NULL,
-        class_json  TEXT NOT NULL,
-        PRIMARY KEY (task_id, item_idx, label, frame_index),
-        FOREIGN KEY (task_id, item_idx, label)
-            REFERENCES model_results(task_id, item_idx, label) ON DELETE CASCADE
-    )",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state)",
-    "CREATE TABLE IF NOT EXISTS cache (
-        content_hash TEXT NOT NULL,
-        model        TEXT NOT NULL,
-        revision     TEXT NOT NULL,
-        output_json  TEXT NOT NULL,
-        created_at   INTEGER NOT NULL,
-        PRIMARY KEY (content_hash, model, revision)
-    )",
-    "CREATE TABLE IF NOT EXISTS url_cache (
-        url_hash     TEXT NOT NULL,
-        model        TEXT NOT NULL,
-        revision     TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        created_at   INTEGER NOT NULL,
-        PRIMARY KEY (url_hash, model, revision)
-    )",
-    // Shared auth (used only where instances share the database, which
-    // SQLite never is): the public key, and token revocations.
-    "CREATE TABLE IF NOT EXISTS auth_key (
-        slot       TEXT PRIMARY KEY CHECK (slot = 'current'),
-        public_key TEXT NOT NULL,
-        created_by TEXT,
-        created_at INTEGER NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS revocations (
-        kind       TEXT NOT NULL CHECK (kind IN ('id', 'subject')),
-        value      TEXT NOT NULL,
-        revoked_at INTEGER NOT NULL,
-        PRIMARY KEY (kind, value)
-    )",
-    // PDQ blocklists: a header per list, and an entry per (list, hash),
-    // stamped with the list version that last changed it (`removed` entries
-    // are tombstones, without a reference).
-    "CREATE TABLE IF NOT EXISTS pdq_list (
-        list           TEXT PRIMARY KEY,
-        version        INTEGER NOT NULL,
-        epoch          TEXT NOT NULL,
-        count          INTEGER NOT NULL,
-        purged_version INTEGER NOT NULL DEFAULT 0,
-        created_at     INTEGER NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS pdq_entry (
-        list       TEXT NOT NULL,
-        hash       TEXT NOT NULL,
-        category   INTEGER NOT NULL,
-        reference  TEXT,
-        removed    INTEGER NOT NULL DEFAULT 0,
-        version    INTEGER NOT NULL,
-        updated_by TEXT,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (list, hash)
-    )",
-    "CREATE INDEX IF NOT EXISTS idx_pdq_entry_version ON pdq_entry(list, version, hash)",
-];
-
-/// A blocklist entry row of the stored shape (rows written by hand may not
-/// be): a lowercase PDQ hash, a `u32` category, an integer version.
-const PDQ_ENTRY_VALID: &str = "typeof(hash) = 'text' AND length(hash) = 64
-    AND hash NOT GLOB '*[^0-9a-f]*'
-    AND typeof(category) = 'integer' AND category BETWEEN 0 AND 4294967295
-    AND typeof(version) = 'integer' AND removed IN (0, 1)
-    AND (reference IS NULL OR typeof(reference) = 'text')";
 
 /// SQLite-backed [`Storage`].
 pub struct SqliteStorage {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl SqliteStorage {
@@ -237,325 +47,21 @@ impl SqliteStorage {
             .await?;
         Ok(Self { pool })
     }
-
-    async fn touch(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
-            .bind(SystemTime::now().unix_secs())
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Shared reconstruction used by `get_task` and `load_incomplete_tasks`.
-    /// One read transaction, so it is the task as it was at one moment: never
-    /// half of one deleted meanwhile.
-    async fn load_task(&self, id: &str) -> Result<Option<Task>> {
-        let mut tx = self.pool.begin().await?;
-        let Some(trow) = sqlx::query(
-            "SELECT state, owner, metadata_json, request_id, created_at, updated_at, finished_at
-             FROM tasks WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(None);
-        };
-        let state = trow.try_get::<String, _>("state")?.parse::<TaskState>()?;
-        let owner: Option<String> = trow.try_get("owner")?;
-        let metadata_json: Option<String> = trow.try_get("metadata_json")?;
-        let metadata = match metadata_json {
-            Some(j) => serde_json::from_str(&j)?,
-            None => Default::default(),
-        };
-
-        let irows = sqlx::query(
-            "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash,
-                    stopped_by, pipeline_revision
-             FROM items WHERE task_id = ? ORDER BY idx",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut items = Vec::with_capacity(irows.len());
-        for ir in irows {
-            let idx: i64 = ir.try_get("idx")?;
-            let input_json: String = ir.try_get("input_json")?;
-            let models_json: String = ir.try_get("models_json")?;
-            let ipipeline: Option<String> = ir.try_get("pipeline")?;
-            let istate = ir.try_get::<String, _>("state")?.parse::<ItemState>()?;
-            let ierror: Option<String> = ir.try_get("error")?;
-            let iretries: i64 = ir.try_get("retries")?;
-            let icontent_hash: Option<String> = ir.try_get("content_hash")?;
-            let istopped_by: Option<String> = ir.try_get("stopped_by")?;
-            let ipipeline_revision: Option<String> = ir.try_get("pipeline_revision")?;
-
-            let input = serde_json::from_str(&input_json)?;
-            let models: Vec<String> = serde_json::from_str(&models_json)?;
-
-            // Baseline: every requested model is queued; overlay stored progress.
-            let mut results = std::collections::BTreeMap::new();
-            for label in &models {
-                results.insert(label.clone(), ModelResult::queued());
-            }
-            let mrows = sqlx::query(
-                "SELECT label, state, output_json, error, triggered_labels, low_quality,
-                        config_revision
-                 FROM model_results WHERE task_id = ? AND item_idx = ?",
-            )
-            .bind(id)
-            .bind(idx)
-            .fetch_all(&mut *tx)
-            .await?;
-            for mr in mrows {
-                let label: String = mr.try_get("label")?;
-                let mstate = mr.try_get::<String, _>("state")?.parse::<ModelState>()?;
-                let output_json: Option<String> = mr.try_get("output_json")?;
-                let merror: Option<String> = mr.try_get("error")?;
-                let triggered: Option<String> = mr.try_get("triggered_labels")?;
-                let output = match output_json {
-                    Some(j) => Some(serde_json::from_str::<ModelOutput>(&j)?),
-                    None => None,
-                };
-                results.insert(
-                    label,
-                    ModelResult {
-                        state: mstate,
-                        output,
-                        error: merror.map(TaskError::from_stored),
-                        triggered_labels: triggered_from_json(triggered)?,
-                        low_quality: mr.try_get("low_quality")?,
-                        config_revision: mr.try_get("config_revision")?,
-                    },
-                );
-            }
-
-            items.push(Item {
-                input,
-                models,
-                pipeline: ipipeline,
-                state: istate,
-                results,
-                error: ierror.map(TaskError::from_stored),
-                retries: iretries as u32,
-                content_hash: icontent_hash,
-                stopped_by: istopped_by,
-                pipeline_revision: ipipeline_revision,
-            });
-        }
-
-        tx.commit().await?;
-        Ok(Some(Task {
-            id: id.to_string(),
-            state,
-            items,
-            owner,
-            metadata,
-            request_id: trow.try_get("request_id")?,
-            created_at: trow.try_get("created_at")?,
-            updated_at: trow.try_get("updated_at")?,
-            finished_at: trow.try_get("finished_at")?,
-        }))
-    }
 }
 
-/// Add `column` (with SQL type `decl`) to `table` when an older database lacks
-/// it: `CREATE TABLE IF NOT EXISTS` does not extend an existing table.
-async fn add_column_if_missing(
-    tx: &mut sqlx::SqliteConnection, table: &'static str, column: &'static str, decl: &'static str,
-) -> Result<()> {
-    let present: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
-            .bind(table)
-            .bind(column)
-            .fetch_one(&mut *tx)
-            .await?;
-    if present == 0 {
-        // Built only from the `'static` names passed above, never from input.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {decl}"
-        )))
-        .execute(&mut *tx)
-        .await?;
-    }
-    Ok(())
-}
-
-/// A result's `triggered_labels` column: a JSON array, `NULL` when empty.
-fn triggered_to_json(labels: &[u32]) -> Result<Option<String>> {
-    if labels.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::to_string(labels)?))
-}
-
-/// The `triggered_labels` column read back (`NULL`, as for rows from before
-/// it existed: none).
-fn triggered_from_json(raw: Option<String>) -> Result<Vec<u32>> {
-    match raw {
-        Some(j) => Ok(serde_json::from_str(&j)?),
-        None => Ok(Vec::new()),
-    }
-}
-
+// Each call goes to the part in the sibling file of its concern. The parts'
+// names differ from the trait's, so a missing part doesn't compile instead of
+// calling itself.
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn migrate(&self) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        for stmt in SCHEMA {
-            sqlx::query(*stmt).execute(&mut *tx).await?;
-        }
-        // Columns added after the first release.
-        for (column, decl) in [
-            ("owner", "TEXT"),
-            ("metadata_json", "TEXT"),
-            ("request_id", "TEXT"),
-            ("finished_at", "INTEGER"),
-            // Leases: the claim token, who holds it, until when (ms on the
-            // database clock), and the node a node-local input pins it to.
-            ("claim", "TEXT"),
-            ("claimed_by", "TEXT"),
-            ("lease_until", "INTEGER"),
-            ("pin", "TEXT"),
-        ] {
-            add_column_if_missing(&mut tx, "tasks", column, decl).await?;
-        }
-        // Finished-webhook delivery claims: the receiver it is for (`NULL` =
-        // any), who delivers it, until when (ms on the database clock).
-        for (column, decl) in [
-            ("webhook_target", "TEXT"),
-            ("webhook_claim", "TEXT"),
-            ("webhook_claim_until", "INTEGER"),
-            ("content_hash", "TEXT"),
-            ("stopped_by", "TEXT"),
-            ("pipeline_revision", "TEXT"),
-        ] {
-            add_column_if_missing(&mut tx, "items", column, decl).await?;
-        }
-        // What fired, worked out when the model ran: a JSON array of label
-        // ids (`NULL` when none did), and whether a pdq model had no usable
-        // hash of the input; and the model's config revision in that run.
-        for (column, decl) in [
-            ("triggered_labels", "TEXT"),
-            ("low_quality", "INTEGER NOT NULL DEFAULT 0"),
-            ("config_revision", "TEXT"),
-        ] {
-            add_column_if_missing(&mut tx, "model_results", column, decl).await?;
-        }
-        // Tombstones written before removals dropped their reference, cleared
-        // once: the reference index came with that change, so a database
-        // without it has not been through it. Both happen in this
-        // transaction, so the index is there only once they are cleared, and
-        // later starts don't read the whole table again.
-        let referenced: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master
-             WHERE type = 'index' AND name = 'idx_pdq_entry_reference')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !referenced {
-            sqlx::query(
-                "UPDATE pdq_entry SET reference = NULL WHERE removed = 1 AND reference IS NOT NULL",
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
-        for stmt in [
-            "CREATE INDEX IF NOT EXISTS idx_tasks_request ON tasks(request_id)",
-            "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
-            "CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)",
-            // URL hints by the content they point at (removed with a deleted
-            // task's content).
-            "CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash)",
-        ] {
-            sqlx::query(stmt).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        self.sqlite_migrate().await
     }
 
     async fn create_task(
         &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let ts = SystemTime::now().unix_secs();
-        sqlx::query(concat!(
-            "INSERT INTO tasks
-                (id, state, attempts, created_at, updated_at, owner, metadata_json, request_id,
-                 claim, claimed_by, lease_until, pin)
-             VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ",
-            now_ms!(),
-            " + ? END, ?)"
-        ))
-        .bind(&task.id)
-        .bind(task.state.as_str())
-        .bind(ts)
-        .bind(ts)
-        .bind(task.owner.as_deref())
-        .bind(task.metadata_json()?)
-        .bind(task.request_id.as_deref())
-        .bind(lease.map(|l| l.token))
-        .bind(lease.map(Lease::holder))
-        .bind(lease.map(|l| l.token))
-        .bind(lease.map_or(0, Lease::ttl_ms))
-        .bind(pin)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| match &e {
-            sqlx::Error::Database(d) if d.is_unique_violation() => {
-                StorageError::TaskExists(task.id.clone())
-            }
-            _ => e.into(),
-        })?;
-
-        for (idx, item) in task.items.iter().enumerate() {
-            let input_json = serde_json::to_string(&item.input)?;
-            let models_json = serde_json::to_string(&item.models)?;
-            sqlx::query(
-                "INSERT INTO items
-                    (task_id, idx, input_json, models_json, pipeline, state, error, content_hash,
-                     webhook_delivered)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            )
-            .bind(&task.id)
-            .bind(idx as i64)
-            .bind(&input_json)
-            .bind(&models_json)
-            .bind(item.pipeline.as_deref())
-            .bind(item.state.as_str())
-            .bind(item.error.as_ref().map(TaskError::to_json).transpose()?)
-            .bind(item.content_hash.as_deref())
-            .execute(&mut *tx)
-            .await?;
-
-            for (label, mr) in &item.results {
-                let output_json = match &mr.output {
-                    Some(o) => Some(serde_json::to_string(o)?),
-                    None => None,
-                };
-                sqlx::query(
-                    "INSERT INTO model_results
-                        (task_id, item_idx, label, state, output_json, error,
-                         triggered_labels, low_quality, config_revision)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&task.id)
-                .bind(idx as i64)
-                .bind(label)
-                .bind(mr.state.as_str())
-                .bind(output_json)
-                .bind(mr.error.as_ref().map(TaskError::to_json).transpose()?)
-                .bind(triggered_to_json(&mr.triggered_labels)?)
-                .bind(mr.low_quality)
-                .bind(mr.config_revision.as_deref())
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(())
+        self.sqlite_create_task(task, lease, pin).await
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -563,458 +69,82 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
-        let ts = SystemTime::now().unix_secs();
-        let finished = state.is_terminal().then_some(ts);
-        let res = sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
-        )
-        .bind(state.as_str())
-        .bind(ts)
-        .bind(finished)
-        .bind(id)
-        .bind(fence.token())
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_set_task_state(id, state, fence).await
     }
 
     async fn cancel_task_if_active(&self, id: &str) -> Result<bool> {
-        let ts = SystemTime::now().unix_secs();
-        let res = sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing')",
-        )
-        .bind(TaskState::Cancelled.as_str())
-        .bind(ts)
-        .bind(ts)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_cancel_task_if_active(id).await
     }
 
     async fn find_task_by_request(
         &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE request_id = ? AND owner IS ?
-             ORDER BY created_at LIMIT 1",
-        )
-        .bind(request_id)
-        .bind(owner)
-        .fetch_optional(&self.pool)
-        .await?)
+        self.sqlite_find_task_by_request(owner, request_id).await
     }
 
     async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage> {
-        let mut sql = String::from("SELECT id, created_at FROM tasks WHERE 1 = 1");
-        let mut binds: Vec<Bind> = Vec::new();
-        if let Some(owner) = &query.owner {
-            sql.push_str(" AND owner IS ?");
-            binds.push(Bind::Text(owner.clone()));
-        }
-        if query.states.is_empty() {
-            // Tombstones only when asked for by name.
-            sql.push_str(" AND state != ?");
-            binds.push(Bind::Text(Some(TaskState::Deleted.as_str().into())));
-        } else {
-            let marks = vec!["?"; query.states.len()].join(", ");
-            // Writing to a String cannot fail.
-            let _ = write!(sql, " AND state IN ({marks})");
-            binds.extend(
-                query
-                    .states
-                    .iter()
-                    .map(|s| Bind::Text(Some(s.as_str().into()))),
-            );
-        }
-        if let Some(t) = query.created_after {
-            sql.push_str(" AND created_at >= ?");
-            binds.push(Bind::Int(t));
-        }
-        if let Some(t) = query.created_before {
-            sql.push_str(" AND created_at < ?");
-            binds.push(Bind::Int(t));
-        }
-        if let Some(c) = &query.after {
-            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
-            binds.push(Bind::Int(c.created_at));
-            binds.push(Bind::Int(c.created_at));
-            binds.push(Bind::Text(Some(c.id.clone())));
-        }
-        let limit = query.limit.max(1);
-        // One extra row tells whether another page follows.
-        let _ = write!(
-            sql,
-            " ORDER BY created_at DESC, id DESC LIMIT {}",
-            limit + 1
-        );
-
-        // Assembled from fixed fragments and `?` placeholders only; every value
-        // is bound.
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-        for b in binds {
-            q = match b {
-                Bind::Text(v) => q.bind(v),
-                Bind::Int(v) => q.bind(v),
-            };
-        }
-        let rows = q.fetch_all(&self.pool).await?;
-        let more = rows.len() > limit;
-        let mut page = TaskPage::default();
-        let mut last = None;
-        for r in rows.into_iter().take(limit) {
-            let id: String = r.try_get("id")?;
-            if let Some(task) = self.load_task(&id).await?
-                && query.lists(task.state)
-            {
-                page.tasks.push(task);
-            }
-            last = Some(TaskCursor {
-                created_at: r.try_get("created_at")?,
-                id,
-            });
-        }
-        if more {
-            page.next = last;
-        }
-        Ok(page)
+        self.sqlite_list_tasks(query).await
     }
 
     async fn set_item_state(
         &self, task_id: &str, item: usize, state: ItemState, error: Option<&TaskError>,
         fence: Fence<'_>, delivery: Delivery<'_>,
     ) -> Result<bool> {
-        let finish = state.is_terminal();
-        let set = if finish {
-            format!(", {DELIVERY_SET}")
-        } else {
-            String::new()
-        };
-        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET state = ?, error = ?{set}
-             WHERE task_id = ? AND idx = ? AND state IN ('queued', 'processing', 'retrying')
-               AND {ITEM_FENCE}"
-        )))
-        .bind(state.as_str())
-        .bind(error.map(TaskError::to_json).transpose()?);
-        let q = if finish { q.bind_delivery(delivery) } else { q };
-        let res = q
-            .bind(task_id)
-            .bind(item as i64)
-            .bind(fence.token())
-            .bind(task_id)
-            .bind(fence.token())
-            .execute(&self.pool)
-            .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-        self.touch(task_id).await?;
-        Ok(true)
+        self.sqlite_set_item_state(task_id, item, state, error, fence, delivery)
+            .await
     }
 
     async fn set_item_failed(
         &self, task_id: &str, item: usize, error: &TaskError, models: &[String], fence: Fence<'_>,
         delivery: Delivery<'_>,
     ) -> Result<bool> {
-        let error_json = error.to_json()?;
-        let mut tx = self.pool.begin().await?;
-        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET state = ?, error = ?, {DELIVERY_SET}
-             WHERE task_id = ? AND idx = ? AND state IN ('queued', 'processing', 'retrying')
-               AND {ITEM_FENCE}"
-        )))
-        .bind(ItemState::Failed.as_str())
-        .bind(&error_json);
-        let res = q
-            .bind_delivery(delivery)
-            .bind(task_id)
-            .bind(item as i64)
-            .bind(fence.token())
-            .bind(task_id)
-            .bind(fence.token())
-            .execute(&mut *tx)
-            .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false); // dropping `tx` rolls it back
-        }
-        for label in models {
-            sqlx::query(
-                "INSERT INTO model_results (task_id, item_idx, label, state, output_json, error)
-                 VALUES (?, ?, ?, ?, NULL, ?)
-                 ON CONFLICT(task_id, item_idx, label) DO UPDATE SET
-                    state = excluded.state,
-                    output_json = excluded.output_json,
-                    error = excluded.error,
-                    triggered_labels = NULL,
-                    low_quality = 0,
-                    config_revision = NULL",
-            )
-            .bind(task_id)
-            .bind(item as i64)
-            .bind(label)
-            .bind(ModelState::Failed.as_str())
-            .bind(&error_json)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
-            .bind(SystemTime::now().unix_secs())
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
+        self.sqlite_set_item_failed(task_id, item, error, models, fence, delivery)
+            .await
     }
 
     async fn upsert_model_result(
         &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool> {
-        let output_json = match &result.output {
-            Some(o) => Some(serde_json::to_string(o)?),
-            None => None,
-        };
-        // INSERT … SELECT … WHERE, so a fenced-out write inserts nothing.
-        let res = sqlx::query(
-            "INSERT INTO model_results
-                (task_id, item_idx, label, state, output_json, error, triggered_labels, low_quality,
-                 config_revision)
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
-             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
-             ON CONFLICT(task_id, item_idx, label) DO UPDATE SET
-                state = excluded.state,
-                output_json = excluded.output_json,
-                error = excluded.error,
-                triggered_labels = excluded.triggered_labels,
-                low_quality = excluded.low_quality,
-                config_revision = excluded.config_revision",
-        )
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(label)
-        .bind(result.state.as_str())
-        .bind(output_json)
-        .bind(result.error.as_ref().map(TaskError::to_json).transpose()?)
-        .bind(triggered_to_json(&result.triggered_labels)?)
-        .bind(result.low_quality)
-        .bind(result.config_revision.as_deref())
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-        self.touch(task_id).await?;
-        Ok(true)
+        self.sqlite_upsert_model_result(task_id, item, label, result, fence)
+            .await
     }
 
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
-        // `BEGIN IMMEDIATE`: the write lock from the start, so nothing
-        // changes the task between the reads and the writes.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let state: Option<String> = sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(state) = state else {
-            return Ok(None);
-        };
-        if state == TaskState::Deleted.as_str() {
-            return Ok(Some(DeletedTask::default()));
-        }
-        let items: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT input_json, content_hash FROM items WHERE task_id = ?")
-                .bind(id)
-                .fetch_all(&mut *tx)
-                .await?;
-        // Children first: the cascades would do it, but this doesn't depend
-        // on them.
-        for stmt in [
-            "DELETE FROM frames WHERE task_id = ?",
-            "DELETE FROM model_results WHERE task_id = ?",
-            "DELETE FROM items WHERE task_id = ?",
-        ] {
-            sqlx::query(stmt).bind(id).execute(&mut *tx).await?;
-        }
-        sqlx::query(
-            "UPDATE tasks SET state = ?, metadata_json = NULL, claim = NULL, claimed_by = NULL,
-                lease_until = NULL, pin = NULL, finished_at = NULL, updated_at = ?
-             WHERE id = ?",
-        )
-        .bind(TaskState::Deleted.as_str())
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        let mut hashes: Vec<&str> = items.iter().filter_map(|(_, h)| h.as_deref()).collect();
-        hashes.sort_unstable();
-        hashes.dedup();
-        let mut cache_entries = 0;
-        if !hashes.is_empty() {
-            let hashes = serde_json::to_string(&hashes)?;
-            for stmt in [
-                "DELETE FROM url_cache WHERE content_hash IN (SELECT value FROM json_each(?))",
-                "DELETE FROM cache WHERE content_hash IN (SELECT value FROM json_each(?))",
-            ] {
-                cache_entries += sqlx::query(stmt)
-                    .bind(&hashes)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-            }
-        }
-        tx.commit().await?;
-        Ok(Some(DeletedTask {
-            deleted_now: true,
-            uploads: items
-                .iter()
-                .filter_map(|(input, _)| Input::stored_upload_path(input))
-                .collect(),
-            cache_entries,
-        }))
+        self.sqlite_delete_task(id).await
     }
 
     async fn append_samples(
         &self, task_id: &str, item: usize, label: &str, samples: &[Sample], fence: Fence<'_>,
     ) -> Result<bool> {
-        if samples.is_empty() {
-            return Ok(false);
-        }
-        let mut tx = self.pool.begin().await?;
-        for sample in samples {
-            let class_json = serde_json::to_string(&sample.classification)?;
-            // INSERT … SELECT … WHERE, so a fenced-out write inserts nothing
-            // (and a deleted task's frames are not written again).
-            let res = sqlx::query(
-                "INSERT INTO frames (task_id, item_idx, label, frame_index, timestamp, class_json)
-                 SELECT ?, ?, ?, ?, ?, ?
-                 WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
-                 ON CONFLICT(task_id, item_idx, label, frame_index) DO UPDATE SET
-                    timestamp = excluded.timestamp,
-                    class_json = excluded.class_json",
-            )
-            .bind(task_id)
-            .bind(item as i64)
-            .bind(label)
-            .bind(sample.index as i64)
-            .bind(sample.start)
-            .bind(class_json)
-            .bind(fence.token())
-            .bind(task_id)
-            .bind(fence.token())
-            .execute(&mut *tx)
-            .await?;
-            if res.rows_affected() == 0 {
-                return Ok(false); // dropping `tx` rolls it back
-            }
-        }
-        tx.commit().await?;
-        Ok(true)
+        self.sqlite_append_samples(task_id, item, label, samples, fence)
+            .await
     }
 
     async fn load_samples(&self, task_id: &str, item: usize, label: &str) -> Result<Vec<Sample>> {
-        let rows = sqlx::query(
-            "SELECT frame_index, timestamp, class_json
-             FROM frames WHERE task_id = ? AND item_idx = ? AND label = ?
-             ORDER BY frame_index",
-        )
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(label)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut samples = Vec::with_capacity(rows.len());
-        for r in rows {
-            let index: i64 = r.try_get("frame_index")?;
-            let timestamp: f64 = r.try_get("timestamp")?;
-            let class_json: String = r.try_get("class_json")?;
-            let classification: Classification = serde_json::from_str(&class_json)?;
-            samples.push(Sample::frame(index as u32, timestamp, classification));
-        }
-        Ok(samples)
+        self.sqlite_load_samples(task_id, item, label).await
     }
 
     async fn set_steps_completed(
         &self, task_id: &str, item: usize, label: &str, steps: u32, fence: Fence<'_>,
     ) -> Result<bool> {
-        // Upsert so a scan that hasn't recorded a result row yet still works;
-        // INSERT … SELECT … WHERE, so a fenced-out write inserts nothing.
-        let res = sqlx::query(
-            "INSERT INTO model_results (task_id, item_idx, label, state, steps_completed)
-             SELECT ?, ?, ?, 'processing', ?
-             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
-             ON CONFLICT(task_id, item_idx, label) DO UPDATE SET
-                steps_completed = excluded.steps_completed",
-        )
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(label)
-        .bind(steps as i64)
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_set_steps_completed(task_id, item, label, steps, fence)
+            .await
     }
 
     async fn steps_completed(&self, task_id: &str, item: usize, label: &str) -> Result<u32> {
-        let v: Option<i64> = sqlx::query_scalar(
-            "SELECT steps_completed FROM model_results
-             WHERE task_id = ? AND item_idx = ? AND label = ?",
-        )
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(label)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(v.unwrap_or(0) as u32)
+        self.sqlite_steps_completed(task_id, item, label).await
     }
 
     async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>> {
-        let rows = sqlx::query("SELECT state, COUNT(*) AS n FROM tasks GROUP BY state")
-            .fetch_all(&self.pool)
-            .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let state = r.try_get::<String, _>("state")?.parse::<TaskState>()?;
-            let n: i64 = r.try_get("n")?;
-            out.push((state, n as u64));
-        }
-        Ok(out)
+        self.sqlite_count_tasks_by_state().await
     }
 
     async fn load_incomplete_tasks(&self) -> Result<Vec<Task>> {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE state IN ('queued', 'processing') ORDER BY created_at",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut tasks = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(t) = self.load_task(&id).await? {
-                tasks.push(t);
-            }
-        }
-        Ok(tasks)
+        self.sqlite_load_incomplete_tasks().await
     }
 
     async fn increment_attempts(&self, id: &str) -> Result<u32> {
-        let n: i64 = sqlx::query_scalar(
-            "UPDATE tasks SET attempts = attempts + 1, updated_at = ? WHERE id = ? RETURNING attempts",
-        )
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(n as u32)
+        self.sqlite_increment_attempts(id).await
     }
 
     fn shared(&self) -> bool {
@@ -1025,770 +155,198 @@ impl Storage for SqliteStorage {
         &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
         after: Option<&TaskCursor>, limit: usize,
     ) -> Result<Vec<Claimable>> {
-        let mut sql = format!(
-            "SELECT {CLAIMABLE_FIELDS}
-             FROM tasks
-             WHERE {CLAIMABLE_STATE} AND {} AND id NOT IN (SELECT value FROM json_each(?))",
-            lease_clause(mode)
-        );
-        let mut binds = vec![
-            Bind::Text(Some(node.into())),
-            Bind::Text(Some(node.into())),
-            Bind::Int(grace.as_millis() as i64),
-            Bind::Text(Some(serde_json::to_string(skip)?)),
-        ];
-        if mode != ClaimMode::Force {
-            sql.push_str(" AND ");
-            sql.push_str(PIN_CLAUSE);
-            binds.push(Bind::Text(Some(node.into())));
-            binds.push(Bind::Int(grace.as_millis() as i64));
-        }
-        if let Some(c) = after {
-            sql.push_str(" AND (created_at > ? OR (created_at = ? AND id > ?))");
-            binds.push(Bind::Int(c.created_at));
-            binds.push(Bind::Int(c.created_at));
-            binds.push(Bind::Text(Some(c.id.clone())));
-        }
-        let _ = write!(sql, " ORDER BY created_at, id LIMIT {}", limit.max(1));
-        // Assembled from fixed fragments and `?` placeholders only.
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-        for b in binds {
-            q = match b {
-                Bind::Text(v) => q.bind(v),
-                Bind::Int(v) => q.bind(v),
-            };
-        }
-        let mut out = Vec::new();
-        for r in q.fetch_all(&self.pool).await? {
-            out.push(Claimable {
-                id: r.try_get("id")?,
-                state: r.try_get::<String, _>("state")?.parse()?,
-                created_at: r.try_get("created_at")?,
-                abandoned_pin: r.try_get("abandoned_pin")?,
-                pinned_here: r.try_get("pinned_here")?,
-                stale: r.try_get("stale")?,
-            });
-        }
-        Ok(out)
+        self.sqlite_claimable_tasks(mode, node, skip, grace, after, limit)
+            .await
     }
 
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
     ) -> Result<Option<u32>> {
-        // SET's right-hand sides see the row as it was: `claim` is the one
-        // being replaced.
-        let mut sql = format!(
-            "UPDATE tasks SET attempts = attempts + (CASE WHEN claim IS NOT NULL THEN 1 ELSE 0 END),
-                claim = ?, claimed_by = ?, lease_until = {} + ?
-             WHERE id = ? AND {CLAIMABLE_STATE} AND {}",
-            now_ms!(),
-            lease_clause(mode)
-        );
-        if mode != ClaimMode::Force {
-            sql.push_str(" AND ");
-            sql.push_str(PIN_CLAUSE);
-        }
-        sql.push_str(" RETURNING attempts");
-        let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
-            .bind(lease.token)
-            .bind(lease.holder())
-            .bind(lease.ttl_ms())
-            .bind(id);
-        if mode != ClaimMode::Force {
-            q = q.bind(lease.node).bind(grace.as_millis() as i64);
-        }
-        Ok(q.fetch_optional(&self.pool).await?.map(|n| n as u32))
+        self.sqlite_claim_task(id, lease, mode, grace).await
     }
 
     async fn renew_claims(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewal>> {
-        let mut out = Vec::with_capacity(held.len());
-        for h in held {
-            let state: Option<String> = sqlx::query_scalar(concat!(
-                "UPDATE tasks SET lease_until = ",
-                now_ms!(),
-                " + ? WHERE id = ? AND claim = ? RETURNING state"
-            ))
-            .bind(ttl.as_millis() as i64)
-            .bind(&h.task_id)
-            .bind(&h.token)
-            .fetch_optional(&self.pool)
-            .await?;
-            out.push(match state {
-                Some(s) => Renewal::Held(s.parse()?),
-                None => Renewal::Lost,
-            });
-        }
-        Ok(out)
+        self.sqlite_renew_claims(held, ttl).await
     }
 
     async fn release_claims(&self, held: &[Held]) -> Result<u64> {
-        let mut released = 0;
-        for h in held {
-            let res = sqlx::query(concat!(
-                "UPDATE tasks SET claim = NULL, claimed_by = NULL, lease_until = ",
-                now_ms!(),
-                " WHERE id = ? AND claim = ?"
-            ))
-            .bind(&h.task_id)
-            .bind(&h.token)
-            .execute(&self.pool)
-            .await?;
-            released += res.rows_affected();
-        }
-        Ok(released)
+        self.sqlite_release_claims(held).await
     }
 
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>> {
-        let rows = sqlx::query(
-            "SELECT task_id, idx FROM items
-             WHERE webhook_delivered = 0 AND state IN ('completed', 'failed', 'cancelled')",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let task_id: String = r.try_get("task_id")?;
-            let idx: i64 = r.try_get("idx")?;
-            out.push(PendingWebhook {
-                task_id,
-                item_index: idx as usize,
-            });
-        }
-        Ok(out)
+        self.sqlite_items_pending_webhook().await
     }
 
     async fn claim_pending_webhooks(
         &self, holder: &str, target: Option<&str>, mode: ClaimMode, ttl: Duration, limit: usize,
     ) -> Result<Vec<PendingWebhook>> {
-        let open = delivery_clause(mode);
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET webhook_claim = ?, webhook_claim_until = {} + ?
-             WHERE rowid IN (SELECT rowid FROM items
-                 WHERE webhook_delivered = 0 AND state IN ('completed', 'failed', 'cancelled')
-                   AND (? IS NULL OR webhook_target IS NULL OR webhook_target = ?)
-                   AND {open}
-                 ORDER BY random() LIMIT ?)
-             RETURNING task_id, idx",
-            now_ms!()
-        )))
-        .bind(holder)
-        .bind(ttl.as_millis() as i64)
-        .bind(target)
-        .bind(target)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let task_id: String = r.try_get("task_id")?;
-            let idx: i64 = r.try_get("idx")?;
-            out.push(PendingWebhook {
-                task_id,
-                item_index: idx as usize,
-            });
-        }
-        Ok(out)
+        self.sqlite_claim_pending_webhooks(holder, target, mode, ttl, limit)
+            .await
     }
 
     async fn renew_webhook_claims(
         &self, holder: &str, items: &[PendingWebhook], ttl: Duration,
     ) -> Result<Vec<bool>> {
-        let mut out = Vec::with_capacity(items.len());
-        for p in items {
-            let res = sqlx::query(concat!(
-                "UPDATE items SET webhook_claim_until = ",
-                now_ms!(),
-                " + ? WHERE task_id = ? AND idx = ? AND webhook_delivered = 0 AND webhook_claim = ?"
-            ))
-            .bind(ttl.as_millis() as i64)
-            .bind(&p.task_id)
-            .bind(p.item_index as i64)
-            .bind(holder)
-            .execute(&self.pool)
-            .await?;
-            out.push(res.rows_affected() > 0);
-        }
-        Ok(out)
+        self.sqlite_renew_webhook_claims(holder, items, ttl).await
     }
 
     async fn release_webhook_claim(
         &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE items SET webhook_claim = NULL, webhook_claim_until = NULL
-             WHERE task_id = ? AND idx = ? AND webhook_delivered = 0 AND webhook_claim = ?",
-        )
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(holder)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_release_webhook_claim(task_id, item, holder)
+            .await
     }
 
     async fn mark_webhook_delivered(
         &self, task_id: &str, item: usize, holder: &str,
     ) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE items SET webhook_delivered = 1, webhook_claim = NULL, webhook_claim_until = NULL
-             WHERE task_id = ? AND idx = ? AND webhook_delivered = 0 AND webhook_claim = ?",
-        )
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(holder)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_mark_webhook_delivered(task_id, item, holder)
+            .await
     }
 
     async fn set_item_retries(
         &self, task_id: &str, item: usize, retries: u32, fence: Fence<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET retries = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
-        )))
-        .bind(retries as i64)
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-        self.touch(task_id).await?;
-        Ok(true)
+        self.sqlite_set_item_retries(task_id, item, retries, fence)
+            .await
     }
 
     async fn set_item_content_hash(
         &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET content_hash = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
-        )))
-        .bind(content_hash)
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-        self.touch(task_id).await?;
-        Ok(true)
+        self.sqlite_set_item_content_hash(task_id, item, content_hash, fence)
+            .await
     }
 
     async fn set_item_stopped_by(
         &self, task_id: &str, item: usize, model: Option<&str>, fence: Fence<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET stopped_by = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
-        )))
-        .bind(model)
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-        self.touch(task_id).await?;
-        Ok(true)
+        self.sqlite_set_item_stopped_by(task_id, item, model, fence)
+            .await
     }
 
     async fn set_item_pipeline_revision(
         &self, task_id: &str, item: usize, revision: &str, fence: Fence<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE items SET pipeline_revision = ? WHERE task_id = ? AND idx = ? AND {ITEM_FENCE}"
-        )))
-        .bind(revision)
-        .bind(task_id)
-        .bind(item as i64)
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-        self.touch(task_id).await?;
-        Ok(true)
+        self.sqlite_set_item_pipeline_revision(task_id, item, revision, fence)
+            .await
     }
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
-        let res =
-            sqlx::query("DELETE FROM tasks WHERE state IN ('completed', 'failed', 'cancelled', 'deleted') AND updated_at < ?")
-                .bind(cutoff_unix_secs)
-                .execute(&self.pool)
-                .await?;
-        Ok(res.rows_affected())
+        self.sqlite_purge_finished_before(cutoff_unix_secs).await
     }
 
     async fn cache_lookup(
         &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<ModelOutput>> {
-        let row = sqlx::query(
-            "SELECT output_json FROM cache
-             WHERE content_hash = ? AND model = ? AND revision = ? AND created_at >= ?",
-        )
-        .bind(content_hash)
-        .bind(model)
-        .bind(revision)
-        .bind(fresh_after)
-        .fetch_optional(&self.pool)
-        .await?;
-        match row {
-            Some(r) => {
-                let json: String = r.get("output_json");
-                Ok(Some(serde_json::from_str(&json)?))
-            }
-            None => Ok(None),
-        }
+        self.sqlite_cache_lookup(content_hash, model, revision, fresh_after)
+            .await
     }
 
     async fn cache_store(
         &self, task_id: &str, content_hash: &str, model: &str, revision: &str,
         output: &ModelOutput, fence: Fence<'_>,
     ) -> Result<bool> {
-        let json = serde_json::to_string(output)?;
-        let res = sqlx::query(
-            "INSERT INTO cache (content_hash, model, revision, output_json, created_at)
-             SELECT ?, ?, ?, ?, ?
-             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
-             ON CONFLICT(content_hash, model, revision) DO UPDATE SET
-                output_json = excluded.output_json, created_at = excluded.created_at",
-        )
-        .bind(content_hash)
-        .bind(model)
-        .bind(revision)
-        .bind(json)
-        .bind(SystemTime::now().unix_secs())
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_cache_store(task_id, content_hash, model, revision, output, fence)
+            .await
     }
 
     async fn url_cache_lookup(
         &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>> {
-        let row = sqlx::query(
-            "SELECT content_hash FROM url_cache
-             WHERE url_hash = ? AND model = ? AND revision = ? AND created_at >= ?",
-        )
-        .bind(url_hash)
-        .bind(model)
-        .bind(revision)
-        .bind(fresh_after)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| r.get::<String, _>("content_hash")))
+        self.sqlite_url_cache_lookup(url_hash, model, revision, fresh_after)
+            .await
     }
 
     async fn url_cache_store(
         &self, task_id: &str, url_hash: &str, model: &str, revision: &str, content_hash: &str,
         fence: Fence<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(
-            "INSERT INTO url_cache (url_hash, model, revision, content_hash, created_at)
-             SELECT ?, ?, ?, ?, ?
-             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id = ? AND claim = ?)
-             ON CONFLICT(url_hash, model, revision) DO UPDATE SET
-                content_hash = excluded.content_hash, created_at = excluded.created_at",
-        )
-        .bind(url_hash)
-        .bind(model)
-        .bind(revision)
-        .bind(content_hash)
-        .bind(SystemTime::now().unix_secs())
-        .bind(fence.token())
-        .bind(task_id)
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_url_cache_store(task_id, url_hash, model, revision, content_hash, fence)
+            .await
     }
 
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let a = sqlx::query("DELETE FROM cache WHERE created_at < ?")
-            .bind(cutoff_unix_secs)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        let b = sqlx::query("DELETE FROM url_cache WHERE created_at < ?")
-            .bind(cutoff_unix_secs)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        tx.commit().await?;
-        Ok(a + b)
+        self.sqlite_purge_cache_before(cutoff_unix_secs).await
     }
 
     async fn auth_key(&self) -> Result<Option<SharedKey>> {
-        let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT public_key, created_by FROM auth_key WHERE slot = 'current'")
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.map(|(public_key, node)| SharedKey { public_key, node }))
+        self.sqlite_auth_key().await
     }
 
     async fn publish_auth_key(&self, public_key: &str, node: &str) -> Result<SharedKey> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO auth_key (slot, public_key, created_by, created_at)
-             VALUES ('current', ?, ?, ?) ON CONFLICT(slot) DO NOTHING",
-        )
-        .bind(public_key)
-        .bind(node)
-        .bind(SystemTime::now().unix_secs())
-        .execute(&mut *tx)
-        .await?;
-        let (public_key, node): (String, Option<String>) =
-            sqlx::query_as("SELECT public_key, created_by FROM auth_key WHERE slot = 'current'")
-                .fetch_one(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        Ok(SharedKey { public_key, node })
+        self.sqlite_publish_auth_key(public_key, node).await
     }
 
     async fn replace_auth_key(&self, public_key: &str, node: &str) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO auth_key (slot, public_key, created_by, created_at)
-             VALUES ('current', ?, ?, ?)
-             ON CONFLICT(slot) DO UPDATE SET public_key = excluded.public_key,
-                created_by = excluded.created_by, created_at = excluded.created_at",
-        )
-        .bind(public_key)
-        .bind(node)
-        .bind(SystemTime::now().unix_secs())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.sqlite_replace_auth_key(public_key, node).await
     }
 
     async fn add_revocation(&self, revocation: &Revocation) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO revocations (kind, value, revoked_at) VALUES (?, ?, ?)
-             ON CONFLICT(kind, value) DO UPDATE SET revoked_at = excluded.revoked_at",
-        )
-        .bind(revocation.kind())
-        .bind(revocation.value())
-        .bind(SystemTime::now().unix_secs())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.sqlite_add_revocation(revocation).await
     }
 
     async fn remove_revocation(&self, revocation: &Revocation) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM revocations WHERE kind = ? AND value = ?")
-            .bind(revocation.kind())
-            .bind(revocation.value())
-            .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected() > 0)
+        self.sqlite_remove_revocation(revocation).await
     }
 
     async fn revocations(&self) -> Result<Vec<Revocation>> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT kind, value FROM revocations ORDER BY kind, value")
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(kind, value)| Revocation::from_parts(&kind, &value))
-            .collect())
+        self.sqlite_revocations().await
     }
 
     async fn blocklist_create(&self, list: &str) -> Result<ListHeader> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO pdq_list (list, version, epoch, count, purged_version, created_at)
-             VALUES (?, 0, lower(hex(randomblob(16))), 0, 0, ?) ON CONFLICT(list) DO NOTHING",
-        )
-        .bind(list)
-        .bind(SystemTime::now().unix_secs())
-        .execute(&mut *tx)
-        .await?;
-        let header = list_header(&mut tx, list).await?;
-        tx.commit().await?;
-        header.ok_or_else(|| StorageError::NoSuchList(list.to_string()))
+        self.sqlite_blocklist_create(list).await
     }
 
     async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
-        let mut conn = self.pool.acquire().await?;
-        list_header(&mut conn, list).await
+        self.sqlite_blocklist_header(list).await
     }
 
     async fn blocklist_apply(
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
-        let BlocklistWrite { adds, removes } = BlocklistWrite::new(adds, removes)?;
-        let ts = SystemTime::now().unix_secs();
-        let mut tx = self.pool.begin().await?;
-        // The bump first: a transaction that reads before it writes fails
-        // with SQLITE_BUSY_SNAPSHOT (no busy wait) when another writer
-        // commits in between. A write that changes nothing rolls it back.
-        let Some((version, epoch)) = sqlx::query_as::<_, (i64, String)>(
-            "UPDATE pdq_list SET version = version + 1 WHERE list = ? RETURNING version, epoch",
-        )
-        .bind(list)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Err(StorageError::NoSuchList(list.to_string()));
-        };
-        let (mut changed, mut gained) = (0u64, 0i64);
-        for add in &adds {
-            let old: Option<(bool, bool)> = sqlx::query_as(
-                "SELECT removed = 0, removed = 0 AND category = ? AND reference IS ?
-                 FROM pdq_entry WHERE list = ? AND hash = ?",
-            )
-            .bind(i64::from(add.category))
-            .bind(add.reference.as_deref())
-            .bind(list)
-            .bind(&add.hash)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let active = match old {
-                Some((_, true)) => continue,
-                Some((active, _)) => active,
-                None => false,
-            };
-            sqlx::query(
-                "INSERT INTO pdq_entry
-                    (list, hash, category, reference, removed, version, updated_by, updated_at)
-                 VALUES (?, ?, ?, ?, 0, ?, ?, ?)
-                 ON CONFLICT(list, hash) DO UPDATE SET category = excluded.category,
-                    reference = excluded.reference, removed = 0, version = excluded.version,
-                    updated_by = excluded.updated_by, updated_at = excluded.updated_at",
-            )
-            .bind(list)
-            .bind(&add.hash)
-            .bind(i64::from(add.category))
-            .bind(add.reference.as_deref())
-            .bind(version)
-            .bind(actor)
-            .bind(ts)
-            .execute(&mut *tx)
-            .await?;
-            changed += 1;
-            if !active {
-                gained += 1;
-            }
-        }
-        for hash in &removes {
-            let n = sqlx::query(
-                "UPDATE pdq_entry SET removed = 1, reference = NULL, version = ?, updated_by = ?,
-                    updated_at = ?
-                 WHERE list = ? AND hash = ? AND removed = 0",
-            )
-            .bind(version)
-            .bind(actor)
-            .bind(ts)
-            .bind(list)
-            .bind(hash)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            changed += n;
-            gained -= n as i64;
-        }
-        if changed == 0 {
-            tx.rollback().await?;
-            return Ok(ListVersion {
-                version: (version - 1) as u64,
-                epoch,
-                changed: 0,
-            });
-        }
-        sqlx::query("UPDATE pdq_list SET count = count + ? WHERE list = ?")
-            .bind(gained)
-            .bind(list)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(ListVersion {
-            version: version as u64,
-            epoch,
-            changed,
-        })
+        self.sqlite_blocklist_apply(list, adds, removes, actor)
+            .await
     }
 
     async fn blocklist_remove_reference(
         &self, list: &str, reference: &str, actor: &str,
     ) -> Result<(ListVersion, Vec<String>)> {
-        if reference.is_empty() {
-            return Err(StorageError::Invalid("the reference is empty".into()));
-        }
-        let mut tx = self.pool.begin().await?;
-        // The bump first, as in `blocklist_apply`.
-        let Some((version, epoch)) = sqlx::query_as::<_, (i64, String)>(
-            "UPDATE pdq_list SET version = version + 1 WHERE list = ? RETURNING version, epoch",
-        )
-        .bind(list)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Err(StorageError::NoSuchList(list.to_string()));
-        };
-        // One range of `idx_pdq_entry_reference`.
-        let mut removed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "UPDATE pdq_entry SET removed = 1, reference = NULL, version = ?, updated_by = ?,
-                updated_at = ?
-             WHERE list = ? AND reference = ? AND removed = 0 AND {PDQ_ENTRY_VALID}
-             RETURNING hash"
-        )))
-        .bind(version)
-        .bind(actor)
-        .bind(SystemTime::now().unix_secs())
-        .bind(list)
-        .bind(reference)
-        .fetch_all(&mut *tx)
-        .await?;
-        if removed.is_empty() {
-            tx.rollback().await?;
-            return Ok((
-                ListVersion {
-                    version: (version - 1) as u64,
-                    epoch,
-                    changed: 0,
-                },
-                removed,
-            ));
-        }
-        sqlx::query("UPDATE pdq_list SET count = count - ? WHERE list = ?")
-            .bind(removed.len() as i64)
-            .bind(list)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        removed.sort();
-        Ok((
-            ListVersion {
-                version: version as u64,
-                epoch,
-                changed: removed.len() as u64,
-            },
-            removed,
-        ))
+        self.sqlite_blocklist_remove_reference(list, reference, actor)
+            .await
     }
 
     async fn blocklist_changes(
         &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
-        let Some(cursor) = ChangeCursor::new(after, limit) else {
-            return Ok(Vec::new());
-        };
-        // The row-value comparison is one range of `idx_pdq_entry_version`.
-        let rows: Vec<(String, i64, Option<String>, bool, i64)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT hash, category, reference, removed, version FROM pdq_entry
-                 WHERE list = ? AND (version, hash) > (?, ?) AND {PDQ_ENTRY_VALID}
-                 ORDER BY version, hash LIMIT ?"
-            )))
-            .bind(list)
-            .bind(cursor.version)
-            .bind(cursor.hash)
-            .bind(cursor.limit)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(hash, category, reference, removed, version)| BlocklistChange {
-                    entry: BlockedHash {
-                        hash,
-                        category: category as u32,
-                        reference,
-                    },
-                    removed,
-                    version: version as u64,
-                },
-            )
-            .collect())
+        self.sqlite_blocklist_changes(list, after, limit).await
     }
 
     async fn blocklist_page(
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
-        let cursor = PageCursor::new(after_hash, limit);
-        let rows: Vec<(String, i64, Option<String>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT hash, category, reference FROM pdq_entry
-                 WHERE list = ? AND hash > ? AND removed = 0 AND {PDQ_ENTRY_VALID}
-                 ORDER BY hash LIMIT ?"
-            )))
-            .bind(list)
-            .bind(cursor.after)
-            .bind(cursor.limit)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(hash, category, reference)| BlockedHash {
-                hash,
-                category: category as u32,
-                reference,
-            })
-            .collect())
+        self.sqlite_blocklist_page(list, after_hash, limit).await
     }
 
     async fn blocklist_get(&self, list: &str, hash: &str) -> Result<Option<BlockedHash>> {
-        let row: Option<(String, i64, Option<String>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT hash, category, reference FROM pdq_entry
-                 WHERE list = ? AND hash = ? AND removed = 0 AND {PDQ_ENTRY_VALID}"
-            )))
-            .bind(list)
-            .bind(hash.to_ascii_lowercase())
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|(hash, category, reference)| BlockedHash {
-            hash,
-            category: category as u32,
-            reference,
-        }))
+        self.sqlite_blocklist_get(list, hash).await
     }
-}
-
-/// The header of `list`, if it exists.
-async fn list_header(conn: &mut sqlx::SqliteConnection, list: &str) -> Result<Option<ListHeader>> {
-    let row: Option<(i64, String, i64, i64)> =
-        sqlx::query_as("SELECT version, epoch, count, purged_version FROM pdq_list WHERE list = ?")
-            .bind(list)
-            .fetch_optional(&mut *conn)
-            .await?;
-    Ok(
-        row.map(|(version, epoch, count, purged_version)| ListHeader {
-            version: version as u64,
-            epoch,
-            count: count as u64,
-            purged_version: purged_version as u64,
-        }),
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use apollo_config::SqliteConfig;
-    use apollo_domain::{Classification, Input, Item, Prediction, Sample, Url};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    use apollo_config::SqliteConfig;
+    use apollo_domain::{
+        Classification, Input, Item, ItemState, ModelOutput, ModelResult, ModelState, Prediction,
+        Sample, SystemTimeExt, Task, TaskState, Url,
+    };
+
+    use super::SqliteStorage;
+    use crate::{ClaimMode, Delivery, Fence, PendingWebhook, Storage};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
