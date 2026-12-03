@@ -9,7 +9,7 @@
 //! - `registry`  — loaded-model registry + submission validation
 //! - `ext`       — methods on other crates' types: scan assembly, what fired
 //! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
-//! - `webhook`   — task-event delivery via an injected sink
+//! - `webhook`   — task-event delivery via an injected sink (`webhook_sink`)
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
 //! - `live`      — the reloadable part of the engine
 //! - `dto`       — data types: submissions, status, catalog, load, events
@@ -28,17 +28,18 @@ mod dto;
 mod engine;
 mod error;
 mod ext;
-mod gate;
 mod lease;
 mod lifecycle;
 mod live;
 mod load;
 mod memory;
 mod metrics;
+mod priority_gate;
 mod registry;
 mod scheduler;
 mod watch;
 mod webhook;
+mod webhook_sink;
 mod worker;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -60,6 +61,6 @@ pub use error::{EngineError, Overload};
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle, Phase, Step};
 pub use load::{DEGRADED, LoadSnapshot};
 pub use watch::TaskWatch;
-pub use webhook::{WebhookError, WebhookSink};
+pub use webhook_sink::{WebhookError, WebhookSink};
 
 pub(crate) use engine::{Inner, LoadHook, Reservation, joined};

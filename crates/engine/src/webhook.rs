@@ -4,14 +4,12 @@
 //! on (processing, retrying), and a finished event once it is completed, failed
 //! or cancelled — and tracks a delivered flag for finished events so they
 //! survive restarts; the *how* (converting to the wire format and making the
-//! gRPC call) is injected as a [`WebhookSink`] by the server/app layer, so this
+//! gRPC call) is injected as a [`WebhookSink`](crate::WebhookSink) by the server/app layer, so this
 //! crate stays free of the protobuf types.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-use async_trait::async_trait;
 
 use apollo_domain::{Task, TaskState};
 use apollo_storage::{ClaimMode, Delivery, PendingWebhook};
@@ -19,32 +17,6 @@ use apollo_storage::{ClaimMode, Delivery, PendingWebhook};
 use crate::dto::{EventKind, TaskEvent};
 use crate::live::Live;
 use crate::{Engine, Inner};
-
-/// An error from a webhook delivery attempt.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct WebhookError(pub String);
-
-impl From<String> for WebhookError {
-    fn from(s: String) -> Self {
-        WebhookError(s)
-    }
-}
-
-/// Receives task events. Finished events are at-least-once (a failed delivery
-/// is retried periodically and on the next startup); progress events are
-/// best-effort.
-// `async_trait` marks the boxed-future methods `#[must_use]`; clippy >= 1.99
-// reports that as `double_must_use`.
-#[allow(clippy::double_must_use)]
-#[async_trait]
-pub trait WebhookSink: Send + Sync {
-    async fn deliver(&self, event: &TaskEvent) -> Result<(), WebhookError>;
-
-    /// The receiver this sink delivers to. Instances sharing a database send
-    /// each other's pending events only when their sinks' targets are equal.
-    fn target(&self) -> String;
-}
 
 /// The most finished webhooks this process delivers at once: their claims
 /// are renewed in one go, which must fit in a renewal period.

@@ -13,8 +13,8 @@ use tokio::sync::broadcast;
 
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
-use crate::gate::PriorityGate;
 use crate::live::Live;
+use crate::priority_gate::PriorityGate;
 use crate::registry::{Registry, WorkerEnv};
 use crate::{Lifecycle, WebhookSink, blocklist, lease, metrics, watch, worker};
 

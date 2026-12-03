@@ -25,7 +25,7 @@ use apollo_storage::Delivery;
 use crate::Engine;
 use crate::error::EngineError;
 use crate::ext::{Flagging, InputExt, ItemExt, ModelResultExt, ScanExt};
-use crate::gate::GatePermit;
+use crate::priority_gate::GatePermit;
 use crate::worker::{InputShape, ModelHandle};
 
 /// How long to wait for a cold model to download and load. Separate from (and
