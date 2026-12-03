@@ -12,7 +12,7 @@
 use std::cmp::Ordering;
 
 use apollo_config::{Aggregation, SamplingKind, SamplingStep};
-use apollo_domain::{Classification, Prediction, select_top};
+use apollo_domain::{Classification, Prediction};
 
 use crate::error::MediaError;
 use crate::ffmpeg::VideoInfo;
@@ -350,7 +350,7 @@ pub fn aggregate(per_frame: &[Classification], how: Aggregation) -> Classificati
 
     // Taxonomy results are flat predictions like any other model now, so there is
     // a single rollup: the standard top-5 ∪ >0.90 selection.
-    Classification::new(select_top(predictions))
+    Classification::from_top(predictions)
 }
 
 /// Whether any trigger label is predicted at or above `threshold` — the

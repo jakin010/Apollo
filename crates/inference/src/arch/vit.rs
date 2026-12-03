@@ -4,7 +4,7 @@ use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
 use candle_transformers::models::vit;
 
-use apollo_domain::{Classification, DecodedImage, Label, select_top};
+use apollo_domain::{Classification, DecodedImage, Label};
 
 use crate::ImageClassifier;
 use crate::error::InferenceError;
@@ -60,7 +60,7 @@ impl ImageClassifier for VitClassifier {
                 .zip(row)
                 .map(|(label, score)| label.predict(score))
                 .collect::<Vec<_>>();
-            out.push(Classification::new(select_top(preds)));
+            out.push(Classification::from_top(preds));
         }
         Ok(out)
     }

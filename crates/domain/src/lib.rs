@@ -26,7 +26,7 @@ pub use name::ParseNameError;
 pub use node_id::NodeId;
 pub use result::{
     Classification, Label, ListMatch, ModelOutput, PerceptualHash, Prediction, Sample, Scan,
-    Segment, TextOutput, TimedText, select_top,
+    Segment, TextOutput, TimedText,
 };
 pub use revocation::Revocation;
 pub use task::{

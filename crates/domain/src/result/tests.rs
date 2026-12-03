@@ -1,4 +1,4 @@
-use super::{ModelOutput, Prediction, TextOutput, select_top};
+use super::{Classification, ModelOutput, Prediction, TextOutput};
 
 fn p(label: u32, score: f32) -> Prediction {
     Prediction::new(label, "", score)
@@ -70,7 +70,7 @@ fn keeps_five_by_default() {
         p(6, 0.3),
         p(7, 0.2),
     ];
-    let out = select_top(preds);
+    let out = Classification::from_top(preds).predictions;
     assert_eq!(out.len(), 5);
     assert_eq!(out[0].label, 1);
 }
@@ -86,5 +86,5 @@ fn unions_high_confidence_beyond_five() {
         p(6, 0.905),
     ];
     // all six exceed 0.90, so all six are returned even though that is > 5
-    assert_eq!(select_top(preds).len(), 6);
+    assert_eq!(Classification::from_top(preds).predictions.len(), 6);
 }

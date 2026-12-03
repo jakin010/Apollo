@@ -16,7 +16,7 @@ mod text_output;
 #[cfg(test)]
 mod tests;
 
-pub use classification::{Classification, select_top};
+pub use classification::Classification;
 pub use label::Label;
 pub use list_match::ListMatch;
 pub use model_output::ModelOutput;

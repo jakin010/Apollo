@@ -28,7 +28,7 @@ use candle_transformers::models::{bert, debertav2, distilbert, modernbert, xlm_r
 use tokenizers::Tokenizer;
 
 use apollo_config::ModelConfig;
-use apollo_domain::{Architecture, Classification, Label, select_top};
+use apollo_domain::{Architecture, Classification, Label};
 
 use crate::TextClassifier;
 use crate::error::InferenceError;
@@ -524,13 +524,13 @@ impl TextClassifier for TextModel {
         Ok(combine(&per_window, texts.len(), self.labels.len())
             .into_iter()
             .map(|s| {
-                Classification::new(select_top(
+                Classification::from_top(
                     self.labels
                         .iter()
                         .zip(s)
                         .map(|(l, score)| l.predict(score))
                         .collect(),
-                ))
+                )
             })
             .collect())
     }

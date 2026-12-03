@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::{ListMatch, PerceptualHash, Prediction};
 
 /// A set of predictions. The returned set is the top 5 unioned with any label
-/// scoring above 0.90 (assembled in `apollo-engine`).
+/// scoring above 0.90 (see [`Classification::from_top`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Classification {
     /// Flat predictions. For a siglip taxonomy model the `label` is the child
@@ -50,20 +50,23 @@ impl Classification {
             ..Self::default()
         }
     }
-}
 
-/// Select the predictions to return: the top 5 by score, unioned with any label
-/// scoring above 0.90. Input need not be sorted; output is sorted high-to-low.
-pub fn select_top(mut preds: Vec<Prediction>) -> Vec<Prediction> {
-    preds.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    preds
-        .into_iter()
-        .enumerate()
-        .filter(|(i, p)| *i < 5 || p.score > 0.90)
-        .map(|(_, p)| p)
-        .collect()
+    /// The predictions to return: the top 5 by score, unioned with any label
+    /// scoring above 0.90. Input need not be sorted; output is sorted
+    /// high-to-low.
+    pub fn from_top(mut predictions: Vec<Prediction>) -> Self {
+        predictions.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Self::new(
+            predictions
+                .into_iter()
+                .enumerate()
+                .filter(|(i, p)| *i < 5 || p.score > 0.90)
+                .map(|(_, p)| p)
+                .collect(),
+        )
+    }
 }
