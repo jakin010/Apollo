@@ -1,6 +1,6 @@
 //! Engine-level tests against a real SQLite store. No model is ever loaded: these
 //! cover lifecycle paths (recovery, cancellation, cleanup) that run without
-//! inference.
+//! inference. Those with several instances ([`multi_instance`]) need SurrealDB.
 
 mod admission;
 mod blocklist;
@@ -18,6 +18,7 @@ mod late_runner;
 mod lease;
 mod load;
 mod metrics;
+mod multi_instance;
 mod pipeline;
 mod reload;
 mod request_id;

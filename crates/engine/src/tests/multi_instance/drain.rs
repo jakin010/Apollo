@@ -3,9 +3,13 @@
 //! database ends at the hand-back limit. A drain by hand (`apollo drain`)
 //! takes nothing over either, until it is undone.
 
-use super::*;
+use std::time::{Duration, Instant};
 
-use crate::{Database, HAND_BACK_LIMIT};
+use apollo_domain::TaskState;
+
+use super::{Call, LEASE, Origin, Reply, SHORT_LEASE, fleet_test};
+use crate::testing::{NSFW, REDELIVERY};
+use crate::{Database, HAND_BACK_LIMIT, Submission};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draining_instance_takes_nothing_over() {
@@ -17,9 +21,12 @@ async fn a_draining_instance_takes_nothing_over() {
         let a = fleet.start("a", &format!("{SHORT_LEASE}{NSFW}")).await;
         // A dies running one task and delivering another's finished webhook,
         // while B drains.
-        let t = a.submit(image_at(&origin.url("/t.png"))).await.id;
+        let t = a
+            .submit(Submission::image_at(&origin.url("/t.png")))
+            .await
+            .id;
         let _download = origin.next("a downloads the input").await;
-        let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
+        let hold = a.hold_finished_webhook();
         let w = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         assert!(b.engine.lifecycle().drain());
@@ -73,13 +80,14 @@ async fn a_stop_on_a_stalled_link_ends_within_the_limit() {
         let b = fleet.start("b", &toml).await;
         b.recover().await;
         let a = fleet.start("a", &toml).await;
-        let t = a.submit(image_at(&origin.url("/t.png"))).await.id;
+        let t = a
+            .submit(Submission::image_at(&origin.url("/t.png")))
+            .await
+            .id;
         let download_a = origin.next("a downloads the input").await;
 
         // A's link stalls as it stops: its renewals and its hand-back hang.
-        let _cut = a.hold_storage(usize::MAX, |c| {
-            matches!(c, Call::Renew(n) if *n > 0) || matches!(c, Call::Release(_))
-        });
+        let _cut = a.hold_storage(usize::MAX, Call::is_renewal_or_hand_back);
         let started = Instant::now();
         let handed_back = a.on(|e| async move { e.hand_back().await }).await;
         let took = started.elapsed();
@@ -114,7 +122,10 @@ async fn a_drained_instance_takes_nothing_over_until_undrained() {
         b.recover().await;
         let a = fleet.start("a", &toml).await;
         // A dies running a task while B is drained.
-        let t = a.submit(image_at(&origin.url("/t.png"))).await.id;
+        let t = a
+            .submit(Submission::image_at(&origin.url("/t.png")))
+            .await
+            .id;
         let download_a = origin.next("a downloads the input").await;
         let lc = b.engine.lifecycle();
         assert!(lc.set_drained(true));
@@ -148,6 +159,69 @@ async fn a_drained_instance_takes_nothing_over_until_undrained() {
             "(attempts, finished webhooks)"
         );
         assert!(lc.ready_strict());
+    })
+    .await;
+}
+
+/// Not ignored: a graceful stop hands its tasks back, a task submitted while
+/// it drained included, for another instance to take at once, counting no
+/// attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graceful_stop_hands_its_tasks_back() {
+    fleet_test(|fleet| async move {
+        let origin = Origin::start();
+        let toml = format!("{SHORT_LEASE}{NSFW}");
+        let b = fleet.start("b", &toml).await;
+        b.recover().await;
+        let a = fleet.start("a", &toml).await;
+        let t = a
+            .submit(Submission::image_at(&origin.url("/t.png")))
+            .await
+            .id;
+        let download_a = origin.next("a downloads the input").await;
+        // A drains before it stops: what it is sent meanwhile still runs.
+        assert!(a.engine.lifecycle().drain());
+        let late = a
+            .submit(Submission::image_at(&origin.url("/late.png")))
+            .await
+            .id;
+        let download_late = origin
+            .next("a downloads the input sent while draining")
+            .await;
+
+        assert!(a.on(|e| async move { e.hand_back().await }).await);
+        assert_eq!(
+            fleet
+                .log
+                .count(|who, c| who == "a" && *c == Call::Release(2)),
+            1
+        );
+        let download_b = origin.next("b takes a handed-back task").await;
+        let download_b2 = origin.next("b takes the other").await;
+        // A's runs stopped: what they fetched now changes nothing.
+        download_a.reply(Reply::Garbage);
+        download_late.reply(Reply::Garbage);
+        download_b.reply(Reply::Garbage);
+        download_b2.reply(Reply::Garbage);
+        for id in [&t, &late] {
+            fleet.log.delivered("b", id).await;
+        }
+        b.wait_idle().await;
+
+        for id in [&t, &late] {
+            assert_eq!(
+                (fleet.db.attempts(id).await, fleet.log.finished(id)),
+                (0, vec![("b", TaskState::Failed)]),
+                "(attempts, finished webhooks) of {id}"
+            );
+        }
+        assert_eq!(
+            fleet
+                .log
+                .count(|who, c| who == "a" && matches!(c, Call::SetItemState(_, _, _, true))),
+            2,
+            "A wrote only its items' starts"
+        );
     })
     .await;
 }

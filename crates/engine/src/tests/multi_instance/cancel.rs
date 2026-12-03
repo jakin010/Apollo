@@ -1,11 +1,17 @@
 //! Cancels and terminal states: the stop signal is in-process, and state
 //! writes don't check what another instance wrote meanwhile.
 
-use super::*;
+use std::time::{Duration, Instant};
 
-use apollo_storage::ClaimMode;
+use apollo_domain::{
+    Classification, Input, ItemState, MediaKind, ModelOutput, ModelState, TaskState,
+};
+use apollo_storage::{ClaimMode, Fence};
 
-use apollo_domain::Classification;
+use super::{Call, LEASE, Origin, Reply, SHORT_LEASE, fleet_test, wait_until};
+use crate::scheduler::blake3_hex;
+use crate::testing::{NSFW, WAIT, wait_within};
+use crate::{Run, Submission};
 
 /// `[app] max_concurrent = 1`, so a test can take the only slot.
 fn one_slot(models: &str) -> String {
@@ -88,7 +94,7 @@ async fn a_second_runner_overwrites_a_finished_result() {
         let b = fleet.start("b", &format!("[cache]\n{NSFW}")).await;
         // A's item missed the result cache and waits for A's only slot.
         let slot = a.engine.inner.gate.clone().acquire(0).await;
-        let t = a.submit(image_at(url)).await.id;
+        let t = a.submit(Submission::image_at(url)).await.id;
         wait_until("a's item waits for a slot", || a.slots_waiting() == 1).await;
 
         // Meanwhile another task's result for this input is cached, and B
@@ -173,7 +179,7 @@ async fn a_delete_through_another_instance_stops_the_run_and_removes_its_upload(
         // A's item waits for A's only slot; its upload is staged on A.
         let slot = a.engine.inner.gate.clone().acquire(0).await;
         let path = a.stage(b"not an image");
-        let t = a.submit(uploaded(&path)).await.id;
+        let t = a.submit(Submission::uploaded(&path)).await.id;
         wait_until("a's item waits for a slot", || a.slots_waiting() == 1).await;
 
         let id = t.clone();
@@ -267,7 +273,7 @@ async fn a_scan_whose_task_another_instance_deletes_saves_no_more_frames() {
                     path: path.clone(),
                     kind: MediaKind::Video,
                 },
-                run: Run::Models(vec!["hash".into()]),
+                run: Run::hash_only(),
                 ..Submission::local_file()
             })
             .await
@@ -323,6 +329,59 @@ async fn a_scan_whose_task_another_instance_deletes_saves_no_more_frames() {
             (samples, cached, fleet.task(&t).await),
             (Vec::new(), None, tomb),
             "after the delete: (frames, cache entry, the tombstone)"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_start_undoes_a_cancel() {
+    fleet_test(|fleet| async move {
+        let origin = Origin::start();
+        let a = fleet.start("a", NSFW).await;
+        let b = fleet.start("b", NSFW).await;
+        let t = a
+            .submit(Submission::image_at(&origin.url("/t.png")))
+            .await
+            .id;
+        let download_a = origin.next("a downloads the input").await;
+
+        // A's lease lapses (A stalls, say) and B takes the task over; it's
+        // cancelled before B's start write.
+        fleet.db.expire_lease(&t, Duration::from_secs(1)).await;
+        let start = b.hold_storage(1, |c| {
+            matches!(c, Call::SetTaskState(_, TaskState::Processing, _))
+        });
+        assert!(b.take(&t, ClaimMode::Expired).await);
+        start.entered("b starts its run").await;
+        a.cancel(&t).await;
+        assert_eq!(fleet.task(&t).await.state, TaskState::Cancelled);
+        start.release();
+        let download_b = origin
+            .next_unless("b runs its copy or gives it up", || b.in_flight() == 0)
+            .await;
+        let after_b = fleet.task(&t).await;
+
+        download_a.reply(Reply::Garbage);
+        a.wait_idle().await;
+        fleet.log.settled("a", &t).await;
+        if let Some(download) = download_b {
+            download.reply(Reply::Garbage);
+        }
+        b.wait_idle().await;
+        fleet.log.settled("b", &t).await;
+        let end = fleet.task(&t).await;
+
+        assert_eq!(
+            (
+                after_b.state,
+                after_b.finished_at.is_some(),
+                origin.hits(),
+                end.state
+            ),
+            (TaskState::Cancelled, true, 1, TaskState::Cancelled),
+            "B's start write put the cancelled task back to work: \
+             (state after B's start, finish time kept, downloads, final state)"
         );
     })
     .await;

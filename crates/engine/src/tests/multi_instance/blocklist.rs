@@ -2,8 +2,12 @@
 //! the others' copies within a poll, and a copy that can't follow the
 //! database stays as it was rather than match against less.
 
-use super::*;
-use crate::EngineError;
+use std::time::Duration;
+
+use apollo_domain::ModelState;
+
+use super::{Call, entry, fleet_test, wait_until};
+use crate::testing::{pdq_hex, ppm, wait_within};
 
 /// How often the instances poll their lists.
 const POLL: Duration = Duration::from_secs(1);
@@ -25,78 +29,6 @@ const SHORT_TIMEOUT: &str = "[database]\ntimeout = 1\n";
 /// [`pdq_db_model`] polled only when the test says (`sync_blocklists`).
 fn pdq_db_model_unpolled(list: &str) -> String {
     pdq_db_model(list).replace("poll_secs = 1", "poll_secs = 3600")
-}
-
-fn entry(hash: &str) -> apollo_domain::BlockedHash {
-    apollo_domain::BlockedHash {
-        hash: hash.to_string(),
-        category: 1,
-        reference: None,
-    }
-}
-
-impl Instance {
-    async fn load_blocklists(&self) -> Result<(), EngineError> {
-        self.on(|e| async move { e.load_blocklists().await }).await
-    }
-
-    async fn block(&self, hash: &str) -> apollo_storage::ListVersion {
-        let adds = vec![entry(hash)];
-        self.on(move |e| async move { e.blocklist_add("known", adds, "admin").await.unwrap() })
-            .await
-    }
-
-    async fn unblock(&self, hash: &str) -> apollo_storage::ListVersion {
-        let removes = vec![hash.to_string()];
-        self.on(
-            move |e| async move { e.blocklist_remove("known", removes, "admin").await.unwrap() },
-        )
-        .await
-    }
-
-    /// The category names this instance answers for an upload of `bytes`.
-    async fn hash_names(&self, fleet: &Fleet, bytes: &[u8]) -> Vec<String> {
-        let task = self.hash_task(fleet, bytes).await;
-        hash_names(&task).unwrap_or_else(|| panic!("no classification in {task:?}"))
-    }
-
-    /// This instance's finished task for an upload of `bytes` through `hash`.
-    async fn hash_task(&self, fleet: &Fleet, bytes: &[u8]) -> Task {
-        let submission = Submission {
-            run: Run::Models(vec!["hash".into()]),
-            ..uploaded(&self.stage(bytes))
-        };
-        let t = self.submit(submission).await.id;
-        self.wait_idle().await;
-        fleet.log.delivered(self.who, &t).await;
-        fleet.task(&t).await
-    }
-
-    fn copy_version(&self) -> Option<u64> {
-        self.engine.blocklist_copy_version("known")
-    }
-
-    /// One sync pass over this instance's lists, now.
-    async fn poll(&self) {
-        self.on(|e| async move { e.sync_blocklists().await }).await;
-    }
-
-    fn copy_has(&self, hash: &str) -> bool {
-        self.engine.blocklist_copy_has("known", hash)
-    }
-
-    fn sync_failures(&self) -> u64 {
-        self.sync_failures_of("known")
-    }
-
-    fn sync_failures_of(&self, list: &str) -> u64 {
-        self.engine
-            .inner
-            .metrics
-            .blocklist(list)
-            .sync_failures
-            .load(Ordering::SeqCst)
-    }
 }
 
 /// Not ignored: what the lists are for.

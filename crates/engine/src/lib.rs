@@ -56,8 +56,6 @@ mod worker;
 
 #[cfg(test)]
 mod inspect;
-#[cfg(test)]
-mod multi_instance_tests;
 #[cfg(any(test, feature = "test-util"))]
 // Test helpers: a failed unwrap is a failed test.
 #[allow(clippy::unwrap_used)]

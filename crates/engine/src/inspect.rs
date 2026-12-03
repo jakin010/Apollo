@@ -1,6 +1,6 @@
 //! What the tests read from an [`Engine`], and how they run work on one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -169,6 +169,28 @@ impl Submission {
             metadata: Default::default(),
             request_id: None,
             content_hash: None,
+        }
+    }
+
+    /// An image download from `url`, run through `nsfw`.
+    pub(crate) fn image_at(url: &str) -> Self {
+        Self {
+            input: Input::Image(apollo_domain::Url {
+                main: url.into(),
+                fallback: None,
+            }),
+            ..Self::local_file()
+        }
+    }
+
+    /// The staged upload at `path`, as an image.
+    pub(crate) fn uploaded(path: &Path) -> Self {
+        Self {
+            input: Input::Bytes {
+                path: path.to_path_buf(),
+                kind: MediaKind::Image,
+            },
+            ..Self::local_file()
         }
     }
 }

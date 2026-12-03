@@ -2,9 +2,11 @@
 //! reports the database stale, and only that instance; it is ok again a
 //! third of a lease after the link is back.
 
-use super::*;
+use std::time::{Duration, Instant};
 
+use super::{Call, Instance, LEASE, SHORT_LEASE, fleet_test, wait_until};
 use crate::Database;
+use crate::testing::NSFW;
 
 /// The database state `instance` reports now.
 fn database(instance: &Instance) -> Database {

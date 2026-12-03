@@ -2,7 +2,13 @@
 //! time, under a delivery claim on the database, and by another once that
 //! instance stops or gives up.
 
-use super::*;
+use std::time::Duration;
+
+use apollo_domain::{ItemState, TaskState};
+
+use super::{Call, Fleet, LEASE, SHORT_LEASE, SinkKind, fleet_test};
+use crate::Submission;
+use crate::testing::{NSFW, REDELIVERY, wait_within};
 
 /// How many times `who` claimed the delivery of `task`'s webhook.
 fn claims_of(fleet: &Fleet, who: &str, task: &str) -> usize {
@@ -20,7 +26,7 @@ async fn a_crashed_instances_webhook_is_sent_once_its_claim_lapses() {
             .start("b", &format!("{REDELIVERY}{SHORT_LEASE}{NSFW}"))
             .await;
         b.recover().await;
-        let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
+        let hold = a.hold_finished_webhook();
         let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         let (holder, live) = fleet.db.delivery_claim(&t, 0).await;
@@ -46,7 +52,7 @@ async fn a_slow_delivery_keeps_its_claim() {
             .start("b", &format!("{REDELIVERY}{SHORT_LEASE}{NSFW}"))
             .await;
         b.recover().await;
-        let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
+        let hold = a.hold_finished_webhook();
         let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
 
@@ -95,7 +101,7 @@ async fn an_instance_with_another_webhook_leaves_the_fleets_events() {
     fleet_test(|fleet| async move {
         let toml = format!("{REDELIVERY}{SHORT_LEASE}{NSFW}");
         let a = fleet.start("a", &format!("{SHORT_LEASE}{NSFW}")).await;
-        let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
+        let hold = a.hold_finished_webhook();
         let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         a.crash();
@@ -180,7 +186,7 @@ async fn an_instance_with_webhooks_off_settles_only_its_own_items() {
 async fn a_start_sends_a_crashed_instances_event_without_a_redelivery_loop() {
     fleet_test(|fleet| async move {
         let a = fleet.start("a", &format!("{SHORT_LEASE}{NSFW}")).await;
-        let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
+        let hold = a.hold_finished_webhook();
         let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         a.crash();
@@ -194,6 +200,72 @@ async fn a_start_sends_a_crashed_instances_event_without_a_redelivery_loop() {
         b.recover().await;
         fleet.log.delivered("b", &t).await;
         assert_eq!(fleet.log.finished(&t), [("b", TaskState::Failed)]);
+    })
+    .await;
+}
+
+/// Not ignored: an instance starting while another delivers a finished
+/// webhook leaves it alone (the delivery claim is the other's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starting_instance_resends_a_webhook_being_delivered() {
+    fleet_test(|fleet| async move {
+        let a = fleet.start("a", NSFW).await;
+        let b = fleet.start("b", NSFW).await;
+        let hold = a.hold_finished_webhook();
+        let t = a.submit(Submission::local_file()).await.id;
+        hold.entered("a delivers the finished webhook").await;
+
+        // B starts while A's delivery is on its way.
+        b.recover().await;
+        let resent = wait_within(Duration::from_secs(2), || {
+            fleet
+                .log
+                .count(|who, c| who == "b" && matches!(c, Call::WebhookDelivered(..)))
+                > 0
+        })
+        .await;
+        hold.release();
+        fleet.log.delivered("a", &t).await;
+
+        assert_eq!(
+            (resent, fleet.log.finished(&t)),
+            (false, vec![("a", TaskState::Failed)]),
+            "B's start resent the finished webhook A was delivering: \
+             (B delivered one, finished webhooks by sender)"
+        );
+    })
+    .await;
+}
+
+/// Not ignored: another instance's redelivery leaves a finished webhook
+/// alone while its deliverer renews the claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_instance_resends_a_webhook_being_delivered() {
+    fleet_test(|fleet| async move {
+        let a = fleet.start("a", NSFW).await;
+        // B redelivers pending webhooks every second.
+        let _b = fleet.start("b", &format!("{REDELIVERY}{NSFW}")).await;
+        let hold = a.hold_finished_webhook();
+        let t = a.submit(Submission::local_file()).await.id;
+        hold.entered("a delivers the finished webhook").await;
+
+        // A's delivery is on its way through a few of B's redelivery rounds.
+        let resent = wait_within(Duration::from_secs(3), || {
+            fleet
+                .log
+                .count(|who, c| who == "b" && matches!(c, Call::WebhookDelivered(..)))
+                > 0
+        })
+        .await;
+        hold.release();
+        fleet.log.delivered("a", &t).await;
+
+        assert_eq!(
+            (resent, fleet.log.finished(&t)),
+            (false, vec![("a", TaskState::Failed)]),
+            "B's redelivery resent the finished webhook A was delivering: \
+             (B delivered one, finished webhooks by sender)"
+        );
     })
     .await;
 }
