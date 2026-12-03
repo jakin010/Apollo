@@ -35,10 +35,7 @@ use pasetors::claims::Claims;
 use pasetors::token::UntrustedToken;
 use pasetors::version4::V4;
 
-use crate::auth::{
-    append_revocation, generate_keypair, keypair_file, load_secret, lock_revocations,
-    minting_key_matches, parse_public, public_of, revocation_file, same_key, unrevoke_in_file,
-};
+use crate::auth::{Keypair, PublicKey, RevocationFile, SecretKey};
 use crate::ext::{ConfigExt, DatabaseConfigExt, SharedKeyExt};
 
 #[derive(Args)]
@@ -46,8 +43,7 @@ pub(super) struct KeygenArgs {}
 
 /// Generate a PASETO v4 signing keypair and print both keys as PASERK.
 pub(super) fn run_keygen(_args: KeygenArgs) -> Result<()> {
-    let (public, secret) = generate_keypair()?;
-    print!("{}", keypair_file(&public, &secret));
+    print!("{}", Keypair::generate()?.file_text()?);
     Ok(())
 }
 
@@ -77,11 +73,10 @@ pub(super) struct TokenArgs {
 
 /// Mint an API token signed with the secret key and print it to stdout.
 pub(super) fn run_token(args: &TokenArgs) -> Result<()> {
-    let secret = load_secret(args.secret_key_file.as_deref())?;
+    let secret = SecretKey::for_minting(args.secret_key_file.as_deref())?;
     if !args.no_db_check
         && let Some(config) = Config::load_if_present(args.config.as_deref())?
     {
-        let public = public_of(&secret)?;
         let stored = config
             .database
             .with_shared(|db| async move { Ok(db.auth_key().await?) })
@@ -90,7 +85,7 @@ pub(super) fn run_token(args: &TokenArgs) -> Result<()> {
                  without checking",
             )?;
         if let Some(stored) = stored {
-            minting_key_matches(&public, stored.as_ref())?;
+            secret.check_against(stored.as_ref())?;
         }
     }
 
@@ -112,8 +107,7 @@ pub(super) fn run_token(args: &TokenArgs) -> Result<()> {
         None => claims.non_expiring(),
     }
 
-    let token = pasetors::public::sign(&secret, &claims, None, None)
-        .map_err(|e| anyhow!("signing token: {e}"))?;
+    let token = secret.sign(&claims)?;
     // The id goes to stderr so `TOKEN=$(apollo token …)` captures only the token.
     eprintln!("token id: {token_id} (revoke with `apollo revoke --id {token_id}`)");
     println!("{token}");
@@ -161,16 +155,16 @@ pub(super) fn run_revoke(args: RevokeArgs) -> Result<()> {
         );
     }
     let auth = config.as_ref().map(|c| c.auth.clone()).unwrap_or_default();
-    let path = revocation_file(&auth)?;
+    let revoked = RevocationFile::from_config(&auth)?;
 
     // Revokes and undos on this host take turns, the database write included,
     // so the file and the database agree.
-    let _lock = lock_revocations(&path)?;
+    let _lock = revoked.lock()?;
     let in_file = {
         if args.undo {
-            unrevoke_in_file(&path, &entry)?
+            revoked.remove(&entry)?
         } else {
-            append_revocation(&path, &entry)?;
+            revoked.append(&entry)?;
             true
         }
     };
@@ -189,7 +183,7 @@ pub(super) fn run_revoke(args: RevokeArgs) -> Result<()> {
         }
         None => Ok(None),
     };
-    let file = path.display();
+    let file = revoked.path().display();
     match (args.undo, in_db) {
         (_, Err(e)) => Err(anyhow!(
             "{} {entry} in {file} but NOT in the database: {e:#}; other instances sharing it \
@@ -250,11 +244,8 @@ pub(super) struct PublishKeyArgs {
 /// Store a public key as the one instances sharing the database verify with.
 pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
     let public = match &args.public_key {
-        Some(key) => {
-            parse_public(key)?;
-            key.clone()
-        }
-        None => public_of(&load_secret(args.secret_key_file.as_deref())?)?,
+        Some(key) => key.parse::<PublicKey>()?,
+        None => SecretKey::for_minting(args.secret_key_file.as_deref())?.public_key()?,
     };
     let config = match &args.config {
         Some(path) => {
@@ -264,10 +255,12 @@ pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
     };
     let node = config.node_id().context("reading the node id")?;
     let replace = args.replace;
-    let key = public.clone();
+    let key = &public;
     let outcome = config
         .database
-        .with_shared(move |db| async move { publish(db.as_ref(), &key, &node, replace).await })?
+        .with_shared(move |db| async move {
+            KeyPublished::publish(db.as_ref(), key, &node, replace).await
+        })?
         .ok_or_else(|| {
             anyhow!(
                 "the database isn't shared (SQLite): servers use [auth].public_key or their local \
@@ -275,9 +268,9 @@ pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
             )
         })?;
     match outcome {
-        Published::Stored => println!("published {public} as the shared key"),
-        Published::Already => println!("{public} is already the shared key"),
-        Published::Replaced(old) => println!(
+        KeyPublished::Stored => println!("published {public} as the shared key"),
+        KeyPublished::Already => println!("{public} is already the shared key"),
+        KeyPublished::Replaced(old) => println!(
             "replaced the shared key (was {}); restart every instance to verify with it. Tokens \
              signed with the old key are rejected by each instance once it restarts; instances \
              with [auth].public_key set must have it changed too, or they refuse to start.",
@@ -287,39 +280,43 @@ pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
     Ok(())
 }
 
-/// What [`publish`] did.
+/// What [`KeyPublished::publish`] did.
 #[derive(Debug, PartialEq, Eq)]
-enum Published {
+enum KeyPublished {
     Stored,
     Already,
     /// Replaced this key (if one was stored).
     Replaced(Option<SharedKey>),
 }
 
-/// Store `public` as the shared key (from `node`): only when none is stored,
-/// or with `replace`, whatever is.
-async fn publish(db: &dyn Storage, public: &str, node: &str, replace: bool) -> Result<Published> {
-    let before = db.auth_key().await?;
-    if before
-        .as_ref()
-        .is_some_and(|k| same_key(&k.public_key, public))
-    {
-        return Ok(Published::Already);
-    }
-    if replace {
-        db.replace_auth_key(public, node).await?;
-        return Ok(Published::Replaced(before));
-    }
-    let stored = db.publish_auth_key(public, node).await?;
-    if same_key(&stored.public_key, public) {
-        Ok(Published::Stored)
-    } else {
-        Err(anyhow!(
-            "the database already holds a different key ({}, published by node {}); pass \
-             --replace to rotate",
-            stored.public_key,
-            stored.node_name()
-        ))
+impl KeyPublished {
+    /// Store `public` as the shared key (from `node`): only when none is stored,
+    /// or with `replace`, whatever is.
+    async fn publish(
+        db: &dyn Storage, public: &PublicKey, node: &str, replace: bool,
+    ) -> Result<Self> {
+        let before = db.auth_key().await?;
+        if before
+            .as_ref()
+            .is_some_and(|k| public.matches(&k.public_key))
+        {
+            return Ok(Self::Already);
+        }
+        if replace {
+            db.replace_auth_key(&public.to_string(), node).await?;
+            return Ok(Self::Replaced(before));
+        }
+        let stored = db.publish_auth_key(&public.to_string(), node).await?;
+        if public.matches(&stored.public_key) {
+            Ok(Self::Stored)
+        } else {
+            Err(anyhow!(
+                "the database already holds a different key ({}, published by node {}); pass \
+                 --replace to rotate",
+                stored.public_key,
+                stored.node_name()
+            ))
+        }
     }
 }
 
@@ -375,47 +372,51 @@ fn parse_duration(s: &str) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::parse_secret;
     use crate::testing::db_in;
 
     #[tokio::test]
     async fn publishing_replaces_only_when_told() {
         let dir = tempfile::tempdir().unwrap();
         let db = db_in(dir.path()).await;
-        let (a, _) = generate_keypair().unwrap();
-        let (b, _) = generate_keypair().unwrap();
+        let a = Keypair::generate().unwrap().public;
+        let b = Keypair::generate().unwrap().public;
         assert_eq!(
-            publish(&db, &a, "n1", false).await.unwrap(),
-            Published::Stored
+            KeyPublished::publish(&db, &a, "n1", false).await.unwrap(),
+            KeyPublished::Stored
         );
         assert_eq!(
-            publish(&db, &a, "n2", false).await.unwrap(),
-            Published::Already
+            KeyPublished::publish(&db, &a, "n2", false).await.unwrap(),
+            KeyPublished::Already
         );
-        let err = publish(&db, &b, "n2", false).await.unwrap_err().to_string();
+        let err = KeyPublished::publish(&db, &b, "n2", false)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("--replace"), "{err}");
-        let replaced = publish(&db, &b, "n2", true).await.unwrap();
+        let replaced = KeyPublished::publish(&db, &b, "n2", true).await.unwrap();
         assert_eq!(
             replaced,
-            Published::Replaced(Some(SharedKey {
-                public_key: a,
+            KeyPublished::Replaced(Some(SharedKey {
+                public_key: a.to_string(),
                 node: Some("n1".into())
             }))
         );
-        assert_eq!(db.auth_key().await.unwrap().unwrap().public_key, b);
+        assert_eq!(
+            db.auth_key().await.unwrap().unwrap().public_key,
+            b.to_string()
+        );
     }
 
     #[test]
     fn token_id_is_read_from_the_token() {
-        let (_, secret) = generate_keypair().unwrap();
-        let secret = parse_secret(&secret).unwrap();
+        let secret = Keypair::generate().unwrap().secret;
         let mint = |id: Option<&str>| {
             let mut claims = Claims::new().unwrap();
             claims.subject("ci").unwrap();
             if let Some(id) = id {
                 claims.token_identifier(id).unwrap();
             }
-            pasetors::public::sign(&secret, &claims, None, None).unwrap()
+            secret.sign(&claims).unwrap()
         };
         assert_eq!(token_id_of(&mint(Some("abc123"))).unwrap(), "abc123");
         assert_eq!(

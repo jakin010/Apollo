@@ -6,7 +6,7 @@ use apollo_server::{AuthInterceptor, AuthSettings, RevocationSource};
 use apollo_storage::Storage;
 
 use super::DatabaseConfigExt;
-use crate::auth::{DbRevocations, KeyChoice, local_key_path, resolve_public_key, revocation_file};
+use crate::auth::{DbRevocations, KeyChoice, LocalKey, RevocationFile};
 
 pub(crate) trait AuthInterceptorExt: Sized {
     /// Build the auth interceptor. Authentication is on unless the config says
@@ -36,13 +36,13 @@ impl AuthInterceptorExt for AuthInterceptor {
             return Ok(Self::disabled());
         }
         let shared = storage.shared().then(|| storage.as_ref());
-        let local_path = local_key_path()?;
+        let local_key = LocalKey::in_state_dir()?;
         let (public_key, choice) = config
             .database
-            .within_timeout(resolve_public_key(auth, shared, node, &local_path))
+            .within_timeout(KeyChoice::resolve(auth, shared, node, &local_key))
             .await
             .context("resolving the auth public key")?;
-        let path = local_path.display();
+        let path = local_key.path().display();
         match &choice {
             KeyChoice::Local { created } => {
                 if *created {
@@ -108,7 +108,7 @@ impl AuthInterceptorExt for AuthInterceptor {
                 }
             }
         }
-        let revocation_file = revocation_file(auth)?;
+        let revocation_file = RevocationFile::from_config(auth)?;
         if !auth.admin_subjects.is_empty() {
             tracing::info!(admins = ?auth.admin_subjects, "admin subjects may access every task");
         }
@@ -124,7 +124,7 @@ impl AuthInterceptorExt for AuthInterceptor {
             public_key,
             admin_subjects: auth.admin_subjects.clone(),
             blocklist_subjects: auth.blocklist_subjects.clone(),
-            revocation_file: Some(revocation_file.clone()),
+            revocation_file: Some(revocation_file.path().to_path_buf()),
             shared_revocations,
         })
         .context("configuring authentication")?;
@@ -140,11 +140,11 @@ impl AuthInterceptorExt for AuthInterceptor {
                 .await
                 .context("reading token revocations from the database")?;
             tracing::info!(
-                file = %revocation_file.display(),
+                file = %revocation_file.path().display(),
                 "token revocations: the file and the database (polled every 10 s)"
             );
         } else {
-            tracing::info!(file = %revocation_file.display(), "token revocation list (watched for changes)");
+            tracing::info!(file = %revocation_file.path().display(), "token revocation list (watched for changes)");
         }
         Ok(interceptor)
     }

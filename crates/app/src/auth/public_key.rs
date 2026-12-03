@@ -1,23 +1,60 @@
+use std::fmt;
+use std::str::FromStr;
+
 use anyhow::{Result, anyhow};
-use pasetors::keys::{AsymmetricPublicKey, AsymmetricSecretKey};
+use pasetors::keys::AsymmetricPublicKey;
+use pasetors::paserk::FormatAsPaserk;
 use pasetors::version4::V4;
 
-use super::keypair::paserk;
-
-pub(crate) fn public_of(secret: &AsymmetricSecretKey<V4>) -> Result<String> {
-    let public = AsymmetricPublicKey::<V4>::try_from(secret)
-        .map_err(|e| anyhow!("deriving public key: {e}"))?;
-    paserk(&public)
+/// A public key, shown as the PASERK it was read from.
+pub(crate) struct PublicKey {
+    key: AsymmetricPublicKey<V4>,
+    paserk: String,
 }
 
-pub(crate) fn parse_public(key: &str) -> Result<AsymmetricPublicKey<V4>> {
-    AsymmetricPublicKey::<V4>::try_from(key).map_err(|e| anyhow!("invalid public key: {e}"))
+impl PublicKey {
+    /// Whether the PASERK `stored` is this key. `stored` may be one that
+    /// doesn't parse.
+    pub(crate) fn matches(&self, stored: &str) -> bool {
+        match stored.parse::<Self>() {
+            Ok(stored) => *self == stored,
+            Err(_) => self.paserk.trim() == stored.trim(),
+        }
+    }
 }
 
-/// Whether two PASERK public keys are the same key.
-pub(crate) fn same_key(a: &str, b: &str) -> bool {
-    match (parse_public(a), parse_public(b)) {
-        (Ok(a), Ok(b)) => a.as_bytes() == b.as_bytes(),
-        _ => a.trim() == b.trim(),
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key.as_bytes() == other.key.as_bytes()
+    }
+}
+
+impl FromStr for PublicKey {
+    type Err = anyhow::Error;
+
+    fn from_str(paserk: &str) -> Result<Self> {
+        let key = AsymmetricPublicKey::<V4>::try_from(paserk)
+            .map_err(|e| anyhow!("invalid public key: {e}"))?;
+        Ok(Self {
+            key,
+            paserk: paserk.to_string(),
+        })
+    }
+}
+
+impl TryFrom<AsymmetricPublicKey<V4>> for PublicKey {
+    type Error = anyhow::Error;
+
+    fn try_from(key: AsymmetricPublicKey<V4>) -> Result<Self> {
+        let mut paserk = String::new();
+        FormatAsPaserk::fmt(&key, &mut paserk)
+            .map_err(|e| anyhow!("encoding key as PASERK: {e}"))?;
+        Ok(Self { key, paserk })
+    }
+}
+
+impl fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.paserk)
     }
 }
