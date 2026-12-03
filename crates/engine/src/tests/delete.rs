@@ -447,7 +447,7 @@ async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
     }
     assert_eq!(engine.status().await.items_in_flight, 1);
     // Meanwhile another instance stores the key's task, and it is deleted.
-    let id = crate::request_task_id(Some("alice"), "r");
+    let id = crate::engine::request_task_id(Some("alice"), "r");
     let mut earlier = task(&id, TaskState::Completed, ItemState::Completed, None);
     earlier.owner = Some("alice".into());
     earlier.request_id = Some("r".into());

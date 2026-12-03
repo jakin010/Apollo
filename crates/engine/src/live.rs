@@ -8,6 +8,7 @@
 //! kept at their running values and reported, so the config the engine shows
 //! is always the one in effect.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,7 +20,7 @@ use apollo_media::FetchLimits;
 use crate::dto::ReloadReport;
 use crate::ext::ConfigExt;
 use crate::registry::{Registry, WorkerEnv};
-use crate::{Engine, EngineError, WebhookSink};
+use crate::{Engine, EngineError, Overload, WebhookSink};
 
 /// One config and everything derived from it.
 pub(crate) struct Live {
@@ -72,6 +73,28 @@ impl Live {
             restart_required: Vec::new(),
             config,
         }
+    }
+
+    /// Refuse an item when one of its `models` already has its own `max_pending`
+    /// items admitted.
+    pub(crate) fn check_models(
+        &self, admitted: &HashMap<String, usize>, models: &[String],
+    ) -> Result<(), EngineError> {
+        for label in models {
+            let limit = self
+                .config
+                .models
+                .get(label)
+                .map_or(0, |m| m.max_pending as usize);
+            let n = admitted.get(label).copied().unwrap_or(0);
+            if limit > 0 && n >= limit {
+                return Err(EngineError::Overloaded {
+                    reason: Overload::Model,
+                    message: format!("model '{label}' has {n} inputs in flight, limit {limit}"),
+                });
+            }
+        }
+        Ok(())
     }
 }
 

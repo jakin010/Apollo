@@ -96,7 +96,7 @@ async fn a_repeat_waits_for_a_dropped_submission_to_be_stored() {
 
 #[tokio::test]
 async fn a_keyed_tasks_id_comes_from_its_owner_and_key() {
-    let id = crate::request_task_id;
+    let id = crate::engine::request_task_id;
     assert_eq!(id(Some("alice"), "r"), id(Some("alice"), "r"));
     let ids = [
         id(Some("alice"), "r"),

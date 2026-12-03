@@ -103,6 +103,14 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// Refused: `[app].max_pending` (`limit`) inputs are in flight.
+    pub(crate) fn queue_full(in_flight: usize, limit: usize) -> Self {
+        Self::Overloaded {
+            reason: Overload::Queue,
+            message: format!("queue full ({in_flight} items in flight, limit {limit})"),
+        }
+    }
+
     /// Whether the database didn't answer in time (it may be unreachable).
     pub fn is_storage_timeout(&self) -> bool {
         matches!(
