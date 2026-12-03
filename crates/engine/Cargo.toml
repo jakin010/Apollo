@@ -14,11 +14,11 @@ async-trait = "0.1"
 crossbeam-channel = "0.5"
 futures = "0.3"
 tracing = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"
 blake3 = "1.8"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
-dirs = "6"
+dirs = "7"
 
 # Process memory for the soft cap: `phys_footprint` via mach `task_info` on
 # macOS (counts Metal buffers, which RSS misses), resident set size elsewhere.

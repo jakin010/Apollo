@@ -35,7 +35,7 @@ env:
   # SurrealDB version the storage contract test runs against. Keep in step with
   # the `surrealdb` SDK version in crates/storage/Cargo.toml. An exact tag, so a
   # new server release can't change CI by itself: bump it by hand with the SDK.
-  SURREALDB_VERSION: v4.0.0
+  SURREALDB_VERSION: v4.0.2
 
 jobs:
   test:

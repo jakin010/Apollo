@@ -9,7 +9,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 toml_edit = "0.25"
 thiserror = "2"
-dirs = "6"
+dirs = "7"
 # `allow` lists: IP and CIDR matching. Already in the tree (hyper-util).
 ipnet = "2"
 

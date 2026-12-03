@@ -32,7 +32,7 @@ daemon, with tasks kept in SQLite or SurrealDB so work survives restarts.
   listeners), mimalloc on Linux, blake3 and sha2 for hashing.
 - **CI:** GitHub Actions, `.github/workflows/ci.yml`, on Ubuntu: fmt check,
   clippy with `-D warnings`, then `cargo test --workspace --all-targets`
-  against SurrealDB `v4.0.0` in Docker. It runs only when `crates/`, `proto/`,
+  against SurrealDB `v4.0.2` in Docker. It runs only when `crates/`, `proto/`,
   `Cargo.*`, `rust-toolchain.toml`, `config.example.toml` or the workflow
   changes.
 - **Hosting:** none in the repo. The binary runs as a daemon

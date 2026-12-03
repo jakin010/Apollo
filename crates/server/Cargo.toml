@@ -17,7 +17,7 @@ tonic-health = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 prost = "0.14"
 futures = "0.3"
-pasetors = "0.7"
+pasetors = "0.8"
 thiserror = "2"
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "net", "macros", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
