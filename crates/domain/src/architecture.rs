@@ -1,6 +1,5 @@
-//! Shared descriptors: `Architecture` (the model family), what a model takes
-//! and gives (`ModelInput`, `OutputKind`), and input `Modality` (image /
-//! video / text / future audio).
+//! `Architecture` (the model family), and what a model takes and gives
+//! (`ModelInput`, `OutputKind`).
 
 use serde::{Deserialize, Serialize};
 
@@ -95,14 +94,4 @@ pub enum OutputKind {
     Classification,
     /// The text it reads, with no labels (OCR).
     Text,
-}
-
-/// Modality of an input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Modality {
-    Image,
-    Video,
-    Text,
-    Audio,
 }
