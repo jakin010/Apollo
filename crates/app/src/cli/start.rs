@@ -221,12 +221,6 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
         reload_on_hangup(reloader.clone());
     }
 
-    // Owns the PID file for this process; removed on graceful shutdown.
-    let _pidfile = run.pid_file.map_or_else(
-        crate::daemon::PidFile::create,
-        crate::daemon::PidFile::create_at,
-    )?;
-
     lc.starting(Step::ConfiguringAuth);
     let Some(auth) = unless_stopped(&lc, configure_auth(&config, &db, engine.node())).await else {
         return stopped_starting(&lc, Some(&engine)).await;
@@ -240,6 +234,15 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
+    // Then the PID file, which a running server holds: a start that fails
+    // on either leaves the running server's alone. A server from a build
+    // that didn't lock its PID file shows itself on the status socket.
+    #[cfg(unix)]
+    refuse_if_status_answers(run.status_socket.clone()).await?;
+    let _pidfile = run.pid_file.map_or_else(
+        crate::daemon::PidFile::create,
+        crate::daemon::PidFile::create_at,
+    )?;
 
     // The blocklists in the database, in full, before any task can match
     // against them: a list that can't be read fails the start, rather than
@@ -748,6 +751,32 @@ fn describe_database(db: &apollo_config::DatabaseConfig) -> String {
             None => "surrealdb".into(),
         },
         Backend::Postgres => "postgres".into(),
+    }
+}
+
+/// Fail when a server answers on the status socket at `path`, or where the
+/// commands look for it.
+#[cfg(unix)]
+async fn refuse_if_status_answers(path: Option<PathBuf>) -> anyhow::Result<()> {
+    // Without a state directory there is nothing to ask; the PID file then
+    // reports the missing directory.
+    let paths = match path {
+        Some(path) => vec![path],
+        None => crate::status::client_socket_paths().unwrap_or_default(),
+    };
+    let answering = tokio::task::spawn_blocking(move || crate::status::answering(&paths))
+        .await
+        .context("asking the status socket whether apollo runs")?;
+    match answering {
+        None => Ok(()),
+        Some((socket, Some(pid))) => Err(anyhow!(
+            "apollo is already running (pid {pid}); it answers on the status socket {}",
+            socket.display()
+        )),
+        Some((socket, None)) => Err(anyhow!(
+            "apollo is already running: a server answers on the status socket {}",
+            socket.display()
+        )),
     }
 }
 
@@ -1537,6 +1566,115 @@ mod tests {
         assert!(!lc.forced(), "one signal is no forced stop");
         assert!(!pid_file.exists(), "the PID file stayed");
         assert!(!socket.exists(), "the status socket stayed");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_cannot_bind_its_port_leaves_the_pid_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let pid_file = dir.path().join("apollo.pid");
+        std::fs::write(&pid_file, "1").unwrap();
+        let app = format!("endpoint = \"127.0.0.1\"\nport = {port}\n");
+        let config = load::from_str(&config_in(&dir, &app, "")).unwrap();
+        let err = serve_with(config, run_in(&dir, None), Lifecycle::new())
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err}"), format!("binding 127.0.0.1:{port}"));
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), "1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_start_while_one_runs_is_refused_and_the_first_stays_reachable() {
+        use crate::status::fetch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lc = Lifecycle::new();
+        let (signal, signals) = mpsc::unbounded_channel();
+        stop_on(lc.clone(), signals);
+        let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
+        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
+        until("never ready", Duration::from_secs(5), || lc.ready()).await;
+
+        let pid_file = dir.path().join("apollo.pid");
+        let socket = dir.path().join("s.sock");
+        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let err = serve_with(config, run_in(&dir, None), Lifecycle::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "apollo is already running (pid {}); it answers on the status socket {}",
+                std::process::id(),
+                socket.display()
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pid_file).unwrap(),
+            std::process::id().to_string()
+        );
+        let path = socket.clone();
+        let status = tokio::task::spawn_blocking(move || fetch(&[&path]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.phase.as_deref(), Some("serving"));
+
+        signal.send(()).unwrap();
+        signal.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("stopped")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
+        assert!(!pid_file.exists(), "the PID file stayed");
+        assert!(!socket.exists(), "the status socket stayed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_beside_a_server_that_holds_no_pid_lock_is_refused_and_leaves_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lc = Lifecycle::new();
+        let (signal, signals) = mpsc::unbounded_channel();
+        stop_on(lc.clone(), signals);
+        let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
+        // A server from an earlier build: its PID file is unlocked, so here
+        // the running one locks another path.
+        let mut first = run_in(&dir, None);
+        first.pid_file = Some(dir.path().join("elsewhere.pid"));
+        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let served = tokio::spawn(serve_with(config, first, lc.clone()));
+        until("never ready", Duration::from_secs(5), || lc.ready()).await;
+        let pid_file = dir.path().join("apollo.pid");
+        std::fs::write(&pid_file, "1").unwrap();
+
+        let socket = dir.path().join("s.sock");
+        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let err = serve_with(config, run_in(&dir, None), Lifecycle::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "apollo is already running (pid {}); it answers on the status socket {}",
+                std::process::id(),
+                socket.display()
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), "1");
+        assert!(socket.exists(), "the status socket was removed");
+
+        signal.send(()).unwrap();
+        signal.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("stopped")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
     }
 
     #[tokio::test]

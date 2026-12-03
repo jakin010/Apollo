@@ -11,7 +11,7 @@ pub(super) fn run(_args: StopArgs) -> anyhow::Result<()> {
         .context("reading PID file")?
         .ok_or_else(|| {
             anyhow!(
-                "no PID file found — is apollo running? (until its database is open it has \
+                "no PID file found — is apollo running? (until its gRPC port is bound it has \
                  none: send SIGTERM to its PID)"
             )
         })?;

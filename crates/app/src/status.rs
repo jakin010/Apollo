@@ -290,7 +290,14 @@ fn bind_in<G>(
         }
         Err(e) => e,
     };
-    let Some(runtime) = runtime else {
+    // A server answering in the state directory owns the path the commands
+    // look at first: a socket elsewhere would split them between the two.
+    let taken = reason.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    });
+    let Some(runtime) = runtime.filter(|_| !taken) else {
         return Err(reason);
     };
     let dir = runtime_socket_dir(runtime);
@@ -304,6 +311,20 @@ fn bind_in<G>(
             "{reason:#}; and in the runtime directory: {e:#}"
         )),
     }
+}
+
+/// The first of `paths` a server answers on, with the PID it reports
+/// (`None` when it gives no status).
+#[cfg(unix)]
+pub(crate) fn answering<P: AsRef<Path>>(paths: &[P]) -> Option<(PathBuf, Option<u32>)> {
+    let path = paths
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|path| std::os::unix::net::UnixStream::connect(path).is_ok())?;
+    Some((
+        path.to_path_buf(),
+        fetch(&[path]).ok().map(|report| report.pid),
+    ))
 }
 
 /// Where a client looks for the status socket, in order: in the state
@@ -337,12 +358,66 @@ pub(crate) fn unix_secs(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Removes the socket file when the server stops.
-pub(crate) struct SocketGuard(PathBuf);
+/// Removes the socket file when the server stops, unless another server
+/// has bound the path since.
+pub(crate) struct SocketGuard {
+    path: PathBuf,
+    /// The socket file's device and inode, as bound.
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+#[cfg(unix)]
+impl SocketGuard {
+    /// Guard the socket just bound at `path`.
+    fn bound_at(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Self::file_at(path)?,
+        })
+    }
+
+    /// The device and inode of the file at `path`.
+    fn file_at(path: &Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+}
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        #[cfg(unix)]
+        if Self::file_at(&self.path).ok() != Some(self.file) {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Clear the way to bind the status socket at `path`: a socket no server
+/// answers on is left from one that did not shut down cleanly and is
+/// removed; one a server answers on is that server's, and binding fails.
+#[cfg(unix)]
+fn clear_stale_socket(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!(
+                "another apollo server answers on the status socket {}",
+                path.display()
+            ),
+        ));
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -364,16 +439,10 @@ where
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
 
-    // A socket left by a server that did not shut down cleanly would make bind
-    // fail; it is ours to replace.
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    clear_stale_socket(path)?;
     let listener = tokio::net::UnixListener::bind(path)?;
+    let guard = SocketGuard::bound_at(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let guard = SocketGuard(path.to_path_buf());
 
     let handlers = std::sync::Arc::new((report, reload, drain));
     tokio::spawn(async move {
@@ -1426,6 +1495,160 @@ mod tests {
             || async { Ok(outcome()) },
             |_| unreachable!("not asked"),
         )
+    }
+
+    /// The PID in the report from the socket at `path`.
+    #[cfg(unix)]
+    async fn pid_at(path: &Path) -> anyhow::Result<u32> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || fetch(&[&path]))
+            .await
+            .unwrap()
+            .map(|report| report.pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_server_on_a_live_socket_is_refused_and_the_first_keeps_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let first = serve_pid(&path, 1).unwrap();
+        let err = serve_pid(&path, 2).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "another apollo server answers on the status socket {}",
+                path.display()
+            )
+        );
+        assert_eq!(pid_at(&path).await.unwrap(), 1);
+        drop(first);
+        assert!(!path.exists(), "socket removed on shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_answering_in_the_state_dir_stops_a_second_from_binding_in_the_runtime_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        let in_state = state.join("apollo.sock");
+        let first = serve_pid(&in_state, 1).unwrap();
+        let err = bind_in(Ok(state.clone()), Some(&runtime), |p| serve_pid(p, 2))
+            .err()
+            .unwrap();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "binding {0}: another apollo server answers on the status socket {0}",
+                in_state.display()
+            )
+        );
+        assert!(
+            !runtime.join("apollo").exists(),
+            "nothing made in the runtime dir"
+        );
+        assert_eq!(pid_at(&in_state).await.unwrap(), 1);
+        drop(first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_in_use_in_the_state_dir_is_not_a_reason_to_bind_in_the_runtime_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let in_use = |path: &Path| -> std::io::Result<PathBuf> {
+            if path.starts_with(tmp.path().join("state")) {
+                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+            } else {
+                Ok(path.to_path_buf())
+            }
+        };
+        let err = bind_in(Ok(state.clone()), Some(&runtime), in_use).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with(&format!(
+                "binding {}: ",
+                state.join("apollo.sock").display()
+            )),
+            "{err:#}"
+        );
+        assert!(!runtime.join("apollo").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn answering_names_the_first_socket_a_server_answers_on_and_its_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let crashed = dir.path().join("crashed.sock");
+        drop(std::os::unix::net::UnixListener::bind(&crashed).unwrap());
+        let live = dir.path().join("live.sock");
+        let _guard = serve_pid(&live, 9).unwrap();
+        let paths = [missing.clone(), crashed.clone(), live.clone()];
+        let found = tokio::task::spawn_blocking(move || answering(&paths))
+            .await
+            .unwrap();
+        assert_eq!(found, Some((live, Some(9))));
+        let paths = [missing, crashed];
+        let found = tokio::task::spawn_blocking(move || answering(&paths))
+            .await
+            .unwrap();
+        assert_eq!(found, None);
+        let none: [PathBuf; 0] = [];
+        assert_eq!(answering(&none), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_left_by_a_server_that_crashed_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        // Bound and closed: the file stays, nobody answers.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let _guard = serve_pid(&path, 7).unwrap();
+        assert_eq!(pid_at(&path).await.unwrap(), 7);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plain_file_at_the_socket_path_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        std::fs::write(&path, "left over").unwrap();
+        let _guard = serve_pid(&path, 7).unwrap();
+        assert_eq!(pid_at(&path).await.unwrap(), 7);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_leaves_the_socket_of_a_server_that_bound_the_path_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let first = serve_pid(&path, 1).unwrap();
+        // Someone removed it and another server bound the path.
+        std::fs::remove_file(&path).unwrap();
+        let second = serve_pid(&path, 2).unwrap();
+        drop(first);
+        assert_eq!(pid_at(&path).await.unwrap(), 2);
+        drop(second);
+        assert!(!path.exists(), "socket removed on shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_after_the_socket_was_removed_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let guard = serve_pid(&path, 1).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        drop(guard);
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]
