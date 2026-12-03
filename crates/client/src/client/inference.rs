@@ -16,7 +16,7 @@ const STREAM_CHUNK: usize = 64 * 1024;
 impl Client {
     /// Submit a single input. Returns the task: queued, or finished if the
     /// request's `wait_seconds` allowed for it. Build `request` with the
-    /// [`crate::item`] helpers.
+    /// [`ClassifyRequestExt`](crate::ClassifyRequestExt) constructors.
     pub async fn classify(&self, request: ClassifyRequest) -> Result<Task, ClientError> {
         let req = self.request(request)?;
         let resp = self.inner.clone().classify(req).await?;

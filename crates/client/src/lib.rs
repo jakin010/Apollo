@@ -20,12 +20,11 @@
 //!
 //! All protobuf message types are re-exported here, so depending on this crate is
 //! enough — you do not need `apollo-proto` directly. Build requests with the
-//! [`item`] helpers.
+//! [`ClassifyRequestExt`] constructors.
 //!
 //! ```no_run
 //! # async fn ex() -> Result<(), Box<dyn std::error::Error>> {
-//! use apollo_client::item::{self, ClassifyRequestExt};
-//! use apollo_client::{Client, TaskState};
+//! use apollo_client::{ClassifyRequest, ClassifyRequestExt, Client, TaskState};
 //!
 //! // The server requires a token by default (mint one with `apollo token`).
 //! let client = Client::builder("http://127.0.0.1:8080")
@@ -33,7 +32,7 @@
 //!     .build()
 //!     .await?;
 //! let task = client
-//!     .classify(item::image("https://example.com/cat.jpg", ["resnet"]).wait_seconds(30))
+//!     .classify(ClassifyRequest::image("https://example.com/cat.jpg", ["resnet"]).wait_seconds(30))
 //!     .await?;
 //! if task.state() == TaskState::Completed {
 //!     for result in &task.results {
@@ -68,11 +67,10 @@ mod error;
 mod ext;
 mod webhook;
 
-pub mod item;
-
 pub use client::{Client, ClientBuilder};
 pub use dto::StreamInit;
 pub use error::ClientError;
+pub use ext::ClassifyRequestExt;
 pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_with_shutdown};
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
