@@ -687,7 +687,7 @@ async fn a_finished_tasks_hashes_go_on_a_list() {
     assert_eq!(task.state, TaskState::Completed, "{task:?}");
 
     // Every result's hashes, each once (two models returned the same one).
-    let all = crate::task_hashes(&task, &TaskHashes::default()).unwrap();
+    let all = TaskHashes::default().of(&task).unwrap();
     assert_eq!(all, std::slice::from_ref(&hash));
     let pick = |model: Option<&str>, hashes: Vec<String>, between| TaskHashes {
         model: model.map(str::to_string),
@@ -695,11 +695,13 @@ async fn a_finished_tasks_hashes_go_on_a_list() {
         between,
     };
     assert_eq!(
-        crate::task_hashes(&task, &pick(Some("twin"), vec![], None)).unwrap(),
+        pick(Some("twin"), vec![], None).of(&task).unwrap(),
         std::slice::from_ref(&hash)
     );
     assert_eq!(
-        crate::task_hashes(&task, &pick(None, vec![hash.to_uppercase()], None)).unwrap(),
+        pick(None, vec![hash.to_uppercase()], None)
+            .of(&task)
+            .unwrap(),
         std::slice::from_ref(&hash)
     );
     // A model that returned none, one the task never ran, a hash it doesn't
@@ -731,7 +733,7 @@ async fn a_finished_tasks_hashes_go_on_a_list() {
             "of a video frame from 0 to 10",
         ),
     ] {
-        let e = crate::task_hashes(&task, &p).unwrap_err();
+        let e = p.of(&task).unwrap_err();
         assert!(e.to_string().contains(refused), "{e}");
         assert!(!e.to_string().contains(&other), "{e}");
         let precondition = matches!(e, EngineError::Precondition(_));
@@ -849,22 +851,19 @@ async fn a_videos_frame_hashes_go_on_a_list_by_time() {
         between: Some((0.0, to)),
         ..TaskHashes::default()
     };
-    assert_eq!(crate::task_hashes(&task, &between).unwrap(), early);
+    assert_eq!(between.of(&task).unwrap(), early);
     // From the first hash's time exactly: one fewer.
     let later = TaskHashes {
         between: Some((frames[1].at, to)),
         ..TaskHashes::default()
     };
-    assert_eq!(
-        crate::task_hashes(&task, &later).unwrap(),
-        early[early.len() - 1..]
-    );
+    assert_eq!(later.of(&task).unwrap(), early[early.len() - 1..]);
     // A hash outside the range is refused, by its place.
     let outside = TaskHashes {
         hashes: vec![frames[frames.len() - 1].hash.clone()],
         ..between.clone()
     };
-    let e = crate::task_hashes(&task, &outside).unwrap_err();
+    let e = outside.of(&task).unwrap_err();
     assert!(e.to_string().contains("hashes[0]"), "{e}");
 
     let written = f

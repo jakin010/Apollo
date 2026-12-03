@@ -1,4 +1,5 @@
 mod admission;
+mod blocklist;
 mod catalog;
 mod engine;
 pub(crate) mod lease;
@@ -19,6 +20,7 @@ mod webhook;
 #[cfg(test)]
 mod inspect;
 
+pub use blocklist::BLOCKLIST_WRITE_MAX;
 pub use engine::Engine;
 #[cfg(test)]
 pub(crate) use engine::wait_preloads;

@@ -57,7 +57,7 @@ impl Engine {
         // Best effort, and read alongside the counts under a limit of its
         // own: a list it can't read, or can't read in time, doesn't cost
         // the counts.
-        let lists = crate::blocklist::stored_versions(inner.storage.as_ref(), &live.config);
+        let lists = self.stored_blocklist_versions(&live.config);
         let (counts, lists) = tokio::join!(
             tokio::time::timeout(limit, counts),
             tokio::time::timeout(limit, lists)

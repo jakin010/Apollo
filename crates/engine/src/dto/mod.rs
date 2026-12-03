@@ -18,7 +18,6 @@ mod submission;
 mod submitted;
 mod task_counts;
 mod task_event;
-mod task_hashes;
 mod trigger;
 mod worker_snapshot;
 
@@ -42,6 +41,5 @@ pub use submission::Submission;
 pub use submitted::Submitted;
 pub use task_counts::TaskCounts;
 pub use task_event::TaskEvent;
-pub use task_hashes::TaskHashes;
 pub use trigger::Trigger;
 pub(crate) use worker_snapshot::WorkerSnapshot;

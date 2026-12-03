@@ -1384,8 +1384,8 @@ impl Engine {
                 let mut c = with_timeout(timeout, handle.classify_image(img), &on_timeout).await?;
                 match &blocklist {
                     Some(list) => {
-                        c = self
-                            .match_blocklist(list, vec![c])
+                        c = list
+                            .match_hashes(vec![c])
                             .await?
                             .pop()
                             .expect("one classification in, one out");
@@ -2102,7 +2102,7 @@ impl Engine {
         // as one that matched nothing, so none of the batch is saved (a
         // retry classifies it again).
         match scan.blocklist {
-            Some(list) if !done.is_empty() => match self.match_blocklist(list, done).await {
+            Some(list) if !done.is_empty() => match list.match_hashes(done).await {
                 Ok(matched) => done = matched,
                 Err(e) => return (Vec::new(), Some(e)),
             },

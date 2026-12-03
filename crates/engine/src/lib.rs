@@ -3,8 +3,9 @@
 //!
 //! - `engine`    — the [`Engine`] handle: admission, submission, tasks, uploads,
 //!   startup recovery, maintenance, config reload, status, catalog, metrics
-//!   text, `lease` (which tasks this process runs; takeover and hand-back) and
-//!   `webhook` (task-event delivery)
+//!   text, `lease` (which tasks this process runs; takeover and hand-back),
+//!   `blocklist` (syncing, reading and writing the lists) and `webhook`
+//!   (task-event delivery)
 //! - `scheduler` — per-task dispatch: fetch-once, fan-out, global concurrency cap
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `registry`  — loaded-model registry + submission validation
@@ -49,13 +50,13 @@ pub mod testing;
 mod tests;
 
 pub use apollo_storage::{DeletedTask, ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
-pub use blocklist::{BLOCKLIST_WRITE_MAX, task_hashes};
+pub use blocklist::TaskHashes;
 pub use dto::{
     BlocklistStatus, Catalog, Database, EngineStatus, EventKind, Gate, ModelInfo, ModelLoad,
     ModelStatus, PipelineInfo, PipelineStepInfo, Preload, RegistryChanges, ReloadReport, Run,
-    StoredCounts, Submission, Submitted, TaskCounts, TaskEvent, TaskHashes, Trigger,
+    StoredCounts, Submission, Submitted, TaskCounts, TaskEvent, Trigger,
 };
-pub use engine::Engine;
+pub use engine::{BLOCKLIST_WRITE_MAX, Engine};
 pub use error::{EngineError, Overload};
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle, Phase, Step};
 pub use load::{DEGRADED, LoadSnapshot};
