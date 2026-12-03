@@ -153,8 +153,10 @@ user asks.
   crate's traits too.
 - **A large `impl` may be split** into `impl` blocks in sibling files named
   after what each part does (`config/config.rs`, `config/edit.rs`,
-  `config/validate.rs`), in the type's module. A part never sits in another
-  module. A small `impl` stays in one piece.
+  `config/validate.rs`), in the type's module. A type with many parts may
+  group them in subfolders of its own module (`engine/lease/renewal.rs`,
+  `engine/item/fetch.rs`), each named after the concern. A part never sits in
+  another module. A small `impl` stays in one piece.
 - **A file holds one inherent `impl` block per type.** A second block is only
   for what one block can't hold: other generic bounds or a `#[cfg]`.
 - **An `impl` that needs another module's private parts** may sit in that
@@ -171,7 +173,7 @@ user asks.
   | a type of another crate | an extension trait in this crate's `ext/`, in a file named after the type | the crate that defines the type |
   | a type of an external crate, or `std` | on our own type that holds the value, or `ext/` | `apollo-domain` |
   | a domain rule | `apollo-domain` | the same |
-  | tests only | the module's tests | the crate's `testing` module (`apollo_storage::testing`, `apollo_engine::testing`, `apollo_media::testing`) |
+  | tests only | the module's tests | the crate's `testing` module (`testing.rs` or `testing/`; every crate with shared test helpers has one, such as `apollo_storage::testing`) |
 
   A helper that moves replaces every copy; a crate re-exports only its own
   items, and no `pub use` forwards a moved helper.
