@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use tokio::sync::oneshot;
 
-use apollo_domain::{Classification, DecodedImage};
+use apollo_domain::{Classification, DecodedImage, SystemTimeExt};
 use apollo_inference::LoadedModel;
 
 use crate::error::EngineError;
@@ -437,10 +437,7 @@ impl Worker {
                 "model produced non-finite scores".to_string()
             }
             Ok(Ok(results)) if results.len() == replies.len() => {
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
+                let now_ms = SystemTime::now().unix_millis();
                 self.stats
                     .classified
                     .fetch_add(results.len() as u64, Ordering::Relaxed);

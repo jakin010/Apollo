@@ -24,7 +24,7 @@
 //! `tests/backends.rs`). Moving to another major version means bumping the
 //! version and revisiting only those.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use surrealdb::Surreal;
@@ -35,12 +35,11 @@ use surrealdb::types::{QueryError, SurrealValue};
 use apollo_config::SurrealdbConfig;
 use apollo_domain::{
     BlockedHash, BlocklistChange, BlocklistWrite, Classification, Input, Item, ItemState,
-    ListHeader, ModelOutput, ModelResult, ModelState, Revocation, Sample, Task, TaskError,
-    TaskState,
+    ListHeader, ModelOutput, ModelResult, ModelState, Revocation, Sample, SystemTimeExt, Task,
+    TaskError, TaskState,
 };
 
 use crate::error::StorageError;
-use crate::now;
 use crate::resume::PendingWebhook;
 use crate::{
     ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
@@ -156,13 +155,7 @@ where
 
 /// A few milliseconds (0-19), so writers retrying in lockstep drift apart.
 fn jitter_ms() -> u64 {
-    u64::from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos()
-            % 20,
-    )
+    SystemTime::now().unix_nanos() % 20
 }
 
 /// A runner's fence: no fence, or the task's claim is still the token.
@@ -956,7 +949,7 @@ impl Storage for SurrealStorage {
     async fn create_task(
         &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<()> {
-        let ts = now();
+        let ts = SystemTime::now().unix_secs();
         let mut items = Vec::with_capacity(task.items.len());
         let mut mrs = Vec::new();
         for (idx, item) in task.items.iter().enumerate() {
@@ -1027,14 +1020,7 @@ impl Storage for SurrealStorage {
             if tries == 6 {
                 return Err(e.into());
             }
-            let jitter = u64::from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_nanos()
-                    % 20,
-            );
-            tokio::time::sleep(Duration::from_millis(20 * tries + jitter)).await;
+            tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
         }
     }
 
@@ -1059,7 +1045,7 @@ impl Storage for SurrealStorage {
             .query(query)
             .bind(("tid", id.to_string()))
             .bind(("state", state.as_str().to_string()))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .bind(("fence", fence.token().map(str::to_string)))
             .await?;
         let vals: Vec<String> = resp.take(0)?;
@@ -1079,7 +1065,7 @@ impl Storage for SurrealStorage {
             )
             .bind(("tid", id.to_string()))
             .bind(("state", TaskState::Cancelled.as_str().to_string()))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let vals: Vec<String> = resp.take(0)?;
         Ok(!vals.is_empty())
@@ -1102,7 +1088,7 @@ impl Storage for SurrealStorage {
             .bind(("state", state.as_str().to_string()))
             .bind(("error", crate::error_to_json(error)?))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()));
+            .bind(("ts", SystemTime::now().unix_secs()));
         let q = if finish {
             bind_delivery(q, delivery)
         } else {
@@ -1127,7 +1113,7 @@ impl Storage for SurrealStorage {
             .bind(("error", crate::error_to_json(Some(error))?))
             .bind(("models", models.to_vec()))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()));
+            .bind(("ts", SystemTime::now().unix_secs()));
         let mut resp = bind_delivery(q, delivery).await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1157,7 +1143,7 @@ impl Storage for SurrealStorage {
                 .bind(("low_quality", result.low_quality.then_some(true)))
                 .bind(("config_revision", result.config_revision.clone()))
                 .bind(("fence", fence.token().map(str::to_string)))
-                .bind(("ts", now()))
+                .bind(("ts", SystemTime::now().unix_secs()))
                 .await?;
             resp.take::<Option<bool>>(0)
         })
@@ -1171,7 +1157,7 @@ impl Storage for SurrealStorage {
                 .db
                 .query(ENTOMB_TASK)
                 .bind(("tid", id.to_string()))
-                .bind(("ts", now()))
+                .bind(("ts", SystemTime::now().unix_secs()))
                 .await?;
             resp.take::<Option<EntombedRow>>(0)
         })
@@ -1236,7 +1222,7 @@ impl Storage for SurrealStorage {
                 .bind(("label", label.to_string()))
                 .bind(("frames", rows.clone()))
                 .bind(("fence", fence.token().map(str::to_string)))
-                .bind(("ts", now()))
+                .bind(("ts", SystemTime::now().unix_secs()))
                 .await?;
             resp.take::<Option<bool>>(0)
         })
@@ -1368,7 +1354,7 @@ impl Storage for SurrealStorage {
             .bind(("label", label.to_string()))
             .bind(("steps", steps as i64))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1428,7 +1414,7 @@ impl Storage for SurrealStorage {
                  RETURN VALUE attempts",
             )
             .bind(("tid", id.to_string()))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let vals: Vec<i64> = resp.take(0)?;
         Ok(vals.into_iter().next().unwrap_or(0) as u32)
@@ -1787,7 +1773,7 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("retries", retries as i64))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1803,7 +1789,7 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("ch", content_hash.to_string()))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1819,7 +1805,7 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("model", model.map(str::to_string)))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1835,7 +1821,7 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("rev", revision.to_string()))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1915,7 +1901,7 @@ impl Storage for SurrealStorage {
             .bind(("rev", revision.to_string()))
             .bind(("output", json))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1952,7 +1938,7 @@ impl Storage for SurrealStorage {
             .bind(("rev", revision.to_string()))
             .bind(("ch", content_hash.to_string()))
             .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
+            .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))

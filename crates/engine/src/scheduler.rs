@@ -7,12 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use apollo_config::{Aggregation, ModelConfig, SamplingKind, StrategyConfig, TriggerConfig};
 use apollo_domain::{
     Classification, DecodedImage, Input, Item, ItemState, MediaKind, Modality, ModelOutput,
-    ModelResult, ModelState, OutputKind, Sample, TaskError, TextOutput, Url,
+    ModelResult, ModelState, OutputKind, Sample, SystemTimeExt, TaskError, TextOutput, Url,
 };
 use apollo_media::{
     Confirm, FrameRef, FrameRequest, LocalMedia, MediaError, VideoInfo, VideoShare,
@@ -968,7 +968,7 @@ impl Engine {
     /// fresh: `now - ttl`, or `0` (no cutoff) when no TTL is configured.
     fn cache_fresh_after(&self) -> i64 {
         match self.config().cache.as_ref().and_then(|c| c.ttl_secs) {
-            Some(ttl) => crate::queue::cutoff_before(crate::queue::now_unix(), ttl),
+            Some(ttl) => crate::queue::cutoff_before(SystemTime::now().unix_secs(), ttl),
             None => 0,
         }
     }
@@ -2584,7 +2584,7 @@ mod tests {
     async fn a_cache_ttl_of_u64_max_keeps_every_entry_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with_cache_ttl(&dir, Some(u64::MAX)).await;
-        let now = crate::queue::now_unix();
+        let now = SystemTime::now().unix_secs();
         assert!(engine.cache_fresh_after() < now - 365 * 86_400);
     }
 
@@ -2592,9 +2592,9 @@ mod tests {
     async fn a_cache_ttl_counts_back_from_now() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with_cache_ttl(&dir, Some(3_600)).await;
-        let before = crate::queue::now_unix();
+        let before = SystemTime::now().unix_secs();
         let fresh_after = engine.cache_fresh_after();
-        let after = crate::queue::now_unix();
+        let after = SystemTime::now().unix_secs();
         assert!((before - 3_600..=after - 3_600).contains(&fresh_after));
     }
 

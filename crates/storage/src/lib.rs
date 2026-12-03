@@ -5,7 +5,6 @@
 //! selects the implementation at startup via [`open`]. SQLite and SurrealDB are implemented; Postgres is a future seam.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
@@ -43,14 +42,6 @@ fn error_from_stored(raw: Option<String>) -> Option<TaskError> {
     raw.map(|s| serde_json::from_str::<TaskError>(&s).unwrap_or_else(|_| TaskError::custom(s)))
 }
 
-/// Current UNIX time in whole seconds, saturating to 0 before the epoch. Used for
-/// the `created`/`updated` timestamps both backends stamp on writes.
-pub(crate) fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 pub use resume::PendingWebhook;
 
 /// Which tasks [`Storage::list_tasks`] returns.

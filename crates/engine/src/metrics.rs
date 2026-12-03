@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use apollo_domain::ItemState;
+use apollo_domain::{ItemState, SystemTimeExt};
 
 use crate::blocklist::ListMetrics;
 use crate::{DEGRADED, Database, Engine, Overload, Phase};
@@ -267,7 +267,7 @@ impl Engine {
         out.sample(
             "apollo_config_loaded_timestamp_seconds",
             &[],
-            unix_secs(live.loaded_at),
+            live.loaded_at.unix_secs() as f64,
         );
 
         let lc = &self.inner.lifecycle;
@@ -631,11 +631,6 @@ impl Engine {
         }
         out.0
     }
-}
-
-fn unix_secs(t: std::time::SystemTime) -> f64 {
-    t.duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs() as f64)
 }
 
 /// Builds the exposition text.

@@ -8,6 +8,7 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::anyhow;
+use apollo_domain::SystemTimeExt;
 use clap::Args;
 use serde::Serialize;
 
@@ -164,7 +165,7 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
 
             if args.json {
                 let line = WatchLine {
-                    time: status::unix_secs(SystemTime::now()),
+                    time: SystemTime::now().unix_secs() as u64,
                     running: report.is_some(),
                     status: report,
                     rates: rates.as_ref(),

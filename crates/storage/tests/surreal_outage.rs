@@ -17,7 +17,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use apollo_config::{Backend, DatabaseConfig, SurrealdbConfig};
-use apollo_domain::{Input, Item, Task, Url};
+use apollo_domain::{Input, Item, SystemTimeExt, Task, Url};
 use apollo_storage::StorageError;
 
 /// The time limit the test runs with.
@@ -172,10 +172,7 @@ async fn starting_times_out_and_calls_wait_out_an_outage() {
     let database = format!(
         "outage{}_{}",
         std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SystemTime::now().unix_nanos()
     );
 
     let proxy = Proxy::start(upstream).await;

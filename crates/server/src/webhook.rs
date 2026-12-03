@@ -9,13 +9,14 @@
 //! for confidentiality. The engine decides *when* to fire and owns the persisted
 //! delivered-flag; this type only performs the gRPC call.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use prost::Message;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
+use apollo_domain::SystemTimeExt;
 use apollo_engine::{EventKind, TaskEvent, WebhookError, WebhookSink};
 use apollo_proto::webhook_client::WebhookClient;
 use apollo_proto::webhook_signature::{self, SIGNATURE_HEADER, TIMESTAMP_HEADER};
@@ -61,7 +62,7 @@ impl GrpcWebhookSink {
     fn build_request(
         &self, event: &TaskEvent,
     ) -> Result<tonic::Request<apollo_proto::TaskEvent>, WebhookError> {
-        let timestamp = unix_now();
+        let timestamp = SystemTime::now().unix_secs();
         let kind = match event.kind {
             EventKind::Progress => apollo_proto::TaskEventType::Progress,
             EventKind::Finished => apollo_proto::TaskEventType::Finished,
@@ -121,13 +122,6 @@ fn receiver(uri: &tonic::codegen::http::Uri) -> String {
         .port_u16()
         .unwrap_or(if scheme == "https" { 443 } else { 80 });
     format!("{scheme}://{host}:{port}")
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -194,7 +188,7 @@ mod tests {
                 Some(sig),
                 Some(ts),
                 payload,
-                unix_now(),
+                SystemTime::now().unix_secs(),
                 webhook_signature::DEFAULT_TOLERANCE,
             )
         };

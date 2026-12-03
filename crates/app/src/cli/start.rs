@@ -11,6 +11,7 @@ use clap::Args;
 use tokio::sync::{mpsc, watch};
 
 use apollo_config::{Allowlist, Config, Overrides, TlsConfig, load, validate};
+use apollo_domain::SystemTimeExt;
 use apollo_engine::{Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step, WebhookSink};
 
 use crate::allow::{self, Bound, Published};
@@ -847,7 +848,7 @@ fn start_status_socket(
 /// Combine the static server facts with the engine's live state.
 #[cfg(unix)]
 async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::StatusReport {
-    use crate::status::{self as st, unix_secs};
+    use crate::status as st;
     let s = engine.status().await;
     let config = engine.config();
     let (generation, loaded_at) = engine.config_generation();
@@ -857,7 +858,7 @@ async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::Stat
     st::StatusReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
-        started_at: unix_secs(info.started_at),
+        started_at: info.started_at.unix_secs() as u64,
         phase: Some(phase.name().to_string()),
         step: match phase {
             apollo_engine::Phase::Starting(step) => Some(step.name().to_string()),
@@ -870,7 +871,7 @@ async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::Stat
         auth: info.auth,
         config_file: info.config_file.clone(),
         config_generation: Some(generation),
-        config_loaded_at: Some(unix_secs(loaded_at)),
+        config_loaded_at: Some(loaded_at.unix_secs() as u64),
         database: info.database.clone(),
         log_file: info.log_file.clone(),
         device: s.device,
@@ -934,7 +935,7 @@ async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::Stat
                 queued_jobs: m.queued_jobs,
                 loads: m.loads,
                 classified: m.classified,
-                last_used: m.last_used.map(unix_secs),
+                last_used: m.last_used.map(|at| at.unix_secs() as u64),
             })
             .collect(),
     }

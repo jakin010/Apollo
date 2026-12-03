@@ -6,6 +6,7 @@
 pub mod architecture;
 pub mod blocklist;
 pub mod decoded_image;
+pub mod ext;
 pub mod modality;
 mod name;
 pub mod node_id;
@@ -19,6 +20,7 @@ pub use blocklist::{
     ListHeader, ListName, ParseHashListError, ParsePdqHexError, PdqHex,
 };
 pub use decoded_image::DecodedImage;
+pub use ext::SystemTimeExt;
 pub use modality::Modality;
 pub use name::ParseNameError;
 pub use node_id::NodeId;

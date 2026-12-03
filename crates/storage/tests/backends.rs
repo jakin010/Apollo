@@ -12,12 +12,13 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use apollo_config::{SqliteConfig, SurrealdbConfig};
 use apollo_domain::{
     BlockedHash, BlocklistChange, Classification, Input, Item, ItemState, ModelOutput, ModelResult,
-    ModelState, PerceptualHash, Prediction, Revocation, Sample, Task, TaskError, TaskState, Url,
+    ModelState, PerceptualHash, Prediction, Revocation, Sample, SystemTimeExt, Task, TaskError,
+    TaskState, Url,
 };
 use apollo_storage::{
     ClaimMode, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, PendingWebhook, Renewal,
@@ -37,13 +38,6 @@ const CLAIM: Delivery<'static> = Delivery::Claim {
 
 /// Real task ids are hyphenated UUIDs; one test task uses that shape.
 const UUID_ID: &str = "3f2a8c1e-9b4d-4e1a-8f00-0123456789ab";
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
 
 fn sample_task(id: &str) -> Task {
     Task::new(
@@ -503,7 +497,7 @@ async fn exercise(store: &dyn Storage) {
     );
     assert!(
         store
-            .cache_lookup("h", "m", "main", now() + 3600)
+            .cache_lookup("h", "m", "main", SystemTime::now().unix_secs() + 3600)
             .await
             .unwrap()
             .is_none(),
@@ -511,7 +505,7 @@ async fn exercise(store: &dyn Storage) {
     );
     assert!(
         store
-            .url_cache_lookup("u", "m", "main", now() + 3600)
+            .url_cache_lookup("u", "m", "main", SystemTime::now().unix_secs() + 3600)
             .await
             .unwrap()
             .is_none()
@@ -535,8 +529,20 @@ async fn exercise(store: &dyn Storage) {
         store.cache_lookup("h", "m", "main", 0).await.unwrap(),
         Some(newer)
     );
-    assert_eq!(store.purge_cache_before(now() - 3600).await.unwrap(), 0);
-    assert_eq!(store.purge_cache_before(now() + 10).await.unwrap(), 2);
+    assert_eq!(
+        store
+            .purge_cache_before(SystemTime::now().unix_secs() - 3600)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .purge_cache_before(SystemTime::now().unix_secs() + 10)
+            .await
+            .unwrap(),
+        2
+    );
     assert!(
         store
             .cache_lookup("h", "m", "main", 0)
@@ -610,7 +616,7 @@ async fn exercise(store: &dyn Storage) {
     assert!(
         store
             .list_tasks(&TaskQuery {
-                created_after: Some(now() + 3600),
+                created_after: Some(SystemTime::now().unix_secs() + 3600),
                 ..query()
             })
             .await
@@ -625,7 +631,13 @@ async fn exercise(store: &dyn Storage) {
         .await
         .unwrap();
     // t1, the UUID task, anon and p2 are finished.
-    assert_eq!(store.purge_finished_before(now() + 10).await.unwrap(), 4);
+    assert_eq!(
+        store
+            .purge_finished_before(SystemTime::now().unix_secs() + 10)
+            .await
+            .unwrap(),
+        4
+    );
     assert!(store.get_task("t1").await.unwrap().is_none());
     assert!(store.get_task(UUID_ID).await.unwrap().is_none());
     assert!(
@@ -648,7 +660,13 @@ async fn exercise(store: &dyn Storage) {
         store.get_task("p1").await.unwrap().is_some(),
         "active tasks stay"
     );
-    assert_eq!(store.purge_finished_before(now() + 10).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .purge_finished_before(SystemTime::now().unix_secs() + 10)
+            .await
+            .unwrap(),
+        0
+    );
 
     // --- failing an item: the item and the listed models, in one write
     store
@@ -1045,9 +1063,15 @@ async fn exercise_delete(store: &dyn Storage) {
 
     // Retention forgets the tombstones like any finished task: then the key
     // is free again.
-    store.purge_finished_before(now() - 3600).await.unwrap();
+    store
+        .purge_finished_before(SystemTime::now().unix_secs() - 3600)
+        .await
+        .unwrap();
     assert!(store.get_task("d1").await.unwrap().is_some());
-    let purged = store.purge_finished_before(now() + 10).await.unwrap();
+    let purged = store
+        .purge_finished_before(SystemTime::now().unix_secs() + 10)
+        .await
+        .unwrap();
     assert!(purged >= 2, "{purged}");
     assert!(store.get_task("d1").await.unwrap().is_none());
     assert!(store.get_task("d2").await.unwrap().is_none());
@@ -1360,8 +1384,8 @@ async fn exercise_leases(store: &dyn Storage) {
     // Renewing: by id and token only, and not a change to the task. Times
     // are whole seconds: wait for the next one, so a touched `updated_at`
     // would show.
-    let second = now();
-    while now() == second {
+    let second = SystemTime::now().unix_secs();
+    while SystemTime::now().unix_secs() == second {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
@@ -2801,14 +2825,7 @@ async fn surreal_backend_contract() {
     };
     let user = std::env::var("APOLLO_TEST_SURREAL_USER").ok();
     let password = std::env::var("APOLLO_TEST_SURREAL_PASS").ok();
-    let database = format!(
-        "t{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let database = format!("t{}_{}", std::process::id(), SystemTime::now().unix_nanos());
     let cfg = SurrealdbConfig {
         url: url.clone(),
         namespace: "apollo_test".into(),

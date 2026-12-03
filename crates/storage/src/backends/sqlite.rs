@@ -7,7 +7,7 @@
 //! a task, so a model that hasn't started yet still reads back as `Queued`.
 
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -16,11 +16,11 @@ use sqlx::{Row, SqlitePool};
 use apollo_config::SqliteConfig;
 use apollo_domain::{
     BlockedHash, BlocklistChange, BlocklistWrite, Classification, Item, ItemState, ListHeader,
-    ModelOutput, ModelResult, ModelState, Revocation, Sample, Task, TaskError, TaskState,
+    ModelOutput, ModelResult, ModelState, Revocation, Sample, SystemTimeExt, Task, TaskError,
+    TaskState,
 };
 
 use crate::error::StorageError;
-use crate::now;
 use crate::resume::PendingWebhook;
 use crate::{
     ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
@@ -250,7 +250,7 @@ impl SqliteStorage {
 
     async fn touch(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
-            .bind(now())
+            .bind(SystemTime::now().unix_secs())
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -511,7 +511,7 @@ impl Storage for SqliteStorage {
         &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let ts = now();
+        let ts = SystemTime::now().unix_secs();
         sqlx::query(concat!(
             "INSERT INTO tasks
                 (id, state, attempts, created_at, updated_at, owner, metadata_json, request_id,
@@ -594,7 +594,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
-        let ts = now();
+        let ts = SystemTime::now().unix_secs();
         let finished = state.is_terminal().then_some(ts);
         let res = sqlx::query(
             "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
@@ -612,7 +612,7 @@ impl Storage for SqliteStorage {
     }
 
     async fn cancel_task_if_active(&self, id: &str) -> Result<bool> {
-        let ts = now();
+        let ts = SystemTime::now().unix_secs();
         let res = sqlx::query(
             "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
              WHERE id = ? AND state IN ('queued', 'processing')",
@@ -796,7 +796,7 @@ impl Storage for SqliteStorage {
             .await?;
         }
         sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
-            .bind(now())
+            .bind(SystemTime::now().unix_secs())
             .bind(task_id)
             .execute(&mut *tx)
             .await?;
@@ -881,7 +881,7 @@ impl Storage for SqliteStorage {
              WHERE id = ?",
         )
         .bind(TaskState::Deleted.as_str())
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -1044,7 +1044,7 @@ impl Storage for SqliteStorage {
         let n: i64 = sqlx::query_scalar(
             "UPDATE tasks SET attempts = attempts + 1, updated_at = ? WHERE id = ? RETURNING attempts",
         )
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .bind(id)
         .fetch_one(&self.pool)
         .await?;
@@ -1407,7 +1407,7 @@ impl Storage for SqliteStorage {
         .bind(model)
         .bind(revision)
         .bind(json)
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .bind(fence.token())
         .bind(task_id)
         .bind(fence.token())
@@ -1447,7 +1447,7 @@ impl Storage for SqliteStorage {
         .bind(model)
         .bind(revision)
         .bind(content_hash)
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .bind(fence.token())
         .bind(task_id)
         .bind(fence.token())
@@ -1488,7 +1488,7 @@ impl Storage for SqliteStorage {
         )
         .bind(public_key)
         .bind(node)
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .execute(&mut *tx)
         .await?;
         let (public_key, node): (String, Option<String>) =
@@ -1508,7 +1508,7 @@ impl Storage for SqliteStorage {
         )
         .bind(public_key)
         .bind(node)
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1521,7 +1521,7 @@ impl Storage for SqliteStorage {
         )
         .bind(revocation.kind())
         .bind(revocation.value())
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1554,7 +1554,7 @@ impl Storage for SqliteStorage {
              VALUES (?, 0, lower(hex(randomblob(16))), 0, 0, ?) ON CONFLICT(list) DO NOTHING",
         )
         .bind(list)
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .execute(&mut *tx)
         .await?;
         let header = list_header(&mut tx, list).await?;
@@ -1571,7 +1571,7 @@ impl Storage for SqliteStorage {
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
         let BlocklistWrite { adds, removes } = BlocklistWrite::new(adds, removes)?;
-        let ts = now();
+        let ts = SystemTime::now().unix_secs();
         let mut tx = self.pool.begin().await?;
         // The bump first: a transaction that reads before it writes fails
         // with SQLITE_BUSY_SNAPSHOT (no busy wait) when another writer
@@ -1688,7 +1688,7 @@ impl Storage for SqliteStorage {
         )))
         .bind(version)
         .bind(actor)
-        .bind(now())
+        .bind(SystemTime::now().unix_secs())
         .bind(list)
         .bind(reference)
         .fetch_all(&mut *tx)
@@ -1969,7 +1969,13 @@ mod tests {
             .set_task_state("task-1", TaskState::Completed, Fence::Unchecked)
             .await
             .unwrap();
-        assert_eq!(store.purge_finished_before(now() + 10).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .purge_finished_before(SystemTime::now().unix_secs() + 10)
+                .await
+                .unwrap(),
+            1
+        );
         assert!(store.get_task("task-1").await.unwrap().is_none());
 
         cleanup(&cfg);
@@ -2242,7 +2248,13 @@ mod tests {
             .unwrap();
 
         // Nothing is older than an hour ago.
-        assert_eq!(store.purge_cache_before(now() - 3600).await.unwrap(), 0);
+        assert_eq!(
+            store
+                .purge_cache_before(SystemTime::now().unix_secs() - 3600)
+                .await
+                .unwrap(),
+            0
+        );
         assert!(
             store
                 .cache_lookup("h", "m", "main", 0)
@@ -2251,7 +2263,13 @@ mod tests {
                 .is_some()
         );
 
-        assert_eq!(store.purge_cache_before(now() + 10).await.unwrap(), 2);
+        assert_eq!(
+            store
+                .purge_cache_before(SystemTime::now().unix_secs() + 10)
+                .await
+                .unwrap(),
+            2
+        );
         assert!(
             store
                 .cache_lookup("h", "m", "main", 0)

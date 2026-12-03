@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
-use apollo_domain::{Input, Task, TaskError, TaskState};
+use apollo_domain::{Input, SystemTimeExt, Task, TaskError, TaskState};
 use apollo_storage::Renewal;
 
 use crate::error::EngineError;
@@ -387,7 +387,7 @@ impl Engine {
                     .as_ref()
                     .filter(|c| c.enabled)
                     .and_then(|c| c.ttl_secs);
-                let now = now_unix();
+                let now = SystemTime::now().unix_secs();
                 if let Some(secs) = retention {
                     let cutoff = cutoff_before(now, secs);
                     match engine.inner.storage.purge_finished_before(cutoff).await {
@@ -417,13 +417,6 @@ impl Engine {
             }
         });
     }
-}
-
-pub(crate) fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// The unix time `age_secs` before `now`. An age too long for an `i64`

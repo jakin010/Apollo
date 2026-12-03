@@ -13,8 +13,9 @@
 //! connect (the socket is owner-only inside an owner-only directory).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
+use apollo_domain::SystemTimeExt;
 use serde::{Deserialize, Serialize};
 
 /// Everything `apollo status` shows.
@@ -352,12 +353,6 @@ fn socket_candidates(state: &Path, runtime: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
-pub(crate) fn unix_secs(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Removes the socket file when the server stops, unless another server
 /// has bound the path since.
 pub(crate) struct SocketGuard {
@@ -666,7 +661,7 @@ pub(crate) fn rates(prev: &StatusReport, cur: &StatusReport, elapsed: Duration) 
 /// Human-readable status, as printed by `apollo status`. With `rates` (watch
 /// mode) it adds live throughput.
 pub(crate) fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -> String {
-    let now_secs = unix_secs(now);
+    let now_secs = now.unix_secs() as u64;
     let mut out = String::new();
     let mut line = |s: String| {
         out.push_str(&s);
@@ -922,6 +917,7 @@ pub(crate) fn thousands(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     fn sample() -> StatusReport {
         StatusReport {
