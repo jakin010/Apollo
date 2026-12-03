@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::AsyncWriteExt;
 
-use apollo_domain::Url;
+use apollo_domain::{RedactedSource, Url};
 
 use crate::error::MediaError;
 
@@ -93,7 +93,10 @@ pub async fn fetch(url: &Url, limits: &FetchLimits) -> Result<LocalMedia, MediaE
         Ok(m) => return Ok(m),
         Err(e) => {
             transient |= e.is_transient();
-            errors.push(format!("main <{}>: {e}", url.main));
+            errors.push(format!(
+                "main <{}>: {e}",
+                RedactedSource::from(url.main.as_str())
+            ));
         }
     }
     if let Some(fallback) = &url.fallback {
@@ -104,12 +107,15 @@ pub async fn fetch(url: &Url, limits: &FetchLimits) -> Result<LocalMedia, MediaE
             }
             Err(e) => {
                 transient |= e.is_transient();
-                errors.push(format!("fallback <{fallback}>: {e}"));
+                errors.push(format!(
+                    "fallback <{}>: {e}",
+                    RedactedSource::from(fallback.as_str())
+                ));
             }
         }
     }
     Err(MediaError::AllSourcesFailed {
-        input: url.main.clone(),
+        input: RedactedSource::from(url.main.as_str()).to_string(),
         errors,
         transient,
     })
@@ -177,11 +183,14 @@ fn local(path: &str, limits: &FetchLimits) -> Result<LocalMedia, MediaError> {
 }
 
 async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, MediaError> {
+    let shown = RedactedSource::from(url_str);
+    // The source is left out here: a string that does not parse may hold
+    // userinfo the parser could not split off, and fetch() names the source.
     let url = reqwest::Url::parse(url_str)
-        .map_err(|e| MediaError::Refused(format!("invalid URL {url_str}: {e}")))?;
+        .map_err(|e| MediaError::Refused(format!("invalid URL: {e}")))?;
     let host = url
         .host_str()
-        .ok_or_else(|| MediaError::Refused(format!("URL has no host: {url_str}")))?
+        .ok_or_else(|| MediaError::Refused(format!("URL has no host: {shown}")))?
         .to_string();
 
     // Redirects are disabled so a 30x cannot bounce us to an internal address.
@@ -202,11 +211,11 @@ async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, Med
         .get(url.clone())
         .send()
         .await
-        .map_err(|e| MediaError::Http(format!("requesting {url_str}: {e}")))?;
+        .map_err(|e| MediaError::Http(format!("requesting {shown}: {}", e.without_url())))?;
 
     let status = resp.status();
     if !status.is_success() {
-        let msg = format!("{url_str}: HTTP {status}");
+        let msg = format!("{shown}: HTTP {status}");
         // 5xx, 408 and 429 may succeed later; anything else (404, 403, a 30x we
         // refuse to follow, ...) will not.
         let retryable = status.is_server_error()
@@ -223,7 +232,7 @@ async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, Med
         && len > max
     {
         return Err(MediaError::Refused(format!(
-            "{url_str}: content-length {len} exceeds limit of {max} bytes"
+            "{shown}: content-length {len} exceeds limit of {max} bytes"
         )));
     }
 
@@ -240,14 +249,14 @@ async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, Med
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| MediaError::Http(format!("reading body of {url_str}: {e}")))?
+        .map_err(|e| MediaError::Http(format!("reading body of {shown}: {}", e.without_url())))?
     {
         written += chunk.len() as u64;
         if let Some(max) = limits.max_download_bytes
             && written > max
         {
             return Err(MediaError::Refused(format!(
-                "{url_str}: download exceeds limit of {max} bytes"
+                "{shown}: download exceeds limit of {max} bytes"
             )));
         }
         file.write_all(&chunk)
@@ -509,6 +518,173 @@ mod tests {
                 "{url}: {err}"
             );
         }
+    }
+
+    const SECRETS: [&str; 3] = ["alice", "SECRETPW", "TOKEN123"];
+
+    fn assert_redacted(err: &MediaError) {
+        let text = err.to_string();
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{secret} leaked into: {text}");
+        }
+    }
+
+    async fn fetch_one(main: &str, limits: &FetchLimits) -> MediaError {
+        let url = Url {
+            main: main.into(),
+            fallback: None,
+        };
+        fetch(&url, limits).await.err().unwrap()
+    }
+
+    fn loopback_limits() -> FetchLimits {
+        FetchLimits {
+            block_private_ips: false,
+            ..FetchLimits::default()
+        }
+    }
+
+    /// Serves one connection on 127.0.0.1: reads the request head, writes
+    /// `response` and closes. Returns the port.
+    async fn serve_once(response: &'static [u8]) -> u16 {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.ok();
+        });
+        port
+    }
+
+    fn secret_url(port: u16) -> String {
+        format!("http://alice:SECRETPW@127.0.0.1:{port}/a.png?sig=TOKEN123")
+    }
+
+    #[tokio::test]
+    async fn a_refused_scheme_error_names_both_sources_without_credentials_or_query() {
+        let url = Url {
+            main: "ftp://alice:SECRETPW@example.com/a.png?sig=TOKEN123".into(),
+            fallback: Some("gopher://alice:SECRETPW@example.com/b.png#TOKEN123".into()),
+        };
+        let err = fetch(&url, &FetchLimits::default()).await.err().unwrap();
+        assert_redacted(&err);
+        let text = err.to_string();
+        assert!(text.contains("ftp://example.com/a.png?…"), "{text}");
+        assert!(text.contains("gopher://example.com/b.png#…"), "{text}");
+        let MediaError::AllSourcesFailed { input, .. } = err else {
+            panic!("expected AllSourcesFailed");
+        };
+        assert_eq!(input, "ftp://example.com/a.png?…");
+    }
+
+    #[tokio::test]
+    async fn a_non_public_address_error_carries_no_credentials_or_query() {
+        let err = fetch_one(&secret_url(1), &FetchLimits::default()).await;
+        assert_redacted(&err);
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_url_error_carries_no_credentials_or_query() {
+        let err = fetch_one(
+            "http://alice:SECRETPW@exa mple.com/a.png?sig=TOKEN123",
+            &FetchLimits::default(),
+        )
+        .await;
+        assert_redacted(&err);
+        assert!(err.to_string().contains("invalid URL"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_url_with_a_slash_in_the_password_carries_no_password() {
+        let err = fetch_one(
+            "https://alice:SECRET/PW@host/a.png",
+            &FetchLimits::default(),
+        )
+        .await;
+        let text = err.to_string();
+        assert!(text.contains("invalid URL"), "{text}");
+        for secret in ["alice", "SECRET"] {
+            assert!(!text.contains(secret), "{secret} leaked into: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_url_with_a_question_mark_in_the_password_carries_no_password() {
+        let err = fetch_one("http://alice:SECRET?PW@host/", &FetchLimits::default()).await;
+        let text = err.to_string();
+        assert!(text.contains("invalid URL"), "{text}");
+        for secret in ["alice", "SECRET"] {
+            assert!(!text.contains(secret), "{secret} leaked into: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_error_carries_no_credentials_or_query() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = fetch_one(&secret_url(port), &loopback_limits()).await;
+        assert!(err.is_transient(), "{err}");
+        assert_redacted(&err);
+    }
+
+    #[tokio::test]
+    async fn an_http_status_error_carries_no_credentials_or_query() {
+        let port = serve_once(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n").await;
+        let err = fetch_one(&secret_url(port), &loopback_limits()).await;
+        let text = err.to_string();
+        assert!(text.contains("HTTP 404"), "{text}");
+        assert!(
+            text.contains(&format!("127.0.0.1:{port}/a.png?…")),
+            "{text}"
+        );
+        assert_redacted(&err);
+    }
+
+    #[tokio::test]
+    async fn a_content_length_over_the_cap_error_carries_no_credentials_or_query() {
+        let port = serve_once(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n").await;
+        let limits = FetchLimits {
+            max_download_bytes: Some(10),
+            ..loopback_limits()
+        };
+        let err = fetch_one(&secret_url(port), &limits).await;
+        assert!(err.to_string().contains("content-length 100"), "{err}");
+        assert_redacted(&err);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_over_the_cap_error_carries_no_credentials_or_query() {
+        let port = serve_once(
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n",
+        )
+        .await;
+        let limits = FetchLimits {
+            max_download_bytes: Some(10),
+            ..loopback_limits()
+        };
+        let err = fetch_one(&secret_url(port), &limits).await;
+        assert!(err.to_string().contains("download exceeds limit"), "{err}");
+        assert_redacted(&err);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_body_error_carries_no_credentials_or_query() {
+        let port = serve_once(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort").await;
+        let err = fetch_one(&secret_url(port), &loopback_limits()).await;
+        assert!(err.to_string().contains("reading body"), "{err}");
+        assert_redacted(&err);
     }
 
     #[tokio::test]

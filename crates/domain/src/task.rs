@@ -23,6 +23,88 @@ pub struct Url {
     pub fallback: Option<String>,
 }
 
+/// A content source (`main` or `fallback` of a [`Url`]) for logs and error
+/// messages: userinfo is dropped and a query or fragment shows as `?…` or
+/// `#…`, since presigned URLs carry their tokens there. A source without
+/// `://` (a local path) shows as written.
+///
+/// Also safe for strings that do not parse as URLs, such as a password with an
+/// unescaped `/`, `?` or `#` (a URL parser ends the authority there, so its
+/// error is exactly where such a string gets printed). Everything up to the
+/// last `@` before any `?` or `#` is dropped, shown as `…@` when it holds a
+/// `/`; and when what is left does not start with a plain `host[:port]`, or
+/// has a port while an `@` follows in the query or fragment, only `scheme://…`
+/// is shown. This over-redacts some valid URLs (an `@` in a path, say), which
+/// is the safe side.
+#[derive(Debug, Clone, Copy)]
+pub struct RedactedSource<'a>(&'a str);
+
+impl<'a> From<&'a str> for RedactedSource<'a> {
+    fn from(source: &'a str) -> Self {
+        Self(source)
+    }
+}
+
+impl fmt::Display for RedactedSource<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(scheme_end) = self.0.find("://") else {
+            return f.write_str(self.0);
+        };
+        let (scheme, mut rest) = self.0.split_at(scheme_end + "://".len());
+        f.write_str(scheme)?;
+        let query_start = rest.find(['?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..query_start].rfind('@') {
+            if rest[..at].contains(['/', '\\']) {
+                f.write_str("…@")?;
+            }
+            rest = &rest[at + 1..];
+        }
+        let query_start = rest.find(['?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())];
+        let Some(has_port) = plain_host_port(authority) else {
+            return f.write_str("…");
+        };
+        // `user:pass?x@host` (or `user:1234?x@host`) leaves `user:pass` here
+        // looking like a host and port; an `@` after the query hints at it.
+        if has_port && rest[query_start..].contains('@') {
+            return f.write_str("…");
+        }
+        match rest.get(query_start..=query_start) {
+            Some(mark) => write!(f, "{}{mark}…", &rest[..query_start]),
+            None => f.write_str(rest),
+        }
+    }
+}
+
+/// Whether `authority` is a plain `host[:port]` (an empty host, as in
+/// `file:///`, counts): `Some(has_port)` if so, `None` if not.
+fn plain_host_port(authority: &str) -> Option<bool> {
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let close = v6.find(']')?;
+        let ip = &v6[..close];
+        if !ip
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return None;
+        }
+        match &v6[close + 1..] {
+            "" => ("", None),
+            after => ("", Some(after.strip_prefix(':')?)),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = host
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '%'));
+    let port_ok = port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    (host_ok && port_ok).then_some(port.is_some())
+}
+
 /// A submitted input, tagged by modality. URL-bearing inputs carry a [`Url`]
 /// (with optional fallback); `Text` is inline and has neither.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -445,5 +527,151 @@ impl Task {
             updated_at: 0,
             finished_at: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redacted(source: &str) -> String {
+        RedactedSource::from(source).to_string()
+    }
+
+    #[test]
+    fn a_local_path_shows_as_written() {
+        assert_eq!(redacted("/data/in/a.png"), "/data/in/a.png");
+        assert_eq!(redacted("relative/a b?.png"), "relative/a b?.png");
+        assert_eq!(redacted(""), "");
+    }
+
+    #[test]
+    fn a_url_without_userinfo_query_or_fragment_shows_as_written() {
+        assert_eq!(
+            redacted("https://cdn.example.com:8443/v/clip.mp4"),
+            "https://cdn.example.com:8443/v/clip.mp4"
+        );
+        assert_eq!(
+            redacted("file:///srv/media/a.png"),
+            "file:///srv/media/a.png"
+        );
+        assert_eq!(redacted("https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn userinfo_with_a_password_is_dropped() {
+        assert_eq!(
+            redacted("https://alice:s3cret@example.com/a.png"),
+            "https://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn userinfo_without_a_password_is_dropped() {
+        assert_eq!(redacted("http://alice@example.com"), "http://example.com");
+    }
+
+    #[test]
+    fn a_password_containing_at_signs_is_dropped_whole() {
+        assert_eq!(
+            redacted("https://alice:p@ss@w0rd@example.com/a.png"),
+            "https://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn userinfo_before_an_ipv6_host_is_dropped() {
+        assert_eq!(
+            redacted("http://u:p@[2606:4700::1]:8080/a.png"),
+            "http://[2606:4700::1]:8080/a.png"
+        );
+    }
+
+    #[test]
+    fn an_at_sign_in_the_path_is_over_redacted_up_to_it() {
+        assert_eq!(
+            redacted("https://example.com/users/@bob/a.png"),
+            "https://…@bob/a.png"
+        );
+    }
+
+    #[test]
+    fn a_password_containing_a_slash_is_dropped() {
+        assert_eq!(
+            redacted("https://alice:ab/cd@host/a.png"),
+            "https://…@host/a.png"
+        );
+    }
+
+    #[test]
+    fn a_password_containing_a_slash_after_a_numeric_start_is_dropped() {
+        // A URL parser reads `alice` as host and `12` as port here.
+        assert_eq!(
+            redacted("https://alice:12/cd@host/a.png"),
+            "https://…@host/a.png"
+        );
+    }
+
+    #[test]
+    fn a_password_containing_a_question_mark_shows_only_the_scheme() {
+        assert_eq!(redacted("http://u:p?x@host/"), "http://…");
+        assert_eq!(redacted("http://u:1234?x@host/"), "http://…");
+    }
+
+    #[test]
+    fn a_password_containing_a_hash_shows_only_the_scheme() {
+        assert_eq!(redacted("http://u:p#x@host/"), "http://…");
+        assert_eq!(redacted("http://u:1234#x@host/"), "http://…");
+    }
+
+    #[test]
+    fn a_host_that_is_not_a_plain_host_and_port_shows_only_the_scheme() {
+        assert_eq!(redacted("http://exa mple.com/a.png"), "http://…");
+        assert_eq!(redacted("http://u:p@[::1/a.png"), "http://…");
+        assert_eq!(redacted("http://[::1]x/a.png"), "http://…");
+    }
+
+    #[test]
+    fn a_port_with_an_at_sign_in_the_query_is_over_redacted() {
+        assert_eq!(
+            redacted("https://example.com:8443/a?email=a@b.com"),
+            "https://…"
+        );
+    }
+
+    #[test]
+    fn a_query_is_replaced_whole_including_a_fragment_after_it() {
+        assert_eq!(
+            redacted("https://bucket.s3.example.com/a.mp4?X-Amz-Signature=abc#t=5"),
+            "https://bucket.s3.example.com/a.mp4?…"
+        );
+        assert_eq!(
+            redacted("https://example.com/a?"),
+            "https://example.com/a?…"
+        );
+    }
+
+    #[test]
+    fn an_at_sign_in_a_query_is_not_read_as_userinfo() {
+        assert_eq!(
+            redacted("https://example.com?email=a@b.com"),
+            "https://example.com?…"
+        );
+    }
+
+    #[test]
+    fn a_fragment_without_a_query_is_replaced() {
+        assert_eq!(
+            redacted("https://example.com/cb#access_token=abc"),
+            "https://example.com/cb#…"
+        );
+    }
+
+    #[test]
+    fn userinfo_and_query_are_both_redacted() {
+        assert_eq!(
+            redacted("https://u:pw@example.com/a.png?token=t#f"),
+            "https://example.com/a.png?…"
+        );
     }
 }

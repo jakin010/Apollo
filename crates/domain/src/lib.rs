@@ -20,5 +20,5 @@ pub use result::{
 pub use revocation::Revocation;
 pub use task::{
     ErrorKind, Input, Item, ItemState, MAX_WAIT_SECONDS, MediaKind, ModelResult, ModelState,
-    ParseStateError, Task, TaskError, TaskState, Url,
+    ParseStateError, RedactedSource, Task, TaskError, TaskState, Url,
 };
