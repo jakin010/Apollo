@@ -446,20 +446,19 @@ impl InferenceService {
         let engine = self.engine.clone();
         let owner = accept.owner.clone();
         let submitted = tokio::spawn(async move {
+            // From here the file may be a stored task's, also when the process
+            // stops before the answer is known: it is removed only once no task
+            // reads it (at worst it waits for the next start's sweep).
+            let staged = staged.map(StagedUpload::keep);
             let result = engine.submit(submission, owner).await;
-            if let Some(staged) = staged {
-                match &result {
-                    // The new task reads the file and removes it when done.
-                    Ok(Submitted {
-                        existing: false, ..
-                    }) => staged.keep(),
-                    // The task may be in the hands of its store task, which
-                    // stores and runs it once the database answers (at worst
-                    // the file waits for the next start's sweep).
-                    Err(e) if e.is_storage_timeout() => staged.keep(),
-                    // An earlier task, or none: nothing reads this file.
-                    _ => staged.discard().await,
-                }
+            let unread = match &result {
+                // The new task reads the file and removes it when done; after
+                // an error without an answer, it may have been stored.
+                Ok(Submitted { existing, .. }) => *existing,
+                Err(e) => !(e.is_storage_timeout() || matches!(e, EngineError::Join(_))),
+            };
+            if unread && let Some(path) = staged {
+                StagedUpload::new(path).discard().await;
             }
             result
         });
@@ -1491,6 +1490,33 @@ pub(crate) mod tests {
             "the task read its upload (3 bytes, not an image): {}",
             error.message
         );
+    }
+
+    #[test]
+    fn a_process_that_stops_while_a_task_is_stored_leaves_its_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, _gate) = runtime.block_on(async {
+            let (config, storage) = one_second_db(&dir, NSFW).await;
+            let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
+            let engine = Engine::new(Arc::new(config), Arc::new(stalled), None);
+            let svc = InferenceService::new(engine.clone());
+            gate.shut();
+            tokio::spawn(async move {
+                svc.classify(Request::new(classify_data(&["nsfw"], "")))
+                    .await
+                    .map(|_| ())
+            });
+            staged(&engine, 1).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            (engine, gate)
+        });
+        drop(runtime);
+        assert_eq!(uploads(&engine), 1, "the stored task may read it");
     }
 
     #[tokio::test]

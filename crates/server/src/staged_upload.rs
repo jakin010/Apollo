@@ -18,8 +18,9 @@ impl StagedUpload {
     }
 
     /// Leave the file to its task.
-    pub(crate) fn keep(mut self) {
+    pub(crate) fn keep(mut self) -> PathBuf {
         self.armed = false;
+        std::mem::take(&mut self.path)
     }
 
     /// Remove the file now, off the async threads.
