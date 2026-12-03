@@ -130,7 +130,7 @@ async fn metrics_answer_while_the_database_hangs() {
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let (stalled, gate) = crate::testing::Stalled::new(sqlite);
     let sink = Arc::new(Recorder::default());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink));
+    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink)).unwrap();
 
     gate.shut();
     let at = Instant::now();

@@ -51,11 +51,7 @@ impl Mode {
             .map(|(label, &score)| label.predict(calibrated(score)))
             .filter(|p| p.score >= threshold)
             .collect::<Vec<_>>();
-        preds.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        preds.sort_by(Prediction::by_score);
         if let Some(k) = max_results {
             preds.truncate(k);
         }
@@ -82,11 +78,7 @@ impl Mode {
                     .then(|| Prediction::new(child.id, child.name.clone(), score))
             })
             .collect::<Vec<_>>();
-        predictions.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        predictions.sort_by(Prediction::by_score);
         if let Some(k) = max_results {
             predictions.truncate(k);
         }

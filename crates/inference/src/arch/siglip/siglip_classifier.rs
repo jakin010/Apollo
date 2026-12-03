@@ -12,6 +12,7 @@ use super::mode::Mode;
 use crate::arch::Normalization;
 use crate::error::InferenceError;
 use crate::model::Hub;
+use crate::model::fingerprint::numerics;
 use crate::{ImageClassifier, ModelFiles};
 
 /// Per-label keep threshold for flat mode when the config doesn't set one.
@@ -58,7 +59,10 @@ impl SiglipClassifier {
         let (text_inputs, mode, labels) = match cfg.taxonomy_file.as_deref() {
             Some(path) => {
                 let text = files.taxonomy.as_deref().ok_or_else(|| {
-                    InferenceError::Config(format!("taxonomy file {path} could not be read"))
+                    InferenceError::Config(format!(
+                        "taxonomy file {path} could not be read{}",
+                        files.reason(path)
+                    ))
                 })?;
                 let tax = Taxonomy::parse(text)
                     .map_err(|e| InferenceError::Config(format!("taxonomy: {e}")))?;
@@ -103,7 +107,10 @@ impl SiglipClassifier {
         let tokenizer_path =
             hub.required_file("tokenizer.json", "siglip needs the fast tokenizer")?;
         let max_len = config.text_config.max_position_embeddings;
-        let cache = EmbedCache::new(&weights, &tokenizer_path, max_len, &text_inputs);
+        let cache = {
+            let numerics = numerics(cfg.architecture, device.into()).unwrap_or_default();
+            EmbedCache::new(&weights, &tokenizer_path, max_len, &text_inputs, &numerics)
+        };
         let text_embeds = match cache
             .as_ref()
             .and_then(|c| c.load(text_inputs.len(), device))

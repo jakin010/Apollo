@@ -14,9 +14,9 @@ All of this sits behind one `Storage` trait; the `[database].backend` setting se
 |---------|--------|-------|
 | **`sqlite`** | Implemented (default) | Embedded file database. Best for single‑node deployments. |
 | **`surrealdb`** | Implemented | Remote SurrealDB 4.x (tested with 4.0.2) over `ws(s)://` / `http(s)://`. |
-| **`postgres`** | Future seam | Config shape exists; selecting it currently fails at startup with an "unsupported backend" error. |
+| **`postgres`** | Future seam | Config shape exists; selecting it is refused when the config is checked, as not supported yet. |
 
-Selection and per‑backend settings live under `[database]` — see [configuration.md → Database](./configuration.md#database--persistence). Choosing `surrealdb` (or `postgres`) requires its matching sub‑section.
+Selection and per‑backend settings live under `[database]` — see [configuration.md → Database](./configuration.md#database--persistence). Choosing `surrealdb` requires its matching sub‑section.
 
 ```toml
 [database]

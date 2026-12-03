@@ -48,6 +48,10 @@ where
         let signature = self.signature.clone();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
+            let headers = match signature.headers(&parts.headers) {
+                Ok(headers) => headers,
+                Err(status) => return Ok(status.into_http()),
+            };
             let bytes = match Limited::new(body, MAX_MESSAGE_BYTES + 5).collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(_) => {
@@ -57,7 +61,7 @@ where
                     .into_http());
                 }
             };
-            if let Err(status) = signature.check(&parts.headers, &bytes) {
+            if let Err(status) = signature.check(&headers, &bytes) {
                 return Ok(status.into_http());
             }
             let request = http::Request::from_parts(parts, Body::new(Full::new(bytes)));

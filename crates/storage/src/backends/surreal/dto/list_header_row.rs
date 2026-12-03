@@ -1,6 +1,8 @@
+use apollo_domain::ListHeader;
 use surrealdb::types::SurrealValue;
 
-use apollo_domain::ListHeader;
+use crate::error::{Result, StorageError};
+use crate::ext::StoredIntExt;
 
 #[derive(SurrealValue)]
 pub(in crate::backends::surreal) struct ListHeaderRow {
@@ -10,13 +12,15 @@ pub(in crate::backends::surreal) struct ListHeaderRow {
     pub(in crate::backends::surreal) purged_version: i64,
 }
 
-impl From<ListHeaderRow> for ListHeader {
-    fn from(r: ListHeaderRow) -> Self {
-        ListHeader {
-            version: r.version as u64,
+impl TryFrom<ListHeaderRow> for ListHeader {
+    type Error = StorageError;
+
+    fn try_from(r: ListHeaderRow) -> Result<Self> {
+        Ok(ListHeader {
+            version: r.version.stored()?,
             epoch: r.epoch,
-            count: r.count as u64,
-            purged_version: r.purged_version as u64,
-        }
+            count: r.count.stored()?,
+            purged_version: r.purged_version.stored()?,
+        })
     }
 }

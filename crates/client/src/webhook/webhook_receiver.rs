@@ -1,11 +1,11 @@
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use tonic::transport::Server;
-use tonic::transport::server::Router;
+use tonic::transport::server::{Router, TcpIncoming};
 
+use apollo_proto::WebhookSecret;
 use apollo_proto::webhook_server::WebhookServer;
 use apollo_proto::webhook_signature::DEFAULT_TOLERANCE;
 
@@ -23,21 +23,21 @@ pub(super) const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// ```no_run
 /// # async fn ex() -> Result<(), Box<dyn std::error::Error>> {
-/// # use apollo_client::{WebhookReceiver, WebhookHandler, TaskEvent, Ack};
+/// # use apollo_client::{WebhookReceiver, WebhookHandler, WebhookSecret, TaskEvent, Ack};
 /// # use tonic::{Response, Status};
 /// # struct Sink;
 /// # #[tonic::async_trait] impl WebhookHandler for Sink {
 /// #     async fn on_event(&self, _e: TaskEvent) -> Result<Response<Ack>, Status> { Ok(Response::new(Ack {})) }
 /// # }
 /// WebhookReceiver::new(Sink)
-///     .secret("shared-secret")          // must match the server's [webhook].secret
+///     .secret(WebhookSecret::new("shared-secret")?) // must match the server's [webhook].secret
 ///     .serve("0.0.0.0:9090".parse()?)
 ///     .await?;
 /// # Ok(()) }
 /// ```
 pub struct WebhookReceiver<H> {
     handler: H,
-    secret: Option<String>,
+    secret: Option<WebhookSecret>,
     tolerance: Duration,
 }
 
@@ -56,8 +56,8 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
     /// invalid, or stale signature are rejected with `unauthenticated` before the
     /// handler runs.
     #[must_use]
-    pub fn secret(mut self, secret: impl Into<String>) -> Self {
-        self.secret = Some(secret.into());
+    pub fn secret(mut self, secret: WebhookSecret) -> Self {
+        self.secret = Some(secret);
         self
     }
 
@@ -76,7 +76,7 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
             Some(secret) => Server::builder().add_service(Verified {
                 inner: server,
                 signature: Signature {
-                    secret: Arc::from(secret.into_bytes()),
+                    secret,
                     tolerance: self.tolerance,
                 },
             }),
@@ -103,6 +103,19 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
     /// Serve the webhook receiver on `addr` until the process exits.
     pub async fn serve(self, addr: SocketAddr) -> Result<(), tonic::transport::Error> {
         self.router().serve(addr).await
+    }
+
+    /// Like [`serve_with_shutdown`](Self::serve_with_shutdown), on a listener
+    /// already bound, so its port can't be taken in between.
+    pub async fn serve_on<F>(
+        self, listener: TcpIncoming, shutdown: F,
+    ) -> Result<(), tonic::transport::Error>
+    where
+        F: Future<Output = ()>,
+    {
+        self.router()
+            .serve_with_incoming_shutdown(listener, shutdown)
+            .await
     }
 
     /// Like [`serve`](Self::serve), but stops gracefully when `shutdown` resolves.

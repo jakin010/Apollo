@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
-use apollo_inference::PdqHashIndex;
+use apollo_inference::{PdqHash, PdqHashIndex};
 
 use crate::error::EngineError;
+use crate::ext::PdqHashIndexExt;
 
 /// One list's copy.
 pub(crate) struct ListHandle {
@@ -82,6 +84,18 @@ impl ListHandle {
         }
         *copy = Some(Arc::new(index));
         true
+    }
+
+    /// Publish `copy` with `changes` applied, at `version`. Copying a large
+    /// list takes a while, so it runs off the async threads.
+    pub(crate) async fn apply(
+        &self, copy: Arc<PdqHashIndex>, version: u64, changes: BTreeMap<PdqHash, Option<u32>>,
+    ) -> Result<(), EngineError> {
+        let index = tokio::task::spawn_blocking(move || copy.with_changes(version, changes))
+            .await
+            .map_err(|e| EngineError::Join(e.to_string()))?;
+        self.publish(index);
+        Ok(())
     }
 
     /// Replace the copy with `index`, even if it isn't newer.

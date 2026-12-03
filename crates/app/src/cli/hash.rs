@@ -17,6 +17,8 @@ use apollo_domain::DecodedImage;
 use apollo_media::DecodedImageExt;
 use clap::Args;
 
+use crate::ext::DirFilesExt;
+
 #[derive(Args)]
 pub(super) struct HashArgs {
     /// Images, or directories to hash every image in (recursively).
@@ -43,7 +45,7 @@ pub(super) fn run(args: &HashArgs) -> anyhow::Result<()> {
     let mut files = Vec::new();
     for path in &args.paths {
         if path.is_dir() {
-            collect(path, &mut files)?;
+            files.extend(images_below(path)?);
         } else if path.is_file() {
             files.push(path.clone());
         } else {
@@ -97,24 +99,14 @@ fn line(hash: &str, quality: u32, file: &Path, category: Option<u32>) -> String 
 }
 
 /// Every image under `dir`, sorted.
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect(&path, out)?;
-        } else if path
-            .extension()
+fn images_below(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = dir.files_below()?;
+    files.retain(|path| {
+        path.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
+    });
+    Ok(files)
 }
 
 #[cfg(test)]

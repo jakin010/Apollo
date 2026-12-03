@@ -3,13 +3,24 @@ use std::time::Duration;
 use pasetors::claims::Claims;
 use pasetors::keys::AsymmetricSecretKey;
 use pasetors::version4::V4;
+use tonic::metadata::AsciiMetadataValue;
 
 use crate::error::ClientError;
+
+/// The `authorization` value for `token`, kept out of `Debug` and of HTTP/2
+/// header compression.
+fn bearer(token: &str) -> Result<AsciiMetadataValue, ClientError> {
+    let mut value: AsciiMetadataValue = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| ClientError::Auth("the token is not valid metadata".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
 
 /// How requests are authenticated.
 pub(super) enum Auth {
     /// A pre-minted token (e.g. from `apollo token`), sent as-is.
-    Token(String),
+    Token(AsciiMetadataValue),
     /// A secret key + claim settings used to sign a fresh PASETO v4 token for
     /// each request.
     Mint {
@@ -20,8 +31,13 @@ pub(super) enum Auth {
 }
 
 impl Auth {
-    /// The bearer token for the next request.
-    pub(super) fn token(&self) -> Result<String, ClientError> {
+    /// Send a pre-minted `token`.
+    pub(super) fn from_token(token: &str) -> Result<Self, ClientError> {
+        bearer(token).map(Self::Token)
+    }
+
+    /// The `authorization` value for the next request.
+    pub(super) fn header(&self) -> Result<AsciiMetadataValue, ClientError> {
         let (secret, subject, ttl) = match self {
             Auth::Token(token) => return Ok(token.clone()),
             Auth::Mint {
@@ -41,7 +57,8 @@ impl Auth {
                 .map_err(|e| ClientError::Auth(format!("setting expiry: {e}")))?,
             None => claims.non_expiring(),
         }
-        pasetors::public::sign(secret, &claims, None, None)
-            .map_err(|e| ClientError::Auth(format!("signing token: {e}")))
+        let token = pasetors::public::sign(secret, &claims, None, None)
+            .map_err(|e| ClientError::Auth(format!("signing token: {e}")))?;
+        bearer(&token)
     }
 }

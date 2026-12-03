@@ -51,10 +51,12 @@ impl PdqClassifier {
             .hash_list
             .as_deref()
             .ok_or_else(|| InferenceError::Config("pdq models need a `hash_list`".into()))?;
-        let text = files
-            .hash_list
-            .as_deref()
-            .ok_or_else(|| InferenceError::Config(format!("hash list {path} could not be read")))?;
+        let text = files.hash_list.as_deref().ok_or_else(|| {
+            InferenceError::Config(format!(
+                "hash list {path} could not be read{}",
+                files.reason(path)
+            ))
+        })?;
         let HashList(entries) = text
             .parse()
             .map_err(|e: ParseHashListError| InferenceError::Config(format!("{path}: {e}")))?;

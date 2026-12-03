@@ -67,11 +67,7 @@ impl Client {
     pub(super) fn request<T>(&self, msg: T) -> Result<Request<T>, ClientError> {
         let mut req = Request::new(msg);
         if let Some(auth) = &self.auth {
-            let token = auth.token()?;
-            let value = format!("Bearer {token}")
-                .parse()
-                .map_err(|_| ClientError::Auth("minted token is not valid metadata".into()))?;
-            req.metadata_mut().insert("authorization", value);
+            req.metadata_mut().insert("authorization", auth.header()?);
         }
         Ok(req)
     }

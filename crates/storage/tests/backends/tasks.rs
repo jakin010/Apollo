@@ -332,6 +332,7 @@ pub(super) async fn exercise(store: &dyn Storage) {
             .collect::<Vec<_>>(),
         [("t1", 0)]
     );
+    assert_eq!(store.count_pending_webhooks().await.unwrap(), 1);
     assert!(
         store
             .mark_webhook_delivered("t1", 0, "n1/p1")

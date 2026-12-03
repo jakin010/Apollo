@@ -52,7 +52,7 @@ impl EngineErrorExt for EngineError {
                 );
                 status
             }
-            other => Status::internal(other.to_string()),
+            other => Status::failed(other.to_string()),
         }
     }
 }
@@ -91,7 +91,7 @@ mod tests {
                 Code::Unavailable,
             ),
             (
-                EngineError::Config("category 9".into()),
+                EngineError::Invalid("category 9".into()),
                 Code::InvalidArgument,
             ),
             (

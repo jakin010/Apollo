@@ -1,7 +1,6 @@
 //! The Prometheus listener (`[metrics]`): `GET /metrics` over plaintext HTTP
 //! on a port of its own.
 
-use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
@@ -21,8 +20,8 @@ pub(crate) async fn start(
     if !config.enabled {
         return Ok(None);
     }
-    let addr = (config.endpoint.as_str(), config.port)
-        .to_socket_addrs()
+    let addr = tokio::net::lookup_host((config.endpoint.as_str(), config.port))
+        .await
         .with_context(|| format!("resolving [metrics] {}:{}", config.endpoint, config.port))?
         .next()
         .ok_or_else(|| {
@@ -110,7 +109,7 @@ mod tests {
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
         let sink = config.webhook_sink().unwrap();
-        let engine = Engine::new(Arc::new(config.clone()), Arc::new(stalled), sink);
+        let engine = Engine::new(Arc::new(config.clone()), Arc::new(stalled), sink).unwrap();
         assert_in(&engine, &dir);
         let (_tx, rx) = watch::channel(Published {
             generation: 1,

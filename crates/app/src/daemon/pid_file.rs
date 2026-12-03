@@ -37,7 +37,16 @@ impl PidFile {
         // the lock then holds a file nobody finds, so take the new one.
         for _ in 0..3 {
             let file = Self::open(&path)?;
-            match lock(&file) {
+            // A command looking for the server holds the lock for a moment.
+            let mut locked = lock(&file);
+            for _ in 0..10 {
+                if !matches!(locked, Err(fs::TryLockError::WouldBlock)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                locked = lock(&file);
+            }
+            match locked {
                 Ok(()) => {}
                 Err(fs::TryLockError::WouldBlock) => return Err(Self::held_by_another(&path)),
                 Err(fs::TryLockError::Error(e)) if Self::locks_unsupported(&e) => {
@@ -76,9 +85,46 @@ impl PidFile {
         ))
     }
 
-    /// Read the recorded PID, if a PID file exists.
-    pub(crate) fn read() -> anyhow::Result<Option<u32>> {
-        Self::read_at(&pid_path()?)
+    /// The PID of the running server, or `None` when none runs.
+    pub(crate) fn running() -> anyhow::Result<Option<u32>> {
+        Self::running_at(&pid_path()?)
+    }
+
+    fn running_at(path: &Path) -> anyhow::Result<Option<u32>> {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("reading {}", path.display())));
+            }
+        };
+        // Shared, so two commands asking at once don't take each other for the
+        // server.
+        let held = match file.try_lock_shared() {
+            // Nobody holds it: left by a server that crashed, and its PID may
+            // be another program's by now.
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => true,
+            // Without locks, the PID is all there is.
+            Err(fs::TryLockError::Error(e)) if Self::locks_unsupported(&e) => {
+                return Ok(Self::read_at(path)?.filter(|&pid| is_alive(pid)));
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(
+                    anyhow::Error::new(e).context(format!("locking PID file {}", path.display()))
+                );
+            }
+        };
+        drop(file);
+        if !held {
+            return Ok(None);
+        }
+        Self::read_at(path)?.map(Some).ok_or_else(|| {
+            anyhow!(
+                "apollo is running, but its PID file {} holds no PID",
+                path.display()
+            )
+        })
     }
 
     /// Open the PID file at `path` for writing, without truncating it: another
@@ -117,10 +163,15 @@ impl PidFile {
         e.kind() == std::io::ErrorKind::Unsupported
     }
 
-    /// The PID recorded at `path`, if the file exists and holds one.
+    /// The PID recorded at `path`, if the file exists and holds a valid one.
     fn read_at(path: &Path) -> anyhow::Result<Option<u32>> {
         match fs::read_to_string(path) {
-            Ok(s) => Ok(s.trim().parse::<u32>().ok()),
+            Ok(s) => Ok(s
+                .trim()
+                .parse()
+                .ok()
+                // 0 and what doesn't fit a signed PID would signal groups of processes.
+                .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
         }
@@ -247,6 +298,35 @@ mod tests {
         fs::remove_file(&path).unwrap();
         drop(pid_file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_running_server_is_the_one_holding_the_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apollo.pid");
+        assert_eq!(PidFile::running_at(&path).unwrap(), None);
+        let pid_file = PidFile::create_at(path.clone()).unwrap();
+        assert_eq!(
+            PidFile::running_at(&path).unwrap(),
+            Some(std::process::id())
+        );
+        drop(pid_file);
+        // Left by a crash: the PID is alive, but may be another program's.
+        fs::write(&path, ours()).unwrap();
+        assert_eq!(PidFile::running_at(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn a_held_pid_file_naming_no_process_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apollo.pid");
+        for text in ["", "not a pid", "0", "-1", "2147483648"] {
+            fs::write(&path, text).unwrap();
+            let holder = fs::File::open(&path).unwrap();
+            holder.lock().unwrap();
+            let err = PidFile::running_at(&path).unwrap_err();
+            assert!(format!("{err:#}").ends_with("holds no PID"), "{err:#}");
+        }
     }
 
     /// A lock that fails with `error`, as on a file system without locks.

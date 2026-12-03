@@ -89,7 +89,7 @@ impl LocalMedia {
 
     async fn resolve(src: &str, limits: &FetchLimits) -> Result<Self, MediaError> {
         if let Some(rest) = src.strip_prefix("file://") {
-            return Self::open_local(rest, limits);
+            return Self::open_local_blocking(rest, limits).await;
         }
         if let Some((scheme, _)) = src.split_once("://") {
             // A URL with an explicit scheme: it must be permitted, then downloaded.
@@ -104,7 +104,15 @@ impl LocalMedia {
             }
             return Self::download(src, limits).await;
         }
-        Self::open_local(src, limits)
+        Self::open_local_blocking(src, limits).await
+    }
+
+    /// [`Self::open_local`] off the async threads.
+    async fn open_local_blocking(path: &str, limits: &FetchLimits) -> Result<Self, MediaError> {
+        let (path, limits) = (path.to_string(), limits.clone());
+        tokio::task::spawn_blocking(move || Self::open_local(&path, &limits))
+            .await
+            .map_err(|e| MediaError::Io(format!("opening a local file: {e}")))?
     }
 
     /// Resolve a local-path input under the local-file policy: access is off unless

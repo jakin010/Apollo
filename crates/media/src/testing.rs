@@ -7,12 +7,18 @@ use std::sync::Arc;
 use crate::ffmpeg::VideoInfo;
 use crate::share::VideoShare;
 
-/// Whether ffmpeg is installed; tests that need it skip without it.
+/// Whether ffmpeg is installed; tests that need it skip without it. Panics
+/// instead when `APOLLO_TEST_REQUIRE_FFMPEG` is set.
 pub fn have_ffmpeg() -> bool {
-    std::process::Command::new("ffmpeg")
+    let found = std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        found || std::env::var_os("APOLLO_TEST_REQUIRE_FFMPEG").is_none(),
+        "APOLLO_TEST_REQUIRE_FFMPEG is set but ffmpeg is not installed"
+    );
+    found
 }
 
 /// 10 s of 64x48 test pattern at 10 fps with a keyframe every 2 s, as

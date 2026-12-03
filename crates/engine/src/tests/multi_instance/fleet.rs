@@ -99,7 +99,8 @@ impl Fleet {
                     _ => Some(sink.clone()),
                 };
                 let engine =
-                    Engine::with_node(Arc::new(config), probe.clone(), webhook, who.to_string());
+                    Engine::with_node(Arc::new(config), probe.clone(), webhook, who.to_string())
+                        .unwrap();
                 (engine, probe, sink)
             })
             .await

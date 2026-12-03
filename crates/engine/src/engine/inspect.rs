@@ -32,7 +32,12 @@ impl Engine {
     /// Whether the run of `id` has lost its claim, or stopped for want of a
     /// renewal; `None` when there is none.
     pub(crate) fn run_lost(&self, id: &str) -> Option<bool> {
-        self.inner.runs.lock().unwrap().get(id).map(|r| r.lost())
+        self.inner
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .map(|r| r.lost())
     }
 
     pub(crate) fn cache_hits(&self) -> u64 {

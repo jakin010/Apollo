@@ -5,6 +5,7 @@ use apollo_domain::{Classification, Sample};
 use super::SqliteStorage;
 use crate::Fence;
 use crate::error::Result;
+use crate::ext::StoredIntExt;
 
 impl SqliteStorage {
     pub(super) async fn sqlite_append_samples(
@@ -65,7 +66,7 @@ impl SqliteStorage {
             let timestamp: f64 = r.try_get("timestamp")?;
             let class_json: String = r.try_get("class_json")?;
             let classification: Classification = serde_json::from_str(&class_json)?;
-            samples.push(Sample::frame(index as u32, timestamp, classification));
+            samples.push(Sample::frame(index.stored()?, timestamp, classification));
         }
         Ok(samples)
     }

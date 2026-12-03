@@ -11,7 +11,7 @@ use crate::model::Modality;
 pub enum Input {
     Image(Url),
     Video(Url),
-    /// Inline content (future).
+    /// Inline content.
     Text(String),
     /// (future)
     Audio(Url),

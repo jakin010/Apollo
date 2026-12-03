@@ -12,6 +12,7 @@
 
 use crate::error::ConfigError;
 use apollo_domain::Aggregation;
+use serde::Deserialize;
 
 /// A flattened taxonomy ready for scoring.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +38,16 @@ pub struct TaxonChild {
     pub threshold: Option<f32>,
     pub prompt_start: usize,
     pub prompt_len: usize,
+}
+
+/// A child category as the file writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildTable {
+    id: u32,
+    prompts: Vec<String>,
+    aggregation: Option<String>,
+    threshold: Option<f64>,
 }
 
 impl Taxonomy {
@@ -69,44 +80,38 @@ impl Taxonomy {
             }
 
             for (child_name, child_val) in parent_tbl {
-                // A parent table holds its own scalar fields (`id`) alongside its
-                // child tables; only the tables are children.
-                let Some(child_tbl) = child_val.as_table() else {
+                if child_name == "id" {
                     continue;
-                };
+                }
                 let qualified = format!("{parent_name}.{child_name}");
-                let id = read_id(child_tbl, &qualified)?;
+                if !child_val.is_table() {
+                    return Err(ConfigError::Parse(format!(
+                        "taxonomy: '{qualified}' must be a category table"
+                    )));
+                }
+                let child: ChildTable = child_val.clone().try_into().map_err(|e| {
+                    ConfigError::Parse(format!(
+                        "taxonomy: '{qualified}': {}",
+                        toml::de::Error::message(&e)
+                    ))
+                })?;
+                let id = child.id;
                 if !child_ids.insert(id) {
                     return Err(ConfigError::Parse(format!(
                         "taxonomy: duplicate child id {id} (in '{qualified}')"
                     )));
                 }
 
-                let list = child_tbl
-                    .get("prompts")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| {
-                        ConfigError::Parse(format!(
-                            "taxonomy: '{qualified}' needs a `prompts` array"
-                        ))
-                    })?;
                 let start = prompts.len();
-                for pr in list {
-                    let s = pr.as_str().ok_or_else(|| {
-                        ConfigError::Parse(format!(
-                            "taxonomy: '{qualified}' prompts must be strings"
-                        ))
-                    })?;
-                    prompts.push(s.to_string());
-                }
-                let len = prompts.len() - start;
+                let len = child.prompts.len();
+                prompts.extend(child.prompts);
                 if len == 0 {
                     return Err(ConfigError::Parse(format!(
                         "taxonomy: '{qualified}' has an empty `prompts` list"
                     )));
                 }
 
-                let aggregation = match child_tbl.get("aggregation").and_then(|v| v.as_str()) {
+                let aggregation = match child.aggregation.as_deref() {
                     None | Some("mean") | Some("average") => Aggregation::Mean,
                     Some("max") => Aggregation::Max,
                     Some(other) => {
@@ -117,20 +122,14 @@ impl Taxonomy {
                     }
                 };
 
-                let threshold = match child_tbl.get("threshold") {
+                let threshold = match child.threshold {
                     None => None,
-                    Some(v) => {
-                        let t = v
-                            .as_float()
-                            .or_else(|| v.as_integer().map(|i| i as f64))
-                            .filter(|&t| crate::model::is_score_threshold(t))
-                            .ok_or_else(|| {
-                                ConfigError::Parse(format!(
-                                    "taxonomy: '{qualified}' threshold must be a number from 0 to 1 \
-                                     with at most 2 decimals"
-                                ))
-                            })?;
-                        Some(t as f32)
+                    Some(t) if crate::model::is_score_threshold(t) => Some(t as f32),
+                    Some(_) => {
+                        return Err(ConfigError::Parse(format!(
+                            "taxonomy: '{qualified}' threshold must be a number from 0 to 1 \
+                             with at most 2 decimals"
+                        )));
                     }
                 };
 
@@ -183,7 +182,7 @@ aggregation = "max"
 "#;
 
     #[test]
-    fn parses_and_flattens() {
+    fn a_taxonomy_flattens_to_prompts_and_children() {
         let t = Taxonomy::parse(SAMPLE).unwrap();
         assert_eq!(t.prompts.len(), 3);
         assert_eq!(t.children.len(), 2);
@@ -235,7 +234,25 @@ aggregation = "max"
     }
 
     #[test]
-    fn rejects_duplicate_child_id() {
+    fn a_misspelled_or_misplaced_field_is_refused_by_name() {
+        for (from, to, needle) in [
+            ("id = 1002", "id = 1002\ntreshold = 0.3", "`treshold`"),
+            (
+                "id = 1\n",
+                "id = 1\naggregation = \"max\"\n",
+                "food_and_drink.aggregation",
+            ),
+            ("\"max\"", "1", "food_and_drink.drinks"),
+        ] {
+            let err = Taxonomy::parse(&SAMPLE.replace(from, to))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_child_id_is_refused() {
         let dup = SAMPLE.replace("id = 1002", "id = 1001");
         assert!(Taxonomy::parse(&dup).is_err());
     }

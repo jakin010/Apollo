@@ -111,9 +111,9 @@ impl ConfigDocument {
             .split_last()
             .ok_or_else(|| ConfigError::EditOp("empty key".into()))?;
 
-        let mut table: &mut Table = self.0.as_table_mut();
+        let mut table: &mut dyn TableLike = self.0.as_table_mut();
         for &seg in parents {
-            match table.get_mut(seg).and_then(Item::as_table_mut) {
+            match table.get_mut(seg).and_then(Item::as_table_like_mut) {
                 Some(t) => table = t,
                 None => return Ok(false),
             }
@@ -134,11 +134,11 @@ impl ConfigDocument {
         }
     }
 
-    /// Render an item: scalars as their TOML text, tables/arrays via debug.
+    /// Render an item: as the TOML text a file would hold.
     fn render_item(item: &Item) -> String {
         match item.as_value() {
             Some(v) => v.to_string().trim().to_string(),
-            None => format!("{item:?}"),
+            None => item.to_string().trim().to_string(),
         }
     }
 
@@ -162,7 +162,7 @@ impl FromStr for ConfigDocument {
     fn from_str(text: &str) -> Result<Self, ConfigError> {
         text.parse::<DocumentMut>()
             .map(Self)
-            .map_err(|e| ConfigError::Edit(e.to_string()))
+            .map_err(|e| ConfigError::Edit(ConfigError::at(e.message(), text, e.span())))
     }
 }
 
@@ -192,6 +192,27 @@ mod tests {
 
         assert!(doc.remove("app.port").unwrap());
         assert!(doc.get("app.port").is_none());
+    }
+
+    #[test]
+    fn remove_reaches_into_inline_tables() {
+        let mut doc: ConfigDocument = "[m]\ntrigger = { labels = [1], threshold = 0.5 }\n"
+            .parse()
+            .unwrap();
+        assert!(doc.remove("m.trigger.threshold").unwrap());
+        assert!(!doc.remove("m.trigger.threshold").unwrap());
+        assert_eq!(doc.get("m.trigger.labels").as_deref(), Some("[1]"));
+    }
+
+    #[test]
+    fn get_shows_a_table_as_toml() {
+        let doc: ConfigDocument = "[app]\nport = 1\n\n[[steps]]\na = 1\n".parse().unwrap();
+        assert_eq!(doc.get("app").as_deref(), Some("port = 1"));
+        let steps = doc.get("steps").unwrap();
+        assert!(
+            steps.contains("a = 1") && !steps.contains("ArrayOfTables"),
+            "{steps}"
+        );
     }
 
     #[test]

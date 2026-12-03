@@ -19,7 +19,7 @@ fn one_slot(models: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancel_through_another_instance_doesnt_stop_the_task() {
+async fn a_cancel_through_another_instance_stops_the_task() {
     fleet_test(|fleet| async move {
         // A renews its lease every third of a second: that's how it learns.
         let a = fleet
@@ -54,7 +54,7 @@ async fn a_cancel_through_another_instance_doesnt_stop_the_task() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finishing_overwrites_a_cancel_from_another_instance() {
+async fn finishing_keeps_a_cancel_from_another_instance() {
     fleet_test(|fleet| async move {
         let a = fleet.start("a", NSFW).await;
         let b = fleet.start("b", NSFW).await;
@@ -83,7 +83,7 @@ async fn finishing_overwrites_a_cancel_from_another_instance() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_runner_overwrites_a_finished_result() {
+async fn a_second_runner_keeps_a_finished_result() {
     fleet_test(|fleet| async move {
         let origin = Origin::start();
         let url = origin.url("/t.png");
@@ -335,7 +335,7 @@ async fn a_scan_whose_task_another_instance_deletes_saves_no_more_frames() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stale_start_undoes_a_cancel() {
+async fn a_stale_start_keeps_a_cancel() {
     fleet_test(|fleet| async move {
         let origin = Origin::start();
         let a = fleet.start("a", NSFW).await;

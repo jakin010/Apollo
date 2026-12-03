@@ -251,7 +251,7 @@ async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_i
     let config = config_in(&dir, &pdq_config(dir.path(), 1));
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(store), None);
+    let engine = Engine::new(Arc::new(config), Arc::new(store), None).unwrap();
     let key = engine.cache_key("hash").unwrap();
     let content = blake3_hex(&ppm(64, 64, 7));
     let submit = |input: Input| Submission {
@@ -337,7 +337,7 @@ async fn a_delete_that_fails_halfway_stops_the_run_and_can_be_repeated() {
     failing
         .delete_failures
         .store(1, std::sync::atomic::Ordering::SeqCst);
-    let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
+    let engine = Engine::new(Arc::new(config), Arc::new(failing), None).unwrap();
     let slot = engine.inner.gate.clone().acquire(0).await;
     let input = engine.upload(b"bytes");
     let Input::Bytes { path, .. } = input.clone() else {
@@ -382,7 +382,7 @@ async fn no_webhook_event_is_sent_for_a_deleted_task() {
     let config = config_in(&dir, &format!("{webhook}{NSFW}"));
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(store), Some(sink.clone()));
+    let engine = Engine::new(Arc::new(config), Arc::new(store), Some(sink.clone())).unwrap();
     let events = |id: &str| {
         let events = sink.0.lock().unwrap();
         events.iter().filter(|(_, task, _)| task == id).count()

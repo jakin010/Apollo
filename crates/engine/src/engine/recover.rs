@@ -7,6 +7,7 @@ use apollo_domain::{Task, TaskError, TaskState};
 use super::joined;
 use super::lease::{MAX_RESUME_ATTEMPTS, Scope};
 use crate::error::EngineError;
+use crate::ext::TaskExt;
 use crate::{Engine, Phase};
 
 impl Engine {
@@ -84,7 +85,8 @@ impl Engine {
         for task in &tasks {
             self.note_uploads(task);
         }
-        self.sweep_uploads(&tasks);
+        let keep = tasks.iter().flat_map(TaskExt::upload_paths).collect();
+        self.sweep_uploads(keep).await;
 
         // As long as `[database].timeout` says, like opening the database.
         let limit = match self.config().database.timeout {

@@ -10,7 +10,7 @@ impl CounterVec {
         *self
             .0
             .lock()
-            .expect("counter lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(labels.to_vec())
             .or_default() += 1;
     }
@@ -19,7 +19,7 @@ impl CounterVec {
     pub(crate) fn touch(&self, labels: &[&'static str]) {
         self.0
             .lock()
-            .expect("counter lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(labels.to_vec())
             .or_default();
     }
@@ -27,7 +27,7 @@ impl CounterVec {
     pub(crate) fn snapshot(&self) -> Vec<(Vec<&'static str>, u64)> {
         self.0
             .lock()
-            .expect("counter lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect()

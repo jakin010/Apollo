@@ -6,14 +6,14 @@ use apollo_domain::{
 };
 
 use super::SurrealStorage;
-use super::conflict::{jitter_ms, retry_contended, transaction_error};
+use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{
     DataRemovedRow, EntombedRow, ItemInsert, LoadedRow, ModelInsert, ModelRow, StateCountRow,
-    TaskKeyRow,
+    StoredClaim, TaskKeyRow,
 };
 use super::item::triggered;
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, TaskErrorExt, TaskExt};
+use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt};
 use crate::{DeletedTask, Fence, Lease, TaskCursor, TaskPage, TaskQuery};
 
 /// The first step of a delete: make the task a tombstone, touching nothing
@@ -102,23 +102,52 @@ const CREATE_TASK: &str = "
     COMMIT TRANSACTION;
 ";
 
+/// Tasks removed per purge transaction.
+const PURGE_BATCH: usize = 500;
+
+/// Tasks read per round trip.
+const LOAD_CHUNK: usize = 50;
+
 impl SurrealStorage {
-    /// Shared reconstruction used by `get_task` and `load_incomplete_tasks`.
-    /// Every requested model starts `Queued`; stored `model_result` rows overlay
-    /// that baseline, so a model that hasn't started still reads back as queued.
-    /// A tombstone reads as having no items, also while they are being removed
-    /// (see [`Storage::delete_task`](crate::Storage::delete_task)).
     pub(super) async fn load_task(&self, id: &str) -> Result<Option<Task>> {
-        let mut resp = self
-            .db
-            .query(LOAD_TASK)
-            .bind(("tid", id.to_string()))
+        let tasks = self
+            .load_tasks(std::slice::from_ref(&id.to_string()))
             .await?;
-        let Some(LoadedRow {
+        Ok(tasks.into_iter().flatten().next())
+    }
+
+    /// The tasks of `ids`, in their order (`None` for one that isn't stored),
+    /// a chunk of them per round trip. Each is read as it was at one moment.
+    async fn load_tasks(&self, ids: &[String]) -> Result<Vec<Option<Task>>> {
+        let mut tasks = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(LOAD_CHUNK) {
+            let sql: String = (0..chunk.len())
+                .map(|i| LOAD_TASK.replace("$tid", &format!("$tid{i}")) + ";")
+                .collect();
+            let mut query = self.db.query(sql);
+            for (i, id) in chunk.iter().enumerate() {
+                query = query.bind((format!("tid{i}"), id.clone()));
+            }
+            let mut resp = query.await?;
+            for (i, id) in chunk.iter().enumerate() {
+                let row: Option<LoadedRow> = resp.take(i)?;
+                tasks.push(row.map(|r| Self::task_from(id, r)).transpose()?.flatten());
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// A task from its stored rows. Every requested model starts `Queued`;
+    /// stored `model_result` rows overlay that baseline, so a model that hasn't
+    /// started still reads back as queued. A tombstone reads as having no
+    /// items, also while they are being removed (see
+    /// [`Storage::delete_task`](crate::Storage::delete_task)).
+    fn task_from(id: &str, row: LoadedRow) -> Result<Option<Task>> {
+        let LoadedRow {
             task: Some(trow),
             items: mut irows,
             results: mrows,
-        }) = resp.take(0)?
+        } = row
         else {
             return Ok(None);
         };
@@ -177,7 +206,7 @@ impl SurrealStorage {
                 state: ir.state.parse::<ItemState>()?,
                 results,
                 error: ir.error.map(TaskError::from_stored),
-                retries: ir.retries as u32,
+                retries: ir.retries.stored()?,
                 content_hash: ir.content_hash,
                 stopped_by: ir.stopped_by,
                 pipeline_revision: ir.pipeline_revision,
@@ -248,31 +277,49 @@ impl SurrealStorage {
                 .bind(("holder", lease.map(Lease::holder)))
                 .bind(("ttl", lease.map_or(Duration::ZERO, |l| l.ttl)))
                 .bind(("pin", pin.map(str::to_string)))
-                .await
-                .and_then(surrealdb::IndexedResults::check);
-            let Err(e) = created else {
-                return Ok(());
+                .await;
+            let e = match created {
+                Ok(mut resp) => match transaction_error(resp.take_errors()) {
+                    Some(e) => e,
+                    None => return Ok(()),
+                },
+                Err(e) => e,
             };
             // Another writer may have stored this id first: reported as
             // "already exists", or, when the two writes overlapped, as a
-            // failed commit. Either way it rolled back; look.
-            let mut resp = self
-                .db
-                .query("SELECT VALUE key FROM ONLY type::record('task', $tid)")
-                .bind(("tid", task.id.clone()))
-                .await?;
-            let stored: Option<String> = resp.take(0)?;
-            if stored.is_some() {
-                return Err(StorageError::TaskExists(task.id.clone()));
+            // failed commit. Or this write landed and its answer was lost.
+            // A look that fails too says nothing: the first error stands.
+            let Ok(stored) = self.stored_claim(&task.id).await else {
+                return Err(e.into());
+            };
+            match stored {
+                Some(StoredClaim { claim: Some(claim) })
+                    if lease.is_some_and(|l| l.token == claim) =>
+                {
+                    return Ok(());
+                }
+                Some(_) => return Err(StorageError::TaskExists(task.id.clone())),
+                None if !e.is_conflict() => return Err(e.into()),
+                None => {}
             }
-            // Not stored: a conflict with some other write; try again, a
-            // little later each time (writers racing in lockstep drift apart).
+            // A conflict with some other write; try again, a little later
+            // each time (writers racing in lockstep drift apart).
             tries += 1;
             if tries == 6 {
-                return Err(e.into());
+                return Err(StorageError::Contended(e.to_string()));
             }
             tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
         }
+    }
+
+    /// The claim on a stored task; `None` if the task isn't stored.
+    async fn stored_claim(&self, id: &str) -> Result<Option<StoredClaim>> {
+        let mut resp = self
+            .db
+            .query("SELECT claim FROM ONLY type::record('task', $tid)")
+            .bind(("tid", id.to_string()))
+            .await?;
+        Ok(resp.take(0)?)
     }
 
     pub(super) async fn surreal_set_task_state(
@@ -321,7 +368,7 @@ impl SurrealStorage {
     }
 
     pub(super) async fn surreal_delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
-        let entombed = retry_contended(|| async {
+        let entombed = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(ENTOMB_TASK)
@@ -339,7 +386,7 @@ impl SurrealStorage {
         }
         // The content hashes as the first step read them: a retention purge
         // meanwhile may have removed the items that held them.
-        let removed = retry_contended(|| async {
+        let removed = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(REMOVE_TASK_DATA)
@@ -371,14 +418,13 @@ impl SurrealStorage {
         let mut resp = self
             .db
             .query(
-                "SELECT VALUE key FROM task WHERE request_id = $rid AND owner = $owner
+                "SELECT VALUE key FROM ONLY task WHERE request_id = $rid AND owner = $owner
                  ORDER BY created_at LIMIT 1",
             )
             .bind(("rid", request_id.to_string()))
             .bind(("owner", owner.map(str::to_string)))
             .await?;
-        let ids: Vec<String> = resp.take(0)?;
-        Ok(ids.into_iter().next())
+        Ok(resp.take(0)?)
     }
 
     pub(super) async fn surreal_list_tasks(&self, query: &TaskQuery) -> Result<TaskPage> {
@@ -436,12 +482,14 @@ impl SurrealStorage {
         let more = rows.len() > limit;
         let mut page = TaskPage::default();
         let mut last = None;
-        for row in rows.into_iter().take(limit) {
-            if let Some(task) = self.load_task(&row.key).await?
-                && query.lists(task.state)
-            {
+        let rows: Vec<TaskKeyRow> = rows.into_iter().take(limit).collect();
+        let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+        for task in self.load_tasks(&keys).await?.into_iter().flatten() {
+            if query.lists(task.state) {
                 page.tasks.push(task);
             }
+        }
+        if let Some(row) = rows.into_iter().last() {
             last = Some(TaskCursor {
                 created_at: row.created_at,
                 id: row.key,
@@ -474,30 +522,39 @@ impl SurrealStorage {
             .await?;
         let ids: Vec<String> = resp.take(0)?;
 
-        let mut tasks = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(t) = self.load_task(&id).await? {
-                tasks.push(t);
-            }
-        }
-        Ok(tasks)
+        Ok(self.load_tasks(&ids).await?.into_iter().flatten().collect())
     }
 
     pub(super) async fn surreal_increment_attempts(&self, id: &str) -> Result<u32> {
         let mut resp = self
             .db
             .query(
-                "UPDATE type::record('task', $tid) SET attempts += 1, updated_at = $ts
+                "UPDATE ONLY type::record('task', $tid) SET attempts += 1, updated_at = $ts
                  RETURN VALUE attempts",
             )
             .bind(("tid", id.to_string()))
             .bind(("ts", SystemTime::now().unix_secs()))
             .await?;
-        let vals: Vec<i64> = resp.take(0)?;
-        Ok(vals.into_iter().next().unwrap_or(0) as u32)
+        let attempts: Option<i64> = resp.take(0)?;
+        let attempts =
+            attempts.ok_or_else(|| StorageError::Corrupt(format!("task '{id}' is not stored")))?;
+        u32::try_from(attempts)
+            .map_err(|_| StorageError::Corrupt(format!("task '{id}' has {attempts} attempts")))
     }
 
     pub(super) async fn surreal_purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
+        let mut purged = 0;
+        loop {
+            let (found, removed) = self.purge_finished_batch(cutoff_unix_secs).await?;
+            purged += removed;
+            if found < PURGE_BATCH || removed == 0 {
+                return Ok(purged);
+            }
+        }
+    }
+
+    /// Purge at most [`PURGE_BATCH`] tasks: how many were found, and removed.
+    async fn purge_finished_batch(&self, cutoff_unix_secs: i64) -> Result<(usize, u64)> {
         // SurrealDB does not cascade, so collect the doomed task ids first, then
         // delete children before the tasks themselves (a partial purge just leaves
         // a task to be retried next cycle — never an orphaned child).
@@ -506,14 +563,16 @@ impl SurrealStorage {
             .query(
                 "SELECT VALUE key FROM task
                  WHERE state IN ['completed', 'failed', 'cancelled', 'deleted']
-                   AND updated_at < $cutoff",
+                   AND updated_at < $cutoff LIMIT $limit",
             )
             .bind(("cutoff", cutoff_unix_secs))
+            .bind(("limit", PURGE_BATCH as i64))
             .await?;
         let ids: Vec<String> = resp.take(0)?;
         if ids.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
+        let found = ids.len();
 
         // The tasks are checked again: one deleted meanwhile is a fresh
         // tombstone, which stays (with no children to lose).
@@ -533,6 +592,6 @@ impl SurrealStorage {
             .await?
             .check()?;
         let purged: Vec<String> = resp.take(3)?;
-        Ok(purged.len() as u64)
+        Ok((found, purged.len() as u64))
     }
 }

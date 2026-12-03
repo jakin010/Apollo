@@ -6,11 +6,11 @@ use std::path::Path;
 use super::{fleet_test, pdq_model};
 use crate::testing::ppm;
 
-/// Not ignored: instances whose model gives other answers for the same
+/// Instances whose model gives other answers for the same
 /// bytes don't share cached results (the key covers the model's settings and
 /// its block list's contents).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn differently_configured_instances_share_cached_results() {
+async fn differently_configured_instances_dont_share_cached_results() {
     fleet_test(|fleet| async move {
         // One model name, a different block list on each instance: each
         // answers with its own category.

@@ -181,8 +181,8 @@ fn auth_is_on_by_default() {
 
 #[test]
 fn tls_and_auth_paths_resolve_from_the_config_dir() {
-    let dir = std::env::temp_dir().join(format!("apollo-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     for f in ["cert.pem", "key.pem"] {
         std::fs::write(dir.join(f), "x").unwrap();
     }
@@ -215,7 +215,6 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
         err.contains("tls.cert_file") && err.contains("tls.key_file"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

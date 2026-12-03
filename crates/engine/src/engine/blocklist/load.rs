@@ -80,9 +80,14 @@ impl Engine {
             }
         }
         self.note_unknown(name, unknown);
-        entries.sort_by_key(|e| e.hash);
-        entries.dedup_by_key(|e| e.hash);
-        let index = PdqHashIndex::new(header.version, header.epoch, entries);
+        // A list may hold millions of entries: sorted off the async threads.
+        let index = tokio::task::spawn_blocking(move || {
+            entries.sort_by_key(|e: &PdqListEntry| e.hash);
+            entries.dedup_by_key(|e| e.hash);
+            PdqHashIndex::new(header.version, header.epoch, entries)
+        })
+        .await
+        .map_err(|e| EngineError::Join(e.to_string()))?;
         // A copy loaded over a newer one (purged removals) replaces it too.
         handle.replace(index);
         Ok(())

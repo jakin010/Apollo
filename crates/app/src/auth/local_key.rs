@@ -42,32 +42,64 @@ impl LocalKey {
         if !self.path.exists() {
             let keypair = Keypair::generate()?;
             let text = keypair.file_text()?;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&self.path) {
-                Ok(mut file) => {
-                    file.write_all(text.as_bytes())
-                        .with_context(|| format!("writing {}", self.path.display()))?;
-                    return Ok((keypair.public, true));
-                }
-                // Another process created it first: use theirs.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(
-                        anyhow::Error::new(e).context(format!("creating {}", self.path.display()))
-                    );
-                }
+            if self.put_in_place(&text)? {
+                return Ok((keypair.public, true));
             }
         }
         let public = self
             .public_key()?
             .ok_or_else(|| anyhow!("{} vanished as it was read", self.path.display()))?;
         Ok((public, false))
+    }
+
+    /// Make the file, owner-only and with `text` complete, unless another
+    /// process made it first. Returns whether it was made here. Written aside
+    /// and then linked into place, so nobody reads half of it.
+    fn put_in_place(&self, text: &str) -> Result<bool> {
+        let tmp = self
+            .path
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let made = options
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::hard_link(&tmp, &self.path));
+        let _ = std::fs::remove_file(&tmp);
+        match made {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            // A file system without hard links.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match options.open(&self.path).and_then(|mut file| {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()
+                }) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(e) => {
+                        Err(anyhow::Error::new(e)
+                            .context(format!("creating {}", self.path.display())))
+                    }
+                }
+            }
+            Err(e) => {
+                Err(anyhow::Error::new(e).context(format!("creating {}", self.path.display())))
+            }
+        }
     }
 }
 

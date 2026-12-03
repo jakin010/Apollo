@@ -17,7 +17,7 @@ mod descriptor;
 mod webhook;
 
 pub use descriptor::*;
-pub use webhook::webhook_signature;
+pub use webhook::{EmptySecret, WebhookSecret, webhook_signature};
 
 /// The well-known timestamp type the messages use.
 pub use prost_types::Timestamp;

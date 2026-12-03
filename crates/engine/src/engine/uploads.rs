@@ -1,7 +1,7 @@
 //! Where uploads are staged, their size limit, and sweeping orphaned ones.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use apollo_domain::Task;
@@ -63,12 +63,18 @@ impl Engine {
         self.live().fetch_limits.max_download_bytes
     }
 
-    /// Remove upload files no longer referenced by any incomplete task and
-    /// older than [`UPLOAD_SWEEP_AGE`] (a shared upload directory may have one
+    /// Remove upload files not in `keep` (what unfinished tasks read) and older
+    /// than [`UPLOAD_SWEEP_AGE`] (a shared upload directory may have one
     /// arriving at another instance). Runs at startup.
-    pub(super) fn sweep_uploads(&self, keep_tasks: &[Task]) {
+    pub(super) async fn sweep_uploads(&self, keep: HashSet<PathBuf>) {
         let dir = self.upload_dir();
-        let entries = match std::fs::read_dir(&dir) {
+        if let Err(e) = tokio::task::spawn_blocking(move || Self::sweep_dir(&dir, &keep)).await {
+            tracing::warn!(error = %e, "upload sweep: failed");
+        }
+    }
+
+    fn sweep_dir(dir: &Path, keep: &HashSet<PathBuf>) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
@@ -76,7 +82,6 @@ impl Engine {
                 return;
             }
         };
-        let keep: HashSet<PathBuf> = keep_tasks.iter().flat_map(TaskExt::upload_paths).collect();
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();

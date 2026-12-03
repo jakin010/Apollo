@@ -136,12 +136,29 @@ impl ClientBuilder {
     pub async fn build(self) -> Result<Client, ClientError> {
         let custom_tls =
             self.ca_pem.is_some() || self.identity.is_some() || self.tls_domain.is_some();
-        if custom_tls && !self.endpoint.starts_with("https://") {
+        let https = Endpoint::from_shared(self.endpoint.clone())?
+            .uri()
+            .scheme_str()
+            == Some("https");
+        if custom_tls && !https {
             return Err(ClientError::Config(
                 "TLS options (CA certificate, client identity, domain name) need an https:// endpoint"
                     .into(),
             ));
         }
+        let auth = match (self.token, self.secret_key) {
+            (Some(token), _) => Some(Arc::new(Auth::from_token(token.trim())?)),
+            (None, Some(paserk)) => {
+                let secret = AsymmetricSecretKey::<V4>::try_from(paserk.trim())
+                    .map_err(|e| ClientError::Auth(format!("parsing secret key: {e}")))?;
+                Some(Arc::new(Auth::Mint {
+                    secret,
+                    subject: self.subject,
+                    ttl: self.ttl,
+                }))
+            }
+            (None, None) => None,
+        };
         let mut tls = ClientTlsConfig::new();
         if let Some(ca) = &self.ca_pem {
             tls = tls.ca_certificate(Certificate::from_pem(ca));
@@ -157,19 +174,6 @@ impl ClientBuilder {
             endpoint.connect_lazy()
         } else {
             endpoint.connect().await?
-        };
-        let auth = match (self.token, self.secret_key) {
-            (Some(token), _) => Some(Arc::new(Auth::Token(token.trim().to_string()))),
-            (None, Some(paserk)) => {
-                let secret = AsymmetricSecretKey::<V4>::try_from(paserk.trim())
-                    .map_err(|e| ClientError::Auth(format!("parsing secret key: {e}")))?;
-                Some(Arc::new(Auth::Mint {
-                    secret,
-                    subject: self.subject,
-                    ttl: self.ttl,
-                }))
-            }
-            (None, None) => None,
         };
         Ok(Client::on(channel, auth))
     }

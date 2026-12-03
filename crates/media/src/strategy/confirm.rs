@@ -32,7 +32,8 @@ impl Confirm {
 
     /// Most frames sampled around one candidate: `confirm` either side, so twice
     /// the largest `confirm` the config allows.
-    pub const MAX_TARGETS: u32 = 16;
+    /// Fixes the indices of stored frames, so it must stay 16.
+    pub const MAX_TARGETS: u32 = 2 * StrategyConfig::MAX_CONFIRM;
 
     /// The strategy's rule, or `None` when it trusts single frames.
     pub fn from_strategy(strategy: &StrategyConfig) -> Option<Self> {

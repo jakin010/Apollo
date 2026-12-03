@@ -18,8 +18,9 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use apollo_domain::SystemTimeExt;
 use apollo_engine::{EventKind, TaskEvent, WebhookError, WebhookSink};
+use apollo_proto::WebhookSecret;
 use apollo_proto::webhook_client::WebhookClient;
-use apollo_proto::webhook_signature::{self, SIGNATURE_HEADER, TIMESTAMP_HEADER};
+use apollo_proto::webhook_signature::{SIGNATURE_HEADER, TIMESTAMP_HEADER};
 
 use crate::convert::{View, task_to_proto};
 
@@ -32,7 +33,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A [`WebhookSink`] that delivers task events to a gRPC `Webhook` receiver.
 pub struct GrpcWebhookSink {
     channel: Channel,
-    secret: Option<String>,
+    secret: Option<WebhookSecret>,
     /// The receiver, as `scheme://host:port` (see [`Self::receiver`]).
     target: String,
 }
@@ -42,7 +43,7 @@ impl GrpcWebhookSink {
     /// the system / webpki trust roots); `secret`, when set, enables signing.
     /// The channel connects lazily, so the receiver need not be reachable at
     /// construction time.
-    pub fn new(url: &str, secret: Option<String>) -> Result<Self, tonic::transport::Error> {
+    pub fn new(url: &str, secret: Option<WebhookSecret>) -> Result<Self, tonic::transport::Error> {
         let mut endpoint = Endpoint::from_shared(url.to_string())?
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT);
@@ -93,7 +94,7 @@ impl GrpcWebhookSink {
             // (map entries sorted by key), so encoding this message again on the
             // wire reproduces `payload` byte for byte.
             let payload = request.get_ref().encode_to_vec();
-            let signature = webhook_signature::sign(secret.as_bytes(), timestamp, &payload);
+            let signature = secret.sign(timestamp, &payload);
             let header = |v: &str| {
                 MetadataValue::try_from(v)
                     .map_err(|e| WebhookError(format!("building signature header: {e}")))
@@ -127,12 +128,16 @@ impl WebhookSink for GrpcWebhookSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{SocketAddr, TcpListener};
-
     use apollo_client::{Ack, WebhookHandler, WebhookReceiver};
     use apollo_domain::{Task, TaskState};
+    use apollo_proto::webhook_signature::{DEFAULT_TOLERANCE, SignedHeaders};
     use tokio::sync::{mpsc, oneshot};
+    use tonic::transport::server::TcpIncoming;
     use tonic::{Response, Status};
+
+    fn secret(text: &str) -> Option<WebhookSecret> {
+        Some(WebhookSecret::new(text).unwrap())
+    }
 
     #[tokio::test]
     async fn target_ignores_path_case_and_default_port() {
@@ -150,7 +155,7 @@ mod tests {
         assert_ne!(target("http://h:81"), target("http://h"));
         assert_ne!(target("https://h"), target("http://h"));
         // The secret isn't part of it.
-        let signed = GrpcWebhookSink::new("http://h", Some("s".into())).unwrap();
+        let signed = GrpcWebhookSink::new("http://h", secret("s")).unwrap();
         assert_eq!(signed.target(), "http://h:80");
     }
 
@@ -177,29 +182,27 @@ mod tests {
 
     #[tokio::test]
     async fn signature_covers_the_encoded_payload() {
-        let sink = GrpcWebhookSink::new("http://127.0.0.1:1", Some("s3cret".into())).unwrap();
+        let sink = GrpcWebhookSink::new("http://127.0.0.1:1", secret("s3cret")).unwrap();
         let request = sink.build_request(&task("t1")).unwrap();
         let header = |name| request.metadata().get(name).unwrap().to_str().unwrap();
         let (sig, ts) = (header(SIGNATURE_HEADER), header(TIMESTAMP_HEADER));
         let payload = request.get_ref().encode_to_vec();
-        let check = |secret: &[u8], payload: &[u8]| {
-            webhook_signature::verify(
-                secret,
-                Some(sig),
-                Some(ts),
-                payload,
-                SystemTime::now().unix_secs(),
-                webhook_signature::DEFAULT_TOLERANCE,
-            )
-        };
-        assert_eq!(check(b"s3cret", &payload), Ok(()));
+        let headers = SignedHeaders::parse(
+            Some(sig),
+            Some(ts),
+            SystemTime::now().unix_secs(),
+            DEFAULT_TOLERANCE,
+        )
+        .unwrap();
+        let check = |text: &str, payload: &[u8]| secret(text).unwrap().verify(&headers, payload);
+        assert_eq!(check("s3cret", &payload), Ok(()));
         // A different payload for the same task id does not verify.
         let mut other = request.get_ref().clone();
         let t = other.task.as_mut().unwrap();
         t.state = apollo_proto::TaskState::Cancelled as i32;
         assert_eq!(t.id, "t1");
-        assert!(check(b"s3cret", &other.encode_to_vec()).is_err());
-        assert!(check(b"wrong", &payload).is_err());
+        assert!(check("s3cret", &other.encode_to_vec()).is_err());
+        assert!(check("wrong", &payload).is_err());
     }
 
     /// Records every delivery it accepts.
@@ -215,31 +218,20 @@ mod tests {
 
     /// Serve a signature-verifying receiver on a free local port.
     async fn receiver(
-        secret: &str,
+        text: &str,
     ) -> (
         String,
         mpsc::UnboundedReceiver<apollo_proto::TaskEvent>,
         oneshot::Sender<()>,
     ) {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let listener = TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
-        let rcv = WebhookReceiver::new(Recorder(tx)).secret(secret);
-        tokio::spawn(rcv.serve_with_shutdown(addr, async {
+        let rcv = WebhookReceiver::new(Recorder(tx)).secret(secret(text).unwrap());
+        tokio::spawn(rcv.serve_on(listener, async {
             let _ = stopped.await;
         }));
-        // Wait until it accepts connections.
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         (format!("http://{addr}"), rx, stop)
     }
 
@@ -247,7 +239,7 @@ mod tests {
     async fn signed_delivery_is_accepted_end_to_end() {
         let (url, mut seen, stop) = receiver("s3cret").await;
 
-        let sink = GrpcWebhookSink::new(&url, Some("s3cret".into())).unwrap();
+        let sink = GrpcWebhookSink::new(&url, secret("s3cret")).unwrap();
         sink.deliver(&task("ok")).await.unwrap();
         let event = seen.recv().await.unwrap();
         assert_eq!(event.r#type(), apollo_proto::TaskEventType::Finished);
@@ -257,7 +249,7 @@ mod tests {
         assert_eq!(delivered.id, "ok");
         assert_eq!(delivered.metadata["ref"], "42");
 
-        let wrong = GrpcWebhookSink::new(&url, Some("wrong".into())).unwrap();
+        let wrong = GrpcWebhookSink::new(&url, secret("wrong")).unwrap();
         let err = wrong.deliver(&task("bad")).await.unwrap_err().to_string();
         assert!(err.contains("invalid webhook signature"), "{err}");
 

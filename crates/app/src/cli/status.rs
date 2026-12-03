@@ -53,7 +53,7 @@ enum Probe {
 }
 
 fn probe() -> Probe {
-    let pid = match crate::daemon::PidFile::read() {
+    let pid = match crate::daemon::PidFile::running() {
         Ok(Some(pid)) => pid,
         Ok(None) => {
             return Probe::NotRunning(
@@ -62,11 +62,6 @@ fn probe() -> Probe {
         }
         Err(e) => return Probe::Unreachable(format!("{e:#}")),
     };
-    if !crate::daemon::is_alive(pid) {
-        return Probe::NotRunning(format!(
-            "apollo is not running (stale PID file for pid {pid})"
-        ));
-    }
     fetch(pid)
 }
 

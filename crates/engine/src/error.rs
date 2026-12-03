@@ -1,6 +1,7 @@
 //! Engine error type.
 
 use apollo_domain::{ErrorKind, TaskError};
+use apollo_media::MediaError;
 
 /// Which limit refused a submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +162,8 @@ impl EngineError {
     pub(crate) fn to_fetch_error(&self) -> TaskError {
         let kind = match self {
             EngineError::Media(e) if e.is_content_error() => ErrorKind::Decode,
+            EngineError::Media(MediaError::Timeout { .. }) => ErrorKind::Timeout,
+            EngineError::Media(MediaError::Spawn { .. }) => ErrorKind::Internal,
             EngineError::Media(_) => ErrorKind::Fetch,
             // Fetched, but its content was rejected (e.g. a video over the
             // duration limit or a frame over the pixel cap).
@@ -183,6 +186,8 @@ impl EngineError {
             EngineError::Cancelled => ErrorKind::Cancelled,
             // Frame extraction / probing failed mid-scan: the content is the issue.
             EngineError::Media(e) if e.is_content_error() => ErrorKind::Decode,
+            EngineError::Media(MediaError::Timeout { .. }) => ErrorKind::Timeout,
+            EngineError::Media(MediaError::Spawn { .. }) => ErrorKind::Internal,
             EngineError::Media(_) => ErrorKind::Fetch,
             _ => ErrorKind::Internal,
         };

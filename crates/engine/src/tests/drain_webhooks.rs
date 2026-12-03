@@ -59,7 +59,7 @@ async fn a_draining_engine_redelivers_no_webhooks() {
     let config = config_in(&dir, NSFW);
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let (stalled, gate) = crate::testing::Stalled::new(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink.clone()));
+    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink.clone())).unwrap();
     // A finished item whose webhook is still to send.
     sqlite
         .create_task(
@@ -160,7 +160,7 @@ async fn crashed_delivery_engine(
             .unwrap()
     );
     let (stalled, gate) = crate::testing::Stalled::new_shared(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink));
+    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink)).unwrap();
     (engine, sqlite, gate, dir)
 }
 

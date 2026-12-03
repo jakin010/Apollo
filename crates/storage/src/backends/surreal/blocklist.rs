@@ -3,9 +3,10 @@ use std::time::Duration;
 use apollo_domain::{BlockedHash, BlocklistChange, BlocklistWrite, ListHeader};
 
 use super::SurrealStorage;
-use super::conflict::{jitter_ms, retry_contended, transaction_error};
+use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{AppliedRow, ChangeRow, EntryInsert, EntryRow, ListHeaderRow, RemovedRow};
 use crate::error::{Result, StorageError};
+use crate::ext::StoredIntExt;
 use crate::{ChangeCursor, ListVersion, PageCursor};
 
 /// Apply a blocklist write (`$adds`, `$removes`) to `$list` as `$actor`, in
@@ -137,7 +138,7 @@ impl SurrealStorage {
             .bind(("list", list.to_string()))
             .await?;
         let row: Option<ListHeaderRow> = resp.take(0)?;
-        Ok(row.map(ListHeader::from))
+        row.map(ListHeader::try_from).transpose()
     }
 
     pub(super) async fn surreal_blocklist_apply(
@@ -158,7 +159,7 @@ impl SurrealStorage {
         // happens again, and goes back as it is. (A write whose answer was
         // lost may have landed; the trait docs say what running it again
         // reports.)
-        let applied = retry_contended(|| async {
+        let applied = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(BLOCKLIST_APPLY)
@@ -176,7 +177,7 @@ impl SurrealStorage {
         .await?;
         match applied {
             Some(r) if r.found => Ok(ListVersion {
-                version: r.version as u64,
+                version: r.version.stored()?,
                 epoch: r.epoch,
                 changed: r.changed as u64,
             }),
@@ -194,7 +195,7 @@ impl SurrealStorage {
             return Err(StorageError::Invalid("the reference is empty".into()));
         }
         // Retried on a write conflict, as `blocklist_apply` is.
-        let removed = retry_contended(|| async {
+        let removed = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(BLOCKLIST_REMOVE_REFERENCE)
@@ -215,7 +216,7 @@ impl SurrealStorage {
                 hashes.sort();
                 Ok((
                     ListVersion {
-                        version: r.version as u64,
+                        version: r.version.stored()?,
                         epoch: r.epoch,
                         changed: hashes.len() as u64,
                     },
@@ -258,19 +259,20 @@ impl SurrealStorage {
             .await?;
         let mut rows: Vec<ChangeRow> = resp.take(0)?;
         rows.extend(resp.take::<Vec<ChangeRow>>(1)?);
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .take(cursor.limit as usize)
-            .map(|r| BlocklistChange {
-                entry: BlockedHash {
-                    hash: r.hash,
-                    category: r.category as u32,
-                    reference: r.reference,
-                },
-                removed: r.removed,
-                version: r.version as u64,
+            .map(|r| {
+                Ok(BlocklistChange {
+                    entry: BlockedHash {
+                        hash: r.hash,
+                        category: r.category.stored()?,
+                        reference: r.reference,
+                    },
+                    removed: r.removed,
+                    version: r.version.stored()?,
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub(super) async fn surreal_blocklist_page(
@@ -295,14 +297,15 @@ impl SurrealStorage {
             .bind(("limit", cursor.limit))
             .await?;
         let rows: Vec<EntryRow> = resp.take(0)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| BlockedHash {
-                hash: r.hash,
-                category: r.category as u32,
-                reference: r.reference,
+        rows.into_iter()
+            .map(|r| {
+                Ok(BlockedHash {
+                    hash: r.hash,
+                    category: r.category.stored()?,
+                    reference: r.reference,
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub(super) async fn surreal_blocklist_get(
@@ -313,18 +316,21 @@ impl SurrealStorage {
         let mut resp = self
             .db
             .query(concat!(
-                "SELECT hash, category, reference FROM type::record('pdq_entry', [$list, $hash])
+                "SELECT hash, category, reference FROM ONLY type::record('pdq_entry', [$list, $hash])
                  WHERE removed = false AND ",
                 pdq_entry_valid!()
             ))
             .bind(("list", list.to_string()))
             .bind(("hash", hash.to_ascii_lowercase()))
             .await?;
-        let rows: Vec<EntryRow> = resp.take(0)?;
-        Ok(rows.into_iter().next().map(|r| BlockedHash {
-            hash: r.hash,
-            category: r.category as u32,
-            reference: r.reference,
-        }))
+        let row: Option<EntryRow> = resp.take(0)?;
+        row.map(|r| {
+            Ok(BlockedHash {
+                hash: r.hash,
+                category: r.category.stored()?,
+                reference: r.reference,
+            })
+        })
+        .transpose()
     }
 }

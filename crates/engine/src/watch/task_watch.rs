@@ -11,6 +11,10 @@ use crate::{Engine, Phase};
 /// How long a watch waits for an announcement before reading the task again.
 const REREAD: Duration = Duration::from_secs(2);
 
+/// The same where no other instance shares the database: for a write that
+/// landed but reported an error, which nobody announced.
+const REREAD_ALONE: Duration = Duration::from_secs(5);
+
 /// Follows one task: [`TaskWatch::next`] yields the task now, then again each
 /// time it changes, and `None` once it has yielded the task finished (or the
 /// task is gone). Once the engine's lifecycle is stopping, it fails with
@@ -19,6 +23,8 @@ pub struct TaskWatch {
     engine: Engine,
     id: String,
     changes: broadcast::Receiver<Arc<str>>,
+    /// How long to wait for an announcement before reading the task again.
+    reread: Duration,
     last: Option<Task>,
     done: bool,
     closed: bool,
@@ -28,6 +34,11 @@ impl TaskWatch {
     pub(crate) fn new(engine: Engine, id: &str) -> Self {
         Self {
             changes: engine.inner.changes.subscribe(),
+            reread: if engine.inner.storage.shared() {
+                REREAD
+            } else {
+                REREAD_ALONE
+            },
             engine,
             id: id.to_string(),
             last: None,
@@ -72,10 +83,10 @@ impl TaskWatch {
     }
 
     /// Wait until the task may have changed: its id is announced,
-    /// announcements were missed, or [`REREAD`] has passed (another instance
+    /// announcements were missed, or `reread` has passed (another instance
     /// sharing the database changes tasks without announcing it here).
     async fn changed(&mut self) {
-        let deadline = tokio::time::Instant::now() + REREAD;
+        let deadline = tokio::time::Instant::now() + self.reread;
         loop {
             match tokio::time::timeout_at(deadline, self.changes.recv()).await {
                 Err(_) => return,

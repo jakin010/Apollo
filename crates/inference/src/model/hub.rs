@@ -150,9 +150,16 @@ pub(crate) fn labels_from_config(bytes: &[u8]) -> Result<Vec<String>, InferenceE
         let idx: usize = k
             .parse()
             .map_err(|_| InferenceError::Config(format!("id2label key '{k}' is not an index")))?;
-        if let Some(slot) = labels.get_mut(idx) {
-            *slot = val.as_str().unwrap_or_default().to_string();
-        }
+        let slot = labels.get_mut(idx).ok_or_else(|| {
+            InferenceError::Config(format!(
+                "id2label index {idx} is out of range for {} labels",
+                map.len()
+            ))
+        })?;
+        *slot = val
+            .as_str()
+            .ok_or_else(|| InferenceError::Config(format!("id2label name of '{k}' is not text")))?
+            .to_string();
     }
     Ok(labels)
 }
@@ -161,6 +168,22 @@ pub(crate) fn labels_from_config(bytes: &[u8]) -> Result<Vec<String>, InferenceE
 mod tests {
     use super::*;
     use crate::testing::{COMMIT, DROP_CONNECTION, FakeHub};
+
+    #[test]
+    fn labels_are_ordered_by_index() {
+        let labels = labels_from_config(br#"{"id2label":{"1":"b","0":"a"}}"#).unwrap();
+        assert_eq!(labels, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_label_index_past_the_count_or_a_name_that_is_not_text_is_refused() {
+        for json in [
+            r#"{"id2label":{"0":"a","2":"b"}}"#,
+            r#"{"id2label":{"0":7}}"#,
+        ] {
+            assert!(labels_from_config(json.as_bytes()).is_err(), "{json}");
+        }
+    }
 
     #[test]
     fn a_cached_optional_file_is_found_without_a_fetch() {

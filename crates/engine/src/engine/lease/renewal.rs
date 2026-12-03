@@ -27,7 +27,10 @@ impl Engine {
         };
         let renewal = match renewed {
             Ok(r) => r.first().copied().unwrap_or(Renewal::Unknown),
-            Err(_) => Renewal::Unknown,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not renew a task's claim");
+                Renewal::Unknown
+            }
         };
         if let Renewal::Held(_) = renewal {
             run.confirm(sent);

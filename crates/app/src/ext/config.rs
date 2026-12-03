@@ -112,7 +112,13 @@ impl ConfigExt for Config {
     fn webhook_sink(&self) -> anyhow::Result<Option<Arc<dyn WebhookSink>>> {
         match &self.webhook {
             Some(w) if w.enabled => {
-                let sink = apollo_server::GrpcWebhookSink::new(&w.url, w.secret.clone())
+                let secret = w
+                    .secret
+                    .as_ref()
+                    .map(|s| apollo_proto::WebhookSecret::new(s.expose()))
+                    .transpose()
+                    .context("webhook.secret")?;
+                let sink = apollo_server::GrpcWebhookSink::new(&w.url, secret)
                     .context("configuring webhook client")?;
                 Ok(Some(Arc::new(sink) as Arc<dyn WebhookSink>))
             }

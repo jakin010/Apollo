@@ -29,8 +29,8 @@ const SAMPLING: &str = "[[strategies.s.sampling]]\nstep = 1\nmethod = \"fps\"\nf
 
 fn list(text: &str) -> ModelFiles {
     ModelFiles {
-        taxonomy: None,
         hash_list: Some(Arc::from(text)),
+        ..ModelFiles::default()
     }
 }
 
@@ -159,7 +159,7 @@ fn output_settings_change_the_fingerprint() {
     let siglip = "architecture = \"siglip\"\nrepo = \"org/s\"\ntaxonomy_file = \"/t.toml\"\n";
     let taxonomy = |text: &str| ModelFiles {
         taxonomy: Some(Arc::from(text)),
-        hash_list: None,
+        ..ModelFiles::default()
     };
     assert_ne!(
         fp(&model(siglip), &taxonomy("a"), None),
@@ -480,4 +480,22 @@ fn a_pipeline_revision_follows_its_steps() {
     ] {
         assert_ne!(pipeline(other).revision(), r, "{other}");
     }
+}
+
+#[test]
+fn a_hash_list_that_cannot_be_read_fails_the_load_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("list.txt");
+    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    let mut cfg = model(PDQ);
+    cfg.hash_list = Some(path.display().to_string());
+    let files = ModelFiles::read(&cfg);
+    let err = crate::LoadedModel::load(&cfg, &files, &candle_core::Device::Cpu, None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains("could not be read: ") && err.contains("UTF-8"),
+        "{err}"
+    );
 }

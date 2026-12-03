@@ -15,17 +15,12 @@ pub async fn cuts(
 /// score; the earlier on a tie). A non-positive gap keeps everything. Returned
 /// in time order.
 pub(crate) fn thin(mut cuts: Vec<(f64, f32)>, min_gap: f64) -> Vec<(f64, f32)> {
-    let by_time =
-        |a: &(f64, f32), b: &(f64, f32)| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+    let by_time = |a: &(f64, f32), b: &(f64, f32)| a.0.total_cmp(&b.0);
     if min_gap.is_nan() || min_gap <= 0.0 {
         cuts.sort_by(by_time);
         return cuts;
     }
-    cuts.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| by_time(a, b))
-    });
+    cuts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| by_time(a, b)));
     let mut kept: Vec<(f64, f32)> = Vec::new();
     for cut in cuts {
         if kept.iter().all(|k| (k.0 - cut.0).abs() >= min_gap) {

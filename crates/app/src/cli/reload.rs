@@ -17,13 +17,8 @@ pub(super) struct ReloadArgs {
 
 impl ReloadArgs {
     pub(super) fn run(&self) -> anyhow::Result<()> {
-        let pid = crate::daemon::PidFile::read()?
+        crate::daemon::PidFile::running()?
             .ok_or_else(|| anyhow!("apollo is not running (or is still opening its database)"))?;
-        if !crate::daemon::is_alive(pid) {
-            return Err(anyhow!(
-                "apollo is not running (stale PID file for pid {pid})"
-            ));
-        }
         let outcome = Self::request()?;
         if self.json {
             println!("{}", serde_json::to_string_pretty(&outcome)?);

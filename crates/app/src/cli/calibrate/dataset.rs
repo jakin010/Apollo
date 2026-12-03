@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 
 use super::{Example, Kind};
+use crate::ext::DirFilesExt;
 
 /// Subdirectory names that mean "none of the labels".
 const NEGATIVE_DIRS: &[&str] = &["negative", "negatives", "none", "clean"];
@@ -28,12 +29,7 @@ impl Dataset {
     fn from_directory(root: &Path) -> anyhow::Result<Self> {
         let mut examples = Vec::new();
         let mut skipped = 0;
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
-            .with_context(|| format!("reading {}", root.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        dirs.sort();
-        for dir in dirs {
+        for dir in root.sorted_entries()? {
             if !dir.is_dir() {
                 skipped += 1;
                 continue;
@@ -48,10 +44,7 @@ impl Dataset {
             } else {
                 vec![name]
             };
-            let mut files = Vec::new();
-            collect_files(&dir, &mut files)?;
-            files.sort();
-            for path in files {
+            for path in dir.files_below()? {
                 match Kind::of(&path) {
                     Some(kind) => examples.push(Example {
                         path,
@@ -123,16 +116,4 @@ struct ManifestLine {
     path: PathBuf,
     #[serde(default)]
     labels: Vec<serde_json::Value>,
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
 }

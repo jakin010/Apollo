@@ -51,10 +51,12 @@ impl Engine {
                 path,
                 kind: MediaKind::Text,
             } => {
-                let bytes = LocalMedia::adopt(path.clone()).read_bytes()?;
-                let text = String::from_utf8(bytes).map_err(|_| {
-                    EngineError::Media(MediaError::Decode("the uploaded text is not UTF-8".into()))
-                })?;
+                let media = LocalMedia::adopt(path.clone());
+                let text = blocking(move || {
+                    String::from_utf8(media.read_bytes()?)
+                        .map_err(|_| MediaError::Decode("the uploaded text is not UTF-8".into()))
+                })
+                .await?;
                 return self.text_input(text.into(), known);
             }
             Input::Bytes { path, kind } => (
@@ -132,13 +134,14 @@ impl Engine {
     async fn image_from_media(
         &self, media: LocalMedia, known: Option<String>,
     ) -> Result<(Fetched, Option<String>), EngineError> {
-        let bytes = media.read_bytes()?;
-        let hash = Some(known.unwrap_or_else(|| blake3_hex(&bytes)));
         let max_pixels = self.live().max_pixels;
-        let img = tokio::task::spawn_blocking(move || DecodedImage::decode(&bytes, max_pixels))
-            .await
-            .map_err(|e| EngineError::Join(e.to_string()))??;
-        Ok((Fetched::Image(StillImage::new(img)), hash))
+        let (img, hash) = blocking(move || {
+            let bytes = media.read_bytes()?;
+            let hash = known.unwrap_or_else(|| blake3_hex(&bytes));
+            Ok((DecodedImage::decode(&bytes, max_pixels)?, hash))
+        })
+        .await?;
+        Ok((Fetched::Image(StillImage::new(img)), Some(hash)))
     }
 
     /// Probe `media` as a video, hashing the file (unless the hash is
@@ -196,6 +199,16 @@ impl Engine {
             hash,
         ))
     }
+}
+
+/// Run file I/O or a decode off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, MediaError> + Send + 'static,
+) -> Result<T, EngineError> {
+    let done = tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| EngineError::Join(e.to_string()))?;
+    Ok(done?)
 }
 
 /// Lowercase-hex BLAKE3 of a byte slice.

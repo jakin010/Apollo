@@ -50,7 +50,7 @@ pub(super) fn run(cmd: ConfigCmd) -> anyhow::Result<()> {
             doc.set(&key, &value)?;
             doc.save(&path)
                 .with_context(|| format!("writing {}", path.display()))?;
-            println!("{key} = {value}");
+            println!("{key} set");
         }
         ConfigCmd::Remove { key, config } => {
             let path = config.unwrap_or_else(Config::default_path);

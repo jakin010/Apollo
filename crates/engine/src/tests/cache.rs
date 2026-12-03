@@ -14,14 +14,14 @@ async fn a_restart_with_the_same_config_hits_the_cache() {
     let image = ppm(64, 64, 7);
     {
         let storage = apollo_storage::open(&config.database).await.unwrap();
-        let engine = Engine::new(Arc::new(config.clone()), storage.clone(), None);
+        let engine = Engine::new(Arc::new(config.clone()), storage.clone(), None).unwrap();
         let input = engine.upload(&image);
         assert_eq!(engine.classify_hash(&storage, input).await, ["known"]);
         assert_eq!(engine.cache_hits(), 0);
     }
     // The next process, with the same config: the key is the same.
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let input = engine.upload(&image);
     assert_eq!(engine.classify_hash(&storage, input).await, ["known"]);
     assert_eq!(engine.cache_hits(), 1);
@@ -33,7 +33,7 @@ async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
     let toml = format!("{}emit_hashes = true\n", pdq_config(dir.path(), 1));
     let config = config_in(&dir, &toml);
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let image = ppm(64, 64, 7);
     let (hash, quality) =
         apollo_inference::PdqHash::from_image(&DecodedImage::decode(&image, None).unwrap());
@@ -75,7 +75,7 @@ async fn a_reload_that_changes_a_list_misses_the_cache() {
     let engine = {
         let config = config_in(&dir, &toml);
         storage = apollo_storage::open(&config.database).await.unwrap();
-        Engine::new(Arc::new(config), storage.clone(), None)
+        Engine::new(Arc::new(config), storage.clone(), None).unwrap()
     };
     let image = ppm(64, 64, 7);
     assert_eq!(
@@ -121,7 +121,7 @@ async fn local_paths_skip_the_url_cache() {
     );
     let config = config_in(&dir, &toml);
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let path = files.path().join("a.ppm");
     let url = format!("file://{}", path.display());
     let input = || {
@@ -154,7 +154,7 @@ async fn an_image_and_a_video_of_the_same_bytes_are_cached_apart() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &pdq_config(dir.path(), 1));
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage, None);
+    let engine = Engine::new(Arc::new(config), storage, None).unwrap();
     let url = |main: &str| apollo_domain::Url {
         main: main.into(),
         fallback: None,
@@ -178,7 +178,7 @@ async fn content_whose_hash_was_not_stored_is_not_cached() {
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let failing = crate::testing::FailFinish::new(sqlite.clone(), 0);
     let hash_failures = failing.hash_failures.clone();
-    let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
+    let engine = Engine::new(Arc::new(config), Arc::new(failing), None).unwrap();
     let key = engine.cache_key("hash").unwrap();
     let content = blake3_hex(&ppm(64, 64, 7));
     let run = || async {

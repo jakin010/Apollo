@@ -19,3 +19,15 @@ pub enum ConfigError {
     #[error("invalid config:\n  - {}", .0.join("\n  - "))]
     Validation(Vec<String>),
 }
+
+impl ConfigError {
+    /// `message`, about the place in `text` at `span`: its line, but never the
+    /// text itself, which can hold a secret.
+    pub(crate) fn at(message: &str, text: &str, span: Option<std::ops::Range<usize>>) -> String {
+        let before = span.and_then(|s| text.get(..s.start));
+        match before {
+            Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+            None => message.to_string(),
+        }
+    }
+}

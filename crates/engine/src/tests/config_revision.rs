@@ -21,7 +21,7 @@ async fn a_scan_resumed_from_saved_frames_carries_no_config_revision() {
     );
     let config = config_in(&dir, &toml);
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let video = apollo_media::testing::sample_video(dir.path());
     let clip = |name: &str| {
         let path = engine.ensure_upload_dir().unwrap().join(name);
@@ -89,7 +89,7 @@ async fn a_result_records_the_config_revision_it_was_given_under() {
     };
     let config = config_in(&dir, &toml(0.5));
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let hash = || Run::Models(vec!["hash".into()]);
     let revision = |task: &Task| task.items[0].results["hash"].config_revision.clone();
 
@@ -149,7 +149,7 @@ async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &gated_pipeline(dir.path(), 1));
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let pipeline = || Run::Pipeline("p".into());
     let current = |engine: &Engine| engine.config().pipelines["p"].revision();
 

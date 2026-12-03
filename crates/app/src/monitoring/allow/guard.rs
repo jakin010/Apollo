@@ -59,7 +59,7 @@ impl Guard {
         let line = self
             .log
             .lock()
-            .expect("refusal log lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .refused(peer, Instant::now());
         if let Some(line) = line {
             tracing::warn!("{line}");

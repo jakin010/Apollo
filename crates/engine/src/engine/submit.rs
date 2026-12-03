@@ -46,6 +46,7 @@ impl Engine {
                 EngineError::UnknownModel(_)
                 | EngineError::Incompatible(_)
                 | EngineError::Config(_)
+                | EngineError::Invalid(_)
                 | EngineError::Precondition(_),
             ) => "invalid",
             Err(_) => "error",

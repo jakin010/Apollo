@@ -7,29 +7,10 @@ use apollo_domain::SystemTimeExt;
 use crate::error::{Result, StorageError};
 use crate::ext::SurrealErrorExt;
 
-/// Run `op` until it isn't refused with a write conflict (instances doing the
-/// same at the same moment), a little later each time; at most 8 more tries.
+/// Run `op` until it isn't refused with a write conflict
+/// (instances doing the same at the same moment), a little later each time; at
+/// most 8 more tries, then [`StorageError::Contended`].
 pub(super) async fn retry_conflicts<T, F, Fut>(mut op: F) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<T, surrealdb::Error>>,
-{
-    let mut tries = 0u64;
-    loop {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(e) if e.is_conflict() && tries < 8 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-/// Run a transaction until it isn't refused with a write conflict, a little
-/// later each time; at most 8 more tries, then [`StorageError::Contended`].
-pub(super) async fn retry_contended<T, F, Fut>(mut op: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, surrealdb::Error>>,

@@ -64,7 +64,9 @@ impl SurrealScratch {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             user: std::env::var("APOLLO_TEST_SURREAL_USER").ok(),
-            password: std::env::var("APOLLO_TEST_SURREAL_PASS").ok(),
+            password: std::env::var("APOLLO_TEST_SURREAL_PASS")
+                .ok()
+                .map(Into::into),
         };
 
         let admin = surrealdb::engine::any::connect(url)
@@ -74,7 +76,7 @@ impl SurrealScratch {
             admin
                 .signin(Root {
                     username: username.clone(),
-                    password: password.clone(),
+                    password: password.expose().to_owned(),
                 })
                 .await
                 .expect("signing in to SurrealDB");

@@ -436,7 +436,7 @@ async fn a_slow_blocklist_read_doesnt_cost_status_the_counts() {
     let config = config_in(&dir, &pdq_db_config(0));
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let (store, gate) = crate::testing::Stalled::new(sqlite);
-    let engine = Engine::new(Arc::new(config), Arc::new(store), None);
+    let engine = Engine::new(Arc::new(config), Arc::new(store), None).unwrap();
     engine.blocklist_create("known", "admin").await.unwrap();
 
     gate.hold_call("blocklist_header");
@@ -468,7 +468,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
     let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
     let storage: Arc<dyn Storage> = Arc::new(store);
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     engine.blocklist_create("known", "admin").await.unwrap();
 
     let video = apollo_media::testing::sample_video(dir.path());

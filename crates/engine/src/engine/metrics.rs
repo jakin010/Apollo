@@ -320,7 +320,7 @@ impl Engine {
         let models: Vec<(String, Arc<ModelMetrics>)> = m
             .models
             .lock()
-            .expect("models lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
@@ -417,7 +417,7 @@ impl Engine {
         let lists: Vec<(String, Arc<ListMetrics>)> = m
             .blocklists
             .lock()
-            .expect("blocklists lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();

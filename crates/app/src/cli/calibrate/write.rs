@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use apollo_config::{ConfigDocument, ModelConfig, Taxonomy};
 
 use super::Report;
@@ -13,6 +13,7 @@ impl Report {
     ) -> anyhow::Result<Vec<String>> {
         let model = &self.model;
         let mut written = Vec::new();
+        let mut edited = Vec::new();
 
         // The model's trigger: one threshold for all its labels, so the highest
         // recommendation among them (each keeps at least the target precision).
@@ -37,7 +38,7 @@ impl Report {
                 let mut doc = ConfigDocument::load(config_path)?;
                 let key = format!("models.{model}.trigger.threshold");
                 doc.set_value(&key, value.into())?;
-                doc.save(config_path)?;
+                edited.push((config_path, doc));
                 written.push(format!("{key} = {value} in {}", config_path.display()));
             }
         }
@@ -60,8 +61,14 @@ impl Report {
                 changed = true;
             }
             if changed {
-                doc.save(Path::new(file))?;
+                edited.push((Path::new(file), doc));
             }
+        }
+
+        // Saved only now that every edit has worked.
+        for (path, doc) in &edited {
+            doc.save(path)
+                .with_context(|| format!("writing {}", path.display()))?;
         }
 
         if written.is_empty() {

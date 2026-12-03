@@ -184,7 +184,7 @@ async fn surreal_backend_contract() {
         namespace: "apollo_test".into(),
         database: database.clone(),
         user: user.clone(),
-        password: password.clone(),
+        password: password.clone().map(Into::into),
     };
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let store = SurrealStorage::connect(&cfg).await.unwrap();

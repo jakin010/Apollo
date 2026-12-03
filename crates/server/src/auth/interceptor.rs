@@ -77,7 +77,10 @@ impl AuthInterceptor {
         let v = Arc::clone(&verifier);
         let file = tokio::task::spawn_blocking(move || v.reload())
             .await
-            .unwrap_or(false);
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "re-reading the revocation file failed");
+                false
+            });
         let db = verifier.reload_db(limit).await;
         file || db
     }

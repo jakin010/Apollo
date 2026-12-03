@@ -67,6 +67,7 @@ fn spawn_with(model: fn() -> LoadedModel) -> ModelHandle {
         },
         Box::new(move || Ok(model())),
     )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -183,6 +184,7 @@ fn spawn(loads: Arc<AtomicUsize>, fail_first: bool, keep: bool) -> ModelHandle {
         },
         loader,
     )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -244,11 +246,13 @@ async fn readiness_waits_for_a_pinned_preload_attempt() {
             let _ = held.recv();
             Ok(LoadedModel::Image(Box::new(Fake)))
         }),
-    );
+    )
+    .unwrap();
     let lazy = ModelHandle::spawn(
         spec("lazy", false),
         Box::new(|| Ok(LoadedModel::Image(Box::new(Fake)))),
-    );
+    )
+    .unwrap();
     // A model that isn't pinned has nothing to wait for.
     assert!(lazy.preload_attempted() && !pinned.preload_attempted());
     let both = || pinned.preload_attempted() && lazy.preload_attempted();
@@ -296,4 +300,26 @@ async fn panic_is_contained_and_model_reloads() {
     let c = h.classify_image(img(3)).await.unwrap();
     assert_eq!(c.predictions[0].label, 3);
     assert_eq!(loads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_job_whose_caller_gave_up_gets_no_forward_pass() {
+    let h = Arc::new(spawn_with(|| {
+        LoadedModel::ImageToText(Box::new(SlowReader { ms_per_image: 200 }))
+    }));
+    h.ensure_loaded().await.unwrap();
+    let running = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.read_image(img(3)).await })
+    };
+    // Queued behind the running read, then dropped.
+    let gave_up = tokio::time::timeout(Duration::from_millis(50), async {
+        tokio::task::yield_now().await;
+        h.read_image(img(4)).await
+    })
+    .await;
+    assert!(gave_up.is_err());
+    running.await.unwrap().unwrap();
+    assert_eq!(h.read_image(img(5)).await.unwrap(), "w5");
+    assert_eq!(h.snapshot().classified, 2);
 }

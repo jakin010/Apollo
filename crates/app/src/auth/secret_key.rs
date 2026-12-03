@@ -27,7 +27,11 @@ impl SecretKey {
                 Ok(paserk) => paserk.parse(),
                 Err(_) => {
                     let local = LocalKey::in_state_dir()?;
-                    let text = std::fs::read_to_string(local.path()).map_err(|_| {
+                    let text = std::fs::read_to_string(local.path()).map_err(|e| {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            return anyhow::Error::new(e)
+                                .context(format!("reading {}", local.path().display()));
+                        }
                         anyhow!(
                             "no secret key: pass --secret-key-file, set APOLLO_SECRET_KEY, or start \
                              the server once without [auth].public_key so it creates {} (with \

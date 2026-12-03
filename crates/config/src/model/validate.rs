@@ -41,6 +41,11 @@ impl ModelConfig {
                 tf
             ));
         }
+        if self.max_concurrent == 0 {
+            errs.push(format!(
+                "model '{label}': max_concurrent must be at least 1"
+            ));
+        }
         self.check_architecture(label, errs);
     }
 

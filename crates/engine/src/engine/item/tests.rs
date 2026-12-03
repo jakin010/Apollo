@@ -107,7 +107,7 @@ async fn engine_with_cache_ttl(dir: &tempfile::TempDir, ttl: Option<u64>) -> Eng
         ..Default::default()
     };
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    Engine::new(Arc::new(config), storage, None)
+    Engine::new(Arc::new(config), storage, None).unwrap()
 }
 
 #[tokio::test]

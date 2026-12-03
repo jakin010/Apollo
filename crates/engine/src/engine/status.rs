@@ -47,7 +47,7 @@ impl Engine {
                 }
             }
             let webhooks_pending = match live.webhook {
-                Some(_) => Some(inner.storage.items_pending_webhook().await?.len()),
+                Some(_) => Some(inner.storage.count_pending_webhooks().await?),
                 None => None,
             };
             Ok::<_, EngineError>(StoredCounts {

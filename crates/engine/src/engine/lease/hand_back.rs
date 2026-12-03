@@ -10,7 +10,7 @@ use crate::Engine;
 impl Engine {
     /// Hand `run`'s claim back with the stopped runs' (by the renewal loop,
     /// fenced by token), as it ends without finishing.
-    pub(crate) fn unrelease_later(&self, run: &RunCtl) {
+    pub(crate) fn hand_back_later(&self, run: &RunCtl) {
         self.lose(run);
         self.inner
             .unreleased

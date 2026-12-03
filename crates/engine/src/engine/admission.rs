@@ -55,11 +55,10 @@ impl Engine {
         let live = self.live();
         let (models, pipeline) = match run {
             Run::Pipeline(name) => {
-                let p = live
-                    .config
-                    .pipelines
-                    .get(name)
-                    .ok_or_else(|| EngineError::Config(format!("unknown pipeline '{name}'")))?;
+                let p =
+                    live.config.pipelines.get(name).ok_or_else(|| {
+                        EngineError::Invalid(format!("unknown pipeline '{name}'"))
+                    })?;
                 let (on_text, on_input): (Vec<_>, Vec<_>) = p
                     .ordered_steps()
                     .into_iter()

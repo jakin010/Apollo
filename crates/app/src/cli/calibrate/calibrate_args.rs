@@ -84,7 +84,7 @@ impl CalibrateArgs {
         let storage = apollo_storage::open(&cfg.0.database)
             .await
             .context("opening the calibration database")?;
-        let engine = Engine::new(Arc::new(cfg.0), storage, None);
+        let engine = Engine::new(Arc::new(cfg.0), storage, None)?;
         eprintln!("loading {}…", self.model);
         engine
             .load_model(&self.model)

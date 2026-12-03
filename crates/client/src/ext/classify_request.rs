@@ -54,7 +54,8 @@ pub trait ClassifyRequestExt: Sized {
     fn video_data(
         data: impl Into<Vec<u8>>, models: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self;
-    /// Try `url` if the main URL cannot be fetched or decoded.
+    /// Try `url` if the main URL cannot be fetched or decoded. Does nothing on
+    /// a text request, which has no URL.
     #[must_use]
     fn fallback(self, url: impl Into<String>) -> Self;
     /// Add a metadata entry, echoed back on the task and in webhooks.

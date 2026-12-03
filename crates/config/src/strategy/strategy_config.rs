@@ -5,10 +5,6 @@ use serde::{Deserialize, Serialize};
 use super::sampling_step::{SamplingKind, SamplingStep};
 use apollo_domain::Aggregation;
 
-/// Most frames `confirm` may ask for: twice this many are sampled around a
-/// candidate, and their frame indices are derived from its index.
-const MAX_CONFIRM: u32 = 8;
-
 /// `[strategies.<name>]` — how an image-classifier is applied to a video.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +39,9 @@ pub struct StrategyConfig {
 }
 
 impl StrategyConfig {
+    /// Largest `confirm`.
+    pub const MAX_CONFIRM: u32 = 8;
+
     /// The sampling steps, each on its own and against the others' numbers.
     pub(crate) fn check_sampling(&self, name: &str, errs: &mut Vec<String>) {
         if self.sampling.is_empty() {
@@ -66,9 +65,10 @@ impl StrategyConfig {
                 "strategy '{name}': max_frames must be at least 1 (omit it for no limit)"
             ));
         }
-        if self.confirm > MAX_CONFIRM {
+        if self.confirm > Self::MAX_CONFIRM {
             errs.push(format!(
-                "strategy '{name}': confirm must be at most {MAX_CONFIRM} (got {})",
+                "strategy '{name}': confirm must be at most {} (got {})",
+                Self::MAX_CONFIRM,
                 self.confirm
             ));
         }

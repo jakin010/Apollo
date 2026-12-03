@@ -15,7 +15,7 @@ async fn submissions_are_checked_against_models_and_pipelines() {
     check(Run::Models(vec!["nsfw".into(), "category".into()])).unwrap();
     assert!(matches!(
         check(Run::Pipeline("nope".into())),
-        Err(EngineError::Config(_))
+        Err(EngineError::Invalid(_))
     ));
     assert!(matches!(
         check(Run::Models(vec!["nsfw".into(), "nsfw".into()])),

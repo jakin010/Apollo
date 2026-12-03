@@ -93,7 +93,7 @@ impl Fixture {
     ) -> (Self, T) {
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let (store, control) = double(storage.clone());
-        let engine = Engine::new(Arc::new(config), store, sink);
+        let engine = Engine::new(Arc::new(config), store, sink).unwrap();
         let fixture = Self {
             engine,
             storage,

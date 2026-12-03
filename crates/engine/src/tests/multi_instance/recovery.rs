@@ -8,7 +8,7 @@ use crate::Submission;
 use crate::testing::NSFW;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_starting_instance_reruns_a_task_another_is_running() {
+async fn a_starting_instance_leaves_a_task_another_is_running() {
     fleet_test(|fleet| async move {
         let origin = Origin::start();
         let toml = format!("{SHORT_LEASE}{NSFW}");
@@ -50,7 +50,7 @@ async fn a_starting_instance_reruns_a_task_another_is_running() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn starting_instances_use_up_a_healthy_tasks_attempts() {
+async fn starting_instances_leave_a_healthy_tasks_attempts() {
     fleet_test(|fleet| async move {
         let origin = Origin::start();
         let toml = format!("{SHORT_LEASE}{NSFW}");
@@ -96,7 +96,7 @@ async fn starting_instances_use_up_a_healthy_tasks_attempts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_starting_instance_counts_others_work_as_its_own() {
+async fn a_starting_instance_counts_only_its_own_work() {
     let toml = format!("[app]\nmax_pending = 2\n{SHORT_LEASE}{NSFW}");
     fleet_test(|fleet| async move {
         let origin = Origin::start();

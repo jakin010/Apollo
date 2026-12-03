@@ -13,7 +13,7 @@ use crate::Submission;
 use crate::testing::{NSFW, ppm};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_starting_instance_deletes_an_upload_in_progress() {
+async fn a_starting_instance_keeps_an_upload_in_progress() {
     fleet_test(|fleet| async move {
         // Both servers use one cache directory (e.g. shared storage for the
         // model weights).
@@ -213,7 +213,7 @@ async fn a_node_takes_its_own_pinned_task_back_even_when_full() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_task_row_makes_an_instance_read_and_delete_any_file() {
+async fn a_task_row_cannot_name_a_file_outside_the_uploads() {
     fleet_test(|fleet| async move {
         let lists = tempfile::tempdir().unwrap();
         let b = fleet

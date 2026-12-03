@@ -82,7 +82,7 @@ impl Registry {
     /// workers whose [`LoadKey`] is unchanged are carried over.
     pub(crate) fn build(
         config: &Config, env: &WorkerEnv<'_>, previous: Option<&Registry>,
-    ) -> (Self, RegistryChanges) {
+    ) -> Result<(Self, RegistryChanges), EngineError> {
         let mut changes = RegistryChanges::default();
         let mut workers = HashMap::new();
         for (label, model) in &config.models {
@@ -128,7 +128,7 @@ impl Registry {
                 Some(_) => changes.reloaded.push(label.clone()),
                 None => changes.added.push(label.clone()),
             }
-            let handle = spawn(label, model, &key.files, env);
+            let handle = spawn(label, model, &key.files, env)?;
             workers.insert(
                 label.clone(),
                 Worker {
@@ -148,7 +148,7 @@ impl Registry {
                 .collect();
             changes.removed.sort();
         }
-        (Self { workers }, changes)
+        Ok((Self { workers }, changes))
     }
 
     pub(crate) fn get(&self, label: &str) -> Option<Arc<ModelHandle>> {
@@ -214,7 +214,7 @@ impl Registry {
                     ));
                 }
                 (Modality::Image | Modality::Video | Modality::Text, _) => {
-                    let given = format!("{modality:?}").to_lowercase();
+                    let given = modality.as_str();
                     return Err(EngineError::Incompatible(format!(
                         "model '{label}' is {kind} model and does not take {given} input"
                     )));
@@ -240,7 +240,7 @@ impl Registry {
 
 fn spawn(
     label: &str, model: &ModelConfig, files: &apollo_inference::ModelFiles, env: &WorkerEnv<'_>,
-) -> ModelHandle {
+) -> Result<ModelHandle, EngineError> {
     let cfg = model.clone();
     let files = files.clone();
     let dev = apollo_inference::open_device(env.kind);
@@ -261,7 +261,7 @@ fn spawn(
         metrics: env.metrics.model(label),
         preloaded: Arc::clone(env.preloaded),
     };
-    let handle = ModelHandle::spawn(spec, loader);
+    let handle = ModelHandle::spawn(spec, loader)?;
     tracing::info!(model = %label, repo = %model.repo, "model worker started");
-    handle
+    Ok(handle)
 }

@@ -4,6 +4,7 @@ use super::SurrealStorage;
 use super::conflict::retry_conflicts;
 use super::dto::PendingRow;
 use crate::error::Result;
+use crate::ext::{StoredIntExt, SurrealErrorExt};
 use crate::{ClaimMode, PendingWebhook};
 
 /// The delivery-claim condition for `mode`, on an item. A missing
@@ -30,13 +31,28 @@ impl SurrealStorage {
             )
             .await?;
         let rows: Vec<PendingRow> = resp.take(0)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| PendingWebhook {
-                task_id: r.task_id,
-                item_index: r.idx as usize,
+        rows.into_iter()
+            .map(|r| {
+                Ok(PendingWebhook {
+                    task_id: r.task_id,
+                    item_index: r.idx.stored()?,
+                })
             })
-            .collect())
+            .collect()
+    }
+
+    pub(super) async fn surreal_count_pending_webhooks(&self) -> Result<u64> {
+        let mut resp = self
+            .db
+            .query(
+                "SELECT VALUE count() FROM ONLY item
+                 WHERE webhook_delivered = false
+                   AND state IN ['completed', 'failed', 'cancelled']
+                 GROUP ALL LIMIT 1",
+            )
+            .await?;
+        let count: Option<i64> = resp.take(0)?;
+        Ok(u64::try_from(count.unwrap_or(0)).unwrap_or(0))
     }
 
     pub(super) async fn surreal_claim_pending_webhooks(
@@ -90,10 +106,21 @@ impl SurrealStorage {
                 Err(_) => break,
             };
             for (i, r) in chunk.iter().enumerate() {
-                if resp.take::<Vec<i64>>(i).is_ok_and(|won| !won.is_empty()) {
+                let won = resp.take::<Vec<i64>>(i).unwrap_or_else(|e| {
+                    if !e.is_conflict() {
+                        tracing::warn!(task = %r.task_id, error = %e, "claiming a webhook delivery failed");
+                    }
+                    Vec::new()
+                });
+                if !won.is_empty() {
+                    // Not an error: the claims won so far must be returned.
+                    let Ok(item_index) = r.idx.stored() else {
+                        tracing::warn!(task = %r.task_id, item = r.idx, "a pending webhook has an invalid item number; skipped");
+                        continue;
+                    };
                     claimed.push(PendingWebhook {
                         task_id: r.task_id.clone(),
-                        item_index: r.idx as usize,
+                        item_index,
                     });
                 }
             }

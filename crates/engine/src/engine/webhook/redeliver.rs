@@ -9,7 +9,7 @@ use crate::Engine;
 
 /// The most finished webhooks this process delivers at once: their claims
 /// are renewed in one go, which must fit in a renewal period.
-const MAX_DELIVERING: usize = 512;
+pub(in crate::engine) const MAX_DELIVERING: usize = 512;
 
 impl Engine {
     /// Take the delivery of the finished webhooks still pending that this
@@ -31,7 +31,7 @@ impl Engine {
         let storage = &engine.inner.storage;
         let shared = storage.shared();
         // On a shared database no more than one renewal can keep up with;
-        // SQLite renews nothing.
+        // SQLite renews nothing, and the deliveries wait for their turn.
         let room = if shared {
             MAX_DELIVERING.saturating_sub(
                 self.inner
@@ -88,9 +88,12 @@ impl Engine {
         // them to lapse.
         if self.inner.closing.load(Ordering::SeqCst) || !self.inner.lifecycle.taking_work() {
             for p in &pending {
-                let _ = storage
+                if let Err(e) = storage
                     .release_webhook_claim(&p.task_id, p.item_index, &engine.inner.holder)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(task = %p.task_id, item = p.item_index, error = %e, "redelivery: could not hand a webhook back; its claim lapses");
+                }
             }
             return false;
         }

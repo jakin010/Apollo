@@ -92,9 +92,10 @@ pub use apollo_proto::{
     TimedText, Timestamp, Trigger, WriteHashesResponse,
 };
 
-/// The webhook signing scheme (header names, `sign`, `verify`), for verifying
+/// The webhook signing scheme (header names, parsing them, the secret that signs
+/// and verifies), for verifying
 /// deliveries in a receiver you build yourself.
-pub use apollo_proto::webhook_signature;
+pub use apollo_proto::{EmptySecret, WebhookSecret, webhook_signature};
 
 // `tonic::async_trait` is re-exported for implementing [`WebhookHandler`] without
 // taking a direct dependency on the `async-trait` crate.

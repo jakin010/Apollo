@@ -27,6 +27,7 @@ const SCHEMA: &str = concat!(
     DEFINE INDEX IF NOT EXISTS task_created ON TABLE task FIELDS created_at;
     DEFINE INDEX IF NOT EXISTS task_request ON TABLE task FIELDS request_id;
     DEFINE INDEX IF NOT EXISTS item_task ON TABLE item FIELDS task_id;
+    DEFINE INDEX IF NOT EXISTS item_state ON TABLE item FIELDS state;
     DEFINE INDEX IF NOT EXISTS item_webhook ON TABLE item FIELDS webhook_delivered, state;
     DEFINE INDEX IF NOT EXISTS mr_item ON TABLE model_result FIELDS task_id, item_idx;
     DEFINE INDEX IF NOT EXISTS frame_key ON TABLE frame FIELDS task_id, item_idx, label;

@@ -20,7 +20,7 @@ async fn a_rollup_that_fails_still_finishes_the_task_and_sends_its_finished_webh
     // three times in a row.
     let failing = crate::testing::FailFinish::new(storage.clone(), 3);
     let sink = Arc::new(Recorder::default());
-    let engine = Engine::new(Arc::new(config), Arc::new(failing), Some(sink.clone()));
+    let engine = Engine::new(Arc::new(config), Arc::new(failing), Some(sink.clone())).unwrap();
     let id = engine
         .submit(Submission::local_file(), None)
         .await
@@ -50,7 +50,7 @@ async fn a_rollup_that_fails_is_tried_again() {
     // Twice: the rollup as the item finishes, and the one after the task's
     // run. With no webhook, only trying again finishes the task.
     let failing = crate::testing::FailFinish::new(storage.clone(), 2);
-    let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
+    let engine = Engine::new(Arc::new(config), Arc::new(failing), None).unwrap();
     let id = engine
         .submit(Submission::local_file(), None)
         .await

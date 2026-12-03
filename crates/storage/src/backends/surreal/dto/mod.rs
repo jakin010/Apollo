@@ -23,6 +23,7 @@ mod revocation_row;
 mod sample_insert;
 mod state_count_row;
 mod steps_row;
+mod stored_claim;
 mod task_key_row;
 mod task_state_row;
 
@@ -47,5 +48,6 @@ pub(in crate::backends::surreal) use revocation_row::RevocationRow;
 pub(in crate::backends::surreal) use sample_insert::SampleInsert;
 pub(in crate::backends::surreal) use state_count_row::StateCountRow;
 pub(in crate::backends::surreal) use steps_row::StepsRow;
+pub(in crate::backends::surreal) use stored_claim::StoredClaim;
 pub(in crate::backends::surreal) use task_key_row::TaskKeyRow;
 pub(in crate::backends::surreal) use task_state_row::TaskStateRow;

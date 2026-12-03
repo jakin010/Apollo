@@ -129,7 +129,10 @@ impl RefusalLog {
                 let Some(log) = log.upgrade() else {
                     return;
                 };
-                let summary = log.lock().expect("refusal log lock poisoned").summary();
+                let summary = log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .summary();
                 if let Some(summary) = summary {
                     tracing::warn!("{summary}");
                 }

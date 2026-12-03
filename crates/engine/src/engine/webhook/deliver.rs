@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use apollo_storage::{Delivery, PendingWebhook};
 
+use tokio::sync::Semaphore;
+
 use super::Delivering;
 use super::push::Pushed;
 use crate::Engine;
@@ -35,10 +37,12 @@ impl Engine {
     /// instance with the same receiver (and, ultimately, restart recovery).
     /// It stops once another instance has taken the claim over. With webhooks
     /// off the item is marked delivered at once: nothing is kept to send once
-    /// they're on again.
+    /// they're on again. At most [`MAX_DELIVERING`](super::redeliver::MAX_DELIVERING)
+    /// run at once.
     pub(crate) async fn deliver_webhook(&self, task_id: &str, item_index: usize) {
         if let Some(delivering) = self.start_delivery(task_id, item_index) {
-            self.send_webhook(delivering).await;
+            let turn = Arc::clone(&self.inner.redeliveries);
+            self.send_on_turn(delivering, Some(turn)).await;
         }
     }
 
@@ -52,6 +56,11 @@ impl Engine {
     /// Send the finished webhook `delivering` registered (see
     /// [`Engine::deliver_webhook`]).
     pub(crate) async fn send_webhook(&self, delivering: Delivering) {
+        self.send_on_turn(delivering, None).await;
+    }
+
+    /// [`Engine::send_webhook`], once `turn` has a permit.
+    async fn send_on_turn(&self, delivering: Delivering, turn: Option<Arc<Semaphore>>) {
         // The current webhook, also for a task pinned to an older config.
         let engine = self.current();
         let (task_id, item_index) = delivering.key.clone();
@@ -60,6 +69,10 @@ impl Engine {
             return;
         }
         tokio::spawn(async move {
+            let _permit = match turn {
+                Some(turn) => turn.acquire_owned().await.ok(),
+                None => None,
+            };
             for (attempt, delay) in (1..).zip([0u64, 1, 3]) {
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_secs(delay)).await;

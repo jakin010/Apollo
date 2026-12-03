@@ -7,6 +7,6 @@ mod signals;
 mod state_dir;
 
 pub(crate) use pid_file::PidFile;
-pub(crate) use process::{is_alive, terminate};
+pub(crate) use process::terminate;
 pub(crate) use signals::Signals;
 pub(crate) use state_dir::{create_private_dir, log_path, state_dir};

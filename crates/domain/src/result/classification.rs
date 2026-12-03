@@ -59,11 +59,7 @@ impl Classification {
     /// scoring above 0.90. Input need not be sorted; output is sorted
     /// high-to-low.
     pub fn from_top(mut predictions: Vec<Prediction>) -> Self {
-        predictions.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        predictions.sort_by(Prediction::by_score);
         Self::new(
             predictions
                 .into_iter()

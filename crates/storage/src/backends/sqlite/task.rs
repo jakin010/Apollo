@@ -13,7 +13,7 @@ use super::bind::Bind;
 use super::clock::now_ms;
 use super::item::{triggered_from_json, triggered_to_json};
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, TaskErrorExt, TaskExt};
+use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt};
 use crate::{DeletedTask, Fence, Lease, TaskCursor, TaskPage, TaskQuery};
 
 impl SqliteStorage {
@@ -118,7 +118,7 @@ impl SqliteStorage {
                 state: istate,
                 results,
                 error: ierror.map(TaskError::from_stored),
-                retries: iretries as u32,
+                retries: iretries.stored()?,
                 content_hash: icontent_hash,
                 stopped_by: istopped_by,
                 pipeline_revision: ipipeline_revision,

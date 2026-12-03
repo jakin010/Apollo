@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use apollo_config::Config;
 use clap::Args;
 
@@ -113,7 +113,20 @@ impl StartArgs {
             cmd.process_group(0);
         }
 
-        let child = cmd.spawn().context("spawning background process")?;
+        let mut child = cmd.spawn().context("spawning background process")?;
+        // A start that fails, on a bad config say, mostly does so at once.
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(status) = child
+                .try_wait()
+                .context("checking on the background process")?
+            {
+                return Err(anyhow!(
+                    "apollo stopped right after it started ({status}); see {}",
+                    log_path.display()
+                ));
+            }
+        }
         println!(
             "apollo started in background (pid {}); logging to {}",
             child.id(),

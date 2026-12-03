@@ -76,7 +76,7 @@ async fn a_reload_keeps_unchanged_models_and_replaces_changed_ones() {
     assert!(matches!(
         f.engine
             .check_submission(&image(), &Run::Pipeline("moderation".into())),
-        Err(EngineError::Config(_))
+        Err(EngineError::Invalid(_))
     ));
 }
 

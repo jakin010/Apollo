@@ -351,7 +351,7 @@ enum ErrorType {
 }
 ```
 
-When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_pixels` / `max_video_seconds`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`; `MODEL_UNAVAILABLE` — the model's weights could not be loaded; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes).
+When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_pixels` / `max_video_seconds`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, or ffmpeg/ffprobe took too long on the input; `MODEL_UNAVAILABLE` — the model's weights could not be loaded; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started).
 
 `Error` appears at two levels: on the `Task` (a task‑wide failure such as an unfetchable input) and on a `ModelResult` (that model's failure). Switch on `kind` for programmatic handling; `message` carries the detail.
 

@@ -22,18 +22,21 @@ pub(crate) struct ModelHandle {
 
 impl ModelHandle {
     /// Spawn the worker thread and return its handle.
-    pub(crate) fn spawn(spec: WorkerSpec, loader: Loader) -> Self {
+    pub(crate) fn spawn(spec: WorkerSpec, loader: Loader) -> Result<Self, EngineError> {
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
         let stats = Arc::new(WorkerStats::default());
         stats
             .preload_attempted
             .store(!spec.keep_in_memory, Ordering::SeqCst);
         let worker_stats = Arc::clone(&stats);
+        let name = spec.name.clone();
         std::thread::Builder::new()
-            .name(format!("apollo-model-{}", spec.name))
+            .name(format!("apollo-model-{name}"))
             .spawn(move || Worker::new(spec, loader, worker_stats).run(&rx))
-            .expect("failed to spawn model worker thread");
-        Self { tx, stats }
+            .map_err(|e| {
+                EngineError::ModelUnavailable(format!("starting the worker of model '{name}': {e}"))
+            })?;
+        Ok(Self { tx, stats })
     }
 
     pub(crate) fn snapshot(&self) -> WorkerSnapshot {

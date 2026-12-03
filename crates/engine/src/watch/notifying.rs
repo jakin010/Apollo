@@ -271,6 +271,10 @@ impl Storage for Notifying {
     ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_get(list, hash).await
     }
+    async fn count_pending_webhooks(&self) -> Result<u64, StorageError> {
+        self.inner.count_pending_webhooks().await
+    }
+
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>, StorageError> {
         self.inner.items_pending_webhook().await
     }

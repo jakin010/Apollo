@@ -4,6 +4,7 @@ use apollo_domain::{BlockedHash, BlocklistChange, BlocklistWrite, ListHeader, Sy
 
 use super::SqliteStorage;
 use crate::error::{Result, StorageError};
+use crate::ext::StoredIntExt;
 use crate::{ChangeCursor, ListVersion, PageCursor};
 
 /// A blocklist entry row of the stored shape (rows written by hand may not
@@ -112,7 +113,7 @@ impl SqliteStorage {
         if changed == 0 {
             tx.rollback().await?;
             return Ok(ListVersion {
-                version: (version - 1) as u64,
+                version: (version - 1).stored()?,
                 epoch,
                 changed: 0,
             });
@@ -124,7 +125,7 @@ impl SqliteStorage {
             .await?;
         tx.commit().await?;
         Ok(ListVersion {
-            version: version as u64,
+            version: version.stored()?,
             epoch,
             changed,
         })
@@ -165,7 +166,7 @@ impl SqliteStorage {
             tx.rollback().await?;
             return Ok((
                 ListVersion {
-                    version: (version - 1) as u64,
+                    version: (version - 1).stored()?,
                     epoch,
                     changed: 0,
                 },
@@ -181,7 +182,7 @@ impl SqliteStorage {
         removed.sort();
         Ok((
             ListVersion {
-                version: version as u64,
+                version: version.stored()?,
                 epoch,
                 changed: removed.len() as u64,
             },
@@ -208,20 +209,19 @@ impl SqliteStorage {
             .bind(cursor.limit)
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(hash, category, reference, removed, version)| BlocklistChange {
+        rows.into_iter()
+            .map(|(hash, category, reference, removed, version)| {
+                Ok(BlocklistChange {
                     entry: BlockedHash {
                         hash,
-                        category: category as u32,
+                        category: category.stored()?,
                         reference,
                     },
                     removed,
-                    version: version as u64,
-                },
-            )
-            .collect())
+                    version: version.stored()?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn sqlite_blocklist_page(
@@ -239,14 +239,15 @@ impl SqliteStorage {
             .bind(cursor.limit)
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(hash, category, reference)| BlockedHash {
-                hash,
-                category: category as u32,
-                reference,
+        rows.into_iter()
+            .map(|(hash, category, reference)| {
+                Ok(BlockedHash {
+                    hash,
+                    category: category.stored()?,
+                    reference,
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub(super) async fn sqlite_blocklist_get(
@@ -261,11 +262,14 @@ impl SqliteStorage {
             .bind(hash.to_ascii_lowercase())
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.map(|(hash, category, reference)| BlockedHash {
-            hash,
-            category: category as u32,
-            reference,
-        }))
+        row.map(|(hash, category, reference)| {
+            Ok(BlockedHash {
+                hash,
+                category: category.stored()?,
+                reference,
+            })
+        })
+        .transpose()
     }
 
     /// The header of `list`, if it exists.
@@ -278,13 +282,14 @@ impl SqliteStorage {
         .bind(list)
         .fetch_optional(&mut *conn)
         .await?;
-        Ok(
-            row.map(|(version, epoch, count, purged_version)| ListHeader {
-                version: version as u64,
+        row.map(|(version, epoch, count, purged_version)| {
+            Ok(ListHeader {
+                version: version.stored()?,
                 epoch,
-                count: count as u64,
-                purged_version: purged_version as u64,
-            }),
-        )
+                count: count.stored()?,
+                purged_version: purged_version.stored()?,
+            })
+        })
+        .transpose()
     }
 }

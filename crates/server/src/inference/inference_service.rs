@@ -111,12 +111,12 @@ impl InferenceService {
 
     /// The task an earlier submission with this `request_id` created, if any.
     async fn existing(&self, accept: &Accept) -> Result<Option<Task>, Status> {
-        let Some(rid) = &accept.request_id else {
+        let Some(request_id) = &accept.request_id else {
             return Ok(None);
         };
         let Some(id) = self
             .engine
-            .find_request_settled(accept.owner.as_deref(), rid)
+            .find_request_settled(accept.owner.as_deref(), request_id)
             .await
             .map_err(EngineError::into_status)?
         else {
@@ -149,9 +149,9 @@ impl InferenceService {
             .filter_map(|item| item.content_hash.as_ref())
             .any(|hash| hash != expected);
         if differs {
-            let rid = accept.request_id.as_deref().unwrap_or_default();
+            let request_id = accept.request_id.as_deref().unwrap_or_default();
             return Err(Status::failed_precondition(format!(
-                "request_id '{rid}' was already used for other content"
+                "request_id '{request_id}' was already used for other content"
             )));
         }
         Ok(())
@@ -195,7 +195,7 @@ impl InferenceService {
         });
         let Submitted { id, existing } = submitted
             .await
-            .map_err(|e| Status::internal(format!("submitting task: {e}")))?
+            .map_err(|e| Status::failed(format!("submitting task: {e}")))?
             .map_err(EngineError::into_status)?;
         if existing {
             // Stored by a concurrent submission of the same key.
@@ -241,7 +241,7 @@ impl InferenceService {
                         hasher.update(&bytes);
                         file.write_all(&bytes)
                             .await
-                            .map_err(|e| Status::internal(format!("writing upload: {e}")))?;
+                            .map_err(|e| Status::failed(format!("writing upload: {e}")))?;
                     }
                     Some(Payload::Init(_)) => {
                         return Err(Status::invalid_argument("unexpected second init frame"));
@@ -251,7 +251,7 @@ impl InferenceService {
             }
             file.flush()
                 .await
-                .map_err(|e| Status::internal(format!("flushing upload: {e}")))?;
+                .map_err(|e| Status::failed(format!("flushing upload: {e}")))?;
             Ok(())
         }
         .await;
@@ -283,7 +283,7 @@ impl InferenceService {
             self.engine.get_task(id).await
         }
         .map_err(EngineError::into_status)?
-        .ok_or_else(|| Status::internal(format!("task '{id}' disappeared")))?;
+        .ok_or_else(|| Status::failed(format!("task '{id}' disappeared")))?;
         Ok(task_to_proto(task, accept.view))
     }
 
@@ -296,7 +296,7 @@ impl InferenceService {
         let created = tokio::task::spawn_blocking(move || {
             let dir = engine
                 .ensure_upload_dir()
-                .map_err(|e| Status::internal(format!("creating upload dir: {e}")))?;
+                .map_err(|e| Status::failed(format!("creating upload dir: {e}")))?;
             let path = dir.join(format!("{}.bin", uuid::Uuid::new_v4()));
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -307,11 +307,11 @@ impl InferenceService {
             }
             let file = options
                 .open(&path)
-                .map_err(|e| Status::internal(format!("creating upload file: {e}")))?;
+                .map_err(|e| Status::failed(format!("creating upload file: {e}")))?;
             Ok::<_, Status>((StagedUpload::new(path), file))
         })
         .await
-        .map_err(|e| Status::internal(format!("creating upload file: {e}")))?;
+        .map_err(|e| Status::failed(format!("creating upload file: {e}")))?;
         let (staged, file) = created?;
         Ok((staged, tokio::fs::File::from_std(file)))
     }
@@ -393,7 +393,7 @@ impl Inference for InferenceService {
                 if let Err(e) = written {
                     drop(file);
                     staged.discard().await;
-                    return Err(Status::internal(format!("writing upload: {e}")));
+                    return Err(Status::failed(format!("writing upload: {e}")));
                 }
                 (
                     Input::Bytes {

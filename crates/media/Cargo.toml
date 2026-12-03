@@ -12,6 +12,7 @@ tokio = { workspace = true, features = ["process", "net", "fs", "io-util", "time
 tempfile = "3"
 serde_json = "1"
 thiserror = "2"
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -134,3 +134,16 @@ fn triggered_respects_labels_and_threshold() {
     assert!(!c.triggered(&[1], 0.99));
     assert!(!c.triggered(&[3], 0.5));
 }
+
+#[test]
+fn a_nan_score_sorts_first_and_survives_the_cut() {
+    let scores = [0.1, f32::NAN, 0.9, 0.3, f32::NAN, 0.2, 0.4, 0.5];
+    let c = Classification::from_top(
+        (0u32..)
+            .zip(scores)
+            .map(|(i, s)| Prediction::new(i, "l", s))
+            .collect(),
+    );
+    let kept: Vec<u32> = c.predictions.iter().map(|p| p.label).collect();
+    assert_eq!(kept, [1, 4, 2, 7, 6]);
+}

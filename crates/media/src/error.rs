@@ -1,5 +1,9 @@
 //! Media error type.
 
+use std::io::ErrorKind;
+
+use crate::ffmpeg::SHORT_TIMEOUT;
+
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
     /// Every source (`main`, then `fallback`) failed. `transient` is set when at
@@ -10,9 +14,6 @@ pub enum MediaError {
         errors: Vec<String>,
         transient: bool,
     },
-
-    #[error("input not found: {0}")]
-    NotFound(String),
 
     #[error("io error: {0}")]
     Io(String),
@@ -30,8 +31,24 @@ pub enum MediaError {
     #[error("could not decode the input: {0}")]
     Decode(String),
 
+    /// ffmpeg or ffprobe failed on the input.
     #[error("{0}")]
     Ffmpeg(String),
+
+    /// ffmpeg or ffprobe could not be started: the server's fault, not the
+    /// input's.
+    #[error("could not start {program}: {source}")]
+    Spawn {
+        program: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{program} timed out after {}s", .after.as_secs())]
+    Timeout {
+        program: &'static str,
+        after: std::time::Duration,
+    },
 
     #[error("failed to parse {0}")]
     Parse(String),
@@ -46,8 +63,14 @@ impl MediaError {
         match self {
             MediaError::AllSourcesFailed { transient, .. } => *transient,
             MediaError::Http(_) | MediaError::Io(_) => true,
-            MediaError::NotFound(_)
-            | MediaError::Refused(_)
+            // A pass over a whole video that takes too long does so again.
+            MediaError::Timeout { after, .. } => *after <= SHORT_TIMEOUT,
+            // Too many processes passes; a program that isn't there doesn't.
+            MediaError::Spawn { source, .. } => !matches!(
+                source.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ),
+            MediaError::Refused(_)
             | MediaError::Decode(_)
             | MediaError::Ffmpeg(_)
             | MediaError::Parse(_)
@@ -62,5 +85,20 @@ impl MediaError {
             self,
             MediaError::Decode(_) | MediaError::Ffmpeg(_) | MediaError::Parse(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_video_pass_that_times_out_is_not_retried() {
+        let timeout = |after| MediaError::Timeout {
+            program: "ffmpeg",
+            after,
+        };
+        assert!(timeout(SHORT_TIMEOUT).is_transient());
+        assert!(!timeout(SHORT_TIMEOUT * 30).is_transient());
     }
 }

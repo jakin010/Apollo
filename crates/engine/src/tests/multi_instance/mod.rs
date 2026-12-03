@@ -12,12 +12,8 @@
 //! ```text
 //! APOLLO_TEST_SURREAL_URL=ws://127.0.0.1:8000 APOLLO_TEST_SURREAL_USER=root \
 //! APOLLO_TEST_SURREAL_PASS=root APOLLO_TEST_REQUIRE_SURREAL=1 \
-//! cargo test -p apollo-engine multi_instance -- --include-ignored
+//! cargo test -p apollo-engine multi_instance
 //! ```
-//!
-//! The `#[ignore]`d tests reproduce problems with sharing a database: each
-//! asserts the fixed behaviour, so it fails until its fix lands (its ignore
-//! reason names the fix), then loses the `#[ignore]`.
 
 mod blocklist;
 mod cache;

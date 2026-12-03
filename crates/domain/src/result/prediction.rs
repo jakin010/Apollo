@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 
 /// A single (category, score) prediction. `label` is an integer id — a class
@@ -18,6 +20,18 @@ impl Prediction {
             label,
             name: name.into(),
             score,
+        }
+    }
+
+    /// Highest score first. A NaN comes before every number, so that cutting
+    /// the list short never hides that a model gave one.
+    pub fn by_score(&self, other: &Self) -> Ordering {
+        match (self.score.is_nan(), other.score.is_nan()) {
+            (false, false) => other
+                .score
+                .partial_cmp(&self.score)
+                .unwrap_or(Ordering::Equal),
+            (a, b) => b.cmp(&a),
         }
     }
 }

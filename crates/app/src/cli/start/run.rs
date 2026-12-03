@@ -1,4 +1,3 @@
-use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,8 +65,8 @@ impl Run {
     pub(super) async fn serve(self, config: Config, lc: Lifecycle) -> anyhow::Result<()> {
         config.app.log_stop_budget();
 
-        let addr = (config.app.endpoint.as_str(), config.app.port)
-            .to_socket_addrs()
+        let addr = tokio::net::lookup_host((config.app.endpoint.as_str(), config.app.port))
+            .await
             .with_context(|| format!("resolving {}:{}", config.app.endpoint, config.app.port))?
             .next()
             .ok_or_else(|| anyhow!("no address for {}:{}", config.app.endpoint, config.app.port))?;
@@ -90,7 +89,7 @@ impl Run {
         let config = Arc::new(config);
         // Kept for the shared auth key and revocations.
         let db = Arc::clone(&storage);
-        let engine = Engine::with_lifecycle(config.clone(), storage, webhook, node, lc.clone());
+        let engine = Engine::with_lifecycle(config.clone(), storage, webhook, node, lc.clone())?;
         // The allow lists in force, replaced by each reload.
         let (published, rules) = watch::channel(Published {
             generation: engine.config_generation().0,

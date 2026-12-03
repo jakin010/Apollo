@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::values::Secret;
+
 /// `[webhook]` — outbound delivery target. Omit the section, or set `enabled =
 /// false`, to disable.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -16,7 +18,7 @@ pub struct WebhookConfig {
     /// `x-apollo-webhook-signature` metadata header: lowercase-hex HMAC-SHA256 of
     /// the task id, letting the receiver verify the call came from this server.
     #[serde(default)]
-    pub secret: Option<String>,
+    pub secret: Option<Secret>,
     /// How often (seconds) the background loop retries deliveries left pending by
     /// a failure. `0` disables periodic redelivery (still retried on restart).
     #[serde(default = "crate::config::defaults::redelivery_secs")]

@@ -20,6 +20,7 @@ pub fn engine_with_load_hook(
         lifecycle,
         Some(Arc::new(hook)),
     )
+    .unwrap()
 }
 
 /// Holds every load of one model's weights until [`HeldLoad::release`]: pass

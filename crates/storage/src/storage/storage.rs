@@ -198,6 +198,9 @@ pub trait Storage: Send + Sync {
     /// delivering it (for status and metrics).
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>, StorageError>;
 
+    /// How many items [`Self::items_pending_webhook`] gives.
+    async fn count_pending_webhooks(&self) -> Result<u64, StorageError>;
+
     /// Claim up to `limit` of the finished items whose webhook is pending, for
     /// `holder` to deliver, for `ttl` on the database's clock: those whose
     /// delivery claim `mode` may take, for receiver `target` (or any, with

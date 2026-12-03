@@ -163,7 +163,7 @@ async fn a_drained_instance_takes_nothing_over_until_undrained() {
     .await;
 }
 
-/// Not ignored: a graceful stop hands its tasks back, a task submitted while
+/// A graceful stop hands its tasks back, a task submitted while
 /// it drained included, for another instance to take at once, counting no
 /// attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

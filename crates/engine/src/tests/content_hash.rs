@@ -13,7 +13,7 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
     let config = config_in(&dir, &toml);
     assert!(config.cache.is_none());
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let image = ppm(64, 64, 7);
     let task = engine
         .run_to_end(&storage, engine.upload(&image), Run::hash_only())
@@ -30,7 +30,7 @@ async fn an_upload_hashed_by_its_caller_is_not_hashed_again() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &pdq_config(dir.path(), 1));
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let image = ppm(64, 64, 7);
     // Not the image's hash, so a worker that hashed the file again would
     // replace it.

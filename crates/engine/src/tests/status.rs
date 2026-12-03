@@ -63,7 +63,7 @@ async fn status_waits_for_the_database_at_most_5_s() {
         let (stalled, gate) = crate::testing::Stalled::new(sqlite);
         // With a webhook, so both counts are read.
         let sink = Arc::new(Recorder::default());
-        let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink));
+        let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink)).unwrap();
         let limit = Duration::from_secs(limit);
         let waited = |at: tokio::time::Instant| {
             let waited = at.elapsed();

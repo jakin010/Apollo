@@ -96,9 +96,14 @@ pub async fn extract_frames_sized(
             height,
             flags: SCALE_FLAGS,
         };
-        if let Ok(frames) = extract_run(path, info, &times, keyframes, &output).await {
-            for (slot, frame) in run.iter().zip(frames) {
-                out[*slot] = frame;
+        match extract_run(path, info, &times, keyframes, &output).await {
+            Ok(frames) => {
+                for (slot, frame) in run.iter().zip(frames) {
+                    out[*slot] = frame;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, frames = run.len(), "batched frame extraction failed; extracting its frames one by one");
             }
         }
     }
@@ -315,17 +320,24 @@ pub async fn extract_frame(
 ) -> Result<DecodedImage, MediaError> {
     // Primary: fast input-seek to the requested time (accurate on modern ffmpeg).
     if let Some(bytes) = grab_frame(path, &["-ss".into(), format!("{timestamp}")]).await? {
-        return DecodedImage::decode(&bytes, max_pixels);
+        return decode_frame(bytes, max_pixels).await;
     }
     // The seek landed past the last decodable frame (imprecise duration / VFR);
     // fall back to the file's final frame so a near-end sample still yields an
     // image instead of failing the whole scan.
     if let Some(bytes) = grab_frame(path, &["-sseof".into(), "-1".into()]).await? {
-        return DecodedImage::decode(&bytes, max_pixels);
+        return decode_frame(bytes, max_pixels).await;
     }
     Err(MediaError::Ffmpeg(format!(
         "ffmpeg produced no frame at t={timestamp} (no final frame either)"
     )))
+}
+
+/// Decode a full-resolution frame off the async threads.
+async fn decode_frame(bytes: Vec<u8>, max_pixels: Option<u64>) -> Result<DecodedImage, MediaError> {
+    tokio::task::spawn_blocking(move || DecodedImage::decode(&bytes, max_pixels))
+        .await
+        .map_err(|e| MediaError::Decode(format!("decode task failed: {e}")))?
 }
 
 /// Run ffmpeg with the given pre-input seek args and grab a single PNG frame.

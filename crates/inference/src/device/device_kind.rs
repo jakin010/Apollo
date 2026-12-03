@@ -15,3 +15,13 @@ impl std::fmt::Display for DeviceKind {
         })
     }
 }
+
+impl From<&candle_core::Device> for DeviceKind {
+    fn from(device: &candle_core::Device) -> Self {
+        match device {
+            candle_core::Device::Cpu => DeviceKind::Cpu,
+            candle_core::Device::Cuda(_) => DeviceKind::Cuda,
+            candle_core::Device::Metal(_) => DeviceKind::Metal,
+        }
+    }
+}

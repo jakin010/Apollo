@@ -183,7 +183,7 @@ async fn starting_times_out_and_calls_wait_out_an_outage() {
             namespace: "apollo_test".into(),
             database: database.clone(),
             user: user.clone(),
-            password: password.clone(),
+            password: password.clone().map(Into::into),
         }),
         timeout: LIMIT.as_secs() as u32,
         ..Default::default()

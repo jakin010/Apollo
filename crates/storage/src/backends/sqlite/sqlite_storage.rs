@@ -173,6 +173,10 @@ impl Storage for SqliteStorage {
         self.sqlite_release_claims(held).await
     }
 
+    async fn count_pending_webhooks(&self) -> Result<u64> {
+        self.sqlite_count_pending_webhooks().await
+    }
+
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>> {
         self.sqlite_items_pending_webhook().await
     }

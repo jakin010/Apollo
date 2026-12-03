@@ -14,7 +14,7 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
     let toml = pdq_config(dir.path(), 1);
     let config = config_in(&dir, &toml);
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let hash = || Run::Models(vec!["hash".into()]);
     let result = |task: &Task| task.items[0].results["hash"].clone();
 
@@ -99,7 +99,7 @@ async fn a_result_from_the_url_cache_says_what_fired() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &pdq_config(dir.path(), 1));
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let key = engine.cache_key("hash").unwrap();
 
     // Both the url->content hint and the content's result are cached, so
@@ -167,7 +167,7 @@ async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &gated_pipeline(dir.path(), 1));
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let pipeline = || Run::Pipeline("p".into());
 
     let task = engine
@@ -245,7 +245,7 @@ async fn a_pdq_scan_fires_on_frames_that_matched_and_says_when_none_could_be_has
     );
     let config = config_in(&dir, &toml);
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
     let video = apollo_media::testing::sample_video(dir.path());
     let clip = |name: &str| {
         let path = engine.ensure_upload_dir().unwrap().join(name);

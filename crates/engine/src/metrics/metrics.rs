@@ -51,7 +51,7 @@ impl Metrics {
         Arc::clone(
             self.models
                 .lock()
-                .expect("models lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(name.to_string())
                 .or_insert_with(|| Arc::new(ModelMetrics::new())),
         )
@@ -62,7 +62,7 @@ impl Metrics {
         Arc::clone(
             self.blocklists
                 .lock()
-                .expect("blocklists lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(name.to_string())
                 .or_default(),
         )

@@ -10,7 +10,6 @@ use crate::Engine;
 use crate::blocklist::{ListHandle, TaskHashes};
 use crate::engine::joined;
 use crate::error::EngineError;
-use crate::ext::PdqHashIndexExt;
 
 /// Most hashes one blocklist write from a client adds or removes by hash
 /// (`AddHashes`, `RemoveHashes`, `AddTaskHashes`).
@@ -162,7 +161,7 @@ impl Engine {
             .enumerate()
             .find(|(_, a)| !categories.contains(&a.category))
         {
-            return Err(EngineError::Config(format!(
+            return Err(EngineError::Invalid(format!(
                 "hashes[{i}]: category {} is not one of the categories of the models matching \
                  blocklist '{list}'",
                 a.category
@@ -265,7 +264,7 @@ impl Engine {
                 .chain(removes.iter().map(|r| r.parse().ok().map(|h| (h, None))))
                 .collect();
             if let Some(changes) = changes {
-                handle.publish(copy.with_changes(written.version, changes));
+                handle.apply(copy, written.version, changes).await?;
                 return Ok(false);
             }
         }

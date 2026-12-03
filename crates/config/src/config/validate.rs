@@ -106,6 +106,23 @@ impl Config {
             ));
         }
 
+        if self.app.max_concurrent == 0 {
+            errs.push("app.max_concurrent must be at least 1".into());
+        }
+        let level = self.app.log_level.as_str();
+        if !["trace", "debug", "info", "warn", "error"]
+            .contains(&level.to_ascii_lowercase().as_str())
+        {
+            errs.push(format!(
+                "app.log_level must be trace, debug, info, warn or error (got `{level}`)"
+            ));
+        }
+        if let Some(secret) = self.webhook.as_ref().and_then(|w| w.secret.as_ref())
+            && secret.expose().is_empty()
+        {
+            errs.push("webhook.secret must not be empty; leave it out to send unsigned".into());
+        }
+
         for (key, value) in [
             ("app.max_memory", &self.app.max_memory),
             ("limits.max_download", &self.limits.max_download),
@@ -131,10 +148,8 @@ impl Config {
         }
 
         match self.database.backend {
-            Backend::Postgres if self.database.postgres.is_none() => {
-                errs.push(
-                    "database.backend = 'postgres' but [database.postgres] is missing".into(),
-                );
+            Backend::Postgres => {
+                errs.push("database.backend = 'postgres' is not supported yet".into());
             }
             Backend::Surrealdb if self.database.surrealdb.is_none() => errs
                 .push("database.backend = 'surrealdb' but [database.surrealdb] is missing".into()),

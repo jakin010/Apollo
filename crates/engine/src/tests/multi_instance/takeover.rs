@@ -10,7 +10,7 @@ use crate::testing::{NSFW, WAIT, crashed_claim, wait_within};
 use crate::{Run, Submission};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nobody_takes_over_a_dead_instances_task() {
+async fn a_dead_instances_task_is_taken_over() {
     fleet_test(|fleet| async move {
         let origin = Origin::start();
         let toml = format!("{SHORT_LEASE}{NSFW}");
@@ -52,7 +52,7 @@ async fn nobody_takes_over_a_dead_instances_task() {
     .await;
 }
 
-/// Not ignored: a takeover takes only as much as there is room for.
+/// A takeover takes only as much as there is room for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_takeover_stops_at_the_room_left() {
     fleet_test(|fleet| async move {
@@ -92,7 +92,7 @@ async fn a_takeover_stops_at_the_room_left() {
     .await;
 }
 
-/// Not ignored: the poison guard leaves a task cancelled meanwhile cancelled,
+/// The poison guard leaves a task cancelled meanwhile cancelled,
 /// with its items finished as cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_cancelled_while_failed_as_poison_ends_cancelled() {
@@ -151,7 +151,7 @@ async fn a_task_cancelled_while_failed_as_poison_ends_cancelled() {
     .await;
 }
 
-/// Not ignored: a task cancelled while its runner was dead gets its items
+/// A task cancelled while its runner was dead gets its items
 /// finished, as cancelled, by whoever takes its lapsed lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_task_whose_runner_died_is_finished() {
@@ -280,7 +280,7 @@ async fn a_task_no_instance_can_run_is_failed_once_stale() {
     .await;
 }
 
-/// Not ignored: a runner cut off from the database (its renewals and its
+/// A runner cut off from the database (its renewals and its
 /// hand-back hang) stops before its lease lapses, and writes nothing more; the
 /// instance that takes the task over then runs it, counting one attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -343,7 +343,7 @@ async fn a_runner_whose_lease_was_taken_over_stops() {
     .await;
 }
 
-/// Not ignored: a database outage for every instance, longer than the lease,
+/// A database outage for every instance, longer than the lease,
 /// stops the running task; once the database is back its runner hands it back,
 /// and it runs again with no attempt counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -425,7 +425,7 @@ async fn a_database_outage_for_everyone_hands_runs_back_uncounted() {
     .await;
 }
 
-/// Not ignored: a look for tasks to take over that hangs for less than a lease
+/// A look for tasks to take over that hangs for less than a lease
 /// and then finds a lease lapsed (the database was out of reach for everyone)
 /// looks again half a lease later instead of taking it: by then the lease's
 /// holder has handed it back, and it runs again uncounted.
@@ -496,7 +496,7 @@ async fn a_slow_look_for_lapsed_leases_takes_none() {
     .await;
 }
 
-/// Not ignored: renewals a stopped run sent, applied late (the database
+/// Renewals a stopped run sent, applied late (the database
 /// client queued them), and its hand-back, in whatever order they land, count
 /// no attempt: the task runs again once, as if handed back at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use apollo_config::SqliteConfig;
@@ -11,28 +10,16 @@ use apollo_domain::{
 use super::SqliteStorage;
 use crate::{ClaimMode, Delivery, Fence, PendingWebhook, Storage};
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_cfg() -> SqliteConfig {
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "apollo-storage-test-{}-{}.db",
-        std::process::id(),
-        n
-    ));
-    SqliteConfig {
-        path: p.to_string_lossy().into_owned(),
+/// A database file, removed with the returned directory.
+fn temp_cfg() -> (tempfile::TempDir, SqliteConfig) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SqliteConfig {
+        path: dir.path().join("test.db").to_string_lossy().into_owned(),
         wal: true,
         busy_timeout: 5000,
         max_connections: 1,
-    }
-}
-
-fn cleanup(cfg: &SqliteConfig) {
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{}", cfg.path, suffix));
-    }
+    };
+    (dir, cfg)
 }
 
 fn sample_task() -> Task {
@@ -56,7 +43,7 @@ fn sample_task() -> Task {
 
 #[tokio::test]
 async fn lifecycle_and_resume() {
-    let cfg = temp_cfg();
+    let (_dir, cfg) = temp_cfg();
     let store = SqliteStorage::connect(&cfg).await.unwrap();
     store.migrate().await.unwrap();
     store.migrate().await.unwrap(); // idempotent
@@ -163,13 +150,11 @@ async fn lifecycle_and_resume() {
         1
     );
     assert!(store.get_task("task-1").await.unwrap().is_none());
-
-    cleanup(&cfg);
 }
 
 #[tokio::test]
 async fn new_columns_are_added_to_existing_databases() {
-    let cfg = temp_cfg();
+    let (_dir, cfg) = temp_cfg();
     // A database created before the `owner` column existed.
     {
         let store = SqliteStorage::connect(&cfg).await.unwrap();
@@ -255,12 +240,11 @@ async fn new_columns_are_added_to_existing_databases() {
     store.create_task(&t, None, None).await.unwrap();
     let t = store.get_task("task-1").await.unwrap().unwrap();
     assert_eq!(t.owner.as_deref(), Some("alice"));
-    cleanup(&cfg);
 }
 
 #[tokio::test]
 async fn blocklist_tombstones_lose_their_reference_and_references_are_indexed() {
-    let cfg = temp_cfg();
+    let (_dir, cfg) = temp_cfg();
     let (gone, kept) = ("a".repeat(64), "b".repeat(64));
     // Blocklist tables from before the reference index, with a
     // tombstone that kept its reference.
@@ -327,12 +311,11 @@ async fn blocklist_tombstones_lose_their_reference_and_references_are_indexed() 
         plan.iter().any(|r| r.3.contains("idx_pdq_entry_reference")),
         "{plan:?}"
     );
-    cleanup(&cfg);
 }
 
 #[tokio::test]
 async fn cancel_only_applies_to_active_tasks() {
-    let cfg = temp_cfg();
+    let (_dir, cfg) = temp_cfg();
     let store = SqliteStorage::connect(&cfg).await.unwrap();
     store.migrate().await.unwrap();
     store.create_task(&sample_task(), None, None).await.unwrap();
@@ -364,13 +347,11 @@ async fn cancel_only_applies_to_active_tasks() {
     );
     let t = store.get_task("task-1").await.unwrap().unwrap();
     assert_eq!(t.state, TaskState::Cancelled);
-
-    cleanup(&cfg);
 }
 
 #[tokio::test]
 async fn only_a_claim_never_handed_back_counts_an_attempt() {
-    let cfg = temp_cfg();
+    let (_dir, cfg) = temp_cfg();
     let store = SqliteStorage::connect(&cfg).await.unwrap();
     store.migrate().await.unwrap();
     let lease = |token| crate::Lease {
@@ -414,13 +395,11 @@ async fn only_a_claim_never_handed_back_counts_an_attempt() {
         .await
         .unwrap();
     assert_eq!(claim("fourth").await, None);
-
-    cleanup(&cfg);
 }
 
 #[tokio::test]
 async fn cache_purge_drops_only_stale_entries() {
-    let cfg = temp_cfg();
+    let (_dir, cfg) = temp_cfg();
     let store = SqliteStorage::connect(&cfg).await.unwrap();
     store.migrate().await.unwrap();
     let out = ModelOutput::Classification(Classification::default());
@@ -470,6 +449,4 @@ async fn cache_purge_drops_only_stale_entries() {
             .unwrap()
             .is_none()
     );
-
-    cleanup(&cfg);
 }

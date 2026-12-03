@@ -14,7 +14,9 @@ impl Engine {
     /// The configured models (with their labels, read without loading or
     /// downloading anything) and pipelines.
     pub async fn catalog(&self) -> Result<Catalog, EngineError> {
-        let config = self.config().clone();
+        // One snapshot, for the labels, the config and the workers alike.
+        let live = self.live();
+        let config = live.config.clone();
         let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
         // Reading a taxonomy or a cached config.json is file I/O.
         let labels = tokio::task::spawn_blocking(move || {
@@ -30,8 +32,6 @@ impl Engine {
         .await
         .map_err(|e| EngineError::Join(e.to_string()))?;
 
-        // One snapshot for the config and the revisions its workers have.
-        let live = self.live();
         let config = &live.config;
         let models = labels
             .into_iter()

@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use apollo_domain::{ItemState, ModelResult, ModelState, SystemTimeExt, TaskError};
 
 use super::SurrealStorage;
-use super::conflict::retry_contended;
+use super::conflict::retry_conflicts;
 use crate::error::Result;
 use crate::ext::{SurrealQueryExt, TaskErrorExt};
 use crate::{Delivery, Fence};
@@ -208,7 +208,7 @@ impl SurrealStorage {
         let error = result.error.as_ref().map(TaskError::to_json).transpose()?;
         // A task's models write its row at the same time; SurrealDB's own
         // re-runs can run out.
-        let written = retry_contended(|| async {
+        let written = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(UPSERT_RESULT)

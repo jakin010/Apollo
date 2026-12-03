@@ -3,11 +3,12 @@ use std::time::SystemTime;
 use apollo_domain::{Classification, Sample, SystemTimeExt};
 
 use super::SurrealStorage;
-use super::conflict::retry_contended;
+use super::conflict::retry_conflicts;
 use super::dto::{FrameRow, SampleInsert, StepsRow};
 use super::item::held;
 use crate::Fence;
 use crate::error::Result;
+use crate::ext::StoredIntExt;
 
 /// Append a batch of samples (`$frames`) while the fence holds; returns
 /// whether it did. Not a change to the task, so it only writes the task row's
@@ -62,7 +63,7 @@ impl SurrealStorage {
         // One round trip and one transaction for the whole batch.
         // A task's models write its row at the same time; SurrealDB's own
         // re-runs can run out.
-        let written = retry_contended(|| async {
+        let written = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(APPEND_SAMPLES)
@@ -99,7 +100,9 @@ impl SurrealStorage {
         for r in rows {
             let classification: Classification = serde_json::from_str(&r.class_json)?;
             samples.push(Sample::frame(
-                r.frame_index as u32, r.timestamp, classification,
+                r.frame_index.stored()?,
+                r.timestamp,
+                classification,
             ));
         }
         Ok(samples)

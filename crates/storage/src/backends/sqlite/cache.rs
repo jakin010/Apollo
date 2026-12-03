@@ -24,7 +24,7 @@ impl SqliteStorage {
         .await?;
         match row {
             Some(r) => {
-                let json: String = r.get("output_json");
+                let json: String = r.try_get("output_json")?;
                 Ok(Some(serde_json::from_str(&json)?))
             }
             None => Ok(None),
@@ -69,7 +69,7 @@ impl SqliteStorage {
         .bind(fresh_after)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| r.get::<String, _>("content_hash")))
+        Ok(row.map(|r| r.try_get("content_hash")).transpose()?)
     }
 
     pub(super) async fn sqlite_url_cache_store(

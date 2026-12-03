@@ -26,7 +26,9 @@ impl Reloader {
     /// Load, validate and apply the config. On any error the running config
     /// stays as it was.
     pub(super) async fn reload(&self) -> anyhow::Result<ReloadOutcome> {
-        let config = self.source.load()?;
+        // Reads files, hash lists among them.
+        let source = self.source.clone();
+        let config = tokio::task::spawn_blocking(move || source.load()).await??;
         // A list that can't match the running listener keeps the running config.
         let metrics_allow = config.metrics.allowed()?;
         let warnings = match (&self.metrics, &metrics_allow) {

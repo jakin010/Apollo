@@ -385,7 +385,7 @@ impl Engine {
         if fails && !self.taking(scope) {
             // Failing it takes a few writes: once draining, it is handed
             // back instead, for the next taker to fail (no attempt counted).
-            self.unrelease_later(&run.ctl);
+            self.hand_back_later(&run.ctl);
             return Taken::Full;
         }
         let runner = self.running(&run);

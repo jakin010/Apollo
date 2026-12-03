@@ -11,3 +11,14 @@ pub enum Modality {
     Text,
     Audio,
 }
+
+impl Modality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Modality::Image => "image",
+            Modality::Video => "video",
+            Modality::Text => "text",
+            Modality::Audio => "audio",
+        }
+    }
+}

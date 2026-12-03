@@ -13,6 +13,7 @@ apollo-domain  = { path = "../domain" }
 apollo-engine  = { path = "../engine" }
 apollo-inference = { path = "../inference" }
 apollo-media   = { path = "../media" }
+apollo-proto   = { path = "../proto" }
 apollo-server  = { path = "../server" }
 apollo-storage = { path = "../storage" }
 clap = { version = "4", features = ["derive"] }

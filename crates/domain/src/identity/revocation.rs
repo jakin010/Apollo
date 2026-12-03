@@ -31,7 +31,8 @@ impl Revocation {
         line.split_once(char::is_whitespace)
             .and_then(|(kind, value)| Self::from_parts(kind, value.trim()))
             .map(Some)
-            .ok_or_else(|| format!("unrecognized revocation entry {line:?}"))
+            // Not the line itself: a token pasted by mistake must not be logged.
+            .ok_or_else(|| "expected `id <token id>` or `subject <name>`".to_string())
     }
 
     /// What it revokes by: `"id"` or `"subject"`.

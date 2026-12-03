@@ -10,7 +10,7 @@ use super::{Call, Origin, Reply, fleet_test};
 use crate::Submission;
 use crate::testing::NSFW;
 
-/// Not ignored: checks the harness itself, so it runs wherever a SurrealDB
+/// Checks the harness itself, so it runs wherever a SurrealDB
 /// server is configured (CI included).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instances_share_only_the_database() {

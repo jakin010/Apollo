@@ -5,6 +5,7 @@ use sqlx::Row;
 use super::SqliteStorage;
 use super::clock::now_ms;
 use crate::error::Result;
+use crate::ext::StoredIntExt;
 use crate::{ClaimMode, PendingWebhook};
 
 /// The finished-webhook columns a finishing write sets. Binds: delivered,
@@ -44,10 +45,20 @@ impl SqliteStorage {
             let idx: i64 = r.try_get("idx")?;
             out.push(PendingWebhook {
                 task_id,
-                item_index: idx as usize,
+                item_index: idx.stored()?,
             });
         }
         Ok(out)
+    }
+
+    pub(super) async fn sqlite_count_pending_webhooks(&self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM items
+             WHERE webhook_delivered = 0 AND state IN ('completed', 'failed', 'cancelled')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.cast_unsigned())
     }
 
     pub(super) async fn sqlite_claim_pending_webhooks(
@@ -77,7 +88,7 @@ impl SqliteStorage {
             let idx: i64 = r.try_get("idx")?;
             out.push(PendingWebhook {
                 task_id,
-                item_index: idx as usize,
+                item_index: idx.stored()?,
             });
         }
         Ok(out)

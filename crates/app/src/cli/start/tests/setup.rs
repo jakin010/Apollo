@@ -74,7 +74,8 @@ pub(super) async fn reloader_in(
         None,
         "n".into(),
         Lifecycle::new(),
-    );
+    )
+    .unwrap();
     assert_in(&engine, dir);
     let (published, rules) = watch::channel(Published {
         generation: engine.config_generation().0,

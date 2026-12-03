@@ -33,7 +33,10 @@ impl Histogram {
     }
 
     pub(crate) fn observe(&self, value: f64) {
-        let mut s = self.state.lock().expect("histogram lock poisoned");
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(i) = self.bounds.iter().position(|&b| value <= b) {
             s.counts[i] += 1;
         }
@@ -46,6 +49,9 @@ impl Histogram {
     }
 
     pub(super) fn snapshot(&self) -> HistogramState {
-        self.state.lock().expect("histogram lock poisoned").clone()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }

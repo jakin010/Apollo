@@ -127,6 +127,7 @@ dependencies = [
  "apollo-engine",
  "apollo-inference",
  "apollo-media",
+ "apollo-proto",
  "apollo-server",
  "apollo-storage",
  "async-trait",
@@ -242,6 +243,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -299,6 +301,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

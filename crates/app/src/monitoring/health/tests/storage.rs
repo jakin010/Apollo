@@ -89,7 +89,8 @@ async fn a_database_out_for_every_instance_keeps_readyz_and_fails_strict_everywh
             None,
             "n".into(),
             lc.clone(),
-        );
+        )
+        .unwrap();
         // `recover` sweeps the upload directory.
         assert_in(&engine, &dir);
         engine.recover().await.unwrap();

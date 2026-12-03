@@ -5,6 +5,7 @@
 //! - [`Config::validate`] — invariants (reference integrity, sampling params, ...)
 //! - [`ConfigDocument`] — format-preserving `get` / `set` / `remove` + default creation
 //! - [`Duration`] — a length of time as a person writes it (`30d`)
+//! - [`Secret`] — a password or key that `Debug` hides
 //! - [`Allowlist`] — the peers a monitoring listener admits
 //! - [`ConfigError`] — what can go wrong
 //!
@@ -15,7 +16,7 @@
 //! - `model`    — `[models.<label>]`, triggers and taxonomy files
 //! - `pipeline` — `[pipelines.<name>]` and their steps
 //! - `strategy` — `[strategies.<name>]` and their sampling steps
-//! - `values`   — allow lists, lengths of time and sizes
+//! - `values`   — allow lists, lengths of time, sizes and secrets
 
 mod config;
 mod error;
@@ -35,4 +36,4 @@ pub use sections::{
     TlsConfig, WebhookConfig,
 };
 pub use strategy::{SamplingKind, SamplingStep, StrategyConfig};
-pub use values::{Allowlist, Duration, DurationError};
+pub use values::{Allowlist, Duration, DurationError, Secret};

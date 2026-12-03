@@ -121,7 +121,8 @@ pub(crate) async fn engine_in(
         None,
         "n".into(),
         lc.clone(),
-    );
+    )
+    .unwrap();
     assert_in(&engine, dir);
     (engine, gate)
 }

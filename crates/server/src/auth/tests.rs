@@ -45,6 +45,11 @@ fn call(auth: &mut AuthInterceptor, token: &str) -> Result<Option<Caller>, Statu
         .map(|r| r.extensions().get::<Caller>().cloned())
 }
 
+/// Whether `token` is refused as revoked.
+fn revoked(auth: &mut AuthInterceptor, token: &str) -> bool {
+    call(auth, token).is_err_and(|e| e.message() == "token has been revoked")
+}
+
 fn interceptor(keys: &Keys, file: Option<PathBuf>) -> AuthInterceptor {
     with_source(keys, file, None)
 }
@@ -93,8 +98,8 @@ async fn db_and_file_revocations_merge() {
     let source = FakeSource::new(Ok(vec![Revocation::Subject("bob".into())]));
     let mut auth = with_source(&k, Some(file), Some(source));
     auth.poll_once(LIMIT).await;
-    assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-1"))).is_err());
-    assert!(call(&mut auth, &token(&k, Some("bob"), Some("id-9"))).is_err());
+    assert!(revoked(&mut auth, &token(&k, Some("alice"), Some("id-1"))));
+    assert!(revoked(&mut auth, &token(&k, Some("bob"), Some("id-9"))));
     assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-2"))).is_ok());
 }
 
@@ -105,10 +110,10 @@ async fn db_read_failure_keeps_previous_list() {
     let mut auth = with_source(&k, None, Some(source.clone()));
     auth.load_shared_revocations().await.unwrap();
     let t1 = token(&k, Some("alice"), Some("id-1"));
-    assert!(call(&mut auth, &t1).is_err());
+    assert!(revoked(&mut auth, &t1));
     source.set(Err("connection reset".into()));
     assert!(!auth.poll_once(LIMIT).await);
-    assert!(call(&mut auth, &t1).is_err(), "still revoked");
+    assert!(revoked(&mut auth, &t1), "still revoked");
     source.set(Ok(vec![]));
     assert!(auth.poll_once(LIMIT).await);
     assert!(call(&mut auth, &t1).is_ok(), "un-revoked in the database");
@@ -124,13 +129,10 @@ async fn deleting_the_file_keeps_db_revocations() {
     let mut auth = with_source(&k, Some(file.clone()), Some(source));
     auth.poll_once(LIMIT).await;
     let bob = token(&k, Some("bob"), None);
-    assert!(call(&mut auth, &bob).is_err());
+    assert!(revoked(&mut auth, &bob));
     std::fs::remove_file(&file).unwrap();
     auth.poll_once(LIMIT).await;
-    assert!(
-        call(&mut auth, &bob).is_err(),
-        "still revoked in the database"
-    );
+    assert!(revoked(&mut auth, &bob), "still revoked in the database");
 }
 
 #[tokio::test]
@@ -226,7 +228,7 @@ fn revocation_by_id_and_subject_applies_on_reload() {
         .set_modified(later)
         .unwrap();
     assert!(auth.verifier.as_ref().unwrap().reload());
-    assert!(call(&mut auth, &bob).is_err());
+    assert!(revoked(&mut auth, &bob));
     assert!(call(&mut auth, &t2).is_ok());
 
     // Deleting the file clears the list.
@@ -276,8 +278,8 @@ fn a_readable_revocation_file_is_in_force_at_startup() {
     std::fs::write(&file, "id id-1\nnot a revocation\nsubject bob\n").unwrap();
     let k = keys();
     let mut auth = AuthInterceptor::new(settings(&k, Some(file))).unwrap();
-    assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-1"))).is_err());
-    assert!(call(&mut auth, &token(&k, Some("bob"), None)).is_err());
+    assert!(revoked(&mut auth, &token(&k, Some("alice"), Some("id-1"))));
+    assert!(revoked(&mut auth, &token(&k, Some("bob"), None)));
     assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-2"))).is_ok());
 }
 
@@ -331,7 +333,7 @@ fn a_revocation_file_that_becomes_unreadable_later_keeps_the_previous_list() {
     let k = keys();
     let mut auth = AuthInterceptor::new(settings(&k, Some(file.clone()))).unwrap();
     let t1 = token(&k, Some("alice"), Some("id-1"));
-    assert!(call(&mut auth, &t1).is_err());
+    assert!(revoked(&mut auth, &t1));
     std::fs::write(&file, b"\xff\n").unwrap();
     let later = SystemTime::now() + Duration::from_secs(5);
     std::fs::File::options()
@@ -341,7 +343,7 @@ fn a_revocation_file_that_becomes_unreadable_later_keeps_the_previous_list() {
         .set_modified(later)
         .unwrap();
     assert!(!auth.verifier.as_ref().unwrap().reload());
-    assert!(call(&mut auth, &t1).is_err(), "still revoked");
+    assert!(revoked(&mut auth, &t1), "still revoked");
 }
 
 #[test]

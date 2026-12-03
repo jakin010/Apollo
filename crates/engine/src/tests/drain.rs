@@ -29,7 +29,8 @@ async fn a_drain_during_startup_never_serves() {
         None,
         "n".into(),
         lifecycle.clone(),
-    );
+    )
+    .unwrap();
     assert!(!engine.lifecycle().ready());
 
     // The stop comes while it recovers: it takes nothing over, and the
@@ -88,7 +89,7 @@ async fn a_draining_engine_starts_no_takeover_pass() {
     assert_eq!(stored.state, TaskState::Queued);
     // One that isn't draining takes it.
     let (store, _gate) = crate::testing::Stalled::new_shared(sqlite.clone());
-    let other = Engine::new(engine.config(), Arc::new(store), None);
+    let other = Engine::new(engine.config(), Arc::new(store), None).unwrap();
     assert_eq!(other.take_over(lease::Scope::All, None).await.unwrap(), 1);
 }
 
@@ -171,7 +172,7 @@ async fn tasks_submitted_while_draining_still_run() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir, &pdq_config(dir.path(), 1));
         let storage = apollo_storage::open(&config.database).await.unwrap();
-        let engine = Engine::new(Arc::new(config), storage.clone(), None);
+        let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
         if by_hand {
             assert!(engine.lifecycle().set_drained(true));
         } else {

@@ -170,10 +170,10 @@ impl Engine {
                 Ok(false) => match self.renew_one(&run.ctl).await {
                     Renewal::Held(TaskState::Cancelled) => cancel.store(true, Ordering::SeqCst),
                     renewal => {
-                        tracing::info!(task = %task_id, "task already finished, or not this instance's; not running it");
+                        tracing::info!(task = %task_id, ?renewal, "task already finished, not this instance's, or its claim could not be checked; not running it");
                         // Perhaps still ours: hand it back (fenced by token).
                         if renewal != Renewal::Lost {
-                            self.unrelease_later(&run.ctl);
+                            self.hand_back_later(&run.ctl);
                         }
                         // Dropping `reservations` gives every item's back.
                         return;
@@ -182,7 +182,7 @@ impl Engine {
                 Err(e) => {
                     tracing::error!(task = %task_id, error = %e, "failed to mark task processing");
                     // Still ours: hand it back once the database answers.
-                    self.unrelease_later(&run.ctl);
+                    self.hand_back_later(&run.ctl);
                     return;
                 }
             }

@@ -475,6 +475,14 @@ impl Storage for Stalled {
         self.call("blocklist_get", self.inner.blocklist_get(list, hash))
             .await
     }
+    async fn count_pending_webhooks(&self) -> Result<u64, StorageError> {
+        self.call(
+            "count_pending_webhooks",
+            self.inner.count_pending_webhooks(),
+        )
+        .await
+    }
+
     async fn items_pending_webhook(
         &self,
     ) -> Result<Vec<apollo_storage::PendingWebhook>, StorageError> {

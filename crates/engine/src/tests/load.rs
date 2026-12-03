@@ -23,7 +23,7 @@ async fn a_failed_preload_counts_as_attempted() {
     // Gone once the config is checked: that model's load fails.
     std::fs::remove_file(&list).unwrap();
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage, None);
+    let engine = Engine::new(Arc::new(config), storage, None).unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), engine.preloads_attempted())
         .await
@@ -44,7 +44,7 @@ async fn resumed_items_past_the_limit_count_as_full_load() {
         &format!("[app]\nmax_pending = 2\n{NSFW}max_pending = 4\n"),
     );
     let sqlite = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), sqlite, None);
+    let engine = Engine::new(Arc::new(config), sqlite, None).unwrap();
     let lc = engine.lifecycle();
     // The first sample is there at once: idle, on SQLite.
     let load = lc.load();
@@ -168,7 +168,7 @@ async fn the_sampler_reads_memory_only_with_a_cap() {
         let mut config = config_in(&dir, NSFW);
         config.app.max_memory = max_memory.into();
         let storage = apollo_storage::open(&config.database).await.unwrap();
-        let engine = Engine::new(Arc::new(config), storage, None);
+        let engine = Engine::new(Arc::new(config), storage, None).unwrap();
         let probed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let probe = {
             let probed = Arc::clone(&probed);

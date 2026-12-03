@@ -196,10 +196,10 @@ async fn a_start_sends_a_crashed_instances_event_without_a_redelivery_loop() {
     .await;
 }
 
-/// Not ignored: an instance starting while another delivers a finished
+/// An instance starting while another delivers a finished
 /// webhook leaves it alone (the delivery claim is the other's).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_starting_instance_resends_a_webhook_being_delivered() {
+async fn a_starting_instance_leaves_a_webhook_being_delivered() {
     fleet_test(|fleet| async move {
         let a = fleet.start("a", NSFW).await;
         let b = fleet.start("b", NSFW).await;
@@ -229,10 +229,10 @@ async fn a_starting_instance_resends_a_webhook_being_delivered() {
     .await;
 }
 
-/// Not ignored: another instance's redelivery leaves a finished webhook
+/// Another instance's redelivery leaves a finished webhook
 /// alone while its deliverer renews the claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_running_instance_resends_a_webhook_being_delivered() {
+async fn a_running_instance_leaves_a_webhook_being_delivered() {
     fleet_test(|fleet| async move {
         let a = fleet.start("a", NSFW).await;
         // B redelivers pending webhooks every second.

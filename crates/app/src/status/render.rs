@@ -114,7 +114,7 @@ impl StatusReport {
                 Some(n) => line(format!(
                     "webhook    {} — {} pending deliveries",
                     w.url,
-                    thousands(n as u64)
+                    thousands(n)
                 )),
                 None => line(format!("webhook    {} — {UNAVAILABLE}", w.url)),
             }

@@ -35,6 +35,9 @@ const URL_CACHE_STORE: &str = concat!(
     } ELSE { false }"
 );
 
+/// Entries removed per purge statement.
+const PURGE_BATCH: usize = 1000;
+
 impl SurrealStorage {
     pub(super) async fn surreal_cache_lookup(
         &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
@@ -42,7 +45,7 @@ impl SurrealStorage {
         let mut resp = self
             .db
             .query(
-                "SELECT VALUE output_json FROM type::record('cache', [$ch, $model, $rev])
+                "SELECT VALUE output_json FROM ONLY type::record('cache', [$ch, $model, $rev])
                  WHERE created_at >= $fresh",
             )
             .bind(("ch", content_hash.to_string()))
@@ -50,11 +53,8 @@ impl SurrealStorage {
             .bind(("rev", revision.to_string()))
             .bind(("fresh", fresh_after))
             .await?;
-        let rows: Vec<String> = resp.take(0)?;
-        match rows.into_iter().next() {
-            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
-            None => Ok(None),
-        }
+        let json: Option<String> = resp.take(0)?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 
     pub(super) async fn surreal_cache_store(
@@ -83,7 +83,7 @@ impl SurrealStorage {
         let mut resp = self
             .db
             .query(
-                "SELECT VALUE content_hash FROM type::record('url_cache', [$uh, $model, $rev])
+                "SELECT VALUE content_hash FROM ONLY type::record('url_cache', [$uh, $model, $rev])
                  WHERE created_at >= $fresh",
             )
             .bind(("uh", url_hash.to_string()))
@@ -91,8 +91,7 @@ impl SurrealStorage {
             .bind(("rev", revision.to_string()))
             .bind(("fresh", fresh_after))
             .await?;
-        let rows: Vec<String> = resp.take(0)?;
-        Ok(rows.into_iter().next())
+        Ok(resp.take(0)?)
     }
 
     pub(super) async fn surreal_url_cache_store(
@@ -115,29 +114,28 @@ impl SurrealStorage {
     }
 
     pub(super) async fn surreal_purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
-        // Count first, then delete the same predicate (mirrors
-        // purge_finished_before); an entry written in between is simply fresh.
-        let mut resp = self
-            .db
-            .query(
-                "SELECT VALUE created_at FROM cache WHERE created_at < $cutoff;
-                 SELECT VALUE created_at FROM url_cache WHERE created_at < $cutoff;",
-            )
-            .bind(("cutoff", cutoff_unix_secs))
-            .await?;
-        let content: Vec<i64> = resp.take(0)?;
-        let urls: Vec<i64> = resp.take(1)?;
-        if content.is_empty() && urls.is_empty() {
-            return Ok(0);
+        let mut purged = 0;
+        for table in ["cache", "url_cache"] {
+            // In batches: one statement for a large cache would be one huge
+            // transaction.
+            let sql = format!(
+                "DELETE (SELECT VALUE id FROM {table} WHERE created_at < $cutoff LIMIT $limit)
+                 RETURN VALUE $before.created_at"
+            );
+            loop {
+                let mut resp = self
+                    .db
+                    .query(sql.as_str())
+                    .bind(("cutoff", cutoff_unix_secs))
+                    .bind(("limit", PURGE_BATCH as i64))
+                    .await?;
+                let removed: Vec<i64> = resp.take(0)?;
+                purged += removed.len() as u64;
+                if removed.len() < PURGE_BATCH {
+                    break;
+                }
+            }
         }
-        self.db
-            .query(
-                "DELETE cache WHERE created_at < $cutoff;
-                 DELETE url_cache WHERE created_at < $cutoff;",
-            )
-            .bind(("cutoff", cutoff_unix_secs))
-            .await?
-            .check()?;
-        Ok((content.len() + urls.len()) as u64)
+        Ok(purged)
     }
 }

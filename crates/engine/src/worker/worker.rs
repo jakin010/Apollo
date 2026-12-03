@@ -67,6 +67,9 @@ impl Worker {
                 Ok(Job::Load { reply }) => {
                     let _ = reply.send(self.ensure_loaded());
                 }
+                // Its caller gave up (timed out or cancelled): a forward pass
+                // would only hold up its retry.
+                Ok(Job::Run { reply, .. }) if reply.is_closed() => {}
                 Ok(Job::Run { input, reply }) => match self.ensure_loaded() {
                     Ok(_) => self.run_batch(input, reply, rx),
                     Err(e) => {
@@ -154,6 +157,7 @@ impl Worker {
         jobs.push((first, first_reply));
         while jobs.len() < batch {
             match rx.try_recv() {
+                Ok(Job::Run { reply, .. }) if reply.is_closed() => {}
                 Ok(Job::Run { input, reply }) => jobs.push((input, reply)),
                 Ok(Job::Load { reply }) => {
                     let _ = reply.send(self.ensure_loaded());
@@ -162,6 +166,11 @@ impl Worker {
             }
         }
 
+        // Loading the model may have outlasted the first caller.
+        jobs.retain(|(_, reply)| !reply.is_closed());
+        if jobs.is_empty() {
+            return;
+        }
         let Some(model) = self.model.as_ref() else {
             for (_, reply) in jobs {
                 let _ = reply.send(Err(EngineError::ModelUnavailable(

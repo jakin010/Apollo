@@ -14,4 +14,5 @@ mod redeliver;
 mod webhook_sink;
 
 pub(crate) use delivering::Delivering;
+pub(super) use redeliver::MAX_DELIVERING;
 pub use webhook_sink::{WebhookError, WebhookSink};

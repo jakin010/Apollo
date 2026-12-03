@@ -8,6 +8,9 @@ use pasetors::claims::Claims;
 use crate::auth::SecretKey;
 use crate::ext::{ConfigExt, DatabaseConfigExt};
 
+/// The longest `--expires`.
+const MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(36_500 * 24 * 60 * 60);
+
 #[derive(Args)]
 pub(in crate::cli) struct TokenArgs {
     /// Subject — a label identifying who/what the token is for (stored as `sub`).
@@ -61,9 +64,13 @@ impl TokenArgs {
             .map_err(|e| anyhow!("setting token id: {e}"))?;
         match &self.expires {
             Some(spec) => {
-                let d = spec.parse::<Duration>()?;
+                let lifetime: std::time::Duration = spec.parse::<Duration>()?.into();
+                // Past the year 9999 the token library panics.
+                if lifetime > MAX_LIFETIME {
+                    return Err(anyhow!("--expires can be at most 36500d (100 years)"));
+                }
                 claims
-                    .set_expires_in(&d.into())
+                    .set_expires_in(&lifetime)
                     .map_err(|e| anyhow!("setting expiry: {e}"))?;
             }
             None => claims.non_expiring(),

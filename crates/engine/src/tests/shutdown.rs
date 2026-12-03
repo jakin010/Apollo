@@ -192,7 +192,8 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
             None,
             "n".into(),
             lc.clone(),
-        );
+        )
+        .unwrap();
         // Its item waits for the only slot, so the task is unfinished at the
         // hand-back.
         let _slot = engine.inner.gate.clone().acquire(0).await;

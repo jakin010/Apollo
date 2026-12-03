@@ -1,5 +1,3 @@
-use std::cmp::Ordering;
-
 use apollo_config::{SamplingKind, SamplingStep};
 
 use super::DEDUPE_TOLERANCE;
@@ -86,7 +84,7 @@ impl Planner {
             .filter(|(t, _)| t.is_finite())
             .map(|(t, score)| (t.clamp(0.0, self.max_seek), score))
             .collect();
-        samples.sort_by(|a, b| cmp_f64(&a.0, &b.0));
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
         // What this step would add: not near an earlier step's frame or another
         // of its own (time order, so only the previous one can be near).
         let mut fresh: Vec<(f64, Option<f32>)> = Vec::new();
@@ -150,11 +148,7 @@ impl Planner {
                 .filter(|(_, score)| (min_score..threshold).contains(score))
                 .map(|(frame, score)| (frame.timestamp, *score))
                 .collect();
-            anchors.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(Ordering::Equal)
-                    .then(cmp_f64(&a.0, &b.0))
-            });
+            anchors.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)));
             for (anchor, _) in anchors {
                 for k in 1..=reach {
                     for sign in [-1.0, 1.0] {
@@ -188,11 +182,8 @@ pub(super) fn within_budget(
     if fresh.iter().all(|(_, score)| score.is_some()) {
         let mut idx: Vec<usize> = (0..fresh.len()).collect();
         idx.sort_by(|&a, &b| {
-            fresh[b]
-                .1
-                .partial_cmp(&fresh[a].1)
-                .unwrap_or(Ordering::Equal)
-                .then(a.cmp(&b))
+            let score = |i: usize| fresh[i].1.unwrap_or_default();
+            score(b).total_cmp(&score(a)).then(a.cmp(&b))
         });
         idx.truncate(budget);
         idx.sort_unstable();
@@ -203,8 +194,4 @@ pub(super) fn within_budget(
             .map(|i| fresh[((i as f64 + 0.5) * n / budget as f64) as usize])
             .collect()
     }
-}
-
-fn cmp_f64(a: &f64, b: &f64) -> Ordering {
-    a.partial_cmp(b).unwrap_or(Ordering::Equal)
 }

@@ -8,7 +8,7 @@ use crate::Submission;
 use crate::testing::NSFW;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_request_id_through_two_instances_makes_two_tasks() {
+async fn one_request_id_through_two_instances_makes_one_task() {
     fleet_test(|fleet| async move {
         let a = fleet.start("a", NSFW).await;
         let b = fleet.start("b", NSFW).await;
@@ -72,7 +72,7 @@ async fn one_request_id_through_two_instances_makes_two_tasks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wait_on_another_instance_misses_the_finish() {
+async fn a_wait_on_another_instance_sees_the_finish() {
     fleet_test(|fleet| async move {
         let origin = Origin::start();
         let a = fleet.start("a", NSFW).await;

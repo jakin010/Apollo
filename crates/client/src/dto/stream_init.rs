@@ -21,7 +21,7 @@ pub struct StreamInit {
     pub kind: MediaKind,
     /// Models to run concurrently. Set this or `pipeline`.
     pub models: Vec<String>,
-    /// A named pipeline to run instead of `models`.
+    /// A named pipeline to run instead of `models`, which are then ignored.
     pub pipeline: Option<String>,
     /// Echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,

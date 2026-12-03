@@ -31,7 +31,7 @@ fn pdq_db_model_unpolled(list: &str) -> String {
     pdq_db_model(list).replace("poll_secs = 1", "poll_secs = 3600")
 }
 
-/// Not ignored: what the lists are for.
+/// What the lists are for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_on_one_instance_reaches_the_others_within_a_poll() {
     fleet_test(|fleet| async move {

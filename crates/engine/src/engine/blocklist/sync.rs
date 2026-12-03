@@ -10,7 +10,7 @@ use apollo_storage::{Storage, StorageError};
 use crate::Engine;
 use crate::blocklist::ListHandle;
 use crate::error::EngineError;
-use crate::ext::{ConfigExt, PdqHashIndexExt};
+use crate::ext::ConfigExt;
 
 /// Entries read per page while syncing a list.
 pub(super) const SYNC_PAGE: usize = 5_000;
@@ -165,7 +165,7 @@ impl Engine {
             }
         }
         self.note_unknown(name, unknown);
-        handle.publish(copy.with_changes(top, changes));
+        handle.apply(copy, top, changes).await?;
         Ok(())
     }
 

@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_storage::{Storage, StorageError};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 use super::lease::{RunCtl, Takeover};
+use super::webhook::MAX_DELIVERING;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::limits::PriorityGate;
@@ -79,6 +80,8 @@ pub(crate) struct Inner {
     /// The finished webhooks this process is delivering, by (task, item):
     /// each one's lost flag, set once its delivery claim is found taken.
     pub(crate) deliveries: Mutex<HashMap<(String, usize), Arc<AtomicBool>>>,
+    /// Limits how many pending webhooks are redelivered at once.
+    pub(crate) redeliveries: Arc<Semaphore>,
     /// How long a claim lasts unless renewed (`[database].lease_secs`).
     pub(crate) lease_ttl: Duration,
     /// Since when the database has answered without a break (for taking over
@@ -119,14 +122,15 @@ pub(crate) type LoadHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub(super) type RequestLocks = HashMap<(Option<String>, String), Weak<tokio::sync::Mutex<()>>>;
 impl Engine {
     /// Build the engine: select the compute device, spawn one worker per enabled
-    /// model, and start the maintenance timer.
+    /// model, and start the maintenance timer. Fails when the OS refuses a
+    /// worker its thread.
     ///
     /// Must be called within a Tokio runtime (it spawns background tasks). Loading
     /// of model weights is lazy — workers load on first use, not here. Its node
     /// id is new each time (see [`Engine::with_node`]).
     pub fn new(
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
-    ) -> Engine {
+    ) -> Result<Engine, EngineError> {
         Self::with_node(config, storage, webhook, uuid::Uuid::new_v4().to_string())
     }
 
@@ -136,7 +140,7 @@ impl Engine {
     pub fn with_node(
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String,
-    ) -> Engine {
+    ) -> Result<Engine, EngineError> {
         let lifecycle = Lifecycle::new();
         lifecycle.serving();
         Self::with_lifecycle(config, storage, webhook, node, lifecycle)
@@ -148,7 +152,7 @@ impl Engine {
     pub fn with_lifecycle(
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String, lifecycle: Lifecycle,
-    ) -> Engine {
+    ) -> Result<Engine, EngineError> {
         Self::build(config, storage, webhook, node, lifecycle, None)
     }
 
@@ -156,7 +160,7 @@ impl Engine {
     pub(crate) fn build(
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String, lifecycle: Lifecycle, load_hook: Option<LoadHook>,
-    ) -> Engine {
+    ) -> Result<Engine, EngineError> {
         let (_probe, kind) = apollo_inference::select_device(config.app.device);
         tracing::info!(device = %kind, "selected compute device");
 
@@ -172,7 +176,7 @@ impl Engine {
             preloaded: &preloaded,
             load_hook: load_hook.as_ref(),
         };
-        let (registry, _) = Registry::build(&config, &env, None);
+        let (registry, _) = Registry::build(&config, &env, None)?;
         let lease_ttl = Duration::from_secs(config.database.lease_secs.max(1).into());
         let shared = storage.shared();
         let gate = Arc::new(PriorityGate::new(config.app.max_concurrent.max(1) as usize));
@@ -208,6 +212,7 @@ impl Engine {
                 process,
                 holder,
                 deliveries: Mutex::new(HashMap::new()),
+                redeliveries: Arc::new(Semaphore::new(MAX_DELIVERING)),
                 lease_ttl,
                 connected_since: Mutex::new(Some(Instant::now())),
                 last_ok: AtomicU64::new(0),
@@ -230,14 +235,20 @@ impl Engine {
             engine.spawn_renewal();
             engine.spawn_deadlines();
         }
-        engine
+        Ok(engine)
     }
 
     /// The live snapshot: the pinned one, or the current one.
     pub(crate) fn live(&self) -> Arc<Live> {
         match &self.pinned {
             Some(live) => Arc::clone(live),
-            None => Arc::clone(&self.inner.live.read().expect("live lock poisoned")),
+            None => Arc::clone(
+                &self
+                    .inner
+                    .live
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
         }
     }
 
@@ -258,7 +269,7 @@ impl Engine {
             self.inner
                 .live
                 .read()
-                .expect("live lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .registry
                 .preloads_attempted()
         })

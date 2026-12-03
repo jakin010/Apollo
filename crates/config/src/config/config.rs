@@ -61,12 +61,12 @@ impl FromStr for Config {
 
     fn from_str(text: &str) -> Result<Self, ConfigError> {
         toml::from_str::<Self>(text).map_err(|e| {
-            let mut msg = e.to_string();
+            let mut msg = ConfigError::at(e.message(), text, e.span());
             // A model's `early_exit` was renamed; say what it is now. (A
             // strategy's `early_exit = true` is a field, so never unknown.)
             if msg.contains("unknown field `early_exit`") {
                 msg.push_str(
-                    "a model's `early_exit` is now `trigger`: write `[models.<name>.trigger]` \
+                    "\na model's `early_exit` is now `trigger`: write `[models.<name>.trigger]` \
                      (or `trigger = { labels = [...], threshold = ... }`); a strategy's \
                      `early_exit = true` is unchanged\n",
                 );

@@ -130,7 +130,13 @@ impl PaddleOcrVl {
             let region = DecodedImage {
                 width: image.width,
                 height: rows as u32,
-                data: image.data[top * row..(top + rows) * row].to_vec(),
+                data: image
+                    .data
+                    .get(top * row..(top + rows) * row)
+                    .ok_or_else(|| {
+                        InferenceError::Preprocess("image buffer has the wrong size".into())
+                    })?
+                    .to_vec(),
             };
             // Half the image, so half its pixels: the same scale.
             let read =

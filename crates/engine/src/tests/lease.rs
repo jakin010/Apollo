@@ -154,7 +154,7 @@ async fn deadlines_come_five_sixths_into_the_lease() {
         let mut config = config_in(&dir, "");
         config.database.lease_secs = lease_secs;
         let storage = apollo_storage::open(&config.database).await.unwrap();
-        let engine = Engine::new(Arc::new(config), storage, None);
+        let engine = Engine::new(Arc::new(config), storage, None).unwrap();
         let ttl = Duration::from_secs(lease_secs.into());
         assert_eq!(engine.unconfirmed_limit(), limit);
         // No run: a renewal period.

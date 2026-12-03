@@ -38,7 +38,7 @@ impl StillImage {
         let cell = Arc::clone(
             self.resized
                 .lock()
-                .expect("resized lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(size)
                 .or_default(),
         );

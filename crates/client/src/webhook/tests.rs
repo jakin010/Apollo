@@ -1,14 +1,12 @@
-use std::net::{SocketAddr, TcpListener};
-use std::time::Duration;
-
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 use tonic::metadata::MetadataValue;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
 use apollo_proto::webhook_client::WebhookClient;
-use apollo_proto::webhook_signature::{self, SIGNATURE_HEADER, TIMESTAMP_HEADER};
-use apollo_proto::{Ack, TaskEvent};
+use apollo_proto::webhook_signature::{SIGNATURE_HEADER, TIMESTAMP_HEADER};
+use apollo_proto::{Ack, TaskEvent, WebhookSecret};
 
 use super::signature::{grpc_message, unix_now};
 use super::{WebhookHandler, WebhookReceiver};
@@ -44,35 +42,29 @@ async fn start(
     mpsc::UnboundedReceiver<String>,
     oneshot::Sender<()>,
 ) {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let listener = TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     let (stop, stopped) = oneshot::channel::<()>();
     let mut receiver = WebhookReceiver::new(Recorder(tx));
     if let Some(s) = secret {
-        receiver = receiver.secret(s);
+        receiver = receiver.secret(WebhookSecret::new(s).unwrap());
     }
-    tokio::spawn(receiver.serve_with_shutdown(addr, async {
+    tokio::spawn(receiver.serve_on(listener, async {
         let _ = stopped.await;
     }));
-    let url = format!("http://{addr}");
-    for _ in 0..100 {
-        if let Ok(client) = WebhookClient::connect(url.clone()).await {
-            return (client, rx, stop);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("receiver did not start");
+    let client = WebhookClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    (client, rx, stop)
 }
 
 /// A request carrying `sent`, signed as if the payload were `signed_as` at
 /// `timestamp`.
 fn request(sent: &TaskEvent, signed_as: &TaskEvent, timestamp: i64) -> Request<TaskEvent> {
-    let sig = webhook_signature::sign(SECRET.as_bytes(), timestamp, &signed_as.encode_to_vec());
+    let sig = WebhookSecret::new(SECRET)
+        .unwrap()
+        .sign(timestamp, &signed_as.encode_to_vec());
     let mut req = Request::new(sent.clone());
     let md = req.metadata_mut();
     md.insert(

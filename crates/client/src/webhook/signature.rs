@@ -1,35 +1,41 @@
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tonic::Status;
 use tonic::codegen::http;
 
-use apollo_proto::webhook_signature::{self, SIGNATURE_HEADER, TIMESTAMP_HEADER};
+use apollo_proto::WebhookSecret;
+use apollo_proto::webhook_signature::{SIGNATURE_HEADER, SignedHeaders, TIMESTAMP_HEADER};
 
 /// The shared secret deliveries are signed with, and how far a signed timestamp
 /// may be from this machine's clock.
 #[derive(Clone)]
 pub(super) struct Signature {
-    pub(super) secret: Arc<[u8]>,
+    pub(super) secret: WebhookSecret,
     pub(super) tolerance: Duration,
 }
 
 impl Signature {
-    /// Verify the signature headers against the single gRPC message in `body`.
-    pub(super) fn check(&self, headers: &http::HeaderMap, body: &[u8]) -> Result<(), Status> {
-        let payload = grpc_message(body).ok_or_else(|| {
-            Status::unauthenticated("cannot verify a compressed or malformed webhook request")
-        })?;
+    /// The signature headers, as far as they can be checked before the body
+    /// is read.
+    pub(super) fn headers(&self, headers: &http::HeaderMap) -> Result<SignedHeaders, Status> {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        webhook_signature::verify(
-            &self.secret,
+        SignedHeaders::parse(
             header(SIGNATURE_HEADER),
             header(TIMESTAMP_HEADER),
-            payload,
             unix_now(),
             self.tolerance,
         )
         .map_err(|e| Status::unauthenticated(e.to_string()))
+    }
+
+    /// Verify the single gRPC message in `body` against its headers.
+    pub(super) fn check(&self, headers: &SignedHeaders, body: &[u8]) -> Result<(), Status> {
+        let payload = grpc_message(body).ok_or_else(|| {
+            Status::unauthenticated("cannot verify a compressed or malformed webhook request")
+        })?;
+        self.secret
+            .verify(headers, payload)
+            .map_err(|e| Status::unauthenticated(e.to_string()))
     }
 }
 

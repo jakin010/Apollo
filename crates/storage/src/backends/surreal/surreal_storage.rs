@@ -32,7 +32,7 @@ impl SurrealStorage {
         if let (Some(user), Some(pass)) = (cfg.user.as_ref(), cfg.password.as_ref()) {
             db.signin(Root {
                 username: user.clone(),
-                password: pass.clone(),
+                password: pass.expose().to_owned(),
             })
             .await?;
         }
@@ -181,6 +181,10 @@ impl Storage for SurrealStorage {
 
     async fn release_claims(&self, held: &[Held]) -> Result<u64> {
         self.surreal_release_claims(held).await
+    }
+
+    async fn count_pending_webhooks(&self) -> Result<u64> {
+        self.surreal_count_pending_webhooks().await
     }
 
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>> {

@@ -4,6 +4,7 @@ use super::SurrealStorage;
 use super::conflict::jitter_ms;
 use super::dto::ClaimableRow;
 use crate::error::{Result, StorageError};
+use crate::ext::SurrealErrorExt;
 use crate::{ClaimMode, Claimable, Held, Lease, Renewal, TaskCursor};
 
 /// Claimable states: unfinished, or cancelled with unfinished items (`$tid`'s,
@@ -147,13 +148,18 @@ impl SurrealStorage {
                     .bind((format!("tok{i}"), h.token.clone()));
             }
             let mut resp = q.await?;
-            for i in 0..chunk.len() {
+            for (i, h) in chunk.iter().enumerate() {
                 out.push(match resp.take::<Vec<String>>(i) {
                     Ok(states) => match states.first() {
                         Some(s) => Renewal::Held(s.parse()?),
                         None => Renewal::Lost,
                     },
-                    Err(_) => Renewal::Unknown,
+                    Err(e) => {
+                        if !e.is_conflict() {
+                            tracing::warn!(task = %h.task_id, error = %e, "renewing a claim failed");
+                        }
+                        Renewal::Unknown
+                    }
                 });
             }
         }
@@ -168,6 +174,7 @@ impl SurrealStorage {
         let mut pending: Vec<&Held> = held.iter().collect();
         for tries in 1u64.. {
             let mut failed = Vec::new();
+            let mut last_error = None;
             for chunk in pending.chunks(64) {
                 let sql: String = (0..chunk.len())
                     .map(|i| {
@@ -189,7 +196,10 @@ impl SurrealStorage {
                     match resp.take::<Vec<String>>(i) {
                         Ok(keys) if !keys.is_empty() => released += 1,
                         Ok(_) => {}
-                        Err(_) => failed.push(*h),
+                        Err(e) => {
+                            failed.push(*h);
+                            last_error = Some(e);
+                        }
                     }
                 }
             }
@@ -198,9 +208,10 @@ impl SurrealStorage {
             }
             if tries == 5 {
                 return Err(StorageError::Surreal(format!(
-                    "handing back {} of {} claims kept failing",
+                    "handing back {} of {} claims kept failing{}",
                     failed.len(),
-                    held.len()
+                    held.len(),
+                    last_error.map_or_else(String::new, |e| format!(": {e}"))
                 )));
             }
             tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;

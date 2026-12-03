@@ -1,5 +1,4 @@
 use std::convert::Infallible;
-use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
@@ -26,8 +25,8 @@ pub(crate) async fn start(config: &Config, lc: &Lifecycle) -> anyhow::Result<Opt
         return Ok(None);
     }
     let host = health.bind_host(&config.app);
-    let addr = (host, health.port)
-        .to_socket_addrs()
+    let addr = tokio::net::lookup_host((host, health.port))
+        .await
         .with_context(|| format!("resolving [health] {host}:{}", health.port))?
         .next()
         .ok_or_else(|| anyhow!("no address for [health] {host}:{}", health.port))?;

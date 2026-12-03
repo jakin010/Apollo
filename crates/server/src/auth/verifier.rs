@@ -23,8 +23,8 @@ pub(super) struct Verifier {
     /// In force: the file's and the database's.
     revocations: RwLock<Revocations>,
     file: Option<PathBuf>,
-    /// Modification time of the revocation file when last loaded.
-    loaded_mtime: Mutex<Option<SystemTime>>,
+    /// Modification time and size of the revocation file when last loaded.
+    loaded: Mutex<Option<(SystemTime, u64)>>,
     from_file: Mutex<Revocations>,
     from_db: Mutex<Revocations>,
     shared: Option<Arc<dyn RevocationSource>>,
@@ -43,7 +43,7 @@ impl Verifier {
             blocklist_writers: settings.blocklist_subjects.into_iter().collect(),
             revocations: RwLock::new(Revocations::default()),
             file: settings.revocation_file,
-            loaded_mtime: Mutex::new(None),
+            loaded: Mutex::new(None),
             from_file: Mutex::new(Revocations::default()),
             from_db: Mutex::new(Revocations::default()),
             shared: settings.shared_revocations,
@@ -67,7 +67,10 @@ impl Verifier {
             return Ok(());
         };
         let list = source.revocations().await?;
-        *self.from_db.lock().expect("from_db lock poisoned") = Revocations::from_list(list);
+        *self
+            .from_db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Revocations::from_list(list);
         self.apply();
         Ok(())
     }
@@ -78,11 +81,18 @@ impl Verifier {
         let file = self
             .from_file
             .lock()
-            .expect("from_file lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let db = self.from_db.lock().expect("from_db lock poisoned").clone();
+        let db = self
+            .from_db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let next = file.union(&db);
-        let mut current = self.revocations.write().expect("revocations lock poisoned");
+        let mut current = self
+            .revocations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current == next {
             return false;
         }
@@ -106,7 +116,11 @@ impl Verifier {
         };
         match tokio::time::timeout(limit, source.revocations()).await {
             Ok(Ok(list)) => {
-                *self.from_db.lock().expect("from_db lock poisoned") = Revocations::from_list(list);
+                *self
+                    .from_db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Revocations::from_list(list);
                 if self.db_failing.swap(false, Ordering::SeqCst) {
                     tracing::info!("token revocations readable from the database again");
                 }
@@ -162,12 +176,14 @@ impl Verifier {
         let Some(path) = &self.file else {
             return Ok(false);
         };
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let version = std::fs::metadata(path)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok();
         let mut loaded = self
-            .loaded_mtime
+            .loaded
             .lock()
-            .expect("loaded_mtime lock poisoned");
-        if mtime == *loaded && mtime.is_some() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if version == *loaded && version.is_some() {
             return Ok(false);
         }
         let next = match std::fs::read_to_string(path) {
@@ -181,9 +197,12 @@ impl Verifier {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Revocations::default(),
             Err(e) => return Err(e),
         };
-        *loaded = mtime;
+        *loaded = version;
         drop(loaded);
-        *self.from_file.lock().expect("from_file lock poisoned") = next;
+        *self
+            .from_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
         Ok(self.apply())
     }
 
@@ -213,7 +232,7 @@ impl Verifier {
         if self
             .revocations
             .read()
-            .expect("revocations lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .revokes(subject, token_id)
         {
             return Err(Status::unauthenticated("token has been revoked"));
