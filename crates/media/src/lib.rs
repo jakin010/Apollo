@@ -30,7 +30,7 @@ pub use dto::{FetchLimits, FrameRef, FrameRequest, ShareStats};
 pub use error::MediaError;
 pub use fetch::{LocalMedia, fetch};
 pub use ffmpeg::{
-    VideoInfo, extract_frame, extract_frames, extract_frames_scaled, extract_frames_sized, probe,
+    VideoInfo, extract_frame, extract_frames, extract_frames_scaled, extract_frames_sized,
 };
 pub use share::{VideoShare, Warmup};
 pub use strategy::{DEDUPE_TOLERANCE, Planner, plan, refine_plan};

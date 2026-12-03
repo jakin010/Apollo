@@ -97,7 +97,7 @@ impl VideoShare {
     #[must_use]
     pub fn with_keyframe_packets(self, times: Option<Vec<f64>>) -> Self {
         let relative = times
-            .map(|times| times.iter().map(|t| t - self.info.start_time).collect())
+            .map(|times| times.iter().map(|&t| self.info.relative(t)).collect())
             .unwrap_or_default();
         let _ = self.seek_points.set(relative);
         self
@@ -134,7 +134,7 @@ impl VideoShare {
             .get_or_init(|| async {
                 ffmpeg::keyframe_packet_times(&self.path)
                     .await
-                    .map(|times| times.iter().map(|t| t - self.info.start_time).collect())
+                    .map(|times| times.iter().map(|&t| self.info.relative(t)).collect())
                     .unwrap_or_default()
             })
             .await

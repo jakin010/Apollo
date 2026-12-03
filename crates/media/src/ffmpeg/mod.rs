@@ -19,4 +19,4 @@ mod tests;
 pub use extract::{extract_frame, extract_frames, extract_frames_scaled, extract_frames_sized};
 pub use keyframes::{keyframe_packet_times, keyframe_timestamps};
 pub use scene::scene_cuts;
-pub use video_info::{VideoInfo, probe};
+pub use video_info::VideoInfo;

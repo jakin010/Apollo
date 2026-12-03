@@ -54,7 +54,7 @@ pub async fn step_samples(
             .await?;
             Ok(cuts
                 .into_iter()
-                .map(|(t, score)| ((t - info.start_time).max(0.0), Some(score)))
+                .map(|(t, score)| (info.relative(t).max(0.0), Some(score)))
                 .collect())
         }
         // Planned from the scores of the other steps' frames, after they are
@@ -97,7 +97,7 @@ fn short_number(value: f64) -> String {
 fn relative(info: &VideoInfo, times: Vec<f64>) -> Vec<f64> {
     times
         .into_iter()
-        .map(|t| (t - info.start_time).max(0.0))
+        .map(|t| info.relative(t).max(0.0))
         .collect()
 }
 

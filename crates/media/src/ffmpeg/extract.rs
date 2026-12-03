@@ -33,7 +33,7 @@ use apollo_domain::DecodedImage;
 
 use super::VideoInfo;
 use super::scene::parse_showinfo_pts;
-use super::tool::{INPUT_GUARD, SHORT_TIMEOUT, capture, run};
+use super::tool::{INPUT_GUARD, SHORT_TIMEOUT, Tool};
 use crate::decode::decode_image;
 use crate::dto::FrameRequest;
 use crate::error::MediaError;
@@ -179,7 +179,7 @@ async fn extract_run(
     // the stream's start time inside the expression.
     let seek = (first - SEEK_LEAD).max(0.0);
     let stop = last + STOP_PAST_LAST;
-    let expr = select_expr(targets.iter().map(|t| t + info.start_time));
+    let expr = select_expr(targets.iter().map(|&t| info.absolute(t)));
 
     let out = loop {
         let legacy = LEGACY_VSYNC.load(Ordering::Relaxed);
@@ -190,8 +190,8 @@ async fn extract_run(
             keyframes_only,
             output,
         };
-        let mut cmd = run_command(path, &spec, legacy);
-        match run("ffmpeg", &mut cmd, RUN_TIMEOUT).await {
+        let mut cmd = spec.command(path, legacy);
+        match Tool::Ffmpeg.run(&mut cmd, RUN_TIMEOUT).await {
             // ffmpeg < 5.1 has no `-fps_mode`; retry with `-vsync`.
             Err(MediaError::Ffmpeg(msg)) if !legacy && msg.contains("fps_mode") => {
                 LEGACY_VSYNC.store(true, Ordering::Relaxed);
@@ -202,7 +202,7 @@ async fn extract_run(
 
     let times: Vec<f64> = parse_showinfo_pts(&out.stderr)
         .into_iter()
-        .map(|t| t - info.start_time)
+        .map(|t| info.relative(t))
         .collect();
     let frame_len = width as usize * height as usize * 3;
     if out.stdout.len() != times.len() * frame_len {
@@ -247,38 +247,40 @@ struct RunSpec<'a> {
     output: &'a Output<'a>,
 }
 
-/// The ffmpeg invocation for one run: seek, decode to `stop`, keep the frames
-/// the expression selects (reporting each one's original timestamp via
-/// `showinfo`), scale them, and stream raw RGB. Kept frames pass through with
-/// their own timestamps; frame-rate conversion would duplicate frames to fill
-/// the gaps between them.
-fn run_command(path: &Path, spec: &RunSpec<'_>, legacy_vsync: bool) -> Command {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-nostats", "-v", "info"])
-        .args(INPUT_GUARD);
-    if spec.keyframes_only {
-        cmd.args(["-skip_frame", "nokey"]);
+impl RunSpec<'_> {
+    /// The ffmpeg invocation for one run: seek, decode to `stop`, keep the frames
+    /// the expression selects (reporting each one's original timestamp via
+    /// `showinfo`), scale them, and stream raw RGB. Kept frames pass through with
+    /// their own timestamps; frame-rate conversion would duplicate frames to fill
+    /// the gaps between them.
+    fn command(&self, path: &Path, legacy_vsync: bool) -> Command {
+        let mut cmd = Tool::Ffmpeg.command();
+        cmd.args(["-hide_banner", "-nostats", "-v", "info"])
+            .args(INPUT_GUARD);
+        if self.keyframes_only {
+            cmd.args(["-skip_frame", "nokey"]);
+        }
+        cmd.arg("-ss")
+            .arg(format!("{:.6}", self.seek))
+            .arg("-to")
+            .arg(format!("{:.6}", self.stop))
+            .arg("-copyts")
+            .arg("-i")
+            .arg(path)
+            .arg("-vf")
+            .arg(format!(
+                "select='{}',showinfo,scale={}:{}:flags={}",
+                self.expr, self.output.width, self.output.height, self.output.flags
+            ))
+            .args(if legacy_vsync {
+                ["-vsync", "passthrough"]
+            } else {
+                ["-fps_mode", "passthrough"]
+            })
+            .args(["-f", "image2pipe", "-c:v", "rawvideo"])
+            .args(["-pix_fmt", "rgb24", "pipe:1"]);
+        cmd
     }
-    cmd.arg("-ss")
-        .arg(format!("{:.6}", spec.seek))
-        .arg("-to")
-        .arg(format!("{:.6}", spec.stop))
-        .arg("-copyts")
-        .arg("-i")
-        .arg(path)
-        .arg("-vf")
-        .arg(format!(
-            "select='{}',showinfo,scale={}:{}:flags={}",
-            spec.expr, spec.output.width, spec.output.height, spec.output.flags
-        ))
-        .args(if legacy_vsync {
-            ["-vsync", "passthrough"]
-        } else {
-            ["-fps_mode", "passthrough"]
-        })
-        .args(["-f", "image2pipe", "-c:v", "rawvideo"])
-        .args(["-pix_fmt", "rgb24", "pipe:1"]);
-    cmd
 }
 
 /// `select` expression keeping the first frame at or after each target: a frame
@@ -311,7 +313,7 @@ async fn fallback(
 pub async fn extract_frame(
     path: &Path, timestamp: f64, max_pixels: Option<u64>,
 ) -> Result<DecodedImage, MediaError> {
-    // Primary: fast input-seek to the requested time.
+    // Primary: fast input-seek to the requested time (accurate on modern ffmpeg).
     if let Some(bytes) = grab_frame(path, &["-ss".into(), format!("{timestamp}")]).await? {
         return decode_image(&bytes, max_pixels);
     }
@@ -329,7 +331,7 @@ pub async fn extract_frame(
 /// Run ffmpeg with the given pre-input seek args and grab a single PNG frame.
 /// `Ok(None)` means ffmpeg exited cleanly but produced no frame (seek past the end).
 async fn grab_frame(path: &Path, seek: &[String]) -> Result<Option<Vec<u8>>, MediaError> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Tool::Ffmpeg.command();
     cmd.args(["-v", "error"])
         .args(INPUT_GUARD)
         .args(seek)
@@ -338,7 +340,7 @@ async fn grab_frame(path: &Path, seek: &[String]) -> Result<Option<Vec<u8>>, Med
         .args([
             "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
         ]);
-    let stdout = capture("ffmpeg", &mut cmd, SHORT_TIMEOUT).await?;
+    let stdout = Tool::Ffmpeg.run(&mut cmd, SHORT_TIMEOUT).await?.stdout;
     Ok((!stdout.is_empty()).then_some(stdout))
 }
 
@@ -476,7 +478,7 @@ mod tests {
 #[cfg(test)]
 mod ffmpeg_tests {
     use super::*;
-    use crate::ffmpeg::{keyframe_packet_times, keyframe_timestamps, probe};
+    use crate::ffmpeg::{keyframe_packet_times, keyframe_timestamps};
     use crate::testing::{have_ffmpeg, sample_video};
 
     /// Keyframes, a dense cluster, a sparse outlier, and two targets inside one
@@ -487,7 +489,7 @@ mod ffmpeg_tests {
         let mut out: Vec<FrameRequest> = keyframes
             .iter()
             .map(|&t| FrameRequest {
-                timestamp: t - info.start_time,
+                timestamp: info.relative(t),
                 keyframe: true,
             })
             .collect();
@@ -508,7 +510,7 @@ mod ffmpeg_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = sample_video(dir.path());
-        let info = probe(&path).await.unwrap();
+        let info = VideoInfo::probe(&path).await.unwrap();
         let requests = requests(&path, &info).await;
 
         // At the native 64x48 size the scale filter is a no-op, so each frame
@@ -559,12 +561,12 @@ mod ffmpeg_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = long_gop_video(dir.path());
-        let info = probe(&path).await.unwrap();
+        let info = VideoInfo::probe(&path).await.unwrap();
         let keyframes: Vec<f64> = keyframe_packet_times(&path)
             .await
             .unwrap()
             .iter()
-            .map(|t| t - info.start_time)
+            .map(|&t| info.relative(t))
             .collect();
         assert_eq!(keyframes.len(), 2, "{keyframes:?}");
 
@@ -614,7 +616,7 @@ mod ffmpeg_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = sample_video(dir.path());
-        let info = probe(&path).await.unwrap();
+        let info = VideoInfo::probe(&path).await.unwrap();
         let requests = requests(&path, &info).await;
         let frames = extract_frames_scaled(&path, &info, &requests, 32, &[])
             .await

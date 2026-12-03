@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use tokio::process::Command;
-
-use super::tool::{INPUT_GUARD, SHORT_TIMEOUT, capture};
+use super::tool::{INPUT_GUARD, SHORT_TIMEOUT, Tool};
 use crate::error::MediaError;
 
 /// Video metadata from `ffprobe`.
@@ -25,16 +23,139 @@ pub struct VideoInfo {
     pub height: u32,
 }
 
-/// Probe a video file for duration, frame rate, and dimensions.
-pub async fn probe(path: &Path) -> Result<VideoInfo, MediaError> {
-    let mut cmd = Command::new("ffprobe");
-    cmd.args(INPUT_GUARD)
-        .args([
-            "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
-        ])
-        .arg(path);
-    let stdout = capture("ffprobe", &mut cmd, SHORT_TIMEOUT).await?;
-    parse_probe(&stdout)
+impl VideoInfo {
+    /// Probe a video file for duration, frame rate, and dimensions.
+    pub async fn probe(path: &Path) -> Result<Self, MediaError> {
+        let mut cmd = Tool::Ffprobe.command();
+        cmd.args(INPUT_GUARD)
+            .args([
+                "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+            ])
+            .arg(path);
+        let stdout = Tool::Ffprobe.run(&mut cmd, SHORT_TIMEOUT).await?.stdout;
+        Self::from_ffprobe_json(&stdout)
+    }
+
+    pub(super) fn from_ffprobe_json(stdout: &[u8]) -> Result<Self, MediaError> {
+        let v: serde_json::Value = serde_json::from_slice(stdout)
+            .map_err(|e| MediaError::Parse(format!("ffprobe json: {e}")))?;
+
+        let video = v
+            .get("streams")
+            .and_then(|s| s.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|s| s.get("codec_type").and_then(|c| c.as_str()) == Some("video"))
+            })
+            .ok_or_else(|| MediaError::Parse("ffprobe: no video stream".into()))?;
+
+        let width = video
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        let height = video
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        // ffmpeg decodes frames upright, so a quarter turn swaps the sides.
+        let (width, height) = if quarter_turned(video) {
+            (height, width)
+        } else {
+            (width, height)
+        };
+
+        let fps = video
+            .get("avg_frame_rate")
+            .and_then(|x| x.as_str())
+            .and_then(parse_rational)
+            .or_else(|| {
+                video
+                    .get("r_frame_rate")
+                    .and_then(|x| x.as_str())
+                    .and_then(parse_rational)
+            })
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(0.0);
+
+        let duration = v
+            .get("format")
+            .and_then(|f| f.get("duration"))
+            .and_then(|d| d.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| {
+                video
+                    .get("duration")
+                    .and_then(|d| d.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+            })
+            // Container metadata is untrusted: a NaN / infinite duration would make
+            // the sampling loops run forever, so treat it as unknown.
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .unwrap_or(0.0);
+
+        let start_time = v
+            .get("format")
+            .and_then(|f| f.get("start_time"))
+            .and_then(|s| s.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|s| s.is_finite())
+            .unwrap_or(0.0);
+
+        let frame_count = video
+            .get("nb_frames")
+            .and_then(|n| n.as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        // Reject still images handed to a video field: ffmpeg will happily "probe" a
+        // PNG/JPEG as a 1-frame stream, but it is not a video.
+        let format_name = v
+            .get("format")
+            .and_then(|f| f.get("format_name"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let codec = video
+            .get("codec_name")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        if is_image_only(format_name, codec, duration, frame_count) {
+            return Err(MediaError::Ffmpeg(format!(
+                "expected a video but got a still image (format '{format_name}', codec '{codec}')"
+            )));
+        }
+
+        Ok(Self {
+            duration,
+            start_time,
+            fps,
+            frame_count,
+            width,
+            height,
+        })
+    }
+
+    /// The latest timestamp worth seeking to. Imprecise container durations and
+    /// variable frame rates mean a timestamp at (or fractionally beyond) `duration`
+    /// decodes to nothing, so every sample stays at least one frame-duration short
+    /// of the end.
+    pub(crate) fn max_seek(&self) -> f64 {
+        let guard = if self.fps > 0.0 {
+            (1.0 / self.fps).max(1e-3)
+        } else {
+            0.05
+        };
+        (self.duration - guard).max(0.0)
+    }
+
+    /// `t`, a presentation time ffmpeg reports, as seconds from the start of
+    /// the video. Below 0 for a time before the first frame's.
+    pub(crate) fn relative(&self, t: f64) -> f64 {
+        t - self.start_time
+    }
+
+    /// The presentation time of `t` seconds from the start of the video.
+    pub(crate) fn absolute(&self, t: f64) -> f64 {
+        t + self.start_time
+    }
 }
 
 /// Whether ffmpeg decodes a video stream's frames with their sides swapped:
@@ -91,103 +212,6 @@ fn display_rotation(matrix: &str) -> Option<f64> {
             .atan2(fixed(m[0]) / scale_x)
             .to_degrees(),
     )
-}
-
-pub(super) fn parse_probe(stdout: &[u8]) -> Result<VideoInfo, MediaError> {
-    let v: serde_json::Value = serde_json::from_slice(stdout)
-        .map_err(|e| MediaError::Parse(format!("ffprobe json: {e}")))?;
-
-    let video = v
-        .get("streams")
-        .and_then(|s| s.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|s| s.get("codec_type").and_then(|c| c.as_str()) == Some("video"))
-        })
-        .ok_or_else(|| MediaError::Parse("ffprobe: no video stream".into()))?;
-
-    let width = video
-        .get("width")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
-    let height = video
-        .get("height")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
-    // ffmpeg decodes frames upright, so a quarter turn swaps the sides.
-    let (width, height) = if quarter_turned(video) {
-        (height, width)
-    } else {
-        (width, height)
-    };
-
-    let fps = video
-        .get("avg_frame_rate")
-        .and_then(|x| x.as_str())
-        .and_then(parse_rational)
-        .or_else(|| {
-            video
-                .get("r_frame_rate")
-                .and_then(|x| x.as_str())
-                .and_then(parse_rational)
-        })
-        .filter(|f| f.is_finite() && *f > 0.0)
-        .unwrap_or(0.0);
-
-    let duration = v
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(|d| d.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| {
-            video
-                .get("duration")
-                .and_then(|d| d.as_str())
-                .and_then(|s| s.parse::<f64>().ok())
-        })
-        // Container metadata is untrusted: a NaN / infinite duration would make
-        // the sampling loops run forever, so treat it as unknown.
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .unwrap_or(0.0);
-
-    let start_time = v
-        .get("format")
-        .and_then(|f| f.get("start_time"))
-        .and_then(|s| s.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|s| s.is_finite())
-        .unwrap_or(0.0);
-
-    let frame_count = video
-        .get("nb_frames")
-        .and_then(|n| n.as_str())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    // Reject still images handed to a video field: ffmpeg will happily "probe" a
-    // PNG/JPEG as a 1-frame stream, but it is not a video.
-    let format_name = v
-        .get("format")
-        .and_then(|f| f.get("format_name"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-    let codec = video
-        .get("codec_name")
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
-    if is_image_only(format_name, codec, duration, frame_count) {
-        return Err(MediaError::Ffmpeg(format!(
-            "expected a video but got a still image (format '{format_name}', codec '{codec}')"
-        )));
-    }
-
-    Ok(VideoInfo {
-        duration,
-        start_time,
-        fps,
-        frame_count,
-        width,
-        height,
-    })
 }
 
 /// Whether an ffprobe result describes a still image rather than a video. Image

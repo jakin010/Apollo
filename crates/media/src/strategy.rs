@@ -77,7 +77,7 @@ impl Planner {
             steps,
             seed,
             next: 0,
-            max_seek: max_seek(info),
+            max_seek: info.max_seek(),
             remaining: budget.map_or(MAX_PLANNED_FRAMES, |b| b.min(MAX_PLANNED_FRAMES)),
             picker: Picker::default(),
         }
@@ -189,7 +189,7 @@ pub fn refine_plan(
     info: &VideoInfo, steps: &[SamplingStep], scored: &[(FrameRef, f32)], threshold: f32,
     next_index: u32, limit: usize,
 ) -> Vec<FrameRef> {
-    let max_seek = max_seek(info);
+    let max_seek = info.max_seek();
     let limit = limit.min(MAX_PLANNED_FRAMES.saturating_sub(scored.len()));
     let mut picker = Picker::default();
     for (frame, _) in scored {
@@ -235,19 +235,6 @@ pub fn refine_plan(
         }
     }
     picker.into_frames(next_index)
-}
-
-/// The latest timestamp worth seeking to. Imprecise container durations and
-/// variable frame rates mean a timestamp at (or fractionally beyond) `duration`
-/// decodes to nothing, so every sample stays at least one frame-duration short
-/// of the end.
-pub(crate) fn max_seek(info: &VideoInfo) -> f64 {
-    let guard = if info.fps > 0.0 {
-        (1.0 / info.fps).max(1e-3)
-    } else {
-        0.05
-    };
-    (info.duration - guard).max(0.0)
 }
 
 /// Frame timestamps in processing order, dropping any within

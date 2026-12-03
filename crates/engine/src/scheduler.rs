@@ -1695,7 +1695,7 @@ impl Engine {
             let path = media.path().to_path_buf();
             async move { apollo_media::ffmpeg::keyframe_packet_times(&path).await }
         }));
-        let info = apollo_media::probe(media.path()).await?;
+        let info = VideoInfo::probe(media.path()).await?;
         let max = self.config().limits.max_video_seconds;
         if max > 0 && info.duration > max as f64 {
             return Err(EngineError::Incompatible(format!(

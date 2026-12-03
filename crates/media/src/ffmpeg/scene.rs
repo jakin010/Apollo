@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use tokio::process::Command;
-
-use super::tool::{FULL_PASS_TIMEOUT, INPUT_GUARD, capture_stderr};
+use super::tool::{FULL_PASS_TIMEOUT, INPUT_GUARD, Tool};
 use crate::error::MediaError;
 
 /// Decoder options for the scene-detection pass: skip the deblocking filter,
@@ -23,7 +21,7 @@ pub async fn scene_cuts(path: &Path, threshold: f64) -> Result<Vec<(f64, f32)>, 
     } else {
         threshold.clamp(0.0, 1.0)
     };
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Tool::Ffmpeg.command();
     cmd.args(["-v", "info"])
         .args(INPUT_GUARD)
         .args(FAST_SCENE_DECODE)
@@ -35,7 +33,7 @@ pub async fn scene_cuts(path: &Path, threshold: f64) -> Result<Vec<(f64, f32)>, 
         ))
         .args(["-an", "-f", "null", "-"]);
     // The metadata filter reports via stderr; a successful run still exits 0.
-    let stderr = capture_stderr("ffmpeg", &mut cmd, FULL_PASS_TIMEOUT).await?;
+    let stderr = Tool::Ffmpeg.run(&mut cmd, FULL_PASS_TIMEOUT).await?.stderr;
     Ok(parse_scene_cuts(&stderr))
 }
 

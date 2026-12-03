@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::ffmpeg::VideoInfo;
 use crate::share::VideoShare;
 
 /// Whether ffmpeg is installed; tests that need it skip without it.
@@ -23,7 +24,7 @@ pub fn sample_video(dir: &Path) -> PathBuf {
 /// [`sample_video`] at 6 s, probed and ready to scan.
 pub async fn sample_share(dir: &Path) -> Arc<VideoShare> {
     let path = clip(dir, 6);
-    let info = crate::ffmpeg::probe(&path).await.unwrap();
+    let info = VideoInfo::probe(&path).await.unwrap();
     Arc::new(VideoShare::new(path, info))
 }
 

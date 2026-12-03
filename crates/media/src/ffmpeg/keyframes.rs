@@ -1,13 +1,11 @@
 use std::path::Path;
 
-use tokio::process::Command;
-
-use super::tool::{FULL_PASS_TIMEOUT, INPUT_GUARD, capture};
+use super::tool::{FULL_PASS_TIMEOUT, INPUT_GUARD, Tool};
 use crate::error::MediaError;
 
 /// Presentation timestamps of all keyframes (I-frames). Backs `iframes` sampling.
 pub async fn keyframe_timestamps(path: &Path) -> Result<Vec<f64>, MediaError> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Tool::Ffprobe.command();
     cmd.args(INPUT_GUARD)
         .args([
             "-v",
@@ -22,7 +20,7 @@ pub async fn keyframe_timestamps(path: &Path) -> Result<Vec<f64>, MediaError> {
             "csv=print_section=0",
         ])
         .arg(path);
-    let stdout = capture("ffprobe", &mut cmd, FULL_PASS_TIMEOUT).await?;
+    let stdout = Tool::Ffprobe.run(&mut cmd, FULL_PASS_TIMEOUT).await?.stdout;
     Ok(parse_float_lines(&stdout))
 }
 
@@ -31,7 +29,7 @@ pub async fn keyframe_timestamps(path: &Path) -> Result<Vec<f64>, MediaError> {
 /// what [`keyframe_timestamps`] costs. Frame extraction uses them to see which
 /// targets one seek can serve.
 pub async fn keyframe_packet_times(path: &Path) -> Result<Vec<f64>, MediaError> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Tool::Ffprobe.command();
     cmd.args(INPUT_GUARD)
         .args([
             "-v",
@@ -44,7 +42,7 @@ pub async fn keyframe_packet_times(path: &Path) -> Result<Vec<f64>, MediaError> 
             "csv=print_section=0",
         ])
         .arg(path);
-    let stdout = capture("ffprobe", &mut cmd, FULL_PASS_TIMEOUT).await?;
+    let stdout = Tool::Ffprobe.run(&mut cmd, FULL_PASS_TIMEOUT).await?.stdout;
     Ok(parse_keyframe_packets(&stdout))
 }
 

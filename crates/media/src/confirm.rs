@@ -11,7 +11,7 @@ use apollo_config::StrategyConfig;
 
 use crate::dto::FrameRef;
 use crate::ffmpeg::VideoInfo;
-use crate::strategy::{DEDUPE_TOLERANCE, max_seek};
+use crate::strategy::DEDUPE_TOLERANCE;
 
 /// Frame indices at and above this are confirmation frames: the `j`-th frame
 /// sampled around the frame with index `c` gets
@@ -57,7 +57,7 @@ pub fn targets(info: &VideoInfo, candidate: &FrameRef, rule: Confirm) -> Vec<Fra
     if n == 0 || candidate.is_confirmation() {
         return Vec::new();
     }
-    let max_seek = max_seek(info);
+    let max_seek = info.max_seek();
     let base = CONFIRM_INDEX_BASE + candidate.index.saturating_mul(MAX_TARGETS);
     let mut out: Vec<FrameRef> = Vec::with_capacity(2 * n as usize);
     for k in 1..=n {

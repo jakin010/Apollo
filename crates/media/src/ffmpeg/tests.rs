@@ -2,8 +2,7 @@ use std::path::Path;
 
 use super::keyframes::{parse_float_lines, parse_keyframe_packets};
 use super::scene::{parse_scene_cuts, parse_showinfo_pts};
-use super::video_info::parse_probe;
-use super::{extract_frame, probe, scene_cuts};
+use super::{VideoInfo, extract_frame, scene_cuts};
 use crate::testing::have_ffmpeg;
 
 #[test]
@@ -31,7 +30,7 @@ fn probe_reads_start_time() {
     let json = br#"{"streams":[{"codec_type":"video","codec_name":"h264","width":64,"height":64,
         "avg_frame_rate":"25/1"}],
         "format":{"format_name":"mpegts","duration":"10.0","start_time":"1.400000"}}"#;
-    let info = parse_probe(json).unwrap();
+    let info = VideoInfo::from_ffprobe_json(json).unwrap();
     assert_eq!(info.start_time, 1.4);
 }
 
@@ -42,7 +41,7 @@ fn probe_reports_the_upright_size_of_rotated_video() {
             r#"{{"streams":[{{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
             "avg_frame_rate":"30/1"{extra}}}],"format":{{"format_name":"mov,mp4","duration":"5"}}}}"#
         );
-        let info = parse_probe(json.as_bytes()).unwrap();
+        let info = VideoInfo::from_ffprobe_json(json.as_bytes()).unwrap();
         (info.width, info.height)
     };
     assert_eq!(probe(""), (1920, 1080));
@@ -80,7 +79,7 @@ fn probe_rejects_non_finite_metadata() {
     let json = br#"{"streams":[{"codec_type":"video","codec_name":"h264","width":64,"height":64,
         "avg_frame_rate":"1/0","r_frame_rate":"0/0"}],
         "format":{"format_name":"mov,mp4","duration":"inf"}}"#;
-    let info = parse_probe(json).unwrap();
+    let info = VideoInfo::from_ffprobe_json(json).unwrap();
     assert_eq!(info.duration, 0.0);
     assert_eq!(info.fps, 0.0);
 }
@@ -160,7 +159,7 @@ async fn a_rotated_video_is_probed_and_decoded_upright() {
         eprintln!("skipping: ffmpeg cannot write a rotated video");
         return;
     }
-    let info = probe(&rotated).await.unwrap();
+    let info = VideoInfo::probe(&rotated).await.unwrap();
     assert_eq!((info.width, info.height), (64, 96));
     // A frame decodes at that size.
     let frame = extract_frame(&rotated, 0.5, None).await.unwrap();
