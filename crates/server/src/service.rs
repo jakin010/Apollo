@@ -1390,10 +1390,7 @@ pub(crate) mod tests {
                 .collect();
             if let [id] = ids.as_slice()
                 && let Some(task) = storage.get_task(id).await.unwrap()
-                && matches!(
-                    task.state,
-                    TaskState::Completed | TaskState::Failed | TaskState::Cancelled
-                )
+                && task.state.is_terminal()
             {
                 return task;
             }

@@ -946,11 +946,7 @@ impl Storage for FailFinish {
     async fn set_task_state(
         &self, id: &str, state: TaskState, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
-        let finish = matches!(
-            state,
-            TaskState::Completed | TaskState::Failed | TaskState::Cancelled
-        );
-        let fail = finish && fails(&self.failures);
+        let fail = state.is_terminal() && fails(&self.failures);
         if fail {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
