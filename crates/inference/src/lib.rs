@@ -29,13 +29,14 @@ mod preprocess;
 
 pub use arch::pdq::{
     DEFAULT_MAX_DISTANCE as PDQ_DEFAULT_MAX_DISTANCE,
-    DEFAULT_MIN_QUALITY as PDQ_DEFAULT_MIN_QUALITY, HashIndex as PdqHashIndex,
-    ListEntry as PdqListEntry, PdqHash, match_hashes as match_pdq_hashes,
-    parse_hash_list as parse_pdq_hash_list, pdq_dihedral_hashes, pdq_hash,
+    DEFAULT_MIN_QUALITY as PDQ_DEFAULT_MIN_QUALITY, EntryMatch as PdqEntryMatch,
+    HashIndex as PdqHashIndex, ListEntry as PdqListEntry, PdqHash,
+    match_hashes as match_pdq_hashes, parse_hash_list as parse_pdq_hash_list, pdq_dihedral_hashes,
+    pdq_hash,
 };
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
-pub use fingerprint::{OUTPUT_VERSION, output_fingerprint};
+pub use fingerprint::{OUTPUT_VERSION, config_revision, output_fingerprint, pipeline_revision};
 pub use preprocess::{Normalization, resize_to_input};
 
 /// An image classifier: independent per-image classification, batched.

@@ -17,7 +17,7 @@ fn parses_and_validates_example() {
 
     let nsfw = cfg.models.get("nsfw").expect("nsfw model");
     assert_eq!(nsfw.video_strategy.as_deref(), Some("coverage_scan"));
-    let ee = nsfw.early_exit.as_ref().expect("nsfw early_exit");
+    let ee = nsfw.trigger.as_ref().expect("nsfw trigger");
     assert_eq!(ee.labels, vec![1u32]);
 
     let coverage = cfg.strategies.get("coverage_scan").expect("strategy");
@@ -294,7 +294,7 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
 }
 
 /// A coverage-scan strategy with a scene `min_gap` and a final `refine` step,
-/// used by `model` with an early-exit trigger at 0.85. `extra` is appended.
+/// used by `model` with a trigger at 0.85. `extra` is appended.
 fn coverage_scan(extra: &str) -> String {
     format!(
         r#"
@@ -327,7 +327,7 @@ fn coverage_scan(extra: &str) -> String {
 #[test]
 fn accepts_scene_min_gap_and_a_final_refine_step() {
     let cfg = load::from_str(&coverage_scan(
-        "[models.m.early_exit]\nlabels = [1]\nthreshold = 0.85",
+        "[models.m.trigger]\nlabels = [1]\nthreshold = 0.85",
     ))
     .unwrap();
     cfg.validate().unwrap();
@@ -338,7 +338,7 @@ fn accepts_scene_min_gap_and_a_final_refine_step() {
 
 #[test]
 fn refine_needs_the_models_trigger_below_its_min_score() {
-    // No early_exit on the model: refine has nothing to look closer at.
+    // No trigger on the model: refine has nothing to look closer at.
     let err = load::from_str(&coverage_scan(""))
         .unwrap()
         .validate()
@@ -348,16 +348,74 @@ fn refine_needs_the_models_trigger_below_its_min_score() {
 
     // min_score at or above the trigger threshold can never be ambiguous.
     let err = load::from_str(&coverage_scan(
-        "[models.m.early_exit]\nlabels = [1]\nthreshold = 0.05",
+        "[models.m.trigger]\nlabels = [1]\nthreshold = 0.05",
     ))
     .unwrap()
     .validate()
     .unwrap_err()
     .to_string();
+    assert!(err.contains("must be below the trigger threshold"), "{err}");
+}
+
+#[test]
+fn any_model_that_gives_scores_may_have_a_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("blocklist.txt");
+    std::fs::write(&list, "").unwrap();
+    // An image model without a video strategy, a text model, and pdq.
+    let cfg = load::from_str(&format!(
+        r#"
+        [models.nsfw]
+        architecture = "vit"
+        repo = "a/b"
+        [models.nsfw.trigger]
+        labels = [1]
+        [models.toxicity]
+        architecture = "bert"
+        repo = "a/t"
+        trigger = {{ labels = [0], threshold = 0.5 }}
+        [models.known]
+        architecture = "pdq"
+        hash_list = "{}"
+        categories = {{ 1 = "known" }}
+        trigger = {{ labels = [1] }}
+        "#,
+        list.display()
+    ))
+    .unwrap();
+    cfg.validate().expect("valid");
+    let trigger = cfg.models["nsfw"].trigger.as_ref().unwrap();
+    assert_eq!(
+        (trigger.labels.as_slice(), trigger.threshold),
+        (&[1][..], 0.85)
+    );
+
+    let err = load::from_str(
+        "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\ntrigger = { labels = [] }\n",
+    )
+    .unwrap()
+    .validate()
+    .unwrap_err()
+    .to_string();
     assert!(
-        err.contains("must be below the early_exit threshold"),
+        err.contains("trigger must list at least one label"),
         "{err}"
     );
+}
+
+#[test]
+fn a_models_early_exit_is_refused_with_its_new_name() {
+    for toml in [
+        "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\nearly_exit = { labels = [1] }\n",
+        "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\n[models.m.early_exit]\nlabels = [1]\n",
+    ] {
+        let err = load::from_str(toml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `early_exit`"), "{err}");
+        assert!(err.contains("[models.<name>.trigger]"), "{err}");
+    }
+    // A strategy's `early_exit` is still the strategy's.
+    let cfg = load::from_str("[strategies.s]\nearly_exit = true\n").unwrap();
+    assert!(cfg.strategies["s"].early_exit);
 }
 
 #[test]
@@ -414,7 +472,7 @@ fn confirm_parses_and_validates() {
             "#
         )
     };
-    let trigger = "[models.m.early_exit]\nlabels = [1]";
+    let trigger = "[models.m.trigger]\nlabels = [1]";
 
     let cfg = load::from_str(&base("confirm = 1", trigger)).unwrap();
     cfg.validate().unwrap();
@@ -529,18 +587,18 @@ fn set_reaches_into_inline_tables_and_keeps_comments() {
     let text = r#"
 [models.nsfw]
 repo = "a/b"
-early_exit = { labels = [1], threshold = 0.85 }
+trigger = { labels = [1], threshold = 0.85 }
 
-[models.general.early_exit]
+[models.general.trigger]
 labels    = [3]
 threshold = 0.5   # tuned by hand
 "#;
     let mut doc: DocumentMut = text.parse().unwrap();
-    edit::set_value(&mut doc, "models.nsfw.early_exit.threshold", 0.7.into()).unwrap();
-    edit::set_value(&mut doc, "models.general.early_exit.threshold", 0.65.into()).unwrap();
+    edit::set_value(&mut doc, "models.nsfw.trigger.threshold", 0.7.into()).unwrap();
+    edit::set_value(&mut doc, "models.general.trigger.threshold", 0.65.into()).unwrap();
     let out = doc.to_string();
     assert!(
-        out.contains("early_exit = { labels = [1], threshold = 0.7 }"),
+        out.contains("trigger = { labels = [1], threshold = 0.7 }"),
         "{out}"
     );
     assert!(out.contains("threshold = 0.65   # tuned by hand"), "{out}");
@@ -732,7 +790,7 @@ fn ocr_pipeline(models: &str, steps: &str) -> String {
         [models.toxicity]
         architecture = "bert"
         repo = "a/t"
-        early_exit = {{ labels = [0], threshold = 0.5 }}
+        trigger = {{ labels = [0], threshold = 0.5 }}
         [models.nsfw]
         architecture = "vit"
         repo = "a/b"
@@ -808,7 +866,7 @@ fn an_ocr_model_may_share_a_strategy_with_confirm_and_refine() {
         architecture = "vit"
         repo = "a/b"
         video_strategy = "s"
-        early_exit = { labels = [1], threshold = 0.85 }
+        trigger = { labels = [1], threshold = 0.85 }
 
         [models.ocr]
         architecture = "paddleocr_vl"
@@ -853,8 +911,8 @@ fn ocr_models_take_max_pixels_and_max_tokens() {
             "`min_confidence` only applies to paddleocr_vl",
         ),
         (
-            "[models.k]\narchitecture = \"paddleocr_vl\"\nrepo = \"a/b\"\nearly_exit = { labels = [1] }\n",
-            "`early_exit` needs labels",
+            "[models.k]\narchitecture = \"paddleocr_vl\"\nrepo = \"a/b\"\ntrigger = { labels = [1] }\n",
+            "`trigger` needs labels",
         ),
         (
             "[models.k]\narchitecture = \"paddleocr_vl\"\nrepo = \"a/b\"\nlabels = [\"x\"]\n",

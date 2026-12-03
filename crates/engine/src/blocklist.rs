@@ -40,13 +40,16 @@
 //! instance); one whose version catches up between two polls isn't, so
 //! restart the instances after restoring a database.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use apollo_config::{Config, HashSource, ModelConfig};
-use apollo_domain::{BlockedHash, BlocklistChange, Classification, ListHeader};
+use apollo_domain::{
+    BlockedHash, BlocklistChange, Classification, ListHeader, ModelOutput, PerceptualHash, Task,
+    TaskState,
+};
 use apollo_inference::{PdqHash, PdqHashIndex, PdqListEntry};
 use apollo_storage::{ListVersion, Storage, StorageError};
 
@@ -55,6 +58,125 @@ use crate::{Engine, joined};
 
 /// Entries read per page while syncing a list.
 const SYNC_PAGE: usize = 5_000;
+
+/// Most hashes one blocklist write from a client adds or removes by hash
+/// (`AddHashes`, `RemoveHashes`, `AddTaskHashes`).
+pub const BLOCKLIST_WRITE_MAX: usize = 5_000;
+
+/// Which of a finished task's PDQ hashes [`Engine::blocklist_add_task`]
+/// adds; the default selects all of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TaskHashes {
+    /// Only the hashes of this model's results (by label); `None` for every
+    /// result's.
+    pub model: Option<String>,
+    /// Only these of the selected hashes, in this order (either case, each
+    /// once); empty for all of them.
+    pub hashes: Vec<String>,
+    /// Only a video's frame hashes taken from `.0` to `.1` seconds into it
+    /// (both included), leaving out an image's hash; `None` for no time
+    /// filter.
+    pub between: Option<(f64, f64)>,
+}
+
+/// The PDQ hashes of `task`'s results that `pick` selects, normalized
+/// (lowercase), each once, in the order the task has them (items in order,
+/// results by label, then each result's own order) or, given
+/// [`TaskHashes::hashes`], in that order. Only `pdq` models with
+/// `emit_hashes` return hashes: an image's in its classification, a video
+/// scan's distinct frame hashes in its aggregated result.
+///
+/// Errors name a hash by its place in `pick.hashes`, never by the hash:
+/// [`EngineError::Invalid`] for a model the task has no result of, and for
+/// a hash in `pick.hashes` that isn't a PDQ hash, repeats an earlier one, or
+/// isn't among those selected by the model and time range;
+/// [`EngineError::Precondition`] when the results selected have no hashes,
+/// or none in the time range.
+pub fn task_hashes(task: &Task, pick: &TaskHashes) -> Result<Vec<String>, EngineError> {
+    let id = &task.id;
+    let mut ran = false;
+    // Each hash with whether it is a video frame's.
+    let mut found: Vec<(&PerceptualHash, bool)> = Vec::new();
+    for item in &task.items {
+        for (label, result) in &item.results {
+            if pick.model.as_ref().is_some_and(|m| m != label) {
+                continue;
+            }
+            ran = true;
+            match &result.output {
+                Some(ModelOutput::Classification(c)) => {
+                    found.extend(c.hashes.iter().map(|h| (h, false)));
+                }
+                Some(ModelOutput::Scan(s)) => {
+                    found.extend(s.aggregated.hashes.iter().map(|h| (h, true)));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(model) = &pick.model
+        && !ran
+    {
+        return Err(EngineError::Invalid(format!(
+            "task '{id}' has no result of model '{model}'"
+        )));
+    }
+    if found.is_empty() {
+        let of = match &pick.model {
+            Some(model) => format!("model '{model}' returned no PDQ hashes for task '{id}'"),
+            None => format!("task '{id}' has no PDQ hashes"),
+        };
+        return Err(EngineError::Precondition(format!(
+            "{of}: only `pdq` models with `emit_hashes` return them"
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for (h, video) in found {
+        if let Some((from, to)) = pick.between
+            && !(video && h.at >= from && h.at <= to)
+        {
+            continue;
+        }
+        if let Some(hash) = apollo_domain::blocklist::normalize_hash(&h.hash)
+            && seen.insert(hash.clone())
+        {
+            selected.push(hash);
+        }
+    }
+    if selected.is_empty() {
+        return Err(EngineError::Precondition(match pick.between {
+            Some((from, to)) => format!(
+                "no PDQ hash of task '{id}' is of a video frame from {from} to {to} seconds"
+            ),
+            None => format!("task '{id}' has no PDQ hashes it can add"),
+        }));
+    }
+    if pick.hashes.is_empty() {
+        return Ok(selected);
+    }
+    let mut asked = HashSet::new();
+    pick.hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let hash = apollo_domain::blocklist::normalize_hash(h).ok_or_else(|| {
+                EngineError::Invalid(format!("hashes[{i}] is not a PDQ hash (64 hex digits)"))
+            })?;
+            if !asked.insert(hash.clone()) {
+                return Err(EngineError::Invalid(format!(
+                    "hashes[{i}] repeats an earlier hash"
+                )));
+            }
+            if !seen.contains(&hash) {
+                return Err(EngineError::Invalid(format!(
+                    "hashes[{i}] is not among the PDQ hashes selected from task '{id}'"
+                )));
+            }
+            Ok(hash)
+        })
+        .collect()
+}
 
 /// The longest one database read of a sync waits when `[database].timeout`
 /// is 0 (no limit): a sync holds its list's lock, so it must end.
@@ -597,6 +719,87 @@ impl Engine {
         self.blocklist_write(list, Vec::new(), removes, actor).await
     }
 
+    /// Remove every entry of `list` whose reference is `reference` (compared
+    /// exactly), as `actor`, under one new version, however many there are;
+    /// removing none makes no version. As with [`Engine::blocklist_write`],
+    /// the removal applies to this instance's copy before this returns, and
+    /// runs in a task of its own.
+    pub async fn blocklist_remove_reference(
+        &self, list: &str, reference: &str, actor: &str,
+    ) -> Result<ListVersion, EngineError> {
+        let (handle, categories) = self.served_list(list)?;
+        let engine = self.clone();
+        let (reference, actor) = (reference.to_string(), actor.to_string());
+        let written = tokio::spawn(async move {
+            let before = handle.copy().map(|c| c.version());
+            let (written, removed) = engine
+                .inner
+                .storage
+                .blocklist_remove_reference(&handle.name, &reference, &actor)
+                .await?;
+            // The reference stays out of the log, like hashes.
+            tracing::info!(
+                subject = %actor,
+                list = %handle.name,
+                changed = written.changed,
+                version = written.version,
+                "blocklist entries removed by reference"
+            );
+            engine
+                .apply_written(&handle, &categories, &[], &removed, before, &written)
+                .await;
+            Ok(written)
+        });
+        self.within(joined(written)).await
+    }
+
+    /// Add the PDQ hashes of `task` that `pick` selects (see [`task_hashes`])
+    /// to `list`, each as `category` with `reference`, as `actor`: a
+    /// [`Engine::blocklist_add`] of them. Refused, before anything is
+    /// written and in this order, for a task that isn't
+    /// [`TaskState::Completed`] ([`EngineError::Precondition`]), a category
+    /// the models matching `list` don't name ([`EngineError::Invalid`]), a
+    /// selection [`task_hashes`] refuses, and a selection of more than
+    /// [`BLOCKLIST_WRITE_MAX`] hashes ([`EngineError::Invalid`]). Whether the
+    /// caller may read `task` is for the caller to check.
+    pub async fn blocklist_add_task(
+        &self, list: &str, task: &Task, pick: &TaskHashes, category: u32,
+        reference: Option<String>, actor: &str,
+    ) -> Result<ListVersion, EngineError> {
+        let (_, categories) = self.served_list(list)?;
+        if task.state != TaskState::Completed {
+            return Err(EngineError::Precondition(format!(
+                "task '{}' is {}: only a completed task's hashes can be added",
+                task.id,
+                task.state.as_str()
+            )));
+        }
+        if !categories.contains(&category) {
+            return Err(EngineError::Invalid(format!(
+                "category {category} is not one of the categories of the models matching \
+                 blocklist '{list}'"
+            )));
+        }
+        let hashes = task_hashes(task, pick)?;
+        if hashes.len() > BLOCKLIST_WRITE_MAX {
+            return Err(EngineError::Invalid(format!(
+                "{} hashes selected from task '{}'; at most {BLOCKLIST_WRITE_MAX} in one call: \
+                 narrow it with `model`, `hashes`, `from` and `to`",
+                hashes.len(),
+                task.id
+            )));
+        }
+        let adds = hashes
+            .into_iter()
+            .map(|hash| BlockedHash {
+                hash,
+                category,
+                reference: reference.clone(),
+            })
+            .collect();
+        self.blocklist_add(list, adds, actor).await
+    }
+
     /// Write to `list`, one this instance's models match against, under one
     /// new version, and apply the write to this instance's copy before
     /// returning, so tasks started after it see it. Adds must use categories
@@ -789,6 +992,25 @@ impl Engine {
                 .ok_or_else(|| StorageError::NoSuchList(list.to_string()))?;
             let page = storage.blocklist_page(list, after_hash, limit).await?;
             Ok((page, header))
+        })
+        .await
+    }
+
+    /// The active entry of `list` for `hash` (compared lowercased), read from
+    /// the database: `None` when the list doesn't have it (never added, or
+    /// removed). Only for a list this instance's models match against.
+    pub async fn blocklist_get(
+        &self, list: &str, hash: &str,
+    ) -> Result<Option<BlockedHash>, EngineError> {
+        self.served_list(list)?;
+        self.within(async {
+            let storage = &self.inner.storage;
+            let entry = storage.blocklist_get(list, hash).await?;
+            // No entry: say so for a list that isn't there either.
+            if entry.is_none() && storage.blocklist_header(list).await?.is_none() {
+                return Err(StorageError::NoSuchList(list.to_string()).into());
+            }
+            Ok(entry)
         })
         .await
     }

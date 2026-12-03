@@ -391,6 +391,7 @@ async fn a_repeated_request_id_returns_the_existing_task() {
         run: Run::Models(vec!["nope".into()]),
         metadata: Default::default(),
         request_id: Some(rid.into()),
+        content_hash: None,
     };
     let same = f
         .engine
@@ -423,7 +424,7 @@ const PIPELINE: &str = r#"
     architecture = "siglip"
     repo = "test/siglip"
     labels = ["food", "sports"]
-    early_exit = { labels = [1], threshold = 0.7 }
+    trigger = { labels = [1], threshold = 0.7 }
     video_strategy = "s"
     [models.general]
     architecture = "vit"
@@ -495,6 +496,22 @@ async fn the_catalog_lists_models_labels_and_pipelines() {
     assert_eq!(gate.trigger.labels, [1]);
     assert_eq!(p.steps[1].models, ["category"]);
     assert!(p.steps[1].stop_if.is_none());
+
+    // The revisions new results and tasks would record; none for a disabled
+    // model (it gives none).
+    let config = f.engine.config();
+    for m in [&catalog.models[0], nsfw] {
+        assert_eq!(
+            m.config_revision.as_deref(),
+            f.engine.config_revision(&m.name).as_deref(),
+        );
+        assert!(m.config_revision.as_deref().unwrap().starts_with("cfg1:"));
+    }
+    assert_eq!(catalog.models[1].config_revision, None);
+    assert_eq!(
+        p.revision,
+        apollo_inference::pipeline_revision(&config.pipelines["moderation"])
+    );
 }
 
 #[tokio::test]
@@ -756,6 +773,7 @@ async fn metrics_render_in_the_prometheus_format() {
         run: Run::Models(vec!["nope".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     assert!(f.engine.submit(bad, None).await.is_err());
     f.engine.note_refused("metrics");
@@ -1108,6 +1126,7 @@ fn local_file_submission() -> Submission {
         run: Run::Models(vec!["nsfw".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     }
 }
 
@@ -2203,6 +2222,7 @@ async fn classify_hash_output(
         run: Run::Models(vec!["hash".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     let id = engine.submit(submission, None).await.unwrap().id;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2352,6 +2372,7 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
         run: Run::Models(vec!["hash".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     };
     let id = engine.submit(submission, None).await.unwrap().id;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2368,6 +2389,56 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
         task.items[0].content_hash.as_deref(),
         Some(blake3_hex(&image).as_str())
     );
+}
+
+#[tokio::test]
+async fn an_upload_hashed_by_its_caller_is_not_hashed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_config(dir.path(), 1));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let image = ppm(7);
+    // Not the image's hash, so a worker that hashed the file again would
+    // replace it.
+    let given = blake3_hex(b"hashed while staged");
+    let submission = Submission {
+        input: upload(&engine, &image),
+        run: Run::Models(vec!["hash".into()]),
+        metadata: Default::default(),
+        request_id: None,
+        content_hash: Some(given.clone()),
+    };
+    let id = engine.submit(submission, None).await.unwrap().id;
+    // Stored with the task.
+    let task = storage.get_task(&id).await.unwrap().unwrap();
+    assert_eq!(task.items[0].content_hash.as_deref(), Some(given.as_str()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let task = loop {
+        let task = storage.get_task(&id).await.unwrap().unwrap();
+        if crate::aggregate::task_terminal(task.state) {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "{id} didn't finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(task.items[0].content_hash.as_deref(), Some(given.as_str()));
+
+    // A URL's content is only known once fetched: a hash given with it is
+    // not stored.
+    let submission = Submission {
+        input: Input::Image(apollo_domain::Url {
+            main: "file:///nonexistent/apollo-test.png".into(),
+            fallback: None,
+        }),
+        run: Run::Models(vec!["hash".into()]),
+        metadata: Default::default(),
+        request_id: None,
+        content_hash: Some(given),
+    };
+    let id = engine.submit(submission, None).await.unwrap().id;
+    let task = storage.get_task(&id).await.unwrap().unwrap();
+    assert_eq!(task.items[0].content_hash, None);
 }
 
 #[tokio::test]
@@ -3568,6 +3639,113 @@ fn blocked(hash: &str, category: u32) -> apollo_domain::BlockedHash {
     }
 }
 
+/// Bits between the list entry `hash` and the closest of the image
+/// `bytes`'s 8 dihedral hashes, as a `pdq` model with `match_rotations`
+/// measures it.
+fn pdq_distance(bytes: &[u8], hash: &str) -> u32 {
+    let image = apollo_media::decode_image(bytes, None).unwrap();
+    let entry: apollo_inference::PdqHash = hash.parse().unwrap();
+    let (variants, _) = apollo_inference::pdq_dihedral_hashes(&image);
+    variants.iter().map(|v| v.distance(&entry)).min().unwrap()
+}
+
+#[tokio::test]
+async fn a_match_names_the_list_entry_it_came_from() {
+    use apollo_domain::{ListMatch, Prediction};
+
+    let f = fixture_with(&pdq_db_config(256)).await;
+    let image = ppm(7);
+    let exact = pdq_hex(&image);
+    // Three bits from the image's hash, and a hash that is lower but farther.
+    let near = {
+        let mut h: apollo_inference::PdqHash = exact.parse().unwrap();
+        h.0[0] ^= 0b111;
+        h.to_string()
+    };
+    let far = "00".repeat(32);
+    let (d_near, d_far) = (pdq_distance(&image, &near), pdq_distance(&image, &far));
+    assert!(d_near > 0 && d_near < d_far, "{d_near} {d_far}");
+
+    // Before the list exists, and for a list no model here matches against.
+    assert!(matches!(
+        f.engine.blocklist_get("known", &exact).await,
+        Err(EngineError::Storage(
+            apollo_storage::StorageError::NoSuchList(_)
+        ))
+    ));
+    assert!(matches!(
+        f.engine.blocklist_get("other", &exact).await,
+        Err(EngineError::UnknownList(_))
+    ));
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    f.engine
+        .blocklist_add(
+            "known",
+            vec![
+                blocked(&far, 1),
+                blocked(&exact, 1),
+                blocked(&near, 2),
+                blocked(&far.replace("00", "11"), 2),
+            ],
+            "admin",
+        )
+        .await
+        .unwrap();
+
+    // Each category's closest entry, by the entry's own hash, with the
+    // distance its score was made from.
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert_eq!(
+        c.matches,
+        [
+            ListMatch {
+                hash: exact.clone(),
+                category: 1,
+                distance: 0,
+                at: 0.0,
+            },
+            ListMatch {
+                hash: near.clone(),
+                category: 2,
+                distance: d_near,
+                at: 0.0,
+            },
+        ]
+    );
+    assert_eq!(
+        c.predictions,
+        [
+            Prediction::new(1, "known", 1.0),
+            Prediction::new(2, "other", 1.0 - d_near as f32 / 256.0),
+        ]
+    );
+
+    // The entry behind a match, with its reference, read from the database.
+    assert_eq!(
+        f.engine.blocklist_get("known", &near).await.unwrap(),
+        Some(blocked(&near, 2))
+    );
+    assert_eq!(
+        f.engine
+            .blocklist_get("known", &exact.to_uppercase())
+            .await
+            .unwrap(),
+        Some(blocked(&exact, 1))
+    );
+    // Removed, the entry is gone, and the next match comes from the next
+    // closest.
+    f.engine
+        .blocklist_remove("known", vec![exact.clone()], "admin")
+        .await
+        .unwrap();
+    assert_eq!(f.engine.blocklist_get("known", &exact).await.unwrap(), None);
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert_eq!(
+        (c.matches[0].hash.as_str(), c.matches[0].distance),
+        (far.as_str(), d_far)
+    );
+}
+
 #[tokio::test]
 async fn a_database_list_matches_what_was_written_and_is_not_cached() {
     let f = fixture_with(&format!("[app]\nmax_retries = 0\n{}", pdq_db_config(0))).await;
@@ -3587,6 +3765,7 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -3602,6 +3781,13 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
     );
     let error = result.error.clone().unwrap();
     assert_eq!(error.kind, ErrorKind::ModelUnavailable, "{error:?}");
+    // A failure of the model's own run carries its config revision, kept
+    // through the item's failure.
+    assert!(result.config_revision.is_some(), "{result:?}");
+    assert_eq!(
+        result.config_revision.as_deref(),
+        f.engine.config_revision("hash").as_deref()
+    );
 
     // Creating it through this instance loads it here.
     let header = f.engine.blocklist_create("known", "admin").await.unwrap();
@@ -3821,6 +4007,7 @@ async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -3914,6 +4101,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -3945,6 +4133,10 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
         assert!(s.classification.predictions.is_empty(), "{s:?}");
     }
     assert!(scan.aggregated.predictions.is_empty(), "{scan:?}");
+    assert!(scan.aggregated.matches.is_empty(), "{scan:?}");
+    // Checked against the list, and nothing matched.
+    let r = &task.items[0].results["hash"];
+    assert!(!r.triggered() && !r.low_quality, "{r:?}");
 
     // The next scan matches against the new version.
     let again = engine.ensure_upload_dir().unwrap().join("again.mp4");
@@ -3959,6 +4151,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
+                content_hash: None,
             },
             None,
         )
@@ -3976,6 +4169,324 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
                 && s.classification.predictions.len() == 1),
         "{scan:?}"
     );
+    assert_eq!(task.items[0].results["hash"].triggered_labels, [1]);
+    // Each frame names the entry; the scan names it once, with the closest
+    // any frame came and the first frame that came that close.
+    let entry = "ab".repeat(32);
+    let frames: Vec<(f64, u32)> = scan
+        .samples
+        .iter()
+        .map(|s| {
+            let m = &s.classification.matches;
+            assert_eq!(m.len(), 1, "{s:?}");
+            assert_eq!((m[0].hash.as_str(), m[0].category), (entry.as_str(), 1));
+            (s.start, m[0].distance)
+        })
+        .collect();
+    let closest = frames.iter().map(|f| f.1).min().unwrap();
+    let first = frames.iter().find(|f| f.1 == closest).unwrap().0;
+    assert_eq!(
+        scan.aggregated.matches,
+        [apollo_domain::ListMatch {
+            hash: entry,
+            category: 1,
+            distance: closest,
+            at: first,
+        }]
+    );
+    // Each frame's score is its own distance's.
+    for s in &scan.samples {
+        let d = s.classification.matches[0].distance;
+        assert_eq!(
+            s.classification.predictions[0].score,
+            1.0 - d as f32 / 256.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_removal_by_reference_applies_here_before_it_returns() {
+    let f = fixture_with(&pdq_db_config(0)).await;
+    let (image, other) = (ppm(7), ppm(99));
+    let (hash, other_hash) = (pdq_hex(&image), pdq_hex(&other));
+    assert!(matches!(
+        f.engine
+            .blocklist_remove_reference("other", "case 7", "admin")
+            .await,
+        Err(EngineError::UnknownList(_))
+    ));
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let kept = apollo_domain::BlockedHash {
+        reference: Some("case 8".into()),
+        ..blocked(&other_hash, 2)
+    };
+    f.engine
+        .blocklist_add("known", vec![blocked(&hash, 1), kept.clone()], "admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &image)).await,
+        ["known"]
+    );
+
+    // Removed by its reference: gone from this instance's copy at once.
+    let removed = f
+        .engine
+        .blocklist_remove_reference("known", "case 7", "admin")
+        .await
+        .unwrap();
+    assert_eq!((removed.version, removed.changed), (2, 1));
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(2));
+    assert!(!f.engine.blocklist_copy_has("known", &hash));
+    assert!(f.engine.blocklist_copy_has("known", &other_hash));
+    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    assert!(c.predictions.is_empty(), "{c:?}");
+    assert_eq!(c.list_version, Some(2));
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &other)).await,
+        ["other"]
+    );
+    // Again: nothing to remove, no version.
+    let again = f
+        .engine
+        .blocklist_remove_reference("known", "case 7", "admin")
+        .await
+        .unwrap();
+    assert_eq!((again.version, again.changed), (2, 0));
+    let (page, _) = f.engine.blocklist_page("known", None, 10).await.unwrap();
+    assert_eq!(page, [kept]);
+}
+
+/// [`pdq_db_config`] with `emit_hashes`, and two more `pdq` models on the
+/// list: `twin`, also returning hashes, and `plain`, which doesn't.
+fn pdq_db_emitting_config() -> String {
+    let model = |name: &str, emit: bool| {
+        format!(
+            "[models.{name}]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
+             list = \"known\"\ncategories = {{ 1 = \"known\", 2 = \"other\" }}\n\
+             min_quality = 0\nemit_hashes = {emit}\n"
+        )
+    };
+    format!(
+        "{}{}{}",
+        pdq_db_config(0).replace("min_quality = 0\n", "min_quality = 0\nemit_hashes = true\n"),
+        model("twin", true),
+        model("plain", false)
+    )
+}
+
+#[tokio::test]
+async fn a_finished_tasks_hashes_go_on_a_list() {
+    use crate::TaskHashes;
+
+    let f = fixture_with(&pdq_db_emitting_config()).await;
+    // A model whose list never loaded fails: the list comes first.
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let image = ppm(7);
+    let hash = pdq_hex(&image);
+    let task = run_to_end(
+        &f.engine,
+        &f.storage,
+        upload(&f.engine, &image),
+        Run::Models(vec!["hash".into(), "twin".into(), "plain".into()]),
+    )
+    .await;
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+
+    // Every result's hashes, each once (two models returned the same one).
+    let all = crate::task_hashes(&task, &TaskHashes::default()).unwrap();
+    assert_eq!(all, std::slice::from_ref(&hash));
+    let pick = |model: Option<&str>, hashes: Vec<String>, between| TaskHashes {
+        model: model.map(str::to_string),
+        hashes,
+        between,
+    };
+    assert_eq!(
+        crate::task_hashes(&task, &pick(Some("twin"), vec![], None)).unwrap(),
+        std::slice::from_ref(&hash)
+    );
+    assert_eq!(
+        crate::task_hashes(&task, &pick(None, vec![hash.to_uppercase()], None)).unwrap(),
+        std::slice::from_ref(&hash)
+    );
+    // A model that returned none, one the task never ran, a hash it doesn't
+    // have, and a time range (an image has no frames).
+    let other = "ab".repeat(32);
+    for (p, refused) in [
+        (
+            pick(Some("plain"), vec![], None),
+            "model 'plain' returned no PDQ hashes",
+        ),
+        (
+            pick(Some("nope"), vec![], None),
+            "no result of model 'nope'",
+        ),
+        (
+            pick(None, vec![hash.clone(), other.clone()], None),
+            "hashes[1] is not among the PDQ hashes selected",
+        ),
+        (
+            pick(None, vec![hash.clone(), hash.to_uppercase()], None),
+            "hashes[1] repeats an earlier hash",
+        ),
+        (
+            pick(None, vec!["abc".into()], None),
+            "hashes[0] is not a PDQ hash",
+        ),
+        (
+            pick(None, vec![], Some((0.0, 10.0))),
+            "of a video frame from 0 to 10",
+        ),
+    ] {
+        let e = crate::task_hashes(&task, &p).unwrap_err();
+        assert!(e.to_string().contains(refused), "{e}");
+        assert!(!e.to_string().contains(&other), "{e}");
+        let precondition = matches!(e, EngineError::Precondition(_));
+        assert_eq!(
+            precondition,
+            refused.contains("returned no") || refused.contains("video frame"),
+            "{e:?}"
+        );
+    }
+
+    // Refused, writing nothing: a list no model here matches against, a
+    // category the models don't name, and a task not finished.
+    let add = |category: u32, pick: TaskHashes| {
+        let (engine, task) = (f.engine.clone(), task.clone());
+        async move {
+            engine
+                .blocklist_add_task(
+                    "known",
+                    &task,
+                    &pick,
+                    category,
+                    Some("case 9".into()),
+                    "admin",
+                )
+                .await
+        }
+    };
+    assert!(matches!(
+        f.engine
+            .blocklist_add_task("other", &task, &TaskHashes::default(), 1, None, "admin")
+            .await,
+        Err(EngineError::UnknownList(_))
+    ));
+    assert!(matches!(
+        add(9, TaskHashes::default()).await,
+        Err(EngineError::Invalid(_))
+    ));
+    let unfinished = Task {
+        state: TaskState::Processing,
+        ..task.clone()
+    };
+    assert!(matches!(
+        f.engine
+            .blocklist_add_task(
+                "known",
+                &unfinished,
+                &TaskHashes::default(),
+                1,
+                None,
+                "admin"
+            )
+            .await,
+        Err(EngineError::Precondition(_))
+    ));
+    assert_eq!(f.engine.blocklist_copy_version("known"), Some(0));
+
+    // Added with the category and reference, and matched at once.
+    let written = add(1, TaskHashes::default()).await.unwrap();
+    assert_eq!((written.version, written.changed), (1, 1));
+    assert_eq!(
+        f.engine.blocklist_get("known", &hash).await.unwrap(),
+        Some(apollo_domain::BlockedHash {
+            hash: hash.clone(),
+            category: 1,
+            reference: Some("case 9".into()),
+        })
+    );
+    assert_eq!(
+        classify_hash(&f.engine, &f.storage, upload(&f.engine, &image)).await,
+        ["known"]
+    );
+    // Again: left alone.
+    let again = add(1, TaskHashes::default()).await.unwrap();
+    assert_eq!((again.version, again.changed), (1, 0));
+}
+
+#[tokio::test]
+async fn a_videos_frame_hashes_go_on_a_list_by_time() {
+    use crate::TaskHashes;
+
+    if !apollo_media::testing::have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let f = fixture_with(&pdq_db_emitting_config()).await;
+    f.engine.blocklist_create("known", "admin").await.unwrap();
+    let video = apollo_media::testing::sample_video(f._dir.path());
+    let path = f.engine.ensure_upload_dir().unwrap().join("clip.mp4");
+    std::fs::copy(&video, &path).unwrap();
+    let input = Input::Bytes {
+        path,
+        kind: MediaKind::Video,
+    };
+    let task = run_to_end(
+        &f.engine,
+        &f.storage,
+        input,
+        Run::Models(vec!["hash".into()]),
+    )
+    .await;
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &task.items[0].results["hash"].output else {
+        panic!("no scan in {task:?}");
+    };
+    let frames = &scan.aggregated.hashes;
+    assert!(frames.len() > 2, "{frames:?}");
+
+    // The frames up to the second hash's time, both ends included.
+    let to = frames[1].at;
+    let early: Vec<String> = frames
+        .iter()
+        .filter(|h| h.at <= to)
+        .map(|h| h.hash.clone())
+        .collect();
+    assert!(early.len() >= 2 && early.len() < frames.len(), "{frames:?}");
+    let between = TaskHashes {
+        between: Some((0.0, to)),
+        ..TaskHashes::default()
+    };
+    assert_eq!(crate::task_hashes(&task, &between).unwrap(), early);
+    // From the first hash's time exactly: one fewer.
+    let later = TaskHashes {
+        between: Some((frames[1].at, to)),
+        ..TaskHashes::default()
+    };
+    assert_eq!(
+        crate::task_hashes(&task, &later).unwrap(),
+        early[early.len() - 1..]
+    );
+    // A hash outside the range is refused, by its place.
+    let outside = TaskHashes {
+        hashes: vec![frames[frames.len() - 1].hash.clone()],
+        ..between.clone()
+    };
+    let e = crate::task_hashes(&task, &outside).unwrap_err();
+    assert!(e.to_string().contains("hashes[0]"), "{e}");
+
+    let written = f
+        .engine
+        .blocklist_add_task("known", &task, &between, 2, None, "admin")
+        .await
+        .unwrap();
+    assert_eq!((written.version, written.changed), (1, early.len() as u64));
+    let (page, _) = f.engine.blocklist_page("known", None, 100).await.unwrap();
+    let mut stored: Vec<String> = page.into_iter().map(|e| e.hash).collect();
+    let mut want = early.clone();
+    stored.sort();
+    want.sort();
+    assert_eq!(stored, want);
 }
 
 /// The task `id` once it finished.
@@ -3989,4 +4500,1019 @@ async fn wait_terminal(storage: &Arc<dyn Storage>, id: &str) -> Task {
         assert!(Instant::now() < deadline, "{id} didn't finish");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+// ------------------------------- triggers -------------------------------
+
+/// Run `run` on `input` with `engine`, and the task once it finished.
+async fn run_to_end(engine: &Engine, storage: &Arc<dyn Storage>, input: Input, run: Run) -> Task {
+    let submission = Submission {
+        input,
+        run,
+        metadata: Default::default(),
+        request_id: None,
+        content_hash: None,
+    };
+    let id = engine.submit(submission, None).await.unwrap().id;
+    wait_terminal(storage, &id).await
+}
+
+#[tokio::test]
+async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    // Matches any image, as category 1.
+    let toml = pdq_config(dir.path(), 1);
+    let config = config_in(&dir, &toml);
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let hash = || Run::Models(vec!["hash".into()]);
+    let result = |task: &Task| task.items[0].results["hash"].clone();
+
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    let r = result(&task);
+    assert_eq!(r.state, ModelState::Done);
+    assert_eq!(
+        (r.triggered_labels.as_slice(), r.low_quality),
+        (&[1][..], false)
+    );
+    // The list entry it matched.
+    let Some(apollo_domain::ModelOutput::Classification(c)) = &r.output else {
+        panic!("no classification in {r:?}");
+    };
+    let entry = "ab".repeat(32);
+    assert_eq!(
+        c.matches,
+        [apollo_domain::ListMatch {
+            hash: entry.clone(),
+            category: 1,
+            distance: pdq_distance(&ppm(7), &entry),
+            at: 0.0,
+        }]
+    );
+    // From the cache: the same, matches included.
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert_eq!(result(&task), r);
+
+    // Below `min_quality`: no match, and it says it could not check.
+    engine
+        .reload(
+            config_in(
+                &dir,
+                &toml.replace("min_quality = 0\n", "min_quality = 100\n"),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+        let r = result(&task);
+        assert_eq!(r.state, ModelState::Done);
+        assert!(r.triggered_labels.is_empty() && r.low_quality, "{r:?}");
+    }
+    assert_eq!(cache_hits(&engine), 2, "the second from the cache");
+
+    // Checked, and nothing within reach: clean.
+    engine
+        .reload(
+            config_in(
+                &dir,
+                &toml.replace("max_distance = 256", "max_distance = 0"),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    let r = result(&task);
+    assert_eq!(r.state, ModelState::Done);
+    assert!(r.triggered_labels.is_empty() && !r.low_quality, "{r:?}");
+    let Some(apollo_domain::ModelOutput::Classification(c)) = &r.output else {
+        panic!("no classification in {r:?}");
+    };
+    assert!(c.matches.is_empty(), "{c:?}");
+}
+
+#[tokio::test]
+async fn a_result_from_the_url_cache_says_what_fired() {
+    use apollo_domain::{Classification, ModelOutput, Prediction};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_config(dir.path(), 1));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let key = engine.cache_key("hash").unwrap();
+
+    // Both the url->content hint and the content's result are cached, so
+    // nothing is fetched.
+    let cases = [
+        (
+            "https://example.invalid/match.png",
+            Classification::new(vec![Prediction::new(1, "known", 1.0)]),
+            (vec![1], false),
+        ),
+        (
+            "https://example.invalid/poor.png",
+            Classification {
+                low_quality: true,
+                ..Classification::default()
+            },
+            (vec![], true),
+        ),
+    ];
+    for (i, (url, output, want)) in cases.into_iter().enumerate() {
+        let content = blake3_hex(url.as_bytes()).replace('0', "f");
+        storage
+            .cache_store(
+                "t",
+                &content,
+                "hash",
+                &key,
+                &ModelOutput::Classification(output),
+                Fence::Unchecked,
+            )
+            .await
+            .unwrap();
+        storage
+            .url_cache_store(
+                "t",
+                &blake3_hex(url.as_bytes()),
+                "hash",
+                &key,
+                &content,
+                Fence::Unchecked,
+            )
+            .await
+            .unwrap();
+        let input = Input::Image(apollo_domain::Url {
+            main: url.into(),
+            fallback: None,
+        });
+        let task = run_to_end(&engine, &storage, input, Run::Models(vec!["hash".into()])).await;
+        assert_eq!(task.state, TaskState::Completed, "{task:?}");
+        assert_eq!(cache_hits(&engine), i as u64 + 1);
+        let r = &task.items[0].results["hash"];
+        assert_eq!(r.state, ModelState::Done);
+        assert_eq!((r.triggered_labels.clone(), r.low_quality), want, "{url}");
+        assert_eq!(
+            r.config_revision.as_deref(),
+            engine.config_revision("hash").as_deref()
+        );
+    }
+}
+
+/// Two `pdq` models, `first` and `second`, both matching any image as
+/// category 1, in the pipeline `p`: `first`'s gate stops it on category
+/// `gate`.
+fn gated_pipeline(dir: &std::path::Path, gate: u32) -> String {
+    let list = dir.join("list.txt");
+    std::fs::write(&list, format!("{} 1\n", "ab".repeat(32))).unwrap();
+    let model = |name: &str| {
+        format!(
+            "[models.{name}]\narchitecture = \"pdq\"\nhash_list = \"{}\"\n\
+             categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = 256\nmin_quality = 0\n",
+            list.display()
+        )
+    };
+    format!(
+        "{}{}[pipelines.p]\nsteps = [\n\
+         {{ model = \"first\", order = 1, stop_if = {{ labels = [{gate}], threshold = 0.01 }} }},\n\
+         {{ model = \"second\", order = 2 }},\n]\n",
+        model("first"),
+        model("second"),
+    )
+}
+
+#[tokio::test]
+async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &gated_pipeline(dir.path(), 1));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let pipeline = || Run::Pipeline("p".into());
+
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    assert_eq!(task.state, TaskState::Completed);
+    let item = &task.items[0];
+    assert_eq!(item.stopped_by.as_deref(), Some("first"));
+    assert_eq!(item.results["first"].triggered_labels, [1]);
+    assert_eq!(item.results["second"].state, ModelState::Skipped);
+    assert!(item.results["second"].triggered_labels.is_empty());
+
+    // A gate on another category doesn't fire: every step runs.
+    engine
+        .reload(config_in(&dir, &gated_pipeline(dir.path(), 2)), None)
+        .await
+        .unwrap();
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let item = &task.items[0];
+    assert_eq!(item.stopped_by, None);
+    assert_eq!(item.results["second"].state, ModelState::Done);
+    assert_eq!(item.results["second"].triggered_labels, [1]);
+
+    // Resumed under that config after an earlier run's gate had fired: the
+    // gate's name stays only while a later step it skipped stays SKIPPED.
+    for (skipped, want) in [(false, None), (true, Some("first"))] {
+        let mut item = Item::new(
+            upload(&engine, &ppm(7)),
+            vec!["first".into(), "second".into()],
+            Some("p".into()),
+        );
+        if skipped {
+            item.results.insert("second".into(), ModelResult::skipped());
+        }
+        let id = format!("resumed-{skipped}");
+        let mut task = Task::new(&id, vec![item], None);
+        task.state = TaskState::Processing;
+        storage.create_task(&task, None, None).await.unwrap();
+        assert!(
+            storage
+                .set_item_stopped_by(&id, 0, Some("first"), Fence::Unchecked)
+                .await
+                .unwrap()
+        );
+        let task = storage.get_task(&id).await.unwrap().unwrap();
+        run_resumed(&engine, task).await;
+        let item = &storage.get_task(&id).await.unwrap().unwrap().items[0];
+        assert_eq!(item.state, ItemState::Completed);
+        assert_eq!(item.stopped_by.as_deref(), want, "skipped: {skipped}");
+        let second = if skipped {
+            ModelState::Skipped
+        } else {
+            ModelState::Done
+        };
+        assert_eq!(item.results["second"].state, second);
+    }
+}
+
+#[tokio::test]
+async fn a_pdq_scan_fires_on_frames_that_matched_and_says_when_none_could_be_hashed() {
+    if !apollo_media::testing::have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // Every frame matches as category 1, and its trigger marks segments.
+    let toml = format!(
+        "{}min_quality = 50\nvideo_strategy = \"s\"\ntrigger = {{ labels = [1], threshold = 0.01 }}\n\
+         [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 4\n",
+        pdq_config(dir.path(), 1)
+            .replace("[cache]\n", "")
+            .replace("min_quality = 0\n", "")
+    );
+    let config = config_in(&dir, &toml);
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let video = apollo_media::testing::sample_video(dir.path());
+    let clip = |name: &str| {
+        let path = engine.ensure_upload_dir().unwrap().join(name);
+        std::fs::copy(&video, &path).unwrap();
+        Input::Bytes {
+            path,
+            kind: MediaKind::Video,
+        }
+    };
+    let hash = || Run::Models(vec!["hash".into()]);
+
+    let task = run_to_end(&engine, &storage, clip("a.mp4"), hash()).await;
+    let r = &task.items[0].results["hash"];
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &r.output else {
+        panic!("no scan in {task:?}");
+    };
+    assert!(!scan.segments.is_empty(), "{scan:?}");
+    assert_eq!(
+        (r.triggered_labels.as_slice(), r.low_quality),
+        (&[1][..], false)
+    );
+
+    // A video of one colour: no frame good enough to hash.
+    let flat = engine.ensure_upload_dir().unwrap().join("flat.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=c=gray:size=64x48:rate=10")
+        .args(["-t", "4", "-pix_fmt", "yuv420p"])
+        .arg(&flat)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(made, "could not create the flat video");
+    let flat = Input::Bytes {
+        path: flat,
+        kind: MediaKind::Video,
+    };
+    let task = run_to_end(&engine, &storage, flat, hash()).await;
+    let r = &task.items[0].results["hash"];
+    assert_eq!(r.state, ModelState::Done);
+    assert!(r.triggered_labels.is_empty() && r.low_quality, "{r:?}");
+}
+
+// --------------------------- config revisions ---------------------------
+
+#[tokio::test]
+async fn a_scan_resumed_from_saved_frames_carries_no_config_revision() {
+    if !apollo_media::testing::have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "{}video_strategy = \"s\"\n\
+         [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 4\n",
+        pdq_config(dir.path(), 1).replace("[cache]\n", "")
+    );
+    let config = config_in(&dir, &toml);
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let video = apollo_media::testing::sample_video(dir.path());
+    let clip = |name: &str| {
+        let path = engine.ensure_upload_dir().unwrap().join(name);
+        std::fs::copy(&video, &path).unwrap();
+        Input::Bytes {
+            path,
+            kind: MediaKind::Video,
+        }
+    };
+
+    // A whole scan records the revision.
+    let task = run_to_end(
+        &engine,
+        &storage,
+        clip("a.mp4"),
+        Run::Models(vec!["hash".into()]),
+    )
+    .await;
+    let r = &task.items[0].results["hash"];
+    assert_eq!(r.state, ModelState::Done);
+    assert!(r.config_revision.is_some(), "{r:?}");
+    assert_eq!(
+        r.config_revision.as_deref(),
+        engine.config_revision("hash").as_deref()
+    );
+    let Some(apollo_domain::ModelOutput::Scan(scan)) = &r.output else {
+        panic!("no scan in {task:?}");
+    };
+
+    // One that resumes from a frame an interrupted run saved (whose config
+    // nothing records) carries none.
+    let mut resumed = Task::new(
+        "resumed",
+        vec![Item::new(clip("b.mp4"), vec!["hash".into()], None)],
+        None,
+    );
+    resumed.state = TaskState::Processing;
+    storage.create_task(&resumed, None, None).await.unwrap();
+    storage
+        .upsert_model_result(
+            "resumed",
+            0,
+            "hash",
+            &ModelResult::processing(),
+            Fence::Unchecked,
+        )
+        .await
+        .unwrap();
+    storage
+        .append_samples("resumed", 0, "hash", &scan.samples[..1], Fence::Unchecked)
+        .await
+        .unwrap();
+    let resumed = storage.get_task("resumed").await.unwrap().unwrap();
+    run_resumed(&engine, resumed).await;
+    let task = storage.get_task("resumed").await.unwrap().unwrap();
+    let r = &task.items[0].results["hash"];
+    assert_eq!(r.state, ModelState::Done, "{task:?}");
+    assert_eq!(r.config_revision, None, "{r:?}");
+}
+
+#[tokio::test]
+async fn a_result_records_the_config_revision_it_was_given_under() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = |threshold: f32| {
+        format!(
+            "{}trigger = {{ labels = [1], threshold = {threshold} }}\n",
+            pdq_config(dir.path(), 1)
+        )
+    };
+    let config = config_in(&dir, &toml(0.5));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let hash = || Run::Models(vec!["hash".into()]);
+    let revision = |task: &Task| task.items[0].results["hash"].config_revision.clone();
+
+    let first = engine.config_revision("hash").unwrap().to_string();
+    assert!(first.starts_with("cfg1:"), "{first}");
+    let fresh = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(fresh.items[0].results["hash"].state, ModelState::Done);
+    assert_eq!(revision(&fresh).as_deref(), Some(first.as_str()));
+    // From the cache: the same.
+    let cached = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(cache_hits(&engine), 1);
+    assert_eq!(revision(&cached), revision(&fresh));
+    // A plain set of models follows no pipeline.
+    assert_eq!(fresh.items[0].pipeline_revision, None);
+
+    // Another threshold: new results carry another revision, the ones given
+    // before keep theirs.
+    engine
+        .reload(config_in(&dir, &toml(0.9)), None)
+        .await
+        .unwrap();
+    let second = engine.config_revision("hash").unwrap().to_string();
+    assert_ne!(second, first);
+    let after = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    assert_eq!(revision(&after).as_deref(), Some(second.as_str()));
+    let before = storage.get_task(&fresh.id).await.unwrap().unwrap();
+    assert_eq!(revision(&before).as_deref(), Some(first.as_str()));
+    // ListModels reports the current one.
+    let catalog = engine.catalog().await.unwrap();
+    assert_eq!(
+        catalog.models[0].config_revision.as_deref(),
+        Some(second.as_str())
+    );
+
+    // A scheduling setting leaves it as it was.
+    engine
+        .reload(
+            config_in(&dir, &format!("{}priority = 5\ntimeout = 9\n", toml(0.9))),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.config_revision("hash").as_deref(),
+        Some(second.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &gated_pipeline(dir.path(), 1));
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::new(Arc::new(config), storage.clone(), None);
+    let pipeline = || Run::Pipeline("p".into());
+    let current =
+        |engine: &Engine| apollo_inference::pipeline_revision(&engine.config().pipelines["p"]);
+
+    let first = current(&engine);
+    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let item = &task.items[0];
+    assert_eq!(item.pipeline_revision.as_deref(), Some(first.as_str()));
+    // Each result, its model's revision; a skipped one, none.
+    assert_eq!(
+        item.results["first"].config_revision.as_deref(),
+        engine.config_revision("first").as_deref()
+    );
+    assert_eq!(item.results["second"].state, ModelState::Skipped);
+    assert_eq!(item.results["second"].config_revision, None);
+    let catalog = engine.catalog().await.unwrap();
+    assert_eq!(catalog.pipelines[0].revision, first);
+
+    // Another gate: another revision for new tasks, not for the one before.
+    engine
+        .reload(config_in(&dir, &gated_pipeline(dir.path(), 2)), None)
+        .await
+        .unwrap();
+    let second = current(&engine);
+    assert_ne!(second, first);
+    let after = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    assert_eq!(
+        after.items[0].pipeline_revision.as_deref(),
+        Some(second.as_str())
+    );
+    assert_eq!(
+        after.items[0].results["second"].config_revision.as_deref(),
+        engine.config_revision("second").as_deref()
+    );
+    let before = storage.get_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(
+        before.items[0].pipeline_revision.as_deref(),
+        Some(first.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_task_leaves_a_tombstone_that_refuses_its_key() {
+    let f = fixture_with(NSFW).await;
+    let upload = staged_upload(&f.engine, "deleted.bin");
+    let mut earlier = task(
+        "earlier",
+        TaskState::Completed,
+        ItemState::Completed,
+        Some(upload.clone()),
+    );
+    earlier.request_id = Some("order-7".into());
+    earlier.owner = Some("alice".into());
+    earlier.metadata.insert("record".into(), "7".into());
+    earlier.items[0].content_hash = Some("c1".into());
+    let storage = f.storage.clone();
+    storage.create_task(&earlier, None, None).await.unwrap();
+    let output = apollo_domain::ModelOutput::Classification(Default::default());
+    for content in ["c1", "c2"] {
+        storage
+            .cache_store("earlier", content, "m", "rev", &output, Fence::Unchecked)
+            .await
+            .unwrap();
+    }
+    let tomb = f.engine.delete_task("earlier").await.unwrap();
+    assert_eq!(tomb.state, TaskState::Deleted);
+    assert!(tomb.items.is_empty() && tomb.metadata.is_empty());
+    assert_eq!(tomb.request_id.as_deref(), Some("order-7"));
+    assert_eq!(tomb.owner.as_deref(), Some("alice"));
+    assert!(!upload.exists(), "the staged upload is removed");
+    assert!(
+        storage
+            .cache_lookup("c1", "m", "rev", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .cache_lookup("c2", "m", "rev", 0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // The key is not run again: a resubmission is refused (whatever it
+    // holds), and the tombstone stays the key's task.
+    let resubmit = Submission {
+        request_id: Some("order-7".into()),
+        ..local_file_submission()
+    };
+    let err = f
+        .engine
+        .submit(resubmit.clone(), Some("alice".into()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Precondition(m) if m == "task 'earlier' was deleted; use a new request_id"),
+        "{err}"
+    );
+    assert_eq!(
+        f.engine
+            .find_request_settled(Some("alice"), "order-7")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("earlier")
+    );
+    // Another owner's same key is another task.
+    let other = f.engine.submit(resubmit, Some("bob".into())).await.unwrap();
+    assert!(!other.existing);
+
+    // Deleting again, or cancelling it, leaves it as it is.
+    assert_eq!(f.engine.delete_task("earlier").await.unwrap(), tomb);
+    f.engine.cancel("earlier").await.unwrap();
+    assert_eq!(f.engine.get_task("earlier").await.unwrap().unwrap(), tomb);
+    assert!(matches!(
+        f.engine.delete_task("missing").await,
+        Err(EngineError::UnknownTask(_))
+    ));
+
+    // Listed only when asked for by name; counted in the status.
+    let alice = TaskQuery {
+        owner: Some(Some("alice".into())),
+        states: Vec::new(),
+        created_after: None,
+        created_before: None,
+        limit: 10,
+        after: None,
+    };
+    assert!(f.engine.list_tasks(&alice).await.unwrap().tasks.is_empty());
+    let deleted = f
+        .engine
+        .list_tasks(&TaskQuery {
+            states: vec![TaskState::Deleted],
+            ..alice
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted.tasks, [tomb]);
+    assert_eq!(f.engine.status().await.stored.unwrap().tasks.deleted, 1);
+    let metrics = f.engine.metrics_text().await;
+    assert!(
+        metrics.contains("apollo_tasks{state=\"deleted\"} 1"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_running_task_stops_it_with_no_webhook() {
+    let sink = Arc::new(Recorder::default());
+    let (engine, storage, _dir) =
+        engine_with_sink("[app]\nmax_concurrent = 1\n", sink.clone()).await;
+    // The only slot is taken, so the item waits for it.
+    let slot = engine.inner.gate.clone().acquire(0).await;
+    let input = upload(&engine, b"bytes");
+    let Input::Bytes { path, .. } = &input else {
+        unreachable!()
+    };
+    let path = path.clone();
+    let id = engine
+        .submit(
+            Submission {
+                input,
+                request_id: Some("r".into()),
+                ..local_file_submission()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(
+        wait_within(Duration::from_secs(5), || engine.inner.gate.snapshot().2
+            == 1)
+        .await,
+        "the item waits for the slot"
+    );
+    assert_eq!(run_lost(&engine, &id), Some(false));
+    assert!(engine.inner.uploads.lock().unwrap().contains(&path));
+    let mut watch = engine.watch(&id);
+    assert_eq!(
+        watch.next().await.unwrap().unwrap().state,
+        TaskState::Processing
+    );
+
+    let tomb = engine.delete_task(&id).await.unwrap();
+    assert_eq!(tomb.state, TaskState::Deleted);
+    // A watch yields the tombstone, and ends.
+    let seen = tokio::time::timeout(Duration::from_secs(1), watch.next())
+        .await
+        .expect("the delete is announced")
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, tomb);
+    assert!(watch.next().await.unwrap().is_none());
+    // The run stops at once, gives its place back and writes nothing more:
+    // no cancelled state, no finished webhook.
+    in_flight_drops_to_zero(&engine).await;
+    assert!(
+        wait_within(Duration::from_secs(5), || run_lost(&engine, &id).is_none()).await,
+        "the run ended"
+    );
+    assert!(!path.exists(), "the upload is removed");
+    assert!(engine.inner.uploads.lock().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(storage.get_task(&id).await.unwrap().unwrap(), tomb);
+    assert!(storage.items_pending_webhook().await.unwrap().is_empty());
+    assert!(
+        !sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, task, _)| *task == id),
+        "no event for a deleted task"
+    );
+    drop(slot);
+    assert_eq!(engine.inner.gate.snapshot(), (1, 0, 0));
+    // Its key isn't run again.
+    let again = engine
+        .submit(
+            Submission {
+                request_id: Some("r".into()),
+                ..local_file_submission()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(again, EngineError::Precondition(_)), "{again}");
+}
+
+#[tokio::test]
+async fn a_run_whose_task_was_deleted_elsewhere_removes_its_upload() {
+    let f = fixture().await;
+    let upload = staged_upload(&f.engine, "elsewhere.bin");
+    let token = "mine";
+    f.storage
+        .create_task(
+            &task(
+                "t",
+                TaskState::Queued,
+                ItemState::Queued,
+                Some(upload.clone()),
+            ),
+            Some(&f.engine.lease(token)),
+            None,
+        )
+        .await
+        .unwrap();
+    // Another instance deletes it, straight in the database, before this
+    // run starts: the start finds the claim gone.
+    f.storage.delete_task("t").await.unwrap().unwrap();
+    assert!(upload.exists());
+    let run = f
+        .engine
+        .register("t", token.into(), Instant::now())
+        .unwrap();
+    let task = task(
+        "t",
+        TaskState::Queued,
+        ItemState::Queued,
+        Some(upload.clone()),
+    );
+    let reservations = vec![f.engine.reserve_resumed(&["m".into()])];
+    f.engine.run_task(task, run, reservations).await;
+    assert!(
+        !upload.exists(),
+        "the run removes the deleted task's upload"
+    );
+    assert_eq!(
+        f.storage.get_task("t").await.unwrap().unwrap().state,
+        TaskState::Deleted
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_its_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_config(dir.path(), 1));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
+    let engine = Engine::new(Arc::new(config), Arc::new(store), None);
+    let key = engine.cache_key("hash").unwrap();
+    let content = blake3_hex(&ppm(7));
+    let submit = |input: Input| Submission {
+        input,
+        run: Run::Models(vec!["hash".into()]),
+        metadata: Default::default(),
+        request_id: None,
+        content_hash: None,
+    };
+    let cached = || async {
+        sqlite
+            .cache_lookup(&content, "hash", &key, 0)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    let path_of = |input: &Input| match input {
+        Input::Bytes { path, .. } => path.clone(),
+        _ => unreachable!(),
+    };
+
+    // Held at its first storage call after the model started; the task is
+    // deleted straight in the database meanwhile, as another instance would.
+    let input = upload(&engine, &ppm(7));
+    let path = path_of(&input);
+    gate.shut_after("upsert_model_result", false);
+    let id = engine.submit(submit(input), None).await.unwrap().id;
+    assert!(
+        wait_within(Duration::from_secs(10), || gate.is_shut()).await,
+        "the model started"
+    );
+    let deleted = sqlite.delete_task(&id).await.unwrap().unwrap();
+    assert_eq!(deleted.uploads, std::slice::from_ref(&path));
+    assert!(path.exists(), "its run still has it");
+    // This run never hears that its claim is gone: it just finishes.
+    assert_eq!(run_lost(&engine, &id), Some(false));
+    gate.open();
+    assert!(
+        wait_within(Duration::from_secs(10), || run_lost(&engine, &id).is_none()
+            && !path.exists())
+        .await,
+        "the run ended and removed the upload"
+    );
+    assert!(!cached().await, "the deleted content is not cached again");
+    let tomb = sqlite.get_task(&id).await.unwrap().unwrap();
+    assert_eq!(tomb.state, TaskState::Deleted);
+    assert!(tomb.items.is_empty());
+
+    // Deleted between its result's write and the cache's: not cached either.
+    let input = upload(&engine, &ppm(7));
+    gate.hold_call("cache_store");
+    let id = engine.submit(submit(input), None).await.unwrap().id;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let task = sqlite.get_task(&id).await.unwrap().unwrap();
+        if task.items[0].results["hash"].state == ModelState::Done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no result: {task:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlite.delete_task(&id).await.unwrap().unwrap();
+    gate.release_call();
+    assert!(
+        wait_within(Duration::from_secs(10), || run_lost(&engine, &id).is_none()).await,
+        "the run ended"
+    );
+    assert!(!cached().await, "the deleted content is not cached again");
+
+    // The same content in a task that isn't deleted is cached.
+    let input = upload(&engine, &ppm(7));
+    let id = engine.submit(submit(input), None).await.unwrap().id;
+    wait_terminal(&sqlite, &id).await;
+    assert!(cached().await);
+}
+
+#[tokio::test]
+async fn content_whose_hash_was_not_stored_is_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &pdq_config(dir.path(), 1));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let failing = crate::testing::FailFinish::new(sqlite.clone(), 0);
+    let hash_failures = failing.hash_failures.clone();
+    let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
+    let key = engine.cache_key("hash").unwrap();
+    let content = blake3_hex(&ppm(7));
+    let run = || async {
+        let input = upload(&engine, &ppm(7));
+        let task = run_to_end(&engine, &sqlite, input, Run::Models(vec!["hash".into()])).await;
+        assert_eq!(task.state, TaskState::Completed, "{task:?}");
+        let cached = sqlite.cache_lookup(&content, "hash", &key, 0).await;
+        (
+            task.items[0].content_hash.clone(),
+            cached.unwrap().is_some(),
+        )
+    };
+    // A delete finds the cache entries by the hash stored with the item.
+    hash_failures.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(run().await, (None, false));
+    assert_eq!(run().await, (Some(content.clone()), true));
+}
+
+#[tokio::test]
+async fn a_delete_that_fails_halfway_stops_the_run_and_can_be_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(&dir, &format!("[app]\nmax_concurrent = 1\n{NSFW}"));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let failing = crate::testing::FailFinish::new(sqlite.clone(), 0);
+    failing
+        .delete_failures
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
+    let slot = engine.inner.gate.clone().acquire(0).await;
+    let input = upload(&engine, b"bytes");
+    let Input::Bytes { path, .. } = input.clone() else {
+        unreachable!()
+    };
+    let submission = Submission {
+        input,
+        ..local_file_submission()
+    };
+    let id = engine.submit(submission, None).await.unwrap().id;
+    assert!(
+        wait_within(Duration::from_secs(5), || engine.inner.gate.snapshot().2
+            == 1)
+        .await,
+        "the item waits for the slot"
+    );
+    let err = engine.delete_task(&id).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::Storage(apollo_storage::StorageError::Contended(_))
+        ),
+        "{err}"
+    );
+    // The run still stops at once, and takes its upload along.
+    assert!(
+        wait_within(Duration::from_secs(5), || run_lost(&engine, &id).is_none()
+            && !path.exists())
+        .await,
+        "the run ended"
+    );
+    let tomb = engine.delete_task(&id).await.unwrap();
+    assert_eq!(tomb.state, TaskState::Deleted);
+    drop(slot);
+}
+
+#[tokio::test]
+async fn no_webhook_event_is_sent_for_a_deleted_task() {
+    let sink = Arc::new(Recorder::default());
+    let dir = tempfile::tempdir().unwrap();
+    let webhook = "[webhook]\nurl = \"http://127.0.0.1:1\"\n";
+    let config = config_in(&dir, &format!("{webhook}{NSFW}"));
+    let sqlite = apollo_storage::open(&config.database).await.unwrap();
+    let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
+    let engine = Engine::new(Arc::new(config), Arc::new(store), Some(sink.clone()));
+    let events = |id: &str| {
+        let events = sink.0.lock().unwrap();
+        events.iter().filter(|(_, task, _)| task == id).count()
+    };
+
+    // Finished, then deleted before its events go out.
+    for id in ["kept", "gone"] {
+        let t = task(id, TaskState::Completed, ItemState::Completed, None);
+        sqlite.create_task(&t, None, None).await.unwrap();
+    }
+    engine.delete_task("gone").await.unwrap();
+    for id in ["kept", "gone"] {
+        engine.notify_item_change(id, 0).await;
+        engine.deliver_webhook(id, 0).await;
+    }
+    assert!(
+        wait_within(Duration::from_secs(5), || events("kept") == 1).await,
+        "a task that isn't deleted has its event"
+    );
+    assert_eq!(events("gone"), 0);
+
+    // Deleted while the delivery brings the task's state up to date.
+    let t = task("late", TaskState::Processing, ItemState::Completed, None);
+    sqlite.create_task(&t, None, None).await.unwrap();
+    gate.shut_after("set_task_state", false);
+    let sender = engine.clone();
+    let delivery = tokio::spawn(async move { sender.deliver_webhook("late", 0).await });
+    assert!(
+        wait_within(Duration::from_secs(5), || gate.is_shut()).await,
+        "the delivery finishes the task first"
+    );
+    sqlite.delete_task("late").await.unwrap().unwrap();
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(5), delivery)
+        .await
+        .expect("the delivery ends")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(events("late"), 0);
+}
+
+#[tokio::test]
+async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
+    let (engine, storage, release, _dir) = held_engine(false).await;
+    let submitting = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let submission = Submission {
+                request_id: Some("r".into()),
+                ..local_file_submission()
+            };
+            engine.submit(submission, Some("alice".into())).await
+        })
+    };
+    // It found no earlier task with its key, and waits to store its own.
+    for _ in 0..200 {
+        if engine.status().await.items_in_flight == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(engine.status().await.items_in_flight, 1);
+    // Meanwhile another instance stores the key's task, and it is deleted.
+    let id = crate::request_task_id(Some("alice"), "r");
+    let mut earlier = task(&id, TaskState::Completed, ItemState::Completed, None);
+    earlier.owner = Some("alice".into());
+    earlier.request_id = Some("r".into());
+    storage.create_task(&earlier, None, None).await.unwrap();
+    storage.delete_task(&id).await.unwrap().unwrap();
+
+    release.add_permits(1);
+    let err = submitting.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Precondition(m)
+            if *m == format!("task '{id}' was deleted; use a new request_id")),
+        "{err}"
+    );
+    in_flight_drops_to_zero(&engine).await;
+    assert_eq!(
+        storage.get_task(&id).await.unwrap().unwrap().state,
+        TaskState::Deleted
+    );
+}
+
+#[tokio::test]
+async fn the_hourly_sweep_removes_only_old_uploads_of_this_process_tasks() {
+    let f = fixture().await;
+    let staged = |name: &str, age_secs: u64| {
+        let path = staged_upload(&f.engine, name);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(age_secs))
+            .unwrap();
+        path
+    };
+    let deleted = staged("deleted.bin", 7200);
+    let fresh = staged("fresh.bin", 60);
+    let queued = staged("queued.bin", 7200);
+    // A file no task here reads: perhaps of a server with another database.
+    let other = staged("other.bin", 7200);
+    for (id, path) in [
+        ("deleted", &deleted),
+        ("fresh", &fresh),
+        ("queued", &queued),
+    ] {
+        let t = task(id, TaskState::Queued, ItemState::Queued, Some(path.clone()));
+        f.storage.create_task(&t, None, None).await.unwrap();
+        f.engine.note_uploads(&t);
+    }
+    // Deleted through another instance, while not running here.
+    for id in ["deleted", "fresh"] {
+        f.storage.delete_task(id).await.unwrap().unwrap();
+    }
+    f.engine.sweep_own_uploads().await;
+    assert!(!deleted.exists(), "the deleted task's upload is removed");
+    assert!(fresh.exists(), "a young file stays");
+    assert!(queued.exists(), "a queued task keeps its upload");
+    assert!(other.exists(), "another server's file is left alone");
+    let known = || f.engine.inner.uploads.lock().unwrap().len();
+    assert_eq!(known(), 2);
+    // A file that went some other way is forgotten.
+    std::fs::remove_file(&fresh).unwrap();
+    f.engine.sweep_own_uploads().await;
+    assert_eq!(known(), 1);
 }

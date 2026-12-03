@@ -14,8 +14,8 @@ use tokio::sync::broadcast;
 
 use apollo_domain::{ItemState, ModelOutput, ModelResult, Sample, Task, TaskError, TaskState};
 use apollo_storage::{
-    ClaimMode, Claimable, Fence, Held, Lease, PendingWebhook, Renewal, Storage, StorageError,
-    TaskCursor, TaskPage, TaskQuery,
+    ClaimMode, Claimable, DeletedTask, Fence, Held, Lease, PendingWebhook, Renewal, Storage,
+    StorageError, TaskCursor, TaskPage, TaskQuery,
 };
 
 use crate::aggregate;
@@ -133,10 +133,10 @@ impl Storage for Notifying {
     // Scan checkpoints are not part of a task until its model finishes, so
     // appending them changes nothing a watcher sees.
     async fn append_samples(
-        &self, task_id: &str, item: usize, label: &str, samples: &[Sample],
-    ) -> Result<(), StorageError> {
+        &self, task_id: &str, item: usize, label: &str, samples: &[Sample], fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .append_samples(task_id, item, label, samples)
+            .append_samples(task_id, item, label, samples, fence)
             .await
     }
 
@@ -147,10 +147,10 @@ impl Storage for Notifying {
     }
 
     async fn set_steps_completed(
-        &self, task_id: &str, item: usize, label: &str, steps: u32,
-    ) -> Result<(), StorageError> {
+        &self, task_id: &str, item: usize, label: &str, steps: u32, fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .set_steps_completed(task_id, item, label, steps)
+            .set_steps_completed(task_id, item, label, steps, fence)
             .await
     }
 
@@ -264,6 +264,13 @@ impl Storage for Notifying {
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
     }
+    async fn blocklist_remove_reference(
+        &self, list: &str, reference: &str, actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await
+    }
     async fn blocklist_changes(
         &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<apollo_domain::BlocklistChange>, StorageError> {
@@ -273,6 +280,11 @@ impl Storage for Notifying {
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
+    }
+    async fn blocklist_get(
+        &self, list: &str, hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
     }
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>, StorageError> {
         self.inner.items_pending_webhook().await
@@ -310,6 +322,41 @@ impl Storage for Notifying {
         }
         Ok(written)
     }
+    async fn set_item_stopped_by(
+        &self, task_id: &str, item: usize, model: Option<&str>, fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let written = self
+            .inner
+            .set_item_stopped_by(task_id, item, model, fence)
+            .await?;
+        if written {
+            self.changed(task_id);
+        }
+        Ok(written)
+    }
+    async fn set_item_pipeline_revision(
+        &self, task_id: &str, item: usize, revision: &str, fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let written = self
+            .inner
+            .set_item_pipeline_revision(task_id, item, revision, fence)
+            .await?;
+        if written {
+            self.changed(task_id);
+        }
+        Ok(written)
+    }
+
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
+        let deleted = self.inner.delete_task(id).await;
+        // A failed delete may have made the tombstone already.
+        match &deleted {
+            Ok(Some(d)) if d.deleted_now => self.changed(id),
+            Ok(_) => {}
+            Err(_) => self.changed(id),
+        }
+        deleted
+    }
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
@@ -324,10 +371,11 @@ impl Storage for Notifying {
     }
 
     async fn cache_store(
-        &self, content_hash: &str, model: &str, revision: &str, output: &ModelOutput,
-    ) -> Result<(), StorageError> {
+        &self, task_id: &str, content_hash: &str, model: &str, revision: &str,
+        output: &ModelOutput, fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .cache_store(content_hash, model, revision, output)
+            .cache_store(task_id, content_hash, model, revision, output, fence)
             .await
     }
 
@@ -340,10 +388,11 @@ impl Storage for Notifying {
     }
 
     async fn url_cache_store(
-        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
-    ) -> Result<(), StorageError> {
+        &self, task_id: &str, url_hash: &str, model: &str, revision: &str, content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .url_cache_store(url_hash, model, revision, content_hash)
+            .url_cache_store(task_id, url_hash, model, revision, content_hash, fence)
             .await
     }
 

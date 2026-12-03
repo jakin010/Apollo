@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use apollo_domain::Task;
+use apollo_domain::{Task, TaskState};
 use apollo_storage::{ClaimMode, Delivery, PendingWebhook};
 
 use crate::live::Live;
@@ -92,11 +92,12 @@ impl Engine {
         }
     }
 
-    /// Send the task's current state as a `kind` event. A progress event for a
-    /// task that has finished meanwhile is dropped (its finished event follows),
-    /// and a finished event for a task with items still running goes out as
-    /// progress. A finished event for a task whose items have all finished but
-    /// that isn't rolled up yet rolls it up first. No bookkeeping.
+    /// Send the task's current state as a `kind` event. Nothing is sent for a
+    /// deleted task. A progress event for a task that has finished meanwhile
+    /// is dropped (its finished event follows), and a finished event for a
+    /// task with items still running goes out as progress. A finished event
+    /// for a task whose items have all finished but that isn't rolled up yet
+    /// rolls it up first. No bookkeeping.
     async fn push_webhook(
         &self, task_id: &str, item_index: usize, kind: EventKind, attempt: u32,
     ) -> Pushed {
@@ -106,6 +107,11 @@ impl Engine {
         let Some(mut task) = self.load_task_for_webhook(task_id).await else {
             return Pushed::Failed;
         };
+        // A deleted task gets no event: its data is gone, and the client
+        // asked for it to be.
+        if task.state == TaskState::Deleted {
+            return Pushed::Done;
+        }
         if kind == EventKind::Finished
             && !aggregate::task_terminal(task.state)
             && aggregate::task_terminal(aggregate::task_state_for(&task))
@@ -115,6 +121,8 @@ impl Engine {
             // a progress one taken for it. Failing that, it stays pending.
             self.rollup_task_state(task_id).await;
             match self.load_task_for_webhook(task_id).await {
+                // Deleted meanwhile.
+                Some(t) if t.state == TaskState::Deleted => return Pushed::Done,
                 Some(t) if aggregate::task_terminal(t.state) => task = t,
                 _ => return Pushed::Failed,
             }

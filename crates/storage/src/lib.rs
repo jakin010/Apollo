@@ -59,7 +59,7 @@ pub struct TaskQuery {
     /// `Some(owner)`: only that owner's tasks (`Some(None)` = tasks submitted
     /// without authentication). `None`: everyone's.
     pub owner: Option<Option<String>>,
-    /// Only these states; all when empty.
+    /// Only these states; all but deleted ones (tombstones) when empty.
     pub states: Vec<TaskState>,
     /// Created at or after / before these unix seconds.
     pub created_after: Option<i64>,
@@ -68,6 +68,14 @@ pub struct TaskQuery {
     pub limit: usize,
     /// Continue after this task (the last one of the previous page).
     pub after: Option<TaskCursor>,
+}
+
+impl TaskQuery {
+    /// Whether a task read in `state` is listed: a tombstone only when asked
+    /// for by name (a task may be deleted after its row matched the query).
+    pub(crate) fn lists(&self, state: TaskState) -> bool {
+        state != TaskState::Deleted || self.states.contains(&TaskState::Deleted)
+    }
 }
 
 /// A position in the newest-first task order.
@@ -165,6 +173,29 @@ fn stored_limit(limit: usize) -> i64 {
     i64::from(u32::try_from(limit.max(1)).unwrap_or(u32::MAX))
 }
 
+/// What [`Storage::delete_task`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeletedTask {
+    /// Whether this call deleted anything: `false` when the task was deleted
+    /// already (a tombstone is left as it is).
+    pub deleted_now: bool,
+    /// The files its items read as uploads (the paths of
+    /// [`Input::Bytes`](apollo_domain::Input::Bytes) inputs), for the caller
+    /// to remove where they are local.
+    pub uploads: Vec<std::path::PathBuf>,
+    /// Result-cache entries removed: content entries and URL hints.
+    pub cache_entries: u64,
+}
+
+/// The upload file an item's stored input (`input_json`) reads, if any. An
+/// input that doesn't parse reads none.
+pub(crate) fn upload_path(input_json: &str) -> Option<std::path::PathBuf> {
+    match serde_json::from_str::<apollo_domain::Input>(input_json).ok()? {
+        apollo_domain::Input::Bytes { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
 /// One page of [`Storage::list_tasks`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TaskPage {
@@ -173,11 +204,13 @@ pub struct TaskPage {
     pub next: Option<TaskCursor>,
 }
 
-/// Whether a task in `state` is finished (it gets a `finished_at`).
+/// Whether a task in `state` is finished (it gets a `finished_at`). A
+/// deleted task is never written by [`Storage::set_task_state`]; it counts as
+/// finished all the same.
 pub(crate) fn is_terminal(state: TaskState) -> bool {
     matches!(
         state,
-        TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+        TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Deleted
     )
 }
 
@@ -213,9 +246,9 @@ pub trait Storage: Send + Sync {
 
     // ----------------------------- lifecycle -----------------------------
 
-    /// Persist a freshly submitted task (and its items) in one transaction,
-    /// claimed by `lease` when given, and pinned to `pin` (the node its input
-    /// is local to) when given. Fails with [`StorageError::TaskExists`],
+    /// Persist a freshly submitted task (and its items, with any content hash
+    /// they already carry) in one transaction, claimed by `lease` when given,
+    /// and pinned to `pin` (the node its input is local to) when given. Fails with [`StorageError::TaskExists`],
     /// writing nothing, when a task with its id is already stored.
     async fn create_task(
         &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
@@ -262,7 +295,8 @@ pub trait Storage: Send + Sync {
     ) -> Result<Option<String>, StorageError>;
 
     /// A page of tasks matching `query`, newest first (by creation time, then
-    /// id). Backs `ListTasks`.
+    /// id). Backs `ListTasks`. Deleted tasks (tombstones) are listed only
+    /// when `query.states` names [`TaskState::Deleted`].
     async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage, StorageError>;
 
     /// Insert or update the result for one (item, model), while its task is
@@ -272,14 +306,34 @@ pub trait Storage: Send + Sync {
         &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
+    /// Delete task `id`'s data: its items, their results and samples (with
+    /// any finished webhook still pending), and the result-cache entries
+    /// keyed by its items' content hashes, with the URL hints pointing at
+    /// them. The task row stays as a tombstone: state
+    /// [`TaskState::Deleted`], keeping its id, owner, request id and
+    /// `created_at`; its metadata, claim, pin and `finished_at` cleared, and
+    /// `updated_at` now (when it was deleted, which retention goes by). With
+    /// its claim cleared, no runner's fenced write lands any more. `None`
+    /// when there is no such task. Idempotent: a tombstone is left as it is
+    /// (`deleted_now: false`).
+    ///
+    /// SQLite does it in one transaction. SurrealDB makes the tombstone
+    /// first, in a small write that a run's frequent writes can't keep
+    /// refusing, then removes the data in a second transaction; a tombstone
+    /// reads as having no items from the first on. When the second fails
+    /// (with [`StorageError::Contended`] when it kept conflicting), the task
+    /// is a tombstone with data left: deleting it again removes the rest.
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError>;
+
     // ------------------------- scan checkpoint --------------------------
 
-    /// Append (or replace) a batch of classified samples atomically. Written
-    /// incrementally, the sample rows are the resume checkpoint for an
-    /// interrupted scan.
+    /// Append (or replace) a batch of classified samples atomically, while
+    /// the task is claimed as `fence` says. Written incrementally, the sample
+    /// rows are the resume checkpoint for an interrupted scan. Returns whether
+    /// it was written (an empty batch writes nothing, and says so).
     async fn append_samples(
-        &self, task_id: &str, item: usize, label: &str, samples: &[Sample],
-    ) -> Result<(), StorageError>;
+        &self, task_id: &str, item: usize, label: &str, samples: &[Sample], fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
 
     /// Samples already classified for a (item, model), ordered by index. Seeds
     /// the dedupe set on resume.
@@ -287,12 +341,13 @@ pub trait Storage: Send + Sync {
         &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<Sample>, StorageError>;
 
-    /// Record how many sampling steps have fully completed. Reserved for skipping
-    /// finished steps on resume; the engine does not use it yet (resume relies on
-    /// the frame rows alone).
+    /// Record how many sampling steps have fully completed, while the task is
+    /// claimed as `fence` says. Reserved for skipping finished steps on
+    /// resume; the engine does not use it yet (resume relies on the frame rows
+    /// alone). Returns whether it was written.
     async fn set_steps_completed(
-        &self, task_id: &str, item: usize, label: &str, steps: u32,
-    ) -> Result<(), StorageError>;
+        &self, task_id: &str, item: usize, label: &str, steps: u32, fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
 
     async fn steps_completed(
         &self, task_id: &str, item: usize, label: &str,
@@ -397,10 +452,26 @@ pub trait Storage: Send + Sync {
         &self, task_id: &str, item: usize, content_hash: &str, fence: Fence<'_>,
     ) -> Result<bool, StorageError>;
 
+    /// Record the model whose pipeline gate fired on the item (see
+    /// [`Item::stopped_by`](apollo_domain::Item::stopped_by)), or clear it
+    /// (`None`), while its task is claimed as `fence` says. Returns whether
+    /// it was written.
+    async fn set_item_stopped_by(
+        &self, task_id: &str, item: usize, model: Option<&str>, fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
+
+    /// Record the revision of the pipeline definition a run of the item uses
+    /// (see [`Item::pipeline_revision`](apollo_domain::Item::pipeline_revision)),
+    /// while its task is claimed as `fence` says. Returns whether it was
+    /// written.
+    async fn set_item_pipeline_revision(
+        &self, task_id: &str, item: usize, revision: &str, fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
+
     // ------------------------------ retention ----------------------------
 
-    /// Delete finished tasks last updated before `cutoff` (unix seconds).
-    /// Returns the number of tasks removed.
+    /// Delete finished tasks, and tombstones of deleted ones, last updated
+    /// before `cutoff` (unix seconds). Returns the number of tasks removed.
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError>;
 
     // -------------------------------- cache ------------------------------
@@ -416,10 +487,14 @@ pub trait Storage: Send + Sync {
         &self, content_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<ModelOutput>, StorageError>;
 
-    /// Store a model output under its content hash (upsert; refreshes `created_at`).
+    /// Store a model output under its content hash (upsert; refreshes
+    /// `created_at`), while the task it was computed for is claimed as `fence`
+    /// says: a run whose task was deleted doesn't cache its content again.
+    /// Returns whether it was written.
     async fn cache_store(
-        &self, content_hash: &str, model: &str, revision: &str, output: &ModelOutput,
-    ) -> Result<(), StorageError>;
+        &self, task_id: &str, content_hash: &str, model: &str, revision: &str,
+        output: &ModelOutput, fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
 
     /// Look up the content hash a URL last resolved to (the url->content hint).
     /// `fresh_after` as above.
@@ -427,10 +502,13 @@ pub trait Storage: Send + Sync {
         &self, url_hash: &str, model: &str, revision: &str, fresh_after: i64,
     ) -> Result<Option<String>, StorageError>;
 
-    /// Record the content hash a URL resolved to (upsert; refreshes `created_at`).
+    /// Record the content hash a URL resolved to (upsert; refreshes
+    /// `created_at`), fenced as [`Storage::cache_store`] is. Returns whether
+    /// it was written.
     async fn url_cache_store(
-        &self, url_hash: &str, model: &str, revision: &str, content_hash: &str,
-    ) -> Result<(), StorageError>;
+        &self, task_id: &str, url_hash: &str, model: &str, revision: &str, content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError>;
 
     /// Delete content-cache and url-cache entries created before `cutoff` (unix
     /// seconds). Returns the number of entries removed.
@@ -470,8 +548,9 @@ pub trait Storage: Send + Sync {
     // Shared PDQ blocklists: one record per list (its header), and one per
     // (list, hash) entry, stamped with the list version that last changed
     // it. A removed entry stays as a tombstone, so readers catching up from
-    // a version drop it too. A list exists only once created: a missing list
-    // is never read as an empty one.
+    // a version drop it too; a tombstone keeps its hash and category, never
+    // its reference. A list exists only once created: a missing list is
+    // never read as an empty one.
 
     /// Create the list `list` (version 0, a new random epoch, no entries)
     /// unless it exists. Returns its header afterwards, this call's or the
@@ -483,12 +562,13 @@ pub trait Storage: Send + Sync {
 
     /// Add `adds` (or change their category or reference) and remove
     /// `removes` from `list`, as `actor`, in one transaction under one new
-    /// version. Hashes are normalized (lowercase); one listed twice is
-    /// refused with [`StorageError::Invalid`]. Entries that already are as
-    /// asked are left alone, and a write that changes nothing leaves the
-    /// version too. Fails with [`StorageError::NoSuchList`], writing nothing,
-    /// when `list` doesn't exist; with [`StorageError::Contended`] when it
-    /// kept conflicting with other writers (worth retrying later).
+    /// version; a removed entry drops its reference. Hashes are normalized
+    /// (lowercase); one listed twice is refused with
+    /// [`StorageError::Invalid`]. Entries that already are as asked are left
+    /// alone, and a write that changes nothing leaves the version too. Fails
+    /// with [`StorageError::NoSuchList`], writing nothing, when `list`
+    /// doesn't exist; with [`StorageError::Contended`] when it kept
+    /// conflicting with other writers (worth retrying later).
     ///
     /// The write is idempotent, so it is safe to run again after an error
     /// whose outcome is unknown (a lost answer); but then it may report
@@ -498,6 +578,17 @@ pub trait Storage: Send + Sync {
     async fn blocklist_apply(
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion, StorageError>;
+
+    /// Remove every active entry of `list` whose reference is `reference`
+    /// (compared exactly), as `actor`, in one transaction under one new
+    /// version, however many there are; rows of the wrong shape are left
+    /// alone. Returns the write, as [`Storage::blocklist_apply`] does, and
+    /// the hashes it removed (in hash order). Removing nothing leaves the
+    /// version. Fails with [`StorageError::Invalid`] for an empty
+    /// `reference`, and as [`Storage::blocklist_apply`] does otherwise.
+    async fn blocklist_remove_reference(
+        &self, list: &str, reference: &str, actor: &str,
+    ) -> Result<(ListVersion, Vec<String>), StorageError>;
 
     /// Up to `limit` entries of `list` changed after `after` (a version and
     /// a hash, compared lowercased: `(0, "")` for all), removals included,
@@ -514,6 +605,14 @@ pub trait Storage: Send + Sync {
     async fn blocklist_page(
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>, StorageError>;
+
+    /// The active (not removed) entry of `list` for `hash` (compared
+    /// lowercased), read by its key. `None` when the list doesn't have it,
+    /// has removed it, or doesn't exist; a row of the wrong shape reads as
+    /// none too.
+    async fn blocklist_get(
+        &self, list: &str, hash: &str,
+    ) -> Result<Option<BlockedHash>, StorageError>;
 }
 
 /// Open the configured backend and run migrations. Returns a trait object so the

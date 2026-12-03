@@ -116,6 +116,9 @@ pub(crate) struct Tasks {
     pub completed: u64,
     pub failed: u64,
     pub cancelled: u64,
+    /// Tombstones of deleted tasks (absent from older servers' reports).
+    #[serde(default)]
+    pub deleted: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -685,12 +688,13 @@ pub(crate) fn render(r: &StatusReport, now: SystemTime, rates: Option<&Rates>) -
     }
     match &r.tasks {
         Some(t) => line(format!(
-            "tasks      {} queued · {} processing · {} completed · {} failed · {} cancelled",
+            "tasks      {} queued · {} processing · {} completed · {} failed · {} cancelled · {} deleted",
             thousands(t.queued),
             thousands(t.processing),
             thousands(t.completed),
             thousands(t.failed),
-            thousands(t.cancelled)
+            thousands(t.cancelled),
+            thousands(t.deleted)
         )),
         None => line(format!("tasks      {UNAVAILABLE}")),
     }
@@ -891,6 +895,7 @@ mod tests {
                 completed: 1204,
                 failed: 3,
                 cancelled: 7,
+                deleted: 2,
             }),
             webhook: Some(Webhook {
                 url: "https://hooks.example.com".into(),
@@ -988,7 +993,7 @@ mod tests {
         assert_eq!(
             changed,
             [
-                "tasks      1 queued · 2 processing · 1,204 completed · 3 failed · 7 cancelled",
+                "tasks      1 queued · 2 processing · 1,204 completed · 3 failed · 7 cancelled · 2 deleted",
                 "webhook    https://hooks.example.com — 0 pending deliveries",
             ]
         );

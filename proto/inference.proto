@@ -39,7 +39,7 @@ service Inference {
   rpc GetTask (GetTaskRequest) returns (Task);
 
   // The task now, then again each time it changes, ending once it is
-  // COMPLETED, FAILED or CANCELLED.
+  // COMPLETED, FAILED, CANCELLED or DELETED.
   rpc WatchTask (WatchTaskRequest) returns (stream Task);
 
   // Your tasks, newest first, a page at a time.
@@ -49,6 +49,16 @@ service Inference {
   // (CANCELLED unless it had already finished). Running work stops at the next
   // checkpoint (between models, or between sampled video frames).
   rpc CancelTask (CancelTaskRequest) returns (Task);
+
+  // Remove a task's data now instead of at retention: its results, samples,
+  // staged upload, and the result-cache entries made from its content. A task
+  // still running is stopped (no CANCELLED state and no webhook event). What
+  // remains is a tombstone (state DELETED, no results) keeping the task id and
+  // request_id, so a resubmission with that request_id is refused with
+  // FAILED_PRECONDITION until retention removes the tombstone. Returns the
+  // tombstone; deleting a deleted task returns it again. Blocklist entries are
+  // not touched (see Blocklist.RemoveByReference).
+  rpc DeleteTask (DeleteTaskRequest) returns (Task);
 
   // The configured models (with their labels) and pipelines.
   rpc ListModels (ListModelsRequest) returns (ListModelsResponse);
@@ -72,13 +82,24 @@ message ClassifyRequest {
   // At most 16 entries; keys up to 64 bytes, values up to 512.
   map<string, string> metadata = 4;
   // Idempotency key: submitting again with the same request_id (as the same
-  // caller) returns the existing task instead of creating a new one.
+  // caller) returns the existing task instead of creating a new one. A repeat
+  // with `expected_blake3` set whose existing task holds other content is
+  // refused with FAILED_PRECONDITION. So is a repeat whose task was deleted,
+  // until retention removes the tombstone.
   string request_id = 5;
   // Wait up to this many seconds (at most 300) for the task to finish before
   // returning. 0 returns the queued task immediately.
   uint32 wait_seconds = 6;
   // Result detail of the returned task (default SUMMARY).
   ResultView view = 7;
+  // The BLAKE3 hash of the content (64 hex digits, either case), checked
+  // before the task is created: content that hashes differently is refused
+  // with INVALID_ARGUMENT. Only with `media.data`. Empty = not checked.
+  string expected_blake3 = 9;
+  // The content's size in bytes, checked the same way; above the server's
+  // upload cap the request is refused with RESOURCE_EXHAUSTED. Only with
+  // `media.data`. 0 = not checked.
+  uint64 expected_size = 10;
 }
 
 // Opening message of ClassifyStream: everything a ClassifyRequest carries
@@ -93,6 +114,15 @@ message ClassifyStreamInit {
   string request_id = 5;
   uint32 wait_seconds = 6;
   ResultView view = 7;
+  // The BLAKE3 hash of the streamed content (64 hex digits, either case).
+  // The server hashes the bytes as they arrive and refuses the upload with
+  // INVALID_ARGUMENT when the hash differs. Empty = not checked.
+  string expected_blake3 = 8;
+  // The streamed content's size in bytes. Above the server's upload cap the
+  // stream is refused before any content is read; more bytes than this, or
+  // fewer once the stream ends, refuse it with INVALID_ARGUMENT. 0 = not
+  // checked.
+  uint64 expected_size = 9;
 }
 
 // One message of a ClassifyStream: `init` first, then `data` chunks in order.
@@ -117,8 +147,13 @@ message CancelTaskRequest {
   string task_id = 1;
 }
 
+message DeleteTaskRequest {
+  string task_id = 1;
+}
+
 message ListTasksRequest {
-  // Only tasks in these states (all states when empty).
+  // Only tasks in these states (all but DELETED when empty: deleted tasks are
+  // listed only when DELETED is named).
   repeated TaskState states = 1;
   // Only tasks created at or after / before these times.
   google.protobuf.Timestamp created_after = 2;
@@ -160,13 +195,19 @@ message ModelInfo {
   bool loaded = 6;
   // The model's labels; empty if they could not be read.
   repeated Label labels = 7;
-  // What counts as a trigger for this model (stops video scans early when the
-  // strategy allows it; defines segments). Unset when it has none.
+  // What counts as this model firing (`[models.<name>.trigger]`): what its
+  // results report as `triggered`, and, in video scans, what stops them early
+  // when the strategy allows it and defines segments. Unset when it has none
+  // (a `pdq` model then still reports its matches as triggered).
   Trigger trigger = 8;
   // Strategy used for video input; empty if the model takes no video.
   string video_strategy = 9;
   // What the model gives: scores for its labels, or the text it read.
   ModelOutputKind output = 10;
+  // Its config revision in the current config: what its new results carry
+  // as `ModelResult.config_revision`. Empty for a disabled model, and for one
+  // whose taxonomy or hash list cannot be read.
+  string config_revision = 11;
 }
 
 enum ModelOutputKind {
@@ -192,6 +233,9 @@ message PipelineInfo {
   string name = 1;
   // In run order; each step's models run concurrently.
   repeated PipelineStepInfo steps = 2;
+  // The revision of its definition in the current config: what a task that
+  // runs it now carries as `Task.pipeline_revision`.
+  string revision = 3;
 }
 
 message PipelineStepInfo {

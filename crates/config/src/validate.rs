@@ -165,9 +165,9 @@ impl Config {
                 .and_then(|vs| self.strategies.get(vs))
                 .filter(|_| model.architecture.output() != OutputKind::Text)
             {
-                if strat.confirm > 0 && model.early_exit.is_none() {
+                if strat.confirm > 0 && model.trigger.is_none() {
                     errs.push(format!(
-                        "model '{label}': its strategy sets confirm, which needs the model's [models.{label}.early_exit] labels and threshold"
+                        "model '{label}': its strategy sets confirm, which needs the model's [models.{label}.trigger] labels and threshold"
                     ));
                 }
                 for s in strat
@@ -175,39 +175,31 @@ impl Config {
                     .iter()
                     .filter(|s| s.method == SamplingKind::Refine)
                 {
-                    match &model.early_exit {
+                    match &model.trigger {
                         None => errs.push(format!(
-                            "model '{label}': strategy step {} is 'refine', which needs the model's [models.{label}.early_exit] labels and threshold",
+                            "model '{label}': strategy step {} is 'refine', which needs the model's [models.{label}.trigger] labels and threshold",
                             s.step
                         )),
-                        Some(ee) => {
+                        Some(t) => {
                             if let Some(m) = s.min_score
-                                && m >= ee.threshold
+                                && m >= t.threshold
                             {
                                 errs.push(format!(
-                                    "model '{label}': refine min_score ({m}) must be below the early_exit threshold ({})",
-                                    ee.threshold
+                                    "model '{label}': refine min_score ({m}) must be below the trigger threshold ({})",
+                                    t.threshold
                                 ));
                             }
                         }
                     }
                 }
             }
-            if let Some(ee) = &model.early_exit {
-                if ee.labels.is_empty() {
-                    errs.push(format!(
-                        "model '{label}': early_exit must list at least one label"
-                    ));
-                }
-                // A text model's trigger marks segments of text read from a
-                // video (a pipeline step's `input`); an image model's only
-                // acts on video scans.
-                if model.video_strategy.is_none() && model.architecture.input() != ModelInput::Text
-                {
-                    errs.push(format!(
-                        "model '{label}': early_exit has no effect without a video_strategy"
-                    ));
-                }
+            // Any model that gives scores may have a trigger: its results say
+            // whether it fired. (A model that reads text has none: refused in
+            // `validate_architecture`.)
+            if model.trigger.as_ref().is_some_and(|t| t.labels.is_empty()) {
+                errs.push(format!(
+                    "model '{label}': trigger must list at least one label"
+                ));
             }
             if !model.labels.is_empty() && model.taxonomy_file.is_some() {
                 errs.push(format!(
@@ -721,8 +713,8 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
                 not_for(field, set, "does not apply");
             }
             not_for(
-                "early_exit",
-                model.early_exit.is_some(),
+                "trigger",
+                model.trigger.is_some(),
                 "needs labels; this model reads text (classify it with a pipeline step's `input`)",
             );
         }

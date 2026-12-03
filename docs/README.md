@@ -14,7 +14,7 @@ Models are loaded from [Hugging Face](https://huggingface.co/) and executed with
 - **Read text in images.** A `paddleocr_vl` model reads the text in images and video frames (captions, memes, screenshots, signs; 109 languages), and a pipeline step can classify what it read with text models — e.g. "read the meme, then check the text for toxicity." In a video, each stretch of on-screen text is classified on its own, with segments where it was flagged.
 - **Classify a video.** Any image classifier can be pointed at a video; Apollo samples frames according to a named **strategy**, classifies each frame, and rolls the per‑frame scores up into one result, with the **segments** where a trigger label fired. Scans can **early‑exit** as soon as a trigger label fires.
 - **Run ordered pipelines.** Instead of running models as a parallel set, an input can be sent through a named **pipeline** whose steps run in order (each step's models concurrently) and can **gate** (stop early) based on a previous step's output — e.g. "run the NSFW model first; only run the category and general models if it's clean."
-- **Skip repeated work.** An optional result **cache** keys model outputs by content hash, so identical inputs don't get re‑inferred, and a `request_id` makes a retried submission return the existing task.
+- **Skip repeated work.** An optional result **cache** keys model outputs by content hash, so identical inputs don't get re‑inferred, and a `request_id` makes a retried submission return the existing task. An upload can carry its expected BLAKE3 and size, so content that arrived damaged or cut short, or a `request_id` reused for other content, is refused instead of classified.
 - **Follow a task.** `Classify` can wait for the result (`wait_seconds`), `WatchTask` streams each change, and an optional **webhook** sends a `TaskEvent` as the task moves on and once it finishes.
 - **Discover what to run.** `ListModels` lists the configured models with their labels, and the pipelines; `ListTasks` lists your tasks.
 - **Operate it.** Prometheus metrics on `/metrics`, health checks for load balancers (`/livez`, `/readyz`) with a stop that drains first and `apollo drain` to take an instance out of rotation, config changes applied without a restart (`apollo reload`), and thresholds chosen from labelled examples (`apollo calibrate`).
@@ -29,7 +29,9 @@ Models are loaded from [Hugging Face](https://huggingface.co/) and executed with
 | **Strategy** | A reusable `[strategies.<name>]` recipe describing how an image classifier is applied to a video: which frames to sample, how to aggregate per‑frame scores (`max`/`mean`), and whether to early‑exit. |
 | **Pipeline** | A reusable `[pipelines.<name>]` sequence of steps run in order (a step's models concurrently), with optional per‑step gates. A step can classify the text an earlier step read instead of the input. |
 | **Prediction** | A `(label, name, score)` triple. `label` is an integer id (a class index for `vit` and text models, a label‑list index or taxonomy child id for `siglip`, a category id for `pdq`), `name` its readable name. |
+| **Trigger** | A model's `[models.<label>.trigger]`: the labels and threshold at which it **fires**. Every completed result says whether the model fired and on which labels (a `pdq` model fires on every match); in a video scan the trigger also marks segments and can stop the scan early. |
 | **Segment** | A stretch of a video where one of a model's trigger labels scored at or above its threshold on consecutive sampled frames. |
+| **Config revision** | A hash of the settings that change a model's output (`cfg1:…`), recorded with each result and reported by `ListModels`, so results given under an older config can be found; a pipeline's definition has one too (`pl1:…`). See [grpc-api.md → Config revisions](./grpc-api.md#config-revisions). |
 
 There is **no separate video architecture** — video is always "an image classifier run over sampled frames."
 
@@ -40,7 +42,7 @@ There is **no separate video architecture** — video is always "an image classi
    gRPC client ─────────▶│  apollo-server   (Inference, Blocklist)      │
    (Classify, GetTask,   │   • auth interceptor (PASETO, optional)      │
     WatchTask, List…,    │   • proto ⇄ domain conversion                │
-    CancelTask)          └───────────────────────┬──────────────────────┘
+    CancelTask, Delete…) └───────────────────────┬──────────────────────┘
                                                  │ submit / query
                                                  ▼
    ┌──────────────────────────────────────────────────────────────────────┐
@@ -131,11 +133,11 @@ The server exits at startup if **no models are configured** — there would be n
 
 | Document | Covers |
 |----------|--------|
-| [grpc-api.md](./grpc-api.md) | The `Inference` service: methods, messages, states, segments, error codes, auth, and examples; and the `Blocklist` service, which edits the PDQ lists in the database. |
+| [grpc-api.md](./grpc-api.md) | The `Inference` service: methods, messages, states, segments, error codes, auth, and examples; and the `Blocklist` service, which edits the PDQ lists in the database and looks up the entry a match came from. |
 | [webhooks.md](./webhooks.md) | The `Webhook` service you implement to receive task events, delivery semantics, and payload signing. |
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |
-| [database.md](./database.md) | Persistence: backends, schema, migrations, retention, and the result cache. |
+| [database.md](./database.md) | Persistence: backends, schema, migrations, retention, deleted tasks, and the result cache. |
 
 ### Working on the code
 

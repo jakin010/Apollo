@@ -170,7 +170,9 @@ fn classify_requests() {
     scalar(&cr["request_id"], 5, Type::String, Optional);
     scalar(&cr["wait_seconds"], 6, Type::Uint32, Optional);
     enumeration(&cr["view"], 7, ".apollo.v1.ResultView", Optional);
-    assert_eq!(cr.len(), 8);
+    scalar(&cr["expected_blake3"], 9, Type::String, Optional);
+    scalar(&cr["expected_size"], 10, Type::Uint64, Optional);
+    assert_eq!(cr.len(), 10);
 
     // The stream's init mirrors ClassifyRequest, with `kind` for `media`.
     let si = fields_by_name(&msgs["ClassifyStreamInit"]);
@@ -186,7 +188,9 @@ fn classify_requests() {
     scalar(&si["request_id"], 5, Type::String, Optional);
     scalar(&si["wait_seconds"], 6, Type::Uint32, Optional);
     enumeration(&si["view"], 7, ".apollo.v1.ResultView", Optional);
-    assert_eq!(si.len(), 7);
+    scalar(&si["expected_blake3"], 8, Type::String, Optional);
+    scalar(&si["expected_size"], 9, Type::Uint64, Optional);
+    assert_eq!(si.len(), 9);
 
     let cc = fields_by_name(&msgs["ClassifyChunk"]);
     message(&cc["init"], 1, ".apollo.v1.ClassifyStreamInit", Optional);
@@ -204,9 +208,11 @@ fn task_requests() {
         enumeration(&f["view"], 2, ".apollo.v1.ResultView", Optional);
         assert_eq!(f.len(), 2, "{name}");
     }
-    let c = fields_by_name(&msgs["CancelTaskRequest"]);
-    scalar(&c["task_id"], 1, Type::String, Optional);
-    assert_eq!(c.len(), 1);
+    for name in ["CancelTaskRequest", "DeleteTaskRequest"] {
+        let c = fields_by_name(&msgs[name]);
+        scalar(&c["task_id"], 1, Type::String, Optional);
+        assert_eq!(c.len(), 1, "{name}");
+    }
 
     let lt = fields_by_name(&msgs["ListTasksRequest"]);
     enumeration(&lt["states"], 1, ".apollo.v1.TaskState", Repeated);
@@ -255,7 +261,8 @@ fn model_discovery() {
     message(&mi["trigger"], 8, ".apollo.v1.Trigger", Optional);
     scalar(&mi["video_strategy"], 9, Type::String, Optional);
     enumeration(&mi["output"], 10, ".apollo.v1.ModelOutputKind", Optional);
-    assert_eq!(mi.len(), 10);
+    scalar(&mi["config_revision"], 11, Type::String, Optional);
+    assert_eq!(mi.len(), 11);
 
     let l = fields_by_name(&msgs["Label"]);
     scalar(&l["id"], 1, Type::Uint32, Optional);
@@ -270,7 +277,8 @@ fn model_discovery() {
     let p = fields_by_name(&msgs["PipelineInfo"]);
     scalar(&p["name"], 1, Type::String, Optional);
     message(&p["steps"], 2, ".apollo.v1.PipelineStepInfo", Repeated);
-    assert_eq!(p.len(), 2);
+    scalar(&p["revision"], 3, Type::String, Optional);
+    assert_eq!(p.len(), 3);
 
     let ps = fields_by_name(&msgs["PipelineStepInfo"]);
     scalar(&ps["models"], 1, Type::String, Repeated);
@@ -307,7 +315,9 @@ fn task_and_results() {
     message(&t["progress"], 11, ".apollo.v1.Progress", Optional);
     scalar(&t["retries"], 12, Type::Uint32, Optional);
     scalar(&t["content_hash"], 13, Type::String, Optional);
-    assert_eq!(t.len(), 13);
+    scalar(&t["stopped_by"], 14, Type::String, Optional);
+    scalar(&t["pipeline_revision"], 15, Type::String, Optional);
+    assert_eq!(t.len(), 15);
 
     let p = fields_by_name(&msgs["Progress"]);
     scalar(&p["models_total"], 1, Type::Uint32, Optional);
@@ -328,10 +338,26 @@ fn task_and_results() {
     message(&m["text"], 6, ".apollo.v1.TextOutput", Optional);
     message(&m["hashes"], 7, ".apollo.v1.PerceptualHash", Repeated);
     message(&m["list_versions"], 8, ".apollo.v1.ListVersions", Optional);
-    assert_eq!(m.len(), 8);
-    // Outside the oneof: a hash comes alongside any output.
-    assert_eq!(m["hashes"].oneof_index, None);
-    assert_eq!(m["list_versions"].oneof_index, None);
+    scalar(&m["triggered"], 9, Type::Bool, Optional);
+    scalar(&m["triggered_labels"], 10, Type::Uint32, Repeated);
+    scalar(&m["low_quality"], 11, Type::Bool, Optional);
+    scalar(&m["config_revision"], 12, Type::String, Optional);
+    message(&m["matches"], 13, ".apollo.v1.ListMatch", Repeated);
+    assert_eq!(m.len(), 13);
+    // Outside the oneof: they come alongside any output.
+    for field in [
+        "hashes", "list_versions", "triggered", "triggered_labels", "low_quality",
+        "config_revision", "matches",
+    ] {
+        assert_eq!(m[field].oneof_index, None, "{field}");
+    }
+
+    let lm = fields_by_name(&msgs["ListMatch"]);
+    scalar(&lm["hash"], 1, Type::String, Optional);
+    scalar(&lm["category"], 2, Type::Uint32, Optional);
+    scalar(&lm["distance"], 3, Type::Uint32, Optional);
+    scalar(&lm["at"], 4, Type::Double, Optional);
+    assert_eq!(lm.len(), 4);
 
     let lv = fields_by_name(&msgs["ListVersions"]);
     scalar(&lv["min"], 1, Type::Uint64, Optional);
@@ -424,6 +450,11 @@ fn blocklist_messages() {
         assert_eq!(r.len(), 1, "{name}");
     }
 
+    let g = fields_by_name(&msgs["GetHashRequest"]);
+    scalar(&g["list"], 1, Type::String, Optional);
+    scalar(&g["hash"], 2, Type::String, Optional);
+    assert_eq!(g.len(), 2);
+
     let add = fields_by_name(&msgs["AddHashesRequest"]);
     scalar(&add["list"], 1, Type::String, Optional);
     message(&add["hashes"], 2, ".apollo.v1.BlockedHash", Repeated);
@@ -433,6 +464,22 @@ fn blocklist_messages() {
     scalar(&remove["list"], 1, Type::String, Optional);
     scalar(&remove["hashes"], 2, Type::String, Repeated);
     assert_eq!(remove.len(), 2);
+
+    let by_ref = fields_by_name(&msgs["RemoveByReferenceRequest"]);
+    scalar(&by_ref["list"], 1, Type::String, Optional);
+    scalar(&by_ref["reference"], 2, Type::String, Optional);
+    assert_eq!(by_ref.len(), 2);
+
+    let from_task = fields_by_name(&msgs["AddTaskHashesRequest"]);
+    scalar(&from_task["list"], 1, Type::String, Optional);
+    scalar(&from_task["task_id"], 2, Type::String, Optional);
+    scalar(&from_task["category"], 3, Type::Uint32, Optional);
+    scalar(&from_task["reference"], 4, Type::String, Optional);
+    scalar(&from_task["model"], 5, Type::String, Optional);
+    scalar(&from_task["hashes"], 6, Type::String, Repeated);
+    scalar(&from_task["from"], 7, Type::Double, Optional);
+    scalar(&from_task["to"], 8, Type::Double, Optional);
+    assert_eq!(from_task.len(), 8);
 
     // Field 3 of both writes is kept for an `expected_version`.
     for name in ["AddHashesRequest", "RemoveHashesRequest"] {
@@ -500,6 +547,14 @@ fn services_and_methods() {
                 unary("RemoveHashesRequest", "WriteHashesResponse")
             ),
             (
+                "RemoveByReference".to_string(),
+                unary("RemoveByReferenceRequest", "WriteHashesResponse")
+            ),
+            (
+                "AddTaskHashes".to_string(),
+                unary("AddTaskHashesRequest", "WriteHashesResponse")
+            ),
+            (
                 "ListHashes".to_string(),
                 unary("ListHashesRequest", "ListHashesResponse")
             ),
@@ -507,27 +562,67 @@ fn services_and_methods() {
                 "GetVersion".to_string(),
                 unary("GetVersionRequest", "BlocklistInfo")
             ),
+            (
+                "GetHash".to_string(),
+                unary("GetHashRequest", "BlockedHash")
+            ),
         ])
     );
 
+    let inference = services(INFERENCE_DESCRIPTOR_SET);
+    assert_eq!(inference.keys().collect::<Vec<_>>(), ["Inference"]);
+    let streaming = |input: &str, output: &str, client: bool, server: bool| {
+        (
+            format!(".apollo.v1.{input}"),
+            format!(".apollo.v1.{output}"),
+            client,
+            server,
+        )
+    };
     assert_eq!(
-        services(INFERENCE_DESCRIPTOR_SET)
-            .keys()
-            .collect::<Vec<_>>(),
-        ["Inference"]
+        inference["Inference"],
+        BTreeMap::from([
+            ("Classify".to_string(), unary("ClassifyRequest", "Task")),
+            (
+                "ClassifyStream".to_string(),
+                streaming("ClassifyChunk", "Task", true, false)
+            ),
+            ("GetTask".to_string(), unary("GetTaskRequest", "Task")),
+            (
+                "WatchTask".to_string(),
+                streaming("WatchTaskRequest", "Task", false, true)
+            ),
+            (
+                "ListTasks".to_string(),
+                unary("ListTasksRequest", "ListTasksResponse")
+            ),
+            ("CancelTask".to_string(), unary("CancelTaskRequest", "Task")),
+            ("DeleteTask".to_string(), unary("DeleteTaskRequest", "Task")),
+            (
+                "ListModels".to_string(),
+                unary("ListModelsRequest", "ListModelsResponse")
+            ),
+        ])
     );
     assert_eq!(
         services(WEBHOOK_DESCRIPTOR_SET).keys().collect::<Vec<_>>(),
         ["Webhook"]
     );
 
-    // A webhook receiver's schema has the hashes and list versions results
-    // carry, and none of the Blocklist service's messages.
+    // A webhook receiver's schema has the hashes, list versions and matches
+    // results carry, and none of the Blocklist service's messages.
     let webhook = message_names(WEBHOOK_DESCRIPTOR_SET);
-    for name in ["PerceptualHash", "ListVersions"] {
+    for name in ["PerceptualHash", "ListVersions", "ListMatch"] {
         assert!(webhook.iter().any(|m| m == name), "{name}");
     }
-    for name in ["BlockedHash", "AddHashesRequest", "BlocklistInfo"] {
+    for name in [
+        "BlockedHash",
+        "AddHashesRequest",
+        "AddTaskHashesRequest",
+        "RemoveByReferenceRequest",
+        "BlocklistInfo",
+        "GetHashRequest",
+    ] {
         assert!(!webhook.iter().any(|m| m == name), "{name}");
     }
 }
@@ -564,6 +659,7 @@ fn enum_values() {
     assert_eq!(TaskState::Completed as i32, 3);
     assert_eq!(TaskState::Failed as i32, 4);
     assert_eq!(TaskState::Cancelled as i32, 5);
+    assert_eq!(TaskState::Deleted as i32, 6);
 
     assert_eq!(ModelState::Unspecified as i32, 0);
     assert_eq!(ModelState::Queued as i32, 1);
@@ -667,6 +763,34 @@ fn wire_tags_cover_each_type() {
         (6, VARINT)
     );
     assert_eq!(
+        first_wire_tag(&ClassifyRequest {
+            expected_blake3: "ab".into(),
+            ..Default::default()
+        }),
+        (9, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyRequest {
+            expected_size: 5,
+            ..Default::default()
+        }),
+        (10, VARINT)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyStreamInit {
+            expected_blake3: "ab".into(),
+            ..Default::default()
+        }),
+        (8, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyStreamInit {
+            expected_size: 5,
+            ..Default::default()
+        }),
+        (9, VARINT)
+    );
+    assert_eq!(
         first_wire_tag(&Media {
             source: Some(media::Source::Data(vec![1])),
             ..Default::default()
@@ -731,6 +855,58 @@ fn wire_tags_cover_each_type() {
             ..Default::default()
         }),
         (8, LEN)
+    );
+    // bool (varint) field 9 and packed repeated uint32 field 10 on ModelResult
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            triggered: true,
+            ..Default::default()
+        }),
+        (9, VARINT)
+    );
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            triggered_labels: vec![1, 2],
+            ..Default::default()
+        }),
+        (10, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            low_quality: true,
+            ..Default::default()
+        }),
+        (11, VARINT)
+    );
+    // string field 12 and repeated message field 13 on ModelResult
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            config_revision: "cfg1:00".into(),
+            ..Default::default()
+        }),
+        (12, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&ModelResult {
+            matches: vec![ListMatch::default()],
+            ..Default::default()
+        }),
+        (13, LEN)
+    );
+    // string fields 14 and 15 on Task
+    assert_eq!(
+        first_wire_tag(&Task {
+            stopped_by: "nsfw".into(),
+            ..Default::default()
+        }),
+        (14, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&Task {
+            pipeline_revision: "pl1:00".into(),
+            ..Default::default()
+        }),
+        (15, LEN)
     );
     // uint64 (varint) field 3 on ListHashesResponse
     assert_eq!(
@@ -807,6 +983,11 @@ fn full_task_round_trips() {
                     at: 0.0,
                 }],
                 list_versions: None,
+                triggered: true,
+                triggered_labels: vec![3],
+                low_quality: false,
+                config_revision: format!("cfg1:{}", "1".repeat(64)),
+                matches: Vec::new(),
             },
             ModelResult {
                 model: "nsfw".into(),
@@ -839,6 +1020,16 @@ fn full_task_round_trips() {
                     at: 5.0,
                 }],
                 list_versions: Some(ListVersions { min: 3, max: 4 }),
+                triggered: true,
+                triggered_labels: vec![1],
+                low_quality: false,
+                config_revision: format!("cfg1:{}", "2".repeat(64)),
+                matches: vec![ListMatch {
+                    hash: "ef".repeat(32),
+                    category: 1,
+                    distance: 7,
+                    at: 5.0,
+                }],
             },
             ModelResult {
                 model: "siglip".into(),
@@ -850,6 +1041,11 @@ fn full_task_round_trips() {
                 output: None,
                 hashes: Vec::new(),
                 list_versions: None,
+                triggered: false,
+                triggered_labels: Vec::new(),
+                low_quality: false,
+                config_revision: format!("cfg1:{}", "3".repeat(64)),
+                matches: Vec::new(),
             },
         ],
         pipeline: "moderation".into(),
@@ -873,6 +1069,8 @@ fn full_task_round_trips() {
         }),
         retries: 1,
         content_hash: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262".into(),
+        stopped_by: "nsfw".into(),
+        pipeline_revision: format!("pl1:{}", "4".repeat(64)),
     };
 
     let decoded = Task::decode(&task.encode_to_vec()[..]).expect("decode");

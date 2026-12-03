@@ -60,7 +60,7 @@ pub fn get(doc: &DocumentMut, key: &str) -> Option<String> {
 }
 
 /// Set the value at a dotted key, creating intermediate tables as needed.
-/// Keys may lead through inline tables (`early_exit = { threshold = 0.85 }`).
+/// Keys may lead through inline tables (`trigger = { threshold = 0.85 }`).
 pub fn set(doc: &mut DocumentMut, key: &str, value: &str) -> Result<(), ConfigError> {
     set_value(doc, key, parse_value(value))
 }

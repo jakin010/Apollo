@@ -69,6 +69,13 @@ pub struct Classification {
     /// its `aggregated` result carries none. `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_version: Option<u64>,
+    /// From a `pdq` model: for each category it matched, the list entry that
+    /// matched best (see [`ListMatch`]), by category. A scan's frames each
+    /// carry their own (at 0: the frame's time is the sample's); its
+    /// `aggregated` result carries each list entry any frame matched once,
+    /// with its time. Empty otherwise (and left out when stored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<ListMatch>,
     /// From a `pdq` model with `hash_source = "database"`, between its worker
     /// and the engine: the image's hashes (its 8 dihedral ones with
     /// `match_rotations`, as the 64-bit words `apollo_inference::PdqHash`
@@ -77,6 +84,11 @@ pub struct Classification {
     /// returned, and never serialized.
     #[serde(skip)]
     pub match_hashes: Vec<[u64; 4]>,
+    /// From a `pdq` model: no usable hash could be made of the input (its
+    /// quality is below `min_quality`), so it was matched against nothing.
+    /// False otherwise (and left out when stored).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_quality: bool,
 }
 
 impl Classification {
@@ -98,6 +110,23 @@ pub struct PerceptualHash {
     /// The hash's quality, 0–100.
     pub quality: u32,
     /// For a video frame, seconds into the media; 0 for an image.
+    #[serde(default)]
+    pub at: f64,
+}
+
+/// A list entry a `pdq` model matched: for a category, its entry closest to
+/// the input (fewest bits apart; of those, the lowest hash).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListMatch {
+    /// The list entry's hash (not the input's): 64 lowercase hex digits.
+    pub hash: String,
+    /// The entry's category id.
+    pub category: u32,
+    /// Bits between the entry and the input (the closest of its variants
+    /// with `match_rotations`): within the model's `max_distance`.
+    pub distance: u32,
+    /// For a video, seconds into the media of the first sampled frame that
+    /// came this close to the entry; 0 for an image.
     #[serde(default)]
     pub at: f64,
 }

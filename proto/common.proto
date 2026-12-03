@@ -76,15 +76,29 @@ message Task {
   string request_id = 7;
   google.protobuf.Timestamp created_at = 8;
   google.protobuf.Timestamp updated_at = 9;
-  // Unset until the task is COMPLETED, FAILED or CANCELLED.
+  // Unset until the task is COMPLETED, FAILED or CANCELLED (and once it is
+  // DELETED).
   google.protobuf.Timestamp finished_at = 10;
   Progress progress = 11;
   // Times the task was retried after a transient failure.
   uint32 retries = 12;
   // Lowercase-hex BLAKE3 of the input: the bytes fetched (from `url`, or
-  // `fallback_url` when that was used) or uploaded, or the UTF-8 text. Empty
-  // until the input has been read (and when it could not be).
+  // `fallback_url` when that was used) or uploaded, or the UTF-8 text.
+  // Uploaded content (`media.data`, ClassifyStream) has it from the start;
+  // otherwise empty until the input has been read (and when it could not be).
   string content_hash = 13;
+  // For a pipeline: the model whose `stop_if` gate fired, which made every
+  // model of the later steps SKIPPED. Empty when no gate fired (or before
+  // one did), and for a plain set of models.
+  string stopped_by = 14;
+  // For a pipeline: the revision of its definition the last run followed,
+  // "pl1:" and the SHA-256 (lowercase hex) of its steps in run order, each
+  // with its models, `input` and `stop_if` gate. It changes when the
+  // pipeline's steps do, not with the models' own settings (each result
+  // carries its model's `config_revision`). Compare it with
+  // `PipelineInfo.revision` from ListModels. Empty for a plain set of models,
+  // and until the pipeline starts.
+  string pipeline_revision = 15;
 }
 
 enum TaskState {
@@ -98,6 +112,9 @@ enum TaskState {
   TASK_STATE_FAILED = 4;
   // Cancelled by a client.
   TASK_STATE_CANCELLED = 5;
+  // Its data was removed with DeleteTask; only the id, request_id,
+  // created_at and updated_at (when it was deleted) remain.
+  TASK_STATE_DELETED = 6;
 }
 
 // How many of the task's models have finished (completed, failed or skipped).
@@ -131,6 +148,68 @@ message ModelResult {
   // list the input was matched against. Set only then, when `state` is
   // COMPLETED, in every view.
   ListVersions list_versions = 8;
+  // Whether the model fired on this input: `triggered_labels` is not empty.
+  // Set only when `state` is COMPLETED, in every view.
+  bool triggered = 9;
+  // The label ids the model fired on, sorted, each once. Worked out when the
+  // model ran, with its config of then, so a later change of its trigger
+  // leaves the result as it was:
+  // - a classification: the model's trigger labels (`[models.<name>.trigger]`)
+  //   scoring at or above its threshold;
+  // - a scan (a video, or a video's text): the labels of its `segments`;
+  // - a `pdq` model: the categories it matched (on any sampled frame of a
+  //   video), with or without a trigger;
+  // - text a model read (OCR): none.
+  // A model without a trigger (other than `pdq`) never fires.
+  repeated uint32 triggered_labels = 10;
+  // From a `pdq` model, when `state` is COMPLETED: no usable hash could be
+  // made of the input (an image whose hash quality is below the model's
+  // `min_quality`, or a video none of whose sampled frames reached it), so
+  // it matched nothing because it could not be checked, not because it is
+  // clean.
+  bool low_quality = 11;
+  // The model's config revision in the config the result was given under:
+  // "cfg1:" and the SHA-256 (lowercase hex) of every setting that changes
+  // its output (architecture, repo and `revision`, the trigger, thresholds,
+  // labels, the video strategy's contents, the contents of its taxonomy or
+  // hash list, a database list's name, ...) and Apollo's own output
+  // version, but not the device or CPU it ran on: instances with the same
+  // config give the same revision. Compare it with `ModelInfo.config_revision`
+  // from ListModels to find results to check again after a change. A
+  // pipeline step that classifies text an earlier step read (`input`) also
+  // depends on that model: check it again when either revision differs. Set
+  // when `state` is COMPLETED, and when FAILED in the model's own run; empty
+  // otherwise, for a video scan resumed from frames an interrupted run saved
+  // (they may come from another config), and on results stored before it was
+  // recorded.
+  string config_revision = 12;
+  // From a `pdq` model, for each category it matched: the list entry that
+  // matched best (the fewest bits from the input; of those, the lowest hash).
+  // A video has each list entry any sampled frame matched, once, with the
+  // smallest distance a frame came to it and the time of the first frame that
+  // came that close. Ordered by category, then distance. Set only when
+  // `state` is COMPLETED, in every view; empty on results stored before it
+  // was recorded. The entry's reference is not given: look it up with
+  // Blocklist.GetHash.
+  repeated ListMatch matches = 13;
+}
+
+// A list entry a `pdq` model matched (from its `hash_list` file, or its list
+// in the database).
+message ListMatch {
+  // The list entry's hash (not the input's): 64 lowercase hex digits.
+  string hash = 1;
+  // The entry's category id, as the list stores it: normally a key of the
+  // model's `categories`, and the id its prediction carries.
+  uint32 category = 2;
+  // Bits between the entry and the input (with `match_rotations`, the
+  // closest of its rotations and mirrors), at most the model's
+  // `max_distance`. An image's or a frame's score for the category is
+  // `1 - distance / 256`; a video's aggregated score follows its strategy.
+  uint32 distance = 3;
+  // For a video, seconds into the media of the first sampled frame that came
+  // this close to the entry; 0 for an image.
+  double at = 4;
 }
 
 // The versions of a blocklist a result was matched against. An image is
@@ -244,7 +323,7 @@ message Sample {
   Classification classification = 4;
 }
 
-// A stretch of the media where a trigger label (the model's `early_exit`
+// A stretch of the media where a trigger label (the model's `trigger`
 // labels) reached its threshold on consecutive samples.
 message Segment {
   uint32 label = 1;

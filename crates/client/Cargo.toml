@@ -14,6 +14,8 @@ futures = "0.3"
 pasetors = "0.7"
 # Buffers webhook request bodies so signatures are checked over the raw bytes.
 http-body-util = "0.1"
+# Expected content hashes for uploads.
+blake3 = "1.8"
 # Optional gRPC server reflection for the webhook receiver (`reflection` feature).
 tonic-reflection = { version = "0.14", optional = true }
 
