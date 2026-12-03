@@ -123,7 +123,7 @@ impl Taxonomy {
                         let t = v
                             .as_float()
                             .or_else(|| v.as_integer().map(|i| i as f64))
-                            .filter(|&t| crate::config::is_score_threshold(t))
+                            .filter(|&t| crate::model::is_score_threshold(t))
                             .ok_or_else(|| {
                                 ConfigError::Parse(format!(
                                     "taxonomy: '{qualified}' threshold must be a number from 0 to 1 \

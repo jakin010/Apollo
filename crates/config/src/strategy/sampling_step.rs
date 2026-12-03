@@ -42,6 +42,86 @@ pub struct SamplingStep {
     pub window: Option<f64>,
 }
 
+impl SamplingStep {
+    /// Whether the step has the parameters its method needs, and none that
+    /// do nothing for it.
+    pub(super) fn check(&self, name: &str, errs: &mut Vec<String>) {
+        let required: Vec<(&str, bool)> = match self.method {
+            SamplingKind::Fps => vec![("fps", self.fps.is_some())],
+            SamplingKind::Uniform => vec![("count", self.count.is_some())],
+            SamplingKind::EveryNth => vec![("nth", self.nth.is_some())],
+            SamplingKind::Scene => vec![("threshold", self.threshold.is_some())],
+            SamplingKind::Refine => vec![
+                ("min_score", self.min_score.is_some()),
+                ("window", self.window.is_some()),
+                ("fps", self.fps.is_some()),
+            ],
+            SamplingKind::Iframes => vec![],
+        };
+        for (param, _) in required.iter().filter(|(_, present)| !present) {
+            errs.push(format!(
+                "strategy '{name}' step {}: method '{:?}' requires '{param}'",
+                self.step, self.method
+            ));
+        }
+        if self.random && self.method != SamplingKind::Uniform {
+            errs.push(format!(
+                "strategy '{name}' step {}: 'random' only applies to method 'uniform'",
+                self.step
+            ));
+        }
+        if self.min_gap.is_some() && self.method != SamplingKind::Scene {
+            errs.push(format!(
+                "strategy '{name}' step {}: 'min_gap' only applies to method 'scene'",
+                self.step
+            ));
+        }
+        if let Some(g) = self.min_gap
+            && (!g.is_finite() || g < 0.0)
+        {
+            errs.push(format!(
+                "strategy '{name}' step {}: min_gap must be a finite number of seconds >= 0 (got {g})",
+                self.step
+            ));
+        }
+        if self.method == SamplingKind::Refine {
+            if let Some(m) = self.min_score
+                && (!m.is_finite() || !(0.0..1.0).contains(&m))
+            {
+                errs.push(format!(
+                    "strategy '{name}' step {}: min_score must be within 0.0..1.0 (got {m})",
+                    self.step
+                ));
+            }
+            if let Some(w) = self.window
+                && (!w.is_finite() || w <= 0.0 || w > 60.0)
+            {
+                errs.push(format!(
+                    "strategy '{name}' step {}: window must be > 0 and at most 60 seconds (got {w})",
+                    self.step
+                ));
+            }
+            if let Some(f) = self.fps
+                && (!f.is_finite() || f <= 0.0 || f > 60.0)
+            {
+                errs.push(format!(
+                    "strategy '{name}' step {}: fps must be > 0 and at most 60 (got {f})",
+                    self.step
+                ));
+            }
+        }
+        if let SamplingKind::Scene = self.method
+            && let Some(t) = self.threshold
+            && (!t.is_finite() || !(0.0..=1.0).contains(&t))
+        {
+            errs.push(format!(
+                "strategy '{name}' step {}: scene threshold must be finite and within 0.0..=1.0 (got {t})",
+                self.step
+            ));
+        }
+    }
+}
+
 /// Frame-sampling method. New methods are added here and in `apollo-media`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

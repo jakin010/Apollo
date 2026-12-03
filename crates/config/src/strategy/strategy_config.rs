@@ -1,7 +1,13 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
-use super::sampling_step::SamplingStep;
+use super::sampling_step::{SamplingKind, SamplingStep};
 use apollo_domain::Aggregation;
+
+/// Most frames `confirm` may ask for: twice this many are sampled around a
+/// candidate, and their frame indices are derived from its index.
+const MAX_CONFIRM: u32 = 8;
 
 /// `[strategies.<name>]` — how an image-classifier is applied to a video.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -34,4 +40,61 @@ pub struct StrategyConfig {
     /// Ordered sampling methods (run in `step` order). Must be non-empty.
     #[serde(default)]
     pub sampling: Vec<SamplingStep>,
+}
+
+impl StrategyConfig {
+    /// The sampling steps, each on its own and against the others' numbers.
+    pub(crate) fn check_sampling(&self, name: &str, errs: &mut Vec<String>) {
+        if self.sampling.is_empty() {
+            errs.push(format!(
+                "strategy '{name}': must define at least one sampling step"
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for s in &self.sampling {
+            if !seen.insert(s.step) {
+                errs.push(format!("strategy '{name}': duplicate step {}", s.step));
+            }
+            s.check(name, errs);
+        }
+    }
+
+    /// The frame limit, `confirm`, and where `refine` steps may stand.
+    pub(crate) fn check_limits(&self, name: &str, errs: &mut Vec<String>) {
+        if self.max_frames == Some(0) {
+            errs.push(format!(
+                "strategy '{name}': max_frames must be at least 1 (omit it for no limit)"
+            ));
+        }
+        if self.confirm > MAX_CONFIRM {
+            errs.push(format!(
+                "strategy '{name}': confirm must be at most {MAX_CONFIRM} (got {})",
+                self.confirm
+            ));
+        }
+        let w = self.confirm_window;
+        if self.confirm > 0 && (!w.is_finite() || w <= 0.05 || w > 5.0) {
+            errs.push(format!(
+                "strategy '{name}': confirm_window must be above 0.05 and at most 5 seconds (got {w})"
+            ));
+        }
+        let last_planned = self
+            .sampling
+            .iter()
+            .filter(|s| s.method != SamplingKind::Refine)
+            .map(|s| s.step)
+            .max();
+        for s in self
+            .sampling
+            .iter()
+            .filter(|s| s.method == SamplingKind::Refine)
+        {
+            if last_planned.is_some_and(|last| s.step < last) {
+                errs.push(format!(
+                    "strategy '{name}' step {}: a 'refine' step looks at the scores of the other steps, so it must come after all of them",
+                    s.step
+                ));
+            }
+        }
+    }
 }

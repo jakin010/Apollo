@@ -1,4 +1,10 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use super::pipeline_config::PipelineConfig;
+use crate::model::ModelConfig;
+use apollo_domain::{ModelInput, OutputKind};
 
 /// One step of a pipeline: its model(s), its position in the order, and an
 /// optional gate evaluated once the step finishes.
@@ -37,6 +43,44 @@ impl PipelineStep {
             (Some(m), _) => Some(m),
             (None, [only]) => Some(only),
             (None, _) => None,
+        }
+    }
+
+    /// The step's `input`, if it has one: a model of an earlier step that
+    /// reads text, and only text models in the step to classify it.
+    pub(super) fn check_input(
+        &self, name: &str, pipeline: &PipelineConfig, models: &BTreeMap<String, ModelConfig>,
+        errs: &mut Vec<String>,
+    ) {
+        let Some(source) = &self.input else {
+            return;
+        };
+        let order = self.order;
+        let earlier = pipeline
+            .steps
+            .iter()
+            .any(|s| s.order < order && s.models().iter().any(|m| m == source));
+        if !earlier {
+            errs.push(format!(
+                "pipeline '{name}': step {order} input '{source}' is not a model of an earlier step"
+            ));
+        } else if models
+            .get(source)
+            .is_some_and(|m| m.architecture.output() != OutputKind::Text)
+        {
+            errs.push(format!(
+                "pipeline '{name}': step {order} input '{source}' does not read text (use a model like paddleocr_vl)"
+            ));
+        }
+        for model in self.models() {
+            if models
+                .get(model)
+                .is_some_and(|m| m.architecture.input() != ModelInput::Text)
+            {
+                errs.push(format!(
+                    "pipeline '{name}': step {order} classifies the text '{source}' read, but '{model}' is not a text model"
+                ));
+            }
         }
     }
 }
