@@ -148,7 +148,7 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
     runtime.block_on(async {
         // Register for Ctrl-C / SIGTERM before anything else, so a signal
         // arriving mid-refresh still exits cleanly through the screen guard.
-        let mut stop = crate::daemon::shutdown_signals()?;
+        let mut stop = crate::daemon::Signals::listen()?;
         let _screen = redraw.then(Screen::enter);
         let mut prev: Option<(StatusReport, Instant)> = None;
         loop {

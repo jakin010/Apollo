@@ -335,7 +335,7 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
 fn stop_on_signals(lc: Lifecycle) {
     let (tx, rx) = mpsc::unbounded_channel();
     // Listening from here on, so no signal is lost while one is handled.
-    match crate::daemon::shutdown_signals() {
+    match crate::daemon::Signals::listen() {
         Ok(mut signals) => {
             tokio::spawn(async move {
                 loop {
