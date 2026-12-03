@@ -20,6 +20,11 @@
 //! softmax, which multi-label models cannot use); XLM-RoBERTa and DeBERTa use
 //! candle's.
 
+mod backbone;
+mod specials;
+#[cfg(test)]
+mod tests;
 mod text_model;
+mod tokenizer;
 
-pub(crate) use text_model::load;
+pub(crate) use text_model::TextModel;

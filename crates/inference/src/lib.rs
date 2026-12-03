@@ -117,7 +117,7 @@ pub fn load(
         | Architecture::Modernbert
         | Architecture::DebertaV2 => {
             let hub = hub::Hub::open(cfg, cache_dir)?;
-            Ok(LoadedModel::Text(Box::new(arch::text::load(
+            Ok(LoadedModel::Text(Box::new(arch::text::TextModel::load(
                 &hub, cfg, device,
             )?)))
         }
