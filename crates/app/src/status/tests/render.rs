@@ -1,0 +1,235 @@
+use std::time::{Duration, UNIX_EPOCH};
+
+use super::sample::sample;
+use crate::status::dto::{Blocklist, Load, Memory};
+use crate::status::render::{bytes, duration, render, thousands};
+use crate::status::{Rates, StatusReport, rates};
+
+#[test]
+fn formats_units() {
+    assert_eq!(duration(5), "5s");
+    assert_eq!(duration(185), "3m 5s");
+    assert_eq!(duration(7_980), "2h 13m");
+    assert_eq!(duration(2 * 86_400 + 3 * 3600), "2d 3h");
+    assert_eq!(bytes(512), "512 B");
+    assert_eq!(bytes(1536), "1.5 KiB");
+    assert_eq!(bytes(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+    assert_eq!(thousands(0), "0");
+    assert_eq!(thousands(1204), "1,204");
+    assert_eq!(thousands(1_234_567), "1,234,567");
+}
+
+#[test]
+fn renders_a_readable_summary() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let text = render(&sample(), now, None);
+    assert!(
+        !text.contains("RATE") && !text.contains("throughput"),
+        "{text}"
+    );
+    assert!(
+        text.starts_with("apollo 1.0.0 — running (pid 4242), up 2h 13m"),
+        "{text}"
+    );
+    assert!(text.contains("\n  phase      serving\n"), "{text}");
+    assert!(text.contains("TLS on, auth on"), "{text}");
+    assert!(
+        text.contains("/etc/apollo/config.toml (generation 3, reloaded 2m 0s ago)"),
+        "{text}"
+    );
+    assert!(text.contains("1.5 GiB used (limit 4.0 GiB)"), "{text}");
+    assert!(text.contains("3 items in flight (limit 1,024); 2 of 20 slots busy, 1 waiting"));
+    assert!(
+        text.contains("\nload       42% utilization, weight 60\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  database   sqlite /var/lib/apollo/apollo.db\n"),
+        "{text}"
+    );
+    assert!(text.contains("1,204 completed"));
+    assert!(text.contains("https://hooks.example.com — 0 pending deliveries"));
+    assert!(text.contains("general"));
+    assert!(text.contains("loaded (pinned)"));
+    assert!(text.contains("12,402"));
+    assert!(text.contains("3s ago"), "{text}");
+}
+
+#[test]
+fn renders_database_unavailable_for_counts_it_could_not_read() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let mut report = sample();
+    report.tasks = None;
+    report.webhook.as_mut().unwrap().pending = None;
+    let text = render(&report, now, None);
+    assert!(
+        text.contains("\ntasks      database unavailable\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nwebhook    https://hooks.example.com — database unavailable\n"),
+        "{text}"
+    );
+    // The other lines are as usual.
+    let usual = render(&sample(), now, None);
+    let changed: Vec<&str> = usual
+        .lines()
+        .filter(|l| !text.lines().any(|t| t == *l))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            "tasks      1 queued · 2 processing · 1,204 completed · 3 failed · 7 cancelled · 2 deleted",
+            "webhook    https://hooks.example.com — 0 pending deliveries",
+        ]
+    );
+    assert_eq!(text.lines().count(), usual.lines().count());
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json["tasks"].is_null(), "{json}");
+    assert!(json["webhook"]["pending"].is_null(), "{json}");
+}
+
+#[test]
+fn renders_degraded_reasons_and_the_database_contact() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let mut report = sample();
+    report.database = "surrealdb ws://db:8000 (apollo/apollo) (node a)".into();
+    report.load = Some(Load {
+        utilization: 0.95,
+        weight: 1,
+        degraded: vec!["load".into(), "database".into()],
+        database: "stale".into(),
+    });
+    let text = render(&report, now, None);
+    assert!(
+        text.contains("\nload       95% utilization, weight 1; degraded: load, database\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\n  database   surrealdb ws://db:8000 (apollo/apollo) (node a) — contact stale\n"
+        ),
+        "{text}"
+    );
+
+    // An older server sends no load.
+    let mut json = serde_json::to_value(sample()).unwrap();
+    json.as_object_mut().unwrap().remove("load");
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!(old.load, None);
+    let text = render(&old, now, None);
+    assert!(!text.contains("utilization"), "{text}");
+}
+
+#[test]
+fn renders_the_blocklists_and_reads_reports_without_them() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let mut report = sample();
+    let list = |list: &str, version, stored_version, sync_failures| Blocklist {
+        list: list.into(),
+        version,
+        entries: 12_345,
+        stored_version,
+        sync_failures,
+    };
+    report.blocklists = Some(vec![
+        list("known", Some(7), Some(7), 0),
+        list("spam", Some(7), Some(9), 3),
+        list("new", None, None, 1),
+    ]);
+    let text = render(&report, now, None);
+    for want in [
+        "\nblocklist  known — version 7, 12,345 entries\n",
+        "\nblocklist  spam — version 7, 12,345 entries; database at version 9; 3 failed syncs\n",
+        "\nblocklist  new — not loaded; database version unknown; 1 failed syncs\n",
+    ] {
+        assert!(text.contains(want), "{want:?} in\n{text}");
+    }
+
+    // An older server sends none: no blocklist lines.
+    let mut json = serde_json::to_value(&report).unwrap();
+    json.as_object_mut().unwrap().remove("blocklists");
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!(old.blocklists, None);
+    assert!(!render(&old, now, None).contains("blocklist"));
+}
+
+#[test]
+fn reads_the_old_rss_bytes_field() {
+    let m: Memory = serde_json::from_str(r#"{"rss_bytes": 1024, "limit_bytes": null}"#).unwrap();
+    assert_eq!(m.used_bytes, Some(1024));
+    let json = serde_json::to_value(&m).unwrap();
+    assert_eq!(json["used_bytes"], 1024);
+}
+
+#[test]
+fn renders_the_step_while_starting_and_reads_reports_without_a_phase() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let mut report = sample();
+    report.phase = Some("starting".into());
+    report.step = Some("loading models".into());
+    let text = render(&report, now, None);
+    assert!(
+        text.contains("\n  phase      starting (loading models)\n"),
+        "{text}"
+    );
+
+    // An older server sends neither.
+    let mut json = serde_json::to_value(sample()).unwrap();
+    let fields = json.as_object_mut().unwrap();
+    fields.remove("phase");
+    fields.remove("step");
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!((old.phase, old.step), (None, None));
+    let text = render(
+        &StatusReport {
+            phase: None,
+            ..sample()
+        },
+        now,
+        None,
+    );
+    assert!(!text.contains("phase"), "{text}");
+}
+
+#[test]
+fn rates_come_from_counter_deltas() {
+    let prev = sample();
+    let mut cur = sample();
+    cur.models[0].classified += 90;
+    let r = rates(&prev, &cur, Duration::from_secs(2));
+    assert_eq!(r.get("general"), Some(&45.0));
+
+    // A restarted server (new pid) has reset counters: no rates.
+    cur.pid += 1;
+    assert!(rates(&prev, &cur, Duration::from_secs(2)).is_empty());
+
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let mut live = Rates::new();
+    live.insert("general".into(), 45.0);
+    let text = render(&sample(), now, Some(&live));
+    assert!(text.contains("throughput 45.0 images/s"), "{text}");
+    assert!(text.contains("RATE") && text.contains("45.0/s"), "{text}");
+}
+
+#[test]
+fn renders_a_drained_server_and_reads_reports_without_it() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let report = StatusReport {
+        drained: Some(true),
+        ..sample()
+    };
+    let text = render(&report, now, None);
+    assert!(
+        text.contains("\n  phase      serving, drained (undo with apollo drain --undo)\n"),
+        "{text}"
+    );
+
+    // An older server sends no `drained`.
+    let mut json = serde_json::to_value(sample()).unwrap();
+    json.as_object_mut().unwrap().remove("drained");
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!(old.drained, None);
+    let text = render(&old, now, None);
+    assert!(text.contains("\n  phase      serving\n"), "{text}");
+}
