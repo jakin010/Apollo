@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 use crate::dto::{ModelLoad, Preload};
-use crate::load::{Contact, Inputs, Sampler, spawn_sampler};
+use crate::load::{Contact, Inputs, Sampler};
 use crate::{Engine, memory};
 
 impl Engine {
@@ -15,7 +15,7 @@ impl Engine {
         let first = sampler.sample(self.load_inputs(None), Instant::now());
         self.inner.lifecycle.set_load(first);
         let engine = self.clone();
-        spawn_sampler(self.inner.lifecycle.clone(), sampler, move || {
+        sampler.spawn(self.inner.lifecycle.clone(), move || {
             let engine = engine.clone();
             async move { engine.read_load(memory::current_memory_bytes).await }
         });

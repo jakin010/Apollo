@@ -4,8 +4,8 @@
 //! on (processing, retrying), and a finished event once it is completed, failed
 //! or cancelled — and tracks a delivered flag for finished events so they
 //! survive restarts; the *how* (converting to the wire format and making the
-//! gRPC call) is injected as a [`WebhookSink`](crate::WebhookSink) by the server/app layer, so this
-//! crate stays free of the protobuf types.
+//! gRPC call) is injected as a [`WebhookSink`](crate::WebhookSink) by the
+//! server/app layer, so this crate stays free of the protobuf types.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

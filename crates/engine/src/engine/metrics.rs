@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use apollo_domain::SystemTimeExt;
 
-use crate::blocklist::ListMetrics;
 use crate::dto::EngineStatus;
 use crate::live::Live;
-use crate::metrics::{Histogram, ModelMetrics, Writer};
+use crate::metrics::{Histogram, ListMetrics, ModelMetrics, Writer};
 use crate::{DEGRADED, Database, Engine, Phase};
 
 impl Engine {

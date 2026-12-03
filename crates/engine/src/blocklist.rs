@@ -41,7 +41,7 @@
 //! restart the instances after restoring a database.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -1020,19 +1020,6 @@ pub(crate) async fn stored_versions(
         }
     }
     out
-}
-
-/// One list's counters, kept by name across reloads.
-#[derive(Default)]
-pub(crate) struct ListMetrics {
-    pub(crate) sync_failures: AtomicU64,
-    pub(crate) unknown_categories: AtomicU64,
-}
-
-impl ListMetrics {
-    fn sync_failed(&self) {
-        self.sync_failures.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]

@@ -1,11 +1,3 @@
-//! Task change notifications, for `WatchTask` and `Classify`'s `wait_seconds`.
-//!
-//! The engine's storage is wrapped in [`Notifying`], which announces the id of
-//! every task a write changed on a broadcast channel. Every lifecycle write goes
-//! through storage, so nothing that changes a task can forget to announce it.
-//! A [`TaskWatch`] follows one task: the task now, then again after each change,
-//! until it finishes.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,15 +10,9 @@ use apollo_storage::{
     StorageError, TaskCursor, TaskPage, TaskQuery,
 };
 
-use crate::error::EngineError;
-use crate::{Engine, Phase};
-
 /// Queued change announcements per subscriber before it lags (a lagging
 /// watcher just reloads its task).
 pub(crate) const CHANGE_BUFFER: usize = 1024;
-
-/// How long a watch waits for an announcement before reading the task again.
-const REREAD: Duration = Duration::from_secs(2);
 
 /// A [`Storage`] that announces each changed task id on `changes`.
 pub(crate) struct Notifying {
@@ -397,87 +383,5 @@ impl Storage for Notifying {
 
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_cache_before(cutoff_unix_secs).await
-    }
-}
-
-/// Follows one task: [`TaskWatch::next`] yields the task now, then again each
-/// time it changes, and `None` once it has yielded the task finished (or the
-/// task is gone). Once the engine's lifecycle is stopping, it fails with
-/// [`EngineError::ShuttingDown`].
-pub struct TaskWatch {
-    engine: Engine,
-    id: String,
-    changes: broadcast::Receiver<Arc<str>>,
-    last: Option<Task>,
-    done: bool,
-    closed: bool,
-}
-
-impl TaskWatch {
-    pub(crate) fn new(engine: Engine, id: &str) -> Self {
-        Self {
-            changes: engine.inner.changes.subscribe(),
-            engine,
-            id: id.to_string(),
-            last: None,
-            done: false,
-            closed: false,
-        }
-    }
-
-    /// The task's next state; `Ok(None)` when the watch is over.
-    pub async fn next(&mut self) -> Result<Option<Task>, EngineError> {
-        if self.done {
-            return Ok(None);
-        }
-        let lifecycle = self.engine.inner.lifecycle.clone();
-        tokio::select! {
-            biased;
-            () = lifecycle.reached(Phase::Stopping) => Err(EngineError::ShuttingDown),
-            next = self.follow() => next,
-        }
-    }
-
-    async fn follow(&mut self) -> Result<Option<Task>, EngineError> {
-        loop {
-            if self.last.is_some() {
-                self.changed().await;
-            }
-            let Some(task) = self.engine.get_task(&self.id).await? else {
-                self.done = true;
-                return Ok(None);
-            };
-            if self.last.as_ref() == Some(&task) {
-                if self.closed {
-                    self.done = true;
-                    return Ok(None);
-                }
-                continue;
-            }
-            self.done = task.state.is_terminal();
-            self.last = Some(task.clone());
-            return Ok(Some(task));
-        }
-    }
-
-    /// Wait until the task may have changed: its id is announced,
-    /// announcements were missed, or [`REREAD`] has passed (another instance
-    /// sharing the database changes tasks without announcing it here).
-    async fn changed(&mut self) {
-        let deadline = tokio::time::Instant::now() + REREAD;
-        loop {
-            match tokio::time::timeout_at(deadline, self.changes.recv()).await {
-                Err(_) => return,
-                Ok(Ok(id)) if *id == *self.id => return,
-                Ok(Ok(_)) => {}
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => return,
-                // No more announcements (cannot happen while the engine
-                // lives, since the watch holds it): reload once more, then end.
-                Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    self.closed = true;
-                    return;
-                }
-            }
-        }
     }
 }
