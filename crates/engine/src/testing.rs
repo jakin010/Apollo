@@ -339,6 +339,18 @@ struct Gate {
     /// Calls of this name wait, whether the gate is open or not (see
     /// [`StallGate::hold_call`]).
     held_call: tokio::sync::watch::Sender<Option<&'static str>>,
+    /// Calls of this name (for this model, if one is named) that go through,
+    /// then calls that fail (see [`StallGate::fail_call`]).
+    failing: std::sync::Mutex<Option<Failing>>,
+}
+
+/// Which calls a [`Stalled`] store fails (see [`StallGate::fail_call`]).
+struct Failing {
+    call: &'static str,
+    /// Only `upsert_model_result` calls for this model, when set.
+    model: Option<&'static str>,
+    pass: usize,
+    fail: usize,
 }
 
 /// Shuts and opens a [`Stalled`] store (open to begin with), and counts the
@@ -375,6 +387,27 @@ impl StallGate {
     pub fn release_call(&self) {
         self.0.held_call.send_replace(None);
     }
+    /// Let the next `pass` calls of `call` (`upsert_model_result` or
+    /// `load_samples`) through, then fail the `fail` after them, as when the
+    /// database drops the connection.
+    pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
+        *self.0.failing.lock().unwrap() = Some(Failing {
+            call,
+            model: None,
+            pass,
+            fail,
+        });
+    }
+    /// [`StallGate::fail_call`] for the `upsert_model_result` calls of
+    /// `model` only; other models' results are stored.
+    pub fn fail_results_of(&self, model: &'static str, pass: usize, fail: usize) {
+        *self.0.failing.lock().unwrap() = Some(Failing {
+            call: "upsert_model_result",
+            model: Some(model),
+            pass,
+            fail,
+        });
+    }
 }
 
 impl Drop for StallGate {
@@ -394,6 +427,7 @@ impl Stalled {
             calls: AtomicUsize::new(0),
             shut_after: std::sync::Mutex::new(None),
             held_call: tokio::sync::watch::channel(None).0,
+            failing: std::sync::Mutex::new(None),
         });
         let stalled = Self {
             inner,
@@ -441,6 +475,31 @@ impl Stalled {
             }
         }
         answer
+    }
+
+    /// [`Stalled::call`], or an error when [`StallGate::fail_call`] says so.
+    /// `model` is the model a result is for, if the call stores one.
+    async fn failable<T>(
+        &self, name: &'static str, model: Option<&str>,
+        call: impl std::future::Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, StorageError> {
+        let fails = match &mut *self.gate.failing.lock().unwrap() {
+            Some(f) if f.call != name || f.model.is_some_and(|m| Some(m) != model) => false,
+            Some(f) if f.pass > 0 => {
+                f.pass -= 1;
+                false
+            }
+            Some(f) if f.fail > 0 => {
+                f.fail -= 1;
+                true
+            }
+            _ => false,
+        };
+        if fails {
+            self.gate.calls.fetch_add(1, Ordering::SeqCst);
+            return Err(StorageError::Surreal("Connection reset".into()));
+        }
+        self.call(name, call).await
     }
 }
 
@@ -512,8 +571,9 @@ impl Storage for Stalled {
     async fn upsert_model_result(
         &self, task_id: &str, item: usize, label: &str, result: &ModelResult, fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
-        self.call(
+        self.failable(
             "upsert_model_result",
+            Some(label),
             self.inner
                 .upsert_model_result(task_id, item, label, result, fence),
         )
@@ -533,8 +593,9 @@ impl Storage for Stalled {
     async fn load_samples(
         &self, task_id: &str, item: usize, label: &str,
     ) -> Result<Vec<apollo_domain::Sample>, StorageError> {
-        self.call(
+        self.failable(
             "load_samples",
+            None,
             self.inner.load_samples(task_id, item, label),
         )
         .await

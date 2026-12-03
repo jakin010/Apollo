@@ -118,6 +118,9 @@ enum SetOutcome {
         result: ModelResult,
         transient: bool,
     },
+    /// Its result could not be stored. Retried like a transient failure; the
+    /// item never finishes as if the result were stored.
+    Unstored(TaskError),
     /// The task was cancelled mid-run.
     Cancelled,
 }
@@ -366,9 +369,10 @@ impl Engine {
         // inference); a model failure does not sink its siblings. Models that
         // failed transiently are retried (only those — finished models are kept)
         // up to `[app].max_retries`; after that the item completes with the
-        // per-model errors.
+        // per-model errors. A result that still can't be stored then fails the
+        // item, which stores the error for that model.
         let mut permanent_failures: HashSet<String> = HashSet::new();
-        loop {
+        let unstored = loop {
             if cancel.load(Ordering::SeqCst) {
                 self.cancel_item(&task_id, idx).await;
                 return;
@@ -395,6 +399,7 @@ impl Engine {
                     .await;
 
             let mut retryable: Option<TaskError> = None;
+            let mut unstored: Option<TaskError> = None;
             let mut cancelled = false;
             for (label, outcome) in todo.into_iter().zip(outcomes) {
                 match outcome {
@@ -408,6 +413,12 @@ impl Engine {
                             permanent_failures.insert(label.clone());
                         }
                         item.results.insert(label, result);
+                    }
+                    SetOutcome::Unstored(err) => {
+                        // What a previous attempt left in memory isn't stored.
+                        item.results.remove(&label);
+                        retryable = Some(err.clone());
+                        unstored = Some(err);
                     }
                     SetOutcome::Cancelled => cancelled = true,
                 }
@@ -428,11 +439,14 @@ impl Engine {
                         return;
                     }
                 }
-                _ => break,
+                _ => break unstored,
             }
-        }
+        };
 
-        self.complete_item(&task_id, idx).await;
+        match unstored {
+            Some(err) => self.fail_item(&task_id, idx, &item, err).await,
+            None => self.complete_item(&task_id, idx).await,
+        }
     }
 
     /// Record a failed attempt that will be retried: bump and persist the retry
@@ -448,11 +462,17 @@ impl Engine {
     ) -> bool {
         let max = self.config().app.max_retries;
         item.retries += 1;
-        let _ = self
+        if let Err(e) = self
             .inner
             .storage
             .set_item_retries(task_id, idx, item.retries, self.fence())
-            .await;
+            .await
+        {
+            tracing::warn!(
+                task = %task_id, item = idx, retries = item.retries, error = %e,
+                "could not store the item's retry count"
+            );
+        }
         if let Ok(false) = self
             .inner
             .storage
@@ -549,15 +569,14 @@ impl Engine {
                 }
                 Ok(Some(output)) => {
                     let done = self.done_result(label, output);
-                    let stored = self
-                        .inner
-                        .storage
-                        .upsert_model_result(task_id, idx, label, &done, self.fence())
-                        .await;
+                    let stored = match self.store_result(task_id, idx, label, &done).await {
+                        Ok(stored) => stored,
+                        Err(err) => return SetOutcome::Unstored(err),
+                    };
                     // A result that wasn't stored (its task was deleted, say)
                     // leaves no hint either.
                     if let Some(uh) = url_hash
-                        && matches!(stored, Ok(true))
+                        && stored
                     {
                         self.store_url_hint(task_id, label, rev, uh, ch).await;
                     }
@@ -575,7 +594,8 @@ impl Engine {
             }
         }
 
-        let _ = self
+        // Best-effort: the result written after the run replaces it.
+        if let Err(e) = self
             .inner
             .storage
             .upsert_model_result(
@@ -585,7 +605,13 @@ impl Engine {
                 &ModelResult::processing(),
                 self.fence(),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(
+                task = %task_id, item = idx, model = %label, error = %e,
+                "could not mark the model processing"
+            );
+        }
 
         // A video scan resuming from frames a previous run saved may mix in
         // frames of another config (they carry no key): its result isn't
@@ -625,13 +651,12 @@ impl Engine {
         };
         let result = match &outcome {
             SetOutcome::Finished(r) | SetOutcome::Failed { result: r, .. } => r,
-            SetOutcome::Cancelled => unreachable!("returned above"),
+            SetOutcome::Unstored(_) | SetOutcome::Cancelled => unreachable!("returned above"),
         };
-        let stored = self
-            .inner
-            .storage
-            .upsert_model_result(task_id, idx, label, result, self.fence())
-            .await;
+        let stored = match self.store_result(task_id, idx, label, result).await {
+            Ok(stored) => stored,
+            Err(err) => return SetOutcome::Unstored(err),
+        };
         // Cached only once its result is stored under the claim, and by writes
         // under the claim too: a run whose task was deleted (or taken over)
         // meanwhile doesn't cache the deleted content again, even before it
@@ -641,7 +666,7 @@ impl Engine {
             ..
         }) = &outcome
             && !resumed
-            && matches!(stored, Ok(true))
+            && stored
         {
             self.store_in_cache(
                 task_id,
@@ -654,6 +679,28 @@ impl Engine {
             .await;
         }
         outcome
+    }
+
+    /// Store `label`'s result; whether it was written. A lost fence (the run
+    /// lost its claim and writes nothing more) is `false`. A result that can't
+    /// be stored is an error naming the model, so the item doesn't finish
+    /// without it.
+    async fn store_result(
+        &self, task_id: &str, idx: usize, label: &str, result: &ModelResult,
+    ) -> Result<bool, TaskError> {
+        self.inner
+            .storage
+            .upsert_model_result(task_id, idx, label, result, self.fence())
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    task = %task_id, item = idx, model = %label, state = ?result.state, error = %e,
+                    "could not store the model's result"
+                );
+                TaskError::internal(format!(
+                    "could not store the result of model '{label}': {e}"
+                ))
+            })
     }
 
     /// Populate the content cache (and the url->content hint) after a successful
@@ -733,7 +780,7 @@ impl Engine {
             tracing::warn!(task = %task_id, item = idx, error = %e, "store the pipeline revision");
         }
 
-        let stopped_at = 'attempt: loop {
+        'attempt: loop {
             for (i, step) in steps.iter().enumerate() {
                 if cancel.load(Ordering::SeqCst) {
                     self.cancel_item(task_id, idx).await;
@@ -801,6 +848,13 @@ impl Engine {
                                 }
                                 item.results.insert(model, result);
                             }
+                            SetOutcome::Unstored(err) => {
+                                if !matches!(failure, Some((_, false))) {
+                                    failure = Some((err, true));
+                                }
+                                // What a previous attempt left in memory isn't stored.
+                                item.results.remove(&model);
+                            }
                             SetOutcome::Cancelled => cancelled = true,
                         }
                     }
@@ -830,29 +884,51 @@ impl Engine {
                     && let Some(out) = item.results.get(gate).and_then(|r| r.output.as_ref())
                     && output_triggers(out, &stop.labels, stop.threshold)
                 {
-                    break 'attempt Some(i);
+                    // Record whose gate fired, then mark every model of the later
+                    // steps Skipped.
+                    self.store_stopped_by(task_id, idx, &item, Some(gate)).await;
+                    let later = steps.iter().skip(i + 1).flat_map(|s| s.models());
+                    if let Err(err) = self.skip_models(task_id, idx, &mut item, later).await {
+                        if item.retries < max_retries {
+                            if !self
+                                .retry_after_failure(
+                                    task_id, idx, &mut item, err, permit, priority, cancel,
+                                )
+                                .await
+                            {
+                                return;
+                            }
+                            continue 'attempt;
+                        }
+                        self.fail_item(task_id, idx, &item, err).await;
+                        return;
+                    }
+                    self.complete_item(task_id, idx).await;
+                    return;
                 }
             }
-            break 'attempt None;
-        };
+            break 'attempt;
+        }
 
-        // Record whose gate fired, if one did, then mark every model of the
-        // later steps Skipped. A resumed run whose gate no longer fires (its
-        // config changed since: a reload, or another instance took the task
-        // over) ran the later steps, so it clears the name an earlier run
-        // stored, unless that run had already skipped some of them (skipped
-        // models are not re-run): those were skipped by that gate.
-        let stopped_by = match stopped_at {
-            Some(i) => steps[i].gate_model(),
-            None if item
-                .results
-                .values()
-                .any(|r| r.state == ModelState::Skipped) =>
-            {
-                item.stopped_by.as_deref()
-            }
-            None => None,
-        };
+        // No gate fired. A resumed run whose gate no longer fires (its config
+        // changed since: a reload, or another instance took the task over) ran
+        // the later steps, so it clears the name an earlier run stored, unless
+        // that run had already skipped some of them (skipped models are not
+        // re-run): those were skipped by that gate.
+        if !item
+            .results
+            .values()
+            .any(|r| r.state == ModelState::Skipped)
+        {
+            self.store_stopped_by(task_id, idx, &item, None).await;
+        }
+        self.complete_item(task_id, idx).await;
+    }
+
+    /// Store whose gate stopped the pipeline, where that changed.
+    async fn store_stopped_by(
+        &self, task_id: &str, idx: usize, item: &Item, stopped_by: Option<&str>,
+    ) {
         if stopped_by != item.stopped_by.as_deref()
             && let Err(e) = self
                 .inner
@@ -862,25 +938,21 @@ impl Engine {
         {
             tracing::warn!(task = %task_id, item = idx, error = %e, "store the gate that stopped the pipeline");
         }
-        if let Some(i) = stopped_at {
-            for model in steps.iter().skip(i + 1).flat_map(|s| s.models()) {
-                if !model_done(&item, model) {
-                    let _ = self
-                        .inner
-                        .storage
-                        .upsert_model_result(
-                            task_id,
-                            idx,
-                            model,
-                            &ModelResult::skipped(),
-                            self.fence(),
-                        )
-                        .await;
-                }
+    }
+
+    /// Store `models` as Skipped, those not done yet. Stops at the first that
+    /// can't be stored (see [`Engine::store_result`]).
+    async fn skip_models(
+        &self, task_id: &str, idx: usize, item: &mut Item, models: impl Iterator<Item = &String>,
+    ) -> Result<(), TaskError> {
+        for model in models {
+            if !model_done(item, model) {
+                let skipped = ModelResult::skipped();
+                self.store_result(task_id, idx, model, &skipped).await?;
+                item.results.insert(model.clone(), skipped);
             }
         }
-
-        self.complete_item(task_id, idx).await;
+        Ok(())
     }
 
     /// Whether the result cache is configured and enabled.
@@ -984,8 +1056,12 @@ impl Engine {
 
     /// All-or-nothing URL fast path. If every not-yet-done model for this item
     /// resolves through the url->content-hash->result chain (fresh per the TTL),
-    /// persist those results and return true; on any miss, persist nothing and
-    /// return false so the caller fetches and hashes the actual bytes instead.
+    /// persist those results and return true. On a miss, nothing is persisted
+    /// and it returns false so the caller fetches and hashes the actual bytes
+    /// instead. A result that can't be stored also returns false, after the
+    /// content hash and the results stored before it; the normal run then
+    /// writes them again. Hits are counted only when all are stored, so the
+    /// normal run's own cache hits don't count them twice.
     async fn try_url_cache(&self, task_id: &str, idx: usize, item: &Item, url: &Url) -> bool {
         // A local file's path says nothing about its bytes.
         if apollo_media::fetch::is_local_source(&url.main) {
@@ -1044,23 +1120,22 @@ impl Engine {
         {
             return false;
         }
+        let hits = resolved.len() as u64;
         for (label, output) in resolved {
-            self.inner
-                .metrics
-                .cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            let _ = self
-                .inner
-                .storage
-                .upsert_model_result(
-                    task_id,
-                    idx,
-                    &label,
-                    &self.done_result(&label, output),
-                    self.fence(),
-                )
-                .await;
+            // A result that can't be stored: the item runs as if nothing
+            // were cached (the results stored so far are written again).
+            if self
+                .store_result(task_id, idx, &label, &self.done_result(&label, output))
+                .await
+                .is_err()
+            {
+                return false;
+            }
         }
+        self.inner
+            .metrics
+            .cache_hits
+            .fetch_add(hits, Ordering::Relaxed);
         true
     }
 
@@ -1703,12 +1778,7 @@ impl Engine {
         let budget = strategy.max_frames.map(|m| m as usize);
 
         // Seed from frames already persisted on a previous run.
-        let mut frames = self
-            .inner
-            .storage
-            .load_samples(task_id, idx, label)
-            .await
-            .unwrap_or_default();
+        let mut frames = self.inner.storage.load_samples(task_id, idx, label).await?;
         let done_idx: HashSet<u32> = frames.iter().map(|f| f.index).collect();
 
         // A resumed scan may already have hit its trigger before the interruption
