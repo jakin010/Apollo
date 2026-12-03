@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};
 
-use crate::loader::Hub;
+use crate::hub::Hub;
 
 /// The commit the fake repo's cache points `main` at.
 pub(crate) const COMMIT: &str = "0123abcd";

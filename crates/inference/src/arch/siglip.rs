@@ -37,7 +37,7 @@ use apollo_domain::{Classification, DecodedImage, Label, Prediction};
 
 use crate::ImageClassifier;
 use crate::error::InferenceError;
-use crate::loader::Hub;
+use crate::hub::Hub;
 use crate::preprocess::{self, Normalization};
 
 /// Per-label keep threshold for flat mode when the config doesn't set one.

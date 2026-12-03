@@ -25,7 +25,7 @@ mod arch;
 mod device;
 mod error;
 mod fingerprint;
-mod loader;
+mod hub;
 mod model;
 mod preprocess;
 #[cfg(test)]
@@ -85,9 +85,9 @@ pub fn labels(cfg: &ModelConfig, cache_dir: Option<&Path>) -> Option<Vec<Label>>
         | Architecture::XlmRoberta
         | Architecture::Modernbert
         | Architecture::DebertaV2 => {
-            let path = loader::cached_file(cfg, cache_dir, "config.json")?;
+            let path = hub::Hub::cached_file(cfg, cache_dir, "config.json")?;
             let bytes = std::fs::read(path).ok()?;
-            let names = loader::labels_from_config(&bytes).ok()?;
+            let names = hub::labels_from_config(&bytes).ok()?;
             Some(Label::indexed(&names))
         }
     }
@@ -102,11 +102,11 @@ pub fn load(
     let image = |m: Box<dyn ImageClassifier>| Ok(LoadedModel::Image(m));
     match cfg.architecture {
         Architecture::Vit => {
-            let hub = loader::Hub::open(cfg, cache_dir)?;
+            let hub = hub::Hub::open(cfg, cache_dir)?;
             image(Box::new(arch::vit::load(&hub, device)?))
         }
         Architecture::Siglip => {
-            let hub = loader::Hub::open(cfg, cache_dir)?;
+            let hub = hub::Hub::open(cfg, cache_dir)?;
             image(Box::new(arch::siglip::load(&hub, cfg, files, device)?))
         }
         // Runs on the CPU, with no weights to fetch.
@@ -116,13 +116,13 @@ pub fn load(
         | Architecture::XlmRoberta
         | Architecture::Modernbert
         | Architecture::DebertaV2 => {
-            let hub = loader::Hub::open(cfg, cache_dir)?;
+            let hub = hub::Hub::open(cfg, cache_dir)?;
             Ok(LoadedModel::Text(Box::new(arch::text::load(
                 &hub, cfg, device,
             )?)))
         }
         Architecture::PaddleocrVl => {
-            let hub = loader::Hub::open(cfg, cache_dir)?;
+            let hub = hub::Hub::open(cfg, cache_dir)?;
             Ok(LoadedModel::ImageToText(Box::new(PaddleOcrVl::load(
                 &hub, cfg, device,
             )?)))

@@ -40,6 +40,25 @@ impl Hub {
         Ok(Self::new(&api, &cache, repo))
     }
 
+    /// A file of the repo `cfg` names, if it is already in the local cache (never
+    /// downloads).
+    pub(crate) fn cached_file(
+        cfg: &ModelConfig, cache_dir: Option<&Path>, name: &str,
+    ) -> Option<PathBuf> {
+        let cache = match cache_dir {
+            Some(dir) => Cache::new(dir.to_path_buf()),
+            // Where `Api::new()` (used by [`Self::open`]) caches.
+            None => Cache::default(),
+        };
+        cache
+            .repo(Repo::with_revision(
+                cfg.repo.clone(),
+                RepoType::Model,
+                cfg.revision.clone(),
+            ))
+            .get(name)
+    }
+
     /// `repo` through `api`, whose cache is `cache`.
     pub(crate) fn new(api: &Api, cache: &Cache, repo: Repo) -> Self {
         Self {
@@ -117,25 +136,6 @@ fn record_missing(marker: &Path) {
     if let Err(e) = written {
         tracing::warn!(path = %marker.display(), error = %e, "could not record a file the model repo lacks");
     }
-}
-
-/// A file of the repo `cfg` names, if it is already in the local cache (never
-/// downloads).
-pub(crate) fn cached_file(
-    cfg: &ModelConfig, cache_dir: Option<&Path>, name: &str,
-) -> Option<PathBuf> {
-    let cache = match cache_dir {
-        Some(dir) => Cache::new(dir.to_path_buf()),
-        // Where `Api::new()` (used by `Hub::open`) caches.
-        None => Cache::default(),
-    };
-    cache
-        .repo(Repo::with_revision(
-            cfg.repo.clone(),
-            RepoType::Model,
-            cfg.revision.clone(),
-        ))
-        .get(name)
 }
 
 /// Read `id2label` from a model `config.json`, returning labels ordered by index.

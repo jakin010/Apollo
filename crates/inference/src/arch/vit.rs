@@ -8,7 +8,7 @@ use apollo_domain::{Classification, DecodedImage, Label};
 
 use crate::ImageClassifier;
 use crate::error::InferenceError;
-use crate::loader::{self, Hub};
+use crate::hub::{Hub, labels_from_config};
 use crate::preprocess::{self, Normalization};
 
 /// A loaded ViT image classifier: weights, labels, and the input normalization.
@@ -25,7 +25,7 @@ pub(crate) fn load(hub: &Hub, device: &Device) -> Result<VitClassifier, Inferenc
     let config_bytes = std::fs::read(hub.file("config.json")?)?;
     let config: vit::Config = serde_json::from_slice(&config_bytes)
         .map_err(|e| InferenceError::Config(format!("vit config: {e}")))?;
-    let labels = loader::labels_from_config(&config_bytes)?;
+    let labels = labels_from_config(&config_bytes)?;
 
     let weights = hub.weights()?;
     // SAFETY: mmap of a trusted, locally-cached safetensors file.

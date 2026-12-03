@@ -5,7 +5,7 @@ use candle_core::{DType, Device, Tensor};
 use apollo_domain::DecodedImage;
 
 use crate::error::InferenceError;
-use crate::loader::Hub;
+use crate::hub::Hub;
 
 /// How a model wants its pixels: square resize target plus per-channel mean/std.
 #[derive(Debug, Clone)]

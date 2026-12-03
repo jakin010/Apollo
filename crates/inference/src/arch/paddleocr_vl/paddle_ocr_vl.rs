@@ -14,7 +14,7 @@ use super::line::Line;
 use super::sizing::{FACTOR, MAX_ASPECT, PATCH};
 use crate::ImageToText;
 use crate::error::InferenceError;
-use crate::loader::Hub;
+use crate::hub::Hub;
 
 /// The default `max_tokens`: a page of text. Reading stops at the end token
 /// long before this for most images.

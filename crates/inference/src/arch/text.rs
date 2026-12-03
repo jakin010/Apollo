@@ -32,7 +32,7 @@ use apollo_domain::{Architecture, Classification, Label};
 
 use crate::TextClassifier;
 use crate::error::InferenceError;
-use crate::loader::{self, Hub};
+use crate::hub::{Hub, labels_from_config};
 
 /// Tokens per window by default (at most the model's limit). Smaller
 /// windows find a short passage in a long text better, since a window's
@@ -201,7 +201,7 @@ pub(crate) fn load(
     let config_bytes = std::fs::read(hub.file("config.json")?)?;
     let config: serde_json::Value = serde_json::from_slice(&config_bytes)
         .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
-    let names = loader::labels_from_config(&config_bytes)?;
+    let names = labels_from_config(&config_bytes)?;
     let labels = Label::indexed(&names);
     let multi_label = cfg.multi_label.unwrap_or_else(|| {
         config.get("problem_type").and_then(|v| v.as_str()) == Some("multi_label_classification")
