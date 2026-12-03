@@ -16,6 +16,12 @@ use crate::error::MediaError;
 use crate::ffmpeg::VideoInfo;
 use crate::share::VideoShare;
 
+/// Most timestamps one `fps` or `every_nth` step may list before the plan's
+/// own cap ([`crate::strategy::MAX_PLANNED_FRAMES`]) thins them. The duration
+/// comes from the (untrusted) file, so a step that would list more is refused
+/// instead of building the list. 46 hours at 60 fps fit.
+pub const MAX_STEP_TIMESTAMPS: usize = 10_000_000;
+
 /// A frame to classify: its ordinal `index` (assigned after cross-step dedupe in
 /// [`crate::strategy::plan`]), `timestamp` in seconds, and whether it is a
 /// keyframe (chosen by the `iframes` step), which makes it cheap to extract.
@@ -44,8 +50,8 @@ pub async fn step_samples(
                 seed,
             )))
         }
-        SamplingKind::Fps => Ok(plain(fps::timestamps(info, req(step.fps, "fps")?))),
-        SamplingKind::EveryNth => Ok(plain(every_nth::timestamps(info, req(step.nth, "nth")?))),
+        SamplingKind::Fps => Ok(plain(fps::timestamps(info, req(step.fps, "fps")?)?)),
+        SamplingKind::EveryNth => Ok(plain(every_nth::timestamps(info, req(step.nth, "nth")?)?)),
         // ffmpeg reports these as absolute presentation times; sampling works
         // relative to the stream start (like `duration` and the other methods).
         SamplingKind::Iframes => Ok(plain(relative(info, iframes::timestamps(share).await?))),
@@ -71,6 +77,31 @@ pub async fn step_samples(
 /// differ.
 fn step_seed(seed: u64, step: u32) -> u64 {
     seed ^ u64::from(step).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Refuses a step that would list more than [`MAX_STEP_TIMESTAMPS`]
+/// timestamps; `count` is its estimate from the duration. The count and the
+/// duration come from the file, so the message prints them in a bounded form.
+fn check_step_size(method: &str, count: f64, duration: f64) -> Result<(), MediaError> {
+    if count > MAX_STEP_TIMESTAMPS as f64 {
+        return Err(MediaError::Refused(format!(
+            "sampling step `{method}` would take about {} frames of a {}s video, \
+             more than the {MAX_STEP_TIMESTAMPS} a step may take",
+            short_number(count),
+            short_number(duration),
+        )));
+    }
+    Ok(())
+}
+
+/// A whole number below a billion as digits, anything larger in scientific
+/// notation, so a hostile value cannot make a message long.
+fn short_number(value: f64) -> String {
+    if value.abs() < 1e9 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.2e}")
+    }
 }
 
 fn relative(info: &VideoInfo, times: Vec<f64>) -> Vec<f64> {
