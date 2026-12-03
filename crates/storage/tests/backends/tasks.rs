@@ -1,0 +1,681 @@
+use std::time::SystemTime;
+
+use apollo_domain::{
+    Classification, ItemState, ModelOutput, ModelResult, ModelState, PerceptualHash, Prediction,
+    Sample, SystemTimeExt, Task, TaskError, TaskState,
+};
+use apollo_storage::{Fence, Storage, StorageError, TaskQuery};
+
+use crate::{CLAIM, OPEN, UUID_ID, query, sample_task};
+
+/// The full persistence contract the engine relies on.
+pub(super) async fn exercise(store: &dyn Storage) {
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap(); // idempotent
+
+    // --- create + reconstruct (metadata, idempotency key, timestamps)
+    let mut t1 = sample_task("t1");
+    t1.metadata.insert("record".into(), "42".into());
+    t1.request_id = Some("req-1".into());
+    store.create_task(&t1, None, None).await.unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Queued);
+    assert_eq!(t.metadata.get("record").map(String::as_str), Some("42"));
+    assert_eq!(t.request_id.as_deref(), Some("req-1"));
+    assert!(t.created_at > 0 && t.updated_at >= t.created_at);
+    assert_eq!(t.finished_at, None);
+    assert_eq!(t.items[0].pipeline.as_deref(), Some("moderation"));
+    assert_eq!(t.items[0].results["general"].state, ModelState::Queued);
+    assert_eq!(t.owner.as_deref(), Some("owner-of-t1"));
+    assert!(store.get_task("missing").await.unwrap().is_none());
+    // Ownerless tasks (submitted with auth disabled) round-trip as None.
+    store
+        .create_task(
+            &Task {
+                owner: None,
+                ..sample_task("anon")
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.get_task("anon").await.unwrap().unwrap().owner, None);
+
+    // --- idempotency key lookup is scoped to the owner
+    assert_eq!(
+        store
+            .find_task_by_request(Some("owner-of-t1"), "req-1")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("t1")
+    );
+    assert!(
+        store
+            .find_task_by_request(Some("someone-else"), "req-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .find_task_by_request(None, "req-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut anon2 = sample_task("anon2");
+    anon2.owner = None;
+    anon2.request_id = Some("req-1".into());
+    store.create_task(&anon2, None, None).await.unwrap();
+    assert_eq!(
+        store
+            .find_task_by_request(None, "req-1")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("anon2")
+    );
+
+    // --- steps marker on a model with no result row yet: starts processing
+    assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 0);
+    store
+        .set_steps_completed("t1", 0, "general", 5, Fence::Unchecked)
+        .await
+        .unwrap();
+    assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 5);
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.items[0].results["general"].state, ModelState::Processing);
+
+    // --- per-model results + frame checkpoints
+    let hash = |at| PerceptualHash {
+        hash: "ab".repeat(32),
+        quality: 81,
+        at,
+    };
+    let mut class = Classification::new(vec![Prediction::new(7, "seven", 0.99)]);
+    class.hashes = vec![hash(0.0)];
+    let out = ModelOutput::Classification(class);
+    let mut done = ModelResult::done(out.clone());
+    done.triggered_labels = vec![1, 7];
+    done.low_quality = true;
+    done.config_revision = Some(format!("cfg1:{}", "a".repeat(64)));
+    store
+        .upsert_model_result("t1", 0, "general", &done, Fence::Unchecked)
+        .await
+        .unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.items[0].results["general"], done);
+    // A later write of the result replaces what fired with its own.
+    store
+        .upsert_model_result(
+            "t1",
+            0,
+            "general",
+            &ModelResult::done(out.clone()),
+            Fence::Unchecked,
+        )
+        .await
+        .unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert!(t.items[0].results["general"].triggered_labels.is_empty());
+    assert!(!t.items[0].results["general"].low_quality);
+    assert_eq!(t.items[0].results["general"].config_revision, None);
+    // A result write keeps the steps marker, and a marker write keeps the result.
+    assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 5);
+    store
+        .set_steps_completed("t1", 0, "general", 6, Fence::Unchecked)
+        .await
+        .unwrap();
+    assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 6);
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.items[0].results["general"].state, ModelState::Done);
+    assert_eq!(t.items[0].results["general"].output, Some(out.clone()));
+    store
+        .upsert_model_result(
+            "t1",
+            0,
+            "nsfw",
+            &ModelResult::processing(),
+            Fence::Unchecked,
+        )
+        .await
+        .unwrap();
+    let first: Vec<Sample> = (0..3u32)
+        .map(|i| Sample::frame(i, i as f64, Classification::default()))
+        .collect();
+    assert!(
+        store
+            .append_samples("t1", 0, "nsfw", &first, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    // A second batch: replaces sample 2, adds 3 and 4.
+    let batch: Vec<Sample> = (2..5u32)
+        .map(|i| {
+            let mut class =
+                Classification::new(vec![Prediction::new(i, format!("label {i}"), 0.1)]);
+            class.hashes = vec![hash(i as f64 + 0.5)];
+            Sample::frame(i, i as f64 + 0.5, class)
+        })
+        .collect();
+    assert!(
+        store
+            .append_samples("t1", 0, "nsfw", &batch, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .append_samples("t1", 0, "nsfw", &[], Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    let samples = store.load_samples("t1", 0, "nsfw").await.unwrap();
+    assert_eq!(
+        samples.iter().map(|f| f.index).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!((samples[2].start, samples[2].end()), (2.5, 2.5));
+    assert_eq!(samples[4].classification.predictions[0].label, 4);
+    assert_eq!(samples[4].classification.predictions[0].name, "label 4");
+    assert_eq!(samples[4].classification.hashes, [hash(4.5)]);
+    assert!(samples[0].classification.hashes.is_empty());
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.items[0].results["general"].output, Some(out.clone()));
+    assert_eq!(t.items[0].results["nsfw"].state, ModelState::Processing);
+
+    // --- resume bookkeeping: attempts
+    store
+        .set_task_state("t1", TaskState::Processing, Fence::Unchecked)
+        .await
+        .unwrap();
+    let incomplete = store.load_incomplete_tasks().await.unwrap();
+    assert!(incomplete.iter().any(|t| t.id == "t1"));
+    assert_eq!(store.increment_attempts("t1").await.unwrap(), 1);
+    assert_eq!(store.increment_attempts("t1").await.unwrap(), 2);
+    store
+        .set_item_retries("t1", 0, 2, Fence::Unchecked)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].retries,
+        2
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].content_hash,
+        None
+    );
+    assert!(
+        store
+            .set_item_content_hash("t1", 0, "ab12", Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0]
+            .content_hash
+            .as_deref(),
+        Some("ab12")
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].stopped_by,
+        None
+    );
+    assert!(
+        store
+            .set_item_stopped_by("t1", 0, Some("nsfw"), Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0]
+            .stopped_by
+            .as_deref(),
+        Some("nsfw")
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].pipeline_revision,
+        None
+    );
+    for revision in ["pl1:one", "pl1:two"] {
+        assert!(
+            store
+                .set_item_pipeline_revision("t1", 0, revision, Fence::Unchecked)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap().items[0]
+                .pipeline_revision
+                .as_deref(),
+            Some(revision)
+        );
+    }
+
+    // --- counts by state (t1 processing, anon + anon2 queued)
+    let mut counts = store.count_tasks_by_state().await.unwrap();
+    counts.sort_by_key(|(s, _)| s.as_str());
+    assert_eq!(
+        counts,
+        vec![(TaskState::Processing, 1), (TaskState::Queued, 2)]
+    );
+
+    // --- conditional cancel: active -> cancelled; finished stays finished
+    store
+        .create_task(&sample_task(UUID_ID), None, None)
+        .await
+        .unwrap();
+    assert!(store.cancel_task_if_active(UUID_ID).await.unwrap());
+    let t2 = store.get_task(UUID_ID).await.unwrap().unwrap();
+    assert_eq!(t2.state, TaskState::Cancelled);
+    assert!(t2.finished_at.is_some(), "a cancelled task is finished");
+    assert!(!store.cancel_task_if_active(UUID_ID).await.unwrap());
+    store
+        .set_task_state("t1", TaskState::Completed, Fence::Unchecked)
+        .await
+        .unwrap();
+    assert!(!store.cancel_task_if_active("t1").await.unwrap());
+    let done = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(done.state, TaskState::Completed);
+    let finished = done.finished_at.expect("a completed task is finished");
+    // The first finish wins: a later write, finishing it again, otherwise or
+    // reopening it, changes nothing, and the first finish time stays. Times
+    // are whole seconds, so wait past the next one for this to be able to fail.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    for state in [
+        TaskState::Completed,
+        TaskState::Failed,
+        TaskState::Processing,
+    ] {
+        assert!(
+            !store
+                .set_task_state("t1", state, Fence::Unchecked)
+                .await
+                .unwrap(),
+            "{state:?} over a finished task"
+        );
+    }
+    let kept = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(
+        (kept.state, kept.finished_at),
+        (TaskState::Completed, Some(finished))
+    );
+    assert!(!store.cancel_task_if_active("missing").await.unwrap());
+    assert!(
+        !store
+            .set_task_state("missing", TaskState::Failed, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+
+    // A second task with a stored id is refused, and the first is kept.
+    match store.create_task(&sample_task("t1"), None, None).await {
+        Err(StorageError::TaskExists(id)) => assert_eq!(id, "t1"),
+        other => panic!("a duplicate create: {other:?}"),
+    }
+    assert_eq!(store.get_task("t1").await.unwrap().unwrap(), kept);
+
+    // --- webhook delivery flag
+    store
+        .set_item_state("t1", 0, ItemState::Completed, None, Fence::Unchecked, CLAIM)
+        .await
+        .unwrap();
+    // Only t1's item is terminal; the others (anon, anon2, the UUID task) are
+    // still queued and must not be listed.
+    let pending = store.items_pending_webhook().await.unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|p| (p.task_id.as_str(), p.item_index))
+            .collect::<Vec<_>>(),
+        [("t1", 0)]
+    );
+    assert!(
+        store
+            .mark_webhook_delivered("t1", 0, "n1/p1")
+            .await
+            .unwrap()
+    );
+    let pending = store.items_pending_webhook().await.unwrap();
+    assert!(!pending.iter().any(|p| p.task_id == "t1"));
+    // A finished item keeps its state.
+    for state in [ItemState::Processing, ItemState::Failed] {
+        assert!(
+            !store
+                .set_item_state("t1", 0, state, None, Fence::Unchecked, OPEN)
+                .await
+                .unwrap(),
+            "{state:?} over a finished item"
+        );
+    }
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].state,
+        ItemState::Completed
+    );
+    assert!(
+        !store
+            .set_item_state("t1", 7, ItemState::Failed, None, Fence::Unchecked, OPEN)
+            .await
+            .unwrap(),
+        "no such item"
+    );
+    // Failed and cancelled items are pending too; queued and processing ones are
+    // not. Compared as a set: the query has no defined order.
+    // A kind other than the fallback's, so storing the message alone would fail.
+    let err = TaskError::fetch("fetch failed");
+    store
+        .set_item_state(
+            "anon",
+            0,
+            ItemState::Failed,
+            Some(&err),
+            Fence::Unchecked,
+            OPEN,
+        )
+        .await
+        .unwrap();
+    store
+        .set_item_state(
+            "anon2",
+            0,
+            ItemState::Cancelled,
+            None,
+            Fence::Unchecked,
+            OPEN,
+        )
+        .await
+        .unwrap();
+    store
+        .set_item_state(
+            UUID_ID,
+            0,
+            ItemState::Processing,
+            None,
+            Fence::Unchecked,
+            OPEN,
+        )
+        .await
+        .unwrap();
+    let mut pending: Vec<(String, usize)> = store
+        .items_pending_webhook()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.task_id, p.item_index))
+        .collect();
+    pending.sort();
+    assert_eq!(pending, vec![("anon".into(), 0), ("anon2".into(), 0)]);
+    let anon = store.get_task("anon").await.unwrap().unwrap();
+    assert_eq!(anon.items[0].error, Some(err));
+
+    // --- result cache + purge
+    store
+        .cache_store("t", "h", "m", "main", &out, Fence::Unchecked)
+        .await
+        .unwrap();
+    store
+        .url_cache_store("t", "u", "m", "main", "h", Fence::Unchecked)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.cache_lookup("h", "m", "main", 0).await.unwrap(),
+        Some(out.clone())
+    );
+    assert_eq!(
+        store
+            .url_cache_lookup("u", "m", "main", 0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("h")
+    );
+    assert!(
+        store
+            .cache_lookup("h", "m", "main", SystemTime::now().unix_secs() + 3600)
+            .await
+            .unwrap()
+            .is_none(),
+        "entries older than the freshness bound are ignored"
+    );
+    assert!(
+        store
+            .url_cache_lookup("u", "m", "main", SystemTime::now().unix_secs() + 3600)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .cache_lookup("h", "m", "other", 0)
+            .await
+            .unwrap()
+            .is_none(),
+        "another revision misses"
+    );
+    // Storing again replaces the entry.
+    let newer =
+        ModelOutput::Classification(Classification::new(vec![Prediction::new(8, "eight", 0.5)]));
+    store
+        .cache_store("t", "h", "m", "main", &newer, Fence::Unchecked)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.cache_lookup("h", "m", "main", 0).await.unwrap(),
+        Some(newer)
+    );
+    assert_eq!(
+        store
+            .purge_cache_before(SystemTime::now().unix_secs() - 3600)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .purge_cache_before(SystemTime::now().unix_secs() + 10)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        store
+            .cache_lookup("h", "m", "main", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // --- listing: newest first, paged, filtered, scoped to an owner
+    for i in 1..=5 {
+        let mut t = sample_task(&format!("p{i}"));
+        t.owner = Some("lister".into());
+        store.create_task(&t, None, None).await.unwrap();
+    }
+    store
+        .set_task_state("p2", TaskState::Failed, Fence::Unchecked)
+        .await
+        .unwrap();
+    let mine = TaskQuery {
+        owner: Some(Some("lister".into())),
+        limit: 2,
+        ..query()
+    };
+    let mut seen = Vec::new();
+    let mut page = store.list_tasks(&mine).await.unwrap();
+    loop {
+        assert!(page.tasks.len() <= 2);
+        seen.extend(page.tasks.iter().map(|t| t.id.clone()));
+        let Some(next) = page.next.take() else { break };
+        page = store
+            .list_tasks(&TaskQuery {
+                after: Some(next),
+                ..mine.clone()
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        seen,
+        vec!["p5", "p4", "p3", "p2", "p1"],
+        "newest first, no gaps"
+    );
+    let failed = store
+        .list_tasks(&TaskQuery {
+            states: vec![TaskState::Failed],
+            ..mine.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        failed
+            .tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p2"]
+    );
+    assert!(failed.next.is_none());
+    let anonymous = store
+        .list_tasks(&TaskQuery {
+            owner: Some(None),
+            ..query()
+        })
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = anonymous.tasks.iter().map(|t| t.id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["anon", "anon2"]);
+    let everyone = store.list_tasks(&query()).await.unwrap();
+    assert!(everyone.tasks.len() >= 9);
+    assert!(
+        store
+            .list_tasks(&TaskQuery {
+                created_after: Some(SystemTime::now().unix_secs() + 3600),
+                ..query()
+            })
+            .await
+            .unwrap()
+            .tasks
+            .is_empty()
+    );
+
+    // --- retention: finished tasks (and their children) are purged
+    store
+        .set_task_state("anon", TaskState::Completed, Fence::Unchecked)
+        .await
+        .unwrap();
+    // t1, the UUID task, anon and p2 are finished.
+    assert_eq!(
+        store
+            .purge_finished_before(SystemTime::now().unix_secs() + 10)
+            .await
+            .unwrap(),
+        4
+    );
+    assert!(store.get_task("t1").await.unwrap().is_none());
+    assert!(store.get_task(UUID_ID).await.unwrap().is_none());
+    assert!(
+        store
+            .load_samples("t1", 0, "nsfw")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // No children were left behind: the id can be used again from scratch.
+    store
+        .create_task(&sample_task("t1"), None, None)
+        .await
+        .unwrap();
+    let again = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(again.items.len(), 1);
+    assert_eq!(again.items[0].results["general"].state, ModelState::Queued);
+    assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 0);
+    assert!(
+        store.get_task("p1").await.unwrap().is_some(),
+        "active tasks stay"
+    );
+    assert_eq!(
+        store
+            .purge_finished_before(SystemTime::now().unix_secs() + 10)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // --- failing an item: the item and the listed models, in one write
+    store
+        .create_task(&sample_task("f1"), None, None)
+        .await
+        .unwrap();
+    let err = TaskError::fetch("unreachable");
+    let general = ["general".to_string()];
+    assert!(
+        store
+            .set_item_failed("f1", 0, &err, &general, Fence::Unchecked, OPEN)
+            .await
+            .unwrap()
+    );
+    let f1 = store.get_task("f1").await.unwrap().unwrap();
+    assert_eq!(f1.items[0].state, ItemState::Failed);
+    assert_eq!(f1.items[0].error.as_ref(), Some(&err));
+    assert_eq!(f1.items[0].results["general"].state, ModelState::Failed);
+    assert_eq!(f1.items[0].results["general"].error.as_ref(), Some(&err));
+    assert_ne!(f1.items[0].results["nsfw"].state, ModelState::Failed);
+    // Once finished, nothing more is written.
+    let nsfw = ["nsfw".to_string()];
+    assert!(
+        !store
+            .set_item_failed("f1", 0, &err, &nsfw, Fence::Unchecked, OPEN)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.get_task("f1").await.unwrap().unwrap(), f1);
+    assert!(
+        !store
+            .set_item_failed("f1", 7, &err, &nsfw, Fence::Unchecked, OPEN)
+            .await
+            .unwrap()
+    );
+
+    // --- a retried item goes on, and finishes
+    store
+        .create_task(&sample_task("r1"), None, None)
+        .await
+        .unwrap();
+    for state in [
+        ItemState::Processing,
+        ItemState::Retrying,
+        ItemState::Processing,
+        ItemState::Retrying,
+        ItemState::Completed,
+    ] {
+        assert!(
+            store
+                .set_item_state("r1", 0, state, None, Fence::Unchecked, OPEN)
+                .await
+                .unwrap(),
+            "{state:?}"
+        );
+    }
+
+    // --- two writers storing one id at the same moment: one stores it, the
+    // other is told it exists
+    for round in 0..5 {
+        let id = format!("dup{round}");
+        let task = sample_task(&id);
+        let (first, second) = tokio::join!(
+            store.create_task(&task, None, None),
+            store.create_task(&task, None, None)
+        );
+        let outcome = |r: Result<(), StorageError>| match r {
+            Ok(()) => "stored",
+            Err(StorageError::TaskExists(_)) => "exists",
+            Err(e) => panic!("{id}: {e}"),
+        };
+        let mut outcomes = [outcome(first), outcome(second)];
+        outcomes.sort();
+        assert_eq!(outcomes, ["exists", "stored"], "{id}");
+    }
+}
