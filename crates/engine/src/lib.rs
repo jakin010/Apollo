@@ -5,8 +5,9 @@
 //!   startup recovery, maintenance, config reload, status, catalog, metrics
 //!   text, `lease` (which tasks this process runs; takeover and hand-back),
 //!   `blocklist` (syncing, reading and writing the lists), `webhook`
-//!   (task-event delivery, and the injected sink it goes through), `item` (running an item: fetch-once, fan-out, global
-//!   concurrency cap) and `scan` (video frame scans)
+//!   (task-event delivery, and the injected sink it goes through), `item`
+//!   (running an item: fetch-once, fan-out, global concurrency cap) and `scan`
+//!   (video frame scans)
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `ext`       — methods on other crates' types: scan assembly, what fired
 //! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
@@ -18,6 +19,8 @@
 //! - `lifecycle` — starting, serving, draining and stopping
 //! - `load`      — the load figure and database contact load balancers read
 //! - `metrics`   — Prometheus counters, histograms and the text writer
+//! - `testing`   — helpers for this and other crates' tests
+//! - `tests`     — tests of the whole engine, also several on one database
 //!
 //! [`Engine`] is a cheap clonable handle around a shared `Inner`; cloning it does
 //! not duplicate any models or state. What a config reload can change (the

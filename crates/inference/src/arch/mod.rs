@@ -2,6 +2,7 @@
 //! `Architecture` to a loader that produces an [`crate::ImageClassifier`], a
 //! [`crate::TextClassifier`] or an [`crate::ImageToText`]. To add a family:
 //! implement it here and add its arm to [`crate::LoadedModel::load`].
+//! `normalization` prepares pixels for the families that read images.
 
 mod normalization;
 pub(crate) mod paddleocr_vl;

@@ -1,5 +1,6 @@
 //! What a loaded model is: the traits a model family implements, the loaded
-//! model, and the files it loads from.
+//! model, and the files it loads from. Also the Hub they are fetched from, and
+//! the fingerprints of what a model's results depend on.
 
 pub(crate) mod fingerprint;
 mod hub;
