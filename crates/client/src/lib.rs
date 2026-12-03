@@ -63,11 +63,15 @@
 //! ```
 
 mod client;
+mod dto;
+mod error;
 mod webhook;
 
 pub mod item;
 
-pub use client::{Client, ClientBuilder, ClientError, StreamInit};
+pub use client::{Client, ClientBuilder};
+pub use dto::StreamInit;
+pub use error::ClientError;
 pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_with_shutdown};
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
