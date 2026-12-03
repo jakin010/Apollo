@@ -2,6 +2,7 @@ mod admission;
 mod blocklist;
 mod catalog;
 mod engine;
+mod item;
 pub(crate) mod lease;
 mod load;
 mod maintenance;
@@ -9,6 +10,7 @@ mod metrics;
 mod recover;
 mod reload;
 mod reservation;
+mod scan;
 mod shutdown;
 mod status;
 mod submit;
@@ -25,6 +27,8 @@ pub use engine::Engine;
 #[cfg(test)]
 pub(crate) use engine::wait_preloads;
 pub(crate) use engine::{Inner, LoadHook, joined};
+#[cfg(test)]
+pub(crate) use item::blake3_hex;
 pub(crate) use maintenance::cutoff_before;
 pub(crate) use reservation::Reservation;
 #[cfg(test)]

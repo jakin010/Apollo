@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use apollo_domain::{Input, TaskState};
 
-use crate::scheduler::blake3_hex;
+use crate::engine::blake3_hex;
 use crate::testing::{config_in, pdq_config, ppm, wait_terminal};
 use crate::{Engine, Run, Submission};
 

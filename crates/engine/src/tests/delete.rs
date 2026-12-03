@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use apollo_domain::{Input, ItemState, ModelState, TaskState};
 use apollo_storage::{Fence, TaskQuery};
 
-use crate::scheduler::blake3_hex;
+use crate::engine::blake3_hex;
 use crate::testing::{
     Fixture, NSFW, Recorder, config_in, pdq_config, ppm, task, wait_terminal, wait_within,
 };

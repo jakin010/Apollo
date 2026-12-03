@@ -362,7 +362,7 @@ async fn a_sync_reads_each_change_once() {
 /// rather than drop them and read as matching nothing. A regression guard:
 /// a run's handle is pinned to its snapshot, so this held before `loaded`
 /// took the worker and its config from one snapshot too, and `unmatched`
-/// (tested on its own in the scheduler) is the fail-safe behind both.
+/// (tested on its own in `item`) is the fail-safe behind both.
 #[tokio::test]
 async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
     let dir = tempfile::tempdir().unwrap();

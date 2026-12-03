@@ -4,9 +4,9 @@
 //! - `engine`    — the [`Engine`] handle: admission, submission, tasks, uploads,
 //!   startup recovery, maintenance, config reload, status, catalog, metrics
 //!   text, `lease` (which tasks this process runs; takeover and hand-back),
-//!   `blocklist` (syncing, reading and writing the lists) and `webhook`
-//!   (task-event delivery)
-//! - `scheduler` — per-task dispatch: fetch-once, fan-out, global concurrency cap
+//!   `blocklist` (syncing, reading and writing the lists), `webhook`
+//!   (task-event delivery), `item` (running an item: fetch-once, fan-out, global
+//!   concurrency cap) and `scan` (video frame scans)
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `registry`  — loaded-model registry + submission validation
 //! - `ext`       — methods on other crates' types: scan assembly, what fired
@@ -37,7 +37,6 @@ mod memory;
 mod metrics;
 mod priority_gate;
 mod registry;
-mod scheduler;
 mod watch;
 mod webhook_sink;
 mod worker;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use apollo_domain::{DecodedImage, Input, TaskState};
 use apollo_media::DecodedImageExt;
 
-use crate::scheduler::blake3_hex;
+use crate::engine::blake3_hex;
 use crate::testing::{config_in, pdq_config, ppm};
 use crate::{Engine, Run};
 

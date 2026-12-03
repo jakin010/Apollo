@@ -9,7 +9,7 @@ use apollo_domain::{
 use apollo_storage::{ClaimMode, Fence};
 
 use super::{Call, LEASE, Origin, Reply, SHORT_LEASE, fleet_test, wait_until};
-use crate::scheduler::blake3_hex;
+use crate::engine::blake3_hex;
 use crate::testing::{NSFW, WAIT, wait_within};
 use crate::{Run, Submission};
 

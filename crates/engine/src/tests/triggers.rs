@@ -3,7 +3,7 @@ use std::sync::Arc;
 use apollo_domain::{Input, Item, ItemState, MediaKind, ModelResult, ModelState, Task, TaskState};
 use apollo_storage::Fence;
 
-use crate::scheduler::blake3_hex;
+use crate::engine::blake3_hex;
 use crate::testing::{config_in, gated_pipeline, pdq_config, pdq_distance, ppm};
 use crate::{Engine, Run};
 

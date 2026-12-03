@@ -166,4 +166,31 @@ impl Engine {
             tracing::info!(removed = old.len(), "swept orphaned upload files");
         }
     }
+
+    /// Best-effort removal of the files among `paths` that are staged uploads
+    /// in this node's upload directory (any other path is left alone).
+    pub(crate) fn remove_uploads<'a>(&self, paths: impl IntoIterator<Item = &'a std::path::Path>) {
+        for path in paths {
+            if !self.is_staged_upload(path) {
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "failed to remove upload file"
+                    );
+                    continue;
+                }
+            }
+            self.inner
+                .uploads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
+        }
+    }
 }
