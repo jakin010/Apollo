@@ -1,6 +1,7 @@
-//! `apollo` — binary entrypoint. Parses the CLI and dispatches to
-//! `start` / `stop` / `status` / `config` / `keygen` / `token` / `revoke`. Each subcommand owns its own setup (the server
-//! builds a Tokio runtime; `config`/`stop` are synchronous).
+//! `apollo`: binary entrypoint. Parses the CLI and dispatches to `start`,
+//! `stop`, `status`, `reload`, `drain`, `config`, `calibrate`, `hash`,
+//! `keygen`, `token`, `revoke` or `publish-key`. Each subcommand owns its own
+//! setup (the server builds a Tokio runtime; `config`/`stop` are synchronous).
 
 mod agent;
 mod allow;
