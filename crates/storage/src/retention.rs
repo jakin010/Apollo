@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 /// Parse a retention string like `"30d"`, `"12h"`, `"90m"`, `"45s"`, or `"2w"`.
-/// Returns `None` if empty or malformed. A bare number (no unit) is rejected.
+/// Returns `None` if empty, malformed, or longer than `u64::MAX` seconds. A
+/// bare number (no unit) is rejected.
 pub fn parse(s: &str) -> Option<Duration> {
     let s = s.trim();
     if s.is_empty() {
@@ -12,15 +13,15 @@ pub fn parse(s: &str) -> Option<Duration> {
     let split = s.find(|c: char| !c.is_ascii_digit())?;
     let (num, unit) = s.split_at(split);
     let n: u64 = num.parse().ok()?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3_600,
-        "d" => n * 86_400,
-        "w" => n * 604_800,
+    let unit_secs: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
         _ => return None,
     };
-    Some(Duration::from_secs(secs))
+    n.checked_mul(unit_secs).map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -43,5 +44,36 @@ mod tests {
         assert_eq!(parse("30"), None); // no unit
         assert_eq!(parse("abc"), None);
         assert_eq!(parse("10y"), None); // unknown unit
+    }
+
+    #[test]
+    fn a_window_longer_than_u64_seconds_is_rejected_in_every_unit() {
+        for (unit, secs) in [("m", 60), ("h", 3_600), ("d", 86_400), ("w", 604_800)] {
+            let too_long = format!("{}{unit}", u64::MAX / secs + 1);
+            assert_eq!(parse(&too_long), None, "{too_long}");
+        }
+    }
+
+    #[test]
+    fn the_longest_window_that_fits_in_u64_seconds_is_kept() {
+        for (unit, secs) in [
+            ("s", 1),
+            ("m", 60),
+            ("h", 3_600),
+            ("d", 86_400),
+            ("w", 604_800),
+        ] {
+            let longest = format!("{}{unit}", u64::MAX / secs);
+            assert_eq!(
+                parse(&longest),
+                Some(Duration::from_secs(u64::MAX / secs * secs)),
+                "{longest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_too_large_for_u64_is_rejected() {
+        assert_eq!(parse(&format!("{}0s", u64::MAX)), None);
     }
 }

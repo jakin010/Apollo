@@ -964,13 +964,7 @@ impl Engine {
     /// fresh: `now - ttl`, or `0` (no cutoff) when no TTL is configured.
     fn cache_fresh_after(&self) -> i64 {
         match self.config().cache.as_ref().and_then(|c| c.ttl_secs) {
-            Some(ttl) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                now - ttl as i64
-            }
+            Some(ttl) => crate::queue::cutoff_before(crate::queue::now_unix(), ttl),
             None => 0,
         }
     }
@@ -2569,5 +2563,44 @@ mod tests {
         let square = StillImage::new(photo(16, 16));
         let same = square.input_for(shape(16, true)).await.unwrap();
         assert!(Arc::ptr_eq(&same, &square.full));
+    }
+
+    async fn engine_with_cache_ttl(dir: &tempfile::TempDir, ttl: Option<u64>) -> Engine {
+        let ttl = ttl.map(|t| format!("ttl_secs = {t}\n")).unwrap_or_default();
+        let mut config = apollo_config::load::from_str(&format!("[cache]\n{ttl}")).unwrap();
+        config.database = apollo_config::DatabaseConfig {
+            sqlite: Some(apollo_config::SqliteConfig {
+                path: dir.path().join("apollo.db").to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let storage = apollo_storage::open(&config.database).await.unwrap();
+        Engine::new(Arc::new(config), storage, None)
+    }
+
+    #[tokio::test]
+    async fn a_cache_ttl_of_u64_max_keeps_every_entry_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with_cache_ttl(&dir, Some(u64::MAX)).await;
+        let now = crate::queue::now_unix();
+        assert!(engine.cache_fresh_after() < now - 365 * 86_400);
+    }
+
+    #[tokio::test]
+    async fn a_cache_ttl_counts_back_from_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with_cache_ttl(&dir, Some(3_600)).await;
+        let before = crate::queue::now_unix();
+        let fresh_after = engine.cache_fresh_after();
+        let after = crate::queue::now_unix();
+        assert!((before - 3_600..=after - 3_600).contains(&fresh_after));
+    }
+
+    #[tokio::test]
+    async fn no_cache_ttl_means_no_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with_cache_ttl(&dir, None).await;
+        assert_eq!(engine.cache_fresh_after(), 0);
     }
 }

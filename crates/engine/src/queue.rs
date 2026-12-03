@@ -381,24 +381,29 @@ impl Engine {
                     if window.is_none() {
                         tracing::warn!(retention = %spec, "could not parse retention window; skipped");
                     }
-                    window.map(|w| w.as_secs() as i64)
+                    window.map(|w| w.as_secs())
                 });
                 let cache_ttl = config
                     .cache
                     .as_ref()
                     .filter(|c| c.enabled)
-                    .and_then(|c| c.ttl_secs)
-                    .map(|t| t as i64);
+                    .and_then(|c| c.ttl_secs);
                 let now = now_unix();
                 if let Some(secs) = retention {
-                    match engine.inner.storage.purge_finished_before(now - secs).await {
+                    let cutoff = cutoff_before(now, secs);
+                    match engine.inner.storage.purge_finished_before(cutoff).await {
                         Ok(n) if n > 0 => tracing::info!(removed = n, "retention purge"),
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "retention purge failed"),
                     }
                 }
                 if let Some(ttl) = cache_ttl {
-                    match engine.inner.storage.purge_cache_before(now - ttl).await {
+                    match engine
+                        .inner
+                        .storage
+                        .purge_cache_before(cutoff_before(now, ttl))
+                        .await
+                    {
                         Ok(n) if n > 0 => tracing::info!(removed = n, "cache purge"),
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "cache purge failed"),
@@ -415,9 +420,49 @@ impl Engine {
     }
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// The unix time `age_secs` before `now`. An age too long for an `i64`
+/// (`u64::MAX` meaning "forever") lands far in the past instead of wrapping
+/// into the future.
+pub(crate) fn cutoff_before(now: i64, age_secs: u64) -> i64 {
+    now.saturating_sub(i64::try_from(age_secs).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cutoff_before;
+
+    #[test]
+    fn a_cutoff_lies_the_age_before_now() {
+        assert_eq!(cutoff_before(1_000_000, 0), 1_000_000);
+        assert_eq!(cutoff_before(1_000_000, 3_600), 996_400);
+    }
+
+    #[test]
+    fn an_age_of_u64_max_puts_the_cutoff_in_the_past_not_the_future() {
+        let now = 1_800_000_000;
+        assert_eq!(cutoff_before(now, u64::MAX), now - i64::MAX);
+        assert!(cutoff_before(now, u64::MAX) < now);
+    }
+
+    #[test]
+    fn an_age_just_past_i64_max_is_clamped_like_i64_max() {
+        let now = 1_800_000_000;
+        let first_too_long = i64::MAX.unsigned_abs() + 1;
+        assert_eq!(
+            cutoff_before(now, first_too_long),
+            cutoff_before(now, i64::MAX.unsigned_abs())
+        );
+    }
+
+    #[test]
+    fn a_cutoff_before_a_negative_now_saturates_instead_of_overflowing() {
+        assert_eq!(cutoff_before(-10, u64::MAX), i64::MIN);
+    }
 }

@@ -374,6 +374,20 @@ impl Config {
             }
         }
 
+        if let Some(retention) = &self.database.retention
+            && let Err(e) = retention_secs(retention)
+        {
+            errs.push(format!("database.retention: {e}"));
+        }
+        if let Some(ttl) = self.cache.as_ref().and_then(|c| c.ttl_secs)
+            && i64::try_from(ttl).is_err()
+        {
+            errs.push(format!(
+                "cache.ttl_secs must be at most {} (got {ttl})",
+                i64::MAX
+            ));
+        }
+
         match self.database.backend {
             Backend::Postgres if self.database.postgres.is_none() => {
                 errs.push(
@@ -766,4 +780,38 @@ fn check_hash_list(
         }
     }
     Ok(())
+}
+
+/// `[database].retention` in seconds, with the grammar of
+/// `apollo_storage::retention::parse` (a whole number and one unit of s, m,
+/// h, d or w), bounded so the engine's `now - retention` fits in i64.
+fn retention_secs(text: &str) -> Result<i64, String> {
+    let not_a_duration = || {
+        format!(
+            "`{text}` is not a duration; use a whole number with a unit s, m, h, d or w (e.g. `30d`)"
+        )
+    };
+    let too_large = || format!("`{text}` is too large; the most is {} seconds", i64::MAX);
+    let trimmed = text.trim();
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(not_a_duration)?;
+    let (number, unit) = trimmed.split_at(split);
+    let unit_secs: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return Err(not_a_duration()),
+    };
+    if number.is_empty() {
+        return Err(not_a_duration());
+    }
+    // Only digits are left, so a failed parse is an overflow.
+    let count: u64 = number.parse().map_err(|_| too_large())?;
+    count
+        .checked_mul(unit_secs)
+        .and_then(|secs| i64::try_from(secs).ok())
+        .ok_or_else(too_large)
 }

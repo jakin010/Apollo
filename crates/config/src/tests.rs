@@ -1355,3 +1355,110 @@ fn an_unvalidated_size_that_does_not_parse_keeps_the_default_cap() {
     assert_eq!(cfg.limits.max_text_bytes(), Some(100 << 10));
 }
 
+fn retention_error(retention: &str) -> Option<String> {
+    let toml = format!("[database]\nretention = \"{retention}\"\n");
+    load::from_str(&toml)
+        .unwrap()
+        .validate()
+        .err()
+        .map(|e| e.to_string())
+}
+
+#[test]
+fn a_retention_in_every_unit_is_accepted() {
+    for retention in ["45s", "90m", "12h", "30d", "2w", " 30d ", "0s"] {
+        assert_eq!(retention_error(retention), None, "{retention}");
+    }
+}
+
+#[test]
+fn an_unset_retention_is_accepted() {
+    load::from_str("[database]\n").unwrap().validate().unwrap();
+}
+
+#[test]
+fn a_retention_that_does_not_parse_is_rejected_naming_its_key() {
+    for bad in [
+        "", " ", "30", "d", "abc", "10y", "-1d", "+1d", "1.5d", "30 d", "30D", "30dd", "1d2h",
+    ] {
+        let err = retention_error(bad).unwrap_or_else(|| panic!("{bad:?} was accepted"));
+        assert!(
+            err.contains(&format!("database.retention: `{bad}` is not a duration")),
+            "{bad:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_retention_past_i64_seconds_is_rejected_naming_its_key() {
+    for bad in [
+        "9223372036854775808s",
+        "15250284452472w",
+        "18446744073709551615s",
+        "99999999999999999999s",
+        "153722867280912931m",
+    ] {
+        let err = retention_error(bad).unwrap_or_else(|| panic!("{bad} was accepted"));
+        assert!(
+            err.contains(&format!("database.retention: `{bad}` is too large")),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_retention_of_exactly_i64_max_seconds_is_accepted() {
+    assert_eq!(retention_error("9223372036854775807s"), None);
+    assert_eq!(retention_error("15250284452471w"), None);
+    assert_eq!(retention_error("153722867280912930m"), None);
+}
+
+#[test]
+fn a_cache_ttl_past_i64_seconds_is_rejected_naming_its_key() {
+    for ttl in [i64::MAX as u64 + 1, u64::MAX] {
+        let cfg = load::from_str(&format!("[cache]\nttl_secs = {ttl}\n")).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "cache.ttl_secs must be at most {} (got {ttl})",
+                i64::MAX
+            )),
+            "{ttl}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_cache_ttl_past_i64_seconds_is_rejected_with_the_cache_off() {
+    let cfg = load::from_str(&format!(
+        "[cache]\nenabled = false\nttl_secs = {}\n",
+        u64::MAX
+    ))
+    .unwrap();
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("cache.ttl_secs")
+    );
+}
+
+#[test]
+fn a_cache_ttl_up_to_i64_max_seconds_is_accepted() {
+    for toml in [
+        "[cache]\n",
+        "[cache]\nttl_secs = 0\n",
+        "[cache]\nttl_secs = 86400\n",
+        "[cache]\nttl_secs = 9223372036854775807\n",
+    ] {
+        load::from_str(toml)
+            .unwrap()
+            .validate()
+            .unwrap_or_else(|e| panic!("{toml}: {e}"));
+    }
+}
+
+#[test]
+fn a_negative_cache_ttl_is_rejected_at_load() {
+    assert!(load::from_str("[cache]\nttl_secs = -1\n").is_err());
+}
