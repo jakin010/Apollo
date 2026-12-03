@@ -13,7 +13,7 @@ use crate::dto::RegistryChanges;
 use crate::error::EngineError;
 use crate::ext::{ConfigExt, ModelConfigExt as _};
 use crate::metrics::Metrics;
-use crate::worker::{Loader, ModelHandle, WorkerSpec, spawn_worker};
+use crate::worker::{Loader, ModelHandle, WorkerSpec};
 
 /// Holds one worker per enabled model, keyed by label.
 pub(crate) struct Registry {
@@ -261,7 +261,7 @@ fn spawn(
         metrics: env.metrics.model(label),
         preloaded: Arc::clone(env.preloaded),
     };
-    let handle = spawn_worker(spec, loader);
+    let handle = ModelHandle::spawn(spec, loader);
     tracing::info!(model = %label, repo = %model.repo, "model worker started");
     handle
 }

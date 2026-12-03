@@ -18,6 +18,8 @@ mod watch;
 mod inspect;
 
 pub use engine::Engine;
+#[cfg(test)]
+pub(crate) use engine::wait_preloads;
 pub(crate) use engine::{Inner, LoadHook, joined};
 pub(crate) use maintenance::cutoff_before;
 pub(crate) use reservation::Reservation;

@@ -16,7 +16,7 @@ use crate::ext::ConfigExt;
 use crate::live::Live;
 use crate::priority_gate::PriorityGate;
 use crate::registry::{Registry, WorkerEnv};
-use crate::{Lifecycle, WebhookSink, blocklist, lease, metrics, watch, worker};
+use crate::{Lifecycle, WebhookSink, blocklist, lease, metrics, watch};
 
 /// The orchestration engine. Clone freely — all clones share one core.
 #[derive(Clone)]
@@ -253,7 +253,7 @@ impl Engine {
     /// Returns once every pinned model (`keep_in_memory`) has made its first
     /// load attempt, whether it loaded or not.
     pub async fn preloads_attempted(&self) {
-        worker::wait_preloads(&self.inner.preloaded, || {
+        wait_preloads(&self.inner.preloaded, || {
             self.inner
                 .live
                 .read()
@@ -322,4 +322,19 @@ pub(crate) async fn joined<T>(
 ) -> Result<T, EngineError> {
     task.await
         .unwrap_or_else(|e| Err(EngineError::Join(e.to_string())))
+}
+
+/// Returns once `attempted` holds, checking it again each time `preloaded` is
+/// woken (a pinned model's first load attempt is over).
+pub(crate) async fn wait_preloads(preloaded: &tokio::sync::Notify, attempted: impl Fn() -> bool) {
+    loop {
+        // Registered before the check, so a wake in between isn't missed.
+        let woken = preloaded.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if attempted() {
+            return;
+        }
+        woken.await;
+    }
 }
