@@ -82,6 +82,15 @@ pub(crate) fn max_pending() -> u32 {
 pub(crate) fn max_download() -> String {
     "512mb".to_string()
 }
+pub(crate) fn connect_timeout() -> u32 {
+    10
+}
+pub(crate) fn read_timeout() -> u32 {
+    30
+}
+pub(crate) fn download_timeout() -> u32 {
+    600
+}
 pub(crate) fn max_video_seconds() -> u32 {
     3600
 }

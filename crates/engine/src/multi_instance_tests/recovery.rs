@@ -475,7 +475,7 @@ async fn a_runner_whose_lease_was_taken_over_stops() {
         cut.entered("a renews its lease").await;
 
         // A stops within its lease, before B may take the task over.
-        let stopped = wait_within(LEASE, || a.run_lost(&t) == Some(true)).await;
+        let stopped = wait_within(LEASE, || a.run_stopped(&t)).await;
         let b_claimed = fleet
             .log
             .count(|who, c| who == "b" && matches!(c, Call::Claim(id, Some(_)) if *id == t));
@@ -549,7 +549,7 @@ async fn a_database_outage_for_everyone_hands_runs_back_uncounted() {
         let hold_a = a.hold_storage(usize::MAX, lease_calls);
         let hold_b = b.hold_storage(usize::MAX, lease_calls);
         assert!(
-            wait_within(LEASE, || a.run_lost(&t) == Some(true)).await,
+            wait_within(LEASE, || a.run_stopped(&t)).await,
             "A stopped within its lease"
         );
         download_a.reply(Reply::Garbage);
@@ -632,7 +632,7 @@ async fn a_slow_look_for_lapsed_leases_takes_none() {
         read_b.entered("b looks for tasks to take over").await;
         let hung = Instant::now();
         assert!(
-            wait_within(LEASE, || a.run_lost(&t) == Some(true)).await,
+            wait_within(LEASE, || a.run_stopped(&t)).await,
             "A stopped within its lease"
         );
         download_a.reply(Reply::Garbage);
@@ -695,7 +695,7 @@ async fn a_renewal_applied_after_the_stop_changes_nothing() {
         });
         let reads = a.hold_storage(usize::MAX, |c| matches!(c, Call::Claimable));
         assert!(
-            wait_within(LEASE, || a.run_lost(&t) == Some(true)).await,
+            wait_within(LEASE, || a.run_stopped(&t)).await,
             "A stopped within its lease"
         );
         download_a.reply(Reply::Garbage);

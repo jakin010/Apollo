@@ -59,6 +59,9 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 # Safety limits applied when fetching remote inputs (SSRF + resource guards).
 [limits]
 # max_download      = "512mb"                   # per-input download cap (0 = unlimited)
+# connect_timeout   = 10                        # s a download may take to connect: DNS, TCP and TLS (0 = no limit of its own)
+# read_timeout      = 30                        # s a download may wait for its next piece (0 = no limit)
+# download_timeout  = 600                       # s one download may take altogether (0 = no limit)
 # max_video_seconds = 3600                       # reject videos longer than this (0 = unlimited)
 # block_private_ips = true                       # refuse hosts resolving to private/loopback/link-local addresses
 # allowed_schemes   = ["http", "https"]          # URL schemes permitted for remote fetches

@@ -338,6 +338,12 @@ impl Instance {
             .map(|r| r.lost())
     }
 
+    /// Whether this instance's run of `id` has stopped: it writes nothing more,
+    /// or is gone already.
+    fn run_stopped(&self, id: &str) -> bool {
+        self.run_lost(id) != Some(false)
+    }
+
     /// Items waiting for one of this instance's slots.
     fn slots_waiting(&self) -> usize {
         self.engine.inner.gate.snapshot().2

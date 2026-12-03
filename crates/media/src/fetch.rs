@@ -1,7 +1,7 @@
 //! Input retrieval. Tries `main`, then `fallback`; local paths and `file://` are
 //! used in place, `http(s)://` is downloaded to a temp file under the configured
-//! [`FetchLimits`] (allowed schemes, a private-address / SSRF guard, and a byte
-//! cap). Downloads stream straight to disk, so the byte cap bounds disk use, not
+//! [`FetchLimits`] (allowed schemes, a private-address / SSRF guard, a byte cap
+//! and timeouts). Downloads stream straight to disk, so the byte cap bounds disk use, not
 //! memory.
 //!
 //! Local-filesystem inputs are gated by [`FetchLimits::allow_local_files`] and
@@ -9,6 +9,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 
@@ -27,6 +28,15 @@ pub struct FetchLimits {
     /// Hard cap on downloaded bytes; the download aborts once exceeded. `None`
     /// means unlimited.
     pub max_download_bytes: Option<u64>,
+    /// How long connecting may take: the DNS lookup, TCP and TLS together.
+    /// `None` means no limit of its own ([`Self::read_timeout`] then covers
+    /// connecting too).
+    pub connect_timeout: Option<Duration>,
+    /// Longest wait for the next piece of the content. The first answer may
+    /// take this and [`Self::connect_timeout`] together. `None` means no limit.
+    pub read_timeout: Option<Duration>,
+    /// How long one source's whole download may take. `None` means no limit.
+    pub download_timeout: Option<Duration>,
     /// Allow `file://` and bare local-path inputs. When `false`, both are refused
     /// (remote `http(s)` fetches are unaffected).
     pub allow_local_files: bool,
@@ -42,6 +52,9 @@ impl Default for FetchLimits {
             allowed_schemes: vec!["http".to_string(), "https".to_string()],
             block_private_ips: true,
             max_download_bytes: Some(512 * 1024 * 1024),
+            connect_timeout: Some(Duration::from_secs(10)),
+            read_timeout: Some(Duration::from_secs(30)),
+            download_timeout: Some(Duration::from_secs(600)),
             allow_local_files: false,
             local_roots: Vec::new(),
         }
@@ -182,7 +195,36 @@ fn local(path: &str, limits: &FetchLimits) -> Result<LocalMedia, MediaError> {
     })
 }
 
+/// `fut`'s output, or the error `expired` makes once `limit` is over.
+async fn within<T>(
+    limit: Option<Duration>, fut: impl Future<Output = T>,
+    expired: impl FnOnce(Duration) -> MediaError,
+) -> Result<T, MediaError> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, fut)
+            .await
+            .map_err(|_| expired(limit)),
+        None => Ok(fut.await),
+    }
+}
+
+/// Download `url_str` to a temp file, within [`FetchLimits::download_timeout`].
 async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, MediaError> {
+    within(
+        limits.download_timeout,
+        download_untimed(url_str, limits),
+        |limit| {
+            MediaError::Http(format!(
+                "{}: not downloaded within {limit:?} ([limits].download_timeout)",
+                RedactedSource::from(url_str)
+            ))
+        },
+    )
+    .await?
+}
+
+/// [`download`] without its overall limit.
+async fn download_untimed(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, MediaError> {
     let shown = RedactedSource::from(url_str);
     // The source is left out here: a string that does not parse may hold
     // userinfo the parser could not split off, and fetch() names the source.
@@ -193,25 +235,67 @@ async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, Med
         .ok_or_else(|| MediaError::Refused(format!("URL has no host: {shown}")))?
         .to_string();
 
+    let connect_expired = |limit| {
+        MediaError::Http(format!(
+            "{shown}: not connected within {limit:?} ([limits].connect_timeout)"
+        ))
+    };
+    let read_expired = |limit| {
+        MediaError::Http(format!(
+            "{shown}: nothing received for {limit:?} ([limits].read_timeout)"
+        ))
+    };
+    let started = Instant::now();
+
     // Redirects are disabled so a 30x cannot bounce us to an internal address.
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if limits.block_private_ips {
         let port = url.port_or_known_default().unwrap_or(443);
         // Pin a domain to the vetted address (defeats DNS rebinding to internal
         // IPs). An IP literal is connected to as written, so it needs no pin.
-        if let Some(addr) = vet_host(&host, port).await? {
+        let vetted = vet_host(&host, port);
+        let vetted = match limits.connect_timeout {
+            Some(limit) => within(Some(limit), vetted, connect_expired).await?,
+            None => within(limits.read_timeout, vetted, read_expired).await?,
+        };
+        if let Some(addr) = vetted? {
             builder = builder.resolve(&host, addr);
         }
+    }
+    // Connecting gets what the lookup left of its time.
+    if let Some(limit) = limits.connect_timeout {
+        let left = limit.saturating_sub(started.elapsed());
+        builder = builder.connect_timeout(left.max(Duration::from_millis(1)));
+    }
+    // Only these limits apply, not the 30 s the client sets on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.tcp_user_timeout(None);
     }
     let client = builder
         .build()
         .map_err(|e| MediaError::Http(format!("building http client: {e}")))?;
 
-    let mut resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|e| MediaError::Http(format!("requesting {shown}: {}", e.without_url())))?;
+    // One limit for everything up to the response's head. Where connecting
+    // ends isn't known here, so what it left of its time counts as well.
+    let head_limit = limits
+        .read_timeout
+        .map(|read| read.saturating_add(limits.connect_timeout.unwrap_or_default()));
+    let left = head_limit.map(|limit| limit.saturating_sub(started.elapsed()));
+    let mut resp = within(left, client.get(url.clone()).send(), |_| {
+        MediaError::Http(format!(
+            "{shown}: no answer within {:?} ([limits].connect_timeout and [limits].read_timeout)",
+            head_limit.unwrap_or_default()
+        ))
+    })
+    .await?
+    .map_err(|e| match limits.connect_timeout {
+        // Also an OS-level timeout, but only one that took that long.
+        Some(limit) if e.is_connect() && e.is_timeout() && started.elapsed() >= limit => {
+            connect_expired(limit)
+        }
+        _ => MediaError::Http(format!("requesting {shown}: {}", e.without_url())),
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -242,13 +326,15 @@ async fn download(url_str: &str, limits: &FetchLimits) -> Result<LocalMedia, Med
     // `.m3u8` playlist) or contain path separators.
     let dir = tempfile::tempdir().map_err(|e| MediaError::Io(format!("temp dir: {e}")))?;
     let path = dir.path().join(safe_file_name(url.path()));
-    let mut file = tokio::fs::File::create(&path)
-        .await
+    // Created right here, not in a blocking task: dropped while one ran (a
+    // timeout, a cancel), the download could miss the file when it removes the
+    // temp dir.
+    let mut file = std::fs::File::create(&path)
+        .map(tokio::fs::File::from_std)
         .map_err(|e| MediaError::Io(format!("creating {:?}: {e}", path)))?;
     let mut written: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
+    while let Some(chunk) = within(limits.read_timeout, resp.chunk(), read_expired)
+        .await?
         .map_err(|e| MediaError::Http(format!("reading body of {shown}: {}", e.without_url())))?
     {
         written += chunk.len() as u64;
@@ -565,6 +651,144 @@ mod tests {
             socket.shutdown().await.ok();
         });
         port
+    }
+
+    /// Accepts one connection on 127.0.0.1, writes `pieces` with `gap` before
+    /// each, then holds the connection open. Returns the port.
+    async fn serve_slowly(pieces: Vec<&'static [u8]>, gap: Duration) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for piece in pieces {
+                tokio::time::sleep(gap).await;
+                if socket.write_all(piece).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        port
+    }
+
+    const OK_100: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n";
+
+    fn ms(ms: u64) -> Option<Duration> {
+        Some(Duration::from_millis(ms))
+    }
+
+    fn assert_timed_out(err: &MediaError, key: &str) {
+        let text = err.to_string();
+        assert!(text.contains(&format!("[limits].{key}")), "{text}");
+        assert!(err.is_transient(), "{text}");
+        assert_redacted(err);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_runs_into_the_read_timeout() {
+        let port = serve_slowly(vec![], Duration::ZERO).await;
+        let limits = FetchLimits {
+            connect_timeout: ms(100),
+            read_timeout: ms(100),
+            ..loopback_limits()
+        };
+        assert_timed_out(&fetch_one(&secret_url(port), &limits).await, "read_timeout");
+    }
+
+    #[tokio::test]
+    async fn without_a_connect_timeout_the_read_timeout_covers_connecting() {
+        let port = serve_slowly(vec![], Duration::ZERO).await;
+        let limits = FetchLimits {
+            connect_timeout: None,
+            read_timeout: ms(100),
+            ..loopback_limits()
+        };
+        assert_timed_out(&fetch_one(&secret_url(port), &limits).await, "read_timeout");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stalls_runs_into_the_read_timeout() {
+        let port = serve_slowly(vec![OK_100, b"some"], Duration::ZERO).await;
+        let limits = FetchLimits {
+            read_timeout: ms(200),
+            ..loopback_limits()
+        };
+        assert_timed_out(&fetch_one(&secret_url(port), &limits).await, "read_timeout");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_trickles_runs_into_the_download_timeout() {
+        let mut pieces = vec![OK_100];
+        pieces.extend([b"x".as_slice(); 90]);
+        let port = serve_slowly(pieces, Duration::from_millis(50)).await;
+        let limits = FetchLimits {
+            read_timeout: ms(2_000),
+            download_timeout: ms(400),
+            ..loopback_limits()
+        };
+        let err = fetch_one(&secret_url(port), &limits).await;
+        assert_timed_out(&err, "download_timeout");
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_whose_gaps_are_short_goes_past_the_read_timeout() {
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n".as_slice();
+        let mut pieces = vec![head];
+        pieces.extend([b"x".as_slice(); 8]);
+        let port = serve_slowly(pieces, Duration::from_millis(100)).await;
+        let limits = FetchLimits {
+            read_timeout: ms(600),
+            ..loopback_limits()
+        };
+        let url = Url {
+            main: secret_url(port),
+            fallback: None,
+        };
+        let media = fetch(&url, &limits).await.unwrap();
+        assert_eq!(media.read_bytes().unwrap(), b"xxxxxxxx");
+    }
+
+    #[tokio::test]
+    async fn a_tls_handshake_nobody_answers_runs_into_the_connect_timeout() {
+        let port = serve_slowly(vec![], Duration::ZERO).await;
+        let limits = FetchLimits {
+            connect_timeout: ms(100),
+            ..loopback_limits()
+        };
+        let url = secret_url(port).replace("http://", "https://");
+        assert_timed_out(&fetch_one(&url, &limits).await, "connect_timeout");
+    }
+
+    #[tokio::test]
+    async fn without_timeouts_a_stalled_download_waits() {
+        let port = serve_slowly(vec![OK_100], Duration::ZERO).await;
+        let limits = FetchLimits {
+            connect_timeout: None,
+            read_timeout: None,
+            download_timeout: None,
+            ..loopback_limits()
+        };
+        let secret = secret_url(port);
+        let waited =
+            tokio::time::timeout(Duration::from_millis(300), fetch_one(&secret, &limits)).await;
+        assert!(waited.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_fallback_gets_its_own_time_after_main_timed_out() {
+        let stalled = serve_slowly(vec![], Duration::ZERO).await;
+        let good = serve_once(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+        let limits = FetchLimits {
+            download_timeout: ms(500),
+            ..loopback_limits()
+        };
+        let url = Url {
+            main: secret_url(stalled),
+            fallback: Some(secret_url(good)),
+        };
+        let media = fetch(&url, &limits).await.unwrap();
+        assert!(media.used_fallback());
+        assert_eq!(media.read_bytes().unwrap(), b"ok");
     }
 
     fn secret_url(port: u16) -> String {

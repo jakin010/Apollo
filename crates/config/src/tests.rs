@@ -1462,3 +1462,21 @@ fn a_cache_ttl_up_to_i64_max_seconds_is_accepted() {
 fn a_negative_cache_ttl_is_rejected_at_load() {
     assert!(load::from_str("[cache]\nttl_secs = -1\n").is_err());
 }
+
+#[test]
+fn the_download_timeouts_have_defaults_and_take_0() {
+    let timeouts = |toml: &str| {
+        let limits = load::from_str(toml).unwrap().limits;
+        (
+            limits.connect_timeout,
+            limits.read_timeout,
+            limits.download_timeout,
+        )
+    };
+    assert_eq!(timeouts(""), (10, 30, 600));
+    assert_eq!(
+        timeouts("[limits]\nconnect_timeout = 0\nread_timeout = 0\ndownload_timeout = 0\n"),
+        (0, 0, 0)
+    );
+    assert_eq!(timeouts("[limits]\nread_timeout = 5\n"), (10, 5, 600));
+}

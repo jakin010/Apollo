@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use apollo_config::Config;
 use apollo_media::FetchLimits;
@@ -51,6 +51,9 @@ impl Live {
             allowed_schemes: limits.allowed_schemes.clone(),
             block_private_ips: limits.block_private_ips,
             max_download_bytes: limits.max_download_bytes(),
+            connect_timeout: timeout(limits.connect_timeout),
+            read_timeout: timeout(limits.read_timeout),
+            download_timeout: timeout(limits.download_timeout),
             allow_local_files: limits.allow_local_files,
             local_roots: limits.local_roots.iter().map(PathBuf::from).collect(),
         };
@@ -68,6 +71,11 @@ impl Live {
             config,
         }
     }
+}
+
+/// A timeout setting in seconds; `0` = no limit.
+fn timeout(secs: u32) -> Option<Duration> {
+    (secs != 0).then(|| Duration::from_secs(secs.into()))
 }
 
 /// `[app].idle_timeout` in milliseconds.

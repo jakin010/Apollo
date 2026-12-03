@@ -381,6 +381,14 @@ pub struct WebhookConfig {
 pub struct LimitsConfig {
     /// Max bytes downloaded for a single input (e.g. `512mb`; `0` = unlimited).
     pub max_download: String,
+    /// Seconds a download may take to connect: its DNS lookup, TCP and TLS
+    /// (`0` = no limit of its own; `read_timeout` then covers connecting too).
+    pub connect_timeout: u32,
+    /// Seconds a download may wait for the next piece of its content (`0` = no
+    /// limit). The first answer may take this and `connect_timeout` together.
+    pub read_timeout: u32,
+    /// Seconds one download may take altogether (`0` = no limit).
+    pub download_timeout: u32,
     /// Reject videos longer than this many seconds (`0` = unlimited).
     pub max_video_seconds: u32,
     /// Reject hosts resolving to private / loopback / link-local addresses.
@@ -404,6 +412,9 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_download: defaults::max_download(),
+            connect_timeout: defaults::connect_timeout(),
+            read_timeout: defaults::read_timeout(),
+            download_timeout: defaults::download_timeout(),
             max_video_seconds: defaults::max_video_seconds(),
             block_private_ips: defaults::block_private_ips(),
             allowed_schemes: defaults::allowed_schemes(),

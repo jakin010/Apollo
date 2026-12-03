@@ -280,8 +280,12 @@ impl Engine {
             used_fallback,
         } = loop {
             let fetched = self
-                .fetch_item(&item.input, item.content_hash.as_deref())
+                .fetch_item(&item.input, item.content_hash.as_deref(), &cancel)
                 .await;
+            if cancel.load(Ordering::SeqCst) {
+                self.cancel_item(&task_id, idx).await;
+                return;
+            }
             if let Err(e) = &fetched {
                 self.inner.metrics.fetch_failed(e.is_transient());
             }
@@ -1567,8 +1571,10 @@ impl Engine {
     /// probe a video. `known` is the item's stored content hash: an upload
     /// ([`Input::Bytes`]) that has one, hashed while it was staged, is not
     /// hashed again. A URL's content may have changed since, so it always is.
+    /// A cancel ends a download at once; a decode or hash runs to its end, so
+    /// the item's slot isn't given back while it still uses memory and CPU.
     async fn fetch_item(
-        &self, input: &Input, known: Option<&str>,
+        &self, input: &Input, known: Option<&str>, cancel: &AtomicBool,
     ) -> Result<FetchedInput, EngineError> {
         let known = match input {
             Input::Bytes { .. } => known.map(str::to_string),
@@ -1583,8 +1589,8 @@ impl Engine {
             ))));
         }
         let (media, video) = match input {
-            Input::Image(url) => (self.fetch_url(url).await?, false),
-            Input::Video(url) => (self.fetch_url(url).await?, true),
+            Input::Image(url) => (self.fetch_url(url, cancel).await?, false),
+            Input::Video(url) => (self.fetch_url(url, cancel).await?, true),
             Input::Text(text) => return self.text_input(text.as_str().into(), None),
             Input::Bytes {
                 path,
@@ -1648,11 +1654,16 @@ impl Engine {
         })
     }
 
-    /// Fetch a URL input (with its fallback), recording the time and size.
-    async fn fetch_url(&self, url: &Url) -> Result<LocalMedia, EngineError> {
+    /// Fetch a URL input (with its fallback), recording the time and size. A
+    /// cancel drops the download, which closes its connection and removes what
+    /// it had stored.
+    async fn fetch_url(&self, url: &Url, cancel: &AtomicBool) -> Result<LocalMedia, EngineError> {
         let started = std::time::Instant::now();
         let limits = self.live().fetch_limits.clone();
-        let media = apollo_media::fetch(url, &limits).await?;
+        let media = self
+            .unless_cancelled(apollo_media::fetch(url, &limits), cancel)
+            .await
+            .ok_or(EngineError::Cancelled)??;
         let metrics = &self.inner.metrics;
         metrics.fetch_seconds.observe_duration(started.elapsed());
         if let Ok(meta) = std::fs::metadata(media.path()) {
@@ -2201,7 +2212,17 @@ impl Engine {
     pub(crate) async fn slot_or_cancel(
         &self, priority: i32, cancel: &AtomicBool,
     ) -> Option<GatePermit> {
-        let mut acquire = Box::pin(self.inner.gate.clone().acquire(priority));
+        // Dropped by a cancel, the wait gives back a slot handed over.
+        let slot = self.inner.gate.clone().acquire(priority);
+        self.unless_cancelled(slot, cancel).await
+    }
+
+    /// `fut`'s output, or `None` (with `fut` dropped) once `cancel` is set,
+    /// which is checked again on every cancel.
+    async fn unless_cancelled<T>(
+        &self, fut: impl Future<Output = T>, cancel: &AtomicBool,
+    ) -> Option<T> {
+        let mut fut = Box::pin(fut);
         loop {
             // Registered before the check, so a cancel between the two still
             // wakes this wait.
@@ -2209,14 +2230,11 @@ impl Engine {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if cancel.load(Ordering::SeqCst) {
-                return None; // dropping `acquire` gives back a slot handed over
+                return None;
             }
             tokio::select! {
-                permit = &mut acquire => {
-                    // A grant and a cancel can land together; the cancel wins,
-                    // and dropping the permit passes the slot on.
-                    return (!cancel.load(Ordering::SeqCst)).then_some(permit);
-                }
+                // Both can land together; the cancel wins.
+                out = &mut fut => return (!cancel.load(Ordering::SeqCst)).then_some(out),
                 () = &mut notified => {}
             }
         }
@@ -2226,19 +2244,7 @@ impl Engine {
     /// whether the item was cancelled.
     pub(crate) async fn sleep_or_cancel(&self, duration: Duration, cancel: &AtomicBool) -> bool {
         let sleep = tokio::time::sleep(duration);
-        tokio::pin!(sleep);
-        loop {
-            let notified = self.inner.cancelled.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if cancel.load(Ordering::SeqCst) {
-                return true;
-            }
-            tokio::select! {
-                () = &mut sleep => return cancel.load(Ordering::SeqCst),
-                () = &mut notified => {}
-            }
-        }
+        self.unless_cancelled(sleep, cancel).await.is_none()
     }
 
     /// An item's scheduling priority: the maximum `priority` among the models it

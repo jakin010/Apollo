@@ -165,6 +165,9 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `max_download` | size | `"512mb"` | Per‑input download cap (also the upload cap for `ClassifyStream` and inline `media.data`; an `expected_size` over it is refused before the content is accepted, and on `ClassifyStream` before any is sent). `0` = unlimited. |
+| `connect_timeout` | u32 | `10` | Seconds a download may take to connect: the DNS lookup, TCP and TLS together. `0` = no limit of its own (`read_timeout` then covers connecting too). |
+| `read_timeout` | u32 | `30` | Seconds a download may wait for the next piece of its content. The first answer may take `connect_timeout` and `read_timeout` together (40 s with the defaults). `0` = no limit. |
+| `download_timeout` | u32 | `600` | Seconds one download may take altogether, so a server that sends a few bytes at a time can't hold an item forever. Raise it for large files on slow links. `0` = no limit. |
 | `max_video_seconds` | u32 | `3600` | Reject videos longer than this. `0` = unlimited. |
 | `block_private_ips` | bool | `true` | Refuse hosts resolving to private / loopback / link‑local addresses (SSRF guard). |
 | `allowed_schemes` | list | `["http", "https"]` | URL schemes permitted for remote fetches. |
@@ -172,6 +175,8 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 | `local_roots` | list | `[]` | Directories a local‑file input may resolve inside (checked after canonicalization, so `..`/symlinks can't escape). Empty means no local path is permitted, even with `allow_local_files = true`. |
 | `max_pixels` | u64 | `50000000` | Max decoded image pixels (width × height), rejecting decompression bombs before the pixel buffer is allocated. `0` = unlimited. Applies to still images and to sampled video frames. |
 | `max_text` | size | `"100kb"` | Max size of a text input. Inline text over it is rejected at submit; uploaded text fails the task. `0` = unlimited. |
+
+> The three timeouts apply to each source on its own: after `main` times out, `fallback` gets its full time. A download that times out fails with an error naming the setting, and is retried like any network error (`[app].max_retries`). Each attempt counts anew. Cancelling or deleting a task stops its download at once.
 
 > Video inputs are probed and decoded by ffmpeg restricted to the local `file` protocol, so a crafted container or playlist cannot make ffmpeg open network URLs. Downloads are stored under a fixed name (keeping only a known media extension), and frame dimensions are checked against `max_pixels` before any frame is decoded.
 >
