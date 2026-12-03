@@ -1,3 +1,5 @@
+use apollo_domain::Sample;
+
 use crate::strategy::Confirm;
 
 /// A frame to classify: its ordinal `index` (assigned after cross-step dedupe in
@@ -11,6 +13,15 @@ pub struct FrameRef {
 }
 
 impl FrameRef {
+    /// The frame that was classified as `sample`.
+    pub fn from_sample(sample: &Sample) -> Self {
+        Self {
+            index: sample.index,
+            timestamp: sample.start,
+            keyframe: false,
+        }
+    }
+
     /// Whether this frame was sampled to confirm another one.
     pub fn is_confirmation(&self) -> bool {
         Confirm::is_confirmation_frame(self.index)

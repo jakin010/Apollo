@@ -7,7 +7,7 @@ use crate::ext::Flagging;
 /// How a frame scan treats triggers: the model's trigger labels and threshold
 /// (`[models.<l>.trigger]`), whether the strategy stops on one, and its
 /// confirmation rule.
-pub(super) struct Trigger {
+pub(super) struct ScanTrigger {
     pub(super) labels: Vec<u32>,
     pub(super) threshold: f32,
     /// Stop the scan on a (confirmed) trigger: the strategy's `early_exit`.
@@ -15,7 +15,7 @@ pub(super) struct Trigger {
     pub(super) rule: Option<Confirm>,
 }
 
-impl Trigger {
+impl ScanTrigger {
     /// `None` when the model defines no trigger labels.
     pub(super) fn for_scan(strategy: &StrategyConfig, model: &ModelConfig) -> Option<Self> {
         match &model.trigger {

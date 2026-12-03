@@ -1,4 +1,5 @@
 mod any;
+mod classification;
 mod config;
 mod input;
 mod item;
@@ -10,6 +11,7 @@ mod scan;
 mod task;
 
 pub(crate) use any::AnyExt;
+pub(crate) use classification::ClassificationExt;
 pub(crate) use config::ConfigExt;
 pub(crate) use input::InputExt;
 pub(crate) use item::ItemExt;

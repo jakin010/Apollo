@@ -47,12 +47,12 @@ There is **no separate video architecture** — video is always "an image classi
                                                  ▼
    ┌──────────────────────────────────────────────────────────────────────┐
    │  apollo-engine   (async orchestration core)                           │
-   │   queue      – submission, backpressure, startup recovery, retention  │
-   │   scheduler  – per‑task dispatch: fetch‑once, fan‑out, concurrency cap │
+   │   engine     – submission, backpressure, startup recovery, retention  │
+   │   item, scan – per‑item dispatch: fetch‑once, fan‑out, concurrency cap │
    │   worker     – one dedicated OS thread per model: batching + idle‑     │
    │                unload of weights                                       │
    │   registry   – loaded‑model registry + submit‑time validation         │
-   │   aggregate  – assembles results, segments and lifecycle state        │
+   │   ext        – assembles results, segments and lifecycle state        │
    │   watch      – announces task changes (WatchTask, wait_seconds)       │
    │   webhook    – sends task events via an injected sink                 │
    │   live       – the reloadable config snapshot, config reload          │

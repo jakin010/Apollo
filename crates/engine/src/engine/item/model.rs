@@ -6,18 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use apollo_config::ModelConfig;
-use apollo_domain::{
-    Classification, Item, Modality, ModelOutput, ModelResult, OutputKind, TaskError, TextOutput,
-};
+use apollo_domain::{Item, Modality, ModelOutput, ModelResult, OutputKind, TaskError, TextOutput};
 use apollo_inference::ModelConfigExt;
 
-use super::fetched::{Fetched, has_text, text_input_hash};
+use super::fetched::Fetched;
 use super::model_run::ModelRun;
 use super::set_outcome::SetOutcome;
 use crate::Engine;
 use crate::engine::scan::FrameScanRun;
 use crate::error::EngineError;
-use crate::ext::ModelResultExt;
+use crate::ext::{ClassificationExt, ModelResultExt};
 use crate::worker::{InputShape, ModelHandle};
 
 /// How long to wait for a cold model to download and load. Separate from (and
@@ -38,8 +36,8 @@ impl Engine {
         // nothing in it is not cached: it is not classified at all.
         let text_hash = ctx
             .text_input
-            .filter(|text| ctx.content_hash.is_some() && has_text(text, ctx.fetched))
-            .map(|text| text_input_hash(text, ctx.fetched));
+            .filter(|text| ctx.content_hash.is_some() && ctx.fetched.has_text(text))
+            .map(|text| ctx.fetched.text_input_hash(text));
         let (content_hash, url_hash) = match ctx.text_input {
             Some(_) => (text_hash.as_deref(), None),
             None => (ctx.content_hash, ctx.url_hash),
@@ -292,7 +290,7 @@ impl Engine {
                             .pop()
                             .expect("one classification in, one out");
                     }
-                    None => unmatched(label, std::slice::from_ref(&c))?,
+                    None => c.refuse_unmatched(label)?,
                 }
                 Ok(ModelOutput::Classification(c))
             }
@@ -394,22 +392,4 @@ pub(in crate::engine) async fn with_timeout<T>(
         Ok(result) => result,
         Err(_) => Err(EngineError::Timeout(on_timeout.to_string())),
     }
-}
-
-/// Refuse `classifications` from a run of model `label` that matches no
-/// database list, should any carry hashes left for one: they came from a
-/// worker built for a database list, and passing them on would read as
-/// matching nothing. The run's worker and config come from one snapshot, so
-/// this doesn't happen; if it does, the model fails as unavailable (and is
-/// tried again) rather than answer.
-pub(in crate::engine) fn unmatched(
-    label: &str, classifications: &[Classification],
-) -> Result<(), EngineError> {
-    if classifications.iter().any(|c| !c.match_hashes.is_empty()) {
-        return Err(EngineError::ModelUnavailable(format!(
-            "model '{label}' gave hashes for a database blocklist, but this run matches none \
-             (its config changed while it ran)"
-        )));
-    }
-    Ok(())
 }

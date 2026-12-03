@@ -5,10 +5,10 @@ use std::sync::atomic::Ordering;
 
 use apollo_config::{ModelConfig, SamplingKind, StrategyConfig};
 use apollo_domain::{ModelOutput, Sample, Scan};
-use apollo_media::{FrameRef, FrameRequest};
+use apollo_media::FrameRef;
 
 use super::frame_scan_run::FrameScanRun;
-use super::scan_trigger::Trigger;
+use super::scan_trigger::ScanTrigger;
 use crate::Engine;
 use crate::error::EngineError;
 use crate::ext::ScanExt;
@@ -36,7 +36,7 @@ impl Engine {
         } = *scan;
         let model = self.model_cfg(label)?;
         let strategy = self.strategy_for(&model)?;
-        let trigger = Trigger::for_scan(&strategy, &model);
+        let trigger = ScanTrigger::for_scan(&strategy, &model);
         let scan_metrics = self.inner.metrics.model(label);
         let result = |frames: Vec<Sample>, stopped_early: bool| {
             scan_metrics.scans.fetch_add(1, Ordering::Relaxed);
@@ -48,7 +48,7 @@ impl Engine {
             Ok(ModelOutput::Scan(Scan::assemble(
                 frames,
                 strategy.aggregation,
-                trigger.as_ref().map(Trigger::flagging),
+                trigger.as_ref().map(ScanTrigger::flagging),
                 info.duration,
             )))
         };
@@ -69,7 +69,7 @@ impl Engine {
                     let candidates: Vec<FrameRef> = frames
                         .iter()
                         .filter(|f| t.candidate(f))
-                        .map(frame_ref)
+                        .map(FrameRef::from_sample)
                         .collect();
                     self.confirm_candidates(scan, &model, t, &candidates, &mut frames)
                         .await?
@@ -224,21 +224,4 @@ pub(super) fn scan_seed(task_id: &str, idx: usize) -> u64 {
             .try_into()
             .expect("a SHA-256 digest has 32 bytes"),
     )
-}
-
-pub(super) fn frame_ref(frame: &Sample) -> FrameRef {
-    FrameRef {
-        index: frame.index,
-        timestamp: frame.start,
-        keyframe: false,
-    }
-}
-
-pub(super) fn frame_requests(refs: &[FrameRef]) -> Vec<FrameRequest> {
-    refs.iter()
-        .map(|f| FrameRequest {
-            timestamp: f.timestamp,
-            keyframe: f.keyframe,
-        })
-        .collect()
 }

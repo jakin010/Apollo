@@ -6,14 +6,14 @@ use std::sync::atomic::Ordering;
 
 use apollo_config::ModelConfig;
 use apollo_domain::{DecodedImage, Sample};
-use apollo_media::FrameRef;
+use apollo_media::{FrameRef, FrameRequest};
 
-use super::frame_scan::{frame_ref, frame_requests};
 use super::frame_scan_run::FrameScanRun;
-use super::scan_trigger::Trigger;
+use super::scan_trigger::ScanTrigger;
 use crate::Engine;
-use crate::engine::item::{unmatched, with_timeout};
+use crate::engine::item::with_timeout;
 use crate::error::EngineError;
+use crate::ext::ClassificationExt;
 
 /// Frames extracted per ffmpeg batch. The next batch is extracted while the
 /// current one is classified.
@@ -36,7 +36,7 @@ impl Engine {
     /// classified; classification goes in worker-sized batches, each persisted as
     /// one checkpoint. Returns whether a trigger fired and stopped the scan.
     pub(super) async fn classify_frames(
-        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: Option<&Trigger>,
+        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: Option<&ScanTrigger>,
         pending: &[FrameRef], frames: &mut Vec<Sample>,
     ) -> Result<bool, EngineError> {
         let FrameScanRun {
@@ -50,7 +50,7 @@ impl Engine {
         let chunks: Vec<&[FrameRef]> = pending.chunks(EXTRACT_CHUNK.max(batch)).collect();
         let extract = |chunk: &[FrameRef]| {
             let share = Arc::clone(share);
-            let requests = frame_requests(chunk);
+            let requests: Vec<FrameRequest> = chunk.iter().map(FrameRequest::from).collect();
             Prefetch(tokio::spawn(async move {
                 share.frames(&requests, input_size).await
             }))
@@ -92,7 +92,7 @@ impl Engine {
                     Some(t) if t.rule.is_some() => checkpoint
                         .iter()
                         .filter(|f| t.candidate(f))
-                        .map(frame_ref)
+                        .map(FrameRef::from_sample)
                         .collect(),
                     _ => Vec::new(),
                 };
@@ -123,7 +123,7 @@ impl Engine {
     /// already classified, e.g. before a resume, are reused). Returns whether
     /// any is confirmed.
     pub(super) async fn confirm_candidates(
-        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: &Trigger,
+        &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: &ScanTrigger,
         candidates: &[FrameRef], frames: &mut Vec<Sample>,
     ) -> Result<bool, EngineError> {
         let Some(rule) = trigger.rule else {
@@ -178,10 +178,8 @@ impl Engine {
             if scan.cancel.load(Ordering::SeqCst) {
                 return Err(EngineError::Cancelled);
             }
-            let images = scan
-                .share
-                .frames(&frame_requests(chunk), scan.input_size)
-                .await?;
+            let requests: Vec<FrameRequest> = chunk.iter().map(FrameRequest::from).collect();
+            let images = scan.share.frames(&requests, scan.input_size).await?;
             for (refs, imgs) in chunk.chunks(batch).zip(images.chunks(batch)) {
                 let (checkpoint, failure) = self.classify_batch(scan, refs, imgs).await;
                 self.save_checkpoint(scan, &checkpoint).await;
@@ -237,7 +235,7 @@ impl Engine {
             },
             Some(_) => {}
             None => {
-                if let Err(e) = unmatched(scan.label, &done) {
+                if let Err(e) = done.iter().try_for_each(|c| c.refuse_unmatched(scan.label)) {
                     return (Vec::new(), Some(e));
                 }
             }

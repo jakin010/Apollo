@@ -4,8 +4,9 @@ use std::sync::atomic::Ordering;
 
 use apollo_domain::{ModelOutput, TextOutput};
 use apollo_inference::ModelConfigExt;
+use apollo_media::FrameRequest;
 
-use super::frame_scan::{frame_requests, scan_seed};
+use super::frame_scan::scan_seed;
 use super::frame_scan_run::FrameScanRun;
 use crate::Engine;
 use crate::engine::item::with_timeout;
@@ -61,9 +62,8 @@ impl Engine {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(EngineError::Cancelled);
                 }
-                let frames = share
-                    .frames_sized(&frame_requests(chunk), width, height)
-                    .await?;
+                let requests: Vec<FrameRequest> = chunk.iter().map(FrameRequest::from).collect();
+                let frames = share.frames_sized(&requests, width, height).await?;
                 for (fref, img) in chunk.iter().zip(frames) {
                     if cancel.load(Ordering::SeqCst) {
                         return Err(EngineError::Cancelled);

@@ -23,4 +23,4 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use fetch::blake3_hex;
-pub(super) use model::{unmatched, with_timeout};
+pub(super) use model::with_timeout;
