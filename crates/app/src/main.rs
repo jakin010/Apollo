@@ -5,6 +5,7 @@
 
 mod agent;
 mod allow;
+mod auth;
 mod cli;
 mod daemon;
 mod ext;

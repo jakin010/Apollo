@@ -6,7 +6,7 @@ mod cli;
 mod config;
 mod drain;
 mod hash;
-pub(crate) mod keys;
+mod keys;
 mod reload;
 mod start;
 mod status;

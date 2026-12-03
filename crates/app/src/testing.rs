@@ -2,12 +2,14 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apollo_config::Config;
+use apollo_config::{Config, SqliteConfig};
 use apollo_engine::testing::{StallGate, Stalled};
 use apollo_engine::{Engine, Lifecycle};
+use apollo_storage::{SqliteStorage, Storage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -161,4 +163,17 @@ pub(crate) async fn start_with_agent(extra: &str, lc: &Lifecycle) -> (SocketAddr
         }
     }
     panic!("no free port for the agent");
+}
+
+/// A migrated SQLite database in `dir`, used as a shared one (its auth
+/// methods are those of every backend).
+pub(crate) async fn db_in(dir: &Path) -> SqliteStorage {
+    let store = SqliteStorage::connect(&SqliteConfig {
+        path: dir.join("db.sqlite").to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    store.migrate().await.unwrap();
+    store
 }

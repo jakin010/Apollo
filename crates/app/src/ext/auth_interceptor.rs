@@ -6,9 +6,7 @@ use apollo_server::{AuthInterceptor, AuthSettings, RevocationSource};
 use apollo_storage::Storage;
 
 use super::DatabaseConfigExt;
-use crate::cli::keys::{
-    DbRevocations, KeyChoice, local_key_path, resolve_public_key, revocation_file,
-};
+use crate::auth::{DbRevocations, KeyChoice, local_key_path, resolve_public_key, revocation_file};
 
 pub(crate) trait AuthInterceptorExt: Sized {
     /// Build the auth interceptor. Authentication is on unless the config says
