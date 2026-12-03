@@ -32,7 +32,10 @@ use std::fmt;
 use std::str::FromStr;
 
 use apollo_config::{HashSource, ModelConfig};
-use apollo_domain::{Classification, DecodedImage, Label, ListMatch, PerceptualHash, Prediction};
+use apollo_domain::{
+    Classification, DecodedImage, HashList, HashListEntry, Label, ListMatch, ParseHashListError,
+    PdqHex, PerceptualHash, Prediction,
+};
 
 use crate::ImageClassifier;
 use crate::error::InferenceError;
@@ -71,14 +74,25 @@ impl FromStr for PdqHash {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("'{s}' is not a PDQ hash (64 hex digits)"));
-        }
+        s.parse::<PdqHex>()
+            .map(|hex| PdqHash::from(&hex))
+            .map_err(|e| format!("'{s}' is {e}"))
+    }
+}
+
+impl From<&PdqHex> for PdqHash {
+    fn from(hex: &PdqHex) -> Self {
         let mut words = [0u64; 4];
-        for (i, word) in words.iter_mut().rev().enumerate() {
-            *word = u64::from_str_radix(&s[i * 16..(i + 1) * 16], 16).map_err(|e| e.to_string())?;
+        for (i, digit) in hex.as_str().bytes().enumerate() {
+            // Lowercase hex digits only.
+            let value = match digit {
+                b'0'..=b'9' => digit - b'0',
+                _ => digit - b'a' + 10,
+            };
+            let word = &mut words[3 - i / 16];
+            *word = *word << 4 | u64::from(value);
         }
-        Ok(PdqHash(words))
+        PdqHash(words)
     }
 }
 
@@ -344,6 +358,15 @@ pub struct ListEntry {
     pub category: u32,
 }
 
+impl From<&HashListEntry> for ListEntry {
+    fn from(entry: &HashListEntry) -> Self {
+        Self {
+            hash: PdqHash::from(&entry.hash),
+            category: entry.category,
+        }
+    }
+}
+
 /// A list entry an image matched, and how many bits apart they are (the
 /// closest of the image's variants): see [`HashIndex::matches`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,29 +387,6 @@ impl EntryMatch {
         };
         key(self) < key(other)
     }
-}
-
-/// Parse a hash list: one `<hash> <category id>` per line; blank lines and
-/// `#` comments (also after an entry) are ignored.
-pub fn parse_hash_list(text: &str) -> Result<Vec<ListEntry>, String> {
-    let mut out = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields = line.split_whitespace();
-        let (Some(hash), Some(category), None) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(format!("line {}: expected `<hash> <category id>`", n + 1));
-        };
-        let hash = hash.parse().map_err(|e| format!("line {}: {e}", n + 1))?;
-        let category = category
-            .parse()
-            .map_err(|_| format!("line {}: '{category}' is not a category id", n + 1))?;
-        out.push(ListEntry { hash, category });
-    }
-    Ok(out)
 }
 
 /// A list of hashes to match against, at a version of a database list (0
@@ -517,7 +517,10 @@ pub(crate) fn load(
         .hash_list
         .as_deref()
         .ok_or_else(|| InferenceError::Config(format!("hash list {path} could not be read")))?;
-    let list = parse_hash_list(text).map_err(|e| InferenceError::Config(format!("{path}: {e}")))?;
+    let HashList(entries) = text
+        .parse()
+        .map_err(|e: ParseHashListError| InferenceError::Config(format!("{path}: {e}")))?;
+    let list: Vec<ListEntry> = entries.iter().map(ListEntry::from).collect();
     if let Some(e) = list
         .iter()
         .find(|e| !labels.iter().any(|l| l.id == e.category))
@@ -930,23 +933,24 @@ mod tests {
     }
 
     #[test]
-    fn lists_parse_with_comments_and_report_bad_lines() {
-        let h = "f".repeat(64);
-        let text = format!(
-            "# block list\n{h} 1  # from case 7\n\n{} 2\n",
-            "0".repeat(64)
-        );
-        let list = parse_hash_list(&text).unwrap();
-        assert_eq!(list.len(), 2);
+    fn hash_list_entries_become_the_hashes_they_spell() {
+        let upper = "0123456789ABCDEF".repeat(4);
+        let HashList(entries) = format!("{upper} 1\n{} 2\n", "0".repeat(64))
+            .parse()
+            .unwrap();
+        let list: Vec<ListEntry> = entries.iter().map(ListEntry::from).collect();
+        assert_eq!(list[0].hash, PdqHash([0x0123_4567_89ab_cdef; 4]));
+        assert_eq!(list[0].hash.to_string(), upper.to_lowercase());
         assert_eq!(list[0].category, 1);
         assert_eq!(list[1].hash, PdqHash::default());
-        assert!(
-            parse_hash_list(&format!("{h}\n"))
-                .unwrap_err()
-                .contains("line 1")
+        assert_eq!(list[1].category, 2);
+        assert_eq!(
+            "abc".parse::<PdqHash>().unwrap_err(),
+            "'abc' is not a PDQ hash (64 hex digits)"
         );
-        assert!(parse_hash_list("abc 1\n").is_err());
-        assert!(parse_hash_list(&format!("{h} x\n")).is_err());
+        let mut top = PdqHash::default();
+        top.set(255);
+        assert_eq!(top.to_string().parse(), Ok(top));
     }
 
     #[test]

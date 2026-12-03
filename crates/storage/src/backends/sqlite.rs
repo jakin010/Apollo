@@ -15,8 +15,8 @@ use sqlx::{Row, SqlitePool};
 
 use apollo_config::SqliteConfig;
 use apollo_domain::{
-    BlockedHash, BlocklistChange, Classification, Item, ItemState, ListHeader, ModelOutput,
-    ModelResult, ModelState, Revocation, Sample, Task, TaskError, TaskState,
+    BlockedHash, BlocklistChange, BlocklistWrite, Classification, Item, ItemState, ListHeader,
+    ModelOutput, ModelResult, ModelState, Revocation, Sample, Task, TaskError, TaskState,
 };
 
 use crate::error::StorageError;
@@ -1570,7 +1570,7 @@ impl Storage for SqliteStorage {
     async fn blocklist_apply(
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
-        let (adds, removes) = crate::blocklist_write(adds, removes)?;
+        let BlocklistWrite { adds, removes } = BlocklistWrite::new(adds, removes)?;
         let ts = now();
         let mut tx = self.pool.begin().await?;
         // The bump first: a transaction that reads before it writes fails

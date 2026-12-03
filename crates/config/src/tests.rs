@@ -605,6 +605,35 @@ threshold = 0.5   # tuned by hand
 }
 
 #[test]
+fn a_hash_list_with_a_bad_line_or_an_unknown_category_is_refused_by_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("blocklist.txt");
+    let h = "a".repeat(64);
+    for (text, needle) in [
+        (
+            format!("# one\n{h} 2\n"),
+            "line 2: category '2' is not one of the model's `categories`",
+        ),
+        (
+            format!("{h} 1\n{h} x\n"),
+            "line 2: 'x' is not a category id",
+        ),
+        (
+            "abc 1\n".to_string(),
+            "line 1: 'abc' is not a PDQ hash (64 hex digits)",
+        ),
+    ] {
+        std::fs::write(&list, text).unwrap();
+        let toml = format!(
+            "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\n",
+            list.display()
+        );
+        let err = load::from_str(&toml).unwrap().validate().unwrap_err();
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+}
+
+#[test]
 fn pdq_models_need_a_list_and_categories() {
     let dir = tempfile::tempdir().unwrap();
     let list = dir.path().join("blocklist.txt");

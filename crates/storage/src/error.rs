@@ -43,3 +43,9 @@ pub enum StorageError {
     #[error("unsupported backend '{0}' (not implemented in this version)")]
     UnsupportedBackend(String),
 }
+
+impl From<apollo_domain::BlocklistWriteError> for StorageError {
+    fn from(e: apollo_domain::BlocklistWriteError) -> Self {
+        Self::Invalid(e.to_string())
+    }
+}

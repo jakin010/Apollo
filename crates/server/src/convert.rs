@@ -256,11 +256,11 @@ fn parse_page_token(token: &str) -> Option<TaskCursor> {
 // so that hashes stay out of logs that record errors.
 
 /// A `Blocklist` request's `list`.
-pub(crate) fn list_name(list: String) -> Result<String, String> {
+pub(crate) fn list_name(list: &str) -> Result<dom::ListName, String> {
     if list.is_empty() {
         return Err("`list` is empty".into());
     }
-    Ok(list)
+    list.parse().map_err(|e| format!("`list`: {e}"))
 }
 
 /// An `AddHashes` request's entries: hashes normalized (lowercase), each once,
@@ -312,14 +312,13 @@ fn check_batch(n: usize) -> Result<(), String> {
 
 /// `hashes[i]` normalized, unless it isn't a PDQ hash or `seen` has it.
 fn parse_hash(
-    i: usize, hash: &str, seen: &mut std::collections::HashSet<String>,
+    i: usize, hash: &str, seen: &mut std::collections::HashSet<dom::PdqHex>,
 ) -> Result<String, String> {
-    let hash = dom::blocklist::normalize_hash(hash)
-        .ok_or_else(|| format!("hashes[{i}] is not a PDQ hash (64 hex digits)"))?;
+    let hash: dom::PdqHex = hash.parse().map_err(|e| format!("hashes[{i}] is {e}"))?;
     if !seen.insert(hash.clone()) {
         return Err(format!("hashes[{i}] repeats an earlier hash"));
     }
-    Ok(hash)
+    Ok(hash.into())
 }
 
 /// A `RemoveByReference` request's reference: 1 to [`MAX_REFERENCE`] bytes.
@@ -336,7 +335,7 @@ pub(crate) fn removal_reference(reference: String) -> Result<String, String> {
 /// An `AddTaskHashes` request, checked.
 #[derive(Debug, PartialEq)]
 pub(crate) struct TaskHashesWrite {
-    pub list: String,
+    pub list: dom::ListName,
     pub task_id: String,
     pub category: u32,
     pub reference: Option<String>,
@@ -350,7 +349,7 @@ pub(crate) struct TaskHashesWrite {
 pub(crate) fn task_hashes_from_proto(
     req: pb::AddTaskHashesRequest,
 ) -> Result<TaskHashesWrite, String> {
-    let list = list_name(req.list)?;
+    let list = list_name(&req.list)?;
     if req.reference.len() > MAX_REFERENCE {
         return Err(format!("`reference` is over {MAX_REFERENCE} bytes"));
     }
@@ -386,16 +385,15 @@ pub(crate) fn task_hashes_from_proto(
 }
 
 /// A `GetHash` request's hash, normalized (lowercase).
-pub(crate) fn lookup_hash(hash: &str) -> Result<String, String> {
-    dom::blocklist::normalize_hash(hash)
-        .ok_or_else(|| "`hash` is not a PDQ hash (64 hex digits)".to_string())
+pub(crate) fn lookup_hash(hash: &str) -> Result<dom::PdqHex, String> {
+    hash.parse().map_err(|e| format!("`hash` is {e}"))
 }
 
 /// A `ListHashes` request's page: the hash to start after (from
 /// `page_token`) and the page size.
 pub(crate) fn hash_page(
     page_token: &str, page_size: u32,
-) -> Result<(Option<String>, usize), String> {
+) -> Result<(Option<dom::PdqHex>, usize), String> {
     let limit = match page_size as usize {
         0 => DEFAULT_HASH_PAGE,
         n => n.min(MAX_HASH_PAGE),
@@ -403,7 +401,7 @@ pub(crate) fn hash_page(
     let after = if page_token.is_empty() {
         None
     } else {
-        Some(dom::blocklist::normalize_hash(page_token).ok_or("invalid `page_token`")?)
+        Some(page_token.parse().map_err(|_| "invalid `page_token`")?)
     };
     Ok((after, limit))
 }
@@ -1391,7 +1389,14 @@ mod tests {
         assert_eq!(err, "hashes[1] repeats an earlier hash");
         assert!(hashes_from_proto(vec![entry(&other, &"r".repeat(MAX_REFERENCE))]).is_ok());
 
-        assert_eq!(list_name(String::new()).unwrap_err(), "`list` is empty");
+        assert_eq!(list_name("").unwrap_err(), "`list` is empty");
+        assert_eq!(list_name("my-list").unwrap().as_str(), "my-list");
+        for name in ["my list", &"l".repeat(65)] {
+            assert_eq!(
+                list_name(name).unwrap_err(),
+                "`list`: use 1 to 64 letters, digits, `.`, `_` or `-`"
+            );
+        }
     }
 
     #[test]
@@ -1422,7 +1427,7 @@ mod tests {
         assert_eq!(
             req(&|_| {}).unwrap(),
             TaskHashesWrite {
-                list: "known".into(),
+                list: "known".parse().unwrap(),
                 task_id: "t".into(),
                 category: 2,
                 reference: None,
@@ -1508,7 +1513,7 @@ mod tests {
         assert_eq!(hash_page("", 9_999).unwrap(), (None, MAX_HASH_PAGE));
         assert_eq!(
             hash_page(&hash.to_uppercase(), 2).unwrap(),
-            (Some(hash.clone()), 2)
+            (Some(hash.parse().unwrap()), 2)
         );
         assert_eq!(hash_page("nope", 2).unwrap_err(), "invalid `page_token`");
 

@@ -14,6 +14,7 @@
 use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status};
 
+use apollo_domain::PdqHex;
 use apollo_engine::Engine;
 use apollo_proto::blocklist_server::{Blocklist, BlocklistServer};
 use apollo_proto::{
@@ -60,10 +61,10 @@ impl Blocklist for BlocklistService {
     ) -> Result<Response<BlocklistInfo>, Status> {
         let subject = require_blocklist_writer(&request)?;
         let list =
-            convert::list_name(request.into_inner().list).map_err(Status::invalid_argument)?;
+            convert::list_name(&request.into_inner().list).map_err(Status::invalid_argument)?;
         let header = self
             .engine
-            .blocklist_create(&list, &subject)
+            .blocklist_create(list.as_str(), &subject)
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::list_info_to_proto(header)))
@@ -75,11 +76,11 @@ impl Blocklist for BlocklistService {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
-        let list = convert::list_name(req.list).map_err(invalid)?;
+        let list = convert::list_name(&req.list).map_err(invalid)?;
         let adds = convert::hashes_from_proto(req.hashes).map_err(invalid)?;
         let written = self
             .engine
-            .blocklist_add(&list, adds, &subject)
+            .blocklist_add(list.as_str(), adds, &subject)
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
@@ -91,11 +92,11 @@ impl Blocklist for BlocklistService {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
-        let list = convert::list_name(req.list).map_err(invalid)?;
+        let list = convert::list_name(&req.list).map_err(invalid)?;
         let removes = convert::removals_from_proto(&req.hashes).map_err(invalid)?;
         let written = self
             .engine
-            .blocklist_remove(&list, removes, &subject)
+            .blocklist_remove(list.as_str(), removes, &subject)
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
@@ -107,11 +108,11 @@ impl Blocklist for BlocklistService {
         let subject = require_blocklist_writer(&request)?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
-        let list = convert::list_name(req.list).map_err(invalid)?;
+        let list = convert::list_name(&req.list).map_err(invalid)?;
         let reference = convert::removal_reference(req.reference).map_err(invalid)?;
         let written = self
             .engine
-            .blocklist_remove_reference(&list, &reference, &subject)
+            .blocklist_remove_reference(list.as_str(), &reference, &subject)
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
@@ -130,7 +131,12 @@ impl Blocklist for BlocklistService {
         let written = self
             .engine
             .blocklist_add_task(
-                &write.list, &task, &write.pick, write.category, write.reference, &subject,
+                write.list.as_str(),
+                &task,
+                &write.pick,
+                write.category,
+                write.reference,
+                &subject,
             )
             .await
             .map_err(engine_to_status)?;
@@ -143,12 +149,12 @@ impl Blocklist for BlocklistService {
         require_blocklist_writer(&request)?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
-        let list = convert::list_name(req.list).map_err(invalid)?;
+        let list = convert::list_name(&req.list).map_err(invalid)?;
         let (after, limit) = convert::hash_page(&req.page_token, req.page_size).map_err(invalid)?;
         // One more than the page, to tell whether another follows.
         let (entries, header) = self
             .engine
-            .blocklist_page(&list, after.as_deref(), limit + 1)
+            .blocklist_page(list.as_str(), after.as_ref().map(PdqHex::as_str), limit + 1)
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::hash_page_to_proto(
@@ -161,10 +167,10 @@ impl Blocklist for BlocklistService {
     ) -> Result<Response<BlocklistInfo>, Status> {
         require_blocklist_writer(&request)?;
         let list =
-            convert::list_name(request.into_inner().list).map_err(Status::invalid_argument)?;
+            convert::list_name(&request.into_inner().list).map_err(Status::invalid_argument)?;
         let header = self
             .engine
-            .blocklist_version(&list)
+            .blocklist_version(list.as_str())
             .await
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::list_info_to_proto(header)))
@@ -176,11 +182,11 @@ impl Blocklist for BlocklistService {
         require_blocklist_writer(&request)?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
-        let list = convert::list_name(req.list).map_err(invalid)?;
+        let list = convert::list_name(&req.list).map_err(invalid)?;
         let hash = convert::lookup_hash(&req.hash).map_err(invalid)?;
         let entry = self
             .engine
-            .blocklist_get(&list, &hash)
+            .blocklist_get(list.as_str(), hash.as_str())
             .await
             .map_err(engine_to_status)?
             .ok_or_else(|| {

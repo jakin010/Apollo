@@ -34,8 +34,9 @@ use surrealdb::types::{QueryError, SurrealValue};
 
 use apollo_config::SurrealdbConfig;
 use apollo_domain::{
-    BlockedHash, BlocklistChange, Classification, Input, Item, ItemState, ListHeader, ModelOutput,
-    ModelResult, ModelState, Revocation, Sample, Task, TaskError, TaskState,
+    BlockedHash, BlocklistChange, BlocklistWrite, Classification, Input, Item, ItemState,
+    ListHeader, ModelOutput, ModelResult, ModelState, Revocation, Sample, Task, TaskError,
+    TaskState,
 };
 
 use crate::error::StorageError;
@@ -2142,7 +2143,7 @@ impl Storage for SurrealStorage {
     async fn blocklist_apply(
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
-        let (adds, removes) = crate::blocklist_write(adds, removes)?;
+        let BlocklistWrite { adds, removes } = BlocklistWrite::new(adds, removes)?;
         let adds: Vec<EntryInsert> = adds
             .into_iter()
             .map(|a| EntryInsert {

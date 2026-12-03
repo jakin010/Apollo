@@ -124,7 +124,7 @@ mod tests {
         let h = "a".repeat(64);
         let entry = line(&h, 87, Path::new("/x/cat.jpg"), Some(3));
         assert_eq!(entry, format!("{h} 3  # cat.jpg (quality 87)"));
-        let list = apollo_inference::parse_pdq_hash_list(&entry).unwrap();
+        let apollo_domain::HashList(list) = entry.parse().unwrap();
         assert_eq!(list[0].category, 3);
         assert_eq!(
             line(&h, 87, Path::new("/x/cat.jpg"), None),

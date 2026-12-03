@@ -47,8 +47,8 @@ use std::time::Duration;
 
 use apollo_config::{Config, HashSource, ModelConfig};
 use apollo_domain::{
-    BlockedHash, BlocklistChange, Classification, ListHeader, ModelOutput, PerceptualHash, Task,
-    TaskState,
+    BlockedHash, BlocklistChange, Classification, ListHeader, ModelOutput, PdqHex, PerceptualHash,
+    Task, TaskState,
 };
 use apollo_inference::{PdqHash, PdqHashIndex, PdqListEntry};
 use apollo_storage::{ListVersion, Storage, StorageError};
@@ -138,10 +138,10 @@ pub fn task_hashes(task: &Task, pick: &TaskHashes) -> Result<Vec<String>, Engine
         {
             continue;
         }
-        if let Some(hash) = apollo_domain::blocklist::normalize_hash(&h.hash)
+        if let Ok(hash) = h.hash.parse::<PdqHex>()
             && seen.insert(hash.clone())
         {
-            selected.push(hash);
+            selected.push(hash.into());
         }
     }
     if selected.is_empty() {
@@ -160,9 +160,9 @@ pub fn task_hashes(task: &Task, pick: &TaskHashes) -> Result<Vec<String>, Engine
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            let hash = apollo_domain::blocklist::normalize_hash(h).ok_or_else(|| {
-                EngineError::Invalid(format!("hashes[{i}] is not a PDQ hash (64 hex digits)"))
-            })?;
+            let hash: PdqHex = h
+                .parse()
+                .map_err(|e| EngineError::Invalid(format!("hashes[{i}] is {e}")))?;
             if !asked.insert(hash.clone()) {
                 return Err(EngineError::Invalid(format!(
                     "hashes[{i}] repeats an earlier hash"
@@ -173,7 +173,7 @@ pub fn task_hashes(task: &Task, pick: &TaskHashes) -> Result<Vec<String>, Engine
                     "hashes[{i}] is not among the PDQ hashes selected from task '{id}'"
                 )));
             }
-            Ok(hash)
+            Ok(hash.into())
         })
         .collect()
 }

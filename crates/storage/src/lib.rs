@@ -111,45 +111,6 @@ pub struct ListVersion {
     pub changed: u64,
 }
 
-/// The entries of a [`Storage::blocklist_apply`], checked: hashes normalized
-/// (lowercase), and each hash at most once across adds and removes, so the
-/// outcome doesn't depend on their order.
-pub(crate) fn blocklist_write(
-    adds: &[BlockedHash], removes: &[String],
-) -> Result<(Vec<BlockedHash>, Vec<String>), StorageError> {
-    // Errors name an entry by its place in the write, never by its hash
-    // (hashes stay out of logs).
-    let mut seen = std::collections::HashSet::new();
-    let mut check = |hash: &str, at: &dyn Fn() -> String| {
-        let hash = apollo_domain::blocklist::normalize_hash(hash)
-            .ok_or_else(|| StorageError::Invalid(format!("{} is not a PDQ hash", at())))?;
-        if seen.insert(hash.clone()) {
-            Ok(hash)
-        } else {
-            Err(StorageError::Invalid(format!(
-                "{} repeats a hash listed before it",
-                at()
-            )))
-        }
-    };
-    let adds = adds
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            Ok(BlockedHash {
-                hash: check(&a.hash, &|| format!("adds[{i}]"))?,
-                ..a.clone()
-            })
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    let removes = removes
-        .iter()
-        .enumerate()
-        .map(|(i, h)| check(h, &|| format!("removes[{i}]")))
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    Ok((adds, removes))
-}
-
 /// A [`Storage::blocklist_changes`] cursor and limit as stored values: the
 /// hash lowercased like the keys, the limit bounded. `None` for a version
 /// past any that can be stored (an `i64`): nothing comes after it.

@@ -8,7 +8,10 @@ use crate::error::ConfigError;
 use crate::schema::{
     Backend, Config, HashSource, ModelConfig, PipelineConfig, PipelineStep, SamplingKind,
 };
-use apollo_domain::{Architecture, MAX_WAIT_SECONDS, ModelInput, OutputKind};
+use apollo_domain::{
+    Architecture, HashList, ListName, MAX_WAIT_SECONDS, ModelInput, NodeId, OutputKind,
+    ParseHashListError,
+};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::Path;
@@ -319,11 +322,9 @@ impl Config {
             ));
         }
         if let Some(node) = &self.app.node_id
-            && !is_name(node)
+            && let Err(e) = node.parse::<NodeId>()
         {
-            errs.push(format!(
-                "app.node_id `{node}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
-            ));
+            errs.push(format!("app.node_id `{node}`: {e}"));
         }
         if !(1..=3600).contains(&self.blocklist.poll_secs) {
             errs.push(format!(
@@ -520,15 +521,6 @@ impl Config {
     }
 }
 
-/// A name: 1 to 64 letters, digits, `.`, `_` or `-` (a node id, a blocklist).
-fn is_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
 /// Whether listeners bound to hosts `a` and `b` can clash on one port: the
 /// same host, or a wildcard address that takes the other's connections too.
 fn hosts_overlap(a: &str, b: &str) -> bool {
@@ -641,10 +633,11 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
                     None => errs.push(format!(
                         "model '{label}': hash_source = \"database\" needs the `list` to match against"
                     )),
-                    Some(list) if !is_name(list) => errs.push(format!(
-                        "model '{label}': list `{list}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
-                    )),
-                    Some(_) => {}
+                    Some(list) => {
+                        if let Err(e) = list.parse::<ListName>() {
+                            errs.push(format!("model '{label}': list `{list}`: {e}"));
+                        }
+                    }
                 }
                 not_for(
                     "hash_list",
@@ -746,40 +739,23 @@ fn validate_architecture(label: &str, model: &ModelConfig, errs: &mut Vec<String
     errs.extend(misplaced);
 }
 
-/// Check a pdq hash list's lines: `<64 hex digits> <category id>`, the id one
-/// of `categories`; blank lines and `#` comments allowed. Mirrors the parser
-/// in `apollo-inference`, so a broken list is rejected before it is used.
+/// Check a pdq hash list: that it parses, and that each entry's category is
+/// one of `categories`, so a broken list is rejected before it is used.
 fn check_hash_list(
     path: &Path, categories: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    for (n, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [hash, category] = fields[..] else {
-            return Err(format!("line {}: expected `<hash> <category id>`", n + 1));
-        };
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!(
-                "line {}: '{hash}' is not a PDQ hash (64 hex digits)",
-                n + 1
-            ));
-        }
-        let known = category
-            .parse::<u32>()
-            .ok()
-            .is_some_and(|id| categories.keys().any(|k| k.parse::<u32>() == Ok(id)));
-        if !known {
-            return Err(format!(
-                "line {}: category '{category}' is not one of the model's `categories`",
-                n + 1
-            ));
-        }
+    let HashList(entries) = text
+        .parse()
+        .map_err(|e: ParseHashListError| e.to_string())?;
+    let known: BTreeSet<u32> = categories.keys().filter_map(|k| k.parse().ok()).collect();
+    match entries.iter().find(|e| !known.contains(&e.category)) {
+        None => Ok(()),
+        Some(e) => Err(format!(
+            "line {}: category '{}' is not one of the model's `categories`",
+            e.line, e.category
+        )),
     }
-    Ok(())
 }
 
 /// `[database].retention` in seconds, with the grammar of
