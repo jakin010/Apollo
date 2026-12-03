@@ -7,6 +7,7 @@ mod agent;
 mod allow;
 mod cli;
 mod daemon;
+mod ext;
 mod health;
 mod status;
 #[cfg(test)]

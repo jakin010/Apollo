@@ -31,10 +31,11 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use apollo_config::Config;
+use apollo_config::{Allowlist, Config};
 use apollo_engine::{Database, Lifecycle, LoadSnapshot, Phase};
 
-use crate::allow::{self, Bound, Guard, PeerAddr};
+use crate::allow::{Bound, Guard, PeerAddr};
+use crate::ext::AllowlistExt;
 
 /// How long a connection may take to send its request's headers.
 pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,7 +84,7 @@ pub(crate) async fn start(config: &Config, lc: &Lifecycle) -> anyhow::Result<Opt
         .with_context(|| format!("resolving [health] {host}:{}", health.port))?
         .next()
         .ok_or_else(|| anyhow!("no address for [health] {host}:{}", health.port))?;
-    let list = allow::parsed("health.allow", health.allowlist())?;
+    let list = Allowlist::parsed("health.allow", health.allowlist())?;
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding the health listener on {addr}"))?;
@@ -123,7 +124,7 @@ pub(crate) async fn serve(mut listener: TcpListener, guard: Guard, lc: Lifecycle
             return;
         };
         // Admitted by `[health].allow`, which holds until a restart.
-        let (stream, peer) = allow::accept_allowed(&mut listener, &guard).await;
+        let (stream, peer) = guard.accept(&mut listener).await;
         let peer = PeerAddr(peer).ip();
         let _ = stream.set_nodelay(true);
         let lc = lc.clone();

@@ -14,7 +14,8 @@ use apollo_config::{Allowlist, Config, Overrides, TlsConfig};
 use apollo_domain::{IpAddrExt, SystemTimeExt};
 use apollo_engine::{Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step, WebhookSink};
 
-use crate::allow::{self, Bound, Published};
+use crate::allow::{Bound, Guard, Guarded, Published};
+use crate::ext::AllowlistExt;
 
 #[derive(Args)]
 pub(super) struct StartArgs {
@@ -584,7 +585,7 @@ impl Reloader {
             generation: report.generation,
             metrics: metrics_allow.clone(),
         };
-        if allow::publish(&self.published, next)
+        if next.publish(&self.published)
             && let Some(bound) = &self.metrics
         {
             for warning in warnings {
@@ -666,7 +667,7 @@ fn reload_on_hangup(reloader: Reloader) {
 
 /// `[metrics].allow` parsed: `None` admits everyone.
 fn metrics_allowlist(config: &Config) -> anyhow::Result<Option<Arc<Allowlist>>> {
-    allow::parsed("metrics.allow", config.metrics.allowlist())
+    Allowlist::parsed("metrics.allow", config.metrics.allowlist())
 }
 
 /// Serve `GET /metrics` when `[metrics]` is enabled, to the peers the list
@@ -708,11 +709,11 @@ async fn start_metrics(
         None => {}
     }
     let counter = engine.clone();
-    let guard = allow::Guard::new(
+    let guard = Guard::new(
         "metrics",
         "[metrics].allow",
         bound.local,
-        allow::metrics_rules(rules),
+        Published::metrics_rules(rules),
         Arc::new(move |listener| counter.note_refused(listener)),
     );
     let app = axum::Router::new()
@@ -721,7 +722,7 @@ async fn start_metrics(
     tracing::info!(%addr, "serving Prometheus metrics on /metrics");
     tracing::info!("{}", bound.describe("metrics", list.as_deref()));
     tokio::spawn(async move {
-        if let Err(e) = allow::serve(listener, app, guard).await {
+        if let Err(e) = Guarded::new(listener, guard).serve(app).await {
             tracing::error!(error = %e, "metrics listener stopped");
         }
     });

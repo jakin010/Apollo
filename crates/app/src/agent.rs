@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::allow::{self, Bound, Guard};
+use crate::allow::{Bound, Guard};
 
 /// How long a connection stays open after its line, for the checker to read
 /// it and close.
@@ -82,7 +82,7 @@ async fn serve(mut listener: TcpListener, guard: Guard, lc: Lifecycle) {
             // At the cap, accept nothing until a connection closes.
             let slot = Arc::clone(&open).acquire_owned().await;
             // Admitted by `[health].allow`, which holds until a restart.
-            (slot, allow::accept_allowed(&mut listener, &guard).await.0)
+            (slot, guard.accept(&mut listener).await.0)
         };
         let (slot, stream) = tokio::select! {
             biased;
