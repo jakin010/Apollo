@@ -2,7 +2,7 @@
 //!
 //! - `service` — the `Inference` service (Classify, ClassifyStream, GetTask,
 //!   WatchTask, ListTasks, CancelTask, ListModels), backed by an
-//!   [`apollo_engine::Engine`], plus the `serve` helpers.
+//!   [`apollo_engine::Engine`].
 //! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
 //!   RemoveHashes, RemoveByReference, AddTaskHashes, ListHashes, GetVersion,
 //!   GetHash) on the PDQ blocklists in the database, for
@@ -19,9 +19,9 @@
 //!   lifecycle.
 //! - `staged_upload` — an uploaded file waiting for its task, removed when
 //!   no task takes it over.
-//! - `stop` — closing the port as the lifecycle stops, and
-//!   [`serve_until_stopped`], which cuts what is left at the drain deadline.
-//! - `age` — telling connections to reconnect at
+//! - `serve` — serving the services on a port, optionally over TLS; closing
+//!   the port as the lifecycle stops, with [`serve_until_stopped`] cutting what
+//!   is left at the drain deadline; and telling connections to reconnect at
 //!   `[app].max_connection_age_secs`.
 //!
 //! Model validation is intentionally *not* duplicated here: `Engine::submit`
@@ -30,14 +30,13 @@
 //! checks (a set `media` and `run`, metadata and `wait_seconds` limits) live in
 //! `convert`.
 
-mod age;
 mod auth;
 mod blocklist;
 mod convert;
 mod health;
+mod serve;
 mod service;
 mod staged_upload;
-mod stop;
 #[cfg(test)]
 mod testing;
 mod webhook;
@@ -45,9 +44,9 @@ mod webhook;
 pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, Revocation, RevocationSource};
 pub use blocklist::{BlocklistService, blocklist_service};
 pub use health::Health;
-pub use service::{
-    InferenceService, ServeError, TlsSettings, inference_service, install_crypto_provider, serve,
-    serve_on, serve_with_shutdown,
+pub use serve::{
+    ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,
+    serve_with_shutdown,
 };
-pub use stop::serve_until_stopped;
+pub use service::{InferenceService, inference_service};
 pub use webhook::GrpcWebhookSink;

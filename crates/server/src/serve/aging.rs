@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tonic::transport::server::Router;
 
-use crate::stop::Connection;
+use super::connection::Connection;
 
 /// How long connections stay open.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -13,7 +13,7 @@ use tonic::Request;
 
 use crate::auth::{AuthInterceptor, Caller};
 use crate::health::Health;
-use crate::service::serve_on;
+use crate::serve::serve_on;
 
 pub(crate) struct Fixture {
     pub(crate) engine: Engine,
