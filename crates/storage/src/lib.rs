@@ -2,6 +2,12 @@
 //!
 //! The [`Storage`] trait is the seam new backends plug into. `[database].backend`
 //! selects the implementation at startup via [`open`]. SQLite and SurrealDB are implemented; Postgres is a future seam.
+//!
+//! - `backends` — the SQLite and SurrealDB implementations
+//! - `dto`      — data the trait takes and returns: queries, pages, claims
+//! - `ext`      — methods on other crates' types
+//! - `lease`    — who runs a task, and until when
+//! - `storage`  — the trait, and opening the configured database
 
 pub mod backends;
 mod dto;
