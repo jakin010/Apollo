@@ -11,7 +11,7 @@ use apollo_domain::{
     Sample, Task, TaskError, TaskState,
 };
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
 use crate::{
     ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, PendingWebhook,
     Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
@@ -40,6 +40,22 @@ impl SurrealStorage {
             .use_db(cfg.database.clone())
             .await?;
         Ok(Self { db })
+    }
+
+    /// [`connect`](Self::connect) within `[database].timeout` (seconds; 0: no
+    /// limit), so a host that doesn't answer fails the start instead of
+    /// hanging it.
+    pub(crate) async fn connect_within(cfg: &SurrealdbConfig, timeout: u32) -> Result<Self> {
+        let connect = Self::connect(cfg);
+        match timeout {
+            0 => connect.await,
+            secs => {
+                let limit = Duration::from_secs(secs.into());
+                tokio::time::timeout(limit, connect)
+                    .await
+                    .unwrap_or(Err(StorageError::Timeout(limit)))
+            }
+        }
     }
 }
 

@@ -427,26 +427,9 @@ pub async fn open(db: &DatabaseConfig) -> Result<Arc<dyn Storage>, StorageError>
             })?;
             // The migration has no limit: defining an index over existing rows
             // builds it first.
-            let store = connect_surreal(db, &cfg).await?;
+            let store = SurrealStorage::connect_within(&cfg, db.timeout).await?;
             store.migrate().await?;
             Ok(Arc::new(store))
-        }
-    }
-}
-
-/// Connect to SurrealDB within `[database].timeout`, so a host that doesn't
-/// answer fails the start instead of hanging it.
-async fn connect_surreal(
-    db: &DatabaseConfig, cfg: &apollo_config::SurrealdbConfig,
-) -> Result<SurrealStorage, StorageError> {
-    let connect = SurrealStorage::connect(cfg);
-    match db.timeout {
-        0 => connect.await,
-        secs => {
-            let limit = std::time::Duration::from_secs(secs.into());
-            tokio::time::timeout(limit, connect)
-                .await
-                .unwrap_or(Err(StorageError::Timeout(limit)))
         }
     }
 }
@@ -465,7 +448,7 @@ pub async fn connect_shared(db: &DatabaseConfig) -> Result<Option<Arc<dyn Storag
                     "backend is 'surrealdb' but [database.surrealdb] is missing".into(),
                 )
             })?;
-            let store = connect_surreal(db, &cfg).await?;
+            let store = SurrealStorage::connect_within(&cfg, db.timeout).await?;
             store.define_auth_tables().await?;
             Ok(Some(Arc::new(store)))
         }
