@@ -17,7 +17,7 @@ mod ext;
 mod fetch;
 pub mod ffmpeg;
 pub mod sampling;
-pub mod share;
+mod share;
 pub mod strategy;
 #[cfg(any(test, feature = "test-util"))]
 // Test helpers: a failed unwrap is a failed test.

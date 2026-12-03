@@ -291,6 +291,7 @@ fn cmp_f64(a: &f64, b: &f64) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{have_ffmpeg, sample_share};
     use apollo_config::SamplingKind;
 
     fn info(duration: f64, fps: f64) -> VideoInfo {
@@ -536,5 +537,59 @@ mod tests {
         let scored = [(frame(0, 1.0), 0.0001), (frame(1, 3.0), 0.02)];
         let steps = [refine_step(2, 0.1, 2.0, 5.0)];
         assert!(refine_plan(&info(10.0, 30.0), &steps, &scored, 0.85, 2, usize::MAX).is_empty());
+    }
+
+    fn steps() -> Vec<SamplingStep> {
+        vec![
+            step(1, SamplingKind::Uniform, Some(2), None),
+            SamplingStep {
+                threshold: Some(0.3),
+                ..step(2, SamplingKind::Scene, None, None)
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_later_steps_probe_only_runs_when_the_scan_reaches_it() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let share = sample_share(dir.path()).await;
+        let mut planner = Planner::new(share.info(), &steps(), None, 0);
+
+        let first = planner.next_step(&share).await.unwrap().unwrap();
+        assert_eq!(first.len(), 2);
+        // Planning the uniform step ran no scene detection.
+        assert_eq!(share.stats().probes_run, 0);
+        assert_eq!(
+            planner.upcoming().map(|s| s.method),
+            Some(SamplingKind::Scene)
+        );
+
+        planner.next_step(&share).await.unwrap().unwrap();
+        assert_eq!(share.stats().probes_run, 1);
+        assert!(planner.next_step(&share).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_warmed_probe_runs_once_and_frames_match_planning_up_front() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let share = sample_share(dir.path()).await;
+        let mut planner = Planner::new(share.info(), &steps(), None, 0);
+        let mut lazy = planner.next_step(&share).await.unwrap().unwrap();
+        let warm = share.warm(planner.upcoming().unwrap());
+        assert!(warm.is_some());
+        lazy.extend(planner.next_step(&share).await.unwrap().unwrap());
+        // Warm-up and planner asked for the same probe; it ran once (whichever
+        // got there first ran it, the other waited for it).
+        assert_eq!(share.stats().probes_run, 1);
+        drop(warm);
+        // Same frames and indices as planning every step at once.
+        let eager = plan(&share, &steps(), None, 0).await.unwrap();
+        assert_eq!(lazy, eager);
     }
 }
