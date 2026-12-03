@@ -17,6 +17,8 @@ mod sample;
 mod schema;
 mod sqlite_storage;
 mod task;
+#[cfg(test)]
+mod tests;
 mod webhook;
 
 pub use sqlite_storage::SqliteStorage;
