@@ -4,7 +4,7 @@
 //! (a default `[app]`-only config is valid for the `config` command); see
 //! [`Config::has_models`].
 
-use crate::config::Config;
+use super::Config;
 use crate::database::Backend;
 use crate::error::ConfigError;
 use crate::model::{HashSource, ModelConfig};
@@ -15,12 +15,11 @@ use apollo_domain::{
     ParseHashListError,
 };
 use std::collections::BTreeSet;
-use std::net::IpAddr;
 use std::path::Path;
 
 /// Most frames `confirm` may ask for: twice this many are sampled around a
 /// candidate, and their frame indices are derived from its index.
-pub const MAX_CONFIRM: u32 = 8;
+const MAX_CONFIRM: u32 = 8;
 
 impl Config {
     /// Collect all problems; `Ok` only if there are none.
@@ -409,46 +408,6 @@ impl Config {
         }
     }
 
-    /// The listeners that run, each as its port's field, its host as
-    /// written and its port: the gRPC port, then the health port and the
-    /// agent port, then the metrics port.
-    pub fn listeners(&self) -> Vec<(&'static str, &str, u16)> {
-        let mut listeners = vec![("app.port", self.app.endpoint.as_str(), self.app.port)];
-        if self.health.enabled {
-            let host = self.health.bind_host(&self.app);
-            listeners.push(("health.port", host, self.health.port));
-            // 0 is off.
-            if self.health.agent_port != 0 {
-                listeners.push(("health.agent_port", host, self.health.agent_port));
-            }
-        }
-        if self.metrics.enabled {
-            let host = self.metrics.endpoint.as_str();
-            listeners.push(("metrics.port", host, self.metrics.port));
-        }
-        listeners
-    }
-
-    /// The listeners that run: no port 0, and each its own port where their
-    /// hosts, as written, overlap. A hostname that names another listener's
-    /// IP is caught at start, once it resolves.
-    fn check_listeners(&self, errs: &mut Vec<String>) {
-        let listeners = self.listeners();
-        for (i, &(field, host, port)) in listeners.iter().enumerate() {
-            if port == 0 {
-                errs.push(format!("{field} must not be 0"));
-                continue;
-            }
-            for &(other, other_host, other_port) in &listeners[..i] {
-                if port == other_port && hosts_overlap(host, other_host) {
-                    errs.push(format!(
-                        "{field} {port} is also {other}: give each listener its own port"
-                    ));
-                }
-            }
-        }
-    }
-
     /// A step's `input`: a model of an earlier step that reads text, and
     /// only text models in the step to classify it.
     fn check_step_input(
@@ -521,25 +480,6 @@ impl Config {
     pub fn has_models(&self) -> bool {
         !self.models.is_empty()
     }
-}
-
-/// Whether listeners bound to hosts `a` and `b` can clash on one port: the
-/// same host, or a wildcard address that takes the other's connections too.
-fn hosts_overlap(a: &str, b: &str) -> bool {
-    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
-        (Ok(a), Ok(b)) => addrs_overlap(a, b),
-        (Ok(ip), Err(_)) | (Err(_), Ok(ip)) => ip.is_unspecified(),
-        (Err(_), Err(_)) => a.eq_ignore_ascii_case(b),
-    }
-}
-
-/// Whether listeners bound to `a` and `b` can clash on one port: the same
-/// address, or a wildcard that takes the other's connections too (`::`
-/// usually takes IPv4 too; `0.0.0.0` only IPv4).
-pub fn addrs_overlap(a: IpAddr, b: IpAddr) -> bool {
-    let covers =
-        |wild: IpAddr, ip: IpAddr| wild.is_unspecified() && (wild.is_ipv6() || ip.is_ipv4());
-    a == b || covers(a, b) || covers(b, a)
 }
 
 /// The fewest pixels PaddleOCR-VL reads an image at (its

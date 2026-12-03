@@ -3,7 +3,7 @@
 
 use toml_edit::DocumentMut;
 
-use crate::{Backend, SamplingKind};
+use crate::{Backend, Overrides, SamplingKind};
 use crate::{edit, load};
 
 #[test]
@@ -113,7 +113,7 @@ fn webhooks_turn_off_and_the_url_flag_turns_them_back_on() {
     let off = format!("{section}enabled = false\n");
     let mut cfg = load::from_str(&off).unwrap();
     assert!(!cfg.webhook.as_ref().unwrap().enabled);
-    cfg.apply_overrides(&load::Overrides {
+    cfg.apply_overrides(&Overrides {
         webhook_url: Some("http://other:2".into()),
         ..Default::default()
     });
@@ -1090,7 +1090,7 @@ fn health_and_drain_defaults() {
 #[test]
 fn the_health_port_flag_overrides_the_port_only() {
     let mut cfg = load::from_str("[health]\nport = 9500\n").unwrap();
-    cfg.apply_overrides(&load::Overrides {
+    cfg.apply_overrides(&Overrides {
         health_port: Some(9600),
         ..Default::default()
     });
@@ -1101,7 +1101,7 @@ fn the_health_port_flag_overrides_the_port_only() {
 #[test]
 fn the_metrics_port_flag_overrides_the_port_only() {
     let mut cfg = load::from_str("[metrics]\nport = 9500\n").unwrap();
-    cfg.apply_overrides(&load::Overrides {
+    cfg.apply_overrides(&Overrides {
         metrics_port: Some(9600),
         ..Default::default()
     });
@@ -1109,7 +1109,7 @@ fn the_metrics_port_flag_overrides_the_port_only() {
     assert!(!cfg.metrics.enabled);
     // Validated like the port in the file.
     let mut cfg = load::from_str("[metrics]\nenabled = true\n").unwrap();
-    cfg.apply_overrides(&load::Overrides {
+    cfg.apply_overrides(&Overrides {
         metrics_port: Some(8080),
         ..Default::default()
     });
@@ -1239,21 +1239,6 @@ fn the_listeners_that_run_are_listed_for_the_start_to_resolve() {
     );
     let off = load::from_str("[health]\nagent_port = 9466\n").unwrap();
     assert_eq!(off.listeners().len(), 1, "only the gRPC port runs");
-}
-
-#[test]
-fn addresses_overlap_where_one_takes_the_others_connections() {
-    use crate::validate::addrs_overlap;
-    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-    assert!(addrs_overlap(ip("127.0.0.1"), ip("127.0.0.1")));
-    assert!(!addrs_overlap(ip("::1"), ip("127.0.0.1")));
-    assert!(!addrs_overlap(ip("10.0.0.5"), ip("10.0.0.6")));
-    assert!(addrs_overlap(ip("0.0.0.0"), ip("127.0.0.1")));
-    assert!(addrs_overlap(ip("127.0.0.1"), ip("0.0.0.0")));
-    assert!(!addrs_overlap(ip("0.0.0.0"), ip("::1")));
-    assert!(addrs_overlap(ip("::"), ip("127.0.0.1")));
-    assert!(addrs_overlap(ip("10.0.0.5"), ip("::")));
-    assert!(addrs_overlap(ip("::"), ip("0.0.0.0")));
 }
 
 #[test]

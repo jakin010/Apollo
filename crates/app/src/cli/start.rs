@@ -10,8 +10,8 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 use tokio::sync::{mpsc, watch};
 
-use apollo_config::{Allowlist, Config, Overrides, TlsConfig, load, validate};
-use apollo_domain::SystemTimeExt;
+use apollo_config::{Allowlist, Config, Overrides, TlsConfig, load};
+use apollo_domain::{IpAddrExt, SystemTimeExt};
 use apollo_engine::{Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step, WebhookSink};
 
 use crate::allow::{self, Bound, Published};
@@ -147,9 +147,7 @@ fn port_clashes(listeners: &[(&str, SocketAddr)]) -> Vec<String> {
     let mut clashes = Vec::new();
     for (i, &(field, addr)) in listeners.iter().enumerate() {
         for &(other, other_addr) in &listeners[..i] {
-            if addr.port() == other_addr.port()
-                && validate::addrs_overlap(addr.ip(), other_addr.ip())
-            {
+            if addr.port() == other_addr.port() && addr.ip().overlaps(other_addr.ip()) {
                 clashes.push(format!(
                     "{field} {addr} is also {other} {other_addr}: give each listener its own port"
                 ));

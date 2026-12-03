@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One sampling step: a method plus its parameters. The required parameter
-/// depends on `method` (validated in [`crate::validate`]).
+/// depends on `method` (validated in [`crate::Config::validate`]).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamplingStep {
