@@ -103,6 +103,13 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// The error for a list that isn't in the database.
+    pub(crate) fn missing_list(name: &str) -> Self {
+        Self::Blocklist(format!(
+            "blocklist '{name}' does not exist in the database (create it first)"
+        ))
+    }
+
     /// Refused: `[app].max_pending` (`limit`) inputs are in flight.
     pub(crate) fn queue_full(in_flight: usize, limit: usize) -> Self {
         Self::Overloaded {

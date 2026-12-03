@@ -41,8 +41,8 @@
 //! restart the instances after restoring a database.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_config::{Config, ModelConfig};
@@ -57,6 +57,17 @@ use crate::dto::{BlocklistStatus, TaskHashes};
 use crate::error::EngineError;
 use crate::ext::{ConfigExt, ModelConfigExt, PdqHashIndexExt};
 use crate::{Engine, joined};
+
+mod blocklists;
+mod list_handle;
+mod run_list;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use blocklists::Blocklists;
+pub(crate) use list_handle::ListHandle;
+pub(crate) use run_list::RunList;
 
 /// Entries read per page while syncing a list.
 const SYNC_PAGE: usize = 5_000;
@@ -168,113 +179,6 @@ pub fn task_hashes(task: &Task, pick: &TaskHashes) -> Result<Vec<String>, Engine
 /// is 0 (no limit): a sync holds its list's lock, so it must end.
 const SYNC_READ_LIMIT: Duration = Duration::from_secs(30);
 
-/// The lists this instance keeps copies of.
-#[derive(Default)]
-pub(crate) struct Blocklists(Mutex<BTreeMap<String, Arc<ListHandle>>>);
-
-/// One list's copy.
-pub(crate) struct ListHandle {
-    name: String,
-    /// `None` until the list first loads.
-    copy: RwLock<Option<Arc<PdqHashIndex>>>,
-    /// Serializes syncs and local applies, so versions are applied in order.
-    sync: tokio::sync::Mutex<()>,
-    /// The last sync failed: logged once, until one succeeds.
-    failing: AtomicBool,
-    /// Why the database's list is no longer the one the copy follows
-    /// (another epoch, or a version that went back), once seen: for good,
-    /// so the copy never resumes following, or mixes in, another history.
-    diverged: Mutex<Option<String>>,
-}
-
-impl ListHandle {
-    fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            copy: RwLock::new(None),
-            sync: tokio::sync::Mutex::new(()),
-            failing: AtomicBool::new(false),
-            diverged: Mutex::new(None),
-        }
-    }
-
-    /// The error every sync and write of a diverged list fails with, if the
-    /// list diverged.
-    fn divergence(&self) -> Option<EngineError> {
-        self.diverged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .map(EngineError::Blocklist)
-    }
-
-    /// Mark the list diverged from the copy, for `why` (kept if it already
-    /// was), and the error for it. Logged when first seen.
-    fn diverge(&self, why: String) -> EngineError {
-        let mut diverged = self
-            .diverged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if diverged.is_none() {
-            tracing::error!(
-                list = %self.name,
-                error = %why,
-                "blocklist diverged from this instance's copy; matching against the copy, \
-                 which no longer follows the database, until a restart"
-            );
-        }
-        EngineError::Blocklist(diverged.get_or_insert(why).clone())
-    }
-
-    /// The copy, if the list has loaded.
-    pub(crate) fn copy(&self) -> Option<Arc<PdqHashIndex>> {
-        self.copy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Replace the copy with `index`, if it is newer (or the list hadn't
-    /// loaded). Returns whether it did.
-    fn publish(&self, index: PdqHashIndex) -> bool {
-        let mut copy = self
-            .copy
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if copy
-            .as_ref()
-            .is_some_and(|c| c.version() >= index.version())
-        {
-            return false;
-        }
-        *copy = Some(Arc::new(index));
-        true
-    }
-}
-
-/// A database list as one model run matches against it: the copy taken for
-/// the run, and the model's config at the start of the run, so a reload
-/// partway doesn't change how the rest of the input is matched.
-pub(crate) struct RunList {
-    model: Arc<ModelConfig>,
-    copy: Arc<PdqHashIndex>,
-}
-
-/// The error for a list that isn't in the database.
-fn missing_list(name: &str) -> EngineError {
-    EngineError::Blocklist(format!(
-        "blocklist '{name}' does not exist in the database (create it first)"
-    ))
-}
-
-/// The error for a list in the database with another epoch than the copy.
-fn another_list(name: &str) -> String {
-    format!(
-        "blocklist '{name}' in the database is another list than the one loaded \
-         (recreated, or another database); restart to load it"
-    )
-}
-
 /// `hash` as a [`PdqHash`]; `None` for a stored hash of the wrong shape
 /// (storage leaves those out).
 fn parse_hash(hash: &str) -> Option<PdqHash> {
@@ -284,15 +188,7 @@ fn parse_hash(hash: &str) -> Option<PdqHash> {
 impl Engine {
     /// The handle of list `name`, made on first use.
     fn list_handle(&self, name: &str) -> Arc<ListHandle> {
-        Arc::clone(
-            self.inner
-                .blocklists
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(ListHandle::new(name))),
-        )
+        self.inner.blocklists.handle(name)
     }
 
     /// The copy of the list model `label` (configured as `model`) matches
@@ -350,7 +246,7 @@ impl Engine {
                 .await?
                 .is_none()
             {
-                self.note_sync(&handle, Err(missing_list(&name)));
+                self.note_sync(&handle, Err(EngineError::missing_list(&name)));
                 continue;
             }
             self.sync_list(storage, &handle, &categories)
@@ -393,10 +289,7 @@ impl Engine {
         let lists = self.config().configured_lists();
         self.inner
             .blocklists
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|name, _| lists.contains_key(name));
+            .retain(|name| lists.contains_key(name));
         for (name, categories) in &lists {
             let handle = self.list_handle(name);
             let _sync = handle.sync.lock().await;
@@ -458,12 +351,12 @@ impl Engine {
         let header = self
             .sync_read(storage.blocklist_header(name))
             .await?
-            .ok_or_else(|| missing_list(name))?;
+            .ok_or_else(|| EngineError::missing_list(name))?;
         let Some(copy) = handle.copy() else {
             return self.load_list(storage, handle, header, categories).await;
         };
         if header.epoch != copy.epoch() {
-            return Err(handle.diverge(another_list(name)));
+            return Err(handle.diverge(handle.another_list()));
         }
         if header.version < copy.version() {
             return Err(handle.diverge(format!(
@@ -554,10 +447,7 @@ impl Engine {
         entries.dedup_by_key(|e| e.hash);
         let index = PdqHashIndex::new(header.version, header.epoch, entries);
         // A copy loaded over a newer one (purged removals) replaces it too.
-        *handle
-            .copy
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(index));
+        handle.replace(index);
         Ok(())
     }
 
@@ -809,7 +699,7 @@ impl Engine {
         if let Some(copy) = &copy
             && written.epoch != copy.epoch()
         {
-            return Err(handle.diverge(another_list(name)));
+            return Err(handle.diverge(handle.another_list()));
         }
         // Versions only grow: a write that changed something made one after
         // every version committed before it, the copy's included; one that
@@ -1020,20 +910,4 @@ pub(crate) async fn stored_versions(
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_copy_is_only_replaced_by_a_newer_one() {
-        let handle = ListHandle::new("l");
-        assert!(handle.copy().is_none());
-        assert!(handle.publish(PdqHashIndex::new(2, "e", Vec::new())));
-        assert!(!handle.publish(PdqHashIndex::new(2, "e", Vec::new())));
-        assert!(!handle.publish(PdqHashIndex::new(1, "e", Vec::new())));
-        assert!(handle.publish(PdqHashIndex::new(3, "e", Vec::new())));
-        assert_eq!(handle.copy().unwrap().version(), 3);
-    }
 }
