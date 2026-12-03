@@ -1195,7 +1195,7 @@ fn spawn_detached(args: &StartArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health::tests::{PROMPT, assert_in, get, start_health};
+    use crate::testing::{PROMPT, assert_in, get, start_health};
 
     /// A config for [`serve_with`] that keeps to `dir`: its database and
     /// cache there, its node id given and no auth, so nothing outside `dir`
@@ -1458,8 +1458,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_server_drained_by_hand_then_signalled_drains_and_stops() {
-        use crate::health::tests::start_with_agent;
         use crate::status::{DrainOutcome, drain, fetch};
+        use crate::testing::start_with_agent;
         use tokio::io::AsyncReadExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1792,7 +1792,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_signal_while_starting_skips_the_hand_back() {
-        use crate::health::tests::engine_in;
+        use crate::testing::engine_in;
 
         let dir = tempfile::tempdir().unwrap();
         let lc = Lifecycle::new();
@@ -1844,7 +1844,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reload_publishes_metrics_allow_once_it_applies() {
-        use crate::health::tests::ask;
+        use crate::testing::ask;
         use tokio::net::TcpStream;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1887,7 +1887,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reload_warns_of_a_health_allow_the_next_start_refuses() {
-        use crate::health::tests::health_config;
+        use crate::testing::health_config;
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("apollo.toml");

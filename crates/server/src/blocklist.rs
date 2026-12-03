@@ -212,7 +212,7 @@ mod tests {
     use tonic::Code;
 
     use crate::auth::AuthSettings;
-    use crate::service::tests::{
+    use crate::testing::{
         Fixture, as_caller_with as as_caller, ends_within, fixture_with, serve_stoppable,
         serve_stoppable_with,
     };

@@ -418,7 +418,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::health::tests::{ask, closed};
+    use crate::testing::{ask, closed};
 
     fn list(entries: &[&str]) -> Option<Arc<Allowlist>> {
         let entries: Vec<String> = entries

@@ -8,6 +8,8 @@ mod cli;
 mod daemon;
 mod health;
 mod status;
+#[cfg(test)]
+mod testing;
 
 use clap::Parser;
 

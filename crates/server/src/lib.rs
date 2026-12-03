@@ -38,6 +38,8 @@ mod health;
 mod service;
 mod staged_upload;
 mod stop;
+#[cfg(test)]
+mod testing;
 mod webhook;
 
 pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, Revocation, RevocationSource};

@@ -134,7 +134,7 @@ mod tests {
     use apollo_engine::{Database, LoadSnapshot, Step};
 
     use super::*;
-    use crate::health::tests::{closed, engine_in, health_config, start_with_agent};
+    use crate::testing::{closed, engine_in, health_config, start_with_agent};
 
     /// Serve the agent for `lc` on a loopback port, to everyone.
     async fn spawn(lc: &Lifecycle) -> SocketAddr {

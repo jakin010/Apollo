@@ -845,16 +845,21 @@ fn router(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::Arc;
 
     use apollo_config::{Config, DatabaseConfig, SqliteConfig};
-    use apollo_domain::{ErrorKind, Item, TaskState, Url};
+    use apollo_domain::{ErrorKind, TaskState, Url};
     use apollo_storage::{Storage, StorageError};
     use tokio::sync::oneshot;
     use tonic_health::pb::health_check_response::ServingStatus as Wire;
+
+    use crate::testing::{
+        NSFW, Served, as_caller, classify_data, ends_within, fixture, fixture_with,
+        serve_stoppable, staged, stored_task, uploads,
+    };
 
     #[test]
     fn a_storage_timeout_is_unavailable_and_other_storage_errors_internal() {
@@ -914,70 +919,6 @@ pub(crate) mod tests {
         let status = engine_to_status(EngineError::ShuttingDown);
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(status.message(), "server stopping; watch again");
-    }
-
-    pub(crate) struct Fixture {
-        pub(crate) engine: Engine,
-        pub(crate) storage: Arc<dyn Storage>,
-        _dir: tempfile::TempDir,
-    }
-
-    async fn fixture() -> Fixture {
-        fixture_with("").await
-    }
-
-    /// A fixture whose config also has the TOML given (models are never loaded).
-    pub(crate) async fn fixture_with(toml: &str) -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config: Config = apollo_config::load::from_str(toml).unwrap();
-        config.validate().unwrap();
-        config.database = DatabaseConfig {
-            sqlite: Some(SqliteConfig {
-                path: dir.path().join("t.db").to_string_lossy().into_owned(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
-        let storage = apollo_storage::open(&config.database).await.unwrap();
-        let engine = Engine::new(Arc::new(config), storage.clone(), None);
-        Fixture {
-            engine,
-            storage,
-            _dir: dir,
-        }
-    }
-
-    fn stored_task(id: &str, owner: Option<&str>) -> apollo_domain::Task {
-        let input = Input::Image(Url {
-            main: "https://example.com/a.png".into(),
-            fallback: None,
-        });
-        apollo_domain::Task::new(
-            id,
-            vec![Item::new(input, vec!["m".into()], None)],
-            owner.map(str::to_string),
-        )
-    }
-
-    fn as_caller<T>(msg: T, subject: Option<&str>, admin: bool) -> Request<T> {
-        as_caller_with(msg, subject, admin, false)
-    }
-
-    /// `msg` as the authentication interceptor passes it on: from `subject`
-    /// (none with authentication disabled), with its admin and blocklist flags.
-    pub(crate) fn as_caller_with<T>(
-        msg: T, subject: Option<&str>, admin: bool, blocklist_writer: bool,
-    ) -> Request<T> {
-        let mut req = Request::new(msg);
-        if let Some(subject) = subject {
-            req.extensions_mut().insert(Caller {
-                subject: subject.into(),
-                admin,
-                blocklist_writer,
-            });
-        }
-        req
     }
 
     fn get(id: &str) -> GetTaskRequest {
@@ -1074,22 +1015,6 @@ pub(crate) mod tests {
         assert_eq!(t.state, TaskState::Cancelled);
     }
 
-    fn classify_data(models: &[&str], request_id: &str) -> ClassifyRequest {
-        use apollo_proto::{Media, ModelList, classify_request, media};
-        ClassifyRequest {
-            input: Some(classify_request::Input::Media(Media {
-                kind: apollo_proto::MediaKind::Image as i32,
-                source: Some(media::Source::Data(vec![1, 2, 3])),
-                fallback_url: String::new(),
-            })),
-            run: Some(classify_request::Run::Models(ModelList {
-                names: models.iter().map(ToString::to_string).collect(),
-            })),
-            request_id: request_id.into(),
-            ..Default::default()
-        }
-    }
-
     fn data_chunk(bytes: &[u8]) -> Result<ClassifyChunk, Status> {
         Ok(ClassifyChunk {
             payload: Some(Payload::Data(bytes.to_vec())),
@@ -1184,10 +1109,6 @@ pub(crate) mod tests {
             assert_eq!(refused.code(), code, "{what}: {refused}");
             assert_eq!(uploads(&f.engine), 0, "{what}");
         }
-    }
-
-    fn uploads(engine: &Engine) -> usize {
-        std::fs::read_dir(engine.upload_dir()).map_or(0, Iterator::count)
     }
 
     #[tokio::test]
@@ -1350,8 +1271,6 @@ pub(crate) mod tests {
         assert_eq!(Some(task.id), stored);
         assert_eq!(uploads(&engine), 0, "a repeat stages nothing");
     }
-
-    const NSFW: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n";
 
     /// A config with the TOML given and `[database] timeout = 1`, over a temp
     /// SQLite database in `dir`, and that database's store.
@@ -2466,39 +2385,6 @@ pub(crate) mod tests {
 
     // ---------------------------- Stopping ----------------------------
 
-    pub(crate) type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
-
-    /// Serve the real API for `engine` on a free port as the app does, with a
-    /// drain timeout of `timeout`; returns its URL, its address and the
-    /// serving task.
-    pub(crate) async fn serve_stoppable(
-        engine: &Engine, timeout: Duration,
-    ) -> (String, SocketAddr, Served) {
-        serve_stoppable_with(engine, timeout, AuthInterceptor::disabled()).await
-    }
-
-    /// [`serve_stoppable`], authenticating callers with `auth`.
-    pub(crate) async fn serve_stoppable_with(
-        engine: &Engine, timeout: Duration, auth: AuthInterceptor,
-    ) -> (String, SocketAddr, Served) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let health = Health::new(engine.lifecycle()).await;
-        let serve = serve_on(engine.clone(), listener, health, auth, None);
-        let lc = engine.lifecycle().clone();
-        let stopped = async move { crate::serve_until_stopped(serve, &lc, || timeout).await };
-        (format!("http://{addr}"), addr, tokio::spawn(stopped))
-    }
-
-    /// `served` ends, cleanly, within `limit`.
-    pub(crate) async fn ends_within(served: Served, limit: Duration) {
-        tokio::time::timeout(limit, served)
-            .await
-            .expect("the server stops in time")
-            .unwrap()
-            .unwrap();
-    }
-
     async fn health_client(
         url: &str,
     ) -> tonic_health::pb::health_client::HealthClient<tonic::transport::Channel> {
@@ -2527,17 +2413,6 @@ pub(crate) mod tests {
                 futures::stream::once(async { vec![1, 2, 3] }).chain(futures::stream::pending());
             client.classify_stream(init, chunks).await
         })
-    }
-
-    /// Wait (5 s at most) until `engine` has `n` uploads staged.
-    async fn staged(engine: &Engine, n: usize) {
-        for _ in 0..500 {
-            if uploads(engine) == n {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(uploads(engine), n, "staged uploads");
     }
 
     #[tokio::test]
