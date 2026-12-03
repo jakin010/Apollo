@@ -4,7 +4,7 @@ use tokenizers::Tokenizer;
 
 use super::TextModel;
 use crate::error::InferenceError;
-use crate::hub::Hub;
+use crate::model::Hub;
 
 impl TextModel {
     /// The repo's `tokenizer.json`, or a WordPiece tokenizer built from

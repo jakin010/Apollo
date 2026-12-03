@@ -9,7 +9,7 @@ use super::backbone::Backbone;
 use super::specials::Specials;
 use crate::TextClassifier;
 use crate::error::InferenceError;
-use crate::hub::{Hub, labels_from_config};
+use crate::model::{Hub, labels_from_config};
 
 /// Tokens per window by default (at most the model's limit). Smaller
 /// windows find a short passage in a long text better, since a window's

@@ -1,6 +1,6 @@
 use apollo_config::{PipelineConfig, PipelineStep, StopIf};
 
-use crate::fingerprint::{REVISION_VERSION, digest, prune};
+use crate::model::fingerprint::{REVISION_VERSION, digest, prune};
 
 /// The revision of a configured pipeline.
 pub trait PipelineConfigExt {

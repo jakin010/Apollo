@@ -6,7 +6,7 @@ use apollo_domain::DecodedImage;
 
 use crate::error::InferenceError;
 use crate::ext::DecodedImageExt;
-use crate::hub::Hub;
+use crate::model::Hub;
 
 /// How a model wants its pixels: square resize target plus per-channel mean/std.
 #[derive(Debug, Clone)]

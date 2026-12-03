@@ -3,8 +3,11 @@
 //! [`crate::TextClassifier`] or an [`crate::ImageToText`]. To add a family:
 //! implement it here and add its arm to [`crate::LoadedModel::load`].
 
+mod normalization;
 pub(crate) mod paddleocr_vl;
 pub(crate) mod pdq;
 pub(crate) mod siglip;
 pub(crate) mod text;
 pub(crate) mod vit;
+
+pub use normalization::Normalization;

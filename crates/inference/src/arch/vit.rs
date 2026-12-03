@@ -7,9 +7,9 @@ use candle_transformers::models::vit;
 use apollo_domain::{Classification, DecodedImage, Label};
 
 use crate::ImageClassifier;
+use crate::arch::Normalization;
 use crate::error::InferenceError;
-use crate::hub::{Hub, labels_from_config};
-use crate::normalization::Normalization;
+use crate::model::{Hub, labels_from_config};
 
 /// A loaded ViT image classifier: weights, labels, and the input normalization.
 pub(crate) struct VitClassifier {

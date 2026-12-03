@@ -11,18 +11,21 @@
 //!
 //! Loading and inference are synchronous (candle + safetensors mmap + Hub I/O);
 //! the async engine runs them on blocking threads.
+//!
+//! - `arch`   — one file or folder per model family, and image normalization
+//! - `device` — the backends and picking one
+//! - `ext`    — methods on other crates' types
+//! - `model`  — the traits, loading, Hub access and revision fingerprints
 
 mod arch;
 mod device;
 mod error;
 mod ext;
-mod fingerprint;
-mod hub;
 mod model;
-mod normalization;
 #[cfg(test)]
 mod testing;
 
+pub use arch::Normalization;
 pub use arch::pdq::{
     DEFAULT_MAX_DISTANCE as PDQ_DEFAULT_MAX_DISTANCE,
     DEFAULT_MIN_QUALITY as PDQ_DEFAULT_MIN_QUALITY, EntryMatch as PdqEntryMatch,
@@ -31,6 +34,6 @@ pub use arch::pdq::{
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
 pub use ext::{DecodedImageExt, ModelConfigExt, PipelineConfigExt};
-pub use fingerprint::OUTPUT_VERSION;
-pub use model::{ImageClassifier, ImageToText, LoadedModel, ModelFiles, TextClassifier};
-pub use normalization::Normalization;
+pub use model::{
+    ImageClassifier, ImageToText, LoadedModel, ModelFiles, OUTPUT_VERSION, TextClassifier,
+};

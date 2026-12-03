@@ -6,11 +6,11 @@ use apollo_domain::{Architecture, Label};
 
 use crate::arch::paddleocr_vl::PaddleOcrVl;
 use crate::error::InferenceError;
-use crate::fingerprint::{
+use crate::model::fingerprint::{
     OUTPUT_VERSION, PDQ_OUTPUT_VERSION, PDQ_RESULT_VERSION, REVISION_VERSION, digest, numerics,
     prune, sha256_hex,
 };
-use crate::hub::{Hub, labels_from_config};
+use crate::model::{Hub, labels_from_config};
 use crate::{DeviceKind, ModelFiles};
 
 /// What a configured model takes, gives and depends on, read from its config.

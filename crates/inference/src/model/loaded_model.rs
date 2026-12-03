@@ -12,7 +12,7 @@ use crate::arch::pdq::PdqClassifier;
 use crate::arch::siglip::SiglipClassifier;
 use crate::arch::text::TextModel;
 use crate::arch::vit::VitClassifier;
-use crate::hub::Hub;
+use crate::model::Hub;
 
 /// A loaded model, by what it takes and gives.
 pub enum LoadedModel {

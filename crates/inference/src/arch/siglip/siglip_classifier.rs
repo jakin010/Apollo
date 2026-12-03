@@ -9,9 +9,9 @@ use apollo_domain::{Classification, DecodedImage, Label};
 
 use super::embed_cache::EmbedCache;
 use super::mode::Mode;
+use crate::arch::Normalization;
 use crate::error::InferenceError;
-use crate::hub::Hub;
-use crate::normalization::Normalization;
+use crate::model::Hub;
 use crate::{ImageClassifier, ModelFiles};
 
 /// Per-label keep threshold for flat mode when the config doesn't set one.
