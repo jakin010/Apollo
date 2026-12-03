@@ -6,7 +6,7 @@
 //! - `scheduler` — per-task dispatch: fetch-once, fan-out, global concurrency cap
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `registry`  — loaded-model registry + submission validation
-//! - `aggregate` — result / lifecycle-state assembly, scan segments
+//! - `ext`       — methods on other crates' types: scan assembly, what fired
 //! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
 //! - `webhook`   — task-event delivery via an injected sink
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
@@ -34,11 +34,10 @@ use apollo_domain::{Input, Item, Task};
 use apollo_storage::Storage;
 use tokio::sync::broadcast;
 
-mod aggregate;
 mod blocklist;
 mod catalog;
 mod error;
-mod fired;
+mod ext;
 mod gate;
 mod lease;
 mod lifecycle;
@@ -75,6 +74,7 @@ pub use status::{EngineStatus, ModelStatus, StoredCounts, TaskCounts};
 pub use watch::TaskWatch;
 pub use webhook::{EventKind, TaskEvent, WebhookError, WebhookSink};
 
+use crate::ext::{ConfigExt, TaskExt};
 use crate::gate::PriorityGate;
 use live::Live;
 use registry::{Registry, WorkerEnv};
@@ -287,7 +287,7 @@ impl Engine {
         tracing::info!(device = %kind, "selected compute device");
 
         let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
-        let idle_ms = Arc::new(AtomicU64::new(live::idle_ms(&config)));
+        let idle_ms = Arc::new(AtomicU64::new(config.idle_ms()));
         let metrics = metrics::Metrics::new();
         let preloaded = Arc::new(tokio::sync::Notify::new());
         let env = WorkerEnv {
@@ -576,7 +576,7 @@ impl Engine {
             let _serialized = serialized;
             let token = uuid::Uuid::new_v4().to_string();
             // Node-local input stays with this node.
-            let pin = lease::pinned_input(&task).then(|| engine.inner.node.as_str());
+            let pin = task.pinned_input().then(|| engine.inner.node.as_str());
             let claimed_at = Instant::now();
             match engine
                 .inner

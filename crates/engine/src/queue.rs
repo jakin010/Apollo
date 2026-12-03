@@ -5,24 +5,17 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
-use apollo_domain::{Input, SystemTimeExt, Task, TaskError, TaskState};
+use apollo_domain::{SystemTimeExt, Task, TaskError, TaskState};
 use apollo_storage::Renewal;
 
 use crate::error::EngineError;
+use crate::ext::TaskExt;
 use crate::lease::{MAX_RESUME_ATTEMPTS, Running, Scope};
 use crate::{Engine, Phase, Reservation};
 
 /// Upload files younger than this are never swept: one may still be arriving
 /// (a `ClassifyStream`), here or at another instance sharing the directory.
 const UPLOAD_SWEEP_AGE: Duration = Duration::from_secs(3600);
-
-/// The upload files `task`'s items read.
-fn upload_paths(task: &Task) -> impl Iterator<Item = PathBuf> + '_ {
-    task.items.iter().filter_map(|item| match &item.input {
-        Input::Bytes { path, .. } => Some(path.clone()),
-        _ => None,
-    })
-}
 
 /// Whether an upload sweep may remove a file: an old plain one. One that
 /// can't be dated stays.
@@ -174,7 +167,7 @@ impl Engine {
                 return;
             }
         };
-        let keep: HashSet<PathBuf> = keep_tasks.iter().flat_map(upload_paths).collect();
+        let keep: HashSet<PathBuf> = keep_tasks.iter().flat_map(TaskExt::upload_paths).collect();
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -204,7 +197,7 @@ impl Engine {
             .uploads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        known.extend(upload_paths(task).filter(|p| self.is_staged_upload(p)));
+        known.extend(task.upload_paths().filter(|p| self.is_staged_upload(p)));
     }
 
     /// Remove the old uploads of this process's tasks ([`Engine::note_uploads`])
@@ -254,7 +247,7 @@ impl Engine {
                 return;
             }
         };
-        let keep: HashSet<PathBuf> = tasks.iter().flat_map(upload_paths).collect();
+        let keep: HashSet<PathBuf> = tasks.iter().flat_map(TaskExt::upload_paths).collect();
         old.retain(|p| !keep.contains(p));
         if !old.is_empty() {
             self.remove_uploads(old.iter().map(std::path::PathBuf::as_path));
@@ -269,7 +262,7 @@ impl Engine {
     /// own back when it ends. Every write is fenced by the claim.
     pub(crate) async fn run_task(&self, task: Task, run: Running, reservations: Vec<Reservation>) {
         let task_id = task.id.clone();
-        let uploads: Vec<PathBuf> = upload_paths(&task).collect();
+        let uploads: Vec<PathBuf> = task.upload_paths().collect();
         self.run_claimed(task, run, reservations).await;
         // A task deleted meanwhile (through any instance) leaves its upload
         // here, on the node its input is local to: the deleting instance

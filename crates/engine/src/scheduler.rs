@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime};
 use apollo_config::{ModelConfig, SamplingKind, StrategyConfig, TriggerConfig};
 use apollo_domain::{
     Aggregation, Classification, DecodedImage, Input, Item, ItemState, MediaKind, Modality,
-    ModelOutput, ModelResult, ModelState, OutputKind, Sample, SystemTimeExt, TaskError, TextOutput,
-    Url,
+    ModelOutput, ModelResult, ModelState, OutputKind, Sample, Scan, SystemTimeExt, TaskError,
+    TextOutput, Url,
 };
 use apollo_inference::{DecodedImageExt as _, ModelConfigExt, PipelineConfigExt};
 use apollo_media::{
@@ -23,8 +23,8 @@ use apollo_media::{
 use apollo_storage::Delivery;
 
 use crate::Engine;
-use crate::aggregate;
 use crate::error::EngineError;
+use crate::ext::{Flagging, InputExt, ItemExt, ModelResultExt, ScanExt};
 use crate::gate::GatePermit;
 use crate::worker::{InputShape, ModelHandle};
 
@@ -206,7 +206,7 @@ impl Engine {
         // Resumed item whose models all finished but never got marked complete
         // (crash between the last result and the item transition): finalize without
         // re-fetching or re-running anything.
-        if !item.models.is_empty() && item.models.iter().all(|m| model_done(&item, m)) {
+        if !item.models.is_empty() && item.models.iter().all(|m| item.model_done(m)) {
             self.complete_item(&task_id, idx).await;
             return;
         }
@@ -220,7 +220,7 @@ impl Engine {
         // Pipelines consult the content cache per step, after the gate decision.
         if self.cache_enabled()
             && item.pipeline.is_none()
-            && let Some(url) = item_url(&item.input)
+            && let Some(url) = item.input.url()
             && self.try_url_cache(&task_id, idx, &item, url).await
         {
             self.complete_item(&task_id, idx).await;
@@ -343,7 +343,8 @@ impl Engine {
         } else {
             // Not for a local file: another host's file at that path, or the
             // same path rewritten, is other bytes.
-            item_url(&item.input)
+            item.input
+                .url()
                 .filter(|u| !apollo_media::LocalMedia::is_local_source(&u.main))
                 .map(|u| blake3_hex(u.main.as_bytes()))
         };
@@ -384,7 +385,7 @@ impl Engine {
             let todo: Vec<String> = item
                 .models
                 .iter()
-                .filter(|label| !model_done(&item, label) && !permanent_failures.contains(*label))
+                .filter(|label| !item.model_done(label) && !permanent_failures.contains(*label))
                 .cloned()
                 .collect();
             let ctx = ModelRun {
@@ -796,7 +797,7 @@ impl Engine {
                 let todo: Vec<String> = step
                     .models()
                     .iter()
-                    .filter(|m| !model_done(&item, m))
+                    .filter(|m| !item.model_done(m))
                     .cloned()
                     .collect();
                 if !todo.is_empty() {
@@ -950,7 +951,7 @@ impl Engine {
         &self, task_id: &str, idx: usize, item: &mut Item, models: impl Iterator<Item = &String>,
     ) -> Result<(), TaskError> {
         for model in models {
-            if !model_done(item, model) {
+            if !item.model_done(model) {
                 let skipped = ModelResult::skipped();
                 self.store_result(task_id, idx, model, &skipped).await?;
                 item.results.insert(model.clone(), skipped);
@@ -1071,7 +1072,7 @@ impl Engine {
         // The content the results came from, when they all came from the same.
         let mut content: Option<Option<String>> = None;
         for label in &item.models {
-            if model_done(item, label) {
+            if item.model_done(label) {
                 continue;
             }
             let Some(rev) = self.item_cache_key(label, Some(&item.input)) else {
@@ -1171,7 +1172,7 @@ impl Engine {
                     .results
                     .get(*label)
                     .is_some_and(|r| r.state == ModelState::Failed);
-                !model_done(item, label) && !failed
+                !item.model_done(label) && !failed
             })
             .cloned()
             .collect();
@@ -1539,12 +1540,12 @@ impl Engine {
             let flagging = model
                 .trigger
                 .as_ref()
-                .map(|TriggerConfig { labels, threshold }| aggregate::Flagging {
+                .map(|TriggerConfig { labels, threshold }| Flagging {
                     labels,
                     threshold: *threshold,
                     rule: None,
                 });
-            let mut scan = aggregate::scan(samples, Aggregation::Max, flagging, info.duration);
+            let mut scan = Scan::assemble(samples, Aggregation::Max, flagging, info.duration);
             scan.samples.retain(|s| s.index < parts);
             return Ok(ModelOutput::Scan(scan));
         }
@@ -1765,7 +1766,7 @@ impl Engine {
                     .scan_early_exits
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Ok(ModelOutput::Scan(aggregate::scan(
+            Ok(ModelOutput::Scan(Scan::assemble(
                 frames,
                 strategy.aggregation,
                 trigger.as_ref().map(Trigger::flagging),
@@ -2142,11 +2143,11 @@ impl Engine {
     // ------------------------- small config lookups -------------------------
 
     /// `label`'s done result for `output`, with what fired (see
-    /// [`crate::fired`]) and the model's config revision, by the config this
+    /// [`ModelResultExt::done_by`]) and the model's config revision, by the config this
     /// item runs with (its handle is pinned to one for the whole task).
     fn done_result(&self, label: &str, output: ModelOutput) -> ModelResult {
         let live = self.live();
-        let mut result = crate::fired::done(live.config.models.get(label), output);
+        let mut result = ModelResult::done_by(live.config.models.get(label), output);
         result.config_revision = live
             .registry
             .config_revision(label)
@@ -2262,28 +2263,12 @@ impl Engine {
     }
 }
 
-/// Whether a model already reached `Done` for this item (used to skip on resume).
-fn model_done(item: &Item, label: &str) -> bool {
-    matches!(
-        item.results.get(label),
-        Some(r) if matches!(r.state, ModelState::Done | ModelState::Skipped)
-    )
-}
-
 /// Backoff before the Nth retry: 1s, 2s, 4s, 8s, … capped at 30s.
 fn retry_backoff(attempt: u32) -> Duration {
     let secs = 1u64
         .checked_shl(attempt.saturating_sub(1))
         .unwrap_or(u64::MAX);
     Duration::from_secs(secs.min(30))
-}
-
-/// The fetchable URL of an input, if any (used as the cache's url key).
-fn item_url(input: &Input) -> Option<&Url> {
-    match input {
-        Input::Image(u) | Input::Video(u) | Input::Audio(u) => Some(u),
-        Input::Text(_) | Input::Bytes { .. } => None,
-    }
 }
 
 /// The seed that places a scan's `random` uniform frames: from its task and
@@ -2383,8 +2368,8 @@ impl Trigger {
         self.reached(frame) && !Confirm::is_confirmation_frame(frame.index)
     }
 
-    fn flagging(&self) -> aggregate::Flagging<'_> {
-        aggregate::Flagging {
+    fn flagging(&self) -> Flagging<'_> {
+        Flagging {
             labels: &self.labels,
             threshold: self.threshold,
             rule: self.rule,

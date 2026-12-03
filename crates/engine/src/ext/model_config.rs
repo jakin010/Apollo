@@ -1,67 +1,66 @@
-//! What a finished result reports beyond its output: the labels the model's
-//! trigger fired on, and whether a `pdq` model could hash the input at all.
-//!
-//! Worked out once, when the model runs (or its output comes from the
-//! result cache), with the config of that run, and stored with the result:
-//! a later change of the trigger leaves results already given as they were.
-//! A cached output is reported with the config of the run that reuses it;
-//! the trigger is part of the cache key (the output fingerprint), so that is
-//! the trigger the output was cached under. Kept out of the output itself, so
-//! the outputs already cached stay valid.
-
 use std::collections::BTreeSet;
 
-use apollo_config::{ModelConfig, TriggerConfig};
-use apollo_domain::{Architecture, Classification, ModelOutput, ModelResult};
+use apollo_config::{HashSource, ModelConfig, TriggerConfig};
+use apollo_domain::{Architecture, Classification, ModelOutput};
 
-/// A done result for `output` of `model` (the config the run used): with
-/// what fired and, for `pdq`, whether the input could be checked. `None`
-/// (the model is no longer configured) reports nothing fired.
-pub(crate) fn done(model: Option<&ModelConfig>, output: ModelOutput) -> ModelResult {
-    let (triggered_labels, low_quality) = match model {
-        Some(model) => report(model, &output),
-        None => (Vec::new(), false),
-    };
-    let mut result = ModelResult::done(output);
-    result.triggered_labels = triggered_labels;
-    result.low_quality = low_quality;
-    result
+pub(crate) trait ModelConfigExt {
+    /// The database list the model matches against, if it has one.
+    fn database_list(&self) -> Option<&str>;
+
+    /// The label ids `output` fired on (sorted, distinct), and whether a `pdq`
+    /// model had no usable hash of the input.
+    ///
+    /// - A `pdq` model fires on every match, with or without a `trigger`: on the
+    ///   categories its predictions name (a video's: those of any sampled
+    ///   frame). Its `trigger` acts on video scans only (stopping, `confirm`,
+    ///   `refine`, segments).
+    /// - Another model's classification fires on its `trigger` labels scoring at
+    ///   or above the threshold; a scan, on the labels of its segments (which
+    ///   honour `confirm`).
+    /// - Text a model read never fires.
+    ///
+    /// Worked out once, when the model runs (or its output comes from the
+    /// result cache), with the config of that run, and stored with the result:
+    /// a later change of the trigger leaves results already given as they were.
+    /// A cached output is reported with the config of the run that reuses it;
+    /// the trigger is part of the cache key (the output fingerprint), so that is
+    /// the trigger the output was cached under. Kept out of the output itself, so
+    /// the outputs already cached stay valid.
+    fn report(&self, output: &ModelOutput) -> (Vec<u32>, bool);
 }
 
-/// The label ids `output` fired on (sorted, distinct), and whether a `pdq`
-/// model had no usable hash of the input.
-///
-/// - A `pdq` model fires on every match, with or without a `trigger`: on the
-///   categories its predictions name (a video's: those of any sampled
-///   frame). Its `trigger` acts on video scans only (stopping, `confirm`,
-///   `refine`, segments).
-/// - Another model's classification fires on its `trigger` labels scoring at
-///   or above the threshold; a scan, on the labels of its segments (which
-///   honour `confirm`).
-/// - Text a model read never fires.
-pub(crate) fn report(model: &ModelConfig, output: &ModelOutput) -> (Vec<u32>, bool) {
-    if model.architecture == Architecture::Pdq {
-        return match output {
-            ModelOutput::Classification(c) => (matched([c]), c.low_quality),
-            ModelOutput::Scan(scan) => {
-                let frames = scan.samples.iter().map(|s| &s.classification);
-                // Frames sampled, none with a usable hash: not one of them
-                // was checked. (A scan without samples says nothing of the
-                // sort.)
-                let low_quality = !scan.samples.is_empty() && frames.clone().all(|c| c.low_quality);
-                (matched(frames), low_quality)
-            }
-            ModelOutput::Text(_) => (Vec::new(), false),
-        };
+impl ModelConfigExt for ModelConfig {
+    fn database_list(&self) -> Option<&str> {
+        (self.hash_source == Some(HashSource::Database))
+            .then_some(self.list.as_deref())
+            .flatten()
     }
-    let labels = match (output, &model.trigger) {
-        (ModelOutput::Classification(c), Some(TriggerConfig { labels, threshold })) => {
-            c.triggered_labels(labels, *threshold)
+
+    fn report(&self, output: &ModelOutput) -> (Vec<u32>, bool) {
+        if self.architecture == Architecture::Pdq {
+            return match output {
+                ModelOutput::Classification(c) => (matched([c]), c.low_quality),
+                ModelOutput::Scan(scan) => {
+                    let frames = scan.samples.iter().map(|s| &s.classification);
+                    // Frames sampled, none with a usable hash: not one of them
+                    // was checked. (A scan without samples says nothing of the
+                    // sort.)
+                    let low_quality =
+                        !scan.samples.is_empty() && frames.clone().all(|c| c.low_quality);
+                    (matched(frames), low_quality)
+                }
+                ModelOutput::Text(_) => (Vec::new(), false),
+            };
         }
-        (ModelOutput::Scan(scan), Some(_)) => scan.segments.iter().map(|s| s.label).collect(),
-        _ => BTreeSet::new(),
-    };
-    (labels.into_iter().collect(), false)
+        let labels = match (output, &self.trigger) {
+            (ModelOutput::Classification(c), Some(TriggerConfig { labels, threshold })) => {
+                c.triggered_labels(labels, *threshold)
+            }
+            (ModelOutput::Scan(scan), Some(_)) => scan.segments.iter().map(|s| s.label).collect(),
+            _ => BTreeSet::new(),
+        };
+        (labels.into_iter().collect(), false)
+    }
 }
 
 /// The categories any of `classifications` matched.
@@ -76,9 +75,10 @@ fn matched<'a>(classifications: impl IntoIterator<Item = &'a Classification>) ->
 
 #[cfg(test)]
 mod tests {
-    use apollo_domain::{Prediction, Sample, Scan, Segment, TextOutput};
+    use apollo_domain::{ModelResult, Prediction, Sample, Scan, Segment, TextOutput};
 
     use super::*;
+    use crate::ext::ModelResultExt as _;
 
     fn model(toml: &str) -> ModelConfig {
         format!("[models.m]\n{toml}")
@@ -127,9 +127,9 @@ mod tests {
             (1, 0.7), // at the threshold
             (3, 0.69),
         ]));
-        assert_eq!(report(&m, &out), (vec![1, 4], false));
+        assert_eq!(m.report(&out), (vec![1, 4], false));
         // Without a trigger nothing fires.
-        assert_eq!(report(&model(VIT), &out), (vec![], false));
+        assert_eq!(model(VIT).report(&out), (vec![], false));
     }
 
     #[test]
@@ -143,12 +143,12 @@ mod tests {
             samples: Vec::new(),
         };
         let out = ModelOutput::Scan(scan.clone());
-        assert_eq!(report(&m, &out), (vec![1, 2], false));
+        assert_eq!(m.report(&out), (vec![1, 2], false));
         let quiet = ModelOutput::Scan(Scan {
             segments: Vec::new(),
             ..scan
         });
-        assert_eq!(report(&m, &quiet), (vec![], false));
+        assert_eq!(m.report(&quiet), (vec![], false));
     }
 
     #[test]
@@ -161,14 +161,14 @@ mod tests {
             )),
         ] {
             let hit = ModelOutput::Classification(classification(&[(1, 0.9)]));
-            assert_eq!(report(&m, &hit), (vec![1], false));
+            assert_eq!(m.report(&hit), (vec![1], false));
             let clean = ModelOutput::Classification(Classification::default());
-            assert_eq!(report(&m, &clean), (vec![], false));
+            assert_eq!(m.report(&clean), (vec![], false));
             let low = ModelOutput::Classification(Classification {
                 low_quality: true,
                 ..Classification::default()
             });
-            assert_eq!(report(&m, &low), (vec![], true));
+            assert_eq!(m.report(&low), (vec![], true));
 
             let frame = |i, c: Classification| Sample::frame(i, f64::from(i), c);
             let low_frame = || Classification {
@@ -184,14 +184,14 @@ mod tests {
                     frame(2, classification(&[(1, 0.95), (2, 0.88)])),
                 ],
             });
-            assert_eq!(report(&m, &video), (vec![1, 2], false));
+            assert_eq!(m.report(&video), (vec![1, 2], false));
             let unreadable = ModelOutput::Scan(Scan {
                 samples: vec![frame(0, low_frame()), frame(1, low_frame())],
                 ..Scan::default()
             });
-            assert_eq!(report(&m, &unreadable), (vec![], true));
+            assert_eq!(m.report(&unreadable), (vec![], true));
             let unsampled = ModelOutput::Scan(Scan::default());
-            assert_eq!(report(&m, &unsampled), (vec![], false));
+            assert_eq!(m.report(&unsampled), (vec![], false));
         }
     }
 
@@ -199,11 +199,11 @@ mod tests {
     fn text_never_fires() {
         let out = ModelOutput::Text(TextOutput::still("anything"));
         let ocr = model("architecture = \"paddleocr_vl\"\nrepo = \"a/b\"\n");
-        assert_eq!(report(&ocr, &out), (vec![], false));
-        let r = done(Some(&ocr), out);
+        assert_eq!(ocr.report(&out), (vec![], false));
+        let r = ModelResult::done_by(Some(&ocr), out);
         assert!(!r.triggered() && !r.low_quality);
         // A model no longer configured reports nothing.
-        let r = done(
+        let r = ModelResult::done_by(
             None,
             ModelOutput::Classification(classification(&[(1, 1.0)])),
         );

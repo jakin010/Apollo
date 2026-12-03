@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use apollo_config::{Config, HashSource, ModelConfig};
+use apollo_config::{Config, ModelConfig};
 use apollo_domain::{
     BlockedHash, BlocklistChange, Classification, ListHeader, ModelOutput, PdqHex, PerceptualHash,
     Task, TaskState,
@@ -54,6 +54,7 @@ use apollo_inference::{PdqHash, PdqHashIndex, PdqListEntry};
 use apollo_storage::{ListVersion, Storage, StorageError};
 
 use crate::error::EngineError;
+use crate::ext::{ConfigExt, ModelConfigExt, PdqHashIndexExt};
 use crate::{Engine, joined};
 
 /// Entries read per page while syncing a list.
@@ -288,30 +289,6 @@ pub struct BlocklistStatus {
     pub sync_failures: u64,
 }
 
-/// The database lists `config`'s enabled models match against, each with
-/// the category ids those models name.
-pub(crate) fn configured_lists(config: &Config) -> BTreeMap<String, BTreeSet<u32>> {
-    let mut lists: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
-    for model in config.models.values().filter(|m| m.enabled) {
-        if let Some(list) = database_list(model) {
-            lists.entry(list.to_string()).or_default().extend(
-                model
-                    .categories
-                    .keys()
-                    .filter_map(|id| id.parse::<u32>().ok()),
-            );
-        }
-    }
-    lists
-}
-
-/// The database list `model` matches against, if it has one.
-pub(crate) fn database_list(model: &ModelConfig) -> Option<&str> {
-    (model.hash_source == Some(HashSource::Database))
-        .then_some(model.list.as_deref())
-        .flatten()
-}
-
 /// The error for a list that isn't in the database.
 fn missing_list(name: &str) -> EngineError {
     EngineError::Blocklist(format!(
@@ -331,40 +308,6 @@ fn another_list(name: &str) -> String {
 /// (storage leaves those out).
 fn parse_hash(hash: &str) -> Option<PdqHash> {
     hash.parse().ok()
-}
-
-/// `index` with `changes` (by hash: the new category, or `None` for a
-/// removal) applied, at `version`. `index`'s entries are in hash order, one
-/// per hash, as every copy's are, and so are the result's.
-fn with_changes(
-    index: &PdqHashIndex, version: u64, changes: BTreeMap<PdqHash, Option<u32>>,
-) -> PdqHashIndex {
-    let old = index.entries();
-    let mut entries = Vec::with_capacity(old.len() + changes.len());
-    let mut changes = changes.into_iter().peekable();
-    let mut i = 0;
-    loop {
-        let next_old = old.get(i);
-        let take_change = match (next_old, changes.peek()) {
-            (None, None) => break,
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (Some(e), Some((h, _))) => *h <= e.hash,
-        };
-        if take_change {
-            let (hash, category) = changes.next().expect("peeked");
-            if next_old.is_some_and(|e| e.hash == hash) {
-                i += 1;
-            }
-            if let Some(category) = category {
-                entries.push(PdqListEntry { hash, category });
-            }
-        } else {
-            entries.push(old[i]);
-            i += 1;
-        }
-    }
-    PdqHashIndex::new(version, index.epoch(), entries)
 }
 
 impl Engine {
@@ -388,7 +331,7 @@ impl Engine {
     pub(crate) fn blocklist_copy(
         &self, model: &ModelConfig, label: &str,
     ) -> Result<Option<RunList>, EngineError> {
-        let Some(list) = database_list(model) else {
+        let Some(list) = model.database_list() else {
             return Ok(None);
         };
         match self.list_handle(list).copy() {
@@ -428,7 +371,7 @@ impl Engine {
     /// against less than the list.
     pub async fn load_blocklists(&self) -> Result<(), EngineError> {
         let storage = self.inner.storage.as_ref();
-        for (name, categories) in configured_lists(&self.config()) {
+        for (name, categories) in self.config().configured_lists() {
             let handle = self.list_handle(&name);
             let _sync = handle.sync.lock().await;
             if self
@@ -476,7 +419,7 @@ impl Engine {
     /// copy as it is and counts, and is logged once until a pass succeeds.
     /// Copies of lists no model matches against any more are dropped.
     pub(crate) async fn sync_blocklists(&self) {
-        let lists = configured_lists(&self.config());
+        let lists = self.config().configured_lists();
         self.inner
             .blocklists
             .0
@@ -600,7 +543,7 @@ impl Engine {
             }
         }
         self.note_unknown(name, unknown);
-        handle.publish(with_changes(&copy, top, changes));
+        handle.publish(copy.with_changes(top, changes));
         Ok(())
     }
 
@@ -669,7 +612,9 @@ impl Engine {
     /// The handle of `list` for a client's call: one this instance's models
     /// match against, with the category ids they name.
     fn served_list(&self, list: &str) -> Result<(Arc<ListHandle>, BTreeSet<u32>), EngineError> {
-        let categories = configured_lists(&self.config())
+        let categories = self
+            .config()
+            .configured_lists()
             .remove(list)
             .ok_or_else(|| EngineError::UnknownList(list.to_string()))?;
         Ok((self.list_handle(list), categories))
@@ -923,7 +868,7 @@ impl Engine {
                 .chain(removes.iter().map(|r| parse_hash(r).map(|h| (h, None))))
                 .collect();
             if let Some(changes) = changes {
-                handle.publish(with_changes(&copy, written.version, changes));
+                handle.publish(copy.with_changes(written.version, changes));
                 return Ok(false);
             }
         }
@@ -1033,7 +978,8 @@ impl Engine {
     /// The configured lists' state, each with its database version from
     /// `stored` (read by status).
     pub(crate) fn blocklist_status(&self, stored: &BTreeMap<String, u64>) -> Vec<BlocklistStatus> {
-        configured_lists(&self.config())
+        self.config()
+            .configured_lists()
             .into_keys()
             .map(|name| {
                 let copy = self.list_handle(&name).copy();
@@ -1072,7 +1018,9 @@ impl Engine {
     /// Sync `list` from `storage` now, as a poll would (counted and logged
     /// like one).
     pub(crate) async fn sync_blocklist_from(&self, storage: &dyn Storage, list: &str) {
-        let categories = configured_lists(&self.config())
+        let categories = self
+            .config()
+            .configured_lists()
             .remove(list)
             .expect("a configured list");
         let handle = self.list_handle(list);
@@ -1089,7 +1037,7 @@ pub(crate) async fn stored_versions(
     storage: &dyn Storage, config: &Config,
 ) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
-    for name in configured_lists(config).into_keys() {
+    for name in config.configured_lists().into_keys() {
         match storage.blocklist_header(&name).await {
             Ok(Some(header)) => {
                 out.insert(name, header.version);
@@ -1120,46 +1068,6 @@ impl ListMetrics {
 mod tests {
     use super::*;
 
-    fn h(n: u64) -> PdqHash {
-        PdqHash([n, 0, 0, 0])
-    }
-
-    fn entries(index: &PdqHashIndex) -> Vec<(u64, u32)> {
-        index
-            .entries()
-            .iter()
-            .map(|e| (e.hash.0[0], e.category))
-            .collect()
-    }
-
-    #[test]
-    fn changes_merge_into_a_copy_in_hash_order() {
-        let copy = PdqHashIndex::new(
-            3,
-            "e",
-            [1, 3, 5]
-                .map(|n| PdqListEntry {
-                    hash: h(n),
-                    category: 1,
-                })
-                .to_vec(),
-        );
-        let changes = BTreeMap::from([
-            (h(0), Some(2)),
-            (h(3), None),
-            (h(4), Some(2)),
-            (h(5), Some(7)),
-            (h(6), None),
-            (h(9), Some(2)),
-        ]);
-        let next = with_changes(&copy, 5, changes);
-        assert_eq!((next.version(), next.epoch()), (5, "e"));
-        assert_eq!(entries(&next), [(0, 2), (1, 1), (4, 2), (5, 7), (9, 2)]);
-        // Nothing to change.
-        let same = with_changes(&copy, 4, BTreeMap::new());
-        assert_eq!(entries(&same), entries(&copy));
-    }
-
     #[test]
     fn a_copy_is_only_replaced_by_a_newer_one() {
         let handle = ListHandle::new("l");
@@ -1169,31 +1077,5 @@ mod tests {
         assert!(!handle.publish(PdqHashIndex::new(1, "e", Vec::new())));
         assert!(handle.publish(PdqHashIndex::new(3, "e", Vec::new())));
         assert_eq!(handle.copy().unwrap().version(), 3);
-    }
-
-    #[test]
-    fn only_enabled_database_models_name_lists() {
-        let config = r#"
-            [models.a]
-            architecture = "pdq"
-            hash_source = "database"
-            list = "known"
-            categories = { 1 = "x", 2 = "y" }
-            [models.b]
-            architecture = "pdq"
-            hash_source = "database"
-            list = "other"
-            categories = { 3 = "z" }
-            enabled = false
-            [models.c]
-            architecture = "vit"
-            repo = "r"
-            "#
-        .parse::<Config>()
-        .unwrap();
-        assert_eq!(
-            configured_lists(&config),
-            BTreeMap::from([("known".to_string(), BTreeSet::from([1, 2]))])
-        );
     }
 }

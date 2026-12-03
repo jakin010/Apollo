@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use apollo_config::Config;
 use apollo_media::FetchLimits;
 
+use crate::ext::ConfigExt;
 use crate::registry::{Registry, RegistryChanges, WorkerEnv};
 use crate::{Engine, EngineError, WebhookSink};
 
@@ -78,11 +79,6 @@ fn timeout(secs: u32) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs.into()))
 }
 
-/// `[app].idle_timeout` in milliseconds.
-pub(crate) fn idle_ms(config: &Config) -> u64 {
-    u64::from(config.app.idle_timeout) * 1000
-}
-
 /// What a reload did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReloadReport {
@@ -112,11 +108,11 @@ impl Engine {
         }
         let _serialized = self.inner.reloading.lock().await;
         let current = Arc::clone(&self.inner.live.read().expect("live lock poisoned"));
-        let (config, restart_required) = keep_restart_only(&current.config, config);
+        let (config, restart_required) = config.keep_restart_only(&current.config);
 
         self.inner
             .idle_ms
-            .store(idle_ms(&config), Ordering::Relaxed);
+            .store(config.idle_ms(), Ordering::Relaxed);
         let env = WorkerEnv {
             kind: self.inner.device,
             cache_dir: self.inner.cache_dir.as_ref(),
@@ -158,142 +154,5 @@ impl Engine {
     pub fn config_generation(&self) -> (u64, SystemTime) {
         let live = self.live();
         (live.generation, live.loaded_at)
-    }
-}
-
-/// `new` with every restart-only setting set back to its value in `running`,
-/// and the names of those that differed.
-fn keep_restart_only(running: &Config, mut new: Config) -> (Config, Vec<String>) {
-    let mut changed = Vec::new();
-    macro_rules! keep {
-        ($($field:ident).+, $name:expr) => {
-            if new.$($field).+ != running.$($field).+ {
-                changed.push($name.to_string());
-                new.$($field).+ = running.$($field).+.clone();
-            }
-        };
-    }
-    keep!(app.endpoint, "app.endpoint");
-    keep!(app.port, "app.port");
-    keep!(app.device, "app.device");
-    keep!(app.cache_dir, "app.cache_dir");
-    keep!(app.max_concurrent, "app.max_concurrent");
-    keep!(app.node_id, "app.node_id");
-    keep!(app.config_file, "app.config_file");
-    keep!(app.max_connection_age_secs, "app.max_connection_age_secs");
-    keep!(
-        app.max_connection_age_grace_secs,
-        "app.max_connection_age_grace_secs"
-    );
-    keep!(tls, "tls");
-    keep!(auth, "auth");
-    keep!(database.backend, "database.backend");
-    keep!(database.lease_secs, "database.lease_secs");
-    keep!(database.sqlite, "database.sqlite");
-    keep!(database.surrealdb, "database.surrealdb");
-    keep!(database.postgres, "database.postgres");
-    keep!(metrics.enabled, "metrics.enabled");
-    keep!(metrics.endpoint, "metrics.endpoint");
-    keep!(metrics.port, "metrics.port");
-    keep!(health.enabled, "health.enabled");
-    keep!(health.endpoint, "health.endpoint");
-    keep!(health.port, "health.port");
-    keep!(health.allow, "health.allow");
-    keep!(health.agent_port, "health.agent_port");
-    (new, changed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restart_only_settings_keep_their_running_values() {
-        let running: Config = "[app]\nport = 8080\n".parse::<Config>().unwrap();
-        let mut new = running.clone();
-        new.app.port = 9090;
-        new.app.max_retries = running.app.max_retries + 1;
-        new.app.max_concurrent = 99;
-        let (applied, changed) = keep_restart_only(&running, new);
-        assert_eq!(changed, ["app.port", "app.max_concurrent"]);
-        assert_eq!(applied.app.port, 8080);
-        assert_eq!(applied.app.max_concurrent, running.app.max_concurrent);
-        // Live settings are applied.
-        assert_eq!(applied.app.max_retries, running.app.max_retries + 1);
-    }
-
-    #[test]
-    fn the_connection_age_waits_for_a_restart() {
-        let running: Config = "".parse::<Config>().unwrap();
-        let mut new = running.clone();
-        new.app.max_connection_age_secs = 600;
-        new.app.max_connection_age_grace_secs = 900;
-        let (applied, changed) = keep_restart_only(&running, new);
-        assert_eq!(
-            changed,
-            [
-                "app.max_connection_age_secs",
-                "app.max_connection_age_grace_secs"
-            ]
-        );
-        assert_eq!(
-            (
-                applied.app.max_connection_age_secs,
-                applied.app.max_connection_age_grace_secs
-            ),
-            (0, 300)
-        );
-    }
-
-    #[test]
-    fn metrics_allow_applies_on_reload_and_the_listener_settings_wait() {
-        let running: Config = "[metrics]\nenabled = true\n".parse::<Config>().unwrap();
-        let mut new = running.clone();
-        new.metrics.allow = Some(vec!["10.0.0.0/8".into()]);
-        new.metrics.port = 9500;
-        new.metrics.enabled = false;
-        let (applied, changed) = keep_restart_only(&running, new);
-        assert_eq!(changed, ["metrics.enabled", "metrics.port"]);
-        assert_eq!(applied.metrics.allow, Some(vec!["10.0.0.0/8".to_string()]));
-        assert_eq!(applied.metrics.port, running.metrics.port);
-        assert!(applied.metrics.enabled);
-    }
-
-    #[test]
-    fn the_health_listener_waits_for_a_restart_and_the_drain_and_load_settings_apply() {
-        let running: Config = "[health]\nenabled = true\n".parse::<Config>().unwrap();
-        let mut new = running.clone();
-        new.health.enabled = false;
-        new.health.endpoint = Some("10.0.0.5".into());
-        new.health.port = 9500;
-        new.health.allow = Some(vec!["10.0.0.0/8".into()]);
-        new.health.agent_port = 9466;
-        new.health.degraded_at = 0.8;
-        new.app.drain_delay_secs = 5;
-        new.app.drain_timeout_secs = 0;
-        let (applied, changed) = keep_restart_only(&running, new);
-        assert_eq!(
-            changed,
-            [
-                "health.enabled", "health.endpoint", "health.port", "health.allow",
-                "health.agent_port"
-            ]
-        );
-        assert_eq!(
-            (
-                &applied.health.endpoint,
-                applied.health.port,
-                &applied.health.allow,
-                applied.health.agent_port
-            ),
-            (&running.health.endpoint, running.health.port, &None, 0)
-        );
-        assert!(applied.health.enabled);
-        // These apply.
-        assert_eq!(applied.health.degraded_at, 0.8);
-        assert_eq!(
-            (applied.app.drain_delay_secs, applied.app.drain_timeout_secs),
-            (5, 0)
-        );
     }
 }

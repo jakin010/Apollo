@@ -9,8 +9,8 @@ use apollo_config::{Config, ModelConfig};
 use apollo_domain::{Input, Modality, ModelInput};
 use apollo_inference::{LoadedModel, ModelConfigExt};
 
-use crate::blocklist;
 use crate::error::EngineError;
+use crate::ext::{ConfigExt, ModelConfigExt as _};
 use crate::metrics::Metrics;
 use crate::worker::{Loader, ModelHandle, WorkerSpec, spawn_worker};
 
@@ -117,7 +117,7 @@ impl Registry {
             if old.is_none_or(|w| w.fingerprint != fingerprint) {
                 tracing::info!(
                     model = %label,
-                    fingerprint = fingerprint.as_deref().unwrap_or(if blocklist::database_list(model).is_some() {
+                    fingerprint = fingerprint.as_deref().unwrap_or(if model.database_list().is_some() {
                         "none (its list is in the database, which changes under it)"
                     } else {
                         "none (its files can't be read)"
@@ -199,7 +199,7 @@ impl Registry {
         }
         let modality = input.modality();
         for label in models {
-            let model = enabled_model(config, label)?;
+            let model = config.enabled_model(label)?;
             // Image models take images, and video as a per-frame scan (with a
             // configured video_strategy); text models take text.
             let takes = model.architecture.input();
@@ -246,23 +246,10 @@ impl Registry {
         &self, config: &Config, models: &[String],
     ) -> Result<(), EngineError> {
         for label in models {
-            enabled_model(config, label)?;
+            config.enabled_model(label)?;
         }
         Ok(())
     }
-}
-
-/// The config of model `label`, when it is defined and enabled.
-fn enabled_model<'a>(config: &'a Config, label: &str) -> Result<&'a ModelConfig, EngineError> {
-    let Some(model) = config.models.get(label) else {
-        return Err(EngineError::UnknownModel(label.to_string()));
-    };
-    if !model.enabled {
-        return Err(EngineError::Incompatible(format!(
-            "model '{label}' is disabled"
-        )));
-    }
-    Ok(model)
 }
 
 fn spawn(

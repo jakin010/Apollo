@@ -957,19 +957,3 @@ impl Engine {
         }
     }
 }
-
-/// Whether `task` reads something only the node that accepted it can see:
-/// an upload, or a local file.
-pub(crate) fn pinned_input(task: &Task) -> bool {
-    task.items.iter().any(|item| match &item.input {
-        Input::Bytes { .. } => true,
-        Input::Image(url) | Input::Video(url) | Input::Audio(url) => {
-            apollo_media::LocalMedia::is_local_source(&url.main)
-                || url
-                    .fallback
-                    .as_deref()
-                    .is_some_and(apollo_media::LocalMedia::is_local_source)
-        }
-        Input::Text(_) => false,
-    })
-}

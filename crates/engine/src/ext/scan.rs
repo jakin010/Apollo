@@ -1,5 +1,3 @@
-//! Result assembly.
-
 use std::collections::BTreeMap;
 
 use apollo_domain::{
@@ -16,55 +14,64 @@ pub(crate) struct Flagging<'a> {
     pub rule: Option<Confirm>,
 }
 
-/// Assemble a [`Scan`] from classified samples: order them by time, roll them
-/// up via the strategy aggregation (delegates to [`Classification::aggregate`]),
-/// and, with `flagging`, find the [`Segment`]s where a trigger label reached its
-/// threshold. `duration` is the media's length, the last segment's outer bound.
-/// The samples' perceptual hashes (`pdq` with `emit_hashes`) go to the
-/// aggregated result, near-repeats left out ([`distinct_hashes`]), and so do
-/// the list entries they matched (`pdq`), each once ([`scan_matches`]).
-///
-/// With a confirmation rule, an unconfirmed sample's trigger-label scores count
-/// as its surroundings in the roll-up and the segments
-/// ([`Confirm::confirmed_scores`]), so a lone spike cannot flag the
-/// video; the per-sample results stay as classified.
-pub(crate) fn scan(
-    mut samples: Vec<Sample>, aggregation: Aggregation, flagging: Option<Flagging<'_>>,
-    duration: f64,
-) -> Scan {
-    samples.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.index.cmp(&b.index)));
-    let mut effective: Vec<Classification> =
-        samples.iter().map(|s| s.classification.clone()).collect();
-    let mut segments = Vec::new();
-    if let Some(f) = flagging {
-        if let Some(rule) = f.rule {
-            let scored: Vec<(f64, f32)> = samples
-                .iter()
-                .map(|s| {
-                    let score = s.classification.trigger_score(f.labels);
-                    (s.start, score)
-                })
-                .collect();
-            let confirmed = rule.confirmed_scores(&scored, f.threshold);
-            for ((class, (_, raw)), cap) in effective.iter_mut().zip(&scored).zip(confirmed) {
-                if cap < *raw {
-                    for p in &mut class.predictions {
-                        if f.labels.contains(&p.label) {
-                            p.score = p.score.min(cap);
+pub(crate) trait ScanExt {
+    /// Assemble a [`Scan`] from classified samples: order them by time, roll them
+    /// up via the strategy aggregation (delegates to [`Classification::aggregate`]),
+    /// and, with `flagging`, find the [`Segment`]s where a trigger label reached its
+    /// threshold. `duration` is the media's length, the last segment's outer bound.
+    /// The samples' perceptual hashes (`pdq` with `emit_hashes`) go to the
+    /// aggregated result, near-repeats left out ([`distinct_hashes`]), and so do
+    /// the list entries they matched (`pdq`), each once ([`scan_matches`]).
+    ///
+    /// With a confirmation rule, an unconfirmed sample's trigger-label scores count
+    /// as its surroundings in the roll-up and the segments
+    /// ([`Confirm::confirmed_scores`]), so a lone spike cannot flag the
+    /// video; the per-sample results stay as classified.
+    fn assemble(
+        samples: Vec<Sample>, aggregation: Aggregation, flagging: Option<Flagging<'_>>,
+        duration: f64,
+    ) -> Self;
+}
+
+impl ScanExt for Scan {
+    fn assemble(
+        mut samples: Vec<Sample>, aggregation: Aggregation, flagging: Option<Flagging<'_>>,
+        duration: f64,
+    ) -> Self {
+        samples.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.index.cmp(&b.index)));
+        let mut effective: Vec<Classification> =
+            samples.iter().map(|s| s.classification.clone()).collect();
+        let mut segments = Vec::new();
+        if let Some(f) = flagging {
+            if let Some(rule) = f.rule {
+                let scored: Vec<(f64, f32)> = samples
+                    .iter()
+                    .map(|s| {
+                        let score = s.classification.trigger_score(f.labels);
+                        (s.start, score)
+                    })
+                    .collect();
+                let confirmed = rule.confirmed_scores(&scored, f.threshold);
+                for ((class, (_, raw)), cap) in effective.iter_mut().zip(&scored).zip(confirmed) {
+                    if cap < *raw {
+                        for p in &mut class.predictions {
+                            if f.labels.contains(&p.label) {
+                                p.score = p.score.min(cap);
+                            }
                         }
                     }
                 }
             }
+            segments = find_segments(&samples, &effective, f.labels, f.threshold, duration);
         }
-        segments = find_segments(&samples, &effective, f.labels, f.threshold, duration);
-    }
-    let mut aggregated = Classification::aggregate(&effective, aggregation);
-    aggregated.hashes = distinct_hashes(&samples);
-    aggregated.matches = scan_matches(&samples);
-    Scan {
-        aggregated,
-        segments,
-        samples,
+        let mut aggregated = Classification::aggregate(&effective, aggregation);
+        aggregated.hashes = distinct_hashes(&samples);
+        aggregated.matches = scan_matches(&samples);
+        Self {
+            aggregated,
+            segments,
+            samples,
+        }
     }
 }
 
@@ -224,10 +231,10 @@ mod tests {
             sample(2, 4.75, 0.3),
             sample(3, 5.25, 0.02),
         ];
-        let plain = scan(samples.clone(), Aggregation::Max, None, 10.0);
+        let plain = Scan::assemble(samples.clone(), Aggregation::Max, None, 10.0);
         assert!((nsfw(&plain) - 0.9).abs() < 1e-6);
 
-        let confirmed = scan(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
+        let confirmed = Scan::assemble(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
         // The spike counts as its surroundings (0.3), so the video is not flagged.
         assert!((nsfw(&confirmed) - 0.3).abs() < 1e-6);
         assert!(confirmed.segments.is_empty());
@@ -239,7 +246,7 @@ mod tests {
     #[test]
     fn a_supported_trigger_still_flags_the_video() {
         let samples = vec![sample(0, 5.0, 0.95), sample(1, 5.2, 0.9)];
-        let scan = scan(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
+        let scan = Scan::assemble(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
         assert!((nsfw(&scan) - 0.95).abs() < 1e-6);
         assert_eq!(scan.segments.len(), 1);
     }
@@ -252,7 +259,7 @@ mod tests {
             sample(1, 4.0, 0.1),
             sample(2, 2.0, 0.1),
         ];
-        let scan = scan(samples, Aggregation::Max, None, 5.0);
+        let scan = Scan::assemble(samples, Aggregation::Max, None, 5.0);
         let order: Vec<u32> = scan.samples.iter().map(|s| s.index).collect();
         assert_eq!(order, [0, 2, 1]);
     }
@@ -269,7 +276,7 @@ mod tests {
             // segment, since it is flagged too.
             sample(5, 15.0, 0.86),
         ];
-        let scan = scan(samples, Aggregation::Max, flagging(None), 45.0);
+        let scan = Scan::assemble(samples, Aggregation::Max, flagging(None), 45.0);
         assert_eq!(scan.segments.len(), 2);
 
         let first = &scan.segments[0];
@@ -293,7 +300,7 @@ mod tests {
             sample(1, 2.0, 0.5),
             sample(2, 3.0, 0.9),
         ];
-        let scan = scan(samples, Aggregation::Max, flagging(None), 4.0);
+        let scan = Scan::assemble(samples, Aggregation::Max, flagging(None), 4.0);
         let spans: Vec<_> = scan
             .segments
             .iter()
@@ -306,7 +313,7 @@ mod tests {
     fn no_trigger_means_no_segments() {
         let samples = vec![sample(0, 1.0, 0.99)];
         assert!(
-            scan(samples, Aggregation::Max, None, 2.0)
+            Scan::assemble(samples, Aggregation::Max, None, 2.0)
                 .segments
                 .is_empty()
         );
@@ -338,7 +345,7 @@ mod tests {
             hashed(3, 4.0, !A, Some(0)),
             hashed(4, 5.0, A, Some(0)),
         ];
-        let out = scan(samples, Aggregation::Max, None, 6.0);
+        let out = Scan::assemble(samples, Aggregation::Max, None, 6.0);
         let kept: Vec<(f64, String)> = out
             .aggregated
             .hashes
@@ -368,11 +375,11 @@ mod tests {
             hashed(1, 1.0, A, None),
             hashed(2, 2.0, A, Some(3)),
         ];
-        let out = scan(blank, Aggregation::Max, None, 3.0);
+        let out = Scan::assemble(blank, Aggregation::Max, None, 3.0);
         let kept: Vec<f64> = out.aggregated.hashes.iter().map(|h| h.at).collect();
         assert_eq!(kept, [0.0]);
         // Without hashes, none.
-        let plain = scan(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
+        let plain = Scan::assemble(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
         assert!(plain.aggregated.hashes.is_empty());
     }
 
@@ -402,7 +409,7 @@ mod tests {
             frame(2, 3.0, vec![m('a', 1, 2), m('b', 1, 1)]),
             frame(4, 4.0, Vec::new()),
         ];
-        let out = scan(samples, Aggregation::Max, None, 5.0);
+        let out = Scan::assemble(samples, Aggregation::Max, None, 5.0);
         let got: Vec<(char, u32, u32, f64)> = out
             .aggregated
             .matches
@@ -418,7 +425,7 @@ mod tests {
             [m('a', 1, 4), m('c', 2, 0)]
         );
         // Without matches, none.
-        let plain = scan(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
+        let plain = Scan::assemble(vec![sample(0, 1.0, 0.5)], Aggregation::Max, None, 2.0);
         assert!(plain.aggregated.matches.is_empty());
     }
 
@@ -434,7 +441,7 @@ mod tests {
         let mut lone = sample(1, 5.0, 0.9);
         lone.classification.matches = vec![entry.clone()];
         let samples = vec![sample(0, 4.75, 0.3), lone, sample(2, 5.25, 0.02)];
-        let out = scan(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
+        let out = Scan::assemble(samples, Aggregation::Max, flagging(CONFIRM), 10.0);
         // The video's score is capped by the unconfirmed frame's surroundings,
         // but the entry the frame matched is still listed, from the raw frame.
         assert!((nsfw(&out) - 0.3).abs() < 1e-6);

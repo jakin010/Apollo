@@ -1,0 +1,216 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use apollo_config::{Config, ModelConfig};
+
+use super::ModelConfigExt;
+use crate::EngineError;
+
+pub(crate) trait ConfigExt: Sized {
+    /// The database lists the config's enabled models match against, each with
+    /// the category ids those models name.
+    fn configured_lists(&self) -> BTreeMap<String, BTreeSet<u32>>;
+
+    /// The config of model `label`, when it is defined and enabled.
+    fn enabled_model(&self, label: &str) -> Result<&ModelConfig, EngineError>;
+
+    /// `[app].idle_timeout` in milliseconds.
+    fn idle_ms(&self) -> u64;
+
+    /// `self` with every restart-only setting set back to its value in `running`,
+    /// and the names of those that differed.
+    fn keep_restart_only(self, running: &Self) -> (Self, Vec<String>);
+}
+
+impl ConfigExt for Config {
+    fn configured_lists(&self) -> BTreeMap<String, BTreeSet<u32>> {
+        let mut lists: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        for model in self.models.values().filter(|m| m.enabled) {
+            if let Some(list) = model.database_list() {
+                lists.entry(list.to_string()).or_default().extend(
+                    model
+                        .categories
+                        .keys()
+                        .filter_map(|id| id.parse::<u32>().ok()),
+                );
+            }
+        }
+        lists
+    }
+
+    fn enabled_model(&self, label: &str) -> Result<&ModelConfig, EngineError> {
+        let Some(model) = self.models.get(label) else {
+            return Err(EngineError::UnknownModel(label.to_string()));
+        };
+        if !model.enabled {
+            return Err(EngineError::Incompatible(format!(
+                "model '{label}' is disabled"
+            )));
+        }
+        Ok(model)
+    }
+
+    fn idle_ms(&self) -> u64 {
+        u64::from(self.app.idle_timeout) * 1000
+    }
+
+    fn keep_restart_only(mut self, running: &Self) -> (Self, Vec<String>) {
+        let mut changed = Vec::new();
+        macro_rules! keep {
+            ($($field:ident).+, $name:expr) => {
+                if self.$($field).+ != running.$($field).+ {
+                    changed.push($name.to_string());
+                    self.$($field).+ = running.$($field).+.clone();
+                }
+            };
+        }
+        keep!(app.endpoint, "app.endpoint");
+        keep!(app.port, "app.port");
+        keep!(app.device, "app.device");
+        keep!(app.cache_dir, "app.cache_dir");
+        keep!(app.max_concurrent, "app.max_concurrent");
+        keep!(app.node_id, "app.node_id");
+        keep!(app.config_file, "app.config_file");
+        keep!(app.max_connection_age_secs, "app.max_connection_age_secs");
+        keep!(
+            app.max_connection_age_grace_secs,
+            "app.max_connection_age_grace_secs"
+        );
+        keep!(tls, "tls");
+        keep!(auth, "auth");
+        keep!(database.backend, "database.backend");
+        keep!(database.lease_secs, "database.lease_secs");
+        keep!(database.sqlite, "database.sqlite");
+        keep!(database.surrealdb, "database.surrealdb");
+        keep!(database.postgres, "database.postgres");
+        keep!(metrics.enabled, "metrics.enabled");
+        keep!(metrics.endpoint, "metrics.endpoint");
+        keep!(metrics.port, "metrics.port");
+        keep!(health.enabled, "health.enabled");
+        keep!(health.endpoint, "health.endpoint");
+        keep!(health.port, "health.port");
+        keep!(health.allow, "health.allow");
+        keep!(health.agent_port, "health.agent_port");
+        (self, changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_only_settings_keep_their_running_values() {
+        let running: Config = "[app]\nport = 8080\n".parse::<Config>().unwrap();
+        let mut new = running.clone();
+        new.app.port = 9090;
+        new.app.max_retries = running.app.max_retries + 1;
+        new.app.max_concurrent = 99;
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(changed, ["app.port", "app.max_concurrent"]);
+        assert_eq!(applied.app.port, 8080);
+        assert_eq!(applied.app.max_concurrent, running.app.max_concurrent);
+        // Live settings are applied.
+        assert_eq!(applied.app.max_retries, running.app.max_retries + 1);
+    }
+
+    #[test]
+    fn the_connection_age_waits_for_a_restart() {
+        let running: Config = "".parse::<Config>().unwrap();
+        let mut new = running.clone();
+        new.app.max_connection_age_secs = 600;
+        new.app.max_connection_age_grace_secs = 900;
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(
+            changed,
+            [
+                "app.max_connection_age_secs",
+                "app.max_connection_age_grace_secs"
+            ]
+        );
+        assert_eq!(
+            (
+                applied.app.max_connection_age_secs,
+                applied.app.max_connection_age_grace_secs
+            ),
+            (0, 300)
+        );
+    }
+
+    #[test]
+    fn metrics_allow_applies_on_reload_and_the_listener_settings_wait() {
+        let running: Config = "[metrics]\nenabled = true\n".parse::<Config>().unwrap();
+        let mut new = running.clone();
+        new.metrics.allow = Some(vec!["10.0.0.0/8".into()]);
+        new.metrics.port = 9500;
+        new.metrics.enabled = false;
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(changed, ["metrics.enabled", "metrics.port"]);
+        assert_eq!(applied.metrics.allow, Some(vec!["10.0.0.0/8".to_string()]));
+        assert_eq!(applied.metrics.port, running.metrics.port);
+        assert!(applied.metrics.enabled);
+    }
+
+    #[test]
+    fn the_health_listener_waits_for_a_restart_and_the_drain_and_load_settings_apply() {
+        let running: Config = "[health]\nenabled = true\n".parse::<Config>().unwrap();
+        let mut new = running.clone();
+        new.health.enabled = false;
+        new.health.endpoint = Some("10.0.0.5".into());
+        new.health.port = 9500;
+        new.health.allow = Some(vec!["10.0.0.0/8".into()]);
+        new.health.agent_port = 9466;
+        new.health.degraded_at = 0.8;
+        new.app.drain_delay_secs = 5;
+        new.app.drain_timeout_secs = 0;
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(
+            changed,
+            [
+                "health.enabled", "health.endpoint", "health.port", "health.allow",
+                "health.agent_port"
+            ]
+        );
+        assert_eq!(
+            (
+                &applied.health.endpoint,
+                applied.health.port,
+                &applied.health.allow,
+                applied.health.agent_port
+            ),
+            (&running.health.endpoint, running.health.port, &None, 0)
+        );
+        assert!(applied.health.enabled);
+        // These apply.
+        assert_eq!(applied.health.degraded_at, 0.8);
+        assert_eq!(
+            (applied.app.drain_delay_secs, applied.app.drain_timeout_secs),
+            (5, 0)
+        );
+    }
+
+    #[test]
+    fn only_enabled_database_models_name_lists() {
+        let config = r#"
+            [models.a]
+            architecture = "pdq"
+            hash_source = "database"
+            list = "known"
+            categories = { 1 = "x", 2 = "y" }
+            [models.b]
+            architecture = "pdq"
+            hash_source = "database"
+            list = "other"
+            categories = { 3 = "z" }
+            enabled = false
+            [models.c]
+            architecture = "vit"
+            repo = "r"
+            "#
+        .parse::<Config>()
+        .unwrap();
+        assert_eq!(
+            config.configured_lists(),
+            BTreeMap::from([("known".to_string(), BTreeSet::from([1, 2]))])
+        );
+    }
+}
