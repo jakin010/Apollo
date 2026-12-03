@@ -62,4 +62,4 @@ pub use load::{DEGRADED, LoadSnapshot};
 pub use watch::TaskWatch;
 pub use webhook_sink::{WebhookError, WebhookSink};
 
-pub(crate) use engine::{Inner, LoadHook, Reservation, joined};
+pub(crate) use engine::{Inner, LoadHook, Reservation};

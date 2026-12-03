@@ -235,7 +235,7 @@ impl Engine {
             },
             Some(_) => {}
             None => {
-                if let Err(e) = done.iter().try_for_each(|c| c.refuse_unmatched(scan.label)) {
+                if let Err(e) = done.refuse_unmatched(scan.label) {
                     return (Vec::new(), Some(e));
                 }
             }

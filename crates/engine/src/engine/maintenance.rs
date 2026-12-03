@@ -67,7 +67,7 @@ impl Engine {
 /// The unix time `age_secs` before `now`. An age too long for an `i64`
 /// (`u64::MAX` meaning "forever") lands far in the past instead of wrapping
 /// into the future.
-pub(crate) fn cutoff_before(now: i64, age_secs: u64) -> i64 {
+pub(super) fn cutoff_before(now: i64, age_secs: u64) -> i64 {
     now.saturating_sub(i64::try_from(age_secs).unwrap_or(i64::MAX))
 }
 

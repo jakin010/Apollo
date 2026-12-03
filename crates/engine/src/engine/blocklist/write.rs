@@ -6,10 +6,11 @@ use apollo_domain::{BlockedHash, ListHeader, Task, TaskState};
 use apollo_inference::PdqHash;
 use apollo_storage::ListVersion;
 
+use crate::Engine;
 use crate::blocklist::{ListHandle, TaskHashes};
+use crate::engine::joined;
 use crate::error::EngineError;
 use crate::ext::PdqHashIndexExt;
-use crate::{Engine, joined};
 
 /// Most hashes one blocklist write from a client adds or removes by hash
 /// (`AddHashes`, `RemoveHashes`, `AddTaskHashes`).

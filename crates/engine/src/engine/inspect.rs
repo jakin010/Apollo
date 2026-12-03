@@ -1,6 +1,6 @@
 //! What the tests read from an [`Engine`], and how they run work on one.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -130,51 +130,5 @@ impl Engine {
             .map(|item| self.reserve_resumed(&item.models))
             .collect();
         self.run_task(task, run, reservations).await;
-    }
-}
-
-impl Run {
-    /// The model `hash` alone.
-    pub(crate) fn hash_only() -> Self {
-        Self::Models(vec!["hash".into()])
-    }
-}
-
-impl Submission {
-    /// A submission that fails its fetch at once (local files are refused), so
-    /// its task finishes without a model or the network.
-    pub(crate) fn local_file() -> Self {
-        Self {
-            input: Input::Image(apollo_domain::Url {
-                main: "file:///nonexistent/apollo-test.png".into(),
-                fallback: None,
-            }),
-            run: Run::Models(vec!["nsfw".into()]),
-            metadata: Default::default(),
-            request_id: None,
-            content_hash: None,
-        }
-    }
-
-    /// An image download from `url`, run through `nsfw`.
-    pub(crate) fn image_at(url: &str) -> Self {
-        Self {
-            input: Input::Image(apollo_domain::Url {
-                main: url.into(),
-                fallback: None,
-            }),
-            ..Self::local_file()
-        }
-    }
-
-    /// The staged upload at `path`, as an image.
-    pub(crate) fn uploaded(path: &Path) -> Self {
-        Self {
-            input: Input::Bytes {
-                path: path.to_path_buf(),
-                kind: MediaKind::Image,
-            },
-            ..Self::local_file()
-        }
     }
 }

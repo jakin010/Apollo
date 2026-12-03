@@ -318,7 +318,7 @@ impl Engine {
 }
 
 /// The result of work spawned as a task of its own.
-pub(crate) async fn joined<T>(
+pub(super) async fn joined<T>(
     task: tokio::task::JoinHandle<Result<T, EngineError>>,
 ) -> Result<T, EngineError> {
     task.await

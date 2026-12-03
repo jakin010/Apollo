@@ -24,6 +24,13 @@ impl ClassificationExt for Classification {
     }
 }
 
+/// Refuses a batch when any of it would be refused.
+impl ClassificationExt for [Classification] {
+    fn refuse_unmatched(&self, label: &str) -> Result<(), EngineError> {
+        self.iter().try_for_each(|c| c.refuse_unmatched(label))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +44,17 @@ mod tests {
             ..Classification::default()
         };
         let err = left.refuse_unmatched("hash").unwrap_err();
+        assert!(
+            matches!(err, EngineError::ModelUnavailable(ref m) if m.contains("model 'hash'")),
+            "{err:?}"
+        );
+
+        assert!(
+            [clear.clone(), clear.clone()]
+                .refuse_unmatched("hash")
+                .is_ok()
+        );
+        let err = [clear, left].refuse_unmatched("hash").unwrap_err();
         assert!(
             matches!(err, EngineError::ModelUnavailable(ref m) if m.contains("model 'hash'")),
             "{err:?}"

@@ -7,3 +7,11 @@ pub enum Run {
     /// concurrently, gated by `stop_if`.
     Pipeline(String),
 }
+
+#[cfg(test)]
+impl Run {
+    /// The model `hash` alone.
+    pub(crate) fn hash_only() -> Self {
+        Self::Models(vec!["hash".into()])
+    }
+}

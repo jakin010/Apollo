@@ -26,10 +26,12 @@ pub use blocklist::BLOCKLIST_WRITE_MAX;
 pub use engine::Engine;
 #[cfg(test)]
 pub(crate) use engine::wait_preloads;
-pub(crate) use engine::{Inner, LoadHook, joined};
+pub(crate) use engine::{Inner, LoadHook};
 #[cfg(test)]
 pub(crate) use item::blake3_hex;
-pub(crate) use maintenance::cutoff_before;
 pub(crate) use reservation::Reservation;
 #[cfg(test)]
 pub(crate) use submit::request_task_id;
+
+use engine::joined;
+use maintenance::cutoff_before;
