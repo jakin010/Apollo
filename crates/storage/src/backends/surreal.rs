@@ -19,8 +19,9 @@
 //! Upgrade notes: the dependency is `4.0` (any 4.x release from 4.0.0 on). The
 //! whole SurrealDB surface used here is confined to this file —
 //! `engine::any::connect`, `Root` auth, `use_ns`/`use_db`, and
-//! `query`/`bind`/`take` — plus the SurrealQL in the `const` statements below
-//! (and, for tests, the throwaway databases in `testing.rs` and
+//! `query`/`bind`/`take` — plus the SurrealQL in the `const` statements below,
+//! the error conversion in `error.rs`, and `ext/surreal_error.rs` and
+//! `ext/surreal_query.rs` (and, for tests, the throwaway databases in `testing.rs` and
 //! `tests/backends.rs`). Moving to another major version means bumping the
 //! version and revisiting only those.
 
@@ -40,6 +41,7 @@ use apollo_domain::{
 };
 
 use crate::error::{Result, StorageError};
+use crate::ext::{InputExt, SurrealErrorExt, SurrealQueryExt, TaskErrorExt, TaskExt};
 use crate::{
     ChangeCursor, ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion,
     PageCursor, PendingWebhook, Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
@@ -127,11 +129,11 @@ where
     loop {
         match op().await {
             Ok(v) => return Ok(v),
-            Err(e) if is_conflict(&e) && tries < 8 => {
+            Err(e) if e.is_conflict() && tries < 8 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
             }
-            Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
+            Err(e) if e.is_conflict() => return Err(StorageError::Contended(e.to_string())),
             Err(e) => return Err(e.into()),
         }
     }
@@ -426,18 +428,6 @@ fn delivery_open(mode: ClaimMode) -> &'static str {
               OR (webhook_claim_until != NONE AND webhook_claim_until < time::now()))"
         }
     }
-}
-
-/// The bound values of a [`Delivery`]: `$delivered`, `$target`, `$holder`,
-/// `$ttl`.
-fn bind_delivery<'q>(
-    q: surrealdb::method::Query<'q, Any>, delivery: Delivery<'_>,
-) -> surrealdb::method::Query<'q, Any> {
-    let (delivered, target, holder, ttl) = delivery.parts();
-    q.bind(("delivered", delivered))
-        .bind(("target", target.map(str::to_string)))
-        .bind(("holder", holder.map(str::to_string)))
-        .bind(("ttl", ttl))
 }
 
 /// The lease condition for `mode`. A missing `lease_until` is guarded
@@ -866,7 +856,7 @@ impl SurrealStorage {
                     ModelResult {
                         state: mr.state.parse::<ModelState>()?,
                         output,
-                        error: crate::error_from_stored(mr.error),
+                        error: mr.error.map(TaskError::from_stored),
                         triggered_labels: mr
                             .triggered_labels
                             .unwrap_or_default()
@@ -885,7 +875,7 @@ impl SurrealStorage {
                 pipeline: ir.pipeline,
                 state: ir.state.parse::<ItemState>()?,
                 results,
-                error: crate::error_from_stored(ir.error),
+                error: ir.error.map(TaskError::from_stored),
                 retries: ir.retries as u32,
                 content_hash: ir.content_hash,
                 stopped_by: ir.stopped_by,
@@ -943,7 +933,7 @@ impl Storage for SurrealStorage {
                 models_json: serde_json::to_string(&item.models)?,
                 pipeline: item.pipeline.clone(),
                 state: item.state.as_str().to_string(),
-                error: crate::error_to_json(item.error.as_ref())?,
+                error: item.error.as_ref().map(TaskError::to_json).transpose()?,
                 content_hash: item.content_hash.clone(),
             });
             for (label, mr) in &item.results {
@@ -955,7 +945,7 @@ impl Storage for SurrealStorage {
                         Some(o) => Some(serde_json::to_string(o)?),
                         None => None,
                     },
-                    error: crate::error_to_json(mr.error.as_ref())?,
+                    error: mr.error.as_ref().map(TaskError::to_json).transpose()?,
                     triggered_labels: triggered(&mr.triggered_labels),
                     low_quality: mr.low_quality.then_some(true),
                     config_revision: mr.config_revision.clone(),
@@ -963,7 +953,7 @@ impl Storage for SurrealStorage {
             }
         }
 
-        let metadata = crate::metadata_to_json(&task.metadata)?;
+        let metadata = task.metadata_json()?;
         let mut tries = 0;
         loop {
             let created = self
@@ -1070,14 +1060,10 @@ impl Storage for SurrealStorage {
             .bind(("tid", task_id.to_string()))
             .bind(("idx", item as i64))
             .bind(("state", state.as_str().to_string()))
-            .bind(("error", crate::error_to_json(error)?))
+            .bind(("error", error.map(TaskError::to_json).transpose()?))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", SystemTime::now().unix_secs()));
-        let q = if finish {
-            bind_delivery(q, delivery)
-        } else {
-            q
-        };
+        let q = if finish { q.bind_delivery(delivery) } else { q };
         let mut resp = q.await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1094,11 +1080,11 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("state", ItemState::Failed.as_str().to_string()))
             .bind(("mstate", ModelState::Failed.as_str().to_string()))
-            .bind(("error", crate::error_to_json(Some(error))?))
+            .bind(("error", error.to_json()?))
             .bind(("models", models.to_vec()))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", SystemTime::now().unix_secs()));
-        let mut resp = bind_delivery(q, delivery).await?;
+        let mut resp = q.bind_delivery(delivery).await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
     }
@@ -1110,7 +1096,7 @@ impl Storage for SurrealStorage {
             Some(o) => Some(serde_json::to_string(o)?),
             None => None,
         };
-        let error = crate::error_to_json(result.error.as_ref())?;
+        let error = result.error.as_ref().map(TaskError::to_json).transpose()?;
         // A task's models write its row at the same time; SurrealDB's own
         // re-runs can run out.
         let written = retry_contended(|| async {
@@ -1174,7 +1160,7 @@ impl Storage for SurrealStorage {
             uploads: task
                 .inputs
                 .iter()
-                .filter_map(|input| crate::upload_path(input))
+                .filter_map(|input| Input::stored_upload_path(input))
                 .collect(),
             cache_entries: removed.cached.max(0) as u64,
         }))
@@ -2147,11 +2133,11 @@ impl Storage for SurrealStorage {
             };
             match attempt.await {
                 Ok(row) => break row,
-                Err(e) if is_conflict(&e) && tries < 8 => {
+                Err(e) if e.is_conflict() && tries < 8 => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
                 }
-                Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
+                Err(e) if e.is_conflict() => return Err(StorageError::Contended(e.to_string())),
                 Err(e) => return Err(e.into()),
             }
         };
@@ -2193,11 +2179,11 @@ impl Storage for SurrealStorage {
             };
             match attempt.await {
                 Ok(row) => break row,
-                Err(e) if is_conflict(&e) && tries < 8 => {
+                Err(e) if e.is_conflict() && tries < 8 => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
                 }
-                Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
+                Err(e) if e.is_conflict() => return Err(StorageError::Contended(e.to_string())),
                 Err(e) => return Err(e.into()),
             }
         };
@@ -2336,17 +2322,10 @@ fn transaction_error(
     };
     let pick = errors
         .iter()
-        .position(|(_, e)| is_conflict(e))
+        .position(|(_, e)| e.is_conflict())
         .or_else(|| errors.iter().position(|(_, e)| !knock_on(e)))
         .unwrap_or(0);
     (pick < errors.len()).then(|| errors.swap_remove(pick).1)
-}
-
-/// Whether `e` is a write conflict: the statement (or commit) was refused
-/// for overlapping another transaction, and running it again may succeed.
-fn is_conflict(e: &surrealdb::Error) -> bool {
-    e.query_details() == Some(&QueryError::TransactionConflict)
-        || e.to_string().contains("conflict")
 }
 
 #[cfg(test)]
@@ -2382,7 +2361,7 @@ mod tests {
             ),
         ]))
         .unwrap();
-        assert!(is_conflict(&e), "{e}");
+        assert!(e.is_conflict(), "{e}");
     }
 
     #[test]
@@ -2403,7 +2382,7 @@ mod tests {
             ),
         ]))
         .unwrap();
-        assert!(!is_conflict(&e), "{e}");
+        assert!(!e.is_conflict(), "{e}");
         assert!(e.to_string().contains("Cannot perform addition"), "{e}");
         assert!(transaction_error(errors(Vec::new())).is_none());
     }

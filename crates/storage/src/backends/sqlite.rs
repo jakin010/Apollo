@@ -15,12 +15,13 @@ use sqlx::{Row, SqlitePool};
 
 use apollo_config::SqliteConfig;
 use apollo_domain::{
-    BlockedHash, BlocklistChange, BlocklistWrite, Classification, Item, ItemState, ListHeader,
-    ModelOutput, ModelResult, ModelState, Revocation, Sample, SystemTimeExt, Task, TaskError,
-    TaskState,
+    BlockedHash, BlocklistChange, BlocklistWrite, Classification, Input, Item, ItemState,
+    ListHeader, ModelOutput, ModelResult, ModelState, Revocation, Sample, SystemTimeExt, Task,
+    TaskError, TaskState,
 };
 
 use crate::error::{Result, StorageError};
+use crate::ext::{InputExt, SqliteQueryExt, TaskErrorExt, TaskExt};
 use crate::{
     ChangeCursor, ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion,
     PageCursor, PendingWebhook, Renewal, SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
@@ -331,7 +332,7 @@ impl SqliteStorage {
                     ModelResult {
                         state: mstate,
                         output,
-                        error: crate::error_from_stored(merror),
+                        error: merror.map(TaskError::from_stored),
                         triggered_labels: triggered_from_json(triggered)?,
                         low_quality: mr.try_get("low_quality")?,
                         config_revision: mr.try_get("config_revision")?,
@@ -345,7 +346,7 @@ impl SqliteStorage {
                 pipeline: ipipeline,
                 state: istate,
                 results,
-                error: crate::error_from_stored(ierror),
+                error: ierror.map(TaskError::from_stored),
                 retries: iretries as u32,
                 content_hash: icontent_hash,
                 stopped_by: istopped_by,
@@ -405,18 +406,6 @@ fn triggered_from_json(raw: Option<String>) -> Result<Vec<u32>> {
         Some(j) => Ok(serde_json::from_str(&j)?),
         None => Ok(Vec::new()),
     }
-}
-
-/// Bind a [`Delivery`] for [`DELIVERY_SET`].
-fn bind_delivery<'q>(
-    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>, delivery: Delivery<'_>,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
-    let (delivered, target, holder, ttl) = delivery.parts();
-    q.bind(delivered)
-        .bind(target.map(str::to_string))
-        .bind(holder.map(str::to_string))
-        .bind(holder.map(str::to_string))
-        .bind(ttl.as_millis() as i64)
 }
 
 #[async_trait]
@@ -513,7 +502,7 @@ impl Storage for SqliteStorage {
         .bind(ts)
         .bind(ts)
         .bind(task.owner.as_deref())
-        .bind(crate::metadata_to_json(&task.metadata)?)
+        .bind(task.metadata_json()?)
         .bind(task.request_id.as_deref())
         .bind(lease.map(|l| l.token))
         .bind(lease.map(Lease::holder))
@@ -544,7 +533,7 @@ impl Storage for SqliteStorage {
             .bind(&models_json)
             .bind(item.pipeline.as_deref())
             .bind(item.state.as_str())
-            .bind(crate::error_to_json(item.error.as_ref())?)
+            .bind(item.error.as_ref().map(TaskError::to_json).transpose()?)
             .bind(item.content_hash.as_deref())
             .execute(&mut *tx)
             .await?;
@@ -565,7 +554,7 @@ impl Storage for SqliteStorage {
                 .bind(label)
                 .bind(mr.state.as_str())
                 .bind(output_json)
-                .bind(crate::error_to_json(mr.error.as_ref())?)
+                .bind(mr.error.as_ref().map(TaskError::to_json).transpose()?)
                 .bind(triggered_to_json(&mr.triggered_labels)?)
                 .bind(mr.low_quality)
                 .bind(mr.config_revision.as_deref())
@@ -718,12 +707,8 @@ impl Storage for SqliteStorage {
                AND {ITEM_FENCE}"
         )))
         .bind(state.as_str())
-        .bind(crate::error_to_json(error)?);
-        let q = if finish {
-            bind_delivery(q, delivery)
-        } else {
-            q
-        };
+        .bind(error.map(TaskError::to_json).transpose()?);
+        let q = if finish { q.bind_delivery(delivery) } else { q };
         let res = q
             .bind(task_id)
             .bind(item as i64)
@@ -743,7 +728,7 @@ impl Storage for SqliteStorage {
         &self, task_id: &str, item: usize, error: &TaskError, models: &[String], fence: Fence<'_>,
         delivery: Delivery<'_>,
     ) -> Result<bool> {
-        let error_json = crate::error_to_json(Some(error))?;
+        let error_json = error.to_json()?;
         let mut tx = self.pool.begin().await?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE items SET state = ?, error = ?, {DELIVERY_SET}
@@ -752,7 +737,8 @@ impl Storage for SqliteStorage {
         )))
         .bind(ItemState::Failed.as_str())
         .bind(&error_json);
-        let res = bind_delivery(q, delivery)
+        let res = q
+            .bind_delivery(delivery)
             .bind(task_id)
             .bind(item as i64)
             .bind(fence.token())
@@ -819,7 +805,7 @@ impl Storage for SqliteStorage {
         .bind(label)
         .bind(result.state.as_str())
         .bind(output_json)
-        .bind(crate::error_to_json(result.error.as_ref())?)
+        .bind(result.error.as_ref().map(TaskError::to_json).transpose()?)
         .bind(triggered_to_json(&result.triggered_labels)?)
         .bind(result.low_quality)
         .bind(result.config_revision.as_deref())
@@ -895,7 +881,7 @@ impl Storage for SqliteStorage {
             deleted_now: true,
             uploads: items
                 .iter()
-                .filter_map(|(input, _)| crate::upload_path(input))
+                .filter_map(|(input, _)| Input::stored_upload_path(input))
                 .collect(),
             cache_entries,
         }))
