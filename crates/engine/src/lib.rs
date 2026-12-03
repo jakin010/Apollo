@@ -3,13 +3,14 @@
 //!
 //! - `engine`    — the [`Engine`] handle: admission, submission, tasks, uploads,
 //!   startup recovery, maintenance, config reload, status, catalog, metrics
-//!   text, and `lease` (which tasks this process runs; takeover and hand-back)
+//!   text, `lease` (which tasks this process runs; takeover and hand-back) and
+//!   `webhook` (task-event delivery)
 //! - `scheduler` — per-task dispatch: fetch-once, fan-out, global concurrency cap
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `registry`  — loaded-model registry + submission validation
 //! - `ext`       — methods on other crates' types: scan assembly, what fired
 //! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
-//! - `webhook`   — task-event delivery via an injected sink (`webhook_sink`)
+//! - `webhook_sink` — the injected sink task events are delivered through
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
 //! - `live`      — the reloadable part of the engine
 //! - `dto`       — data types: submissions, status, catalog, load, events
@@ -37,7 +38,6 @@ mod priority_gate;
 mod registry;
 mod scheduler;
 mod watch;
-mod webhook;
 mod webhook_sink;
 mod worker;
 

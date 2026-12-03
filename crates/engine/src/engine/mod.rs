@@ -14,6 +14,7 @@ mod submit;
 mod tasks;
 mod uploads;
 mod watch;
+mod webhook;
 
 #[cfg(test)]
 mod inspect;
