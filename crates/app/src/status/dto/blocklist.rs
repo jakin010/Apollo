@@ -1,3 +1,4 @@
+use apollo_engine::BlocklistStatus;
 use serde::{Deserialize, Serialize};
 
 /// One blocklist in the database, as this server has it.
@@ -12,4 +13,16 @@ pub(crate) struct Blocklist {
     pub stored_version: Option<u64>,
     /// Syncs with the database that failed since start.
     pub sync_failures: u64,
+}
+
+impl From<BlocklistStatus> for Blocklist {
+    fn from(status: BlocklistStatus) -> Self {
+        Self {
+            list: status.list,
+            version: status.version,
+            entries: status.entries,
+            stored_version: status.stored_version,
+            sync_failures: status.sync_failures,
+        }
+    }
 }

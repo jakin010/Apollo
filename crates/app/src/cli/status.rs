@@ -12,7 +12,9 @@ use apollo_domain::SystemTimeExt;
 use clap::Args;
 use serde::Serialize;
 
-use crate::status::{self, Rates, StatusReport};
+#[cfg(unix)]
+use crate::status::Client;
+use crate::status::{Rates, StatusReport};
 
 #[derive(Args)]
 pub(super) struct StatusArgs {
@@ -70,7 +72,7 @@ fn probe() -> Probe {
 
 #[cfg(unix)]
 fn fetch(pid: u32) -> Probe {
-    match status::client_socket_paths().and_then(|p| status::fetch(&p)) {
+    match Client::local().and_then(|client| client.status()) {
         Ok(report) => Probe::Running(Box::new(report)),
         Err(e) => Probe::Unreachable(format!(
             "apollo is running (pid {pid}) but did not answer on its status socket \
@@ -100,7 +102,7 @@ pub(super) fn run(args: &StatusArgs) -> anyhow::Result<()> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", status::render(&report, SystemTime::now(), None));
+                print!("{}", report.render(SystemTime::now(), None));
             }
             Ok(())
         }
@@ -159,7 +161,7 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
                 _ => None,
             };
             let rates = match (report, &prev) {
-                (Some(cur), Some((before, at))) => Some(status::rates(before, cur, now - *at)),
+                (Some(cur), Some((before, at))) => Some(cur.rates_since(before, now - *at)),
                 _ => None,
             };
 
@@ -177,7 +179,7 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string(&line)?);
             } else {
                 let body = match &probed {
-                    Probe::Running(r) => status::render(r, SystemTime::now(), rates.as_ref()),
+                    Probe::Running(r) => r.render(SystemTime::now(), rates.as_ref()),
                     Probe::NotRunning(m) => format!("{m} — waiting for it to start\n"),
                     Probe::Unreachable(m) => format!("{m}\n"),
                 };

@@ -2,8 +2,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::sample::sample;
 use crate::status::dto::{Blocklist, Load, Memory};
-use crate::status::render::{bytes, duration, render, thousands};
-use crate::status::{Rates, StatusReport, rates};
+use crate::status::render::{bytes, duration, thousands};
+use crate::status::{Rates, StatusReport};
 
 #[test]
 fn formats_units() {
@@ -22,7 +22,7 @@ fn formats_units() {
 #[test]
 fn renders_a_readable_summary() {
     let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
-    let text = render(&sample(), now, None);
+    let text = sample().render(now, None);
     assert!(
         !text.contains("RATE") && !text.contains("throughput"),
         "{text}"
@@ -61,7 +61,7 @@ fn renders_database_unavailable_for_counts_it_could_not_read() {
     let mut report = sample();
     report.tasks = None;
     report.webhook.as_mut().unwrap().pending = None;
-    let text = render(&report, now, None);
+    let text = report.render(now, None);
     assert!(
         text.contains("\ntasks      database unavailable\n"),
         "{text}"
@@ -71,7 +71,7 @@ fn renders_database_unavailable_for_counts_it_could_not_read() {
         "{text}"
     );
     // The other lines are as usual.
-    let usual = render(&sample(), now, None);
+    let usual = sample().render(now, None);
     let changed: Vec<&str> = usual
         .lines()
         .filter(|l| !text.lines().any(|t| t == *l))
@@ -100,7 +100,7 @@ fn renders_degraded_reasons_and_the_database_contact() {
         degraded: vec!["load".into(), "database".into()],
         database: "stale".into(),
     });
-    let text = render(&report, now, None);
+    let text = report.render(now, None);
     assert!(
         text.contains("\nload       95% utilization, weight 1; degraded: load, database\n"),
         "{text}"
@@ -117,7 +117,7 @@ fn renders_degraded_reasons_and_the_database_contact() {
     json.as_object_mut().unwrap().remove("load");
     let old: StatusReport = serde_json::from_value(json).unwrap();
     assert_eq!(old.load, None);
-    let text = render(&old, now, None);
+    let text = old.render(now, None);
     assert!(!text.contains("utilization"), "{text}");
 }
 
@@ -137,7 +137,7 @@ fn renders_the_blocklists_and_reads_reports_without_them() {
         list("spam", Some(7), Some(9), 3),
         list("new", None, None, 1),
     ]);
-    let text = render(&report, now, None);
+    let text = report.render(now, None);
     for want in [
         "\nblocklist  known — version 7, 12,345 entries\n",
         "\nblocklist  spam — version 7, 12,345 entries; database at version 9; 3 failed syncs\n",
@@ -151,7 +151,7 @@ fn renders_the_blocklists_and_reads_reports_without_them() {
     json.as_object_mut().unwrap().remove("blocklists");
     let old: StatusReport = serde_json::from_value(json).unwrap();
     assert_eq!(old.blocklists, None);
-    assert!(!render(&old, now, None).contains("blocklist"));
+    assert!(!old.render(now, None).contains("blocklist"));
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn renders_the_step_while_starting_and_reads_reports_without_a_phase() {
     let mut report = sample();
     report.phase = Some("starting".into());
     report.step = Some("loading models".into());
-    let text = render(&report, now, None);
+    let text = report.render(now, None);
     assert!(
         text.contains("\n  phase      starting (loading models)\n"),
         "{text}"
@@ -181,14 +181,11 @@ fn renders_the_step_while_starting_and_reads_reports_without_a_phase() {
     fields.remove("step");
     let old: StatusReport = serde_json::from_value(json).unwrap();
     assert_eq!((old.phase, old.step), (None, None));
-    let text = render(
-        &StatusReport {
-            phase: None,
-            ..sample()
-        },
-        now,
-        None,
-    );
+    let text = StatusReport {
+        phase: None,
+        ..sample()
+    }
+    .render(now, None);
     assert!(!text.contains("phase"), "{text}");
 }
 
@@ -197,17 +194,17 @@ fn rates_come_from_counter_deltas() {
     let prev = sample();
     let mut cur = sample();
     cur.models[0].classified += 90;
-    let r = rates(&prev, &cur, Duration::from_secs(2));
+    let r = cur.rates_since(&prev, Duration::from_secs(2));
     assert_eq!(r.get("general"), Some(&45.0));
 
     // A restarted server (new pid) has reset counters: no rates.
     cur.pid += 1;
-    assert!(rates(&prev, &cur, Duration::from_secs(2)).is_empty());
+    assert!(cur.rates_since(&prev, Duration::from_secs(2)).is_empty());
 
     let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
     let mut live = Rates::new();
     live.insert("general".into(), 45.0);
-    let text = render(&sample(), now, Some(&live));
+    let text = sample().render(now, Some(&live));
     assert!(text.contains("throughput 45.0 images/s"), "{text}");
     assert!(text.contains("RATE") && text.contains("45.0/s"), "{text}");
 }
@@ -219,7 +216,7 @@ fn renders_a_drained_server_and_reads_reports_without_it() {
         drained: Some(true),
         ..sample()
     };
-    let text = render(&report, now, None);
+    let text = report.render(now, None);
     assert!(
         text.contains("\n  phase      serving, drained (undo with apollo drain --undo)\n"),
         "{text}"
@@ -230,6 +227,6 @@ fn renders_a_drained_server_and_reads_reports_without_it() {
     json.as_object_mut().unwrap().remove("drained");
     let old: StatusReport = serde_json::from_value(json).unwrap();
     assert_eq!(old.drained, None);
-    let text = render(&old, now, None);
+    let text = old.render(now, None);
     assert!(text.contains("\n  phase      serving\n"), "{text}");
 }

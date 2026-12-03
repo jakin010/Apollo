@@ -1,20 +1,20 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use super::SocketPath;
 
 /// Removes the socket file when the server stops, unless another server
 /// has bound the path since.
 pub(crate) struct SocketGuard {
-    path: PathBuf,
+    path: SocketPath,
     /// The socket file's device and inode, as bound.
-    #[cfg(unix)]
     file: (u64, u64),
 }
 
-#[cfg(unix)]
 impl SocketGuard {
     /// Guard the socket just bound at `path`.
-    pub(super) fn bound_at(path: &Path) -> std::io::Result<Self> {
+    pub(super) fn bound_at(path: &SocketPath) -> std::io::Result<Self> {
         Ok(Self {
-            path: path.to_path_buf(),
+            path: path.clone(),
             file: Self::file_at(path)?,
         })
     }
@@ -29,7 +29,6 @@ impl SocketGuard {
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if Self::file_at(&self.path).ok() != Some(self.file) {
             return;
         }

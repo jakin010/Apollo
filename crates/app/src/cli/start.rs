@@ -11,7 +11,6 @@ use clap::Args;
 use tokio::sync::watch;
 
 use apollo_config::{Config, Overrides, TlsConfig};
-use apollo_domain::SystemTimeExt;
 use apollo_engine::{Engine, Lifecycle, Step};
 use apollo_server::AuthInterceptor;
 
@@ -20,6 +19,9 @@ use crate::ext::{
     AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, LifecycleExt,
     MetricsConfigExt, TlsConfigExt,
 };
+#[cfg(unix)]
+use crate::status::{BoundSocket, Client, Server, SocketGuard, SocketPath, StatusReport};
+use crate::status::{ReloadOutcome, ServerInfo};
 
 #[derive(Args)]
 pub(super) struct StartArgs {
@@ -307,19 +309,6 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
 /// Set by `start --daemon` for the detached child: the log file it writes to.
 const DAEMON_LOG_ENV: &str = "APOLLO_DAEMON_LOG";
 
-/// Static facts about this server, reported by `apollo status`.
-#[derive(Clone)]
-struct ServerInfo {
-    started_at: std::time::SystemTime,
-    listen: String,
-    tls: bool,
-    mutual_tls: bool,
-    auth: bool,
-    config_file: Option<String>,
-    database: String,
-    log_file: Option<String>,
-}
-
 /// Re-reads the config and applies it to the running server (`apollo reload`,
 /// SIGHUP).
 #[derive(Clone)]
@@ -338,7 +327,7 @@ struct Reloader {
 impl Reloader {
     /// Load, validate and apply the config. On any error the running config
     /// stays as it was.
-    async fn reload(&self) -> anyhow::Result<crate::status::ReloadOutcome> {
+    async fn reload(&self) -> anyhow::Result<ReloadOutcome> {
         let config = self.source.load()?;
         // A list that can't match the running listener keeps the running config.
         let metrics_allow = config.metrics.allowed()?;
@@ -380,16 +369,7 @@ impl Reloader {
             }
             None => {}
         }
-        let m = report.models;
-        Ok(crate::status::ReloadOutcome {
-            generation: report.generation,
-            added: m.added,
-            reloaded: m.reloaded,
-            kept: m.kept,
-            removed: m.removed,
-            restart_required: report.restart_required,
-            warnings: problems,
-        })
+        Ok(ReloadOutcome::new(report, problems))
     }
 
     /// A changed `[health].allow` in `config`, which applies at the next
@@ -512,11 +492,14 @@ async fn metrics_handler(
 async fn refuse_if_status_answers(path: Option<PathBuf>) -> anyhow::Result<()> {
     // Without a state directory there is nothing to ask; the PID file then
     // reports the missing directory.
-    let paths = match path {
-        Some(path) => vec![path],
-        None => crate::status::client_socket_paths().unwrap_or_default(),
+    let client = match path {
+        Some(path) => Client::new(vec![path.into()]),
+        None => match Client::local() {
+            Ok(client) => client,
+            Err(_) => return Ok(()),
+        },
     };
-    let answering = tokio::task::spawn_blocking(move || crate::status::answering(&paths))
+    let answering = tokio::task::spawn_blocking(move || client.answering())
         .await
         .context("asking the status socket whether apollo runs")?;
     match answering {
@@ -533,23 +516,17 @@ async fn refuse_if_status_answers(path: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 /// Serve `apollo status`, `reload` and `drain` on the local status socket:
-/// at `path`, or where [`crate::status::bind_socket`] puts it. Failure is
+/// at `path`, or where [`BoundSocket::bind`] puts it. Failure is
 /// logged, not fatal: the server works without it.
 #[cfg(unix)]
 fn start_status_socket(
     engine: &Engine, info: &ServerInfo, reloader: &Reloader, path: Option<PathBuf>,
-) -> Option<crate::status::SocketGuard> {
+) -> Option<SocketGuard> {
     let serve =
-        |path: &std::path::Path| serve_status(path, engine.clone(), info.clone(), reloader.clone());
+        |path: &SocketPath| serve_status(path, engine.clone(), info.clone(), reloader.clone());
     let bound = match path {
-        Some(path) => serve(&path)
-            .with_context(|| format!("binding {}", path.display()))
-            .map(|guard| crate::status::Bound {
-                path,
-                guard,
-                fallback_reason: None,
-            }),
-        None => crate::status::bind_socket(serve),
+        Some(path) => BoundSocket::bind_at(path.into(), serve),
+        None => BoundSocket::bind(serve),
     };
     match bound {
         Ok(bound) => {
@@ -574,19 +551,19 @@ fn start_status_socket(
 /// Serve the status socket on `path`.
 #[cfg(unix)]
 fn serve_status(
-    path: &std::path::Path, engine: Engine, info: ServerInfo, reloader: Reloader,
-) -> std::io::Result<crate::status::SocketGuard> {
+    path: &SocketPath, engine: Engine, info: ServerInfo, reloader: Reloader,
+) -> std::io::Result<SocketGuard> {
     let lc = engine.lifecycle().clone();
     let report = move || {
         let engine = engine.clone();
         let info = info.clone();
-        async move { Ok(build_report(&engine, &info).await) }
+        async move { Ok(StatusReport::from_engine(&engine, &info).await) }
     };
     let reload = move || {
         let reloader = reloader.clone();
         async move { reloader.reload().await }
     };
-    crate::status::serve_socket(path, report, reload, move |drain| lc.drain_by_hand(drain))
+    Server::new(report, reload, move |drain| lc.drain_by_hand(drain)).serve(path)
 }
 
 #[cfg(not(unix))]
@@ -594,102 +571,6 @@ fn start_status_socket(
     _engine: &Engine, _info: &ServerInfo, _reloader: &Reloader, _path: Option<PathBuf>,
 ) -> Option<()> {
     None
-}
-
-/// Combine the static server facts with the engine's live state.
-#[cfg(unix)]
-async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::StatusReport {
-    use crate::status as st;
-    let s = engine.status().await;
-    let config = engine.config();
-    let (generation, loaded_at) = engine.config_generation();
-    let lc = engine.lifecycle();
-    let phase = lc.phase();
-    let load = lc.load();
-    st::StatusReport {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        pid: std::process::id(),
-        started_at: info.started_at.unix_secs() as u64,
-        phase: Some(phase.name().to_string()),
-        step: match phase {
-            apollo_engine::Phase::Starting(step) => Some(step.name().to_string()),
-            _ => None,
-        },
-        drained: Some(lc.drained()),
-        listen: info.listen.clone(),
-        tls: info.tls,
-        mutual_tls: info.mutual_tls,
-        auth: info.auth,
-        config_file: info.config_file.clone(),
-        config_generation: Some(generation),
-        config_loaded_at: Some(loaded_at.unix_secs() as u64),
-        database: info.database.clone(),
-        log_file: info.log_file.clone(),
-        device: s.device,
-        memory: st::Memory {
-            used_bytes: s.memory_bytes,
-            limit_bytes: s.max_memory_bytes,
-        },
-        queue: st::Queue {
-            items_in_flight: s.items_in_flight,
-            max_pending: s.max_pending,
-            slots_total: s.slots_total,
-            slots_busy: s.slots_busy,
-            slots_waiting: s.slots_waiting,
-        },
-        load: Some(st::Load {
-            utilization: load.utilization,
-            weight: load.weight(lc.ready()),
-            degraded: load.degraded().into_iter().map(String::from).collect(),
-            database: load.database.name().to_string(),
-        }),
-        tasks: s.stored.map(|c| st::Tasks {
-            queued: c.tasks.queued,
-            processing: c.tasks.processing,
-            completed: c.tasks.completed,
-            failed: c.tasks.failed,
-            cancelled: c.tasks.cancelled,
-            deleted: c.tasks.deleted,
-        }),
-        webhook: config
-            .webhook
-            .as_ref()
-            .filter(|w| w.enabled)
-            .map(|w| st::Webhook {
-                url: w.url.clone(),
-                pending: s.stored.and_then(|c| c.webhooks_pending),
-            }),
-        blocklists: Some(
-            s.blocklists
-                .into_iter()
-                .map(|b| st::Blocklist {
-                    list: b.list,
-                    version: b.version,
-                    entries: b.entries,
-                    stored_version: b.stored_version,
-                    sync_failures: b.sync_failures,
-                })
-                .collect(),
-        ),
-        models: s
-            .models
-            .into_iter()
-            .map(|m| st::Model {
-                label: m.label,
-                repo: m.repo,
-                architecture: m.architecture,
-                enabled: m.enabled,
-                loaded: m.loaded,
-                keep_in_memory: m.keep_in_memory,
-                batch: m.batch,
-                input_size: m.input_size,
-                queued_jobs: m.queued_jobs,
-                loads: m.loads,
-                classified: m.classified,
-                last_used: m.last_used.map(|at| at.unix_secs() as u64),
-            })
-            .collect(),
-    }
 }
 
 /// How often a running server re-checks the token revocation file.
@@ -881,7 +762,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn metrics_and_status_answer_while_the_database_hangs() {
-        use crate::status::{Webhook, render};
+        use crate::status::dto::Webhook;
         use std::time::{Instant, SystemTime};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -930,7 +811,7 @@ mod tests {
 
         gate.shut();
         let at = Instant::now();
-        let (answer, report) = tokio::join!(scrape(), build_report(&engine, &info));
+        let (answer, report) = tokio::join!(scrape(), StatusReport::from_engine(&engine, &info));
         // They wait [database].timeout, 1 s here.
         assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
         assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
@@ -946,14 +827,14 @@ mod tests {
                 pending: None
             })
         );
-        let text = render(&report, SystemTime::now(), None);
+        let text = report.render(SystemTime::now(), None);
         assert!(
             text.contains("\ntasks      database unavailable\n"),
             "{text}"
         );
 
         gate.open();
-        let (answer, report) = tokio::join!(scrape(), build_report(&engine, &info));
+        let (answer, report) = tokio::join!(scrape(), StatusReport::from_engine(&engine, &info));
         assert!(
             answer.contains("\napollo_metrics_database_ok 1\n"),
             "{answer}"
@@ -965,7 +846,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_server_drained_by_hand_then_signalled_drains_and_stops() {
-        use crate::status::{DrainOutcome, drain, fetch};
+        use crate::status::DrainOutcome;
         use crate::testing::start_with_agent;
         use tokio::io::AsyncReadExt;
 
@@ -994,11 +875,11 @@ mod tests {
         assert_eq!(pid, std::process::id().to_string());
         let ask = |on: bool| {
             let path = socket.clone();
-            tokio::task::spawn_blocking(move || drain(&[&path], on))
+            tokio::task::spawn_blocking(move || Client::new(vec![path.into()]).drain(on))
         };
         let report = || {
             let path = socket.clone();
-            tokio::task::spawn_blocking(move || fetch(&[&path]))
+            tokio::task::spawn_blocking(move || Client::new(vec![path.into()]).status())
         };
         let outcome = |drained, changed, ready| DrainOutcome {
             drained,
@@ -1095,8 +976,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_second_start_while_one_runs_is_refused_and_the_first_stays_reachable() {
-        use crate::status::fetch;
-
         let dir = tempfile::tempdir().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
@@ -1125,7 +1004,7 @@ mod tests {
             std::process::id().to_string()
         );
         let path = socket.clone();
-        let status = tokio::task::spawn_blocking(move || fetch(&[&path]))
+        let status = tokio::task::spawn_blocking(move || Client::new(vec![path.into()]).status())
             .await
             .unwrap()
             .unwrap();

@@ -1,7 +1,13 @@
 use std::time::Duration;
 
+#[cfg(unix)]
+use apollo_domain::SystemTimeExt;
+#[cfg(unix)]
+use apollo_engine::Engine;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+use super::ServerInfo;
 use super::dto::{Blocklist, Load, Memory, Model, Queue, Tasks, Webhook};
 
 /// Everything `apollo status` shows.
@@ -50,22 +56,84 @@ pub(crate) struct StatusReport {
     pub models: Vec<Model>,
 }
 
+impl StatusReport {
+    /// Combine the static server facts with the engine's live state.
+    #[cfg(unix)]
+    pub(crate) async fn from_engine(engine: &Engine, info: &ServerInfo) -> Self {
+        let s = engine.status().await;
+        let config = engine.config();
+        let (generation, loaded_at) = engine.config_generation();
+        let lc = engine.lifecycle();
+        let phase = lc.phase();
+        let load = lc.load();
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            started_at: info.started_at.unix_secs() as u64,
+            phase: Some(phase.name().to_string()),
+            step: match phase {
+                apollo_engine::Phase::Starting(step) => Some(step.name().to_string()),
+                _ => None,
+            },
+            drained: Some(lc.drained()),
+            listen: info.listen.clone(),
+            tls: info.tls,
+            mutual_tls: info.mutual_tls,
+            auth: info.auth,
+            config_file: info.config_file.clone(),
+            config_generation: Some(generation),
+            config_loaded_at: Some(loaded_at.unix_secs() as u64),
+            database: info.database.clone(),
+            log_file: info.log_file.clone(),
+            device: s.device,
+            memory: Memory {
+                used_bytes: s.memory_bytes,
+                limit_bytes: s.max_memory_bytes,
+            },
+            queue: Queue {
+                items_in_flight: s.items_in_flight,
+                max_pending: s.max_pending,
+                slots_total: s.slots_total,
+                slots_busy: s.slots_busy,
+                slots_waiting: s.slots_waiting,
+            },
+            load: Some(Load {
+                utilization: load.utilization,
+                weight: load.weight(lc.ready()),
+                degraded: load.degraded().into_iter().map(String::from).collect(),
+                database: load.database.name().to_string(),
+            }),
+            tasks: s.stored.map(|c| c.tasks.into()),
+            webhook: config
+                .webhook
+                .as_ref()
+                .filter(|w| w.enabled)
+                .map(|w| Webhook {
+                    url: w.url.clone(),
+                    pending: s.stored.and_then(|c| c.webhooks_pending),
+                }),
+            blocklists: Some(s.blocklists.into_iter().map(Blocklist::from).collect()),
+            models: s.models.into_iter().map(Model::from).collect(),
+        }
+    }
+
+    /// Per-model throughput since `prev`, a report taken `elapsed` earlier. Empty
+    /// when the server restarted in between (its counters started over).
+    pub(crate) fn rates_since(&self, prev: &Self, elapsed: Duration) -> Rates {
+        let secs = elapsed.as_secs_f64();
+        if secs <= 0.0 || prev.pid != self.pid {
+            return Rates::new();
+        }
+        self.models
+            .iter()
+            .filter_map(|m| {
+                let before = prev.models.iter().find(|p| p.label == m.label)?;
+                let done = m.classified.checked_sub(before.classified)?;
+                Some((m.label.clone(), done as f64 / secs))
+            })
+            .collect()
+    }
+}
+
 /// Images classified per second, per model label, between two reports.
 pub(crate) type Rates = std::collections::BTreeMap<String, f64>;
-
-/// Per-model throughput between `prev` and `cur`, taken `elapsed` apart. Empty
-/// when the server restarted in between (its counters started over).
-pub(crate) fn rates(prev: &StatusReport, cur: &StatusReport, elapsed: Duration) -> Rates {
-    let secs = elapsed.as_secs_f64();
-    if secs <= 0.0 || prev.pid != cur.pid {
-        return Rates::new();
-    }
-    cur.models
-        .iter()
-        .filter_map(|m| {
-            let before = prev.models.iter().find(|p| p.label == m.label)?;
-            let done = m.classified.checked_sub(before.classified)?;
-            Some((m.label.clone(), done as f64 / secs))
-        })
-        .collect()
-}
