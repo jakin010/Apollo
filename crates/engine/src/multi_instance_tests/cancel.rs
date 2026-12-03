@@ -22,7 +22,7 @@ async fn a_cancel_through_another_instance_doesnt_stop_the_task() {
         let b = fleet.start("b", NSFW).await;
         // A's item waits for A's only slot.
         let slot = a.engine.inner.gate.clone().acquire(0).await;
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         wait_until("a's item waits for a slot", || a.slots_waiting() == 1).await;
 
         b.cancel(&t).await;
@@ -58,7 +58,7 @@ async fn finishing_overwrites_a_cancel_from_another_instance() {
             1,
             |c| matches!(c, Call::SetTaskState(_, s, _) if s.is_terminal()),
         );
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a marks the task failed").await;
 
         b.cancel(&t).await;
@@ -268,7 +268,7 @@ async fn a_scan_whose_task_another_instance_deletes_saves_no_more_frames() {
                     kind: MediaKind::Video,
                 },
                 run: Run::Models(vec!["hash".into()]),
-                ..refused()
+                ..Submission::local_file()
             })
             .await
             .id;

@@ -6,89 +6,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_config::{Config, DatabaseConfig, SqliteConfig};
+use apollo_config::Config;
 use apollo_domain::{
     ErrorKind, Input, Item, ItemState, MediaKind, ModelResult, ModelState, Task, TaskState,
 };
 use apollo_storage::{Fence, Storage, TaskQuery};
 
+use crate::scheduler::blake3_hex;
+use crate::testing::{
+    Fixture, LIMITED, NSFW, PIPELINE, PLANTED, Recorder, config_in, crashed_claim, gated_pipeline,
+    image, pdq_config, pdq_db_config, pdq_distance, pdq_hex, ppm, task, wait_terminal, wait_within,
+};
 use crate::{Engine, EngineError, Run, Submission};
-
-/// What a planted terminal write records about the finished webhook:
-/// pending, for any receiver, nobody's to deliver.
-const PLANTED: apollo_storage::Delivery<'static> = apollo_storage::Delivery::Open { target: None };
-
-struct Fixture {
-    engine: Engine,
-    storage: Arc<dyn Storage>,
-    _dir: tempfile::TempDir,
-}
-
-async fn fixture() -> Fixture {
-    fixture_with("").await
-}
-
-/// A fixture whose config also has the `models` / `pipelines` TOML given.
-/// Models are never loaded, so their repos need not exist.
-async fn fixture_with(toml: &str) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir, toml);
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None);
-    Fixture {
-        engine,
-        storage,
-        _dir: dir,
-    }
-}
-
-/// `toml` with the database and cache directory in `dir`.
-fn config_in(dir: &tempfile::TempDir, toml: &str) -> Config {
-    let mut config = apollo_config::load::from_str(toml).unwrap();
-    config.validate().unwrap();
-    config.database = DatabaseConfig {
-        sqlite: Some(SqliteConfig {
-            path: dir.path().join("apollo.db").to_string_lossy().into_owned(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
-    config
-}
-
-fn task(id: &str, state: TaskState, item_state: ItemState, upload: Option<PathBuf>) -> Task {
-    let input = match upload {
-        Some(path) => Input::Bytes {
-            path,
-            kind: MediaKind::Image,
-        },
-        None => image(),
-    };
-    let mut item = Item::new(input, vec!["m".into()], None);
-    item.state = item_state;
-    let mut task = Task::new(id, vec![item], None);
-    task.state = state;
-    task
-}
-
-fn image() -> Input {
-    Input::Image(apollo_domain::Url {
-        main: "https://example.com/a.png".into(),
-        fallback: None,
-    })
-}
-
-fn staged_upload(engine: &Engine, name: &str) -> PathBuf {
-    let path = engine.ensure_upload_dir().unwrap().join(name);
-    std::fs::write(&path, b"bytes").unwrap();
-    path
-}
 
 #[tokio::test]
 async fn poison_task_is_failed_reported_and_cleaned_up() {
-    let f = fixture().await;
-    let upload = staged_upload(&f.engine, "poison.bin");
+    let f = Fixture::new().await;
+    let upload = f.engine.staged_upload("poison.bin");
     f.storage
         .create_task(
             &task(
@@ -119,7 +53,7 @@ async fn poison_task_is_failed_reported_and_cleaned_up() {
 
 #[tokio::test]
 async fn cancel_never_overwrites_a_finished_task() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     f.storage
         .create_task(
             &task("q", TaskState::Queued, ItemState::Queued, None),
@@ -152,8 +86,8 @@ async fn cancel_never_overwrites_a_finished_task() {
 
 #[tokio::test]
 async fn cancelled_task_upload_is_removed_once_its_item_stops() {
-    let f = fixture().await;
-    let upload = staged_upload(&f.engine, "cancel.bin");
+    let f = Fixture::new().await;
+    let upload = f.engine.staged_upload("cancel.bin");
     f.storage
         .create_task(
             &task(
@@ -194,19 +128,9 @@ async fn cancelled_task_upload_is_removed_once_its_item_stops() {
     assert_eq!(t.state, TaskState::Cancelled);
 }
 
-/// The claim of a run that crashed: never handed back.
-fn crashed_claim() -> apollo_storage::Lease<'static> {
-    apollo_storage::Lease {
-        token: "crashed",
-        node: "gone",
-        process: "p",
-        ttl: Duration::from_secs(60),
-    }
-}
-
 #[tokio::test]
 async fn shutdown_hands_back_only_its_own_claims() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     f.storage
         .create_task(
             &task("t", TaskState::Processing, ItemState::Processing, None),
@@ -269,7 +193,7 @@ async fn shutdown_hands_back_only_its_own_claims() {
 
 #[tokio::test]
 async fn shutdown_hands_back_claims_of_stopped_runs() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     let mine = apollo_storage::Lease {
         token: "stopped",
         node: f.engine.node(),
@@ -318,7 +242,7 @@ async fn shutdown_hands_back_claims_of_stopped_runs() {
 
 #[tokio::test]
 async fn upload_dir_is_private() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     let dir = f.engine.ensure_upload_dir().unwrap();
     #[cfg(unix)]
     {
@@ -331,7 +255,7 @@ async fn upload_dir_is_private() {
 
 #[tokio::test]
 async fn status_reports_tasks_queue_and_models() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     f.storage
         .create_task(
             &task("q", TaskState::Queued, ItemState::Queued, None),
@@ -378,7 +302,7 @@ async fn status_reports_tasks_queue_and_models() {
 
 #[tokio::test]
 async fn a_repeated_request_id_returns_the_existing_task() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     let mut earlier = task("earlier", TaskState::Completed, ItemState::Completed, None);
     earlier.request_id = Some("order-7".into());
     earlier.owner = Some("alice".into());
@@ -416,37 +340,9 @@ async fn a_repeated_request_id_returns_the_existing_task() {
     }
 }
 
-const PIPELINE: &str = r#"
-    [models.nsfw]
-    architecture = "vit"
-    repo = "test/nsfw"
-    [models.category]
-    architecture = "siglip"
-    repo = "test/siglip"
-    labels = ["food", "sports"]
-    trigger = { labels = [1], threshold = 0.7 }
-    video_strategy = "s"
-    [models.general]
-    architecture = "vit"
-    repo = "test/general"
-    enabled = false
-
-    [strategies.s]
-    [[strategies.s.sampling]]
-    step = 1
-    method = "uniform"
-    count = 4
-
-    [pipelines.moderation]
-    steps = [
-        { model = "nsfw", order = 1, stop_if = { labels = [1], threshold = 0.85 } },
-        { model = ["category"], order = 2 },
-    ]
-"#;
-
 #[tokio::test]
 async fn submissions_are_checked_against_models_and_pipelines() {
-    let f = fixture_with(PIPELINE).await;
+    let f = Fixture::with_config(PIPELINE).await;
     let check = |run: Run| f.engine.check_submission(&image(), &run);
 
     check(Run::Pipeline("moderation".into())).unwrap();
@@ -467,7 +363,7 @@ async fn submissions_are_checked_against_models_and_pipelines() {
 
 #[tokio::test]
 async fn the_catalog_lists_models_labels_and_pipelines() {
-    let f = fixture_with(PIPELINE).await;
+    let f = Fixture::with_config(PIPELINE).await;
     let catalog = f.engine.catalog().await.unwrap();
 
     let names: Vec<&str> = catalog.models.iter().map(|m| m.name.as_str()).collect();
@@ -516,7 +412,7 @@ async fn the_catalog_lists_models_labels_and_pipelines() {
 
 #[tokio::test]
 async fn a_watch_follows_a_task_until_it_finishes() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     // Writes through the engine's storage are announced.
     let storage = f.engine.inner.storage.clone();
     storage
@@ -588,7 +484,7 @@ async fn a_watch_follows_a_task_until_it_finishes() {
 
 #[tokio::test]
 async fn waiting_returns_the_finished_task_or_the_latest_state() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     let storage = f.engine.inner.storage.clone();
     for id in ["slow", "fast"] {
         storage
@@ -642,7 +538,7 @@ async fn waiting_returns_the_finished_task_or_the_latest_state() {
 
 #[tokio::test]
 async fn a_reload_keeps_unchanged_models_and_replaces_changed_ones() {
-    let f = fixture_with(PIPELINE).await;
+    let f = Fixture::with_config(PIPELINE).await;
     let before = f.engine.live();
     let handle = |live: &crate::live::Live, m: &str| live.registry.get(m).unwrap();
 
@@ -661,7 +557,7 @@ async fn a_reload_keeps_unchanged_models_and_replaces_changed_ones() {
         .replace("enabled = false", "enabled = true");
     let report = f
         .engine
-        .reload(config_in(&f._dir, &changed), None)
+        .reload(config_in(&f.dir, &changed), None)
         .await
         .unwrap();
     assert_eq!(report.generation, 2);
@@ -702,7 +598,7 @@ async fn a_reload_keeps_unchanged_models_and_replaces_changed_ones() {
         + "\n[strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 4\n";
     let report = f
         .engine
-        .reload(config_in(&f._dir, &removed), None)
+        .reload(config_in(&f.dir, &removed), None)
         .await
         .unwrap();
     assert_eq!(report.models.removed, ["general"]);
@@ -717,7 +613,7 @@ async fn a_reload_keeps_unchanged_models_and_replaces_changed_ones() {
 
 #[tokio::test]
 async fn a_task_keeps_the_config_it_started_with() {
-    let f = fixture_with(PIPELINE).await;
+    let f = Fixture::with_config(PIPELINE).await;
     let pinned = f.engine.pinned();
     let without_nsfw = PIPELINE
         .replace(
@@ -730,7 +626,7 @@ async fn a_task_keeps_the_config_it_started_with() {
         )
         .replace("order = 2", "order = 1");
     f.engine
-        .reload(config_in(&f._dir, &without_nsfw), None)
+        .reload(config_in(&f.dir, &without_nsfw), None)
         .await
         .unwrap();
     // The current config lost nsfw; a handle pinned before still has it.
@@ -741,8 +637,8 @@ async fn a_task_keeps_the_config_it_started_with() {
 
 #[tokio::test]
 async fn restart_only_changes_are_reported_and_invalid_configs_rejected() {
-    let f = fixture_with(PIPELINE).await;
-    let mut config = config_in(&f._dir, PIPELINE);
+    let f = Fixture::with_config(PIPELINE).await;
+    let mut config = config_in(&f.dir, PIPELINE);
     config.app.port += 1;
     config.app.max_retries += 5;
     let report = f.engine.reload(config, None).await.unwrap();
@@ -766,7 +662,7 @@ async fn restart_only_changes_are_reported_and_invalid_configs_rejected() {
 
 #[tokio::test]
 async fn metrics_render_in_the_prometheus_format() {
-    let f = fixture_with(PIPELINE).await;
+    let f = Fixture::with_config(PIPELINE).await;
     // A rejected submission is counted.
     let bad = Submission {
         input: image(),
@@ -883,7 +779,7 @@ async fn a_model_loads_the_files_read_when_the_config_was_applied() {
         "[models.blocklist]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"known\" }}\n",
         list.display()
     );
-    let f = fixture_with(&toml).await;
+    let f = Fixture::with_config(&toml).await;
 
     // The file changes on disk, without a reload: the model still loads the
     // list that was validated.
@@ -900,7 +796,7 @@ async fn a_model_loads_the_files_read_when_the_config_was_applied() {
 
 #[tokio::test]
 async fn text_and_image_models_only_take_their_own_input() {
-    let f = fixture_with(
+    let f = Fixture::with_config(
         r#"
         [limits]
         max_text = "10b"
@@ -973,7 +869,7 @@ const OCR_PIPELINE: &str = r#"
 
 #[tokio::test]
 async fn a_pipeline_classifies_the_text_an_earlier_step_reads() {
-    let f = fixture_with(OCR_PIPELINE).await;
+    let f = Fixture::with_config(OCR_PIPELINE).await;
     let check = |input: &Input, run: Run| f.engine.check_submission(input, &run);
     let video = Input::Video(apollo_domain::Url {
         main: "https://example.com/a.mp4".into(),
@@ -1011,21 +907,9 @@ async fn a_pipeline_classifies_the_text_an_earlier_step_reads() {
     assert_eq!(steps[1].input.as_deref(), Some("ocr"));
 }
 
-const LIMITED: &str = r#"
-    [app]
-    max_pending = 4
-    [models.ocr]
-    architecture = "vit"
-    repo = "test/ocr"
-    max_pending = 2
-    [models.nsfw]
-    architecture = "vit"
-    repo = "test/nsfw"
-"#;
-
 #[tokio::test]
 async fn a_model_limit_refuses_only_that_models_work() {
-    let f = fixture_with(LIMITED).await;
+    let f = Fixture::with_config(LIMITED).await;
     let labels = |names: &[&str]| {
         names
             .iter()
@@ -1098,56 +982,15 @@ async fn a_model_limit_refuses_only_that_models_work() {
     );
 }
 
-/// An engine on `LIMITED` whose task writes wait for `release`.
-async fn held_engine(
-    fail: bool,
-) -> (
-    Engine,
-    Arc<dyn Storage>,
-    Arc<tokio::sync::Semaphore>,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir, LIMITED);
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let (held, release) = crate::testing::HeldCreate::new(storage.clone(), fail);
-    let engine = Engine::new(Arc::new(config), Arc::new(held), None);
-    (engine, storage, release, dir)
-}
-
-/// A submission that fails its fetch at once (local files are refused), so
-/// its task finishes without a model or the network.
-fn local_file_submission() -> Submission {
-    Submission {
-        input: Input::Image(apollo_domain::Url {
-            main: "file:///nonexistent/apollo-test.png".into(),
-            fallback: None,
-        }),
-        run: Run::Models(vec!["nsfw".into()]),
-        metadata: Default::default(),
-        request_id: None,
-        content_hash: None,
-    }
-}
-
-async fn in_flight_drops_to_zero(engine: &Engine) {
-    for _ in 0..200 {
-        if engine.status().await.items_in_flight == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("in_flight never returned to 0");
-}
-
 #[tokio::test]
 async fn a_submission_dropped_while_storing_still_runs_its_task() {
-    let (engine, storage, release, _dir) = held_engine(false).await;
+    let (f, release) = Fixture::held(false).await;
+    let (engine, storage) = (f.engine, f.storage);
 
     // The client gives up while the task is being written.
     let gave_up = tokio::time::timeout(
         Duration::from_millis(100),
-        engine.submit(local_file_submission(), None),
+        engine.submit(Submission::local_file(), None),
     )
     .await;
     assert!(
@@ -1159,7 +1002,7 @@ async fn a_submission_dropped_while_storing_still_runs_its_task() {
     // The write then finishes, the task runs to its end, and the reservation
     // comes back.
     release.add_permits(1);
-    in_flight_drops_to_zero(&engine).await;
+    engine.in_flight_drops_to_zero().await;
     let tasks = storage.load_incomplete_tasks().await.unwrap();
     assert!(tasks.is_empty(), "nothing is left unrun: {tasks:?}");
     let all = storage
@@ -1183,10 +1026,11 @@ async fn a_submission_dropped_while_storing_still_runs_its_task() {
 
 #[tokio::test]
 async fn a_task_that_cant_be_stored_gives_its_reservation_back() {
-    let (engine, _storage, release, _dir) = held_engine(true).await;
+    let (f, release) = Fixture::held(true).await;
+    let engine = f.engine;
     release.add_permits(1);
     let err = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap_err();
     assert!(matches!(err, EngineError::Storage(_)), "{err}");
@@ -1195,17 +1039,17 @@ async fn a_task_that_cant_be_stored_gives_its_reservation_back() {
     // Also when the caller went away before the write failed.
     let gave_up = tokio::time::timeout(
         Duration::from_millis(100),
-        engine.submit(local_file_submission(), None),
+        engine.submit(Submission::local_file(), None),
     )
     .await;
     assert!(gave_up.is_err());
     release.add_permits(1);
-    in_flight_drops_to_zero(&engine).await;
+    engine.in_flight_drops_to_zero().await;
 }
 
 #[tokio::test]
 async fn a_cancelled_item_waiting_for_a_slot_gives_back_its_place() {
-    let f = fixture_with(
+    let f = Fixture::with_config(
         r#"
         [app]
         max_concurrent = 1
@@ -1220,7 +1064,7 @@ async fn a_cancelled_item_waiting_for_a_slot_gives_back_its_place() {
     let held = f.engine.inner.gate.clone().acquire(0).await;
     let task = f
         .engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap();
     for _ in 0..200 {
@@ -1242,7 +1086,7 @@ async fn a_cancelled_item_waiting_for_a_slot_gives_back_its_place() {
 
     // Cancelling frees its place at once, though no slot has come free.
     f.engine.cancel(&task.id).await.unwrap();
-    in_flight_drops_to_zero(&f.engine).await;
+    f.engine.in_flight_drops_to_zero().await;
     let status = f.engine.status().await;
     assert_eq!((status.slots_busy, status.slots_waiting), (1, 0));
     f.engine
@@ -1258,10 +1102,11 @@ async fn a_cancelled_item_waiting_for_a_slot_gives_back_its_place() {
 
 #[tokio::test]
 async fn a_repeat_waits_for_a_dropped_submission_to_be_stored() {
-    let (engine, storage, release, _dir) = held_engine(false).await;
+    let (f, release) = Fixture::held(false).await;
+    let (engine, storage) = (f.engine, f.storage);
     let keyed = || Submission {
         request_id: Some("r".into()),
-        ..local_file_submission()
+        ..Submission::local_file()
     };
 
     // The first caller gives up while its task is being stored.
@@ -1301,12 +1146,12 @@ async fn a_repeat_waits_for_a_dropped_submission_to_be_stored() {
     let stored = storage.find_task_by_request(None, "r").await.unwrap();
     assert_eq!(stored.as_deref(), Some(repeat.id.as_str()));
     assert_eq!(lookup.await.unwrap().unwrap(), stored);
-    in_flight_drops_to_zero(&engine).await;
+    engine.in_flight_drops_to_zero().await;
 }
 
 #[tokio::test]
 async fn a_cancel_landing_with_a_slot_wins() {
-    let f = fixture_with("[app]\nmax_concurrent = 1\n").await;
+    let f = Fixture::with_config("[app]\nmax_concurrent = 1\n").await;
     let cancel = std::sync::atomic::AtomicBool::new(false);
     for _ in 0..50 {
         let held = f.engine.inner.gate.clone().acquire(0).await;
@@ -1331,7 +1176,7 @@ async fn a_cancel_landing_with_a_slot_wins() {
 
 #[tokio::test]
 async fn a_cancel_ends_a_retry_backoff_at_once() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sleeping = tokio::spawn({
         let engine = f.engine.clone();
@@ -1359,45 +1204,13 @@ async fn a_cancel_ends_a_retry_backoff_at_once() {
     );
 }
 
-const NSFW_ONLY: &str = r#"
-    [models.nsfw]
-    architecture = "vit"
-    repo = "test/nsfw"
-"#;
-
-/// Run `task` as resumed work (the way `recover` starts it), to its end: the
-/// run claims it first, if it still may (otherwise its claim is one nobody
-/// stored, and its writes are fenced out).
-async fn run_resumed(engine: &Engine, task: Task) {
-    let token = uuid::Uuid::new_v4().to_string();
-    let sent = Instant::now();
-    let _ = engine
-        .inner
-        .storage
-        .claim_task(
-            &task.id,
-            &engine.lease(&token),
-            apollo_storage::ClaimMode::Force,
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
-    let run = engine.register(&task.id, token, sent).unwrap();
-    let reservations = task
-        .items
-        .iter()
-        .map(|item| engine.reserve_resumed(&item.models))
-        .collect();
-    engine.run_task(task, run, reservations).await;
-}
-
 #[tokio::test]
 async fn a_late_runner_leaves_a_finished_task_as_it_ended() {
-    let f = fixture_with(NSFW_ONLY).await;
+    let f = Fixture::with_config(NSFW).await;
     let late = |id: &str| {
         let mut t = task(id, TaskState::Processing, ItemState::Queued, None);
         t.items[0].models = vec!["nsfw".into()];
-        t.items[0].input = local_file_submission().input;
+        t.items[0].input = Submission::local_file().input;
         t
     };
     // Each finished after this runner loaded it: one cancelled (elsewhere,
@@ -1414,7 +1227,7 @@ async fn a_late_runner_leaves_a_finished_task_as_it_ended() {
     );
 
     for id in ["cancelled", "completed"] {
-        run_resumed(&f.engine, late(id)).await;
+        f.engine.run_resumed(late(id)).await;
     }
     let cancelled = f.storage.get_task("cancelled").await.unwrap().unwrap();
     assert_eq!(
@@ -1434,14 +1247,14 @@ async fn a_late_runner_leaves_a_finished_task_as_it_ended() {
 
 #[tokio::test]
 async fn a_late_runner_leaves_a_finished_item_alone() {
-    let f = fixture_with(NSFW_ONLY).await;
+    let f = Fixture::with_config(NSFW).await;
     // This runner's copy says queued; meanwhile another runner finished it.
     let mut late = Task::new(
         "t",
         vec![Item::new(image(), vec!["nsfw".into()], None)],
         None,
     );
-    late.items[0].input = local_file_submission().input;
+    late.items[0].input = Submission::local_file().input;
     f.storage.create_task(&late, None, None).await.unwrap();
     assert!(
         f.storage
@@ -1457,7 +1270,7 @@ async fn a_late_runner_leaves_a_finished_item_alone() {
             .unwrap()
     );
 
-    run_resumed(&f.engine, late).await;
+    f.engine.run_resumed(late).await;
     let stored = f.storage.get_task("t").await.unwrap().unwrap();
     // Had it run, its refused input would have failed it.
     assert_eq!(stored.items[0].state, ItemState::Completed);
@@ -1493,7 +1306,7 @@ async fn a_keyed_tasks_id_comes_from_its_owner_and_key() {
 
     // A task stored under the key's id after this instance looked for the
     // key (by another instance) is the one the submission gets.
-    let f = fixture_with(NSFW_ONLY).await;
+    let f = Fixture::with_config(NSFW).await;
     let first = Task::new(
         id(None, "k"),
         vec![Item::new(image(), vec!["nsfw".into()], None)],
@@ -1502,7 +1315,7 @@ async fn a_keyed_tasks_id_comes_from_its_owner_and_key() {
     f.storage.create_task(&first, None, None).await.unwrap();
     let keyed = Submission {
         request_id: Some("k".into()),
-        ..local_file_submission()
+        ..Submission::local_file()
     };
     let got = f.engine.submit(keyed, None).await.unwrap();
     assert_eq!((got.id.as_str(), got.existing), (first.id.as_str(), true));
@@ -1516,7 +1329,7 @@ async fn a_keyed_tasks_id_comes_from_its_owner_and_key() {
 
 #[tokio::test]
 async fn only_files_directly_in_the_upload_dir_are_read_or_removed() {
-    let f = fixture_with(NSFW_ONLY).await;
+    let f = Fixture::with_config(NSFW).await;
     let dir = f.engine.ensure_upload_dir().unwrap();
     for (path, staged) in [
         (dir.join("a.bin"), true),
@@ -1541,7 +1354,7 @@ async fn only_files_directly_in_the_upload_dir_are_read_or_removed() {
     row.items[0].models = vec!["nsfw".into()];
     f.storage.create_task(&row, None, None).await.unwrap();
     assert_eq!(f.engine.recover().await.unwrap(), 1);
-    in_flight_drops_to_zero(&f.engine).await;
+    f.engine.in_flight_drops_to_zero().await;
     let stored = f.storage.get_task("t").await.unwrap().unwrap();
     let error = stored.items[0].error.clone().unwrap();
     assert_eq!(error.kind, ErrorKind::Fetch, "{error:?}");
@@ -1551,7 +1364,7 @@ async fn only_files_directly_in_the_upload_dir_are_read_or_removed() {
 
 #[tokio::test]
 async fn a_watch_sees_changes_nobody_announced() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     f.storage
         .create_task(
             &task("t", TaskState::Processing, ItemState::Processing, None),
@@ -1589,36 +1402,6 @@ async fn a_watch_sees_changes_nobody_announced() {
     assert_eq!(seen.state, TaskState::Completed);
 }
 
-/// A webhook receiver that records each event: its kind, task and task state.
-#[derive(Default)]
-struct Recorder(std::sync::Mutex<Vec<(crate::EventKind, String, TaskState)>>);
-
-#[async_trait::async_trait]
-impl crate::WebhookSink for Recorder {
-    async fn deliver(&self, event: &crate::TaskEvent) -> Result<(), crate::WebhookError> {
-        let mut events = self.0.lock().unwrap();
-        events.push((event.kind, event.task.id.clone(), event.task.state));
-        Ok(())
-    }
-
-    fn target(&self) -> String {
-        "test://recorder".into()
-    }
-}
-
-impl Recorder {
-    fn finished(&self, task_id: &str) -> Vec<TaskState> {
-        let events = self.0.lock().unwrap();
-        events
-            .iter()
-            .filter(|(kind, id, _)| *kind == crate::EventKind::Finished && id == task_id)
-            .map(|(_, _, state)| *state)
-            .collect()
-    }
-}
-
-const NSFW: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n";
-
 #[tokio::test]
 async fn a_rollup_that_fails_still_finishes_the_task_and_sends_its_finished_webhook() {
     let dir = tempfile::tempdir().unwrap();
@@ -1633,7 +1416,7 @@ async fn a_rollup_that_fails_still_finishes_the_task_and_sends_its_finished_webh
     let sink = Arc::new(Recorder::default());
     let engine = Engine::new(Arc::new(config), Arc::new(failing), Some(sink.clone()));
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
@@ -1655,10 +1438,10 @@ async fn a_rollup_that_fails_still_finishes_the_task_and_sends_its_finished_webh
 
 #[tokio::test]
 async fn with_webhooks_off_nothing_is_kept_to_send_later() {
-    let f = fixture_with(NSFW).await;
+    let f = Fixture::with_config(NSFW).await;
     let id = f
         .engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
@@ -1727,17 +1510,6 @@ impl Flaky {
     }
 }
 
-/// An engine on SQLite with webhook `sink`, and `toml` besides the nsfw model.
-async fn engine_with_sink(
-    toml: &str, sink: Arc<dyn crate::WebhookSink>,
-) -> (Engine, Arc<dyn Storage>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir, &format!("{toml}{NSFW}"));
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), Some(sink));
-    (engine, storage, dir)
-}
-
 /// Wait until `id`'s item has finished, and its finished webhook is no longer
 /// pending.
 async fn wait_delivered(storage: &Arc<dyn Storage>, id: &str, limit: Duration) {
@@ -1760,9 +1532,10 @@ async fn redelivery_skips_an_item_being_delivered_here() {
         ..Default::default()
     });
     let webhook = "[webhook]\nurl = \"http://127.0.0.1:1\"\nredelivery_secs = 1\n";
-    let (engine, storage, _dir) = engine_with_sink(webhook, sink.clone()).await;
+    let f = Fixture::with_sink(webhook, sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
@@ -1776,7 +1549,8 @@ async fn redelivery_skips_an_item_being_delivered_here() {
 #[tokio::test]
 async fn a_restart_delivers_what_the_last_process_had_claimed() {
     let sink = Arc::new(Recorder::default());
-    let (engine, storage, _dir) = engine_with_sink("", sink.clone()).await;
+    let f = Fixture::with_sink("", sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     // Finished by the last process, which was delivering its webhook (for an
     // hour yet) when it stopped.
     storage
@@ -1817,9 +1591,10 @@ async fn a_failed_delivery_hands_its_claim_back() {
         fail: 3.into(),
         ..Default::default()
     });
-    let (engine, storage, _dir) = engine_with_sink("", sink.clone()).await;
+    let f = Fixture::with_sink("", sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
@@ -1853,9 +1628,10 @@ async fn turning_webhooks_off_settles_this_instances_deliveries() {
         fail: 1.into(),
         ..Default::default()
     });
-    let (engine, storage, dir) = engine_with_sink("", sink.clone()).await;
+    let f = Fixture::with_sink("", sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
@@ -1865,7 +1641,7 @@ async fn turning_webhooks_off_settles_this_instances_deliveries() {
         assert!(Instant::now() < deadline, "never delivered");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    engine.reload(config_in(&dir, NSFW), None).await.unwrap();
+    engine.reload(config_in(&f.dir, NSFW), None).await.unwrap();
     // The next attempt finds them off, and marks the item: nothing is kept.
     wait_delivered(&storage, &id, Duration::from_secs(5)).await;
     assert_eq!(sink.attempts(), 1);
@@ -1881,7 +1657,7 @@ async fn a_rollup_that_fails_is_tried_again() {
     let failing = crate::testing::FailFinish::new(storage.clone(), 2);
     let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
@@ -1899,87 +1675,28 @@ async fn a_rollup_that_fails_is_tried_again() {
     }
 }
 
-/// An engine with one slot and a one-second lease, on SQLite behind a
-/// [`Stalled`](crate::testing::Stalled) store. With `shared`, the store says
-/// it is shared, so the engine renews its leases as on SurrealDB.
-async fn stalled_engine(
-    shared: bool,
-) -> (
-    Engine,
-    Arc<dyn Storage>,
-    crate::testing::StallGate,
-    tempfile::TempDir,
-) {
-    stalled_engine_with(shared, 1).await
-}
-
-/// [`stalled_engine`], with a lease of `lease_secs`.
-async fn stalled_engine_with(
-    shared: bool, lease_secs: u32,
-) -> (
-    Engine,
-    Arc<dyn Storage>,
-    crate::testing::StallGate,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = config_in(&dir, &format!("[app]\nmax_concurrent = 1\n{NSFW}"));
-    config.database.lease_secs = lease_secs;
-    let sqlite = apollo_storage::open(&config.database).await.unwrap();
-    let (stalled, gate) = if shared {
-        crate::testing::Stalled::new_shared(sqlite.clone())
-    } else {
-        crate::testing::Stalled::new(sqlite.clone())
-    };
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), None);
-    (engine, sqlite, gate, dir)
-}
-
-fn in_flight(engine: &Engine) -> usize {
-    engine
-        .inner
-        .in_flight
-        .load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Whether the run of `id` has lost its claim; `None` when there is none.
-fn run_lost(engine: &Engine, id: &str) -> Option<bool> {
-    engine.inner.runs.lock().unwrap().get(id).map(|r| r.lost())
-}
-
-/// Whether `done` turned true within `limit`.
-async fn wait_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + limit;
-    while !done() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    true
-}
-
 #[tokio::test]
 async fn a_run_without_confirmed_renewals_stops_within_its_lease() {
-    let (engine, sqlite, gate, _dir) = stalled_engine(true).await;
+    let (f, gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     // The only slot is taken, so the item waits for it.
     let slot = engine.inner.gate.clone().acquire(0).await;
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
-    assert!(wait_within(Duration::from_secs(2), || in_flight(&engine) == 1).await);
+    assert!(wait_within(Duration::from_secs(2), || engine.in_flight() == 1).await);
     // Renewals that answer keep it going past its first lease.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(run_lost(&engine, &id), Some(false));
+    assert_eq!(engine.run_lost(&id), Some(false));
 
     // The database stops answering: the run goes on for a while, then stops
     // before its lease can lapse.
     gate.shut();
     let shut = Instant::now();
     let stopped = wait_within(Duration::from_secs(2), || {
-        in_flight(&engine) == 0 && engine.inner.runs.lock().unwrap().is_empty()
+        engine.in_flight() == 0 && engine.inner.runs.lock().unwrap().is_empty()
     })
     .await;
     let took = shut.elapsed();
@@ -2037,23 +1754,24 @@ async fn a_run_without_confirmed_renewals_stops_within_its_lease() {
 
 #[tokio::test]
 async fn renewals_that_answer_keep_a_run_going() {
-    let (engine, sqlite, _gate, _dir) = stalled_engine(true).await;
+    let (f, _gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     let slot = engine.inner.gate.clone().acquire(0).await;
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
     // Three leases on, renewals still confirm the claim.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(run_lost(&engine, &id), Some(false));
-    assert_eq!(in_flight(&engine), 1);
+    assert_eq!(engine.run_lost(&id), Some(false));
+    assert_eq!(engine.in_flight(), 1);
 
     // With the slot, the item runs to its end, as without leases.
     drop(slot);
     assert!(
         wait_within(Duration::from_secs(5), || {
-            in_flight(&engine) == 0 && engine.inner.runs.lock().unwrap().is_empty()
+            engine.in_flight() == 0 && engine.inner.runs.lock().unwrap().is_empty()
         })
         .await
     );
@@ -2068,23 +1786,24 @@ async fn renewals_that_answer_keep_a_run_going() {
 
 #[tokio::test]
 async fn sqlite_runs_have_no_renewal_limit() {
-    let (engine, sqlite, gate, _dir) = stalled_engine(false).await;
+    let (f, gate) = Fixture::stalled(false).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     let slot = engine.inner.gate.clone().acquire(0).await;
     let id = engine
-        .submit(local_file_submission(), None)
+        .submit(Submission::local_file(), None)
         .await
         .unwrap()
         .id;
     // Nothing renews a lease on SQLite, so an outage stops nothing.
     gate.shut();
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(run_lost(&engine, &id), Some(false));
+    assert_eq!(engine.run_lost(&id), Some(false));
 
     gate.open();
     drop(slot);
     assert!(
         wait_within(Duration::from_secs(5), || {
-            in_flight(&engine) == 0 && engine.inner.runs.lock().unwrap().is_empty()
+            engine.in_flight() == 0 && engine.inner.runs.lock().unwrap().is_empty()
         })
         .await
     );
@@ -2143,7 +1862,8 @@ async fn deadlines_come_five_sixths_into_the_lease() {
 #[tokio::test]
 async fn a_run_claimed_late_stops_at_its_deadline() {
     // A one-second lease: the deadline is 5/6 of a second after the claim.
-    let (engine, _sqlite, gate, _dir) = stalled_engine(true).await;
+    let (f, gate) = Fixture::stalled(true).await;
+    let engine = f.engine;
     gate.shut();
     // Its claim's write was slow: sent 700 ms ago.
     let run = engine
@@ -2174,109 +1894,24 @@ async fn a_run_claimed_late_stops_at_its_deadline() {
     gate.open();
 }
 
-/// A `pdq` model `hash` whose block list (in `dir`) lists `ab…ab` as
-/// category `id`, with categories 1 = known and 2 = other; matching any image.
-fn pdq_config(dir: &std::path::Path, id: u32) -> String {
-    let list = dir.join("list.txt");
-    std::fs::write(&list, format!("{} {id}\n", "ab".repeat(32))).unwrap();
-    format!(
-        "[cache]\n[models.hash]\narchitecture = \"pdq\"\nhash_list = \"{}\"\n\
-         categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = 256\nmin_quality = 0\n",
-        list.display()
-    )
-}
-
-/// A 64×64 binary PPM image, its pixels varied by `seed`.
-fn ppm(seed: u8) -> Vec<u8> {
-    let mut bytes = b"P6\n64 64\n255\n".to_vec();
-    for y in 0..64u32 {
-        for x in 0..64u32 {
-            bytes.extend([
-                (x * 4) as u8 ^ seed,
-                (y * 4) as u8,
-                ((x + y) * 2) as u8 ^ seed,
-            ]);
-        }
-    }
-    bytes
-}
-
-/// Classify `input` with `hash`, and the category names it answered.
-async fn classify_hash(engine: &Engine, storage: &Arc<dyn Storage>, input: Input) -> Vec<String> {
-    classify_hash_output(engine, storage, input)
-        .await
-        .predictions
-        .iter()
-        .map(|p| p.name.clone())
-        .collect()
-}
-
-/// Classify `input` with `hash`, and its classification.
-async fn classify_hash_output(
-    engine: &Engine, storage: &Arc<dyn Storage>, input: Input,
-) -> apollo_domain::Classification {
-    let submission = Submission {
-        input,
-        run: Run::Models(vec!["hash".into()]),
-        metadata: Default::default(),
-        request_id: None,
-        content_hash: None,
-    };
-    let id = engine.submit(submission, None).await.unwrap().id;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let task = loop {
-        let task = storage.get_task(&id).await.unwrap().unwrap();
-        if task.state.is_terminal() {
-            break task;
-        }
-        assert!(Instant::now() < deadline, "{id} didn't finish");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    match &task.items[0].results["hash"].output {
-        Some(apollo_domain::ModelOutput::Classification(c)) => c.clone(),
-        other => panic!("no classification: {other:?} in {task:?}"),
-    }
-}
-
-/// An upload of `bytes`, staged for `engine`.
-fn upload(engine: &Engine, bytes: &[u8]) -> Input {
-    let path = engine
-        .ensure_upload_dir()
-        .unwrap()
-        .join(format!("{}.bin", uuid::Uuid::new_v4()));
-    std::fs::write(&path, bytes).unwrap();
-    Input::Bytes {
-        path,
-        kind: MediaKind::Image,
-    }
-}
-
-fn cache_hits(engine: &Engine) -> u64 {
-    engine
-        .inner
-        .metrics
-        .cache_hits
-        .load(std::sync::atomic::Ordering::Relaxed)
-}
-
 #[tokio::test]
 async fn a_restart_with_the_same_config_hits_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(&dir, &pdq_config(dir.path(), 1));
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     {
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let engine = Engine::new(Arc::new(config.clone()), storage.clone(), None);
-        let input = upload(&engine, &image);
-        assert_eq!(classify_hash(&engine, &storage, input).await, ["known"]);
-        assert_eq!(cache_hits(&engine), 0);
+        let input = engine.upload(&image);
+        assert_eq!(engine.classify_hash(&storage, input).await, ["known"]);
+        assert_eq!(engine.cache_hits(), 0);
     }
     // The next process, with the same config: the key is the same.
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
-    let input = upload(&engine, &image);
-    assert_eq!(classify_hash(&engine, &storage, input).await, ["known"]);
-    assert_eq!(cache_hits(&engine), 1);
+    let input = engine.upload(&image);
+    assert_eq!(engine.classify_hash(&storage, input).await, ["known"]);
+    assert_eq!(engine.cache_hits(), 1);
 }
 
 #[tokio::test]
@@ -2286,7 +1921,7 @@ async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
     let config = config_in(&dir, &toml);
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     let (hash, quality) =
         apollo_inference::pdq_hash(&apollo_media::decode_image(&image, None).unwrap());
     let want = [apollo_domain::PerceptualHash {
@@ -2295,11 +1930,15 @@ async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
         at: 0.0,
     }];
 
-    let fresh = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
-    assert_eq!(cache_hits(&engine), 0);
+    let fresh = engine
+        .classify_hash_output(&storage, engine.upload(&image))
+        .await;
+    assert_eq!(engine.cache_hits(), 0);
     assert_eq!(fresh.hashes, want);
-    let cached = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
-    assert_eq!(cache_hits(&engine), 1);
+    let cached = engine
+        .classify_hash_output(&storage, engine.upload(&image))
+        .await;
+    assert_eq!(engine.cache_hits(), 1);
     assert_eq!(cached, fresh);
 
     // Without `emit_hashes`, another key and no hashes.
@@ -2307,8 +1946,10 @@ async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
         .reload(config_in(&dir, &pdq_config(dir.path(), 1)), None)
         .await
         .unwrap();
-    let plain = classify_hash_output(&engine, &storage, upload(&engine, &image)).await;
-    assert_eq!(cache_hits(&engine), 1);
+    let plain = engine
+        .classify_hash_output(&storage, engine.upload(&image))
+        .await;
+    assert_eq!(engine.cache_hits(), 1);
     assert!(plain.hashes.is_empty());
     assert_eq!(plain.predictions, fresh.predictions);
 }
@@ -2323,9 +1964,9 @@ async fn a_reload_that_changes_a_list_misses_the_cache() {
         storage = apollo_storage::open(&config.database).await.unwrap();
         Engine::new(Arc::new(config), storage.clone(), None)
     };
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     assert_eq!(
-        classify_hash(&engine, &storage, upload(&engine, &image)).await,
+        engine.classify_hash(&storage, engine.upload(&image)).await,
         ["known"]
     );
 
@@ -2335,10 +1976,10 @@ async fn a_reload_that_changes_a_list_misses_the_cache() {
     assert_eq!(toml_other, toml, "only the list's contents changed");
     engine.reload(config_in(&dir, &toml), None).await.unwrap();
     assert_eq!(
-        classify_hash(&engine, &storage, upload(&engine, &image)).await,
+        engine.classify_hash(&storage, engine.upload(&image)).await,
         ["other"]
     );
-    assert_eq!(cache_hits(&engine), 0);
+    assert_eq!(engine.cache_hits(), 0);
 
     // Scheduling settings keep the key.
     let scheduling = toml.replace(
@@ -2350,10 +1991,10 @@ async fn a_reload_that_changes_a_list_misses_the_cache() {
         .await
         .unwrap();
     assert_eq!(
-        classify_hash(&engine, &storage, upload(&engine, &image)).await,
+        engine.classify_hash(&storage, engine.upload(&image)).await,
         ["other"]
     );
-    assert_eq!(cache_hits(&engine), 1);
+    assert_eq!(engine.cache_hits(), 1);
 }
 
 #[tokio::test]
@@ -2364,9 +2005,9 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
     assert!(config.cache.is_none());
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     let submission = Submission {
-        input: upload(&engine, &image),
+        input: engine.upload(&image),
         run: Run::Models(vec!["hash".into()]),
         metadata: Default::default(),
         request_id: None,
@@ -2395,12 +2036,12 @@ async fn an_upload_hashed_by_its_caller_is_not_hashed_again() {
     let config = config_in(&dir, &pdq_config(dir.path(), 1));
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     // Not the image's hash, so a worker that hashed the file again would
     // replace it.
     let given = blake3_hex(b"hashed while staged");
     let submission = Submission {
-        input: upload(&engine, &image),
+        input: engine.upload(&image),
         run: Run::Models(vec!["hash".into()]),
         metadata: Default::default(),
         request_id: None,
@@ -2460,8 +2101,8 @@ async fn local_paths_skip_the_url_cache() {
         })
     };
 
-    std::fs::write(&path, ppm(7)).unwrap();
-    assert_eq!(classify_hash(&engine, &storage, input()).await, ["known"]);
+    std::fs::write(&path, ppm(64, 64, 7)).unwrap();
+    assert_eq!(engine.classify_hash(&storage, input()).await, ["known"]);
     let key = engine.cache_key("hash").unwrap();
     let url_hash = blake3_hex(url.as_bytes());
     assert_eq!(
@@ -2473,13 +2114,9 @@ async fn local_paths_skip_the_url_cache() {
         "a local path's hint was recorded"
     );
     // The file at that path rewritten: read again, not taken for the old one.
-    std::fs::write(&path, ppm(99)).unwrap();
-    assert_eq!(classify_hash(&engine, &storage, input()).await, ["known"]);
-    assert_eq!(cache_hits(&engine), 0);
-}
-
-fn blake3_hex(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+    std::fs::write(&path, ppm(64, 64, 99)).unwrap();
+    assert_eq!(engine.classify_hash(&storage, input()).await, ["known"]);
+    assert_eq!(engine.cache_hits(), 0);
 }
 
 #[tokio::test]
@@ -2507,7 +2144,8 @@ async fn an_image_and_a_video_of_the_same_bytes_are_cached_apart() {
 #[tokio::test]
 async fn a_stopping_engine_takes_no_deliveries() {
     let sink = Arc::new(Recorder::default());
-    let (engine, storage, _dir) = engine_with_sink("", sink.clone()).await;
+    let f = Fixture::with_sink("", sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     storage
         .create_task(
             &task("t", TaskState::Processing, ItemState::Processing, None),
@@ -2541,7 +2179,8 @@ async fn a_stopping_engine_takes_no_deliveries() {
 async fn a_restart_sends_every_pending_event() {
     // More than a shared database's batch: SQLite sends them all at once.
     let sink = Arc::new(Recorder::default());
-    let (engine, storage, _dir) = engine_with_sink("", sink.clone()).await;
+    let f = Fixture::with_sink("", sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     let n = 600;
     for i in 0..n {
         let id = format!("t{i}");
@@ -2627,11 +2266,12 @@ async fn a_drain_during_startup_never_serves() {
 
 #[tokio::test]
 async fn a_draining_engine_starts_no_takeover_pass() {
-    let (engine, sqlite, _gate, _dir) = stalled_engine(true).await;
+    let (f, _gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     // A task nobody holds, which this instance could run.
     let mut queued = task("q", TaskState::Queued, ItemState::Queued, None);
     queued.items[0].models = vec!["nsfw".into()];
-    queued.items[0].input = local_file_submission().input;
+    queued.items[0].input = Submission::local_file().input;
     sqlite.create_task(&queued, None, None).await.unwrap();
 
     assert!(engine.lifecycle().drain());
@@ -2679,7 +2319,8 @@ async fn a_takeover_pass_in_progress_yields_to_a_drain() {
     for how in ["drain", "by hand", "hand-back"] {
         // A two-second lease: a read slower than 2/3 s sends a pass to wait
         // a second before it looks again.
-        let (engine, _sqlite, gate, _dir) = stalled_engine_with(true, 2).await;
+        let (f, gate) = Fixture::stalled_with(true, 2).await;
+        let engine = f.engine;
         // Settled: in touch with the database for a whole lease.
         tokio::time::sleep(Duration::from_millis(2100)).await;
         assert!(engine.settled());
@@ -2715,11 +2356,12 @@ async fn a_takeover_pass_in_progress_yields_to_a_drain() {
 
 #[tokio::test]
 async fn a_drained_engine_takes_nothing_over_until_undrained() {
-    let (engine, sqlite, _gate, _dir) = stalled_engine(true).await;
+    let (f, _gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     // A task nobody holds, which this instance could run.
     let mut queued = task("q", TaskState::Queued, ItemState::Queued, None);
     queued.items[0].models = vec!["nsfw".into()];
-    queued.items[0].input = local_file_submission().input;
+    queued.items[0].input = Submission::local_file().input;
     sqlite.create_task(&queued, None, None).await.unwrap();
 
     assert!(engine.lifecycle().set_drained(true));
@@ -2751,7 +2393,8 @@ async fn a_drained_engine_takes_nothing_over_until_undrained() {
 #[tokio::test]
 async fn a_drained_engine_redelivers_no_webhooks_until_undrained() {
     let sink = Arc::new(Recorder::default());
-    let (engine, sqlite, _dir) = engine_with_sink("", sink.clone()).await;
+    let f = Fixture::with_sink("", sink.clone()).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     // A finished item whose webhook is still to send.
     sqlite
         .create_task(
@@ -2960,14 +2603,14 @@ async fn tasks_submitted_while_draining_still_run() {
             assert!(engine.lifecycle().drain());
         }
         // Meanwhile the instance serves what it is still sent.
-        let input = upload(&engine, &ppm(7));
-        assert_eq!(classify_hash(&engine, &storage, input).await, ["known"]);
+        let input = engine.upload(&ppm(64, 64, 7));
+        assert_eq!(engine.classify_hash(&storage, input).await, ["known"]);
     }
 }
 
 #[tokio::test]
 async fn wait_for_returns_early_once_stopping() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     f.storage
         .create_task(
             &task("w", TaskState::Processing, ItemState::Processing, None),
@@ -3009,7 +2652,7 @@ async fn wait_for_returns_early_once_stopping() {
 
 #[tokio::test]
 async fn a_task_watch_ends_shutting_down() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     f.engine
         .inner
         .storage
@@ -3045,7 +2688,8 @@ async fn a_task_watch_ends_shutting_down() {
 
 #[tokio::test]
 async fn hand_back_on_a_stalled_store_gives_up_after_the_limit() {
-    let (engine, sqlite, gate, _dir) = stalled_engine(true).await;
+    let (f, gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     let mine = apollo_storage::Lease {
         token: "mine",
         node: engine.node(),
@@ -3182,7 +2826,7 @@ async fn resumed_items_past_the_limit_count_as_full_load() {
 
 #[tokio::test]
 async fn a_reload_shows_in_the_load_sample() {
-    let f = fixture_with(PIPELINE).await;
+    let f = Fixture::with_config(PIPELINE).await;
     let mut config = (*f.engine.config()).clone();
     config.app.port += 1;
     f.engine.reload(config, None).await.unwrap();
@@ -3206,7 +2850,7 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
         // A task a crash left, which the start takes over.
         let mut crashed = task("t", TaskState::Processing, ItemState::Processing, None);
         crashed.items[0].models = vec!["nsfw".into()];
-        crashed.items[0].input = local_file_submission().input;
+        crashed.items[0].input = Submission::local_file().input;
         sqlite
             .create_task(&crashed, Some(&crashed_claim()), None)
             .await
@@ -3267,11 +2911,12 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
 async fn a_drain_during_a_candidates_read_claims_nothing() {
     // A drain for a stop, then one by hand.
     for by_hand in [false, true] {
-        let (engine, sqlite, gate, _dir) = stalled_engine(true).await;
+        let (f, gate) = Fixture::stalled(true).await;
+        let (engine, sqlite) = (f.engine, f.storage);
         // A task nobody holds, which this instance could run.
         let mut queued = task("q", TaskState::Queued, ItemState::Queued, None);
         queued.items[0].models = vec!["nsfw".into()];
-        queued.items[0].input = local_file_submission().input;
+        queued.items[0].input = Submission::local_file().input;
         sqlite.create_task(&queued, None, None).await.unwrap();
 
         // The pass finds it, and its read of the task hangs.
@@ -3316,10 +2961,11 @@ async fn a_drain_during_a_candidates_read_claims_nothing() {
 
 #[tokio::test]
 async fn a_drained_engine_takes_back_only_its_own_pinned_tasks() {
-    let (engine, sqlite, _gate, _dir) = stalled_engine(true).await;
+    let (f, _gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     // Handed back after a database hiccup while drained: an upload of this
     // node's, which nobody else can run. And a task any instance may run.
-    let upload = staged_upload(&engine, "mine.bin");
+    let upload = engine.staged_upload("mine.bin");
     let mut mine = task(
         "mine",
         TaskState::Processing,
@@ -3333,7 +2979,7 @@ async fn a_drained_engine_takes_back_only_its_own_pinned_tasks() {
         .unwrap();
     let mut open = task("open", TaskState::Queued, ItemState::Queued, None);
     open.items[0].models = vec!["nsfw".into()];
-    open.items[0].input = local_file_submission().input;
+    open.items[0].input = Submission::local_file().input;
     sqlite.create_task(&open, None, None).await.unwrap();
     // Their items wait for the only slot.
     let _slot = engine.inner.gate.clone().acquire(0).await;
@@ -3341,14 +2987,14 @@ async fn a_drained_engine_takes_back_only_its_own_pinned_tasks() {
     assert!(engine.lifecycle().set_drained(true));
     engine.spawn_takeover();
     assert!(
-        wait_within(Duration::from_secs(3), || run_lost(&engine, "mine")
+        wait_within(Duration::from_secs(3), || engine.run_lost("mine")
             == Some(false))
         .await,
         "its own upload wasn't taken back"
     );
     // A few ticks on, the other is still nobody's.
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(run_lost(&engine, "open"), None);
+    assert_eq!(engine.run_lost("open"), None);
     let others = sqlite
         .claimable_tasks(
             apollo_storage::ClaimMode::Open,
@@ -3368,7 +3014,8 @@ async fn a_drained_engine_takes_back_only_its_own_pinned_tasks() {
 
 #[tokio::test]
 async fn a_drained_engine_finds_its_own_pinned_task_behind_a_backlog() {
-    let (engine, sqlite, _gate, _dir) = stalled_engine(true).await;
+    let (f, _gate) = Fixture::stalled(true).await;
+    let (engine, sqlite) = (f.engine, f.storage);
     // More tasks any instance may run than a pass reads pages of, all older
     // than this node's own upload.
     for i in 0..crate::lease::PAGE * crate::lease::PASS_PAGES {
@@ -3380,7 +3027,7 @@ async fn a_drained_engine_finds_its_own_pinned_task_behind_a_backlog() {
         );
         sqlite.create_task(&open, None, None).await.unwrap();
     }
-    let upload = staged_upload(&engine, "mine.bin");
+    let upload = engine.staged_upload("mine.bin");
     let mut mine = task(
         "mine",
         TaskState::Processing,
@@ -3397,7 +3044,7 @@ async fn a_drained_engine_finds_its_own_pinned_task_behind_a_backlog() {
     assert!(engine.lifecycle().set_drained(true));
     engine.spawn_takeover();
     assert!(
-        wait_within(Duration::from_secs(3), || run_lost(&engine, "mine")
+        wait_within(Duration::from_secs(3), || engine.run_lost("mine")
             == Some(false))
         .await,
         "its own upload wasn't found behind the backlog"
@@ -3411,7 +3058,8 @@ async fn a_drained_engine_finds_its_own_pinned_task_behind_a_backlog() {
 
 #[tokio::test]
 async fn a_draining_engine_stays_in_touch_with_the_database() {
-    let (engine, _sqlite, _gate, _dir) = stalled_engine(true).await;
+    let (f, _gate) = Fixture::stalled(true).await;
+    let engine = f.engine;
     engine.spawn_takeover();
     let lc = engine.lifecycle();
     let in_touch = || matches!(lc.load().database, crate::Database::Ok { .. });
@@ -3610,25 +3258,6 @@ async fn the_sampler_reads_memory_only_with_a_cap() {
 
 // ------------------------------ blocklists ------------------------------
 
-/// A `pdq` model `hash` matching against the database list `known`
-/// (categories 1 = known, 2 = other) within `max_distance` bits, scanning
-/// videos with 6 uniformly sampled frames one at a time.
-fn pdq_db_config(max_distance: u32) -> String {
-    format!(
-        "[cache]\n[blocklist]\npoll_secs = 3600\n\
-         [models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
-         categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = {max_distance}\n\
-         min_quality = 0\nmax_concurrent = 1\nvideo_strategy = \"s\"\n\
-         [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 6\n"
-    )
-}
-
-/// The PDQ hash `hash` computes for the image `bytes`.
-fn pdq_hex(bytes: &[u8]) -> String {
-    let image = apollo_media::decode_image(bytes, None).unwrap();
-    apollo_inference::pdq_hash(&image).0.to_string()
-}
-
 fn blocked(hash: &str, category: u32) -> apollo_domain::BlockedHash {
     apollo_domain::BlockedHash {
         hash: hash.to_string(),
@@ -3637,22 +3266,12 @@ fn blocked(hash: &str, category: u32) -> apollo_domain::BlockedHash {
     }
 }
 
-/// Bits between the list entry `hash` and the closest of the image
-/// `bytes`'s 8 dihedral hashes, as a `pdq` model with `match_rotations`
-/// measures it.
-fn pdq_distance(bytes: &[u8], hash: &str) -> u32 {
-    let image = apollo_media::decode_image(bytes, None).unwrap();
-    let entry: apollo_inference::PdqHash = hash.parse().unwrap();
-    let (variants, _) = apollo_inference::pdq_dihedral_hashes(&image);
-    variants.iter().map(|v| v.distance(&entry)).min().unwrap()
-}
-
 #[tokio::test]
 async fn a_match_names_the_list_entry_it_came_from() {
     use apollo_domain::{ListMatch, Prediction};
 
-    let f = fixture_with(&pdq_db_config(256)).await;
-    let image = ppm(7);
+    let f = Fixture::with_config(&pdq_db_config(256)).await;
+    let image = ppm(64, 64, 7);
     let exact = pdq_hex(&image);
     // Three bits from the image's hash, and a hash that is lower but farther.
     let near = {
@@ -3692,7 +3311,10 @@ async fn a_match_names_the_list_entry_it_came_from() {
 
     // Each category's closest entry, by the entry's own hash, with the
     // distance its score was made from.
-    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    let c = f
+        .engine
+        .classify_hash_output(&f.storage, f.engine.upload(&image))
+        .await;
     assert_eq!(
         c.matches,
         [
@@ -3737,7 +3359,10 @@ async fn a_match_names_the_list_entry_it_came_from() {
         .await
         .unwrap();
     assert_eq!(f.engine.blocklist_get("known", &exact).await.unwrap(), None);
-    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    let c = f
+        .engine
+        .classify_hash_output(&f.storage, f.engine.upload(&image))
+        .await;
     assert_eq!(
         (c.matches[0].hash.as_str(), c.matches[0].distance),
         (far.as_str(), d_far)
@@ -3746,8 +3371,8 @@ async fn a_match_names_the_list_entry_it_came_from() {
 
 #[tokio::test]
 async fn a_database_list_matches_what_was_written_and_is_not_cached() {
-    let f = fixture_with(&format!("[app]\nmax_retries = 0\n{}", pdq_db_config(0))).await;
-    let (image, other) = (ppm(7), ppm(99));
+    let f = Fixture::with_config(&format!("[app]\nmax_retries = 0\n{}", pdq_db_config(0))).await;
+    let (image, other) = (ppm(64, 64, 7), ppm(64, 64, 99));
     let hash = pdq_hex(&image);
     assert_ne!(hash, pdq_hex(&other));
 
@@ -3759,7 +3384,7 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
         .engine
         .submit(
             Submission {
-                input: upload(&f.engine, &image),
+                input: f.engine.upload(&image),
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
@@ -3791,7 +3416,10 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
     let header = f.engine.blocklist_create("known", "admin").await.unwrap();
     assert_eq!((header.version, header.count), (0, 0));
     assert_eq!(f.engine.blocklist_copy_version("known"), Some(0));
-    let empty = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    let empty = f
+        .engine
+        .classify_hash_output(&f.storage, f.engine.upload(&image))
+        .await;
     assert!(empty.predictions.is_empty(), "{empty:?}");
     assert_eq!(empty.list_version, Some(0));
 
@@ -3805,16 +3433,21 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
     assert_eq!(f.engine.blocklist_copy_version("known"), Some(1));
     for _ in 0..2 {
         // Twice: the second would come from the cache, if there were one.
-        let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+        let c = f
+            .engine
+            .classify_hash_output(&f.storage, f.engine.upload(&image))
+            .await;
         assert_eq!(
             c.predictions,
             [apollo_domain::Prediction::new(1, "known", 1.0)]
         );
         assert_eq!(c.list_version, Some(1));
     }
-    assert_eq!(cache_hits(&f.engine), 0);
+    assert_eq!(f.engine.cache_hits(), 0);
     assert_eq!(
-        classify_hash(&f.engine, &f.storage, upload(&f.engine, &other)).await,
+        f.engine
+            .classify_hash(&f.storage, f.engine.upload(&other))
+            .await,
         Vec::<String>::new()
     );
 
@@ -3831,7 +3464,10 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
         .await
         .unwrap();
     assert_eq!((removed.version, removed.changed), (2, 1));
-    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    let c = f
+        .engine
+        .classify_hash_output(&f.storage, f.engine.upload(&image))
+        .await;
     assert!(c.predictions.is_empty(), "{c:?}");
     assert_eq!(c.list_version, Some(2));
 
@@ -3872,7 +3508,7 @@ async fn a_database_list_matches_what_was_written_and_is_not_cached() {
 #[tokio::test]
 async fn blocklist_writes_are_checked_before_anything_is_written() {
     let toml = pdq_db_config(0).replace("poll_secs = 3600", "poll_secs = 3600\nmax_entries = 2");
-    let f = fixture_with(&toml).await;
+    let f = Fixture::with_config(&toml).await;
     f.engine.blocklist_create("known", "admin").await.unwrap();
     let hash = |n: u8| format!("{n:02x}").repeat(32);
 
@@ -3935,7 +3571,7 @@ async fn blocklist_writes_are_checked_before_anything_is_written() {
 
 #[tokio::test]
 async fn a_sync_reads_each_change_once() {
-    let f = fixture_with(&pdq_db_config(0)).await;
+    let f = Fixture::with_config(&pdq_db_config(0)).await;
     f.engine.blocklist_create("known", "admin").await.unwrap();
     let unknown = || {
         f.engine
@@ -3990,7 +3626,7 @@ async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
         crate::Lifecycle::new(),
         held.hook(),
     );
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     let hash = pdq_hex(&image);
     engine.blocklist_create("known", "admin").await.unwrap();
     engine
@@ -4001,7 +3637,7 @@ async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
     let id = engine
         .submit(
             Submission {
-                input: upload(&engine, &image),
+                input: engine.upload(&image),
                 run: Run::Models(vec!["hash".into()]),
                 metadata: Default::default(),
                 request_id: None,
@@ -4204,8 +3840,8 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
 
 #[tokio::test]
 async fn a_removal_by_reference_applies_here_before_it_returns() {
-    let f = fixture_with(&pdq_db_config(0)).await;
-    let (image, other) = (ppm(7), ppm(99));
+    let f = Fixture::with_config(&pdq_db_config(0)).await;
+    let (image, other) = (ppm(64, 64, 7), ppm(64, 64, 99));
     let (hash, other_hash) = (pdq_hex(&image), pdq_hex(&other));
     assert!(matches!(
         f.engine
@@ -4223,7 +3859,9 @@ async fn a_removal_by_reference_applies_here_before_it_returns() {
         .await
         .unwrap();
     assert_eq!(
-        classify_hash(&f.engine, &f.storage, upload(&f.engine, &image)).await,
+        f.engine
+            .classify_hash(&f.storage, f.engine.upload(&image))
+            .await,
         ["known"]
     );
 
@@ -4237,11 +3875,16 @@ async fn a_removal_by_reference_applies_here_before_it_returns() {
     assert_eq!(f.engine.blocklist_copy_version("known"), Some(2));
     assert!(!f.engine.blocklist_copy_has("known", &hash));
     assert!(f.engine.blocklist_copy_has("known", &other_hash));
-    let c = classify_hash_output(&f.engine, &f.storage, upload(&f.engine, &image)).await;
+    let c = f
+        .engine
+        .classify_hash_output(&f.storage, f.engine.upload(&image))
+        .await;
     assert!(c.predictions.is_empty(), "{c:?}");
     assert_eq!(c.list_version, Some(2));
     assert_eq!(
-        classify_hash(&f.engine, &f.storage, upload(&f.engine, &other)).await,
+        f.engine
+            .classify_hash(&f.storage, f.engine.upload(&other))
+            .await,
         ["other"]
     );
     // Again: nothing to remove, no version.
@@ -4277,18 +3920,19 @@ fn pdq_db_emitting_config() -> String {
 async fn a_finished_tasks_hashes_go_on_a_list() {
     use crate::TaskHashes;
 
-    let f = fixture_with(&pdq_db_emitting_config()).await;
+    let f = Fixture::with_config(&pdq_db_emitting_config()).await;
     // A model whose list never loaded fails: the list comes first.
     f.engine.blocklist_create("known", "admin").await.unwrap();
-    let image = ppm(7);
+    let image = ppm(64, 64, 7);
     let hash = pdq_hex(&image);
-    let task = run_to_end(
-        &f.engine,
-        &f.storage,
-        upload(&f.engine, &image),
-        Run::Models(vec!["hash".into(), "twin".into(), "plain".into()]),
-    )
-    .await;
+    let task = f
+        .engine
+        .run_to_end(
+            &f.storage,
+            f.engine.upload(&image),
+            Run::Models(vec!["hash".into(), "twin".into(), "plain".into()]),
+        )
+        .await;
     assert_eq!(task.state, TaskState::Completed, "{task:?}");
 
     // Every result's hashes, each once (two models returned the same one).
@@ -4405,7 +4049,9 @@ async fn a_finished_tasks_hashes_go_on_a_list() {
         })
     );
     assert_eq!(
-        classify_hash(&f.engine, &f.storage, upload(&f.engine, &image)).await,
+        f.engine
+            .classify_hash(&f.storage, f.engine.upload(&image))
+            .await,
         ["known"]
     );
     // Again: left alone.
@@ -4421,22 +4067,19 @@ async fn a_videos_frame_hashes_go_on_a_list_by_time() {
         eprintln!("skipping: ffmpeg not installed");
         return;
     }
-    let f = fixture_with(&pdq_db_emitting_config()).await;
+    let f = Fixture::with_config(&pdq_db_emitting_config()).await;
     f.engine.blocklist_create("known", "admin").await.unwrap();
-    let video = apollo_media::testing::sample_video(f._dir.path());
+    let video = apollo_media::testing::sample_video(f.dir.path());
     let path = f.engine.ensure_upload_dir().unwrap().join("clip.mp4");
     std::fs::copy(&video, &path).unwrap();
     let input = Input::Bytes {
         path,
         kind: MediaKind::Video,
     };
-    let task = run_to_end(
-        &f.engine,
-        &f.storage,
-        input,
-        Run::Models(vec!["hash".into()]),
-    )
-    .await;
+    let task = f
+        .engine
+        .run_to_end(&f.storage, input, Run::Models(vec!["hash".into()]))
+        .await;
     let Some(apollo_domain::ModelOutput::Scan(scan)) = &task.items[0].results["hash"].output else {
         panic!("no scan in {task:?}");
     };
@@ -4487,33 +4130,7 @@ async fn a_videos_frame_hashes_go_on_a_list_by_time() {
     assert_eq!(stored, want);
 }
 
-/// The task `id` once it finished.
-async fn wait_terminal(storage: &Arc<dyn Storage>, id: &str) -> Task {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let task = storage.get_task(id).await.unwrap().unwrap();
-        if task.state.is_terminal() {
-            return task;
-        }
-        assert!(Instant::now() < deadline, "{id} didn't finish");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 // ------------------------------- triggers -------------------------------
-
-/// Run `run` on `input` with `engine`, and the task once it finished.
-async fn run_to_end(engine: &Engine, storage: &Arc<dyn Storage>, input: Input, run: Run) -> Task {
-    let submission = Submission {
-        input,
-        run,
-        metadata: Default::default(),
-        request_id: None,
-        content_hash: None,
-    };
-    let id = engine.submit(submission, None).await.unwrap().id;
-    wait_terminal(storage, &id).await
-}
 
 #[tokio::test]
 async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
@@ -4526,7 +4143,9 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
     let hash = || Run::Models(vec!["hash".into()]);
     let result = |task: &Task| task.items[0].results["hash"].clone();
 
-    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    let task = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+        .await;
     let r = result(&task);
     assert_eq!(r.state, ModelState::Done);
     assert_eq!(
@@ -4543,13 +4162,15 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
         [apollo_domain::ListMatch {
             hash: entry.clone(),
             category: 1,
-            distance: pdq_distance(&ppm(7), &entry),
+            distance: pdq_distance(&ppm(64, 64, 7), &entry),
             at: 0.0,
         }]
     );
     // From the cache: the same, matches included.
-    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
-    assert_eq!(cache_hits(&engine), 1);
+    let task = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+        .await;
+    assert_eq!(engine.cache_hits(), 1);
     assert_eq!(result(&task), r);
 
     // Below `min_quality`: no match, and it says it could not check.
@@ -4564,12 +4185,14 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
         .await
         .unwrap();
     for _ in 0..2 {
-        let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+        let task = engine
+            .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+            .await;
         let r = result(&task);
         assert_eq!(r.state, ModelState::Done);
         assert!(r.triggered_labels.is_empty() && r.low_quality, "{r:?}");
     }
-    assert_eq!(cache_hits(&engine), 2, "the second from the cache");
+    assert_eq!(engine.cache_hits(), 2, "the second from the cache");
 
     // Checked, and nothing within reach: clean.
     engine
@@ -4582,7 +4205,9 @@ async fn pdq_results_say_what_matched_and_when_an_image_could_not_be_checked() {
         )
         .await
         .unwrap();
-    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    let task = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+        .await;
     let r = result(&task);
     assert_eq!(r.state, ModelState::Done);
     assert!(r.triggered_labels.is_empty() && !r.low_quality, "{r:?}");
@@ -4647,9 +4272,11 @@ async fn a_result_from_the_url_cache_says_what_fired() {
             main: url.into(),
             fallback: None,
         });
-        let task = run_to_end(&engine, &storage, input, Run::Models(vec!["hash".into()])).await;
+        let task = engine
+            .run_to_end(&storage, input, Run::Models(vec!["hash".into()]))
+            .await;
         assert_eq!(task.state, TaskState::Completed, "{task:?}");
-        assert_eq!(cache_hits(&engine), i as u64 + 1);
+        assert_eq!(engine.cache_hits(), i as u64 + 1);
         let r = &task.items[0].results["hash"];
         assert_eq!(r.state, ModelState::Done);
         assert_eq!((r.triggered_labels.clone(), r.low_quality), want, "{url}");
@@ -4660,28 +4287,6 @@ async fn a_result_from_the_url_cache_says_what_fired() {
     }
 }
 
-/// Two `pdq` models, `first` and `second`, both matching any image as
-/// category 1, in the pipeline `p`: `first`'s gate stops it on category
-/// `gate`.
-fn gated_pipeline(dir: &std::path::Path, gate: u32) -> String {
-    let list = dir.join("list.txt");
-    std::fs::write(&list, format!("{} 1\n", "ab".repeat(32))).unwrap();
-    let model = |name: &str| {
-        format!(
-            "[models.{name}]\narchitecture = \"pdq\"\nhash_list = \"{}\"\n\
-             categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = 256\nmin_quality = 0\n",
-            list.display()
-        )
-    };
-    format!(
-        "{}{}[pipelines.p]\nsteps = [\n\
-         {{ model = \"first\", order = 1, stop_if = {{ labels = [{gate}], threshold = 0.01 }} }},\n\
-         {{ model = \"second\", order = 2 }},\n]\n",
-        model("first"),
-        model("second"),
-    )
-}
-
 #[tokio::test]
 async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
     let dir = tempfile::tempdir().unwrap();
@@ -4690,7 +4295,9 @@ async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
     let pipeline = || Run::Pipeline("p".into());
 
-    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let task = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), pipeline())
+        .await;
     assert_eq!(task.state, TaskState::Completed);
     let item = &task.items[0];
     assert_eq!(item.stopped_by.as_deref(), Some("first"));
@@ -4703,7 +4310,9 @@ async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
         .reload(config_in(&dir, &gated_pipeline(dir.path(), 2)), None)
         .await
         .unwrap();
-    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let task = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), pipeline())
+        .await;
     let item = &task.items[0];
     assert_eq!(item.stopped_by, None);
     assert_eq!(item.results["second"].state, ModelState::Done);
@@ -4713,7 +4322,7 @@ async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
     // gate's name stays only while a later step it skipped stays SKIPPED.
     for (skipped, want) in [(false, None), (true, Some("first"))] {
         let mut item = Item::new(
-            upload(&engine, &ppm(7)),
+            engine.upload(&ppm(64, 64, 7)),
             vec!["first".into(), "second".into()],
             Some("p".into()),
         );
@@ -4731,7 +4340,7 @@ async fn a_gate_that_fires_names_its_model_and_skips_the_rest() {
                 .unwrap()
         );
         let task = storage.get_task(&id).await.unwrap().unwrap();
-        run_resumed(&engine, task).await;
+        engine.run_resumed(task).await;
         let item = &storage.get_task(&id).await.unwrap().unwrap().items[0];
         assert_eq!(item.state, ItemState::Completed);
         assert_eq!(item.stopped_by.as_deref(), want, "skipped: {skipped}");
@@ -4773,7 +4382,7 @@ async fn a_pdq_scan_fires_on_frames_that_matched_and_says_when_none_could_be_has
     };
     let hash = || Run::Models(vec!["hash".into()]);
 
-    let task = run_to_end(&engine, &storage, clip("a.mp4"), hash()).await;
+    let task = engine.run_to_end(&storage, clip("a.mp4"), hash()).await;
     let r = &task.items[0].results["hash"];
     let Some(apollo_domain::ModelOutput::Scan(scan)) = &r.output else {
         panic!("no scan in {task:?}");
@@ -4798,7 +4407,7 @@ async fn a_pdq_scan_fires_on_frames_that_matched_and_says_when_none_could_be_has
         path: flat,
         kind: MediaKind::Video,
     };
-    let task = run_to_end(&engine, &storage, flat, hash()).await;
+    let task = engine.run_to_end(&storage, flat, hash()).await;
     let r = &task.items[0].results["hash"];
     assert_eq!(r.state, ModelState::Done);
     assert!(r.triggered_labels.is_empty() && r.low_quality, "{r:?}");
@@ -4832,13 +4441,9 @@ async fn a_scan_resumed_from_saved_frames_carries_no_config_revision() {
     };
 
     // A whole scan records the revision.
-    let task = run_to_end(
-        &engine,
-        &storage,
-        clip("a.mp4"),
-        Run::Models(vec!["hash".into()]),
-    )
-    .await;
+    let task = engine
+        .run_to_end(&storage, clip("a.mp4"), Run::Models(vec!["hash".into()]))
+        .await;
     let r = &task.items[0].results["hash"];
     assert_eq!(r.state, ModelState::Done);
     assert!(r.config_revision.is_some(), "{r:?}");
@@ -4874,7 +4479,7 @@ async fn a_scan_resumed_from_saved_frames_carries_no_config_revision() {
         .await
         .unwrap();
     let resumed = storage.get_task("resumed").await.unwrap().unwrap();
-    run_resumed(&engine, resumed).await;
+    engine.run_resumed(resumed).await;
     let task = storage.get_task("resumed").await.unwrap().unwrap();
     let r = &task.items[0].results["hash"];
     assert_eq!(r.state, ModelState::Done, "{task:?}");
@@ -4898,12 +4503,16 @@ async fn a_result_records_the_config_revision_it_was_given_under() {
 
     let first = engine.config_revision("hash").unwrap().to_string();
     assert!(first.starts_with("cfg1:"), "{first}");
-    let fresh = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    let fresh = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+        .await;
     assert_eq!(fresh.items[0].results["hash"].state, ModelState::Done);
     assert_eq!(revision(&fresh).as_deref(), Some(first.as_str()));
     // From the cache: the same.
-    let cached = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
-    assert_eq!(cache_hits(&engine), 1);
+    let cached = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+        .await;
+    assert_eq!(engine.cache_hits(), 1);
     assert_eq!(revision(&cached), revision(&fresh));
     // A plain set of models follows no pipeline.
     assert_eq!(fresh.items[0].pipeline_revision, None);
@@ -4916,7 +4525,9 @@ async fn a_result_records_the_config_revision_it_was_given_under() {
         .unwrap();
     let second = engine.config_revision("hash").unwrap().to_string();
     assert_ne!(second, first);
-    let after = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), hash()).await;
+    let after = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), hash())
+        .await;
     assert_eq!(revision(&after).as_deref(), Some(second.as_str()));
     let before = storage.get_task(&fresh.id).await.unwrap().unwrap();
     assert_eq!(revision(&before).as_deref(), Some(first.as_str()));
@@ -4952,7 +4563,9 @@ async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
         |engine: &Engine| apollo_inference::pipeline_revision(&engine.config().pipelines["p"]);
 
     let first = current(&engine);
-    let task = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let task = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), pipeline())
+        .await;
     let item = &task.items[0];
     assert_eq!(item.pipeline_revision.as_deref(), Some(first.as_str()));
     // Each result, its model's revision; a skipped one, none.
@@ -4972,7 +4585,9 @@ async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
         .unwrap();
     let second = current(&engine);
     assert_ne!(second, first);
-    let after = run_to_end(&engine, &storage, upload(&engine, &ppm(7)), pipeline()).await;
+    let after = engine
+        .run_to_end(&storage, engine.upload(&ppm(64, 64, 7)), pipeline())
+        .await;
     assert_eq!(
         after.items[0].pipeline_revision.as_deref(),
         Some(second.as_str())
@@ -4990,8 +4605,8 @@ async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
 
 #[tokio::test]
 async fn a_deleted_task_leaves_a_tombstone_that_refuses_its_key() {
-    let f = fixture_with(NSFW).await;
-    let upload = staged_upload(&f.engine, "deleted.bin");
+    let f = Fixture::with_config(NSFW).await;
+    let upload = f.engine.staged_upload("deleted.bin");
     let mut earlier = task(
         "earlier",
         TaskState::Completed,
@@ -5035,7 +4650,7 @@ async fn a_deleted_task_leaves_a_tombstone_that_refuses_its_key() {
     // holds), and the tombstone stays the key's task.
     let resubmit = Submission {
         request_id: Some("order-7".into()),
-        ..local_file_submission()
+        ..Submission::local_file()
     };
     let err = f
         .engine
@@ -5097,11 +4712,11 @@ async fn a_deleted_task_leaves_a_tombstone_that_refuses_its_key() {
 #[tokio::test]
 async fn deleting_a_running_task_stops_it_with_no_webhook() {
     let sink = Arc::new(Recorder::default());
-    let (engine, storage, _dir) =
-        engine_with_sink("[app]\nmax_concurrent = 1\n", sink.clone()).await;
+    let f = Fixture::with_sink("[app]\nmax_concurrent = 1\n", sink.clone()).await;
+    let (engine, storage) = (f.engine, f.storage);
     // The only slot is taken, so the item waits for it.
     let slot = engine.inner.gate.clone().acquire(0).await;
-    let input = upload(&engine, b"bytes");
+    let input = engine.upload(b"bytes");
     let Input::Bytes { path, .. } = &input else {
         unreachable!()
     };
@@ -5111,7 +4726,7 @@ async fn deleting_a_running_task_stops_it_with_no_webhook() {
             Submission {
                 input,
                 request_id: Some("r".into()),
-                ..local_file_submission()
+                ..Submission::local_file()
             },
             None,
         )
@@ -5124,7 +4739,7 @@ async fn deleting_a_running_task_stops_it_with_no_webhook() {
         .await,
         "the item waits for the slot"
     );
-    assert_eq!(run_lost(&engine, &id), Some(false));
+    assert_eq!(engine.run_lost(&id), Some(false));
     assert!(engine.inner.uploads.lock().unwrap().contains(&path));
     let mut watch = engine.watch(&id);
     assert_eq!(
@@ -5144,9 +4759,9 @@ async fn deleting_a_running_task_stops_it_with_no_webhook() {
     assert!(watch.next().await.unwrap().is_none());
     // The run stops at once, gives its place back and writes nothing more:
     // no cancelled state, no finished webhook.
-    in_flight_drops_to_zero(&engine).await;
+    engine.in_flight_drops_to_zero().await;
     assert!(
-        wait_within(Duration::from_secs(5), || run_lost(&engine, &id).is_none()).await,
+        wait_within(Duration::from_secs(5), || engine.run_lost(&id).is_none()).await,
         "the run ended"
     );
     assert!(!path.exists(), "the upload is removed");
@@ -5170,7 +4785,7 @@ async fn deleting_a_running_task_stops_it_with_no_webhook() {
         .submit(
             Submission {
                 request_id: Some("r".into()),
-                ..local_file_submission()
+                ..Submission::local_file()
             },
             None,
         )
@@ -5181,8 +4796,8 @@ async fn deleting_a_running_task_stops_it_with_no_webhook() {
 
 #[tokio::test]
 async fn a_run_whose_task_was_deleted_elsewhere_removes_its_upload() {
-    let f = fixture().await;
-    let upload = staged_upload(&f.engine, "elsewhere.bin");
+    let f = Fixture::new().await;
+    let upload = f.engine.staged_upload("elsewhere.bin");
     let token = "mine";
     f.storage
         .create_task(
@@ -5231,7 +4846,7 @@ async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_i
     let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
     let engine = Engine::new(Arc::new(config), Arc::new(store), None);
     let key = engine.cache_key("hash").unwrap();
-    let content = blake3_hex(&ppm(7));
+    let content = blake3_hex(&ppm(64, 64, 7));
     let submit = |input: Input| Submission {
         input,
         run: Run::Models(vec!["hash".into()]),
@@ -5253,7 +4868,7 @@ async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_i
 
     // Held at its first storage call after the model started; the task is
     // deleted straight in the database meanwhile, as another instance would.
-    let input = upload(&engine, &ppm(7));
+    let input = engine.upload(&ppm(64, 64, 7));
     let path = path_of(&input);
     gate.shut_after("upsert_model_result", false);
     let id = engine.submit(submit(input), None).await.unwrap().id;
@@ -5265,10 +4880,10 @@ async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_i
     assert_eq!(deleted.uploads, std::slice::from_ref(&path));
     assert!(path.exists(), "its run still has it");
     // This run never hears that its claim is gone: it just finishes.
-    assert_eq!(run_lost(&engine, &id), Some(false));
+    assert_eq!(engine.run_lost(&id), Some(false));
     gate.open();
     assert!(
-        wait_within(Duration::from_secs(10), || run_lost(&engine, &id).is_none()
+        wait_within(Duration::from_secs(10), || engine.run_lost(&id).is_none()
             && !path.exists())
         .await,
         "the run ended and removed the upload"
@@ -5279,7 +4894,7 @@ async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_i
     assert!(tomb.items.is_empty());
 
     // Deleted between its result's write and the cache's: not cached either.
-    let input = upload(&engine, &ppm(7));
+    let input = engine.upload(&ppm(64, 64, 7));
     gate.hold_call("cache_store");
     let id = engine.submit(submit(input), None).await.unwrap().id;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -5294,13 +4909,13 @@ async fn a_run_that_ends_after_its_task_was_deleted_caches_nothing_and_removes_i
     sqlite.delete_task(&id).await.unwrap().unwrap();
     gate.release_call();
     assert!(
-        wait_within(Duration::from_secs(10), || run_lost(&engine, &id).is_none()).await,
+        wait_within(Duration::from_secs(10), || engine.run_lost(&id).is_none()).await,
         "the run ended"
     );
     assert!(!cached().await, "the deleted content is not cached again");
 
     // The same content in a task that isn't deleted is cached.
-    let input = upload(&engine, &ppm(7));
+    let input = engine.upload(&ppm(64, 64, 7));
     let id = engine.submit(submit(input), None).await.unwrap().id;
     wait_terminal(&sqlite, &id).await;
     assert!(cached().await);
@@ -5315,10 +4930,12 @@ async fn content_whose_hash_was_not_stored_is_not_cached() {
     let hash_failures = failing.hash_failures.clone();
     let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
     let key = engine.cache_key("hash").unwrap();
-    let content = blake3_hex(&ppm(7));
+    let content = blake3_hex(&ppm(64, 64, 7));
     let run = || async {
-        let input = upload(&engine, &ppm(7));
-        let task = run_to_end(&engine, &sqlite, input, Run::Models(vec!["hash".into()])).await;
+        let input = engine.upload(&ppm(64, 64, 7));
+        let task = engine
+            .run_to_end(&sqlite, input, Run::Models(vec!["hash".into()]))
+            .await;
         assert_eq!(task.state, TaskState::Completed, "{task:?}");
         let cached = sqlite.cache_lookup(&content, "hash", &key, 0).await;
         (
@@ -5343,13 +4960,13 @@ async fn a_delete_that_fails_halfway_stops_the_run_and_can_be_repeated() {
         .store(1, std::sync::atomic::Ordering::SeqCst);
     let engine = Engine::new(Arc::new(config), Arc::new(failing), None);
     let slot = engine.inner.gate.clone().acquire(0).await;
-    let input = upload(&engine, b"bytes");
+    let input = engine.upload(b"bytes");
     let Input::Bytes { path, .. } = input.clone() else {
         unreachable!()
     };
     let submission = Submission {
         input,
-        ..local_file_submission()
+        ..Submission::local_file()
     };
     let id = engine.submit(submission, None).await.unwrap().id;
     assert!(
@@ -5368,7 +4985,7 @@ async fn a_delete_that_fails_halfway_stops_the_run_and_can_be_repeated() {
     );
     // The run still stops at once, and takes its upload along.
     assert!(
-        wait_within(Duration::from_secs(5), || run_lost(&engine, &id).is_none()
+        wait_within(Duration::from_secs(5), || engine.run_lost(&id).is_none()
             && !path.exists())
         .await,
         "the run ended"
@@ -5430,13 +5047,14 @@ async fn no_webhook_event_is_sent_for_a_deleted_task() {
 
 #[tokio::test]
 async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
-    let (engine, storage, release, _dir) = held_engine(false).await;
+    let (f, release) = Fixture::held(false).await;
+    let (engine, storage) = (f.engine, f.storage);
     let submitting = {
         let engine = engine.clone();
         tokio::spawn(async move {
             let submission = Submission {
                 request_id: Some("r".into()),
-                ..local_file_submission()
+                ..Submission::local_file()
             };
             engine.submit(submission, Some("alice".into())).await
         })
@@ -5464,7 +5082,7 @@ async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
             if *m == format!("task '{id}' was deleted; use a new request_id")),
         "{err}"
     );
-    in_flight_drops_to_zero(&engine).await;
+    engine.in_flight_drops_to_zero().await;
     assert_eq!(
         storage.get_task(&id).await.unwrap().unwrap().state,
         TaskState::Deleted
@@ -5473,9 +5091,9 @@ async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
 
 #[tokio::test]
 async fn the_hourly_sweep_removes_only_old_uploads_of_this_process_tasks() {
-    let f = fixture().await;
+    let f = Fixture::new().await;
     let staged = |name: &str, age_secs: u64| {
-        let path = staged_upload(&f.engine, name);
+        let path = f.engine.staged_upload(name);
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -5517,28 +5135,6 @@ async fn the_hourly_sweep_removes_only_old_uploads_of_this_process_tasks() {
 
 // -------------------------- results that fail to store --------------------------
 
-/// An engine with the `toml` given, on SQLite behind a
-/// [`Stalled`](crate::testing::Stalled) store whose calls can be made to fail.
-async fn failing_engine(
-    toml: impl FnOnce(&std::path::Path) -> String,
-) -> (
-    Engine,
-    Arc<dyn Storage>,
-    crate::testing::StallGate,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir, &toml(dir.path()));
-    let sqlite = apollo_storage::open(&config.database).await.unwrap();
-    let (store, gate) = crate::testing::Stalled::new(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(store), None);
-    (engine, sqlite, gate, dir)
-}
-
-fn hash_only() -> Run {
-    Run::Models(vec!["hash".into()])
-}
-
 /// `hash` gates `nsfw` (never loaded): any image stops the pipeline after
 /// `hash`, so `nsfw` is Skipped.
 fn gated_by_hash(dir: &std::path::Path, max_retries: u32) -> String {
@@ -5553,11 +5149,12 @@ fn gated_by_hash(dir: &std::path::Path, max_retries: u32) -> String {
 
 #[tokio::test]
 async fn a_result_that_cant_be_stored_is_run_again_before_the_item_completes() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| pdq_config(dir, 1)).await;
+    let (f, gate) = Fixture::failing(|dir| pdq_config(dir, 1)).await;
+    let (engine, storage) = (f.engine, f.storage);
     // The first write (processing) lands, the result's doesn't.
     gate.fail_call("upsert_model_result", 1, 1);
-    let input = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, input, hash_only()).await;
+    let input = engine.upload(&ppm(64, 64, 7));
+    let task = engine.run_to_end(&storage, input, Run::hash_only()).await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Completed, "{task:?}");
@@ -5567,11 +5164,12 @@ async fn a_result_that_cant_be_stored_is_run_again_before_the_item_completes() {
 
 #[tokio::test]
 async fn a_result_that_never_stores_fails_the_item_with_an_error_naming_the_model() {
-    let (engine, storage, gate, _dir) =
-        failing_engine(|dir| format!("[app]\nmax_retries = 0\n{}", pdq_config(dir, 1))).await;
+    let (f, gate) =
+        Fixture::failing(|dir| format!("[app]\nmax_retries = 0\n{}", pdq_config(dir, 1))).await;
+    let (engine, storage) = (f.engine, f.storage);
     gate.fail_call("upsert_model_result", 1, 1);
-    let input = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, input, hash_only()).await;
+    let input = engine.upload(&ppm(64, 64, 7));
+    let task = engine.run_to_end(&storage, input, Run::hash_only()).await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Failed, "{task:?}");
@@ -5586,28 +5184,32 @@ async fn a_result_that_never_stores_fails_the_item_with_an_error_naming_the_mode
 
 #[tokio::test]
 async fn a_cache_hit_that_cant_be_stored_is_run_again_before_the_item_completes() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| pdq_config(dir, 1)).await;
-    let first = upload(&engine, &ppm(7));
-    run_to_end(&engine, &storage, first, hash_only()).await;
+    let (f, gate) = Fixture::failing(|dir| pdq_config(dir, 1)).await;
+    let (engine, storage) = (f.engine, f.storage);
+    let first = engine.upload(&ppm(64, 64, 7));
+    engine.run_to_end(&storage, first, Run::hash_only()).await;
     // The same bytes again: served from the cache, whose write fails once.
     gate.fail_call("upsert_model_result", 0, 1);
-    let again = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, again, hash_only()).await;
+    let again = engine.upload(&ppm(64, 64, 7));
+    let task = engine.run_to_end(&storage, again, Run::hash_only()).await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Completed, "{task:?}");
     let hash = item.results.get("hash");
     assert_eq!(hash.map(|r| r.state), Some(ModelState::Done), "{task:?}");
     assert_eq!(item.retries, 1, "{task:?}");
-    assert_eq!(cache_hits(&engine), 1, "a hit counts once it is stored");
+    assert_eq!(engine.cache_hits(), 1, "a hit counts once it is stored");
 }
 
 #[tokio::test]
 async fn a_url_cache_hit_that_cant_be_stored_runs_the_item_instead_of_completing_it() {
-    let (engine, storage, gate, _dir) =
-        failing_engine(|dir| format!("[app]\nmax_retries = 0\n{}", pdq_config(dir, 1))).await;
+    let (f, gate) =
+        Fixture::failing(|dir| format!("[app]\nmax_retries = 0\n{}", pdq_config(dir, 1))).await;
+    let (engine, storage) = (f.engine, f.storage);
     let output = apollo_domain::ModelOutput::Classification(
-        classify_hash_output(&engine, &storage, upload(&engine, &ppm(7))).await,
+        engine
+            .classify_hash_output(&storage, engine.upload(&ppm(64, 64, 7)))
+            .await,
     );
     // Nothing listens there: run for real, the item fails to fetch.
     let input = Input::Image(apollo_domain::Url {
@@ -5636,7 +5238,7 @@ async fn a_url_cache_hit_that_cant_be_stored_runs_the_item_instead_of_completing
         .unwrap();
 
     gate.fail_call("upsert_model_result", 0, 1);
-    let task = run_to_end(&engine, &storage, input, hash_only()).await;
+    let task = engine.run_to_end(&storage, input, Run::hash_only()).await;
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Failed, "{task:?}");
     assert_ne!(
@@ -5648,11 +5250,14 @@ async fn a_url_cache_hit_that_cant_be_stored_runs_the_item_instead_of_completing
 
 #[tokio::test]
 async fn a_skip_that_cant_be_stored_is_written_again_before_the_pipeline_completes() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| gated_by_hash(dir, 3)).await;
+    let (f, gate) = Fixture::failing(|dir| gated_by_hash(dir, 3)).await;
+    let (engine, storage) = (f.engine, f.storage);
     // `hash` processing and done land, `nsfw` Skipped doesn't.
     gate.fail_call("upsert_model_result", 2, 1);
-    let input = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, input, Run::Pipeline("gated".into())).await;
+    let input = engine.upload(&ppm(64, 64, 7));
+    let task = engine
+        .run_to_end(&storage, input, Run::Pipeline("gated".into()))
+        .await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Completed, "{task:?}");
@@ -5664,10 +5269,13 @@ async fn a_skip_that_cant_be_stored_is_written_again_before_the_pipeline_complet
 
 #[tokio::test]
 async fn a_skip_that_never_stores_fails_the_pipeline() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| gated_by_hash(dir, 0)).await;
+    let (f, gate) = Fixture::failing(|dir| gated_by_hash(dir, 0)).await;
+    let (engine, storage) = (f.engine, f.storage);
     gate.fail_call("upsert_model_result", 2, 1);
-    let input = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, input, Run::Pipeline("gated".into())).await;
+    let input = engine.upload(&ppm(64, 64, 7));
+    let task = engine
+        .run_to_end(&storage, input, Run::Pipeline("gated".into()))
+        .await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Failed, "{task:?}");
@@ -5687,9 +5295,10 @@ async fn a_scan_checkpoint_that_cant_be_read_retries_the_scan() {
         eprintln!("skipping: ffmpeg not installed");
         return;
     }
-    let (engine, storage, gate, dir) = failing_engine(|_| pdq_db_config(256)).await;
+    let (f, gate) = Fixture::failing(|_| pdq_db_config(256)).await;
+    let (engine, storage) = (f.engine, f.storage);
     engine.blocklist_create("known", "admin").await.unwrap();
-    let video = apollo_media::testing::sample_video(dir.path());
+    let video = apollo_media::testing::sample_video(f.dir.path());
     let path = engine.ensure_upload_dir().unwrap().join("clip.mp4");
     std::fs::copy(&video, &path).unwrap();
     // The first read only checks for a checkpoint; the scan's own read fails.
@@ -5698,7 +5307,7 @@ async fn a_scan_checkpoint_that_cant_be_read_retries_the_scan() {
         path,
         kind: MediaKind::Video,
     };
-    let task = run_to_end(&engine, &storage, input, hash_only()).await;
+    let task = engine.run_to_end(&storage, input, Run::hash_only()).await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Completed, "{task:?}");
@@ -5719,11 +5328,14 @@ fn two_hashes(dir: &std::path::Path, max_retries: u32) -> String {
 
 #[tokio::test]
 async fn a_pipeline_steps_result_that_cant_be_stored_is_run_again_before_the_pipeline_completes() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| gated_by_hash(dir, 3)).await;
+    let (f, gate) = Fixture::failing(|dir| gated_by_hash(dir, 3)).await;
+    let (engine, storage) = (f.engine, f.storage);
     // `hash` processing lands, its result doesn't.
     gate.fail_call("upsert_model_result", 1, 1);
-    let input = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, input, Run::Pipeline("gated".into())).await;
+    let input = engine.upload(&ppm(64, 64, 7));
+    let task = engine
+        .run_to_end(&storage, input, Run::Pipeline("gated".into()))
+        .await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Completed, "{task:?}");
@@ -5735,10 +5347,13 @@ async fn a_pipeline_steps_result_that_cant_be_stored_is_run_again_before_the_pip
 
 #[tokio::test]
 async fn a_pipeline_steps_result_that_never_stores_fails_the_pipeline_naming_the_model() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| gated_by_hash(dir, 0)).await;
+    let (f, gate) = Fixture::failing(|dir| gated_by_hash(dir, 0)).await;
+    let (engine, storage) = (f.engine, f.storage);
     gate.fail_call("upsert_model_result", 1, 1);
-    let input = upload(&engine, &ppm(7));
-    let task = run_to_end(&engine, &storage, input, Run::Pipeline("gated".into())).await;
+    let input = engine.upload(&ppm(64, 64, 7));
+    let task = engine
+        .run_to_end(&storage, input, Run::Pipeline("gated".into()))
+        .await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Failed, "{task:?}");
@@ -5753,12 +5368,13 @@ async fn a_pipeline_steps_result_that_never_stores_fails_the_pipeline_naming_the
 
 #[tokio::test]
 async fn in_a_parallel_set_only_the_model_whose_result_wasnt_stored_runs_again() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| two_hashes(dir, 3)).await;
+    let (f, gate) = Fixture::failing(|dir| two_hashes(dir, 3)).await;
+    let (engine, storage) = (f.engine, f.storage);
     // `hash2` processing lands, its result doesn't; `hash`'s all land.
     gate.fail_results_of("hash2", 1, 1);
-    let input = upload(&engine, &ppm(7));
+    let input = engine.upload(&ppm(64, 64, 7));
     let run = Run::Models(vec!["hash".into(), "hash2".into()]);
-    let task = run_to_end(&engine, &storage, input, run).await;
+    let task = engine.run_to_end(&storage, input, run).await;
 
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Completed, "{task:?}");
@@ -5767,16 +5383,19 @@ async fn in_a_parallel_set_only_the_model_whose_result_wasnt_stored_runs_again()
     assert_eq!(item.retries, 1, "{task:?}");
     // The retry ran `hash2` for real (a result that wasn't stored isn't cached
     // either). `hash`, whose result is cached, would count a hit if it ran again.
-    assert_eq!(cache_hits(&engine), 0, "{task:?}");
+    assert_eq!(engine.cache_hits(), 0, "{task:?}");
 }
 
 #[tokio::test]
 async fn url_cache_hits_count_only_once_all_of_them_are_stored() {
-    let (engine, storage, gate, _dir) = failing_engine(|dir| two_hashes(dir, 0)).await;
+    let (f, gate) = Fixture::failing(|dir| two_hashes(dir, 0)).await;
+    let (engine, storage) = (f.engine, f.storage);
     let output = apollo_domain::ModelOutput::Classification(
-        classify_hash_output(&engine, &storage, upload(&engine, &ppm(7))).await,
+        engine
+            .classify_hash_output(&storage, engine.upload(&ppm(64, 64, 7)))
+            .await,
     );
-    let hits_before = cache_hits(&engine);
+    let hits_before = engine.cache_hits();
     // Nothing listens there: run for real, the item fails to fetch.
     let input = Input::Image(apollo_domain::Url {
         main: "http://127.0.0.1:1/a.png".into(),
@@ -5808,10 +5427,10 @@ async fn url_cache_hits_count_only_once_all_of_them_are_stored() {
     // `hash`'s cached result is stored, `hash2`'s isn't.
     gate.fail_results_of("hash2", 0, 1);
     let run = Run::Models(vec!["hash".into(), "hash2".into()]);
-    let task = run_to_end(&engine, &storage, input, run).await;
+    let task = engine.run_to_end(&storage, input, run).await;
     assert_eq!(task.items[0].state, ItemState::Failed, "{task:?}");
     assert_eq!(
-        cache_hits(&engine),
+        engine.cache_hits(),
         hits_before,
         "no hit counted for a url cache that wasn't used: {task:?}"
     );
@@ -5833,17 +5452,18 @@ async fn silent_server() -> (tokio::net::TcpListener, Input) {
 #[tokio::test]
 async fn a_cancel_ends_a_download_at_once_and_frees_its_slot() {
     use tokio::io::AsyncReadExt;
-    let (engine, storage, _gate, _dir) = failing_engine(|dir| {
+    let (f, _gate) = Fixture::failing(|dir| {
         format!(
             "[limits]\nblock_private_ips = false\n{}",
             pdq_config(dir, 1)
         )
     })
     .await;
+    let (engine, storage) = (f.engine, f.storage);
     let (listener, input) = silent_server().await;
     let submission = Submission {
         input,
-        run: hash_only(),
+        run: Run::hash_only(),
         metadata: Default::default(),
         request_id: None,
         content_hash: None,
@@ -5859,14 +5479,14 @@ async fn a_cancel_ends_a_download_at_once_and_frees_its_slot() {
         .expect("the download stopped")
         .ok();
     // The item counts as in flight until it is stored as cancelled.
-    in_flight_drops_to_zero(&engine).await;
+    engine.in_flight_drops_to_zero().await;
     let task = wait_terminal(&storage, &id).await;
     assert_eq!(task.items[0].state, ItemState::Cancelled, "{task:?}");
 }
 
 #[tokio::test]
 async fn a_download_that_times_out_is_retried_then_fails_naming_the_setting() {
-    let (engine, storage, _gate, _dir) = failing_engine(|dir| {
+    let (f, _gate) = Fixture::failing(|dir| {
         format!(
             "[app]\nmax_retries = 1\n\
              [limits]\nblock_private_ips = false\nconnect_timeout = 0\nread_timeout = 1\n{}",
@@ -5874,8 +5494,9 @@ async fn a_download_that_times_out_is_retried_then_fails_naming_the_setting() {
         )
     })
     .await;
+    let (engine, storage) = (f.engine, f.storage);
     let (_listener, input) = silent_server().await;
-    let task = run_to_end(&engine, &storage, input, hash_only()).await;
+    let task = engine.run_to_end(&storage, input, Run::hash_only()).await;
     let item = &task.items[0];
     assert_eq!(item.state, ItemState::Failed, "{task:?}");
     assert_eq!(item.retries, 1, "{task:?}");

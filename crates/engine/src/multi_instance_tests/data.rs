@@ -21,7 +21,7 @@ async fn one_request_id_through_two_instances_makes_two_tasks() {
         ) -> (usize, bool, bool) {
             let keyed = || Submission {
                 request_id: Some(request_id.to_string()),
-                ..refused()
+                ..Submission::local_file()
             };
             let (first, retry) = (keyed(), keyed());
             let (owner_a, owner_b) = (owner.map(String::from), owner.map(String::from));
@@ -436,7 +436,11 @@ async fn a_task_no_instance_can_run_is_failed_once_stale() {
         // (past the grace): nobody that looked could run it.
         let task = Task::new(
             uuid::Uuid::new_v4().to_string(),
-            vec![Item::new(refused().input, vec!["gone".into()], None)],
+            vec![Item::new(
+                Submission::local_file().input,
+                vec!["gone".into()],
+                None,
+            )],
             None,
         );
         let crashed = apollo_storage::Lease {
@@ -490,7 +494,7 @@ async fn a_node_takes_its_own_pinned_task_back_even_when_full() {
         let busy = origin.next("a downloads its new work").await;
         let room = back
             .on(|e| async move {
-                let probe = refused();
+                let probe = Submission::local_file();
                 e.check_submission(&probe.input, &probe.run).is_ok()
             })
             .await;

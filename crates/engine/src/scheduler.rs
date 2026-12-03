@@ -2335,7 +2335,7 @@ fn has_text(text: &TextOutput, fetched: &Fetched) -> bool {
 }
 
 /// Lowercase-hex BLAKE3 of a byte slice.
-fn blake3_hex(bytes: &[u8]) -> String {
+pub(crate) fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 

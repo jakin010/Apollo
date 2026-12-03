@@ -7,9 +7,6 @@ use super::*;
 
 use crate::{Database, HAND_BACK_LIMIT};
 
-/// Redelivery every second, to the fleet's receiver.
-const REDELIVERY: &str = "[webhook]\nurl = \"http://127.0.0.1:9\"\nredelivery_secs = 1\n";
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draining_instance_takes_nothing_over() {
     fleet_test(|fleet| async move {
@@ -23,7 +20,7 @@ async fn a_draining_instance_takes_nothing_over() {
         let t = a.submit(image_at(&origin.url("/t.png"))).await.id;
         let _download = origin.next("a downloads the input").await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let w = a.submit(refused()).await.id;
+        let w = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         assert!(b.engine.lifecycle().drain());
         a.crash();

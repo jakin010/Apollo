@@ -185,7 +185,7 @@ async fn a_starting_instance_resends_a_webhook_being_delivered() {
         let a = fleet.start("a", NSFW).await;
         let b = fleet.start("b", NSFW).await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
 
         // B starts while A's delivery is on its way.
@@ -220,7 +220,7 @@ async fn a_running_instance_resends_a_webhook_being_delivered() {
         let webhook = "[webhook]\nurl = \"http://127.0.0.1:9\"\nredelivery_secs = 1\n";
         let _b = fleet.start("b", &format!("{webhook}{NSFW}")).await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
 
         // A's delivery is on its way through a few of B's redelivery rounds.
@@ -277,7 +277,7 @@ async fn a_starting_instance_counts_others_work_as_its_own() {
         let held = b.in_flight();
         let room = b
             .on(|e| async move {
-                let probe = refused();
+                let probe = Submission::local_file();
                 e.check_submission(&probe.input, &probe.run)
                     .map_err(|e| e.to_string())
             })
@@ -310,7 +310,7 @@ async fn a_task_cancelled_while_failed_as_poison_ends_cancelled() {
         let mut task = Task::new(
             uuid::Uuid::new_v4().to_string(),
             vec![apollo_domain::Item::new(
-                refused().input,
+                Submission::local_file().input,
                 vec!["nsfw".into()],
                 None,
             )],

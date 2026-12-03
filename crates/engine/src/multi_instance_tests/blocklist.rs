@@ -27,12 +27,6 @@ fn pdq_db_model_unpolled(list: &str) -> String {
     pdq_db_model(list).replace("poll_secs = 1", "poll_secs = 3600")
 }
 
-/// The PDQ hash of the image `bytes`.
-fn pdq_hex(bytes: &[u8]) -> String {
-    let image = apollo_media::decode_image(bytes, None).unwrap();
-    apollo_inference::pdq_hash(&image).0.to_string()
-}
-
 fn entry(hash: &str) -> apollo_domain::BlockedHash {
     apollo_domain::BlockedHash {
         hash: hash.to_string(),

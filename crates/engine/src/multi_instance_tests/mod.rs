@@ -47,10 +47,9 @@ use apollo_storage::{
 };
 use tokio::sync::Semaphore;
 
+use crate::scheduler::blake3_hex;
+use crate::testing::{NSFW, REDELIVERY, WAIT, pdq_hex, ppm, wait_within};
 use crate::{Engine, EventKind, Run, Submission, Submitted, TaskEvent, WebhookError, WebhookSink};
-
-/// The longest any one wait may take before the test fails.
-const WAIT: Duration = Duration::from_secs(20);
 
 /// A one-second lease: renewed every third of a second, taken over a second
 /// after it lapses, and an instance is settled (may take lapsed ones over) a
@@ -59,9 +58,6 @@ const SHORT_LEASE: &str = "[database]\nlease_secs = 1\n";
 
 /// [`SHORT_LEASE`], in time.
 const LEASE: Duration = Duration::from_secs(1);
-
-/// An image model that is never loaded: an item fails before reaching it.
-const NSFW: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n";
 
 /// Run a test against a fresh database and a fresh [`Fleet`], then remove the
 /// database, also when the test panics. Skipped without a SurrealDB server.
@@ -288,7 +284,7 @@ impl Instance {
 
     /// Items this instance has accepted or resumed and not finished.
     fn in_flight(&self) -> usize {
-        self.engine.inner.in_flight.load(Ordering::SeqCst)
+        self.engine.in_flight()
     }
 
     /// Claim `id` now, in `mode`, and start running it, as a takeover of it
@@ -329,13 +325,7 @@ impl Instance {
     /// claim, or stopped for want of a renewal); `None` when it has no run of
     /// `id`.
     fn run_lost(&self, id: &str) -> Option<bool> {
-        self.engine
-            .inner
-            .runs
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|r| r.lost())
+        self.engine.run_lost(id)
     }
 
     /// Whether this instance's run of `id` has stopped: it writes nothing more,
@@ -360,13 +350,7 @@ impl Instance {
     /// A new upload of `bytes` in this instance's upload directory, as an
     /// inline-bytes `Classify` stages it.
     fn stage(&self, bytes: &[u8]) -> PathBuf {
-        let path = self
-            .engine
-            .ensure_upload_dir()
-            .unwrap()
-            .join(format!("{}.bin", uuid::Uuid::new_v4()));
-        std::fs::write(&path, bytes).unwrap();
-        path
+        self.engine.stage(bytes)
     }
 
     /// Hold this instance's next `times` storage writes that `matches` picks,
@@ -526,20 +510,6 @@ async fn wait_until(what: impl Display, mut done: impl FnMut() -> bool) {
         wait_within(WAIT, &mut done).await,
         "timed out waiting until {what}"
     );
-}
-
-/// Whether `done` became true within `limit`.
-async fn wait_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + limit;
-    loop {
-        if done() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 /// Calls that wait until the test lets them go.
@@ -1261,12 +1231,6 @@ fn image_at(url: &str) -> Submission {
     }
 }
 
-/// A submission whose fetch is refused at once (local files are off), so its
-/// task finishes without the network or a model.
-fn refused() -> Submission {
-    image_at("file:///nonexistent/apollo-test.png")
-}
-
 /// The staged upload at `path`, as an image.
 fn uploaded(path: &Path) -> Submission {
     Submission {
@@ -1274,28 +1238,8 @@ fn uploaded(path: &Path) -> Submission {
             path: path.to_path_buf(),
             kind: MediaKind::Image,
         },
-        ..refused()
+        ..Submission::local_file()
     }
-}
-
-/// A `w`×`h` binary PPM image, its pixels varied by `seed`.
-fn ppm(w: u32, h: u32, seed: u8) -> Vec<u8> {
-    let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for y in 0..h {
-        for x in 0..w {
-            bytes.extend([
-                (x * 4) as u8 ^ seed,
-                (y * 4) as u8,
-                ((x + y) * 2) as u8 ^ seed,
-            ]);
-        }
-    }
-    bytes
-}
-
-/// The cache's key for `bytes` (lowercase hex BLAKE3).
-fn blake3_hex(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
 }
 
 /// Not ignored: checks the harness itself, so it runs wherever a SurrealDB
@@ -1310,7 +1254,7 @@ async fn instances_share_only_the_database() {
         assert_ne!(a.engine.upload_dir(), b.engine.upload_dir());
 
         // A task A finishes is visible to B, through the database only.
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         a.wait_idle().await;
         fleet.log.delivered("a", &t).await;
         let seen = b
@@ -1341,7 +1285,7 @@ async fn instances_share_only_the_database() {
 
         // A held write waits for the test.
         let hold = a.hold_storage(1, |c| matches!(c, Call::CreateTask(_)));
-        let submitting = a.spawn(|e| async move { e.submit(refused(), None).await });
+        let submitting = a.spawn(|e| async move { e.submit(Submission::local_file(), None).await });
         hold.entered("a stores a task").await;
         assert!(!submitting.is_finished());
         hold.release();
@@ -1356,9 +1300,9 @@ async fn instances_share_only_the_database() {
         let t = a.submit(image_at(&origin.url("/t.png"))).await.id;
         let _download = origin.next("a downloads the input").await;
         let engine_a = a.engine.clone();
-        assert_eq!(engine_a.inner.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(engine_a.in_flight(), 1);
         let _ = a.crash();
-        assert_eq!(engine_a.inner.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(engine_a.in_flight(), 0);
         assert_eq!(fleet.task(&t).await.state, TaskState::Processing);
     })
     .await;

@@ -4,9 +4,6 @@
 
 use super::*;
 
-/// Redelivery every second, to the fleet's receiver.
-const REDELIVERY: &str = "[webhook]\nurl = \"http://127.0.0.1:9\"\nredelivery_secs = 1\n";
-
 /// How many times `who` claimed the delivery of `task`'s webhook.
 fn claims_of(fleet: &Fleet, who: &str, task: &str) -> usize {
     fleet.log.count(|w, c| {
@@ -24,7 +21,7 @@ async fn a_crashed_instances_webhook_is_sent_once_its_claim_lapses() {
             .await;
         b.recover().await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         let (holder, live) = fleet.db.delivery_claim(&t, 0).await;
         assert!(
@@ -50,7 +47,7 @@ async fn a_slow_delivery_keeps_its_claim() {
             .await;
         b.recover().await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
 
         // A's delivery takes three leases, through B's redelivery rounds
@@ -79,7 +76,7 @@ async fn a_failed_delivery_is_taken_by_the_next_round() {
         b.recover().await;
         // A's receiver refuses all three of A's attempts.
         a.fail_webhooks(3);
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         fleet
             .log
             .wait_for("a hands the delivery back", |who, c| {
@@ -99,7 +96,7 @@ async fn an_instance_with_another_webhook_leaves_the_fleets_events() {
         let toml = format!("{REDELIVERY}{SHORT_LEASE}{NSFW}");
         let a = fleet.start("a", &format!("{SHORT_LEASE}{NSFW}")).await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         a.crash();
 
@@ -132,7 +129,7 @@ async fn an_instance_with_webhooks_off_settles_only_its_own_items() {
         let a = fleet.start("a", &format!("{SHORT_LEASE}{NSFW}")).await;
         // A gives up on its event: it's pending, and anyone's to send.
         a.fail_webhooks(3);
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         fleet
             .log
             .wait_for("a hands the delivery back", |who, c| {
@@ -154,7 +151,7 @@ async fn an_instance_with_webhooks_off_settles_only_its_own_items() {
         );
 
         // B's own task leaves nothing pending.
-        let own = b.submit(refused()).await.id;
+        let own = b.submit(Submission::local_file()).await.id;
         fleet
             .log
             .wait_for("b fails its task's item", |who, c| {
@@ -184,7 +181,7 @@ async fn a_start_sends_a_crashed_instances_event_without_a_redelivery_loop() {
     fleet_test(|fleet| async move {
         let a = fleet.start("a", &format!("{SHORT_LEASE}{NSFW}")).await;
         let hold = a.hold_webhook(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)));
-        let t = a.submit(refused()).await.id;
+        let t = a.submit(Submission::local_file()).await.id;
         hold.entered("a delivers the finished webhook").await;
         a.crash();
 
