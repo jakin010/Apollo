@@ -81,7 +81,8 @@ mod tests {
     use super::*;
 
     fn model(toml: &str) -> ModelConfig {
-        apollo_config::load::from_str(&format!("[models.m]\n{toml}"))
+        format!("[models.m]\n{toml}")
+            .parse::<apollo_config::Config>()
             .unwrap()
             .models
             .remove("m")

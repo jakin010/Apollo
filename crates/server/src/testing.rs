@@ -28,7 +28,7 @@ pub(crate) async fn fixture() -> Fixture {
 /// A fixture whose config also has the TOML given (models are never loaded).
 pub(crate) async fn fixture_with(toml: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let mut config: Config = apollo_config::load::from_str(toml).unwrap();
+    let mut config: Config = toml.parse::<Config>().unwrap();
     config.validate().unwrap();
     config.database = DatabaseConfig {
         sqlite: Some(SqliteConfig {

@@ -26,7 +26,7 @@ use anyhow::{Context, anyhow, bail};
 use clap::Args;
 use serde::Serialize;
 
-use apollo_config::{Config, edit, load};
+use apollo_config::{Config, ConfigDocument};
 use apollo_domain::{
     Architecture, Input, ItemState, Label, ModelOutput, ModelState, OutputKind, Url,
 };
@@ -318,16 +318,8 @@ fn calibration_config(
 
 /// A taxonomy file's text with every category `threshold` removed.
 fn without_thresholds(path: &Path) -> anyhow::Result<String> {
-    let mut doc = edit::load_document(path)?;
-    for (_, parent) in doc.as_table_mut().iter_mut() {
-        if let Some(parent) = parent.as_table_like_mut() {
-            for (_, child) in parent.iter_mut() {
-                if let Some(child) = child.as_table_like_mut() {
-                    child.remove("threshold");
-                }
-            }
-        }
-    }
+    let mut doc = ConfigDocument::load(path)?;
+    doc.remove_thresholds();
     Ok(doc.to_string())
 }
 
@@ -567,7 +559,7 @@ struct Report {
 }
 
 async fn calibrate(args: CalibrateArgs) -> anyhow::Result<()> {
-    let config = load::load(args.config.as_deref()).context("loading config")?;
+    let config = Config::load(args.config.as_deref()).context("loading config")?;
     config.validate().context("config is invalid")?;
     let model_cfg = config
         .models
@@ -702,7 +694,7 @@ async fn calibrate(args: CalibrateArgs) -> anyhow::Result<()> {
         written: Vec::new(),
     };
     if args.write {
-        let path = args.config.clone().unwrap_or_else(load::default_path);
+        let path = args.config.clone().unwrap_or_else(Config::default_path);
         report.written = write_thresholds(&path, &args.model, &model_cfg, &report.labels)?;
     }
     if args.json {
@@ -740,10 +732,10 @@ fn write_thresholds(
                 highest = highest.max(p.threshold);
             }
             let value = toml_threshold(highest);
-            let mut doc = edit::load_document(config_path)?;
+            let mut doc = ConfigDocument::load(config_path)?;
             let key = format!("models.{model}.trigger.threshold");
-            edit::set_value(&mut doc, &key, value.into())?;
-            edit::save_document(config_path, &doc)?;
+            doc.set_value(&key, value.into())?;
+            doc.save(config_path)?;
             written.push(format!("{key} = {value} in {}", config_path.display()));
         }
     }
@@ -751,7 +743,7 @@ fn write_thresholds(
     // Per-category thresholds in the taxonomy file.
     if let Some(file) = &cfg.taxonomy_file {
         let taxonomy = apollo_config::Taxonomy::load(Path::new(file))?;
-        let mut doc = edit::load_document(Path::new(file))?;
+        let mut doc = ConfigDocument::load(Path::new(file))?;
         let mut changed = false;
         for l in labels {
             let (Some(p), Some(child)) = (
@@ -761,12 +753,12 @@ fn write_thresholds(
                 continue;
             };
             let value = toml_threshold(p.threshold);
-            edit::set_value(&mut doc, &format!("{}.threshold", child.name), value.into())?;
+            doc.set_value(&format!("{}.threshold", child.name), value.into())?;
             written.push(format!("{}.threshold = {value} in {file}", child.name));
             changed = true;
         }
         if changed {
-            edit::save_document(Path::new(file), &doc)?;
+            doc.save(Path::new(file))?;
         }
     }
 
@@ -865,10 +857,10 @@ mod tests {
     #[test]
     fn calibration_lifts_the_admission_limits() {
         // Every example is submitted before any is waited for.
-        let config = apollo_config::load::from_str(
-            "[app]\nmax_pending = 4\n[models.ocr]\narchitecture = \"vit\"\nrepo = \"a/b\"\nmax_pending = 2\n",
-        )
-        .unwrap();
+        let config = "[app]\nmax_pending = 4\n[models.ocr]\narchitecture = \"vit\"\n\
+        repo = \"a/b\"\nmax_pending = 2\n"
+            .parse::<Config>()
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let cfg = calibration_config(&config, "ocr", dir.path(), Vec::new()).unwrap();
         assert_eq!(cfg.app.max_pending, 0);
@@ -878,11 +870,11 @@ mod tests {
 
     #[test]
     fn a_model_matching_a_database_list_is_refused() {
-        let config = apollo_config::load::from_str(
+        let config =
             "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
-             categories = { 1 = \"known\" }\n",
-        )
-        .unwrap();
+             categories = { 1 = \"known\" }\n"
+                .parse::<Config>()
+                .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let err = calibration_config(&config, "hash", dir.path(), Vec::new()).unwrap_err();
         assert!(
@@ -1031,7 +1023,7 @@ mod tests {
             "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n# the trigger\ntrigger = { labels = [1], threshold = 0.85 }\n",
         )
         .unwrap();
-        let cfg = load::load_from(&config).unwrap().models["nsfw"].clone();
+        let cfg = Config::load_from(&config).unwrap().models["nsfw"].clone();
         let point = |t: f32| Point {
             threshold: t,
             tp: 1,

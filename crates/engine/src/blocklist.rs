@@ -1173,8 +1173,7 @@ mod tests {
 
     #[test]
     fn only_enabled_database_models_name_lists() {
-        let config = apollo_config::load::from_str(
-            r#"
+        let config = r#"
             [models.a]
             architecture = "pdq"
             hash_source = "database"
@@ -1189,8 +1188,8 @@ mod tests {
             [models.c]
             architecture = "vit"
             repo = "r"
-            "#,
-        )
+            "#
+        .parse::<Config>()
         .unwrap();
         assert_eq!(
             configured_lists(&config),

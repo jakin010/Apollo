@@ -1116,7 +1116,7 @@ mod tests {
                 dir.path().display(),
                 dir.path().join("apollo.db").display()
             );
-            let config = apollo_config::load::from_str(&toml).unwrap();
+            let config = toml.parse::<Config>().unwrap();
             let storage = apollo_storage::open(&config.database).await.unwrap();
             // As if shared: the engine keeps in touch, and reports it.
             let (stalled, gate) = Stalled::new_shared(storage);

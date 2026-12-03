@@ -1,15 +1,12 @@
 //! Unit tests. `cargo test -p apollo-config` verifies parsing, validation, and
 //! the edit round-trip against the committed example config.
 
-use toml_edit::DocumentMut;
-
-use crate::{Backend, Overrides, SamplingKind};
-use crate::{edit, load};
+use crate::{Backend, Config, ConfigDocument, Overrides, SamplingKind};
 
 #[test]
 fn parses_and_validates_example() {
-    let cfg =
-        load::load_from("../../config.example.toml".as_ref()).expect("example config should parse");
+    let cfg = Config::load_from("../../config.example.toml".as_ref())
+        .expect("example config should parse");
     cfg.validate().expect("example config should be valid");
 
     assert!(cfg.has_models());
@@ -58,13 +55,12 @@ fn parses_and_validates_example() {
 
 #[test]
 fn defaults_apply_to_minimal_model() {
-    let cfg = load::from_str(
-        r#"
+    let cfg = r#"
         [models.m]
         architecture = "vit"
         repo = "a/b"
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     let m = cfg.models.get("m").unwrap();
     assert_eq!(m.revision, "main");
@@ -74,14 +70,13 @@ fn defaults_apply_to_minimal_model() {
     assert_eq!(m.max_pending, 0, "no per-model admission limit by default");
     assert_eq!(cfg.app.port, 8080);
 
-    let limited = load::from_str(
-        r#"
+    let limited = r#"
         [models.ocr]
         architecture = "paddleocr_vl"
         repo = "a/b"
         max_pending = 2
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     assert_eq!(limited.models["ocr"].max_pending, 2);
 }
@@ -91,27 +86,27 @@ fn device_defaults_to_auto_and_parses_overrides() {
     use crate::DevicePreference;
 
     assert_eq!(
-        load::from_str("").unwrap().app.device,
+        "".parse::<Config>().unwrap().app.device,
         DevicePreference::Auto
     );
-    let cfg = load::from_str("[app]\ndevice = \"cpu\"\n").unwrap();
+    let cfg = "[app]\ndevice = \"cpu\"\n".parse::<Config>().unwrap();
     assert_eq!(cfg.app.device, DevicePreference::Cpu);
-    assert!(load::from_str("[app]\ndevice = \"tpu\"\n").is_err());
+    assert!("[app]\ndevice = \"tpu\"\n".parse::<Config>().is_err());
 }
 
 #[test]
 fn database_timeout_defaults_to_30_seconds() {
-    assert_eq!(load::from_str("").unwrap().database.timeout, 30);
-    let off = load::from_str("[database]\ntimeout = 0\n").unwrap();
+    assert_eq!("".parse::<Config>().unwrap().database.timeout, 30);
+    let off = "[database]\ntimeout = 0\n".parse::<Config>().unwrap();
     assert_eq!(off.database.timeout, 0);
 }
 
 #[test]
 fn webhooks_turn_off_and_the_url_flag_turns_them_back_on() {
     let section = "[webhook]\nurl = \"http://hooks:1\"\n";
-    assert!(load::from_str(section).unwrap().webhook.unwrap().enabled);
+    assert!(section.parse::<Config>().unwrap().webhook.unwrap().enabled);
     let off = format!("{section}enabled = false\n");
-    let mut cfg = load::from_str(&off).unwrap();
+    let mut cfg = off.parse::<Config>().unwrap();
     assert!(!cfg.webhook.as_ref().unwrap().enabled);
     cfg.apply_overrides(&Overrides {
         webhook_url: Some("http://other:2".into()),
@@ -123,60 +118,54 @@ fn webhooks_turn_off_and_the_url_flag_turns_them_back_on() {
 
 #[test]
 fn rejects_unknown_strategy_reference() {
-    let cfg = load::from_str(
-        r#"
+    let cfg = r#"
         [models.x]
         architecture = "vit"
         repo = "a/b"
         video_strategy = "missing"
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     assert!(cfg.validate().is_err());
 }
 
 #[test]
 fn rejects_sampling_missing_required_param() {
-    let cfg = load::from_str(
-        r#"
+    let cfg = r#"
         [strategies.s]
         [[strategies.s.sampling]]
         step = 1
         method = "fps"
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     assert!(cfg.validate().is_err());
 }
 
 #[test]
 fn set_get_remove_roundtrip() {
-    let mut doc: DocumentMut = "[app]\nport = 8080\n".parse().unwrap();
+    let mut doc: ConfigDocument = "[app]\nport = 8080\n".parse().unwrap();
 
-    edit::set(&mut doc, "app.port", "9090").unwrap();
-    assert_eq!(edit::get(&doc, "app.port").as_deref(), Some("9090"));
+    doc.set("app.port", "9090").unwrap();
+    assert_eq!(doc.get("app.port").as_deref(), Some("9090"));
 
-    edit::set(
-        &mut doc,
-        "models.nsfw.repo",
-        "Falconsai/nsfw_image_detection",
-    )
-    .unwrap();
+    doc.set("models.nsfw.repo", "Falconsai/nsfw_image_detection")
+        .unwrap();
     assert_eq!(
-        edit::get(&doc, "models.nsfw.repo").as_deref(),
+        doc.get("models.nsfw.repo").as_deref(),
         Some("\"Falconsai/nsfw_image_detection\"")
     );
 
-    assert!(edit::remove(&mut doc, "app.port").unwrap());
-    assert!(edit::get(&doc, "app.port").is_none());
+    assert!(doc.remove("app.port").unwrap());
+    assert!(doc.get("app.port").is_none());
 }
 
 #[test]
 fn siglip_score_threshold_is_0_to_1_with_two_decimals() {
     let check = |t: &str| {
-        load::from_str(&format!(
+        format!(
             "[models.m]\narchitecture = \"siglip\"\nrepo = \"a/b\"\nlabels = [\"cat\"]\nscore_threshold = {t}\n"
-        ))
+        ).parse::<Config>()
         .unwrap()
         .validate()
     };
@@ -192,9 +181,9 @@ fn siglip_score_threshold_is_0_to_1_with_two_decimals() {
 #[test]
 fn random_only_applies_to_uniform_steps() {
     let strategy = |method: &str, extra: &str| {
-        load::from_str(&format!(
+        format!(
             "[strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"{method}\"\n{extra}\nrandom = true\n"
-        ))
+        ).parse::<Config>()
         .unwrap()
         .validate()
     };
@@ -208,7 +197,9 @@ fn random_only_applies_to_uniform_steps() {
 
 #[test]
 fn webhook_url_override_creates_section() {
-    let mut cfg = load::from_str("[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\n").unwrap();
+    let mut cfg = "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\n"
+        .parse::<Config>()
+        .unwrap();
     assert!(cfg.webhook.is_none());
     cfg.apply_overrides(&crate::Overrides {
         webhook_url: Some("http://127.0.0.1:9090".into()),
@@ -223,28 +214,43 @@ fn webhook_url_override_creates_section() {
 #[test]
 fn rejects_typos_in_security_sections() {
     // A misspelt key must fail loudly rather than silently keep the default.
-    assert!(load::from_str("[limits]\nallow_local_file = true\n").is_err());
-    assert!(load::from_str("[cache]\nttl = 60\n").is_err());
-    assert!(load::from_str("[auth]\npublic_key = \"k\"\nextra = 1\n").is_err());
-    assert!(load::from_str("[limits]\nallow_local_files = true\n").is_ok());
+    assert!(
+        "[limits]\nallow_local_file = true\n"
+            .parse::<Config>()
+            .is_err()
+    );
+    assert!("[cache]\nttl = 60\n".parse::<Config>().is_err());
+    assert!(
+        "[auth]\npublic_key = \"k\"\nextra = 1\n"
+            .parse::<Config>()
+            .is_err()
+    );
+    assert!(
+        "[limits]\nallow_local_files = true\n"
+            .parse::<Config>()
+            .is_ok()
+    );
 }
 
 #[test]
 fn auth_is_on_by_default() {
-    let cfg = load::from_str("").unwrap();
+    let cfg = "".parse::<Config>().unwrap();
     assert!(cfg.auth.enabled);
     assert!(cfg.auth.public_key.is_none());
     // Nobody may use the Blocklist service until someone is named.
     assert!(cfg.auth.blocklist_subjects.is_empty());
 
-    let cfg = load::from_str("[auth]\npublic_key = \"k4.public.x\"\n").unwrap();
+    let cfg = "[auth]\npublic_key = \"k4.public.x\"\n"
+        .parse::<Config>()
+        .unwrap();
     assert!(cfg.auth.enabled);
     assert_eq!(cfg.auth.public_key.as_deref(), Some("k4.public.x"));
 
-    let cfg = load::from_str("[auth]\nenabled = false\n").unwrap();
+    let cfg = "[auth]\nenabled = false\n".parse::<Config>().unwrap();
     assert!(!cfg.auth.enabled);
 
-    let err = load::from_str("[auth]\nblocklist_subjects = [\"lists\", \"\"]\n")
+    let err = "[auth]\nblocklist_subjects = [\"lists\", \"\"]\n"
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -270,7 +276,7 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
          revocation_file = \"revoked\"\n",
     )
     .unwrap();
-    let cfg = load::load_from(&path).unwrap();
+    let cfg = Config::load_from(&path).unwrap();
     cfg.validate().unwrap();
     let tls = cfg.tls.as_ref().unwrap();
     assert_eq!(std::path::Path::new(&tls.cert_file), dir.join("cert.pem"));
@@ -283,8 +289,9 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     );
 
     // A missing certificate is a validation error, not a startup surprise.
-    let cfg =
-        load::from_str("[tls]\ncert_file = \"/nope/c.pem\"\nkey_file = \"/nope/k.pem\"\n").unwrap();
+    let cfg = "[tls]\ncert_file = \"/nope/c.pem\"\nkey_file = \"/nope/k.pem\"\n"
+        .parse::<Config>()
+        .unwrap();
     let err = cfg.validate().unwrap_err().to_string();
     assert!(
         err.contains("tls.cert_file") && err.contains("tls.key_file"),
@@ -326,10 +333,9 @@ fn coverage_scan(extra: &str) -> String {
 
 #[test]
 fn accepts_scene_min_gap_and_a_final_refine_step() {
-    let cfg = load::from_str(&coverage_scan(
-        "[models.m.trigger]\nlabels = [1]\nthreshold = 0.85",
-    ))
-    .unwrap();
+    let cfg = coverage_scan("[models.m.trigger]\nlabels = [1]\nthreshold = 0.85")
+        .parse::<Config>()
+        .unwrap();
     cfg.validate().unwrap();
     let steps = &cfg.strategies["cs"].sampling;
     assert_eq!(steps[1].min_gap, Some(1.0));
@@ -339,7 +345,8 @@ fn accepts_scene_min_gap_and_a_final_refine_step() {
 #[test]
 fn refine_needs_the_models_trigger_below_its_min_score() {
     // No trigger on the model: refine has nothing to look closer at.
-    let err = load::from_str(&coverage_scan(""))
+    let err = coverage_scan("")
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -347,13 +354,12 @@ fn refine_needs_the_models_trigger_below_its_min_score() {
     assert!(err.contains("needs the model's"), "{err}");
 
     // min_score at or above the trigger threshold can never be ambiguous.
-    let err = load::from_str(&coverage_scan(
-        "[models.m.trigger]\nlabels = [1]\nthreshold = 0.05",
-    ))
-    .unwrap()
-    .validate()
-    .unwrap_err()
-    .to_string();
+    let err = coverage_scan("[models.m.trigger]\nlabels = [1]\nthreshold = 0.05")
+        .parse::<Config>()
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("must be below the trigger threshold"), "{err}");
 }
 
@@ -363,7 +369,7 @@ fn any_model_that_gives_scores_may_have_a_trigger() {
     let list = dir.path().join("blocklist.txt");
     std::fs::write(&list, "").unwrap();
     // An image model without a video strategy, a text model, and pdq.
-    let cfg = load::from_str(&format!(
+    let cfg = format!(
         r#"
         [models.nsfw]
         architecture = "vit"
@@ -381,7 +387,8 @@ fn any_model_that_gives_scores_may_have_a_trigger() {
         trigger = {{ labels = [1] }}
         "#,
         list.display()
-    ))
+    )
+    .parse::<Config>()
     .unwrap();
     cfg.validate().expect("valid");
     let trigger = cfg.models["nsfw"].trigger.as_ref().unwrap();
@@ -390,13 +397,12 @@ fn any_model_that_gives_scores_may_have_a_trigger() {
         (&[1][..], 0.85)
     );
 
-    let err = load::from_str(
-        "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\ntrigger = { labels = [] }\n",
-    )
-    .unwrap()
-    .validate()
-    .unwrap_err()
-    .to_string();
+    let err = "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\ntrigger = { labels = [] }\n"
+        .parse::<Config>()
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("trigger must list at least one label"),
         "{err}"
@@ -409,19 +415,20 @@ fn a_models_early_exit_is_refused_with_its_new_name() {
         "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\nearly_exit = { labels = [1] }\n",
         "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\n[models.m.early_exit]\nlabels = [1]\n",
     ] {
-        let err = load::from_str(toml).unwrap_err().to_string();
+        let err = toml.parse::<Config>().unwrap_err().to_string();
         assert!(err.contains("unknown field `early_exit`"), "{err}");
         assert!(err.contains("[models.<name>.trigger]"), "{err}");
     }
     // A strategy's `early_exit` is still the strategy's.
-    let cfg = load::from_str("[strategies.s]\nearly_exit = true\n").unwrap();
+    let cfg = "[strategies.s]\nearly_exit = true\n"
+        .parse::<Config>()
+        .unwrap();
     assert!(cfg.strategies["s"].early_exit);
 }
 
 #[test]
 fn rejects_misplaced_or_incomplete_refine_and_min_gap() {
-    let cfg = load::from_str(
-        r#"
+    let cfg = r#"
         [strategies.s]
         [[strategies.s.sampling]]
         step = 1
@@ -437,8 +444,8 @@ fn rejects_misplaced_or_incomplete_refine_and_min_gap() {
         method = "scene"
         threshold = 0.3
         min_gap = -1.0
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     let err = cfg.validate().unwrap_err().to_string();
     for expected in [
@@ -474,18 +481,19 @@ fn confirm_parses_and_validates() {
     };
     let trigger = "[models.m.trigger]\nlabels = [1]";
 
-    let cfg = load::from_str(&base("confirm = 1", trigger)).unwrap();
+    let cfg = base("confirm = 1", trigger).parse::<Config>().unwrap();
     cfg.validate().unwrap();
     assert_eq!(cfg.strategies["s"].confirm, 1);
     assert!((cfg.strategies["s"].confirm_window - 0.25).abs() < 1e-9);
     // Off by default.
     assert_eq!(
-        load::from_str(&base("", trigger)).unwrap().strategies["s"].confirm,
+        base("", trigger).parse::<Config>().unwrap().strategies["s"].confirm,
         0
     );
 
     let err = |strategy_extra: &str, model_extra: &str| {
-        load::from_str(&base(strategy_extra, model_extra))
+        base(strategy_extra, model_extra)
+            .parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_err()
@@ -499,9 +507,9 @@ fn confirm_parses_and_validates() {
 #[test]
 fn max_frames_parses_and_rejects_zero() {
     let cfg = |extra: &str| {
-        load::from_str(&format!(
+        format!(
             "[strategies.s]\n{extra}\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 8\n"
-        ))
+        ).parse::<Config>()
         .unwrap()
     };
     assert_eq!(cfg("").strategies["s"].max_frames, None);
@@ -533,12 +541,13 @@ fn pipeline(steps: &str) -> String {
 
 #[test]
 fn a_pipeline_step_takes_one_model_or_a_list() {
-    let cfg = load::from_str(&pipeline(
+    let cfg = pipeline(
         r#"
         { model = ["category", "general"], order = 2 },
         { model = "nsfw", order = 1, stop_if = { labels = [1], threshold = 0.85 } },
         "#,
-    ))
+    )
+    .parse::<Config>()
     .unwrap();
     cfg.validate().expect("valid");
     let p = cfg.pipelines.get("moderation").unwrap();
@@ -551,10 +560,11 @@ fn a_pipeline_step_takes_one_model_or_a_list() {
 
 #[test]
 fn a_multi_model_gate_names_its_model() {
-    let ok = load::from_str(&pipeline(
+    let ok = pipeline(
         r#"{ model = ["nsfw", "category"], order = 1, stop_if = { model = "nsfw", labels = [1] } },
            { model = "general", order = 2 }"#,
-    ))
+    )
+    .parse::<Config>()
     .unwrap();
     ok.validate().expect("valid");
     let step = ok.pipelines["moderation"].ordered_steps()[0].clone();
@@ -576,7 +586,7 @@ fn a_multi_model_gate_names_its_model() {
         (r#"{ model = [], order = 1 }"#, "lists no models"),
         (r#"{ model = ["nope"], order = 1 }"#, "unknown model 'nope'"),
     ] {
-        let cfg = load::from_str(&pipeline(steps)).unwrap();
+        let cfg = pipeline(steps).parse::<Config>().unwrap();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains(needle), "{steps}: {err}");
     }
@@ -593,9 +603,11 @@ trigger = { labels = [1], threshold = 0.85 }
 labels    = [3]
 threshold = 0.5   # tuned by hand
 "#;
-    let mut doc: DocumentMut = text.parse().unwrap();
-    edit::set_value(&mut doc, "models.nsfw.trigger.threshold", 0.7.into()).unwrap();
-    edit::set_value(&mut doc, "models.general.trigger.threshold", 0.65.into()).unwrap();
+    let mut doc: ConfigDocument = text.parse().unwrap();
+    doc.set_value("models.nsfw.trigger.threshold", 0.7.into())
+        .unwrap();
+    doc.set_value("models.general.trigger.threshold", 0.65.into())
+        .unwrap();
     let out = doc.to_string();
     assert!(
         out.contains("trigger = { labels = [1], threshold = 0.7 }"),
@@ -628,7 +640,7 @@ fn a_hash_list_with_a_bad_line_or_an_unknown_category_is_refused_by_its_line() {
             "[models.k]\narchitecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}\n",
             list.display()
         );
-        let err = load::from_str(&toml).unwrap().validate().unwrap_err();
+        let err = toml.parse::<Config>().unwrap().validate().unwrap_err();
         assert!(err.to_string().contains(needle), "{err}");
     }
 }
@@ -652,7 +664,7 @@ fn pdq_models_need_a_list_and_categories() {
         "#,
     )
     .unwrap();
-    let cfg = load::load_from(&config).unwrap();
+    let cfg = Config::load_from(&config).unwrap();
     cfg.validate().expect("valid");
     let m = &cfg.models["known"];
     assert_eq!(m.hash_source, Some(crate::HashSource::File));
@@ -744,7 +756,8 @@ fn pdq_models_need_a_list_and_categories() {
         ),
         ("[models.k]\narchitecture = \"vit\"\n", "`repo` is required"),
     ] {
-        let err = load::from_str(toml)
+        let err = toml
+            .parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_err()
@@ -753,8 +766,7 @@ fn pdq_models_need_a_list_and_categories() {
     }
 
     // A list in the database: no file, and models may share it.
-    let cfg = load::from_str(
-        r#"
+    let cfg = r#"
         [blocklist]
         poll_secs   = 5
         max_entries = 1000
@@ -769,8 +781,8 @@ fn pdq_models_need_a_list_and_categories() {
         list         = "known-v2.1_x"
         categories   = { 1 = "known" }
         max_distance = 10
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     cfg.validate().expect("valid");
     assert_eq!(
@@ -782,7 +794,7 @@ fn pdq_models_need_a_list_and_categories() {
         (cfg.blocklist.poll_secs, cfg.blocklist.max_entries),
         (5, 1000)
     );
-    let defaults = load::from_str("").unwrap().blocklist;
+    let defaults = "".parse::<Config>().unwrap().blocklist;
     assert_eq!((defaults.poll_secs, defaults.max_entries), (2, 5_000_000));
 
     // The list's lines are checked too.
@@ -799,7 +811,7 @@ fn pdq_models_need_a_list_and_categories() {
         ),
     ] {
         std::fs::write(&list, content).unwrap();
-        let err = load::load_from(&config)
+        let err = Config::load_from(&config)
             .unwrap()
             .validate()
             .unwrap_err()
@@ -807,7 +819,7 @@ fn pdq_models_need_a_list_and_categories() {
         assert!(err.contains(needle), "{err}");
     }
     std::fs::write(&list, good).unwrap();
-    load::load_from(&config).unwrap().validate().unwrap();
+    Config::load_from(&config).unwrap().validate().unwrap();
 }
 
 fn ocr_pipeline(models: &str, steps: &str) -> String {
@@ -833,11 +845,12 @@ fn ocr_pipeline(models: &str, steps: &str) -> String {
 
 #[test]
 fn a_step_classifies_text_an_earlier_step_read() {
-    let cfg = load::from_str(&ocr_pipeline(
+    let cfg = ocr_pipeline(
         "",
         r#"{ model = "ocr", order = 1 },
            { model = "toxicity", order = 2, input = "ocr", stop_if = { labels = [0] } }"#,
-    ))
+    )
+    .parse::<Config>()
     .unwrap();
     cfg.validate().expect("valid");
     let steps = cfg.pipelines["p"].ordered_steps();
@@ -862,7 +875,8 @@ fn a_step_classifies_text_an_earlier_step_read() {
             "stop_if checks 'ocr', which reads text",
         ),
     ] {
-        let err = load::from_str(&ocr_pipeline("", steps))
+        let err = ocr_pipeline("", steps)
+            .parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_err()
@@ -875,8 +889,7 @@ fn a_step_classifies_text_an_earlier_step_read() {
 fn an_ocr_model_may_share_a_strategy_with_confirm_and_refine() {
     // Confirm and refine work from scores, so they do nothing for a model that
     // reads text; the strategy still serves the classifier next to it.
-    let cfg = load::from_str(
-        r#"
+    let cfg = r#"
         [strategies.s]
         early_exit = true
         confirm = 2
@@ -901,8 +914,8 @@ fn an_ocr_model_may_share_a_strategy_with_confirm_and_refine() {
         architecture = "paddleocr_vl"
         repo = "PaddlePaddle/PaddleOCR-VL"
         video_strategy = "s"
-        "#,
-    )
+        "#
+    .parse::<Config>()
     .unwrap();
     cfg.validate().expect("valid");
 }
@@ -917,7 +930,7 @@ fn ocr_models_take_max_pixels_and_max_tokens() {
         max_tokens = 256
         min_confidence = 0.1
     "#;
-    let cfg = load::from_str(ok).unwrap();
+    let cfg = ok.parse::<Config>().unwrap();
     cfg.validate().expect("valid");
     assert_eq!(cfg.models["ocr"].max_pixels, Some(500_000));
     assert_eq!(cfg.models["ocr"].max_tokens, Some(256));
@@ -964,7 +977,8 @@ fn ocr_models_take_max_pixels_and_max_tokens() {
             "`repo` is required",
         ),
     ] {
-        let err = load::from_str(toml)
+        let err = toml
+            .parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_err()
@@ -975,9 +989,11 @@ fn ocr_models_take_max_pixels_and_max_tokens() {
 
 #[test]
 fn metrics_allow_takes_ips_and_cidrs_of_either_family() {
-    let cfg = load::from_str(
-        "[metrics]\nallow = [\"10.0.0.0/8\", \"192.0.2.7\", \"2001:db8::/32\", \"::1\", \"fe80::1234:5678:9abc\"]\n",
-    )
+    let cfg =
+"[metrics]\n\
+        allow = [\"10.0.0.0/8\", \"192.0.2.7\", \"2001:db8::/32\", \"::1\", \"fe80::1234:5678:9abc\"]\n\
+        "
+.parse::<Config>()
     .unwrap();
     cfg.validate().expect("valid");
     let list = cfg.metrics.allowlist().unwrap().expect("a list");
@@ -987,13 +1003,17 @@ fn metrics_allow_takes_ips_and_cidrs_of_either_family() {
     );
 
     // Unset admits everyone.
-    let cfg = load::from_str("[metrics]\nenabled = true\n").unwrap();
+    let cfg = "[metrics]\nenabled = true\n".parse::<Config>().unwrap();
     assert_eq!(cfg.metrics.allow, None);
     assert_eq!(cfg.metrics.allowlist(), Ok(None));
-    assert_eq!(load::from_str("").unwrap().metrics.allowlist(), Ok(None));
+    assert_eq!("".parse::<Config>().unwrap().metrics.allowlist(), Ok(None));
 
     // A typo is rejected, not ignored.
-    assert!(load::from_str("[metrics]\nallows = [\"10.0.0.0/8\"]\n").is_err());
+    assert!(
+        "[metrics]\nallows = [\"10.0.0.0/8\"]\n"
+            .parse::<Config>()
+            .is_err()
+    );
 }
 
 #[test]
@@ -1024,7 +1044,8 @@ fn metrics_allow_rejects_what_cannot_match_with_a_hint() {
         ("ten", "hostnames are not allowed"),
     ] {
         let toml = format!("[metrics]\nallow = [{entry:?}]\n");
-        let err = load::from_str(&toml)
+        let err = toml
+            .parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_err()
@@ -1034,7 +1055,8 @@ fn metrics_allow_rejects_what_cannot_match_with_a_hint() {
             "{entry}: {err}"
         );
     }
-    let err = load::from_str("[metrics]\nallow = []\n")
+    let err = "[metrics]\nallow = []\n"
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -1044,13 +1066,15 @@ fn metrics_allow_rejects_what_cannot_match_with_a_hint() {
         "{err}"
     );
     // The accessor fails closed too.
-    let cfg = load::from_str("[metrics]\nallow = [\"10.0.0.0/8\", \"nope.example\"]\n").unwrap();
+    let cfg = "[metrics]\nallow = [\"10.0.0.0/8\", \"nope.example\"]\n"
+        .parse::<Config>()
+        .unwrap();
     assert_eq!(cfg.metrics.allowlist().unwrap_err().len(), 1);
 }
 
 #[test]
 fn health_and_drain_defaults() {
-    let cfg = load::from_str("").unwrap();
+    let cfg = "".parse::<Config>().unwrap();
     let h = &cfg.health;
     assert!(!h.enabled, "off unless asked for");
     assert_eq!(
@@ -1068,10 +1092,11 @@ fn health_and_drain_defaults() {
     );
     cfg.validate().expect("valid");
 
-    let cfg = load::from_str(
-        "[app]\ndrain_delay_secs = 5\ndrain_timeout_secs = 0\n[health]\nenabled = true\nendpoint = \"10.0.0.5\"\nport = 9500\nallow = [\"10.0.0.0/8\"]\nagent_port = 9501\n",
-    )
-    .unwrap();
+    let cfg = "[app]\ndrain_delay_secs = 5\ndrain_timeout_secs = 0\n[health]\n\
+        enabled = true\nendpoint = \"10.0.0.5\"\nport = 9500\n\
+        allow = [\"10.0.0.0/8\"]\nagent_port = 9501\n"
+        .parse::<Config>()
+        .unwrap();
     cfg.validate().expect("valid");
     assert_eq!(cfg.health.bind_host(&cfg.app), "10.0.0.5");
     assert_eq!(cfg.health.port, 9500);
@@ -1083,13 +1108,13 @@ fn health_and_drain_defaults() {
     );
 
     // Typos are rejected, not ignored.
-    assert!(load::from_str("[health]\nenable = true\n").is_err());
-    assert!(load::from_str("[app]\ndrain_delay = 5\n").is_err());
+    assert!("[health]\nenable = true\n".parse::<Config>().is_err());
+    assert!("[app]\ndrain_delay = 5\n".parse::<Config>().is_err());
 }
 
 #[test]
 fn the_health_port_flag_overrides_the_port_only() {
-    let mut cfg = load::from_str("[health]\nport = 9500\n").unwrap();
+    let mut cfg = "[health]\nport = 9500\n".parse::<Config>().unwrap();
     cfg.apply_overrides(&Overrides {
         health_port: Some(9600),
         ..Default::default()
@@ -1100,7 +1125,7 @@ fn the_health_port_flag_overrides_the_port_only() {
 
 #[test]
 fn the_metrics_port_flag_overrides_the_port_only() {
-    let mut cfg = load::from_str("[metrics]\nport = 9500\n").unwrap();
+    let mut cfg = "[metrics]\nport = 9500\n".parse::<Config>().unwrap();
     cfg.apply_overrides(&Overrides {
         metrics_port: Some(9600),
         ..Default::default()
@@ -1108,7 +1133,7 @@ fn the_metrics_port_flag_overrides_the_port_only() {
     assert_eq!(cfg.metrics.port, 9600);
     assert!(!cfg.metrics.enabled);
     // Validated like the port in the file.
-    let mut cfg = load::from_str("[metrics]\nenabled = true\n").unwrap();
+    let mut cfg = "[metrics]\nenabled = true\n".parse::<Config>().unwrap();
     cfg.apply_overrides(&Overrides {
         metrics_port: Some(8080),
         ..Default::default()
@@ -1119,7 +1144,7 @@ fn the_metrics_port_flag_overrides_the_port_only() {
 
 #[test]
 fn connection_age_is_off_and_its_grace_covers_the_longest_wait() {
-    let cfg = load::from_str("").unwrap();
+    let cfg = "".parse::<Config>().unwrap();
     assert_eq!(
         (
             cfg.app.max_connection_age_secs,
@@ -1127,14 +1152,14 @@ fn connection_age_is_off_and_its_grace_covers_the_longest_wait() {
         ),
         (0, 300)
     );
-    let cfg = load::from_str(
-        "[app]\nmax_connection_age_secs = 600\nmax_connection_age_grace_secs = 300\n",
-    )
-    .unwrap();
+    let cfg = "[app]\nmax_connection_age_secs = 600\nmax_connection_age_grace_secs = 300\n"
+        .parse::<Config>()
+        .unwrap();
     cfg.validate().expect("valid");
     assert_eq!(cfg.app.max_connection_age_secs, 600);
 
-    let err = load::from_str("[app]\nmax_connection_age_grace_secs = 299\n")
+    let err = "[app]\nmax_connection_age_grace_secs = 299\n"
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -1145,12 +1170,16 @@ fn connection_age_is_off_and_its_grace_covers_the_longest_wait() {
         ),
         "{err}"
     );
-    assert!(load::from_str("[app]\nmax_connection_age = 600\n").is_err());
+    assert!(
+        "[app]\nmax_connection_age = 600\n"
+            .parse::<Config>()
+            .is_err()
+    );
 }
 
 #[test]
 fn listeners_need_their_own_ports() {
-    let err = |toml: &str| match load::from_str(toml).unwrap().validate() {
+    let err = |toml: &str| match toml.parse::<Config>().unwrap().validate() {
         Ok(()) => String::new(),
         Err(e) => e.to_string(),
     };
@@ -1224,10 +1253,10 @@ fn listeners_need_their_own_ports() {
 
 #[test]
 fn the_listeners_that_run_are_listed_for_the_start_to_resolve() {
-    let cfg = load::from_str(
-        "[app]\nendpoint = \"apollo.internal\"\nport = 8080\n[health]\nenabled = true\nagent_port = 9466\n[metrics]\nenabled = true\n",
-    )
-    .unwrap();
+    let cfg = "[app]\nendpoint = \"apollo.internal\"\nport = 8080\n[health]\n\
+        enabled = true\nagent_port = 9466\n[metrics]\nenabled = true\n"
+        .parse::<Config>()
+        .unwrap();
     assert_eq!(
         cfg.listeners(),
         [
@@ -1237,16 +1266,18 @@ fn the_listeners_that_run_are_listed_for_the_start_to_resolve() {
             ("metrics.port", "127.0.0.1", 9464),
         ]
     );
-    let off = load::from_str("[health]\nagent_port = 9466\n").unwrap();
+    let off = "[health]\nagent_port = 9466\n".parse::<Config>().unwrap();
     assert_eq!(off.listeners().len(), 1, "only the gRPC port runs");
 }
 
 #[test]
 fn drain_settings_are_at_most_an_hour() {
-    let cfg =
-        load::from_str("[app]\ndrain_delay_secs = 3600\ndrain_timeout_secs = 3600\n").unwrap();
+    let cfg = "[app]\ndrain_delay_secs = 3600\ndrain_timeout_secs = 3600\n"
+        .parse::<Config>()
+        .unwrap();
     cfg.validate().expect("valid");
-    let err = load::from_str("[app]\ndrain_delay_secs = 3601\ndrain_timeout_secs = 7200\n")
+    let err = "[app]\ndrain_delay_secs = 3601\ndrain_timeout_secs = 7200\n"
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -1263,7 +1294,8 @@ fn drain_settings_are_at_most_an_hour() {
 
 #[test]
 fn health_allow_follows_the_metrics_rules() {
-    let err = load::from_str("[health]\nallow = [\"10.0.0.1/8\", \"localhost\"]\n")
+    let err = "[health]\nallow = [\"10.0.0.1/8\", \"localhost\"]\n"
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -1273,7 +1305,8 @@ fn health_allow_follows_the_metrics_rules() {
         "{err}"
     );
     assert!(err.contains("health.allow `localhost`: "), "{err}");
-    let err = load::from_str("[health]\nallow = []\n")
+    let err = "[health]\nallow = []\n"
+        .parse::<Config>()
         .unwrap()
         .validate()
         .unwrap_err()
@@ -1283,18 +1316,23 @@ fn health_allow_follows_the_metrics_rules() {
         "{err}"
     );
     // The lists are separate: [metrics].allow says nothing about health.
-    let cfg = load::from_str("[metrics]\nallow = [\"10.0.0.0/8\"]\n").unwrap();
+    let cfg = "[metrics]\nallow = [\"10.0.0.0/8\"]\n"
+        .parse::<Config>()
+        .unwrap();
     assert_eq!(cfg.health.allowlist(), Ok(None));
 }
 
 #[test]
 fn degraded_at_is_above_0_and_at_most_1() {
     for ok in ["1.0", "0.5", "0.01"] {
-        let cfg = load::from_str(&format!("[health]\ndegraded_at = {ok}\n")).unwrap();
+        let cfg = format!("[health]\ndegraded_at = {ok}\n")
+            .parse::<Config>()
+            .unwrap();
         cfg.validate().unwrap_or_else(|e| panic!("{ok}: {e}"));
     }
     for bad in ["0.0", "-0.5", "1.5", "nan", "inf"] {
-        let err = load::from_str(&format!("[health]\ndegraded_at = {bad}\n"))
+        let err = format!("[health]\ndegraded_at = {bad}\n")
+            .parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_err()
@@ -1316,7 +1354,8 @@ const SIZE_KEYS: [(&str, &str); 3] = [
 fn a_size_that_does_not_parse_is_rejected_naming_its_key() {
     for (section, key) in SIZE_KEYS {
         for bad in ["5 megs", "", "garbage", "-1mb", "0.5b", "99999999999tb"] {
-            let err = load::from_str(&format!("[{section}]\n{key} = \"{bad}\"\n"))
+            let err = format!("[{section}]\n{key} = \"{bad}\"\n")
+                .parse::<Config>()
                 .unwrap()
                 .validate()
                 .unwrap_err()
@@ -1333,7 +1372,9 @@ fn a_size_that_does_not_parse_is_rejected_naming_its_key() {
 fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
     for (section, key) in SIZE_KEYS {
         for zero in ["0", "0mb", "0.0gb", "0b"] {
-            let cfg = load::from_str(&format!("[{section}]\n{key} = \"{zero}\"\n")).unwrap();
+            let cfg = format!("[{section}]\n{key} = \"{zero}\"\n")
+                .parse::<Config>()
+                .unwrap();
             cfg.validate()
                 .unwrap_or_else(|e| panic!("{key} = {zero}: {e}"));
             let bytes = match key {
@@ -1348,10 +1389,10 @@ fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
 
 #[test]
 fn every_size_key_reads_binary_units() {
-    let cfg = load::from_str(
-        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\n",
-    )
-    .unwrap();
+    let cfg =
+        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\n"
+            .parse::<Config>()
+            .unwrap();
     cfg.validate().unwrap();
     assert_eq!(cfg.app.max_memory_bytes(), Some(2 << 30));
     assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
@@ -1360,10 +1401,10 @@ fn every_size_key_reads_binary_units() {
 
 #[test]
 fn an_unvalidated_size_that_does_not_parse_keeps_the_default_cap() {
-    let cfg = load::from_str(
-        "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\n",
-    )
-    .unwrap();
+    let cfg =
+        "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\n"
+            .parse::<Config>()
+            .unwrap();
     assert_eq!(cfg.app.max_memory_bytes(), Some(4 << 30));
     assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
     assert_eq!(cfg.limits.max_text_bytes(), Some(100 << 10));
@@ -1371,7 +1412,7 @@ fn an_unvalidated_size_that_does_not_parse_keeps_the_default_cap() {
 
 fn retention_error(retention: &str) -> Option<String> {
     let toml = format!("[database]\nretention = \"{retention}\"\n");
-    load::from_str(&toml)
+    toml.parse::<Config>()
         .unwrap()
         .validate()
         .err()
@@ -1387,7 +1428,11 @@ fn a_retention_in_every_unit_is_accepted() {
 
 #[test]
 fn an_unset_retention_is_accepted() {
-    load::from_str("[database]\n").unwrap().validate().unwrap();
+    "[database]\n"
+        .parse::<Config>()
+        .unwrap()
+        .validate()
+        .unwrap();
 }
 
 #[test]
@@ -1430,7 +1475,9 @@ fn a_retention_of_exactly_i64_max_seconds_is_accepted() {
 #[test]
 fn a_cache_ttl_past_i64_seconds_is_rejected_naming_its_key() {
     for ttl in [i64::MAX as u64 + 1, u64::MAX] {
-        let cfg = load::from_str(&format!("[cache]\nttl_secs = {ttl}\n")).unwrap();
+        let cfg = format!("[cache]\nttl_secs = {ttl}\n")
+            .parse::<Config>()
+            .unwrap();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
             err.contains(&format!(
@@ -1444,11 +1491,9 @@ fn a_cache_ttl_past_i64_seconds_is_rejected_naming_its_key() {
 
 #[test]
 fn a_cache_ttl_past_i64_seconds_is_rejected_with_the_cache_off() {
-    let cfg = load::from_str(&format!(
-        "[cache]\nenabled = false\nttl_secs = {}\n",
-        u64::MAX
-    ))
-    .unwrap();
+    let cfg = format!("[cache]\nenabled = false\nttl_secs = {}\n", u64::MAX)
+        .parse::<Config>()
+        .unwrap();
     assert!(
         cfg.validate()
             .unwrap_err()
@@ -1465,7 +1510,7 @@ fn a_cache_ttl_up_to_i64_max_seconds_is_accepted() {
         "[cache]\nttl_secs = 86400\n",
         "[cache]\nttl_secs = 9223372036854775807\n",
     ] {
-        load::from_str(toml)
+        toml.parse::<Config>()
             .unwrap()
             .validate()
             .unwrap_or_else(|e| panic!("{toml}: {e}"));
@@ -1474,13 +1519,13 @@ fn a_cache_ttl_up_to_i64_max_seconds_is_accepted() {
 
 #[test]
 fn a_negative_cache_ttl_is_rejected_at_load() {
-    assert!(load::from_str("[cache]\nttl_secs = -1\n").is_err());
+    assert!("[cache]\nttl_secs = -1\n".parse::<Config>().is_err());
 }
 
 #[test]
 fn the_download_timeouts_have_defaults_and_take_0() {
     let timeouts = |toml: &str| {
-        let limits = load::from_str(toml).unwrap().limits;
+        let limits = toml.parse::<Config>().unwrap().limits;
         (
             limits.connect_timeout,
             limits.read_timeout,

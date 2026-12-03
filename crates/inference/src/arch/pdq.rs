@@ -1164,9 +1164,10 @@ mod tests {
             },
         ];
         let cfg = |source: &str| -> ModelConfig {
-            apollo_config::load::from_str(&format!(
+            format!(
                 "[models.m]\narchitecture = \"pdq\"\ncategories = {{ 1 = \"known\" }}\n{source}"
-            ))
+            )
+            .parse::<apollo_config::Config>()
             .unwrap()
             .models
             .remove("m")

@@ -2,9 +2,9 @@
 //!
 //! - [`Config`]   — serde structs mirroring the TOML, one file per section
 //! - [`defaults`] — default values for optional fields
-//! - [`load`]     — discovery + parsing (resolution order) + run-only overrides
+//! - [`Config::load`] — discovery + parsing (resolution order); [`Overrides`] for one run
 //! - [`Config::validate`] — invariants (reference integrity, sampling params, ...)
-//! - [`edit`]     — format-preserving `get` / `set` / `remove` + default creation
+//! - [`ConfigDocument`] — format-preserving `get` / `set` / `remove` + default creation
 //! - [`allow`]    — [`Allowlist`], the peers a monitoring listener admits
 //! - [`error`]    — [`ConfigError`]
 
@@ -16,7 +16,7 @@ mod cache_config;
 mod config;
 mod database;
 pub mod defaults;
-pub mod edit;
+mod document;
 pub mod error;
 mod health_config;
 mod limits_config;
@@ -37,8 +37,9 @@ pub use app_config::{AppConfig, DevicePreference};
 pub use auth_config::AuthConfig;
 pub use blocklist_config::BlocklistConfig;
 pub use cache_config::CacheConfig;
-pub use config::{Config, Overrides, load};
+pub use config::{Config, Overrides};
 pub use database::{Backend, DatabaseConfig, PostgresConfig, SqliteConfig, SurrealdbConfig};
+pub use document::ConfigDocument;
 pub use error::ConfigError;
 pub use health_config::HealthConfig;
 pub use limits_config::LimitsConfig;

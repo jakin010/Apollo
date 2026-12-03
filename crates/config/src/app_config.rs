@@ -26,7 +26,7 @@ pub struct AppConfig {
     pub log_level: String,
     /// Canonical path the running daemon treats as authoritative (for writes and
     /// reloads). Does not locate the file initially — that's `--config` or the
-    /// built-in default in [`crate::load`].
+    /// built-in default in [`crate::Config::default_path`].
     #[serde(default)]
     pub config_file: Option<String>,
     /// Soft ceiling on process memory (e.g. `4gb`, `512mb`; `0` = off): the

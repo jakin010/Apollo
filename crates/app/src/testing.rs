@@ -107,7 +107,7 @@ pub(crate) async fn engine_in(
         dir.path().display(),
         dir.path().join("apollo.db").display()
     );
-    let config = apollo_config::load::from_str(&toml).unwrap();
+    let config = toml.parse::<Config>().unwrap();
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let (stalled, gate) = Stalled::new(storage);
     if stall {
@@ -135,7 +135,7 @@ pub(crate) fn assert_in(engine: &Engine, dir: &tempfile::TempDir) {
 /// the config gives it. Port 0: each start binds a port of its own.
 pub(crate) fn health_config(extra: &str) -> Config {
     let toml = format!("[health]\nenabled = true\nendpoint = \"127.0.0.1\"\nport = 0\n{extra}");
-    apollo_config::load::from_str(&toml).unwrap()
+    toml.parse::<Config>().unwrap()
 }
 
 /// [`health::start`] with [`health_config`]`(extra)`: the health address.

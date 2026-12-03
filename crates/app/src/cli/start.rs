@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 use tokio::sync::{mpsc, watch};
 
-use apollo_config::{Allowlist, Config, Overrides, TlsConfig, load};
+use apollo_config::{Allowlist, Config, Overrides, TlsConfig};
 use apollo_domain::{IpAddrExt, SystemTimeExt};
 use apollo_engine::{Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step, WebhookSink};
 
@@ -56,7 +56,7 @@ struct ConfigSource {
 impl ConfigSource {
     /// Load, apply the overrides, and validate.
     fn load(&self) -> anyhow::Result<Config> {
-        let mut config = load::load(self.path.as_deref()).context("loading config")?;
+        let mut config = Config::load(self.path.as_deref()).context("loading config")?;
         config.apply_overrides(&self.overrides);
         config.validate().context("config is invalid")?;
         if !config.has_models() {
@@ -95,7 +95,7 @@ pub(super) fn run(args: &StartArgs) -> anyhow::Result<()> {
     let config_file = args
         .config
         .clone()
-        .unwrap_or_else(load::default_path)
+        .unwrap_or_else(Config::default_path)
         .canonicalize()
         .ok();
     runtime.block_on(serve(config, config_file, source))
@@ -1281,7 +1281,7 @@ mod tests {
                 "[app]\nendpoint = \"localhost\"\nport = 9464\n\
                  [metrics]\nenabled = true\nendpoint = \"{metrics}\"\n"
             );
-            let config = load::from_str(&toml).unwrap();
+            let config = toml.parse::<Config>().unwrap();
             // Validation compares the hosts as written: it can't tell.
             config.validate().expect("valid as written");
             config
@@ -1329,7 +1329,7 @@ mod tests {
     /// `dir/apollo.toml`, with `[metrics]` started as `toml` says and the
     /// health listener `health`.
     async fn reloader_in(dir: &tempfile::TempDir, toml: &str, health: Option<Bound>) -> Reloader {
-        let config = load::from_str(toml).unwrap();
+        let config = toml.parse::<Config>().unwrap();
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let engine = Engine::with_lifecycle(
             Arc::new(config.clone()),
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_webhook_builds_no_sink() {
-        let config = |toml: &str| apollo_config::load::from_str(toml).unwrap();
+        let config = |toml: &str| toml.parse::<Config>().unwrap();
         let on = "[webhook]\nurl = \"http://127.0.0.1:1\"\n";
         assert!(webhook_sink(&config(on)).unwrap().is_some());
         let off = format!("{on}enabled = false\n");
@@ -1384,7 +1384,7 @@ mod tests {
             dir.path().display(),
             dir.path().join("apollo.db").display()
         );
-        let config = load::from_str(&toml).unwrap();
+        let config = toml.parse::<Config>().unwrap();
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
         let sink = webhook_sink(&config).unwrap();
@@ -1474,7 +1474,7 @@ mod tests {
 
         // The real start, with a drain delay of 2 s.
         let app = "endpoint = \"127.0.0.1\"\nport = 0\ndrain_delay_secs = 2\n";
-        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
         until("never ready", Duration::from_secs(5), || lc.ready()).await;
 
@@ -1575,7 +1575,7 @@ mod tests {
         let pid_file = dir.path().join("apollo.pid");
         std::fs::write(&pid_file, "1").unwrap();
         let app = format!("endpoint = \"127.0.0.1\"\nport = {port}\n");
-        let config = load::from_str(&config_in(&dir, &app, "")).unwrap();
+        let config = config_in(&dir, &app, "").parse::<Config>().unwrap();
         let err = serve_with(config, run_in(&dir, None), Lifecycle::new())
             .await
             .unwrap_err();
@@ -1593,13 +1593,13 @@ mod tests {
         let (signal, signals) = mpsc::unbounded_channel();
         stop_on(lc.clone(), signals);
         let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
-        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
         until("never ready", Duration::from_secs(5), || lc.ready()).await;
 
         let pid_file = dir.path().join("apollo.pid");
         let socket = dir.path().join("s.sock");
-        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let err = serve_with(config, run_in(&dir, None), Lifecycle::new())
             .await
             .unwrap_err();
@@ -1645,14 +1645,14 @@ mod tests {
         // the running one locks another path.
         let mut first = run_in(&dir, None);
         first.pid_file = Some(dir.path().join("elsewhere.pid"));
-        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let served = tokio::spawn(serve_with(config, first, lc.clone()));
         until("never ready", Duration::from_secs(5), || lc.ready()).await;
         let pid_file = dir.path().join("apollo.pid");
         std::fs::write(&pid_file, "1").unwrap();
 
         let socket = dir.path().join("s.sock");
-        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let err = serve_with(config, run_in(&dir, None), Lifecycle::new())
             .await
             .unwrap_err();
@@ -1684,7 +1684,7 @@ mod tests {
         stop_on(lc.clone(), signals);
         // A drain delay the test never waits out.
         let app = "endpoint = \"127.0.0.1\"\nport = 0\ndrain_delay_secs = 600\n";
-        let config = load::from_str(&config_in(&dir, app, "")).unwrap();
+        let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
         until("never ready", Duration::from_secs(5), || lc.ready()).await;
 
@@ -1712,7 +1712,7 @@ mod tests {
         let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
         let model = "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
                      list = \"known\"\ncategories = { 1 = \"known\" }\n";
-        let config = load::from_str(&config_in(&dir, app, model)).unwrap();
+        let config = config_in(&dir, app, model).parse::<Config>().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
         stop_on(lc.clone(), signals);
@@ -1742,7 +1742,7 @@ mod tests {
         let url = format!("http://{}/a.png", source.local_addr().unwrap());
         let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
         let rest = format!("{}[limits]\nblock_private_ips = false\n", model_in(&dir));
-        let config = load::from_str(&config_in(&dir, app, &rest)).unwrap();
+        let config = config_in(&dir, app, &rest).parse::<Config>().unwrap();
         // Left in flight by an earlier run, so the start takes it over.
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let input = Input::Image(Url {
@@ -1959,7 +1959,7 @@ mod tests {
              [database.surrealdb]\nurl = \"ws://{db_addr}\"\nnamespace = \"n\"\ndatabase = \"d\"\n",
             dir.path().display()
         );
-        let config = load::from_str(&toml).unwrap();
+        let config = toml.parse::<Config>().unwrap();
         let started = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
 
         tokio::time::timeout(Duration::from_secs(5), reached_db)
@@ -2012,7 +2012,7 @@ mod tests {
             dir.path().join("apollo.db").display(),
             list.display()
         );
-        let config = load::from_str(&toml).unwrap();
+        let config = toml.parse::<Config>().unwrap();
         config.validate().unwrap();
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let held = HeldLoad::new("known");

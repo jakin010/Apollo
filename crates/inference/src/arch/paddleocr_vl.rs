@@ -753,13 +753,13 @@ mod tests {
 
     #[test]
     fn max_pixels_is_capped_at_the_models_maximum() {
-        let mut cfg = apollo_config::load::from_str(
-            "[models.ocr]\narchitecture = \"paddleocr_vl\"\nrepo = \"PaddlePaddle/PaddleOCR-VL\"",
-        )
-        .unwrap()
-        .models
-        .remove("ocr")
-        .unwrap();
+        let mut cfg =
+            "[models.ocr]\narchitecture = \"paddleocr_vl\"\nrepo = \"PaddlePaddle/PaddleOCR-VL\""
+                .parse::<apollo_config::Config>()
+                .unwrap()
+                .models
+                .remove("ocr")
+                .unwrap();
         assert_eq!(max_pixels(&cfg), DEFAULT_MAX_PIXELS);
         cfg.max_pixels = Some(10_000_000);
         assert_eq!(max_pixels(&cfg), MODEL_MAX_PIXELS);

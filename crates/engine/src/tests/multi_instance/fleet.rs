@@ -51,7 +51,7 @@ impl Fleet {
     async fn start_in_with(
         &self, who: &'static str, toml: &str, cache_dir: &Path, kind: SinkKind,
     ) -> Instance {
-        let mut config = apollo_config::load::from_str(toml).unwrap();
+        let mut config = toml.parse::<apollo_config::Config>().unwrap();
         config.app.device = DevicePreference::Cpu;
         // The tests share one process, whose memory isn't any instance's.
         config.app.max_memory = "0".into();

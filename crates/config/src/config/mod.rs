@@ -1,6 +1,6 @@
 mod config;
 mod listeners;
-pub mod load;
+mod load;
 mod overrides;
 mod validate;
 

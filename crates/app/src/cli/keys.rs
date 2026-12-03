@@ -155,7 +155,7 @@ pub(super) fn run_revoke(args: RevokeArgs) -> Result<()> {
         eprintln!(
             "note: no config at {}: only this host's revocation file is changed, not a database \
              instances share (pass --config with the servers' config)",
-            apollo_config::load::default_path().display()
+            Config::default_path().display()
         );
     }
     let auth = config.as_ref().map(|c| c.auth.clone()).unwrap_or_default();
@@ -375,9 +375,10 @@ pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
         None => public_of(&load_secret(args.secret_key_file.as_deref())?)?,
     };
     let config = match &args.config {
-        Some(path) => apollo_config::load::load(Some(path))
-            .with_context(|| format!("loading {}", path.display()))?,
-        None => apollo_config::load::load(None).context("loading the config")?,
+        Some(path) => {
+            Config::load(Some(path)).with_context(|| format!("loading {}", path.display()))?
+        }
+        None => Config::load(None).context("loading the config")?,
     };
     let node = super::start::node_id(&config).context("reading the node id")?;
     let replace = args.replace;
@@ -635,7 +636,7 @@ fn load_config(path: Option<&Path>) -> Result<Option<Config>> {
     let path = match path {
         Some(path) => path.to_path_buf(),
         None => {
-            let path = apollo_config::load::default_path();
+            let path = Config::default_path();
             match std::fs::metadata(&path) {
                 Ok(_) => path,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -647,7 +648,7 @@ fn load_config(path: Option<&Path>) -> Result<Option<Config>> {
             }
         }
     };
-    apollo_config::load::load(Some(&path))
+    Config::load(Some(&path))
         .map(Some)
         .with_context(|| format!("loading {}", path.display()))
 }

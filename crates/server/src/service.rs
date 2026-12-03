@@ -1219,10 +1219,10 @@ mod tests {
         // One nsfw input at a time, so the first submission's reservation fills
         // the model's limit while its task is being stored.
         let dir = tempfile::tempdir().unwrap();
-        let mut config: Config = apollo_config::load::from_str(
-            "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\nmax_pending = 1\n",
-        )
-        .unwrap();
+        let mut config: Config =
+            "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\nmax_pending = 1\n"
+                .parse::<Config>()
+                .unwrap();
         config.validate().unwrap();
         config.database = DatabaseConfig {
             sqlite: Some(SqliteConfig {
@@ -1275,8 +1275,9 @@ mod tests {
     /// A config with the TOML given and `[database] timeout = 1`, over a temp
     /// SQLite database in `dir`, and that database's store.
     async fn one_second_db(dir: &tempfile::TempDir, toml: &str) -> (Config, Arc<dyn Storage>) {
-        let mut config: Config =
-            apollo_config::load::from_str(&format!("[database]\ntimeout = 1\n{toml}")).unwrap();
+        let mut config: Config = format!("[database]\ntimeout = 1\n{toml}")
+            .parse::<Config>()
+            .unwrap();
         config.validate().unwrap();
         config.database.sqlite = Some(SqliteConfig {
             path: dir.path().join("t.db").to_string_lossy().into_owned(),

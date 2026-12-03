@@ -352,7 +352,8 @@ mod tests {
     use super::*;
 
     fn model(toml: &str) -> ModelConfig {
-        apollo_config::load::from_str(&format!("[models.m]\n{toml}"))
+        format!("[models.m]\n{toml}")
+            .parse::<apollo_config::Config>()
             .unwrap()
             .models
             .remove("m")
@@ -360,13 +361,12 @@ mod tests {
     }
 
     fn strategy(toml: &str) -> StrategyConfig {
-        apollo_config::load::from_str(&format!(
-            "[models.m]\narchitecture = \"vit\"\nrepo = \"r\"\n[strategies.s]\n{toml}"
-        ))
-        .unwrap()
-        .strategies
-        .remove("s")
-        .unwrap()
+        format!("[models.m]\narchitecture = \"vit\"\nrepo = \"r\"\n[strategies.s]\n{toml}")
+            .parse::<apollo_config::Config>()
+            .unwrap()
+            .strategies
+            .remove("s")
+            .unwrap()
     }
 
     const PDQ: &str =
@@ -778,11 +778,12 @@ mod tests {
     }
 
     fn pipeline(toml: &str) -> PipelineConfig {
-        apollo_config::load::from_str(&format!(
+        format!(
             "[models.a]\narchitecture = \"vit\"\nrepo = \"r\"\n\
              [models.b]\narchitecture = \"vit\"\nrepo = \"r\"\n\
              [models.c]\narchitecture = \"vit\"\nrepo = \"r\"\n{toml}"
-        ))
+        )
+        .parse::<apollo_config::Config>()
         .unwrap()
         .pipelines
         .remove("p")

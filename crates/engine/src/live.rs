@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn restart_only_settings_keep_their_running_values() {
-        let running: Config = apollo_config::load::from_str("[app]\nport = 8080\n").unwrap();
+        let running: Config = "[app]\nport = 8080\n".parse::<Config>().unwrap();
         let mut new = running.clone();
         new.app.port = 9090;
         new.app.max_retries = running.app.max_retries + 1;
@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_connection_age_waits_for_a_restart() {
-        let running: Config = apollo_config::load::from_str("").unwrap();
+        let running: Config = "".parse::<Config>().unwrap();
         let mut new = running.clone();
         new.app.max_connection_age_secs = 600;
         new.app.max_connection_age_grace_secs = 900;
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn metrics_allow_applies_on_reload_and_the_listener_settings_wait() {
-        let running: Config = apollo_config::load::from_str("[metrics]\nenabled = true\n").unwrap();
+        let running: Config = "[metrics]\nenabled = true\n".parse::<Config>().unwrap();
         let mut new = running.clone();
         new.metrics.allow = Some(vec!["10.0.0.0/8".into()]);
         new.metrics.port = 9500;
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn the_health_listener_waits_for_a_restart_and_the_drain_and_load_settings_apply() {
-        let running: Config = apollo_config::load::from_str("[health]\nenabled = true\n").unwrap();
+        let running: Config = "[health]\nenabled = true\n".parse::<Config>().unwrap();
         let mut new = running.clone();
         new.health.enabled = false;
         new.health.endpoint = Some("10.0.0.5".into());

@@ -51,7 +51,7 @@ pub(crate) const LIMITED: &str = r#"
 
 /// `toml` with the database and cache directory in `dir`.
 pub(crate) fn config_in(dir: &tempfile::TempDir, toml: &str) -> Config {
-    let mut config = apollo_config::load::from_str(toml).unwrap();
+    let mut config = toml.parse::<Config>().unwrap();
     config.validate().unwrap();
     config.database = DatabaseConfig {
         sqlite: Some(SqliteConfig {

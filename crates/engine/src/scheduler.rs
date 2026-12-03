@@ -2557,7 +2557,9 @@ mod tests {
 
     async fn engine_with_cache_ttl(dir: &tempfile::TempDir, ttl: Option<u64>) -> Engine {
         let ttl = ttl.map(|t| format!("ttl_secs = {t}\n")).unwrap_or_default();
-        let mut config = apollo_config::load::from_str(&format!("[cache]\n{ttl}")).unwrap();
+        let mut config = format!("[cache]\n{ttl}")
+            .parse::<apollo_config::Config>()
+            .unwrap();
         config.database = apollo_config::DatabaseConfig {
             sqlite: Some(apollo_config::SqliteConfig {
                 path: dir.path().join("apollo.db").to_string_lossy().into_owned(),

@@ -1,7 +1,7 @@
 //! Config discovery, parsing, and run-only overrides.
 //!
 //! Resolution order for *locating* the file: the `--config` flag, else the
-//! built-in [`default_path`]. `[app].config_file` records the canonical path
+//! built-in [`Config::default_path`]. `[app].config_file` records the canonical path
 //! inside a loaded config (used for writes/reloads); it cannot locate the file
 //! initially, since a file can't name the path used to find it.
 
@@ -10,54 +10,38 @@ use std::path::{Path, PathBuf};
 use super::{Config, Overrides};
 use crate::error::ConfigError;
 
-/// Built-in default config path: the per-user application config directory
-/// (`~/.config/apollo/config.toml` on Linux, `~/Library/Application
-/// Support/apollo/config.toml` on macOS, `%APPDATA%\apollo\config.toml` on
-/// Windows). Falls back to `./apollo/config.toml` when no home is known.
-/// Override with `--config`.
-pub fn default_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("apollo")
-        .join("config.toml")
-}
-
-/// Parse a config from TOML text (no path resolution).
-pub fn from_str(text: &str) -> Result<Config, ConfigError> {
-    toml::from_str::<Config>(text).map_err(|e| {
-        let mut msg = e.to_string();
-        // A model's `early_exit` was renamed; say what it is now. (A
-        // strategy's `early_exit = true` is a field, so never unknown.)
-        if msg.contains("unknown field `early_exit`") {
-            msg.push_str(
-                "a model's `early_exit` is now `trigger`: write `[models.<name>.trigger]` \
-                 (or `trigger = { labels = [...], threshold = ... }`); a strategy's \
-                 `early_exit = true` is unchanged\n",
-            );
-        }
-        ConfigError::Parse(msg)
-    })
-}
-
-/// Read and parse a config from a specific file.
-pub fn load_from(path: &Path) -> Result<Config, ConfigError> {
-    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
-    let mut config = from_str(&text)?;
-    if let Some(base) = path.parent() {
-        config.resolve_paths(base);
-    }
-    Ok(config)
-}
-
-/// Resolve the config path (CLI flag wins, else the built-in default) and load it.
-pub fn load(cli_config: Option<&Path>) -> Result<Config, ConfigError> {
-    let path = cli_config
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_path);
-    load_from(&path)
-}
-
 impl Config {
+    /// Built-in default config path: the per-user application config directory
+    /// (`~/.config/apollo/config.toml` on Linux, `~/Library/Application
+    /// Support/apollo/config.toml` on macOS, `%APPDATA%\apollo\config.toml` on
+    /// Windows). Falls back to `./apollo/config.toml` when no home is known.
+    /// Override with `--config`.
+    pub fn default_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("apollo")
+            .join("config.toml")
+    }
+
+    /// Read and parse a config from a specific file.
+    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+        let mut config: Self = text.parse()?;
+        if let Some(base) = path.parent() {
+            config.resolve_paths(base);
+        }
+        Ok(config)
+    }
+
+    /// Resolve the config path (CLI flag wins, else the built-in default) and load it.
+    pub fn load(cli_config: Option<&Path>) -> Result<Self, ConfigError> {
+        let path = cli_config
+            .map(Path::to_path_buf)
+            .unwrap_or_else(Self::default_path);
+        Self::load_from(&path)
+    }
+
     /// Resolve relative file paths (model `taxonomy_file` and `hash_list`, the `[tls]` files, and
     /// `[auth].revocation_file`) against `base` (the directory of the config
     /// file), so downstream consumers can open them directly.

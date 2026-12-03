@@ -112,19 +112,19 @@ async fn restart_only_changes_are_reported_and_invalid_configs_rejected() {
     config.app.max_retries += 5;
     let report = f.engine.reload(config, None).await.unwrap();
     assert_eq!(report.restart_required, ["app.port"]);
-    let defaults = apollo_config::load::from_str("").unwrap().app;
+    let defaults = "".parse::<Config>().unwrap().app;
     let live = f.engine.config();
     assert_eq!(live.app.port, defaults.port);
     assert_eq!(live.app.max_retries, defaults.max_retries + 5);
 
     // An invalid config (unknown strategy) changes nothing.
     let bad = PIPELINE.replace("video_strategy = \"s\"", "video_strategy = \"nope\"");
-    let bad: Config = apollo_config::load::from_str(&bad).unwrap();
+    let bad: Config = bad.parse::<Config>().unwrap();
     let err = f.engine.reload(bad, None).await.unwrap_err();
     assert!(matches!(err, EngineError::Config(_)), "{err}");
     assert_eq!(f.engine.config_generation().0, 2);
     // So does one without models.
-    let empty: Config = apollo_config::load::from_str("").unwrap();
+    let empty: Config = "".parse::<Config>().unwrap();
     assert!(f.engine.reload(empty, None).await.is_err());
     assert_eq!(f.engine.config_generation().0, 2);
 }
@@ -146,7 +146,7 @@ async fn a_model_loads_the_files_read_when_the_config_was_applied() {
     f.engine.load_model("blocklist").await.unwrap();
 
     // A reload reads the file again, and rejects it.
-    let mut again = apollo_config::load::from_str(&toml).unwrap();
+    let mut again = toml.parse::<Config>().unwrap();
     again.database = f.engine.config().database.clone();
     again.app.cache_dir = f.engine.config().app.cache_dir.clone();
     let err = f.engine.reload(again, None).await.unwrap_err();
