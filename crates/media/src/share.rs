@@ -10,7 +10,7 @@
 //!   decode was cancelled or failed. Recently decoded frames are kept for later
 //!   askers, up to [`KEPT_FRAMES`] and [`KEPT_BYTES`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -245,7 +245,9 @@ impl VideoShare {
         let size = (width, height);
         let mut out: Vec<Option<Arc<DecodedImage>>> = vec![None; requests.len()];
         let mut mine: Vec<(usize, OwnedMutexGuard<Option<Arc<DecodedImage>>>)> = Vec::new();
-        let mut theirs: Vec<(usize, FrameSlot)> = Vec::new();
+        // Sorted by key, one entry per frame (its slot, its first request and
+        // any repeats of it): see the locking order below.
+        let mut theirs: BTreeMap<FrameKey, (FrameSlot, usize, Vec<usize>)> = BTreeMap::new();
         {
             let mut store = self
                 .frames
@@ -254,7 +256,10 @@ impl VideoShare {
             for (i, r) in requests.iter().enumerate() {
                 let key = frame_key(r.timestamp, size);
                 if let Some(slot) = store.slots.get(&key) {
-                    theirs.push((i, Arc::clone(slot)));
+                    theirs
+                        .entry(key)
+                        .and_modify(|(_, _, rest)| rest.push(i))
+                        .or_insert_with(|| (Arc::clone(slot), i, Vec::new()));
                 } else {
                     let slot: FrameSlot = Arc::new(AsyncMutex::new(None));
                     // Fresh and unshared, so the lock is free.
@@ -268,24 +273,37 @@ impl VideoShare {
         }
 
         // Decode ours first and publish them, releasing their locks, before
-        // waiting on anyone else's: two scans waiting on each other's frames
-        // therefore never deadlock.
+        // waiting on anyone else's. Slots left empty are kept locked while
+        // waiting on the next one, so every scan locks them in key order, each
+        // slot once: two scans then never wait on each other's empty slots,
+        // and a scan never waits on a slot it holds itself.
         self.decode_into(requests, size, &mut mine, &mut out)
             .await?;
         let mut missing = Vec::new();
-        for (i, slot) in theirs {
+        let mut repeats = Vec::new();
+        for (slot, first, rest) in theirs.into_values() {
             let guard = slot.lock_owned().await;
             match guard.as_ref() {
                 Some(img) => {
-                    out[i] = Some(Arc::clone(img));
-                    self.frames_shared.fetch_add(1, Ordering::Relaxed);
+                    for i in std::iter::once(first).chain(rest) {
+                        out[i] = Some(Arc::clone(img));
+                        self.frames_shared.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                // Its decoder was cancelled or failed: decode it here.
-                None => missing.push((i, guard)),
+                // Its decoder was cancelled or failed: decode it here, once.
+                None => {
+                    repeats.extend(rest.into_iter().map(|i| (i, first)));
+                    missing.push((first, guard));
+                }
             }
         }
         self.decode_into(requests, size, &mut missing, &mut out)
             .await?;
+        self.frames_shared
+            .fetch_add(repeats.len() as u64, Ordering::Relaxed);
+        for (i, first) in repeats {
+            out[i] = out[first].clone();
+        }
 
         Ok(out
             .into_iter()
@@ -430,6 +448,89 @@ mod tests {
         let square = share.frames(&at(&[1.0]), 64).await.unwrap();
         assert_eq!((square[0].width, square[0].height), (64, 64));
         assert_eq!(share.stats().frames_decoded, 2);
+    }
+
+    /// An empty slot for `timestamp` at `size` x `size`, as a failed or
+    /// cancelled decode leaves behind.
+    fn leave_empty_slot(share: &VideoShare, timestamp: f64, size: u32) -> FrameSlot {
+        let slot: FrameSlot = Arc::new(AsyncMutex::new(None));
+        share
+            .frames
+            .lock()
+            .unwrap()
+            .slots
+            .insert(frame_key(timestamp, (size, size)), Arc::clone(&slot));
+        slot
+    }
+
+    #[tokio::test]
+    async fn two_scans_meeting_empty_leftover_slots_in_opposite_orders_both_finish() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let share = sample(dir.path()).await;
+        let x = leave_empty_slot(&share, 1.0, 32);
+        let y = leave_empty_slot(&share, 2.0, 32);
+        // Hold both slots so each scan queues on the first one it locks, then
+        // let them go at once.
+        let (held_x, held_y) = (x.lock_owned().await, y.lock_owned().await);
+        let forward = tokio::spawn({
+            let share = Arc::clone(&share);
+            async move { share.frames(&at(&[1.0, 2.0]), 32).await }
+        });
+        let backward = tokio::spawn({
+            let share = Arc::clone(&share);
+            async move { share.frames(&at(&[2.0, 1.0]), 32).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(held_x);
+        drop(held_y);
+
+        let both = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            (forward.await.unwrap(), backward.await.unwrap())
+        })
+        .await
+        .expect("two scans locking empty slots in opposite orders deadlocked");
+        let (a, b) = (both.0.unwrap(), both.1.unwrap());
+        assert!(Arc::ptr_eq(&a[0], &b[1]) && Arc::ptr_eq(&a[1], &b[0]));
+        assert_eq!(share.stats().frames_decoded, 2);
+    }
+
+    #[tokio::test]
+    async fn a_scan_asking_twice_for_a_frame_left_empty_decodes_it_once() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let share = sample(dir.path()).await;
+        leave_empty_slot(&share, 1.0, 32);
+        let frames = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            share.frames(&at(&[1.0, 3.0, 1.0]), 32),
+        )
+        .await
+        .expect("a scan asking twice for an empty slot waited on itself")
+        .unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(Arc::ptr_eq(&frames[0], &frames[2]));
+        assert!(!Arc::ptr_eq(&frames[0], &frames[1]));
+        assert_eq!(share.stats().frames_decoded, 2);
+    }
+
+    #[tokio::test]
+    async fn a_scan_asking_twice_for_a_new_frame_decodes_it_once() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let share = sample(dir.path()).await;
+        let frames = share.frames(&at(&[2.0, 2.0]), 32).await.unwrap();
+        assert!(Arc::ptr_eq(&frames[0], &frames[1]));
+        let stats = share.stats();
+        assert_eq!((stats.frames_decoded, stats.frames_shared), (1, 1));
     }
 
     #[tokio::test]
