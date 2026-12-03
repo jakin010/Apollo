@@ -3,8 +3,8 @@
 //! available device.
 //!
 //! [`select_device`] picks CUDA → Metal → CPU (Metal is compiled in automatically
-//! on macOS; CUDA is opt-in via the `cuda` feature). [`load`] downloads a model
-//! from the Hub (cached) and returns a [`LoadedModel`]: an [`ImageClassifier`]
+//! on macOS; CUDA is opt-in via the `cuda` feature). [`LoadedModel::load`]
+//! downloads a model from the Hub (cached) and loads an [`ImageClassifier`]
 //! (images, and video frame by frame), a [`TextClassifier`], or an
 //! [`ImageToText`] model (OCR). The `arch` module is the seam where model
 //! families plug in.
@@ -13,8 +13,6 @@
 //! the async engine runs them on blocking threads.
 
 use std::path::Path;
-
-use candle_core::Device;
 
 use apollo_config::ModelConfig;
 use apollo_domain::{Architecture, Label};
@@ -89,45 +87,6 @@ pub fn labels(cfg: &ModelConfig, cache_dir: Option<&Path>) -> Option<Vec<Label>>
             let bytes = std::fs::read(path).ok()?;
             let names = hub::labels_from_config(&bytes).ok()?;
             Some(Label::indexed(&names))
-        }
-    }
-}
-
-/// Download (if not cached) and load the model named by `cfg` onto `device`,
-/// with its `files` as read by [`ModelFiles::read`]. `cache_dir` overrides the
-/// Hugging Face cache location when set.
-pub fn load(
-    cfg: &ModelConfig, files: &ModelFiles, device: &Device, cache_dir: Option<&Path>,
-) -> Result<LoadedModel, InferenceError> {
-    let image = |m: Box<dyn ImageClassifier>| Ok(LoadedModel::Image(m));
-    match cfg.architecture {
-        Architecture::Vit => {
-            let hub = hub::Hub::open(cfg, cache_dir)?;
-            image(Box::new(arch::vit::load(&hub, device)?))
-        }
-        Architecture::Siglip => {
-            let hub = hub::Hub::open(cfg, cache_dir)?;
-            image(Box::new(arch::siglip::SiglipClassifier::load(
-                &hub, cfg, files, device,
-            )?))
-        }
-        // Runs on the CPU, with no weights to fetch.
-        Architecture::Pdq => image(Box::new(arch::pdq::PdqClassifier::load(cfg, files)?)),
-        Architecture::Bert
-        | Architecture::Distilbert
-        | Architecture::XlmRoberta
-        | Architecture::Modernbert
-        | Architecture::DebertaV2 => {
-            let hub = hub::Hub::open(cfg, cache_dir)?;
-            Ok(LoadedModel::Text(Box::new(arch::text::TextModel::load(
-                &hub, cfg, device,
-            )?)))
-        }
-        Architecture::PaddleocrVl => {
-            let hub = hub::Hub::open(cfg, cache_dir)?;
-            Ok(LoadedModel::ImageToText(Box::new(PaddleOcrVl::load(
-                &hub, cfg, device,
-            )?)))
         }
     }
 }

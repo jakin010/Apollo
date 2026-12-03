@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Concrete model architecture. Selects the candle builder and preprocessing in
-/// `apollo-inference`; add a variant (plus its dispatch arm in `apollo_inference::load`)
-/// to support a new family. Image architectures also take video, by running
+/// `apollo-inference`; add a variant (plus its dispatch arm in
+/// `apollo_inference::LoadedModel::load`) to support a new family. Image architectures also take video, by running
 /// over sampled frames; text architectures take text. Most classify;
 /// `paddleocr_vl` reads the text in images instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicU64;
 
 use apollo_config::{Config, ModelConfig};
 use apollo_domain::{Input, Modality, ModelInput};
+use apollo_inference::LoadedModel;
 
 use crate::blocklist;
 use crate::error::EngineError;
@@ -277,7 +278,7 @@ fn spawn(
         if let Some(hook) = &hook {
             hook(&name);
         }
-        apollo_inference::load(&cfg, &files, &dev, dir.as_deref()).map_err(|e| e.to_string())
+        LoadedModel::load(&cfg, &files, &dev, dir.as_deref()).map_err(|e| e.to_string())
     });
     let spec = WorkerSpec {
         name: label.to_string(),
