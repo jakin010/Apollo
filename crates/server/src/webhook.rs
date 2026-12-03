@@ -33,7 +33,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct GrpcWebhookSink {
     channel: Channel,
     secret: Option<String>,
-    /// The receiver, as `scheme://host:port` (see [`receiver`]).
+    /// The receiver, as `scheme://host:port` (see [`Self::receiver`]).
     target: String,
 }
 
@@ -49,12 +49,24 @@ impl GrpcWebhookSink {
         if endpoint.uri().scheme_str() == Some("https") {
             endpoint = endpoint.tls_config(ClientTlsConfig::new().with_enabled_roots())?;
         }
-        let target = receiver(endpoint.uri());
+        let target = Self::receiver(endpoint.uri());
         Ok(Self {
             channel: endpoint.connect_lazy(),
             secret,
             target,
         })
+    }
+
+    /// The receiver `uri` names, the same however the url is written:
+    /// `scheme://host:port`, lowercase, with the scheme's default port filled in
+    /// and any path, query or user info left out. Not secret.
+    fn receiver(uri: &tonic::codegen::http::Uri) -> String {
+        let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
+        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        let port = uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        format!("{scheme}://{host}:{port}")
     }
 
     /// Build the `TaskEvent` request (the task in its summary view), signed
@@ -110,18 +122,6 @@ impl WebhookSink for GrpcWebhookSink {
     fn target(&self) -> String {
         self.target.clone()
     }
-}
-
-/// The receiver `uri` names, the same however the url is written:
-/// `scheme://host:port`, lowercase, with the scheme's default port filled in
-/// and any path, query or user info left out. Not secret.
-fn receiver(uri: &tonic::codegen::http::Uri) -> String {
-    let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
-    let host = uri.host().unwrap_or_default().to_ascii_lowercase();
-    let port = uri
-        .port_u16()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-    format!("{scheme}://{host}:{port}")
 }
 
 #[cfg(test)]
