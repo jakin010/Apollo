@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use apollo_config::ModelConfig;
 use apollo_domain::{Classification, Label, ListMatch, Prediction};
 
-use super::pdq_classifier::{DEFAULT_MAX_DISTANCE, category_labels};
+use super::pdq_classifier::DEFAULT_MAX_DISTANCE;
 use super::{ListEntry, PdqHash};
+use crate::ModelConfigExt;
 use crate::error::InferenceError;
 
 /// A list entry an image matched, and how many bits apart they are (the
@@ -152,7 +153,7 @@ impl HashIndex {
         }
         let max_distance = cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE);
         let matches = self.matches(&hashes, max_distance);
-        c.predictions = EntryMatch::predictions(&matches, &category_labels(cfg)?);
+        c.predictions = EntryMatch::predictions(&matches, &cfg.category_labels()?);
         c.matches = EntryMatch::list_matches(&matches);
         Ok(())
     }

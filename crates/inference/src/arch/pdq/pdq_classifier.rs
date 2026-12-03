@@ -6,7 +6,7 @@ use apollo_domain::{
 use super::hash_index::EntryMatch;
 use super::{HashIndex, ListEntry, PdqHash};
 use crate::error::InferenceError;
-use crate::{ImageClassifier, ModelFiles};
+use crate::{ImageClassifier, ModelConfigExt, ModelFiles};
 
 /// Default `max_distance`: Meta's suggested match threshold.
 pub const DEFAULT_MAX_DISTANCE: u32 = 31;
@@ -34,7 +34,7 @@ pub(crate) struct PdqClassifier {
 
 impl PdqClassifier {
     pub(crate) fn load(cfg: &ModelConfig, files: &ModelFiles) -> Result<Self, InferenceError> {
-        let labels = category_labels(cfg)?;
+        let labels = cfg.category_labels()?;
         let classifier = |list: Vec<ListEntry>, labels: Vec<Label>, database: bool| Self {
             list: HashIndex::new(0, "", list),
             database,
@@ -130,20 +130,4 @@ impl ImageClassifier for PdqClassifier {
     fn input_size(&self) -> u32 {
         INPUT_SIZE
     }
-}
-
-/// The model's categories (`categories = { 1 = "csam" }`) as labels.
-pub(crate) fn category_labels(cfg: &ModelConfig) -> Result<Vec<Label>, InferenceError> {
-    cfg.categories
-        .iter()
-        .map(|(id, name)| {
-            let id = id.parse().map_err(|_| {
-                InferenceError::Config(format!("pdq category id '{id}' is not a number"))
-            })?;
-            Ok(Label {
-                id,
-                name: name.clone(),
-            })
-        })
-        .collect()
 }

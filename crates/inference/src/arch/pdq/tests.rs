@@ -6,9 +6,9 @@ use apollo_domain::{
 use super::hashing::box_1d;
 use super::{
     DEFAULT_MAX_DISTANCE, DEFAULT_MIN_QUALITY, EntryMatch, HashIndex, ListEntry, PdqClassifier,
-    PdqHash, category_labels,
+    PdqHash,
 };
-use crate::{ImageClassifier, ModelFiles};
+use crate::{ImageClassifier, ModelConfigExt, ModelFiles};
 
 /// A deterministic test picture: smooth gradients plus a few shapes,
 /// varied by `seed`.
@@ -553,7 +553,7 @@ fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
     let file = PdqClassifier {
         list: HashIndex::new(0, "", entries.clone()),
         database: false,
-        labels: category_labels(&db).unwrap(),
+        labels: db.category_labels().unwrap(),
         max_distance: DEFAULT_MAX_DISTANCE,
         min_quality: DEFAULT_MIN_QUALITY,
         rotations: true,

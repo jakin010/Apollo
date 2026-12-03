@@ -37,6 +37,6 @@ mod tests;
 
 pub use hash_index::{EntryMatch, HashIndex};
 pub use list_entry::ListEntry;
+pub(crate) use pdq_classifier::PdqClassifier;
 pub use pdq_classifier::{DEFAULT_MAX_DISTANCE, DEFAULT_MIN_QUALITY};
-pub(crate) use pdq_classifier::{PdqClassifier, category_labels};
 pub use pdq_hash::PdqHash;

@@ -12,16 +12,10 @@
 //! Loading and inference are synchronous (candle + safetensors mmap + Hub I/O);
 //! the async engine runs them on blocking threads.
 
-use std::path::Path;
-
-use apollo_config::ModelConfig;
-use apollo_domain::{Architecture, Label};
-
-use crate::arch::paddleocr_vl::PaddleOcrVl;
-
 mod arch;
 mod device;
 mod error;
+mod ext;
 mod fingerprint;
 mod hub;
 mod model;
@@ -36,57 +30,7 @@ pub use arch::pdq::{
 };
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
-pub use fingerprint::{OUTPUT_VERSION, config_revision, output_fingerprint, pipeline_revision};
+pub use ext::{ModelConfigExt, PipelineConfigExt};
+pub use fingerprint::OUTPUT_VERSION;
 pub use model::{ImageClassifier, ImageToText, LoadedModel, ModelFiles, TextClassifier};
 pub use normalization::{Normalization, resize_to_input};
-
-/// The size a model that reads text (`paddleocr_vl`) reads an image of
-/// `width`×`height` at: its shape kept, scaled to the model's pixel range
-/// (capped by the config's `max_pixels`), each side on its patch grid. Video
-/// frames are extracted at this size. `None` for other architectures (they
-/// take a fixed square, see [`ImageClassifier::input_size`]), or when the
-/// image is too long and thin for the model.
-pub fn read_size(cfg: &ModelConfig, width: u32, height: u32) -> Option<(u32, u32)> {
-    match cfg.architecture {
-        Architecture::PaddleocrVl => PaddleOcrVl::fit(width, height, PaddleOcrVl::max_pixels(cfg)),
-        _ => None,
-    }
-}
-
-/// The labels of the model `cfg` names, read without loading or downloading
-/// anything: from the config (siglip `labels` or `taxonomy_file`) or the
-/// repo's cached `config.json` (vit). `None` when they cannot be read that way
-/// (e.g. a vit model that was never downloaded).
-pub fn labels(cfg: &ModelConfig, cache_dir: Option<&Path>) -> Option<Vec<Label>> {
-    match cfg.architecture {
-        Architecture::Siglip => match cfg.taxonomy_file.as_deref() {
-            Some(path) => {
-                let tax = apollo_config::Taxonomy::load(Path::new(path)).ok()?;
-                Some(
-                    tax.children
-                        .into_iter()
-                        .map(|c| Label {
-                            id: c.id,
-                            name: c.name,
-                        })
-                        .collect(),
-                )
-            }
-            None => Some(Label::indexed(&cfg.labels)),
-        },
-        Architecture::Pdq => arch::pdq::category_labels(cfg).ok(),
-        // Reads text; no labels.
-        Architecture::PaddleocrVl => Some(Vec::new()),
-        Architecture::Vit
-        | Architecture::Bert
-        | Architecture::Distilbert
-        | Architecture::XlmRoberta
-        | Architecture::Modernbert
-        | Architecture::DebertaV2 => {
-            let path = hub::Hub::cached_file(cfg, cache_dir, "config.json")?;
-            let bytes = std::fs::read(path).ok()?;
-            let names = hub::labels_from_config(&bytes).ok()?;
-            Some(Label::indexed(&names))
-        }
-    }
-}

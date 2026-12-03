@@ -34,8 +34,8 @@ pub struct Item {
     #[serde(default)]
     pub stopped_by: Option<String>,
     /// For a pipeline item: the revision of the pipeline's definition
-    /// (`pl1:<sha-256 hex>`, see `apollo_inference::pipeline_revision`) the
-    /// last run used, stored as that run starts. `None` for a plain set of
+    /// (`pl1:<sha-256 hex>`, see
+    /// `apollo_inference::PipelineConfigExt::revision`) the last run used, stored as that run starts. `None` for a plain set of
     /// models, and before a run.
     #[serde(default)]
     pub pipeline_revision: Option<String>,

@@ -24,8 +24,8 @@ pub struct ModelResult {
     #[serde(default)]
     pub low_quality: bool,
     /// The model's config revision (`cfg1:<sha-256 hex>`, see
-    /// `apollo_inference::config_revision`) in the config the run used:
-    /// recorded when the result is written, when `state` is
+    /// `apollo_inference::ModelConfigExt::config_revision`) in the config the
+    /// run used: recorded when the result is written, when `state` is
     /// `ModelState::Done`, or `ModelState::Failed` from the model's own run.
     /// `None` otherwise, and on results from before it was recorded.
     #[serde(default)]

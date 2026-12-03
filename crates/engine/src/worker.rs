@@ -499,7 +499,7 @@ fn input_shape(model: &LoadedModel) -> InputShape {
             resize_ahead: m.resizes_to_input(),
         },
         // Images are sized by the model itself (see
-        // `apollo_inference::read_size`).
+        // `ModelConfigExt::read_size`).
         LoadedModel::Text(_) | LoadedModel::ImageToText(_) => InputShape {
             size: 0,
             resize_ahead: false,

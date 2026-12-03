@@ -1,4 +1,5 @@
 use apollo_domain::MediaKind;
+use apollo_inference::PipelineConfigExt;
 
 use crate::testing::{Fixture, PIPELINE};
 
@@ -45,8 +46,5 @@ async fn the_catalog_lists_models_labels_and_pipelines() {
         assert!(m.config_revision.as_deref().unwrap().starts_with("cfg1:"));
     }
     assert_eq!(catalog.models[1].config_revision, None);
-    assert_eq!(
-        p.revision,
-        apollo_inference::pipeline_revision(&config.pipelines["moderation"])
-    );
+    assert_eq!(p.revision, config.pipelines["moderation"].revision());
 }

@@ -15,6 +15,7 @@ use apollo_domain::{
     ModelOutput, ModelResult, ModelState, OutputKind, Sample, SystemTimeExt, TaskError, TextOutput,
     Url,
 };
+use apollo_inference::{ModelConfigExt, PipelineConfigExt};
 use apollo_media::{
     Confirm, DecodedImageExt, FrameRef, FrameRequest, LocalMedia, MediaError, VideoInfo, VideoShare,
 };
@@ -774,7 +775,7 @@ impl Engine {
 
         // The definition this run follows (a resumed run, after a reload or
         // on another instance, may follow another than the run before).
-        let revision = apollo_inference::pipeline_revision(config);
+        let revision = config.revision();
         if item.pipeline_revision.as_deref() != Some(revision.as_str())
             && let Err(e) = self
                 .inner
@@ -1346,7 +1347,7 @@ impl Engine {
                 // An image too long and thin for the model fails for good,
                 // not as a read to retry.
                 let (w, h) = (still.full.width, still.full.height);
-                if apollo_inference::read_size(&model, w, h).is_none() {
+                if model.read_size(w, h).is_none() {
                     return Err(EngineError::Incompatible(format!(
                         "model '{label}' cannot read a {w}x{h} image (its sides are too far apart)"
                     )));
@@ -1446,13 +1447,12 @@ impl Engine {
         } = *scan;
         let model = self.model_cfg(label)?;
         let strategy = self.strategy_for(&model)?;
-        let (width, height) = apollo_inference::read_size(&model, info.width, info.height)
-            .ok_or_else(|| {
-                EngineError::Incompatible(format!(
-                    "model '{label}' cannot read {}x{} frames (their sides are too far apart)",
-                    info.width, info.height
-                ))
-            })?;
+        let (width, height) = model.read_size(info.width, info.height).ok_or_else(|| {
+            EngineError::Incompatible(format!(
+                "model '{label}' cannot read {}x{} frames (their sides are too far apart)",
+                info.width, info.height
+            ))
+        })?;
         let budget = strategy.max_frames.map(|m| m as usize);
         let mut planner =
             apollo_media::Planner::new(info, &strategy.sampling, budget, scan_seed(task_id, idx));
@@ -2166,7 +2166,7 @@ impl Engine {
     }
 
     /// The model's config revision (see
-    /// [`apollo_inference::config_revision`]) in the config this handle
+    /// [`ModelConfigExt::config_revision`]) in the config this handle
     /// uses; `None` when it has no worker, or its files couldn't be read.
     pub(crate) fn config_revision(&self, label: &str) -> Option<Arc<str>> {
         self.live().registry.config_revision(label)

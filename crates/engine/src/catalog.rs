@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use apollo_config::TriggerConfig;
 use apollo_domain::{Architecture, Label, MediaKind, ModelInput, OutputKind};
+use apollo_inference::{ModelConfigExt, PipelineConfigExt};
 
 use crate::Engine;
 use crate::error::EngineError;
@@ -36,7 +37,7 @@ pub struct ModelInfo {
     /// What counts as a trigger (`[models.<l>.trigger]`).
     pub trigger: Option<Trigger>,
     pub video_strategy: Option<String>,
-    /// Its config revision (see [`apollo_inference::config_revision`]): what
+    /// Its config revision (see [`ModelConfigExt::config_revision`]): what
     /// its new results record. `None` when it is disabled, or its files
     /// can't be read.
     pub config_revision: Option<String>,
@@ -48,7 +49,7 @@ pub struct PipelineInfo {
     pub name: String,
     pub steps: Vec<PipelineStepInfo>,
     /// The revision of its definition (see
-    /// [`apollo_inference::pipeline_revision`]): what a task that runs it
+    /// [`PipelineConfigExt::revision`]): what a task that runs it
     /// now records.
     pub revision: String,
 }
@@ -89,7 +90,7 @@ impl Engine {
                 .models
                 .iter()
                 .map(|(name, cfg)| {
-                    let labels = apollo_inference::labels(cfg, cache_dir.as_deref());
+                    let labels = cfg.labels(cache_dir.as_deref());
                     (name.clone(), labels.unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
@@ -147,7 +148,7 @@ impl Engine {
             .iter()
             .map(|(name, p)| PipelineInfo {
                 name: name.clone(),
-                revision: apollo_inference::pipeline_revision(p),
+                revision: p.revision(),
                 steps: p
                     .ordered_steps()
                     .into_iter()

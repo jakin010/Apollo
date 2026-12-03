@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 
 use apollo_config::{Config, ModelConfig};
 use apollo_domain::{Input, Modality, ModelInput};
-use apollo_inference::LoadedModel;
+use apollo_inference::{LoadedModel, ModelConfigExt};
 
 use crate::blocklist;
 use crate::error::EngineError;
@@ -25,13 +25,13 @@ struct Worker {
     /// is unchanged.
     key: LoadKey,
     /// The key its results are cached under (see
-    /// [`apollo_inference::output_fingerprint`]); `None` when its results
+    /// [`ModelConfigExt::output_fingerprint`]); `None` when its results
     /// aren't cached (its files couldn't be read, or its `pdq` list is in the
     /// database). Not part of [`LoadKey`] on purpose: a change of
     /// strategy or `trigger` keeps the loaded model, not its cached results.
     fingerprint: Option<Arc<str>>,
     /// Its config revision, recorded with each of its results (see
-    /// [`apollo_inference::config_revision`]); `None` when its files couldn't
+    /// [`ModelConfigExt::config_revision`]); `None` when its files couldn't
     /// be read.
     config_revision: Option<Arc<str>>,
 }
@@ -108,11 +108,11 @@ impl Registry {
                 .video_strategy
                 .as_deref()
                 .and_then(|s| config.strategies.get(s));
-            let fingerprint: Option<Arc<str>> =
-                apollo_inference::output_fingerprint(model, &key.files, strategy, env.kind)
-                    .map(Arc::from);
+            let fingerprint: Option<Arc<str>> = model
+                .output_fingerprint(&key.files, strategy, env.kind)
+                .map(Arc::from);
             let config_revision: Option<Arc<str>> =
-                apollo_inference::config_revision(model, &key.files, strategy).map(Arc::from);
+                model.config_revision(&key.files, strategy).map(Arc::from);
             let old = previous.and_then(|p| p.workers.get(label));
             if old.is_none_or(|w| w.fingerprint != fingerprint) {
                 tracing::info!(

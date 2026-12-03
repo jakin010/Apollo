@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use apollo_domain::{Input, Item, MediaKind, ModelResult, ModelState, Task, TaskState};
+use apollo_inference::PipelineConfigExt;
 use apollo_storage::Fence;
 
 use crate::testing::{config_in, gated_pipeline, pdq_config, ppm};
@@ -150,8 +151,7 @@ async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
     let pipeline = || Run::Pipeline("p".into());
-    let current =
-        |engine: &Engine| apollo_inference::pipeline_revision(&engine.config().pipelines["p"]);
+    let current = |engine: &Engine| engine.config().pipelines["p"].revision();
 
     let first = current(&engine);
     let task = engine

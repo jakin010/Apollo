@@ -67,9 +67,9 @@ impl Normalization {
     }
 }
 
-/// `img` at `size`×`size`, resized as [`Normalization::preprocess`] resizes it, so a model
-/// classifying the result scores it exactly as it would score `img`. Lets the
-/// engine resize on its blocking pool instead of on the model's thread.
+/// `img` at `size`×`size`, resized as `Normalization::preprocess` resizes it,
+/// so a model classifying the result scores it exactly as it would score
+/// `img`. Lets the engine resize on its blocking pool instead of on the model's thread.
 pub fn resize_to_input(img: &DecodedImage, size: u32) -> Result<DecodedImage, InferenceError> {
     Ok(DecodedImage {
         width: size,
