@@ -24,7 +24,7 @@
 //! categories with a hash within `max_distance` bits. With a `hash_list` file
 //! it matches in the worker; with a list in the database (`hash_source =
 //! "database"`) the worker only hashes, and the engine matches the hashes
-//! against its copy of the list ([`HashIndex`], [`match_hashes`]), the same
+//! against its copy of the list ([`HashIndex`], [`HashIndex::match_hashes`]), the same
 //! copy for a whole task.
 
 mod hash_index;
@@ -35,9 +35,8 @@ mod pdq_hash;
 #[cfg(test)]
 mod tests;
 
-pub use hash_index::{EntryMatch, HashIndex, match_hashes};
-pub use hashing::{pdq_dihedral_hashes, pdq_hash};
+pub use hash_index::{EntryMatch, HashIndex};
 pub use list_entry::ListEntry;
 pub use pdq_classifier::{DEFAULT_MAX_DISTANCE, DEFAULT_MIN_QUALITY};
-pub(crate) use pdq_classifier::{category_labels, load};
+pub(crate) use pdq_classifier::{PdqClassifier, category_labels};
 pub use pdq_hash::PdqHash;

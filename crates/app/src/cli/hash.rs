@@ -66,7 +66,7 @@ pub(super) fn run(args: &HashArgs) -> anyhow::Result<()> {
                 continue;
             }
         };
-        let (hash, quality) = apollo_inference::pdq_hash(&image);
+        let (hash, quality) = apollo_inference::PdqHash::from_image(&image);
         if quality < args.min_quality {
             eprintln!(
                 "skipped {}: quality {quality} is below {} (a flat or blank image matches unreliably)",

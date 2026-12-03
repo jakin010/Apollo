@@ -3,12 +3,10 @@ use apollo_domain::{
     Classification, DecodedImage, HashList, Label, ListMatch, PerceptualHash, Prediction,
 };
 
-use super::hash_index::{list_matches, predictions};
 use super::hashing::box_1d;
-use super::pdq_classifier::PdqClassifier;
 use super::{
-    DEFAULT_MAX_DISTANCE, DEFAULT_MIN_QUALITY, HashIndex, ListEntry, PdqHash, category_labels,
-    load, match_hashes, pdq_dihedral_hashes, pdq_hash,
+    DEFAULT_MAX_DISTANCE, DEFAULT_MIN_QUALITY, EntryMatch, HashIndex, ListEntry, PdqClassifier,
+    PdqHash, category_labels,
 };
 use crate::{ImageClassifier, ModelFiles};
 
@@ -146,11 +144,11 @@ const REFERENCE_DIHEDRAL: [&str; 8] = [
 #[test]
 fn hashes_match_metas_reference() {
     for (w, h, want) in REFERENCE {
-        let (hash, quality) = pdq_hash(&pattern(w, h));
+        let (hash, quality) = PdqHash::from_image(&pattern(w, h));
         assert_eq!(hash.to_string(), want, "{w}x{h}");
         assert_eq!(quality, 100, "{w}x{h}");
     }
-    let (all, _) = pdq_dihedral_hashes(&pattern(640, 480));
+    let (all, _) = PdqHash::dihedral(&pattern(640, 480));
     let got: Vec<String> = all.iter().map(PdqHash::to_string).collect();
     assert_eq!(got, REFERENCE_DIHEDRAL);
 }
@@ -175,8 +173,8 @@ fn dihedral_hashes_are_the_hashes_of_the_rotated_images() {
         data: rotated,
         ..img.clone()
     };
-    let (variants, _) = pdq_dihedral_hashes(&img);
-    let (plain, _) = pdq_hash(&rotated);
+    let (variants, _) = PdqHash::dihedral(&img);
+    let (plain, _) = PdqHash::from_image(&rotated);
     let distances: Vec<u32> = variants.iter().map(|v| v.distance(&plain)).collect();
     assert!(distances[3] <= DEFAULT_MAX_DISTANCE, "{distances:?}");
     for (i, d) in distances.iter().enumerate() {
@@ -189,8 +187,8 @@ fn dihedral_hashes_are_the_hashes_of_the_rotated_images() {
 #[test]
 fn identical_images_hash_identically() {
     let a = picture(640, 480, 1);
-    let (h1, q1) = pdq_hash(&a);
-    let (h2, q2) = pdq_hash(&a.clone());
+    let (h1, q1) = PdqHash::from_image(&a);
+    let (h2, q2) = PdqHash::from_image(&a.clone());
     assert_eq!(h1, h2);
     assert_eq!(h1.distance(&h2), 0);
     assert_eq!(q1, q2);
@@ -203,18 +201,18 @@ fn identical_images_hash_identically() {
 #[test]
 fn edited_copies_are_close_and_other_pictures_far() {
     let a = picture(640, 480, 1);
-    let (h, _) = pdq_hash(&a);
+    let (h, _) = PdqHash::from_image(&a);
     for (what, copy) in [
         ("resized", resized(&a, 320, 240)),
         ("upscaled", resized(&a, 1280, 960)),
         ("noisy", noisy(&a, 12)),
         ("squashed", resized(&a, 480, 480)),
     ] {
-        let d = h.distance(&pdq_hash(&copy).0);
+        let d = h.distance(&PdqHash::from_image(&copy).0);
         assert!(d <= 20, "{what}: distance {d}");
     }
     for seed in 2..6 {
-        let d = h.distance(&pdq_hash(&picture(640, 480, seed)).0);
+        let d = h.distance(&PdqHash::from_image(&picture(640, 480, seed)).0);
         assert!(d >= 60, "seed {seed}: distance {d}");
     }
 }
@@ -223,7 +221,9 @@ fn edited_copies_are_close_and_other_pictures_far() {
 fn large_images_are_reduced_first() {
     let a = picture(2400, 1800, 3);
     let small = resized(&a, 600, 450);
-    let d = pdq_hash(&a).0.distance(&pdq_hash(&small).0);
+    let d = PdqHash::from_image(&a)
+        .0
+        .distance(&PdqHash::from_image(&small).0);
     assert!(d <= 20, "distance {d}");
 }
 
@@ -234,7 +234,7 @@ fn flat_images_are_low_quality() {
         height: 80,
         data: vec![128; 100 * 80 * 3],
     };
-    let (_, q) = pdq_hash(&flat);
+    let (_, q) = PdqHash::from_image(&flat);
     assert_eq!(q, 0);
     // Degenerate sizes do not panic.
     let one = DecodedImage {
@@ -242,18 +242,18 @@ fn flat_images_are_low_quality() {
         height: 1,
         data: vec![0; 3],
     };
-    pdq_hash(&one);
+    PdqHash::from_image(&one);
     let empty = DecodedImage {
         width: 0,
         height: 0,
         data: vec![],
     };
-    assert_eq!(pdq_hash(&empty).1, 0);
+    assert_eq!(PdqHash::from_image(&empty).1, 0);
 }
 
 #[test]
 fn hashes_round_trip_as_hex() {
-    let (h, _) = pdq_hash(&picture(300, 200, 4));
+    let (h, _) = PdqHash::from_image(&picture(300, 200, 4));
     let hex = h.to_string();
     assert_eq!(hex.len(), 64);
     assert_eq!(hex.parse::<PdqHash>().unwrap(), h);
@@ -313,8 +313,8 @@ fn hash_list_entries_become_the_hashes_they_spell() {
 #[test]
 fn the_classifier_reports_matching_categories() {
     let a = picture(640, 480, 1);
-    let (ha, _) = pdq_hash(&a);
-    let (hb, _) = pdq_hash(&picture(640, 480, 5));
+    let (ha, _) = PdqHash::from_image(&a);
+    let (hb, _) = PdqHash::from_image(&picture(640, 480, 5));
     let classifier = PdqClassifier {
         list: HashIndex::new(
             0,
@@ -424,14 +424,14 @@ fn each_category_reports_its_closest_entry_and_ties_go_to_the_lowest_hash() {
     let index = HashIndex::new(0, "", entries);
     let matches = index.matches(&[input], 31);
     assert_eq!(
-        predictions(&matches, &[]),
+        EntryMatch::predictions(&matches, &[]),
         [
             Prediction::new(2, "", 1.0 - 1.0 / 256.0),
             Prediction::new(1, "", 1.0 - 2.0 / 256.0),
         ]
     );
     assert_eq!(
-        list_matches(&matches),
+        EntryMatch::list_matches(&matches),
         [
             ListMatch {
                 hash: low.to_string(),
@@ -452,7 +452,7 @@ fn each_category_reports_its_closest_entry_and_ties_go_to_the_lowest_hash() {
 #[test]
 fn the_classifier_emits_the_hash_it_computed() {
     let a = picture(640, 480, 1);
-    let (want, quality) = pdq_hash(&a);
+    let (want, quality) = PdqHash::from_image(&a);
     let flat = DecodedImage {
         width: 64,
         height: 64,
@@ -481,7 +481,7 @@ fn the_classifier_emits_the_hash_it_computed() {
         let out = classifier
             .classify(&[&a, &picture(640, 480, 9), &flat])
             .unwrap();
-        // Variant 0: the hash `pdq_hash` (and `apollo hash`) gives.
+        // Variant 0: the hash `PdqHash::from_image` (and `apollo hash`) gives.
         assert_eq!(
             out[0].hashes,
             [PerceptualHash {
@@ -493,7 +493,7 @@ fn the_classifier_emits_the_hash_it_computed() {
         );
         assert_eq!(out[0].predictions.len(), 1);
         // Also without a match.
-        let (other, _) = pdq_hash(&picture(640, 480, 9));
+        let (other, _) = PdqHash::from_image(&picture(640, 480, 9));
         assert!(out[1].predictions.is_empty());
         assert_eq!(out[1].hashes[0].hash, other.to_string());
         // Below `min_quality`: no hash.
@@ -508,8 +508,8 @@ fn the_classifier_emits_the_hash_it_computed() {
 #[test]
 fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
     let a = picture(640, 480, 1);
-    let (ha, _) = pdq_hash(&a);
-    let (hb, _) = pdq_hash(&picture(640, 480, 5));
+    let (ha, _) = PdqHash::from_image(&a);
+    let (hb, _) = PdqHash::from_image(&picture(640, 480, 5));
     let entries = vec![
         ListEntry {
             hash: ha,
@@ -529,7 +529,7 @@ fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
             .unwrap()
     };
     let db = cfg("hash_source = \"database\"\nlist = \"l\"\nemit_hashes = true\n");
-    let worker = load(&db, &ModelFiles::default()).unwrap();
+    let worker = PdqClassifier::load(&db, &ModelFiles::default()).unwrap();
     let copy = resized(&a, 320, 240);
     let flat = DecodedImage {
         width: 64,
@@ -562,7 +562,7 @@ fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
     let want = file.classify(&images).unwrap();
     let index = HashIndex::new(7, "e", entries);
     for (c, want) in out.iter_mut().zip(&want) {
-        match_hashes(&db, &index, c).unwrap();
+        index.match_hashes(&db, c).unwrap();
         assert!(c.match_hashes.is_empty());
         assert_eq!(c.list_version, Some(7));
         assert_eq!(c.predictions, want.predictions);
@@ -575,6 +575,6 @@ fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
     assert_eq!(out[0].matches[0].hash, ha.to_string());
     // A category the model doesn't name keeps its id, with no name.
     let mut b = worker.classify(&[&picture(640, 480, 5)]).unwrap();
-    match_hashes(&db, &index, &mut b[0]).unwrap();
+    index.match_hashes(&db, &mut b[0]).unwrap();
     assert_eq!(b[0].predictions, [Prediction::new(9, "", 1.0)]);
 }

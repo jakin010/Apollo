@@ -10,120 +10,123 @@ const MIN_SIDE: usize = 5;
 /// matches what Meta's tools compute for the same image.
 const RESIZE: usize = 512;
 
-/// The PDQ hash of an image and its quality (0–100; below 50 is unreliable).
-pub fn pdq_hash(image: &DecodedImage) -> (PdqHash, u32) {
-    match pdq_dct(image) {
-        Some((dct, quality)) => (bits(&dct), quality),
-        None => (PdqHash::default(), 0),
+impl PdqHash {
+    /// The PDQ hash of an image and its quality (0–100; below 50 is unreliable).
+    pub fn from_image(image: &DecodedImage) -> (Self, u32) {
+        match Self::dct(image) {
+            Some((dct, quality)) => (Self::from_dct(&dct), quality),
+            None => (Self::default(), 0),
+        }
     }
-}
 
-/// The image's 8 dihedral hashes — the hashes of its rotations by 90°, 180°
-/// and 270° and its mirror images, derived from one DCT — and its quality.
-/// In the reference's order: original, rotate 90, rotate 180, rotate 270,
-/// flip x, flip y, flip about the diagonal, flip about the anti-diagonal.
-pub fn pdq_dihedral_hashes(image: &DecodedImage) -> ([PdqHash; 8], u32) {
-    let Some((dct, quality)) = pdq_dct(image) else {
-        return ([PdqHash::default(); 8], 0);
-    };
-    let variant = |f: fn(usize, usize) -> (usize, usize, bool)| {
-        let mut out = [0f32; 256];
-        for i in 0..16 {
-            for j in 0..16 {
-                let (oi, oj, negate) = f(i, j);
-                let v = dct[i * 16 + j];
-                out[oi * 16 + oj] = if negate { -v } else { v };
+    /// The image's 8 dihedral hashes — the hashes of its rotations by 90°, 180°
+    /// and 270° and its mirror images, derived from one DCT — and its quality.
+    /// In the reference's order: original, rotate 90, rotate 180, rotate 270,
+    /// flip x, flip y, flip about the diagonal, flip about the anti-diagonal.
+    pub fn dihedral(image: &DecodedImage) -> ([Self; 8], u32) {
+        let Some((dct, quality)) = Self::dct(image) else {
+            return ([Self::default(); 8], 0);
+        };
+        let variant = |f: fn(usize, usize) -> (usize, usize, bool)| {
+            let mut out = [0f32; 256];
+            for i in 0..16 {
+                for j in 0..16 {
+                    let (oi, oj, negate) = f(i, j);
+                    let v = dct[i * 16 + j];
+                    out[oi * 16 + oj] = if negate { -v } else { v };
+                }
+            }
+            Self::from_dct(&out)
+        };
+        fn odd(n: usize) -> bool {
+            n & 1 == 1
+        }
+        let hashes = [
+            Self::from_dct(&dct),
+            variant(|i, j| (j, i, !odd(j))),
+            variant(|i, j| (i, j, odd(i + j))),
+            variant(|i, j| (j, i, !odd(i))),
+            variant(|i, j| (i, j, !odd(i))),
+            variant(|i, j| (i, j, !odd(j))),
+            variant(|i, j| (j, i, false)),
+            variant(|i, j| (j, i, odd(i + j))),
+        ];
+        (hashes, quality)
+    }
+
+    /// One bit per coefficient, set when it is above the median.
+    fn from_dct(dct: &[f32; 256]) -> Self {
+        let mut sorted = *dct;
+        sorted.sort_by(f32::total_cmp);
+        // The 128th smallest of 256: the lower median, which the reference's
+        // Torben median returns.
+        let median = sorted[127];
+        let mut hash = Self::default();
+        for (bit, &v) in dct.iter().enumerate() {
+            if v > median {
+                hash.set(bit);
             }
         }
-        bits(&out)
-    };
-    fn odd(n: usize) -> bool {
-        n & 1 == 1
+        hash
     }
-    let hashes = [
-        bits(&dct),
-        variant(|i, j| (j, i, !odd(j))),
-        variant(|i, j| (i, j, odd(i + j))),
-        variant(|i, j| (j, i, !odd(i))),
-        variant(|i, j| (i, j, !odd(i))),
-        variant(|i, j| (i, j, !odd(j))),
-        variant(|i, j| (j, i, false)),
-        variant(|i, j| (j, i, odd(i + j))),
-    ];
-    (hashes, quality)
-}
 
-/// One bit per coefficient, set when it is above the median.
-fn bits(dct: &[f32; 256]) -> PdqHash {
-    let mut sorted = *dct;
-    sorted.sort_by(f32::total_cmp);
-    // The 128th smallest of 256: the lower median, which the reference's
-    // Torben median returns.
-    let median = sorted[127];
-    let mut hash = PdqHash::default();
-    for (bit, &v) in dct.iter().enumerate() {
-        if v > median {
-            hash.set(bit);
+    /// The 16×16 DCT of the image and its quality, or `None` for an image too
+    /// small to hash.
+    fn dct(image: &DecodedImage) -> Option<([f32; 256], u32)> {
+        let (mut luma, rows, cols) = Self::luminance(image)?;
+        if rows < MIN_SIDE || cols < MIN_SIDE {
+            return None;
         }
-    }
-    hash
-}
-
-/// The 16×16 DCT of the image and its quality, or `None` for an image too
-/// small to hash.
-fn pdq_dct(image: &DecodedImage) -> Option<([f32; 256], u32)> {
-    let (mut luma, rows, cols) = luminance(image)?;
-    if rows < MIN_SIDE || cols < MIN_SIDE {
-        return None;
-    }
-    let small = if rows == 64 && cols == 64 {
-        // Already 64×64: used as it is, as in the reference.
-        let mut out = [0f32; 64 * 64];
-        out.copy_from_slice(&luma);
-        out
-    } else {
-        let mut tmp = vec![0f32; luma.len()];
-        let along_rows = jarosz_window(cols);
-        let along_cols = jarosz_window(rows);
-        for _ in 0..2 {
-            for r in 0..rows {
-                box_1d(&luma, &mut tmp, r * cols, 1, cols, along_rows);
+        let small = if rows == 64 && cols == 64 {
+            // Already 64×64: used as it is, as in the reference.
+            let mut out = [0f32; 64 * 64];
+            out.copy_from_slice(&luma);
+            out
+        } else {
+            let mut tmp = vec![0f32; luma.len()];
+            let along_rows = jarosz_window(cols);
+            let along_cols = jarosz_window(rows);
+            for _ in 0..2 {
+                for r in 0..rows {
+                    box_1d(&luma, &mut tmp, r * cols, 1, cols, along_rows);
+                }
+                for c in 0..cols {
+                    box_1d(&tmp, &mut luma, c, cols, rows, along_cols);
+                }
             }
-            for c in 0..cols {
-                box_1d(&tmp, &mut luma, c, cols, rows, along_cols);
+            decimate(&luma, rows, cols)
+        };
+        Some((dct_16(&small), quality(&small)))
+    }
+
+    /// The image's luminance as rows × cols floats, after the [`RESIZE`] step.
+    fn luminance(image: &DecodedImage) -> Option<(Vec<f32>, usize, usize)> {
+        let (w, h) = (image.width as usize, image.height as usize);
+        if image.data.len() < w * h * 3 {
+            return None;
+        }
+        let luma_at = |x: usize, y: usize| {
+            let i = (y * w + x) * 3;
+            let px = &image.data[i..i + 3];
+            0.299f32 * f32::from(px[0]) + 0.587f32 * f32::from(px[1]) + 0.114f32 * f32::from(px[2])
+        };
+        // CImg's nearest-neighbour resize: output pixel k takes source pixel
+        // ⌊k · size / RESIZE⌋ along each axis.
+        let (rows, cols, xs, ys): (usize, usize, Vec<usize>, Vec<usize>) =
+            if w > RESIZE || h > RESIZE {
+                let pick = |n: usize| (0..RESIZE).map(|k| k * n / RESIZE).collect();
+                (RESIZE, RESIZE, pick(w), pick(h))
+            } else {
+                (h, w, (0..w).collect(), (0..h).collect())
+            };
+        let mut out = Vec::with_capacity(rows * cols);
+        for &y in &ys {
+            for &x in &xs {
+                out.push(luma_at(x, y));
             }
         }
-        decimate(&luma, rows, cols)
-    };
-    Some((dct_16(&small), quality(&small)))
-}
-
-/// The image's luminance as rows × cols floats, after the [`RESIZE`] step.
-fn luminance(image: &DecodedImage) -> Option<(Vec<f32>, usize, usize)> {
-    let (w, h) = (image.width as usize, image.height as usize);
-    if image.data.len() < w * h * 3 {
-        return None;
+        Some((out, rows, cols))
     }
-    let luma_at = |x: usize, y: usize| {
-        let i = (y * w + x) * 3;
-        let px = &image.data[i..i + 3];
-        0.299f32 * f32::from(px[0]) + 0.587f32 * f32::from(px[1]) + 0.114f32 * f32::from(px[2])
-    };
-    // CImg's nearest-neighbour resize: output pixel k takes source pixel
-    // ⌊k · size / RESIZE⌋ along each axis.
-    let (rows, cols, xs, ys): (usize, usize, Vec<usize>, Vec<usize>) = if w > RESIZE || h > RESIZE {
-        let pick = |n: usize| (0..RESIZE).map(|k| k * n / RESIZE).collect();
-        (RESIZE, RESIZE, pick(w), pick(h))
-    } else {
-        (h, w, (0..w).collect(), (0..h).collect())
-    };
-    let mut out = Vec::with_capacity(rows * cols);
-    for &y in &ys {
-        for &x in &xs {
-            out.push(luma_at(x, y));
-        }
-    }
-    Some((out, rows, cols))
 }
 
 /// The Jarosz box-filter window for reducing `size` to 64.

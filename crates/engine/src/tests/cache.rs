@@ -35,7 +35,8 @@ async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
     let image = ppm(64, 64, 7);
-    let (hash, quality) = apollo_inference::pdq_hash(&DecodedImage::decode(&image, None).unwrap());
+    let (hash, quality) =
+        apollo_inference::PdqHash::from_image(&DecodedImage::decode(&image, None).unwrap());
     let want = [apollo_domain::PerceptualHash {
         hash: hash.to_string(),
         quality,

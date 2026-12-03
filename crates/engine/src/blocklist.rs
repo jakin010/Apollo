@@ -410,7 +410,7 @@ impl Engine {
         let (model, copy) = (Arc::clone(&list.model), Arc::clone(&list.copy));
         tokio::task::spawn_blocking(move || {
             for c in &mut classifications {
-                apollo_inference::match_pdq_hashes(&model, &copy, c)
+                copy.match_hashes(&model, c)
                     .map_err(|e| EngineError::Inference(e.to_string()))?;
             }
             Ok(classifications)

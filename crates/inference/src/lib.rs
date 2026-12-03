@@ -33,7 +33,6 @@ pub use arch::pdq::{
     DEFAULT_MAX_DISTANCE as PDQ_DEFAULT_MAX_DISTANCE,
     DEFAULT_MIN_QUALITY as PDQ_DEFAULT_MIN_QUALITY, EntryMatch as PdqEntryMatch,
     HashIndex as PdqHashIndex, ListEntry as PdqListEntry, PdqHash,
-    match_hashes as match_pdq_hashes, pdq_dihedral_hashes, pdq_hash,
 };
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
@@ -111,7 +110,7 @@ pub fn load(
             image(Box::new(arch::siglip::load(&hub, cfg, files, device)?))
         }
         // Runs on the CPU, with no weights to fetch.
-        Architecture::Pdq => image(Box::new(arch::pdq::load(cfg, files)?)),
+        Architecture::Pdq => image(Box::new(arch::pdq::PdqClassifier::load(cfg, files)?)),
         Architecture::Bert
         | Architecture::Distilbert
         | Architecture::XlmRoberta

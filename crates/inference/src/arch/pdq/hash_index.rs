@@ -27,6 +27,39 @@ impl EntryMatch {
         };
         key(self) < key(other)
     }
+
+    /// The predictions for the categories `matches` found (by id, with their
+    /// best entry), best first: each scores `1 - distance / 256`. A category not
+    /// among `labels` keeps its id, with an empty name.
+    pub(super) fn predictions(matches: &BTreeMap<u32, Self>, labels: &[Label]) -> Vec<Prediction> {
+        let mut predictions: Vec<Prediction> = matches
+            .iter()
+            .map(|(&category, m)| {
+                let d = m.distance;
+                let name = labels
+                    .iter()
+                    .find(|l| l.id == category)
+                    .map_or_else(String::new, |l| l.name.clone());
+                Prediction::new(category, name, 1.0 - d as f32 / 256.0)
+            })
+            .collect();
+        predictions.sort_by(|a, b| b.score.total_cmp(&a.score));
+        predictions
+    }
+
+    /// The entries `matches` found, by category, as a result reports them (at
+    /// 0: a scan gives each frame's its time when it rolls them up).
+    pub(super) fn list_matches(matches: &BTreeMap<u32, Self>) -> Vec<ListMatch> {
+        matches
+            .iter()
+            .map(|(&category, m)| ListMatch {
+                hash: m.entry.hash.to_string(),
+                category,
+                distance: m.distance,
+                at: 0.0,
+            })
+            .collect()
+    }
 }
 
 /// A list of hashes to match against, at a version of a database list (0
@@ -98,64 +131,29 @@ impl HashIndex {
         }
         best
     }
-}
 
-/// The predictions for the categories `matches` found (by id, with their
-/// best entry), best first: each scores `1 - distance / 256`. A category not
-/// among `labels` keeps its id, with an empty name.
-pub(super) fn predictions(
-    matches: &BTreeMap<u32, EntryMatch>, labels: &[Label],
-) -> Vec<Prediction> {
-    let mut predictions: Vec<Prediction> = matches
-        .iter()
-        .map(|(&category, m)| {
-            let d = m.distance;
-            let name = labels
-                .iter()
-                .find(|l| l.id == category)
-                .map_or_else(String::new, |l| l.name.clone());
-            Prediction::new(category, name, 1.0 - d as f32 / 256.0)
-        })
-        .collect();
-    predictions.sort_by(|a, b| b.score.total_cmp(&a.score));
-    predictions
-}
-
-/// The entries `matches` found, by category, as a result reports them (at
-/// 0: a scan gives each frame's its time when it rolls them up).
-pub(super) fn list_matches(matches: &BTreeMap<u32, EntryMatch>) -> Vec<ListMatch> {
-    matches
-        .iter()
-        .map(|(&category, m)| ListMatch {
-            hash: m.entry.hash.to_string(),
-            category,
-            distance: m.distance,
-            at: 0.0,
-        })
-        .collect()
-}
-
-/// Match a classification from a `pdq` model with `hash_source =
-/// "database"` (`cfg`) against `index`, the engine's copy of its list: its
-/// [`Classification::match_hashes`] become its predictions and
-/// [`Classification::matches`], as a `hash_list` model's worker would give
-/// them for the same entries, and `list_version` says which version of the
-/// list it was. One without hashes
-/// (below `min_quality`, so `low_quality`) matches nothing.
-pub fn match_hashes(
-    cfg: &ModelConfig, index: &HashIndex, c: &mut Classification,
-) -> Result<(), InferenceError> {
-    let hashes: Vec<PdqHash> = std::mem::take(&mut c.match_hashes)
-        .into_iter()
-        .map(PdqHash)
-        .collect();
-    c.list_version = Some(index.version());
-    if hashes.is_empty() {
-        return Ok(());
+    /// Match a classification from a `pdq` model with `hash_source =
+    /// "database"` (`cfg`) against this index, the engine's copy of its list: its
+    /// [`Classification::match_hashes`] become its predictions and
+    /// [`Classification::matches`], as a `hash_list` model's worker would give
+    /// them for the same entries, and `list_version` says which version of the
+    /// list it was. One without hashes
+    /// (below `min_quality`, so `low_quality`) matches nothing.
+    pub fn match_hashes(
+        &self, cfg: &ModelConfig, c: &mut Classification,
+    ) -> Result<(), InferenceError> {
+        let hashes: Vec<PdqHash> = std::mem::take(&mut c.match_hashes)
+            .into_iter()
+            .map(PdqHash)
+            .collect();
+        c.list_version = Some(self.version());
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let max_distance = cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE);
+        let matches = self.matches(&hashes, max_distance);
+        c.predictions = EntryMatch::predictions(&matches, &category_labels(cfg)?);
+        c.matches = EntryMatch::list_matches(&matches);
+        Ok(())
     }
-    let max_distance = cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE);
-    let matches = index.matches(&hashes, max_distance);
-    c.predictions = predictions(&matches, &category_labels(cfg)?);
-    c.matches = list_matches(&matches);
-    Ok(())
 }
