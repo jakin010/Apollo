@@ -27,19 +27,13 @@ pub(crate) fn load(hub: &Hub, device: &Device) -> Result<VitClassifier, Inferenc
         .map_err(|e| InferenceError::Config(format!("vit config: {e}")))?;
     let labels = loader::labels_from_config(&config_bytes)?;
 
-    let weights = hub.file("model.safetensors").map_err(|_| {
-        InferenceError::Config(
-            "expected 'model.safetensors' in the repo \
-             (sharded or .bin weights are not supported in this build)"
-                .into(),
-        )
-    })?;
+    let weights = hub.weights()?;
     // SAFETY: mmap of a trusted, locally-cached safetensors file.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device)? };
     let model = vit::Model::new(&config, labels.len(), vb)?;
     let labels = Label::indexed(&labels);
 
-    let norm = preprocess::normalization_for(hub, config.image_size);
+    let norm = preprocess::normalization_for(hub, config.image_size)?;
     Ok(VitClassifier {
         model,
         labels,

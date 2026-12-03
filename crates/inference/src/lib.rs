@@ -26,6 +26,8 @@ mod error;
 mod fingerprint;
 mod loader;
 mod preprocess;
+#[cfg(test)]
+mod testing;
 
 pub use arch::pdq::{
     DEFAULT_MAX_DISTANCE as PDQ_DEFAULT_MAX_DISTANCE,

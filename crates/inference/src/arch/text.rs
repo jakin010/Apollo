@@ -207,13 +207,7 @@ pub(crate) fn load(
         config.get("problem_type").and_then(|v| v.as_str()) == Some("multi_label_classification")
     });
 
-    let weights = hub.file("model.safetensors").map_err(|_| {
-        InferenceError::Config(
-            "expected 'model.safetensors' in the repo \
-             (sharded or .bin weights are not supported in this build)"
-                .into(),
-        )
-    })?;
+    let weights = hub.weights()?;
     // SAFETY: mmap of a trusted, locally-cached safetensors file.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device)? };
     let parse = |what: &str| {
@@ -369,28 +363,30 @@ fn modernbert_config(mut config: serde_json::Value) -> serde_json::Value {
 }
 
 /// The repo's `tokenizer.json`, or a WordPiece tokenizer built from
-/// `vocab.txt` (lower-casing as `tokenizer_config.json` says) for repos that
-/// ship only that.
+/// `vocab.txt` (lower-casing as `tokenizer_config.json` says, and by default
+/// when the repo has no such file) for repos that ship only that. Only a file
+/// the repo lacks falls back; a failed fetch or an unreadable file is an error.
 fn load_tokenizer(hub: &Hub) -> Result<Tokenizer, InferenceError> {
-    let json_err = match hub.file("tokenizer.json") {
-        Ok(path) => {
-            return Tokenizer::from_file(&path)
-                .map_err(|e| InferenceError::Config(format!("tokenizer.json: {e}")));
+    if let Some(path) = hub.optional_file("tokenizer.json")? {
+        return Tokenizer::from_file(&path)
+            .map_err(|e| InferenceError::Config(format!("tokenizer.json: {e}")));
+    }
+    let vocab = hub.required_file("vocab.txt", "nor a tokenizer.json")?;
+    let lowercase = match hub.optional_file("tokenizer_config.json")? {
+        Some(path) => {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                InferenceError::Config(format!("tokenizer_config.json could not be read: {e}"))
+            })?;
+            let config: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                InferenceError::Config(format!("tokenizer_config.json is not valid JSON: {e}"))
+            })?;
+            config
+                .get("do_lower_case")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
         }
-        Err(e) => e,
+        None => true,
     };
-    let vocab = hub.file("vocab.txt").map_err(|e| {
-        InferenceError::Config(format!(
-            "the repo has neither a usable tokenizer.json ({json_err}) nor vocab.txt ({e})"
-        ))
-    })?;
-    let lowercase = hub
-        .file("tokenizer_config.json")
-        .ok()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("do_lower_case").and_then(serde_json::Value::as_bool))
-        .unwrap_or(true);
     wordpiece_tokenizer(&vocab, lowercase)
 }
 
@@ -547,6 +543,109 @@ impl TextClassifier for TextModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::FakeHub;
+
+    const VOCAB: &[u8] = b"[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\nHello\n";
+
+    /// The id `text`'s one word gets, between `[CLS]` and `[SEP]`.
+    fn word_id(tokenizer: &Tokenizer, text: &str) -> u32 {
+        tokenizer.encode(text, true).unwrap().get_ids()[1]
+    }
+
+    #[test]
+    fn a_repo_with_a_tokenizer_json_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let vocab = dir.path().join("vocab.txt");
+        std::fs::write(&vocab, VOCAB).unwrap();
+        let json = dir.path().join("tokenizer.json");
+        wordpiece_tokenizer(&vocab, false)
+            .unwrap()
+            .save(&json, false)
+            .unwrap();
+        let fake = FakeHub::new(&[("tokenizer.json", &std::fs::read(&json).unwrap())], &[]);
+        let tokenizer = load_tokenizer(fake.hub()).unwrap();
+        assert_eq!(word_id(&tokenizer, "Hello"), 5);
+    }
+
+    #[test]
+    fn a_repo_with_only_vocab_txt_gets_a_lower_casing_wordpiece_tokenizer() {
+        let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[]);
+        let tokenizer = load_tokenizer(fake.hub()).unwrap();
+        assert_eq!(word_id(&tokenizer, "Hello"), 4);
+    }
+
+    #[test]
+    fn a_vocab_only_repo_loads_the_same_tokenizer_again_when_the_hub_is_down() {
+        let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[]);
+        assert_eq!(word_id(&load_tokenizer(fake.hub()).unwrap(), "Hello"), 4);
+        fake.answer("tokenizer.json", 503);
+        fake.answer("tokenizer_config.json", 503);
+        assert_eq!(word_id(&load_tokenizer(fake.hub()).unwrap(), "Hello"), 4);
+    }
+
+    #[test]
+    fn a_tokenizer_config_without_lower_casing_keeps_case() {
+        let config: &[u8] = br#"{"do_lower_case": false}"#;
+        let fake = FakeHub::new(
+            &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
+            &[],
+        );
+        let tokenizer = load_tokenizer(fake.hub()).unwrap();
+        assert_eq!(word_id(&tokenizer, "Hello"), 5);
+    }
+
+    #[test]
+    fn a_tokenizer_config_without_do_lower_case_lower_cases() {
+        let config: &[u8] = br#"{"model_max_length": 512}"#;
+        let fake = FakeHub::new(
+            &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
+            &[],
+        );
+        let tokenizer = load_tokenizer(fake.hub()).unwrap();
+        assert_eq!(word_id(&tokenizer, "Hello"), 4);
+    }
+
+    #[test]
+    fn a_failed_tokenizer_json_fetch_is_an_error_not_a_wordpiece_fallback() {
+        let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[("tokenizer.json", 500)]);
+        let err = load_tokenizer(fake.hub()).unwrap_err().to_string();
+        assert!(err.contains("tokenizer.json"), "{err}");
+        assert!(err.contains("500"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_tokenizer_config_fetch_is_an_error_not_lower_casing() {
+        let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[("tokenizer_config.json", 429)]);
+        let err = load_tokenizer(fake.hub()).unwrap_err().to_string();
+        assert!(err.contains("tokenizer_config.json"), "{err}");
+    }
+
+    #[test]
+    fn a_tokenizer_config_that_is_not_json_is_an_error() {
+        let config: &[u8] = b"{ not json";
+        let fake = FakeHub::new(
+            &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
+            &[],
+        );
+        let err = load_tokenizer(fake.hub()).unwrap_err().to_string();
+        assert!(err.contains("tokenizer_config.json"), "{err}");
+    }
+
+    #[test]
+    fn a_repo_with_neither_tokenizer_json_nor_vocab_txt_names_both() {
+        let fake = FakeHub::new(&[], &[]);
+        let err = load_tokenizer(fake.hub()).unwrap_err().to_string();
+        assert!(err.contains("vocab.txt"), "{err}");
+        assert!(err.contains("tokenizer.json"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_vocab_txt_fetch_is_reported_as_a_fetch_error() {
+        let fake = FakeHub::new(&[], &[("vocab.txt", 503)]);
+        let err = load_tokenizer(fake.hub()).unwrap_err().to_string();
+        assert!(err.contains("vocab.txt"), "{err}");
+        assert!(err.contains("503"), "{err}");
+    }
 
     #[test]
     fn modernbert_configs_from_newer_transformers_are_read() {

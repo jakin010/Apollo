@@ -16,6 +16,8 @@ tracing = { workspace = true }
 sha2 = "0.10"
 thiserror = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+# hf-hub's HTTP client: its status errors tell a missing file (404) from a failed fetch.
+ureq = { version = "3", default-features = false }
 
 # Metal ships with macOS, so compile it in automatically there — no feature flag
 # required. The runtime device selector still falls back to CPU if Metal can't

@@ -97,13 +97,7 @@ pub(crate) fn load(
     let config: siglip::Config = serde_json::from_slice(&config_bytes)
         .map_err(|e| InferenceError::Config(format!("siglip config: {e}")))?;
 
-    let weights = hub.file("model.safetensors").map_err(|_| {
-        InferenceError::Config(
-            "expected 'model.safetensors' in the repo \
-             (sharded or .bin weights are not supported in this build)"
-                .into(),
-        )
-    })?;
+    let weights = hub.weights()?;
     // SAFETY: mmap of a trusted, locally-cached safetensors file.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, device)? };
     let model = siglip::Model::new(&config, vb.clone())?;
@@ -159,11 +153,7 @@ pub(crate) fn load(
     };
 
     // Encode the prompts once; reuse the embeddings for every image.
-    let tokenizer_path = hub.file("tokenizer.json").map_err(|_| {
-        InferenceError::Config(
-            "expected 'tokenizer.json' in the siglip repo (the fast tokenizer)".into(),
-        )
-    })?;
+    let tokenizer_path = hub.required_file("tokenizer.json", "siglip needs the fast tokenizer")?;
     let max_len = config.text_config.max_position_embeddings;
     let cache = EmbedCache::new(&weights, &tokenizer_path, max_len, &text_inputs);
     let text_embeds = match cache
@@ -187,7 +177,7 @@ pub(crate) fn load(
         }
     };
 
-    let norm = preprocess::normalization_for(hub, config.vision_config.image_size);
+    let norm = preprocess::normalization_for(hub, config.vision_config.image_size)?;
 
     Ok(SiglipClassifier {
         model,
