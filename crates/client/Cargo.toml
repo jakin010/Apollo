@@ -11,7 +11,7 @@ apollo-proto = { path = "../proto" }
 tonic = { workspace = true, features = ["tls-ring", "tls-native-roots", "tls-webpki-roots"] }
 thiserror = "2"
 futures = "0.3"
-pasetors = "0.7"
+pasetors = "0.8"
 # Buffers webhook request bodies so signatures are checked over the raw bytes.
 http-body-util = "0.1"
 # Expected content hashes for uploads.
@@ -26,3 +26,6 @@ prost = "0.14"
 [features]
 # Advertise the served gRPC services (for grpcurl, etc.) on the webhook receiver.
 reflection = ["dep:tonic-reflection"]
+
+[lints]
+workspace = true

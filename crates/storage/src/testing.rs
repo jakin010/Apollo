@@ -3,13 +3,14 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
 
 use apollo_config::SurrealdbConfig;
+use apollo_domain::SystemTimeExt;
 
 use crate::{Storage, StorageError, SurrealStorage};
 
@@ -53,10 +54,7 @@ impl SurrealScratch {
         // The workspace links two rustls backends; a wss:// URL needs one picked.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos = SystemTime::now().unix_nanos();
         let config = SurrealdbConfig {
             url: url.clone(),
             namespace: NAMESPACE.into(),
@@ -66,7 +64,9 @@ impl SurrealScratch {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             user: std::env::var("APOLLO_TEST_SURREAL_USER").ok(),
-            password: std::env::var("APOLLO_TEST_SURREAL_PASS").ok(),
+            password: std::env::var("APOLLO_TEST_SURREAL_PASS")
+                .ok()
+                .map(Into::into),
         };
 
         let admin = surrealdb::engine::any::connect(url)
@@ -76,7 +76,7 @@ impl SurrealScratch {
             admin
                 .signin(Root {
                     username: username.clone(),
-                    password: password.clone(),
+                    password: password.expose().to_owned(),
                 })
                 .await
                 .expect("signing in to SurrealDB");
@@ -127,7 +127,7 @@ impl SurrealScratch {
             .bind(("tid", task_id.to_string()))
             .bind(("ago", ago))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("expiring a lease");
     }
 
@@ -180,7 +180,7 @@ impl SurrealScratch {
             .bind(("idx", item as i64))
             .bind(("ago", ago))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("expiring a delivery claim");
     }
 
@@ -193,7 +193,7 @@ impl SurrealScratch {
             .bind(("version", version as i64))
             .bind(("epoch", epoch.to_string()))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("editing a blocklist's record");
     }
 
@@ -205,7 +205,7 @@ impl SurrealScratch {
                 self.config.database
             ))
             .await
-            .and_then(|resp| resp.check())
+            .and_then(surrealdb::IndexedResults::check)
             .expect("removing the test database");
     }
 }
@@ -224,13 +224,7 @@ where
             Err(_) => {
                 tries += 1;
                 // Spread the retries of tests that collided.
-                let jitter = u64::from(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .subsec_nanos()
-                        % 50,
-                );
+                let jitter = SystemTime::now().unix_nanos() % 50;
                 tokio::time::sleep(Duration::from_millis(50 * tries + jitter)).await;
             }
         }

@@ -72,7 +72,7 @@ When `[webhook].secret` is set, every delivery is signed (scheme `v1`) with two 
 
 If your gRPC framework only gives you the decoded message, re‑encode it with **deterministic** serialization (fields in number order, map entries sorted by key — e.g. Go `proto.MarshalOptions{Deterministic: true}`, Java `CodedOutputStream.useDeterministicSerialization()`). Apollo encodes that way, so the bytes match as long as both sides were generated from the same schema version: a receiver built from an older schema whose library drops unknown fields on decode (prost does) re-encodes without them, so its check fails once Apollo sends a newer field, such as `ModelResult.hashes` from a model with `emit_hashes`, `ModelResult.list_versions`, `ModelResult.triggered_labels`, `ModelResult.config_revision`, `ModelResult.matches`, `Task.stopped_by` or `Task.pipeline_revision`. Verifying raw bytes avoids that caveat.
 
-The Rust SDK does all of this for you: `apollo_client::WebhookReceiver::new(handler).secret("…")` verifies the raw bytes before your handler runs (tolerance adjustable with `.signature_tolerance(…)`), and `apollo_client::webhook_signature::{sign, verify}` are available for custom receivers.
+The Rust SDK does all of this for you: `apollo_client::WebhookReceiver::new(handler).secret(WebhookSecret::new("…")?)` verifies the raw bytes before your handler runs (tolerance adjustable with `.signature_tolerance(…)`), and `apollo_client::webhook_signature::SignedHeaders::parse` with `WebhookSecret::verify` is available for custom receivers.
 
 The signature authenticates the sender and protects the payload's integrity; it does **not** encrypt it. Pair it with a TLS `https://` webhook URL for confidentiality.
 

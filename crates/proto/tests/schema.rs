@@ -346,13 +346,8 @@ fn task_and_results() {
     assert_eq!(m.len(), 13);
     // Outside the oneof: they come alongside any output.
     for field in [
-        "hashes",
-        "list_versions",
-        "triggered",
-        "triggered_labels",
-        "low_quality",
-        "config_revision",
-        "matches",
+        "hashes", "list_versions", "triggered", "triggered_labels", "low_quality",
+        "config_revision", "matches",
     ] {
         assert_eq!(m[field].oneof_index, None, "{field}");
     }

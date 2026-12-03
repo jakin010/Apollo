@@ -1,6 +1,7 @@
 //! Engine error type.
 
 use apollo_domain::{ErrorKind, TaskError};
+use apollo_media::MediaError;
 
 /// Which limit refused a submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,21 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// The error for a list that isn't in the database.
+    pub(crate) fn missing_list(name: &str) -> Self {
+        Self::Blocklist(format!(
+            "blocklist '{name}' does not exist in the database (create it first)"
+        ))
+    }
+
+    /// Refused: `[app].max_pending` (`limit`) inputs are in flight.
+    pub(crate) fn queue_full(in_flight: usize, limit: usize) -> Self {
+        Self::Overloaded {
+            reason: Overload::Queue,
+            message: format!("queue full ({in_flight} items in flight, limit {limit})"),
+        }
+    }
+
     /// Whether the database didn't answer in time (it may be unreachable).
     pub fn is_storage_timeout(&self) -> bool {
         matches!(
@@ -146,6 +162,8 @@ impl EngineError {
     pub(crate) fn to_fetch_error(&self) -> TaskError {
         let kind = match self {
             EngineError::Media(e) if e.is_content_error() => ErrorKind::Decode,
+            EngineError::Media(MediaError::Timeout { .. }) => ErrorKind::Timeout,
+            EngineError::Media(MediaError::Spawn { .. }) => ErrorKind::Internal,
             EngineError::Media(_) => ErrorKind::Fetch,
             // Fetched, but its content was rejected (e.g. a video over the
             // duration limit or a frame over the pixel cap).
@@ -168,6 +186,8 @@ impl EngineError {
             EngineError::Cancelled => ErrorKind::Cancelled,
             // Frame extraction / probing failed mid-scan: the content is the issue.
             EngineError::Media(e) if e.is_content_error() => ErrorKind::Decode,
+            EngineError::Media(MediaError::Timeout { .. }) => ErrorKind::Timeout,
+            EngineError::Media(MediaError::Spawn { .. }) => ErrorKind::Internal,
             EngineError::Media(_) => ErrorKind::Fetch,
             _ => ErrorKind::Internal,
         };

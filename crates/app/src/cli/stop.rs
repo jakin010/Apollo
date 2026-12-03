@@ -4,15 +4,15 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 
 #[derive(Args)]
-pub struct StopArgs {}
+pub(super) struct StopArgs {}
 
-pub fn run(_args: StopArgs) -> anyhow::Result<()> {
-    let pid = crate::daemon::PidFile::read()
+pub(super) fn run(_args: StopArgs) -> anyhow::Result<()> {
+    let pid = crate::daemon::PidFile::running()
         .context("reading PID file")?
         .ok_or_else(|| {
             anyhow!(
-                "no PID file found — is apollo running? (until its database is open it has \
-                 none: send SIGTERM to its PID)"
+                "apollo is not running (until its gRPC port is bound it can't be found here: send \
+                 SIGTERM to its PID)"
             )
         })?;
     crate::daemon::terminate(pid)?;

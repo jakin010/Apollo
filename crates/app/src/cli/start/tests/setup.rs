@@ -1,0 +1,98 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use apollo_config::{Config, Overrides};
+use apollo_engine::{Engine, Lifecycle};
+use tokio::sync::watch;
+
+use crate::cli::start::{ConfigSource, Reloader, Run, StatusSocket};
+use crate::ext::MetricsConfigExt;
+use crate::monitoring::allow::{Bound, Published};
+use crate::monitoring::metrics;
+use crate::testing::assert_in;
+
+/// A config for [`Run::serve`] that keeps to `dir`: its database and
+/// cache there, its node id given and no auth, so nothing outside `dir`
+/// is read or written. `app` are more `[app]` lines, `rest` more tables.
+pub(super) fn config_in(dir: &tempfile::TempDir, app: &str, rest: &str) -> String {
+    format!(
+        "[app]\nnode_id = \"n\"\ncache_dir = \"{}\"\n{app}[auth]\nenabled = false\n\
+         [database.sqlite]\npath = \"{}\"\n{rest}",
+        dir.path().display(),
+        dir.path().join("apollo.db").display()
+    )
+}
+
+/// A model that needs no weights, for a config that must have one.
+pub(super) fn model_in(dir: &tempfile::TempDir) -> String {
+    let list = dir.path().join("known.txt");
+    std::fs::write(&list, format!("{} 1\n", "ab".repeat(32))).unwrap();
+    format!(
+        "[models.known]\narchitecture = \"pdq\"\nhash_list = \"{}\"\n\
+         categories = {{ 1 = \"known\" }}\n",
+        list.display()
+    )
+}
+
+/// A [`Run`] whose PID file and status socket are in `dir`, which reads
+/// `dir/apollo.toml` on reload, and which leaves SIGHUP alone.
+pub(super) fn run_in(dir: &tempfile::TempDir, health: Option<Bound>) -> Run {
+    Run {
+        config_file: None,
+        source: ConfigSource {
+            path: Some(dir.path().join("apollo.toml")),
+            overrides: Overrides::default(),
+        },
+        log_filter: None,
+        health,
+        pid_file: Some(dir.path().join("apollo.pid")),
+        status_socket: StatusSocket(Some(dir.path().join("s.sock"))),
+        hangup: false,
+    }
+}
+
+/// Wait until `done`, failing with `what` after `limit`.
+pub(super) async fn until(what: &str, limit: Duration, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// An engine on `toml` (in `dir`), and a [`Reloader`] for it that reads
+/// `dir/apollo.toml`, with `[metrics]` started as `toml` says and the
+/// health listener `health`.
+pub(super) async fn reloader_in(
+    dir: &tempfile::TempDir, toml: &str, health: Option<Bound>,
+) -> Reloader {
+    let config = toml.parse::<Config>().unwrap();
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = Engine::with_lifecycle(
+        Arc::new(config.clone()),
+        storage,
+        None,
+        "n".into(),
+        Lifecycle::new(),
+    )
+    .unwrap();
+    assert_in(&engine, dir);
+    let (published, rules) = watch::channel(Published {
+        generation: engine.config_generation().0,
+        metrics: config.metrics.allowed().unwrap(),
+    });
+    let metrics = metrics::start(&config.metrics, engine.clone(), rules)
+        .await
+        .unwrap();
+    Reloader {
+        engine,
+        source: ConfigSource {
+            path: Some(dir.path().join("apollo.toml")),
+            overrides: Overrides::default(),
+        },
+        log_filter: None,
+        published,
+        metrics,
+        health,
+    }
+}

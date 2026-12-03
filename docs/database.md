@@ -13,10 +13,10 @@ All of this sits behind one `Storage` trait; the `[database].backend` setting se
 | Backend | Status | Notes |
 |---------|--------|-------|
 | **`sqlite`** | Implemented (default) | Embedded file database. Best for single‑node deployments. |
-| **`surrealdb`** | Implemented | Remote SurrealDB 4.x (tested with 4.0.0) over `ws(s)://` / `http(s)://`. |
-| **`postgres`** | Future seam | Config shape exists; selecting it currently fails at startup with an "unsupported backend" error. |
+| **`surrealdb`** | Implemented | Remote SurrealDB 4.x (tested with 4.0.2) over `ws(s)://` / `http(s)://`. |
+| **`postgres`** | Future seam | Config shape exists; selecting it is refused when the config is checked, as not supported yet. |
 
-Selection and per‑backend settings live under `[database]` — see [configuration.md → Database](./configuration.md#database--persistence). Choosing `surrealdb` (or `postgres`) requires its matching sub‑section.
+Selection and per‑backend settings live under `[database]` — see [configuration.md → Database](./configuration.md#database--persistence). Choosing `surrealdb` requires its matching sub‑section.
 
 ```toml
 [database]
@@ -192,7 +192,7 @@ Records use composite record ids (e.g. `item:[task_id, idx]`, `model_result:[tas
 
 ### SurrealDB versions and upgrades
 
-Apollo uses the SurrealDB 4.0 client (4.0.0) and is tested against a 4.0.0 server. The client also accepts 3.x servers, but that combination is not tested.
+Apollo uses the SurrealDB 4.0 client (4.0.2) and is tested against a 4.0.2 server. The client also accepts 3.x servers, but that combination is not tested.
 
 - **Prefer `ws(s)://`.** Over `http(s)://` every request carries the token from signing in, and SurrealDB's root token lasts 1 hour by default. Once it expires, every storage call fails until Apollo restarts. A `ws(s)://` connection stays signed in and reconnects by itself after a dropped connection or a server restart. Meanwhile requests wait for it. Background work (running tasks, webhooks) carries on once it's back, while a client's call gives up after `[database].timeout` (30 s by default) with `UNAVAILABLE`. A Classify told so may still have its task stored and run once the database answers, so retry it with the same `request_id`: that returns the task rather than making another. Requests already sent when the connection broke fail, at the latest once the client reconnects. Each call that gave up and is answered later logs one harmless `Failed to send query results to channel` error from the SurrealDB client.
 - **A failed sign-in after a reconnect needs an Apollo restart.** After a reconnect the client signs in again with the credentials it started with. If that fails for any reason (for example, changed credentials), the connection stays broken until Apollo restarts, even once the cause is gone. So restart Apollo after changing the server's credentials.

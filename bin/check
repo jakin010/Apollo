@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Runs the same checks as CI (.github/workflows/ci.yml), as one gate before
+# pushing. Works from any folder.
+#
+# Usage:
+#   bin/check          every check, SurrealDB tests included
+#   bin/check --fast   skips the SurrealDB tests (SQLite only)
+#   bin/check --help   prints this
+#
+# The SurrealDB tests need a running server, named by APOLLO_TEST_SURREAL_URL,
+# APOLLO_TEST_SURREAL_USER and APOLLO_TEST_SURREAL_PASS. Without a URL the full
+# run fails instead of skipping them. A throwaway server (the 4.x `surreal`
+# launcher; the plain server binary and the Docker image take `start`):
+#   surreal db start --bind 127.0.0.1:8012 --username root --password root memory
+#
+# A failed check doesn't stop the others; the summary lists each one, and the
+# exit status is 1 if any failed.
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+fast=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --fast) fast=1; shift ;;
+    *) echo "bin/check: unknown argument $1; see bin/check --help" >&2; exit 1 ;;
+  esac
+done
+cd "$root" || exit 1
+
+results=()
+failed=0
+run() {
+  local name=$1; shift
+  echo "== $name"
+  if "$@"; then results+=("ok    $name"); else results+=("FAIL  $name"); failed=1; fi
+}
+
+run "format" cargo fmt --all -- --check
+run "clippy" cargo clippy --workspace --all-targets -- -D warnings
+if [ "$fast" -eq 1 ]; then
+  run "tests (SQLite)" env -u APOLLO_TEST_SURREAL_URL -u APOLLO_TEST_REQUIRE_SURREAL \
+    cargo test --workspace --all-targets
+else
+  run "tests (SQLite + SurrealDB)" env APOLLO_TEST_REQUIRE_SURREAL=1 \
+    cargo test --workspace --all-targets
+fi
+
+echo
+printf '%s\n' "${results[@]}"
+exit "$failed"

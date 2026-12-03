@@ -47,12 +47,12 @@ There is **no separate video architecture** — video is always "an image classi
                                                  ▼
    ┌──────────────────────────────────────────────────────────────────────┐
    │  apollo-engine   (async orchestration core)                           │
-   │   queue      – submission, backpressure, startup recovery, retention  │
-   │   scheduler  – per‑task dispatch: fetch‑once, fan‑out, concurrency cap │
+   │   engine     – submission, backpressure, startup recovery, retention  │
+   │   item, scan – per‑item dispatch: fetch‑once, fan‑out, concurrency cap │
    │   worker     – one dedicated OS thread per model: batching + idle‑     │
    │                unload of weights                                       │
    │   registry   – loaded‑model registry + submit‑time validation         │
-   │   aggregate  – assembles results, segments and lifecycle state        │
+   │   ext        – assembles results, segments and lifecycle state        │
    │   watch      – announces task changes (WatchTask, wait_seconds)       │
    │   webhook    – sends task events via an injected sink                 │
    │   live       – the reloadable config snapshot, config reload          │
@@ -72,7 +72,7 @@ There is **no separate video architecture** — video is always "an image classi
 **Request lifecycle:**
 
 1. A `Classify` call is validated **synchronously** — unknown/disabled models and input/model modality mismatches are rejected before anything is queued (mapped to gRPC `InvalidArgument`). The task is persisted and returned (after up to `wait_seconds`, if the caller asked to wait).
-2. The scheduler fetches and decodes the input **once**, then fans it out to each model's worker — a task's models (or a pipeline step's) run **concurrently**. A still image is resized to each model's input size on a blocking thread before it is handed over (once per size, shared by the models that take it), so the model's thread only batches and runs inference. `pdq` gets the full image. A global concurrency cap (a priority‑ordered gate) bounds how many inputs are processed at once (your VRAM budget).
+2. The engine fetches and decodes the input **once**, then fans it out to each model's worker — a task's models (or a pipeline step's) run **concurrently**. A still image is resized to each model's input size on a blocking thread before it is handed over (once per size, shared by the models that take it), so the model's thread only batches and runs inference. `pdq` gets the full image. A global concurrency cap (a priority‑ordered gate) bounds how many inputs are processed at once (your VRAM budget).
 3. Each model runs on its own dedicated worker thread that **lazily loads** weights on first use, **batches** concurrent requests into one forward pass, and **unloads** after an idle timeout (unless the model is pinned with `keep_in_memory`).
 4. Results are written per model as they complete. For video, frames are extracted in batches by a single ffmpeg pass (scaled to the model's input size, the next batch extracted while the current one is classified), and each classified batch is checkpointed so an interrupted scan resumes without re‑doing frames.
 5. When every model is done, the task reaches a terminal state, the webhook (if configured) fires, watchers get the final task, and `GetTask` reflects the final result. Transient failures (network errors, model timeouts) are **retried** up to `[app].max_retries`; permanent ones (a refused URL, undecodable input) fail immediately.
@@ -91,7 +91,7 @@ Apollo is a Cargo workspace of small crates:
 | `apollo-storage` | The `Storage` trait and its SQLite / SurrealDB backends. |
 | `apollo-inference` | candle model loading + inference (`vit`, `siglip`, the text models, and `paddleocr_vl`), and PDQ hashing (`pdq`). |
 | `apollo-media` | Fetching, decoding, probing, and frame sampling/extraction. |
-| `apollo-engine` | Async orchestration (queue, scheduler, workers, webhook). |
+| `apollo-engine` | Async orchestration (items, video scans, model workers, task leases, blocklists, webhooks). |
 | `apollo-server` | The gRPC surface: `Inference` and `Blocklist` services, auth, proto conversion, webhook client. |
 | `apollo-client` | A convenience gRPC client (re‑exports the wire types). |
 | `apollo-app` | The `apollo` binary and its CLI. |
@@ -138,3 +138,15 @@ The server exits at startup if **no models are configured** — there would be n
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |
 | [database.md](./database.md) | Persistence: backends, schema, migrations, retention, deleted tasks, and the result cache. |
+
+### Working on the code
+
+| Document | Covers |
+|----------|--------|
+| [develop/cleaning-target.md](./develop/cleaning-target.md) | Removing unused build artifacts from `target/` without losing the build cache. |
+| [workflow/project-context.md](./workflow/project-context.md) | Structure, conventions and commands, for planning features. |
+| [workflow/feature-workflow.md](./workflow/feature-workflow.md) | Planning a feature: spec, checkpoints, review. |
+| [workflow/agent-workflow.md](./workflow/agent-workflow.md) | Building a feature ticket by ticket, alone or with subagents. |
+
+The house rules for code and for agents are in [CLAUDE.md](../CLAUDE.md); the
+checks are `bin/check` (`bin/check --help`).

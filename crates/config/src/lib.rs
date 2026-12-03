@@ -1,34 +1,39 @@
-//! `apollo-config` — TOML configuration: schema, defaults, load, validate, edit.
+//! `apollo-config` — TOML configuration: types, defaults, load, validate, edit.
 //!
-//! - [`schema`]   — serde structs mirroring the TOML
-//! - [`defaults`] — default values for optional fields
-//! - [`load`]     — discovery + parsing (resolution order) + run-only overrides
-//! - [`validate`] — invariants (reference integrity, sampling params, ...)
-//! - [`edit`]     — format-preserving `get` / `set` / `remove` + default creation
-//! - [`allow`]    — [`Allowlist`], the peers a monitoring listener admits
-//! - [`error`]    — [`ConfigError`]
+//! - [`Config`]   — serde structs mirroring the TOML, one file per section
+//! - [`Config::load`] — discovery + parsing (resolution order); [`Overrides`] for one run
+//! - [`Config::validate`] — invariants (reference integrity, sampling params, ...)
+//! - [`ConfigDocument`] — format-preserving `get` / `set` / `remove` + default creation
+//! - [`Duration`] — a length of time as a person writes it (`30d`)
+//! - [`Secret`] — a password or key that `Debug` hides
+//! - [`Allowlist`] — the peers a monitoring listener admits
+//! - [`ConfigError`] — what can go wrong
+//!
+//! Where things are:
+//!
+//! - `config`   — the whole config: load, overrides, validate, defaults, edit
+//! - `sections` — the settings types, one file per TOML section
+//! - `model`    — `[models.<label>]`, triggers and taxonomy files
+//! - `pipeline` — `[pipelines.<name>]` and their steps
+//! - `strategy` — `[strategies.<name>]` and their sampling steps
+//! - `values`   — allow lists, lengths of time, sizes and secrets
 
-pub mod allow;
-pub mod defaults;
-pub mod edit;
-pub mod error;
-pub mod load;
-pub mod schema;
-pub mod taxonomy;
-pub mod units;
-pub mod validate;
+mod config;
+mod error;
+mod model;
+mod pipeline;
+mod sections;
+mod strategy;
+mod values;
 
-#[cfg(test)]
-mod tests;
-
-pub use allow::Allowlist;
+pub use config::{Config, ConfigDocument, Overrides};
 pub use error::ConfigError;
-pub use load::Overrides;
-pub use schema::{
-    Aggregation, AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, Config,
-    DatabaseConfig, DevicePreference, HashSource, HealthConfig, LimitsConfig, MetricsConfig,
-    ModelConfig, PipelineConfig, PipelineStep, PostgresConfig, SamplingKind, SamplingStep,
-    SqliteConfig, StepModels, StopIf, StrategyConfig, SurrealdbConfig, TlsConfig, TriggerConfig,
-    WebhookConfig,
+pub use model::{HashSource, ModelConfig, TaxonChild, Taxonomy, TriggerConfig};
+pub use pipeline::{PipelineConfig, PipelineStep, StepModels, StopIf};
+pub use sections::{
+    AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, DatabaseConfig, DevicePreference,
+    HealthConfig, LimitsConfig, MetricsConfig, PostgresConfig, SqliteConfig, SurrealdbConfig,
+    TlsConfig, WebhookConfig,
 };
-pub use taxonomy::{TaxonChild, Taxonomy};
+pub use strategy::{SamplingKind, SamplingStep, StrategyConfig};
+pub use values::{Allowlist, Duration, DurationError, Secret};

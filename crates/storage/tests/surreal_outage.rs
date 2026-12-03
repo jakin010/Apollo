@@ -10,11 +10,14 @@
 //! unless `APOLLO_TEST_REQUIRE_SURREAL` is set. Uses a fresh database in the
 //! `apollo_test` namespace and removes it afterwards.
 
+// Test-only crate: a failed unwrap is a failed test.
+#![allow(clippy::unwrap_used)]
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -22,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use apollo_config::{Backend, DatabaseConfig, SurrealdbConfig};
-use apollo_domain::{Input, Item, Task, Url};
+use apollo_domain::{Input, Item, SystemTimeExt, Task, Url};
 use apollo_storage::StorageError;
 
 /// The time limit the test runs with.
@@ -169,10 +172,7 @@ async fn starting_times_out_and_calls_wait_out_an_outage() {
     let database = format!(
         "outage{}_{}",
         std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SystemTime::now().unix_nanos()
     );
 
     let proxy = Proxy::start(upstream).await;
@@ -183,7 +183,7 @@ async fn starting_times_out_and_calls_wait_out_an_outage() {
             namespace: "apollo_test".into(),
             database: database.clone(),
             user: user.clone(),
-            password: password.clone(),
+            password: password.clone().map(Into::into),
         }),
         timeout: LIMIT.as_secs() as u32,
         ..Default::default()

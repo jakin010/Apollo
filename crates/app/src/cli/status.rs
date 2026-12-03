@@ -8,13 +8,16 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::anyhow;
+use apollo_domain::SystemTimeExt;
 use clap::Args;
 use serde::Serialize;
 
-use crate::status::{self, Rates, StatusReport};
+#[cfg(unix)]
+use crate::status::Client;
+use crate::status::{Rates, StatusReport};
 
 #[derive(Args)]
-pub struct StatusArgs {
+pub(super) struct StatusArgs {
     /// Print the full status as JSON (for scripts and monitoring). With
     /// `--watch`, one JSON object per line per refresh.
     #[arg(long)]
@@ -50,7 +53,7 @@ enum Probe {
 }
 
 fn probe() -> Probe {
-    let pid = match crate::daemon::PidFile::read() {
+    let pid = match crate::daemon::PidFile::running() {
         Ok(Some(pid)) => pid,
         Ok(None) => {
             return Probe::NotRunning(
@@ -59,17 +62,12 @@ fn probe() -> Probe {
         }
         Err(e) => return Probe::Unreachable(format!("{e:#}")),
     };
-    if !crate::daemon::is_alive(pid) {
-        return Probe::NotRunning(format!(
-            "apollo is not running (stale PID file for pid {pid})"
-        ));
-    }
     fetch(pid)
 }
 
 #[cfg(unix)]
 fn fetch(pid: u32) -> Probe {
-    match status::client_socket_paths().and_then(|p| status::fetch(&p)) {
+    match Client::local().and_then(|client| client.status()) {
         Ok(report) => Probe::Running(Box::new(report)),
         Err(e) => Probe::Unreachable(format!(
             "apollo is running (pid {pid}) but did not answer on its status socket \
@@ -85,9 +83,9 @@ fn fetch(pid: u32) -> Probe {
     ))
 }
 
-pub fn run(args: StatusArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: &StatusArgs) -> anyhow::Result<()> {
     if args.watch {
-        return watch(&args);
+        return watch(args);
     }
     match probe() {
         Probe::NotRunning(msg) => {
@@ -99,7 +97,7 @@ pub fn run(args: StatusArgs) -> anyhow::Result<()> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", status::render(&report, SystemTime::now(), None));
+                print!("{}", report.render(SystemTime::now(), None));
             }
             Ok(())
         }
@@ -147,7 +145,7 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
     runtime.block_on(async {
         // Register for Ctrl-C / SIGTERM before anything else, so a signal
         // arriving mid-refresh still exits cleanly through the screen guard.
-        let mut stop = crate::daemon::shutdown_signals()?;
+        let mut stop = crate::daemon::Signals::listen()?;
         let _screen = redraw.then(Screen::enter);
         let mut prev: Option<(StatusReport, Instant)> = None;
         loop {
@@ -158,13 +156,13 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
                 _ => None,
             };
             let rates = match (report, &prev) {
-                (Some(cur), Some((before, at))) => Some(status::rates(before, cur, now - *at)),
+                (Some(cur), Some((before, at))) => Some(cur.rates_since(before, now - *at)),
                 _ => None,
             };
 
             if args.json {
                 let line = WatchLine {
-                    time: status::unix_secs(SystemTime::now()),
+                    time: SystemTime::now().unix_secs() as u64,
                     running: report.is_some(),
                     status: report,
                     rates: rates.as_ref(),
@@ -176,7 +174,7 @@ fn watch(args: &StatusArgs) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string(&line)?);
             } else {
                 let body = match &probed {
-                    Probe::Running(r) => status::render(r, SystemTime::now(), rates.as_ref()),
+                    Probe::Running(r) => r.render(SystemTime::now(), rates.as_ref()),
                     Probe::NotRunning(m) => format!("{m} — waiting for it to start\n"),
                     Probe::Unreachable(m) => format!("{m}\n"),
                 };

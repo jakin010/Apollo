@@ -16,7 +16,10 @@ __*
 *.log
 *egg-info
 .*.lock
-.claude
+# Claude Code: settings, hooks and skills are tracked; worktrees and personal
+# settings are not.
+**/.claude/worktrees/
+.claude/settings.local.json
 
 # database
 *.db

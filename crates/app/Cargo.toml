@@ -13,6 +13,7 @@ apollo-domain  = { path = "../domain" }
 apollo-engine  = { path = "../engine" }
 apollo-inference = { path = "../inference" }
 apollo-media   = { path = "../media" }
+apollo-proto   = { path = "../proto" }
 apollo-server  = { path = "../server" }
 apollo-storage = { path = "../storage" }
 clap = { version = "4", features = ["derive"] }
@@ -22,8 +23,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 async-trait = "0.1"
 libc = "0.2"
-pasetors = "0.7"
-dirs = "6"
+pasetors = "0.8"
+dirs = "7"
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -53,3 +54,6 @@ cuda = ["apollo-engine/cuda", "apollo-server/cuda"]
 accelerate = ["apollo-inference/accelerate"]
 avx512 = ["apollo-inference/avx512"]
 fast-gelu = ["apollo-inference/fast-gelu"]
+
+[lints]
+workspace = true

@@ -81,10 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Run `protoc` to write a self-contained `FileDescriptorSet` for `proto`.
 fn descriptor_set(
-    protoc: &OsString,
-    include: &Path,
-    proto: &Path,
-    out: &Path,
+    protoc: &OsString, include: &Path, proto: &Path, out: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let status = Command::new(protoc)
         .arg("--experimental_allow_proto3_optional")

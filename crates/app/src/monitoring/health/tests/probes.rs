@@ -1,0 +1,441 @@
+use std::net::IpAddr;
+
+use apollo_engine::{Database, Lifecycle, LoadSnapshot, ModelLoad, Preload, Step};
+use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
+use super::setup::{ago, ask_new, fetch, json_at, probe, read_to_close, spawn};
+use crate::monitoring::allow::PeerAddr;
+use crate::monitoring::health::checks::FORWARDING;
+use crate::monitoring::health::{Checks, Limits};
+use crate::testing::{ask, assert_plain, get};
+
+#[tokio::test]
+async fn livez_is_ok_in_every_phase_and_readyz_follows_the_phase() {
+    let lc = Lifecycle::new();
+    let addr = spawn(&lc, Limits::default()).await;
+    // A starting step's answer ends with how long it has run (`0s`, or
+    // more on a slow machine); `{s}` stands for that.
+    let phases: [(&dyn Fn(), u16, &str); 7] = [
+        (&|| {}, 503, "not ready: starting (opening database, {s})\n"),
+        (
+            &|| lc.starting(Step::ConfiguringAuth),
+            503,
+            "not ready: starting (configuring auth, {s})\n",
+        ),
+        (
+            &|| lc.starting(Step::RecoveringTasks),
+            503,
+            "not ready: starting (recovering tasks, {s})\n",
+        ),
+        (
+            &|| lc.starting(Step::LoadingModels),
+            503,
+            "not ready: starting (loading models, {s})\n",
+        ),
+        (&|| lc.serving(), 200, "ok\n"),
+        (
+            &|| {
+                lc.drain();
+            },
+            503,
+            "not ready: draining\n",
+        ),
+        (&|| lc.stopping(), 503, "not ready: stopping\n"),
+    ];
+    for (enter, status, body) in phases {
+        enter();
+        let phase = lc.phase();
+        assert_eq!(get(addr, "/livez").await, (200, "ok\n".into()), "{phase:?}");
+        for path in ["/readyz", "/", "/readyz/strict"] {
+            let (got_status, got) = get(addr, path).await;
+            assert_eq!(got_status, status, "{phase:?} {path}");
+            let matches = match body.split_once("{s}") {
+                Some((before, after)) => got
+                    .strip_prefix(before)
+                    .and_then(|rest| rest.strip_suffix(after))
+                    .and_then(|secs| secs.strip_suffix('s'))
+                    .is_some_and(|secs| secs.parse::<u64>().is_ok()),
+                None => got == body,
+            };
+            assert!(matches, "{phase:?} {path}: {got:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn head_options_http_1_0_and_the_errors() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    let addr = spawn(&lc, Limits::default()).await;
+
+    // HEAD: the GET answer's head, with no body.
+    let (status, head, _) = ask_new(addr, "HEAD", "/readyz").await;
+    assert_eq!(status, 200);
+    assert!(head.contains("\r\ncontent-length: 3\r\n"), "{head}");
+    assert_plain(&head);
+    let (status, head, body) = ask_new(addr, "OPTIONS", "/livez").await;
+    assert_eq!((status, body.as_str()), (200, "ok\n"));
+    assert!(head.contains("\r\nallow: get, head, options\r\n"), "{head}");
+    assert_plain(&head);
+    for method in ["POST", "PUT", "DELETE"] {
+        let (status, head, body) = ask_new(addr, method, "/readyz").await;
+        assert_eq!(
+            (status, body.as_str()),
+            (405, "method not allowed\n"),
+            "{method}"
+        );
+        assert!(head.contains("\r\nallow: get, head, options\r\n"), "{head}");
+        assert_plain(&head);
+    }
+    for (method, path) in [("GET", "/nope"), ("POST", "/nope"), ("GET", "/readyz/")] {
+        let (status, head, body) = ask_new(addr, method, path).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (404, "not found\n"),
+            "{method} {path}"
+        );
+        assert_plain(&head);
+    }
+
+    // HTTP/1.0 with no Host: answered, then closed.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /readyz HTTP/1.0\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = read_to_close(&mut stream).await;
+    assert!(answer.starts_with("HTTP/1.0 200 OK\r\n"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\nok\n"), "{answer}");
+}
+
+#[tokio::test]
+async fn ready_answers_say_degraded_and_strict_readiness_follows_the_database() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    let addr = spawn(&lc, Limits::default()).await;
+    // Not shared, not busy.
+    for path in ["/readyz", "/readyz/strict"] {
+        assert_eq!(
+            probe(addr, path).await,
+            (200, "ok\n".into(), false),
+            "{path}"
+        );
+    }
+
+    let busy = LoadSnapshot {
+        overloaded: true,
+        ..LoadSnapshot::default()
+    };
+    lc.publish_load(busy.clone());
+    for path in ["/readyz", "/", "/readyz/strict"] {
+        assert_eq!(
+            probe(addr, path).await,
+            (200, "ok degraded: load\n".into(), true),
+            "{path}"
+        );
+    }
+
+    // A stale database: still ready, but not strictly.
+    let stale = LoadSnapshot {
+        database: Database::Stale {
+            last_contact: ago(47),
+        },
+        ..busy
+    };
+    lc.publish_load(stale);
+    assert_eq!(
+        probe(addr, "/readyz").await,
+        (200, "ok degraded: load,database\n".into(), true)
+    );
+    assert_eq!(
+        probe(addr, "/readyz/strict").await,
+        (503, "not ready: database (no contact 47s)\n".into(), false)
+    );
+    // HEAD says the same in its head.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let (status, head, _) = ask(&mut stream, "HEAD", "/readyz").await;
+    assert_eq!(status, 200);
+    assert!(head.contains("\r\nx-envoy-degraded: 1\r\n"), "{head}");
+
+    // The phase comes first.
+    assert!(lc.drain());
+    for path in ["/readyz", "/readyz/strict"] {
+        assert_eq!(
+            probe(addr, path).await,
+            (503, "not ready: draining\n".into(), false),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn load_answers_200_in_every_phase_with_only_its_fields() {
+    let lc = Lifecycle::new();
+    let addr = spawn(&lc, Limits::default()).await;
+    let fields = |v: &Value| {
+        let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let expected = [
+        "database", "degraded", "drained", "items", "memory", "phase", "ready", "ready_strict",
+        "sampled_ms_ago", "slots", "utilization", "weight",
+    ];
+
+    // Before the engine's first sample.
+    let (status, body) = json_at(addr, "/load").await;
+    assert_eq!(status, 200);
+    assert_eq!(fields(&body), expected);
+    assert_eq!(
+        (&body["phase"], &body["ready"], &body["weight"]),
+        (&json!("starting"), &json!(false), &json!(0))
+    );
+    assert_eq!(
+        (&body["database"], &body["sampled_ms_ago"]),
+        (&json!("n/a"), &Value::Null)
+    );
+
+    let sample = LoadSnapshot {
+        sampled_at: Some(tokio::time::Instant::now()),
+        utilization: 0.42,
+        in_flight: 3,
+        max_pending: 10,
+        slots_total: 4,
+        slots_busy: 2,
+        slots_waiting: 1,
+        memory: Some(0.5),
+        models: vec![ModelLoad {
+            label: "nsfw".into(),
+            pinned: true,
+            preload: Preload::Loaded,
+            admitted: 3,
+            max_pending: 4,
+        }],
+        ..LoadSnapshot::default()
+    };
+    lc.publish_load(sample.clone());
+    lc.serving();
+    let (status, mut body) = json_at(addr, "/load").await;
+    assert_eq!(status, 200);
+    let sampled = body["sampled_ms_ago"].take();
+    assert!(sampled.as_u64().unwrap() < 1000, "{sampled}");
+    assert_eq!(
+        body,
+        json!({
+            "phase": "serving",
+            "ready": true,
+            "ready_strict": true,
+            "drained": false,
+            "degraded": [],
+            "utilization": 0.42,
+            "weight": 60,
+            "items": { "in_flight": 3, "max_pending": 10, "free": 7 },
+            "slots": { "total": 4, "busy": 2, "waiting": 1 },
+            "memory": { "utilization": 0.5 },
+            "database": "n/a",
+            "sampled_ms_ago": null,
+        })
+    );
+    // No model names, no node id.
+    assert!(!body.to_string().contains("nsfw"), "{body}");
+
+    // A stale database: ready but not strictly, weight 1.
+    lc.publish_load(LoadSnapshot {
+        database: Database::Stale {
+            last_contact: ago(3),
+        },
+        ..sample
+    });
+    let (status, body) = json_at(addr, "/load").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (
+            &body["ready"],
+            &body["ready_strict"],
+            &body["weight"],
+            &body["degraded"],
+            &body["database"]
+        ),
+        (
+            &json!(true),
+            &json!(false),
+            &json!(1),
+            &json!(["database"]),
+            &json!("stale")
+        )
+    );
+    let stops: [(&str, &dyn Fn()); 2] = [
+        ("draining", &|| {
+            lc.drain();
+        }),
+        ("stopping", &|| lc.stopping()),
+    ];
+    for (phase, enter) in stops {
+        enter();
+        let (status, body) = json_at(addr, "/load").await;
+        assert_eq!(status, 200, "{phase}");
+        assert_eq!(fields(&body), expected);
+        assert_eq!(
+            (&body["phase"], &body["weight"]),
+            (&json!(phase), &json!(0))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_drained_server_is_unready_with_weight_0_until_undone() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    lc.publish_load(LoadSnapshot {
+        utilization: 0.42,
+        ..LoadSnapshot::default()
+    });
+    let addr = spawn(&lc, Limits::default()).await;
+    assert!(lc.set_drained(true));
+    assert_eq!(get(addr, "/livez").await, (200, "ok\n".into()));
+    for path in ["/readyz", "/", "/readyz/strict"] {
+        assert_eq!(
+            get(addr, path).await,
+            (503, "not ready: drained\n".into()),
+            "{path}"
+        );
+    }
+    let (status, body) = json_at(addr, "/load").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (
+            &body["phase"],
+            &body["drained"],
+            &body["ready"],
+            &body["ready_strict"],
+            &body["weight"]
+        ),
+        (
+            &json!("serving"),
+            &json!(true),
+            &json!(false),
+            &json!(false),
+            &json!(0)
+        )
+    );
+    let (status, body) = json_at(addr, "/readyz?verbose").await;
+    assert_eq!((status, &body["reasons"]), (503, &json!(["drained"])));
+
+    // Undone: ready, with its weight, again.
+    assert!(lc.set_drained(false));
+    assert_eq!(get(addr, "/readyz").await, (200, "ok\n".into()));
+    let (_, body) = json_at(addr, "/load").await;
+    assert_eq!(
+        (&body["drained"], &body["ready"], &body["weight"]),
+        (&json!(false), &json!(true), &json!(60))
+    );
+}
+
+#[test]
+fn verbose_details_go_only_to_a_local_peer_no_proxy_forwarded_for() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    let answer = |peer: IpAddr, path: &str, headers: &[&'static str]| {
+        let mut map = HeaderMap::new();
+        for name in headers {
+            map.insert(*name, HeaderValue::from_static("192.0.2.7"));
+        }
+        let uri: Uri = path.parse().unwrap();
+        let checks = Checks {
+            lc: lc.clone(),
+            peer,
+        };
+        let response = checks.respond(&Method::GET, &uri, &map);
+        response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let mapped = PeerAddr("[::ffff:127.0.0.1]:1".parse().unwrap()).ip();
+    for peer in ["127.0.0.1".parse().unwrap(), "::1".parse().unwrap(), mapped] {
+        for path in [
+            "/readyz?verbose",
+            "/?verbose=1",
+            "/readyz/strict?x=1&verbose",
+        ] {
+            assert_eq!(answer(peer, path, &[]), "application/json", "{peer} {path}");
+        }
+        assert_eq!(
+            answer(peer, "/readyz?verbosely", &[]),
+            "text/plain; charset=utf-8"
+        );
+        for header in FORWARDING {
+            assert_eq!(
+                answer(peer, "/readyz?verbose", &[header]),
+                "text/plain; charset=utf-8",
+                "{peer} {header}"
+            );
+        }
+    }
+    // Not exactly 127.0.0.1 or ::1: the query is ignored.
+    for peer in ["127.0.0.2", "::2", "192.0.2.7", "10.0.0.1"] {
+        let peer = peer.parse().unwrap();
+        assert_eq!(
+            answer(peer, "/readyz?verbose", &[]),
+            "text/plain; charset=utf-8",
+            "{peer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verbose_details_over_a_connection() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    lc.publish_load(LoadSnapshot {
+        sampled_at: Some(tokio::time::Instant::now()),
+        database: Database::Stale {
+            last_contact: ago(47),
+        },
+        models: vec![ModelLoad {
+            label: "nsfw".into(),
+            pinned: true,
+            preload: Preload::Failed,
+            admitted: 1,
+            max_pending: 0,
+        }],
+        generation: 3,
+        restart_required: vec!["app.port".into()],
+        ..LoadSnapshot::default()
+    });
+    let addr = spawn(&lc, Limits::default()).await;
+    let (status, body) = json_at(addr, "/readyz/strict?verbose").await;
+    assert_eq!(status, 503);
+    assert_eq!(body["phase"], "serving");
+    assert_eq!(body["step"], Value::Null);
+    assert_eq!(body["reasons"], json!(["database (no contact 47s)"]));
+    assert_eq!(
+        body["models"],
+        json!([{
+            "model": "nsfw",
+            "pinned": true,
+            "preload": "failed",
+            "admitted": 1,
+            "max_pending": null,
+        }])
+    );
+    assert_eq!(body["database"]["state"], "stale");
+    assert_eq!(body["database"]["last_contact_secs"], 47);
+    assert_eq!(body["load"]["weight"], 1);
+    assert_eq!(body["config_generation"], 3);
+    assert_eq!(body["restart_required"], json!(["app.port"]));
+    let (status, body) = json_at(addr, "/readyz?verbose").await;
+    assert_eq!(
+        (status, &body["reasons"]),
+        (200, &json!(["database (no contact 47s)"]))
+    );
+
+    // Through a proxy: the plain answer.
+    let (status, head, body) =
+        fetch(addr, "/readyz?verbose", "x-forwarded-for: 192.0.2.7\r\n").await;
+    assert_plain(&head);
+    assert_eq!((status, body.as_str()), (200, "ok degraded: database\n"));
+}

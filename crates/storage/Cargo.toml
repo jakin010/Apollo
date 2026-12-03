@@ -10,6 +10,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 async-trait = "0.1"
 serde_json = "1"
 thiserror = "2"
+tracing = { workspace = true }
 # SurrealDB backend (remote server over ws(s)/http(s)).
 surrealdb = { version = "4.0", default-features = false, features = ["protocol-ws", "protocol-http", "rustls"] }
 # Pauses between retries of a conflicting schema write, and the time limit on
@@ -30,3 +31,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # `apollo_storage::testing` (a throwaway SurrealDB database), for other
 # crates' tests only.
 test-util = ["dep:rustls"]
+
+[lints]
+workspace = true

@@ -247,7 +247,7 @@ The first `SIGTERM` or Ctrl-C (`apollo stop` sends `SIGTERM`) starts the stop:
 
 A second signal stops at once: it skips the rest of the drain delay and cuts the open calls, then hands the tasks back (up to 5 s). A signal before the gRPC port serves (while the database opens, auth is set up or tasks are recovered) ends the start instead: that step is dropped (recovery stops at its next step, once a claim already sent is answered), the tasks recovery took are handed back (up to 5 s), and the process exits with status 0. A second one then exits without handing them back. The health port answers all along, until the process exits.
 
-`apollo stop` finds the server by its PID file, which is written once the database is open. While the database opens it says there is no PID file: send the `SIGTERM` yourself (`kill <pid>`; `apollo start --daemon` prints the PID) or press Ctrl-C.
+`apollo stop` finds the server by its PID file, which is written once the gRPC port is bound. Before that (while the database opens and auth and TLS are set up) it says apollo is not running: send the `SIGTERM` yourself (`kill <pid>`; `apollo start --daemon` prints the PID) or press Ctrl-C.
 
 Both drain settings apply on reload. The delay in force when the signal arrives counts, and the timeout in force when stopping begins. At startup Apollo logs the longest a stop can take:
 

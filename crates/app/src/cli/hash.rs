@@ -13,10 +13,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
+use apollo_domain::DecodedImage;
+use apollo_media::DecodedImageExt;
 use clap::Args;
 
+use crate::ext::DirFilesExt;
+
 #[derive(Args)]
-pub struct HashArgs {
+pub(super) struct HashArgs {
     /// Images, or directories to hash every image in (recursively).
     #[arg(required = true)]
     paths: Vec<PathBuf>,
@@ -37,11 +41,11 @@ pub struct HashArgs {
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
 
-pub fn run(args: HashArgs) -> anyhow::Result<()> {
+pub(super) fn run(args: &HashArgs) -> anyhow::Result<()> {
     let mut files = Vec::new();
     for path in &args.paths {
         if path.is_dir() {
-            collect(path, &mut files)?;
+            files.extend(images_below(path)?);
         } else if path.is_file() {
             files.push(path.clone());
         } else {
@@ -52,9 +56,9 @@ pub fn run(args: HashArgs) -> anyhow::Result<()> {
     for file in files {
         let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let decoded = if args.as_stored {
-            apollo_media::decode_image_as_stored(&bytes, None)
+            DecodedImage::decode_as_stored(&bytes, None)
         } else {
-            apollo_media::decode_image(&bytes, None)
+            DecodedImage::decode(&bytes, None)
         };
         let image = match decoded {
             Ok(img) => img,
@@ -64,7 +68,7 @@ pub fn run(args: HashArgs) -> anyhow::Result<()> {
                 continue;
             }
         };
-        let (hash, quality) = apollo_inference::pdq_hash(&image);
+        let (hash, quality) = apollo_inference::PdqHash::from_image(&image);
         if quality < args.min_quality {
             eprintln!(
                 "skipped {}: quality {quality} is below {} (a flat or blank image matches unreliably)",
@@ -95,24 +99,14 @@ fn line(hash: &str, quality: u32, file: &Path, category: Option<u32>) -> String 
 }
 
 /// Every image under `dir`, sorted.
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect(&path, out)?;
-        } else if path
-            .extension()
+fn images_below(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = dir.files_below()?;
+    files.retain(|path| {
+        path.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
+    });
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -124,7 +118,7 @@ mod tests {
         let h = "a".repeat(64);
         let entry = line(&h, 87, Path::new("/x/cat.jpg"), Some(3));
         assert_eq!(entry, format!("{h} 3  # cat.jpg (quality 87)"));
-        let list = apollo_inference::parse_pdq_hash_list(&entry).unwrap();
+        let apollo_domain::HashList(list) = entry.parse().unwrap();
         assert_eq!(list[0].category, 3);
         assert_eq!(
             line(&h, 87, Path::new("/x/cat.jpg"), None),

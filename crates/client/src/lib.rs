@@ -20,12 +20,18 @@
 //!
 //! All protobuf message types are re-exported here, so depending on this crate is
 //! enough — you do not need `apollo-proto` directly. Build requests with the
-//! [`item`] helpers.
+//! [`ClassifyRequestExt`] constructors.
+//!
+//! Where things are:
+//!
+//! * `client`  — the client and its builder
+//! * `dto`     — what an upload starts with
+//! * `ext`     — request constructors and connection setup
+//! * `webhook` — the receiver
 //!
 //! ```no_run
 //! # async fn ex() -> Result<(), Box<dyn std::error::Error>> {
-//! use apollo_client::item::{self, ClassifyRequestExt};
-//! use apollo_client::{Client, TaskState};
+//! use apollo_client::{ClassifyRequest, ClassifyRequestExt, Client, TaskState};
 //!
 //! // The server requires a token by default (mint one with `apollo token`).
 //! let client = Client::builder("http://127.0.0.1:8080")
@@ -33,7 +39,7 @@
 //!     .build()
 //!     .await?;
 //! let task = client
-//!     .classify(item::image("https://example.com/cat.jpg", ["resnet"]).wait_seconds(30))
+//!     .classify(ClassifyRequest::image("https://example.com/cat.jpg", ["resnet"]).wait_seconds(30))
 //!     .await?;
 //! if task.state() == TaskState::Completed {
 //!     for result in &task.results {
@@ -63,11 +69,15 @@
 //! ```
 
 mod client;
+mod dto;
+mod error;
+mod ext;
 mod webhook;
 
-pub mod item;
-
-pub use client::{Client, ClientBuilder, ClientError, StreamInit};
+pub use client::{Client, ClientBuilder};
+pub use dto::StreamInit;
+pub use error::ClientError;
+pub use ext::ClassifyRequestExt;
 pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_with_shutdown};
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
@@ -82,9 +92,10 @@ pub use apollo_proto::{
     TimedText, Timestamp, Trigger, WriteHashesResponse,
 };
 
-/// The webhook signing scheme (header names, `sign`, `verify`), for verifying
+/// The webhook signing scheme (header names, parsing them, the secret that signs
+/// and verifies), for verifying
 /// deliveries in a receiver you build yourself.
-pub use apollo_proto::webhook_signature;
+pub use apollo_proto::{EmptySecret, WebhookSecret, webhook_signature};
 
 // `tonic::async_trait` is re-exported for implementing [`WebhookHandler`] without
 // taking a direct dependency on the `async-trait` crate.

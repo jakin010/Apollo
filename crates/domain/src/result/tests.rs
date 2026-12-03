@@ -1,0 +1,149 @@
+use crate::Aggregation;
+
+use super::{Classification, ModelOutput, Prediction, TextOutput};
+
+fn p(label: u32, score: f32) -> Prediction {
+    Prediction::new(label, "", score)
+}
+
+#[test]
+fn reads_results_stored_before_the_rename() {
+    let old = r#"{"FrameScan":{"aggregated":{"predictions":[{"label":1,"score":0.9}]},
+        "frames":[{"timestamp":2.5,"index":0,"classification":{"predictions":[]}}]}}"#;
+    let ModelOutput::Scan(scan) = serde_json::from_str::<ModelOutput>(old).unwrap() else {
+        panic!("expected a scan");
+    };
+    assert_eq!(scan.aggregated.predictions[0].name, "");
+    assert_eq!(scan.samples[0].start, 2.5);
+    assert_eq!(scan.samples[0].end(), 2.5);
+    assert!(scan.segments.is_empty());
+}
+
+#[test]
+fn video_text_merges_repeats_into_parts() {
+    let out = TextOutput::from_frames([
+        (0.0, "  SALE  today "),
+        (1.0, "SALE today"),
+        (2.0, ""),
+        (3.0, "SALE today"),
+        (4.0, "Line one\n\n  line   two"),
+        (5.0, "Line one\nline two"),
+    ]);
+    let parts: Vec<(f64, f64, &str)> = out
+        .parts
+        .iter()
+        .map(|p| (p.start, p.end, p.text.as_str()))
+        .collect();
+    assert_eq!(
+        parts,
+        vec![
+            (0.0, 1.0, "SALE today"),
+            // A frame without text ends a part.
+            (3.0, 3.0, "SALE today"),
+            (4.0, 5.0, "Line one\nline two"),
+        ]
+    );
+    assert_eq!(out.text, "SALE today\nSALE today\nLine one\nline two");
+    assert_eq!(out.blank, [2.0]);
+    let none = TextOutput::from_frames([(0.0, " ")]);
+    assert!(none.parts.is_empty());
+    assert_eq!(none.blank, [0.0]);
+    // A line break is whitespace too: the same caption wrapped
+    // differently on the next frame is the same part, laid out as first.
+    let wrapped = TextOutput::from_frames([(0.0, "SALE today"), (2.0, "SALE\ntoday")]);
+    assert_eq!(wrapped.parts.len(), 1);
+    assert_eq!(
+        (wrapped.parts[0].end, wrapped.parts[0].text.as_str()),
+        (2.0, "SALE today")
+    );
+    // Stored text from before `blank` existed reads back without it.
+    let old: TextOutput = serde_json::from_str(r#"{"text":"a","parts":[]}"#).unwrap();
+    assert!(old.blank.is_empty());
+}
+
+#[test]
+fn keeps_five_by_default() {
+    let preds = vec![
+        p(1, 0.8),
+        p(2, 0.7),
+        p(3, 0.6),
+        p(4, 0.5),
+        p(5, 0.4),
+        p(6, 0.3),
+        p(7, 0.2),
+    ];
+    let out = Classification::from_top(preds).predictions;
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[0].label, 1);
+}
+
+#[test]
+fn unions_high_confidence_beyond_five() {
+    let preds = vec![
+        p(1, 0.95),
+        p(2, 0.94),
+        p(3, 0.93),
+        p(4, 0.92),
+        p(5, 0.91),
+        p(6, 0.905),
+    ];
+    // all six exceed 0.90, so all six are returned even though that is > 5
+    assert_eq!(Classification::from_top(preds).predictions.len(), 6);
+}
+
+fn classification(preds: &[(u32, f32)]) -> Classification {
+    Classification::new(
+        preds
+            .iter()
+            .map(|(l, s)| Prediction::new(*l, format!("l{l}"), *s))
+            .collect(),
+    )
+}
+
+#[test]
+fn trigger_score_takes_the_highest_trigger_label() {
+    let c = classification(&[(0, 0.7), (1, 0.2), (3, 0.6)]);
+    assert!((c.trigger_score(&[1, 3]) - 0.6).abs() < 1e-6);
+    assert_eq!(c.trigger_score(&[9]), 0.0);
+}
+
+#[test]
+fn aggregate_mean_and_max() {
+    let frames = vec![
+        classification(&[(1, 0.9), (2, 0.1)]),
+        classification(&[(1, 0.5)]),
+    ];
+
+    let mean = Classification::aggregate(&frames, Aggregation::Mean);
+    let cat = mean.predictions.iter().find(|p| p.label == 1).unwrap();
+    assert!((cat.score - 0.7).abs() < 1e-6);
+    let dog = mean.predictions.iter().find(|p| p.label == 2).unwrap();
+    assert!((dog.score - 0.05).abs() < 1e-6);
+
+    let max = Classification::aggregate(&frames, Aggregation::Max);
+    let cat = max.predictions.iter().find(|p| p.label == 1).unwrap();
+    assert!((cat.score - 0.9).abs() < 1e-6);
+    // Pooled predictions keep their label's name.
+    assert_eq!(cat.name, "l1");
+}
+
+#[test]
+fn triggered_respects_labels_and_threshold() {
+    let c = classification(&[(1, 0.95), (2, 0.05)]);
+    assert!(c.triggered(&[1], 0.85));
+    assert!(!c.triggered(&[1], 0.99));
+    assert!(!c.triggered(&[3], 0.5));
+}
+
+#[test]
+fn a_nan_score_sorts_first_and_survives_the_cut() {
+    let scores = [0.1, f32::NAN, 0.9, 0.3, f32::NAN, 0.2, 0.4, 0.5];
+    let c = Classification::from_top(
+        (0u32..)
+            .zip(scores)
+            .map(|(i, s)| Prediction::new(i, "l", s))
+            .collect(),
+    );
+    let kept: Vec<u32> = c.predictions.iter().map(|p| p.label).collect();
+    assert_eq!(kept, [1, 4, 2, 7, 6]);
+}
