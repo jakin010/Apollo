@@ -11,12 +11,12 @@ use tokio::sync::watch;
 
 use super::start_args::DAEMON_LOG_ENV;
 use super::{ConfigSource, LogFilter, Reloader, StatusSocket};
-use crate::allow::{Bound, Published};
 use crate::ext::{
     AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, LifecycleExt,
     MetricsConfigExt, TlsConfigExt,
 };
-use crate::metrics;
+use crate::monitoring::allow::{Bound, Published};
+use crate::monitoring::metrics;
 use crate::status::ServerInfo;
 
 /// How often a running server re-checks the token revocation file.
@@ -48,7 +48,7 @@ impl Run {
         let lc = Lifecycle::new();
         lc.stop_on_signals();
         // First, so probes answer while the steps below run.
-        let health = crate::health::start(&config, &lc).await?;
+        let health = crate::monitoring::health::start(&config, &lc).await?;
         let run = Self {
             config_file,
             source,

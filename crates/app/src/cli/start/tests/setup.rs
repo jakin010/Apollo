@@ -5,10 +5,10 @@ use apollo_config::{Config, Overrides};
 use apollo_engine::{Engine, Lifecycle};
 use tokio::sync::watch;
 
-use crate::allow::{Bound, Published};
 use crate::cli::start::{ConfigSource, Reloader, Run, StatusSocket};
 use crate::ext::MetricsConfigExt;
-use crate::metrics;
+use crate::monitoring::allow::{Bound, Published};
+use crate::monitoring::metrics;
 use crate::testing::assert_in;
 
 /// A config for [`Run::serve`] that keeps to `dir`: its database and

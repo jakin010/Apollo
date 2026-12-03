@@ -7,9 +7,9 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::allow::Guard;
-use crate::health::Limits;
-use crate::health::listener::serve;
+use crate::monitoring::allow::Guard;
+use crate::monitoring::health::Limits;
+use crate::monitoring::health::listener::serve;
 use crate::testing::{ask, ask_with, assert_plain};
 
 /// Serve the probes for `lc` on a loopback port, to everyone.

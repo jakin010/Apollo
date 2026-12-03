@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::setup::{ask_new, read_to_close, spawn};
-use crate::health::Limits;
+use crate::monitoring::health::Limits;
 use crate::testing::{ask, closed, read_answer};
 
 #[tokio::test]

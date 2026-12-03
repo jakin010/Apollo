@@ -3,7 +3,7 @@ use std::time::Instant;
 use apollo_engine::Lifecycle;
 use tokio::net::TcpStream;
 
-use crate::health::start;
+use crate::monitoring::health::start;
 use crate::testing::{PROMPT, closed, engine_in, get, health_config, start_health};
 
 #[tokio::test]

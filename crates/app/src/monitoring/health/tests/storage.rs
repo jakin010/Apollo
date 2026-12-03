@@ -6,7 +6,7 @@ use apollo_engine::testing::Stalled;
 use apollo_engine::{Engine, Lifecycle};
 
 use super::setup::{fetch, probe, spawn};
-use crate::health::Limits;
+use crate::monitoring::health::Limits;
 use crate::testing::{PROMPT, assert_in, engine_in, get};
 
 #[tokio::test]

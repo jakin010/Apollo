@@ -2,15 +2,19 @@
 //! `stop`, `status`, `reload`, `drain`, `config`, `calibrate`, `hash`,
 //! `keygen`, `token`, `revoke` or `publish-key`. Each subcommand owns its own
 //! setup (the server builds a Tokio runtime; `config`/`stop` are synchronous).
+//!
+//! - `auth`       — signing keys, tokens and revocations
+//! - `cli`        — one file or folder per subcommand
+//! - `daemon`     — running in the background: pid file, signals
+//! - `ext`        — methods on other crates' types
+//! - `monitoring` — health checks, the HAProxy agent, metrics, allow lists
+//! - `status`     — the status socket and what `status` prints
 
-mod agent;
-mod allow;
 mod auth;
 mod cli;
 mod daemon;
 mod ext;
-mod health;
-mod metrics;
+mod monitoring;
 mod status;
 #[cfg(test)]
 mod testing;

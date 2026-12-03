@@ -15,7 +15,7 @@
 //! `x-envoy-degraded: 1`. `?verbose` on a readiness path answers with the
 //! details as JSON, only to a local peer that no proxy forwarded for.
 //!
-//! With `agent_port`, the HAProxy agent ([`crate::agent`]) starts beside it,
+//! With `agent_port`, the HAProxy agent ([`crate::monitoring::agent`]) starts beside it,
 //! for the same peers.
 
 mod checks;

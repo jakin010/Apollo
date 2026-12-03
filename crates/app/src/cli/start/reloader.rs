@@ -3,8 +3,8 @@ use apollo_engine::Engine;
 use tokio::sync::watch;
 
 use super::{ConfigSource, LogFilter};
-use crate::allow::{Bound, Published};
 use crate::ext::{ConfigExt, MetricsConfigExt};
+use crate::monitoring::allow::{Bound, Published};
 use crate::status::ReloadOutcome;
 
 /// Re-reads the config and applies it to the running server (`apollo reload`,

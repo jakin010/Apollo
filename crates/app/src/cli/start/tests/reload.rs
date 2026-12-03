@@ -50,7 +50,7 @@ async fn a_reload_warns_of_a_health_allow_the_next_start_refuses() {
     let file = dir.path().join("apollo.toml");
     let model = model_in(&dir);
     let lc = Lifecycle::new();
-    let health = crate::health::start(&health_config(""), &lc)
+    let health = crate::monitoring::health::start(&health_config(""), &lc)
         .await
         .unwrap()
         .unwrap();

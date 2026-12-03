@@ -23,8 +23,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::allow::{Bound, Guard};
 use crate::ext::LifecycleExt;
+use crate::monitoring::allow::{Bound, Guard};
 
 /// How long a connection stays open after its line, for the checker to read
 /// it and close.
@@ -255,6 +255,11 @@ mod tests {
         // Nor does an agent_port without [health].
         let mut config = health_config("agent_port = 9466\n");
         config.health.enabled = false;
-        assert!(crate::health::start(&config, &lc).await.unwrap().is_none());
+        assert!(
+            crate::monitoring::health::start(&config, &lc)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

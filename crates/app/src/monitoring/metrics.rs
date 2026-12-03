@@ -10,7 +10,7 @@ use apollo_engine::Engine;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::allow::{Bound, Guard, Guarded, Published};
+use crate::monitoring::allow::{Bound, Guard, Guarded, Published};
 
 /// Serve `GET /metrics` when `[metrics]` is enabled, to the peers the list
 /// in `rules` admits. The listener runs until the process exits. Returns its

@@ -10,8 +10,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use super::{Checks, Limits};
-use crate::allow::{Bound, Guard, PeerAddr};
 use crate::ext::AllowlistExt;
+use crate::monitoring::allow::{Bound, Guard, PeerAddr};
 
 /// Serve the health checks when `[health]` is enabled, and the HAProxy agent
 /// with `agent_port`, following `lc`, to the peers `[health].allow` admits.
@@ -47,7 +47,7 @@ pub(crate) async fn start(config: &Config, lc: &Lifecycle) -> anyhow::Result<Opt
     );
     tracing::info!("{}", bound.describe("health", list.as_deref()));
     // Before the health checks serve: a port it can't bind fails the start.
-    crate::agent::start(addr, health.agent_port, list.clone(), lc).await?;
+    crate::monitoring::agent::start(addr, health.agent_port, list.clone(), lc).await?;
     // Counted in the lifecycle, which exists before the engine does.
     let counter = lc.clone();
     let guard = Guard::new(

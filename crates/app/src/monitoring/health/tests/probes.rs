@@ -7,9 +7,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use super::setup::{ago, ask_new, fetch, json_at, probe, read_to_close, spawn};
-use crate::allow::PeerAddr;
-use crate::health::checks::FORWARDING;
-use crate::health::{Checks, Limits};
+use crate::monitoring::allow::PeerAddr;
+use crate::monitoring::health::checks::FORWARDING;
+use crate::monitoring::health::{Checks, Limits};
 use crate::testing::{ask, assert_plain, get};
 
 #[tokio::test]

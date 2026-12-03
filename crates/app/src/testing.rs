@@ -13,7 +13,7 @@ use apollo_storage::{SqliteStorage, Storage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::health;
+use crate::monitoring::health;
 
 /// A loopback port free a moment ago: something else may take it before
 /// it is bound.
