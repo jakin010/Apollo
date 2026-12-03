@@ -4,9 +4,10 @@ use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 
+use crate::Engine;
 use crate::dto::{ModelLoad, Preload};
+use crate::limits::memory;
 use crate::load::{Contact, Inputs, Sampler};
-use crate::{Engine, memory};
 
 impl Engine {
     /// Publish a first sample now, without memory, then sample every second.

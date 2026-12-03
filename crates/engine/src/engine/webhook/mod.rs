@@ -11,5 +11,7 @@ mod deliver;
 mod delivering;
 mod push;
 mod redeliver;
+mod webhook_sink;
 
 pub(crate) use delivering::Delivering;
+pub use webhook_sink::{WebhookError, WebhookSink};

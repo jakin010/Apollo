@@ -8,7 +8,8 @@ use apollo_domain::Input;
 
 use super::Reservation;
 use crate::error::{EngineError, Overload};
-use crate::{Engine, Run, memory};
+use crate::limits::memory;
+use crate::{Engine, Run};
 
 impl Engine {
     /// Check a submission without queueing it: model / pipeline / modality

@@ -9,7 +9,7 @@ use apollo_config::Config;
 use crate::dto::ReloadReport;
 use crate::ext::ConfigExt;
 use crate::live::Live;
-use crate::registry::{Registry, WorkerEnv};
+use crate::live::{Registry, WorkerEnv};
 use crate::{Engine, EngineError, WebhookSink};
 
 impl Engine {

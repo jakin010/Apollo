@@ -14,9 +14,9 @@ use tokio::sync::broadcast;
 use super::lease::{RunCtl, Takeover};
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
+use crate::limits::PriorityGate;
 use crate::live::Live;
-use crate::priority_gate::PriorityGate;
-use crate::registry::{Registry, WorkerEnv};
+use crate::live::{Registry, WorkerEnv};
 use crate::{Lifecycle, WebhookSink, blocklist, metrics, watch};
 
 /// The orchestration engine. Clone freely — all clones share one core.

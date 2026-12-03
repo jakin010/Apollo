@@ -5,7 +5,8 @@ use std::time::Duration;
 use apollo_domain::TaskState;
 
 use crate::dto::{EngineStatus, ModelStatus, StoredCounts, TaskCounts};
-use crate::{Engine, EngineError, memory};
+use crate::limits::memory;
+use crate::{Engine, EngineError};
 
 /// The longest status and metrics wait for the database: `[database].timeout`
 /// up to this, and this when it is 0 (no limit).

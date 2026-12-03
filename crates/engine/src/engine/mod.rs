@@ -32,6 +32,7 @@ pub(crate) use item::blake3_hex;
 pub(crate) use reservation::Reservation;
 #[cfg(test)]
 pub(crate) use submit::request_task_id;
+pub use webhook::{WebhookError, WebhookSink};
 
 use engine::joined;
 use maintenance::cutoff_before;

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::Engine;
-use crate::priority_gate::GatePermit;
+use crate::limits::GatePermit;
 
 impl Engine {
     /// A gate slot at `priority`, or `None` once `cancel` is set (checked again

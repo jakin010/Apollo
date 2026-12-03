@@ -14,7 +14,7 @@ use super::model_run::ModelRun;
 use super::set_outcome::SetOutcome;
 use crate::Engine;
 use crate::ext::{InputExt, ItemExt};
-use crate::priority_gate::GatePermit;
+use crate::limits::GatePermit;
 
 impl Engine {
     /// Process one item: skip if already terminal, fetch the input once, run every

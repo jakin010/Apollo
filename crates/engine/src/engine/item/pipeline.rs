@@ -10,7 +10,7 @@ use super::model_run::ModelRun;
 use super::set_outcome::SetOutcome;
 use crate::Engine;
 use crate::ext::ItemExt;
-use crate::priority_gate::GatePermit;
+use crate::limits::GatePermit;
 
 impl Engine {
     /// Run an item through a named pipeline: its steps in `order`, each step's

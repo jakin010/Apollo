@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use apollo_config::Config;
 use apollo_media::FetchLimits;
 
-use crate::registry::Registry;
+use crate::live::Registry;
 use crate::{EngineError, Overload, WebhookSink};
 
 /// One config and everything derived from it.
@@ -31,7 +31,7 @@ pub(crate) struct Live {
     pub(crate) fetch_limits: FetchLimits,
     /// Max decoded pixels (`width * height`) per image; `None` disables the cap.
     pub(crate) max_pixels: Option<u64>,
-    /// Soft memory cap in bytes (see [`crate::memory`]); `None` disables it.
+    /// Soft memory cap in bytes (see [`crate::limits::memory`]); `None` disables it.
     pub(crate) max_memory_bytes: Option<u64>,
     /// Max items queued or in flight before submissions are rejected; `0` = off.
     pub(crate) max_pending: usize,
