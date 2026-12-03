@@ -31,6 +31,7 @@ use tokio::process::Command;
 
 use apollo_domain::DecodedImage;
 
+use crate::dto::FrameRequest;
 use crate::error::MediaError;
 use crate::ffmpeg::{self, VideoInfo};
 
@@ -65,15 +66,6 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Set once ffmpeg has rejected `-fps_mode` (ffmpeg < 5.1); `-vsync` is used
 /// from then on.
 static LEGACY_VSYNC: AtomicBool = AtomicBool::new(false);
-
-/// A frame to extract.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FrameRequest {
-    /// Seconds from the start of the video (relative to its start time).
-    pub timestamp: f64,
-    /// The target is a keyframe, so it can be reached decoding keyframes only.
-    pub keyframe: bool,
-}
 
 /// Extract the requested frames as `size`×`size` RGB images, returned in the
 /// order requested. `keyframes` are the video's keyframe times, in the

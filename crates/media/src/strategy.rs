@@ -12,9 +12,10 @@ use std::cmp::Ordering;
 
 use apollo_config::{SamplingKind, SamplingStep};
 
+use crate::dto::FrameRef;
 use crate::error::MediaError;
 use crate::ffmpeg::VideoInfo;
-use crate::sampling::{self, FrameRef};
+use crate::sampling;
 use crate::share::VideoShare;
 
 /// Frames within this many seconds of an already-chosen frame are treated as

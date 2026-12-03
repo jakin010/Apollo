@@ -13,6 +13,7 @@
 
 pub mod confirm;
 pub mod decode;
+mod dto;
 pub mod error;
 pub mod extract;
 pub mod fetch;
@@ -27,10 +28,10 @@ pub mod testing;
 
 pub use confirm::Confirm;
 pub use decode::{decode_image, decode_image_as_stored};
+pub use dto::{FetchLimits, FrameRef, FrameRequest, ShareStats};
 pub use error::MediaError;
-pub use extract::{FrameRequest, extract_frames_scaled, extract_frames_sized};
-pub use fetch::{FetchLimits, LocalMedia, fetch};
+pub use extract::{extract_frames_scaled, extract_frames_sized};
+pub use fetch::{LocalMedia, fetch};
 pub use ffmpeg::{VideoInfo, extract_frame, extract_frames, probe};
-pub use sampling::FrameRef;
-pub use share::{ShareStats, VideoShare, Warmup};
+pub use share::{VideoShare, Warmup};
 pub use strategy::{DEDUPE_TOLERANCE, Planner, plan, refine_plan};

@@ -9,8 +9,8 @@
 
 use apollo_config::StrategyConfig;
 
+use crate::dto::FrameRef;
 use crate::ffmpeg::VideoInfo;
-use crate::sampling::FrameRef;
 use crate::strategy::{DEDUPE_TOLERANCE, max_seek};
 
 /// Frame indices at and above this are confirmation frames: the `j`-th frame
@@ -54,7 +54,7 @@ pub fn is_confirmation_frame(index: u32) -> bool {
 /// each other and the candidate. Each carries its derived index.
 pub fn targets(info: &VideoInfo, candidate: &FrameRef, rule: Confirm) -> Vec<FrameRef> {
     let n = rule.frames.min(MAX_TARGETS / 2);
-    if n == 0 || is_confirmation_frame(candidate.index) {
+    if n == 0 || candidate.is_confirmation() {
         return Vec::new();
     }
     let max_seek = max_seek(info);

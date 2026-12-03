@@ -19,8 +19,9 @@ use apollo_config::{SamplingKind, SamplingStep};
 use apollo_domain::DecodedImage;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
+use crate::dto::{FrameRequest, ShareStats};
 use crate::error::MediaError;
-use crate::extract::{FrameRequest, extract_frames_sized};
+use crate::extract::extract_frames_sized;
 use crate::ffmpeg::{self, VideoInfo};
 
 /// Decoded frames kept for later askers, per video (most recent first out).
@@ -37,19 +38,6 @@ type FrameKey = (i64, u32, u32);
 type FrameSlot = Arc<AsyncMutex<Option<Arc<DecodedImage>>>>;
 /// Scene cuts as `(timestamp, score)`, detected once.
 type SceneCell = Arc<OnceCell<Vec<(f64, f32)>>>;
-
-/// How much work sharing saved, for logging and measurement.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShareStats {
-    /// ffmpeg probe passes run (keyframes, scene detection).
-    pub probes_run: u64,
-    /// Probe results served without running one.
-    pub probes_shared: u64,
-    /// Frames decoded.
-    pub frames_decoded: u64,
-    /// Frames served without decoding them again.
-    pub frames_shared: u64,
-}
 
 /// A probe started early by [`VideoShare::warm`]; dropping it cancels the probe
 /// if it is still running.

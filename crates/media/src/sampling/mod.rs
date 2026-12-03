@@ -22,16 +22,6 @@ use crate::share::VideoShare;
 /// instead of building the list. 46 hours at 60 fps fit.
 pub const MAX_STEP_TIMESTAMPS: usize = 10_000_000;
 
-/// A frame to classify: its ordinal `index` (assigned after cross-step dedupe in
-/// [`crate::strategy::plan`]), `timestamp` in seconds, and whether it is a
-/// keyframe (chosen by the `iframes` step), which makes it cheap to extract.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FrameRef {
-    pub index: u32,
-    pub timestamp: f64,
-    pub keyframe: bool,
-}
-
 /// The (unindexed) frames a single configured sampling step selects, as
 /// `(timestamp, priority)`: scene cuts carry their scene score (used to keep the
 /// strongest when a frame budget cannot fit them all); other methods none.
