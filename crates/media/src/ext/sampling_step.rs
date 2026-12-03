@@ -1,7 +1,6 @@
 use apollo_config::{SamplingKind, SamplingStep};
 
 use crate::error::MediaError;
-use crate::ffmpeg::VideoInfo;
 use crate::sampling::{every_nth, fps, iframes, scene, uniform};
 use crate::share::VideoShare;
 
@@ -41,7 +40,13 @@ impl SamplingStepExt for SamplingStep {
             }
             // ffmpeg reports these as absolute presentation times; sampling works
             // relative to the stream start (like `duration` and the other methods).
-            SamplingKind::Iframes => Ok(plain(relative(info, iframes::timestamps(share).await?))),
+            SamplingKind::Iframes => {
+                let times = iframes::timestamps(share).await?;
+                Ok(times
+                    .into_iter()
+                    .map(|t| (info.relative(t).max(0.0), None))
+                    .collect())
+            }
             SamplingKind::Scene => {
                 let cuts = scene::cuts(
                     share,
@@ -63,13 +68,6 @@ impl SamplingStepExt for SamplingStep {
     fn seed(&self, scan_seed: u64) -> u64 {
         scan_seed ^ u64::from(self.step).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
-}
-
-fn relative(info: &VideoInfo, times: Vec<f64>) -> Vec<f64> {
-    times
-        .into_iter()
-        .map(|t| info.relative(t).max(0.0))
-        .collect()
 }
 
 fn req<T>(value: Option<T>, name: &str) -> Result<T, MediaError> {

@@ -1,6 +1,6 @@
 //! Fixed frames-per-second sampling.
 
-use super::check_step_size;
+use super::step_size::check_step_size;
 use crate::error::MediaError;
 use crate::ffmpeg::VideoInfo;
 

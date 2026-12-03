@@ -1,6 +1,6 @@
 //! Every Nth decoded frame, converted to timestamps via the video frame rate.
 
-use super::check_step_size;
+use super::step_size::check_step_size;
 use crate::error::MediaError;
 use crate::ffmpeg::VideoInfo;
 
