@@ -364,36 +364,9 @@ fn frame_key(timestamp: f64, (width, height): (u32, u32)) -> FrameKey {
 }
 
 #[cfg(test)]
-mod tests_support {
-    use super::*;
-
-    pub(super) fn have_ffmpeg() -> bool {
-        std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    /// 6 s of 64x48 test pattern at 10 fps.
-    pub(super) async fn sample(dir: &Path) -> Arc<VideoShare> {
-        let path = dir.join("clip.mp4");
-        let ok = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=64x48:rate=10")
-            .args(["-t", "6", "-g", "20", "-pix_fmt", "yuv420p"])
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(ok, "could not create the sample video");
-        let info = ffmpeg::probe(&path).await.unwrap();
-        Arc::new(VideoShare::new(path, info))
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::tests_support::*;
     use super::*;
+    use crate::testing::{have_ffmpeg, sample_share};
 
     fn at(times: &[f64]) -> Vec<FrameRequest> {
         times
@@ -411,7 +384,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         // Two scans asking at once, overlapping on 2.0 and 3.0.
         let (first, second) = (at(&[1.0, 2.0, 3.0]), at(&[2.0, 3.0, 4.0]));
         let (a, b) = tokio::join!(share.frames(&first, 32), share.frames(&second, 32));
@@ -438,7 +411,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         let wide = share.frames_sized(&at(&[1.0]), 64, 28).await.unwrap();
         let w = &wide[0];
         assert_eq!((w.width, w.height, w.data.len()), (64, 28, 64 * 28 * 3));
@@ -469,7 +442,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         let x = leave_empty_slot(&share, 1.0, 32);
         let y = leave_empty_slot(&share, 2.0, 32);
         // Hold both slots so each scan queues on the first one it locks, then
@@ -505,7 +478,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         leave_empty_slot(&share, 1.0, 32);
         let frames = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -526,7 +499,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         let frames = share.frames(&at(&[2.0, 2.0]), 32).await.unwrap();
         assert!(Arc::ptr_eq(&frames[0], &frames[1]));
         let stats = share.stats();
@@ -539,7 +512,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         let (a, b) = tokio::join!(share.scene_cuts(0.3), share.scene_cuts(0.3));
         assert_eq!(a.unwrap(), b.unwrap());
         let (k1, k2) = tokio::join!(share.keyframes(), share.keyframes());
@@ -554,9 +527,9 @@ mod tests {
 
 #[cfg(test)]
 mod planner_tests {
-    use super::tests_support::*;
     use super::*;
     use crate::strategy::Planner;
+    use crate::testing::{have_ffmpeg, sample_share};
     use apollo_config::SamplingStep;
 
     fn step(
@@ -589,7 +562,7 @@ mod planner_tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         let mut planner = Planner::new(share.info(), &steps(), None, 0);
 
         let first = planner.next_step(&share).await.unwrap().unwrap();
@@ -612,7 +585,7 @@ mod planner_tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let share = sample(dir.path()).await;
+        let share = sample_share(dir.path()).await;
         let mut planner = Planner::new(share.info(), &steps(), None, 0);
         let mut lazy = planner.next_step(&share).await.unwrap().unwrap();
         let warm = share.warm(planner.upcoming().unwrap());

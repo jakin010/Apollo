@@ -572,13 +572,7 @@ noise line\n\
 #[cfg(test)]
 mod ffmpeg_tests {
     use super::*;
-
-    fn have_ffmpeg() -> bool {
-        std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
+    use crate::testing::have_ffmpeg;
 
     /// 2 s of 64x48 test pattern at 24 fps in a fixed I B B B P pattern (no
     /// B-frame references), with frame 26 — a non-reference B-frame — replaced
