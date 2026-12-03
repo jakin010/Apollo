@@ -12,3 +12,12 @@ pub struct Caller {
     /// the `Blocklist` service).
     pub blocklist_writer: bool,
 }
+
+impl Caller {
+    /// Whether this caller may read / cancel / delete `task`: admins, and the
+    /// subject that submitted it. Tasks submitted while authentication was
+    /// disabled have no owner and are admin-only.
+    pub(crate) fn may_access(&self, task: &apollo_domain::Task) -> bool {
+        self.admin || task.owner.as_deref() == Some(self.subject.as_str())
+    }
+}

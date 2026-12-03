@@ -1,35 +1,80 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+use pasetors::Public;
+use pasetors::claims::ClaimsValidationRules;
 use pasetors::keys::AsymmetricPublicKey;
+use pasetors::token::UntrustedToken;
 use pasetors::version4::V4;
+use tonic::Status;
 
+use super::caller::Caller;
 use super::interceptor::AuthError;
 use super::revocations::{RevocationSource, Revocations};
+use super::settings::AuthSettings;
 
 pub(super) struct Verifier {
-    pub(super) key: AsymmetricPublicKey<V4>,
-    pub(super) admins: HashSet<String>,
-    pub(super) blocklist_writers: HashSet<String>,
+    key: AsymmetricPublicKey<V4>,
+    admins: HashSet<String>,
+    blocklist_writers: HashSet<String>,
     /// In force: the file's and the database's.
-    pub(super) revocations: RwLock<Revocations>,
-    pub(super) file: Option<PathBuf>,
+    revocations: RwLock<Revocations>,
+    file: Option<PathBuf>,
     /// Modification time of the revocation file when last loaded.
-    pub(super) loaded_mtime: Mutex<Option<SystemTime>>,
-    pub(super) from_file: Mutex<Revocations>,
-    pub(super) from_db: Mutex<Revocations>,
-    pub(super) shared: Option<Arc<dyn RevocationSource>>,
+    loaded_mtime: Mutex<Option<SystemTime>>,
+    from_file: Mutex<Revocations>,
+    from_db: Mutex<Revocations>,
+    shared: Option<Arc<dyn RevocationSource>>,
     /// The last database read failed.
-    pub(super) db_failing: AtomicBool,
+    db_failing: AtomicBool,
 }
 
 impl Verifier {
+    /// Loads the revocation file, and fails when it exists but can't be read.
+    pub(super) fn new(settings: AuthSettings) -> Result<Self, AuthError> {
+        let key = AsymmetricPublicKey::<V4>::try_from(settings.public_key.as_str())
+            .map_err(|e| AuthError::Key(e.to_string()))?;
+        let verifier = Self {
+            key,
+            admins: settings.admin_subjects.into_iter().collect(),
+            blocklist_writers: settings.blocklist_subjects.into_iter().collect(),
+            revocations: RwLock::new(Revocations::default()),
+            file: settings.revocation_file,
+            loaded_mtime: Mutex::new(None),
+            from_file: Mutex::new(Revocations::default()),
+            from_db: Mutex::new(Revocations::default()),
+            shared: settings.shared_revocations,
+            db_failing: AtomicBool::new(false),
+        };
+        verifier.load()?;
+        Ok(verifier)
+    }
+
+    pub(super) fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    pub(super) fn has_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// The first read of the shared revocations, whose failure is returned.
+    pub(super) async fn load_shared(&self) -> Result<(), String> {
+        let Some(source) = &self.shared else {
+            return Ok(());
+        };
+        let list = source.revocations().await?;
+        *self.from_db.lock().expect("from_db lock poisoned") = Revocations::from_list(list);
+        self.apply();
+        Ok(())
+    }
+
     /// Put the file's and the database's revocations in force. Returns
     /// whether that changed what is.
-    pub(super) fn apply(&self) -> bool {
+    fn apply(&self) -> bool {
         let file = self
             .from_file
             .lock()
@@ -83,7 +128,7 @@ impl Verifier {
     /// The first read of the revocation file. A missing file means nothing is
     /// revoked; any other read error is returned, so a server never starts
     /// with an empty list it could not read.
-    pub(super) fn load(&self) -> Result<(), AuthError> {
+    fn load(&self) -> Result<(), AuthError> {
         let Some(path) = &self.file else {
             return Ok(());
         };
@@ -140,5 +185,43 @@ impl Verifier {
         drop(loaded);
         *self.from_file.lock().expect("from_file lock poisoned") = next;
         Ok(self.apply())
+    }
+
+    /// Verify `raw` (an `authorization` value) and identify the caller.
+    pub(super) fn authenticate(&self, raw: &str) -> Result<Caller, Status> {
+        let token = raw.strip_prefix("Bearer ").unwrap_or(raw).trim();
+        let untrusted = UntrustedToken::<Public, V4>::try_from(token)
+            .map_err(|_| Status::unauthenticated("malformed token"))?;
+
+        // Validate iat/nbf/exp; `allow_non_expiring` accepts long-lived API keys
+        // (tokens that *do* carry an exp are still checked against it).
+        let mut rules = ClaimsValidationRules::new();
+        rules.allow_non_expiring();
+        let trusted = pasetors::public::verify(&self.key, &untrusted, &rules, None, None)
+            .map_err(|_| Status::unauthenticated("token verification failed"))?;
+
+        let claims = trusted
+            .payload_claims()
+            .ok_or_else(|| Status::unauthenticated("token has no claims"))?;
+        let subject = claims
+            .get_claim("sub")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Status::unauthenticated("token has no subject"))?;
+        let token_id = claims.get_claim("jti").and_then(|v| v.as_str());
+
+        if self
+            .revocations
+            .read()
+            .expect("revocations lock poisoned")
+            .revokes(subject, token_id)
+        {
+            return Err(Status::unauthenticated("token has been revoked"));
+        }
+        Ok(Caller {
+            subject: subject.to_string(),
+            admin: self.admins.contains(subject),
+            blocklist_writer: self.blocklist_writers.contains(subject),
+        })
     }
 }

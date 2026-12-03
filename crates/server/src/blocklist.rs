@@ -25,8 +25,7 @@ use apollo_proto::{
 
 use crate::auth::AuthInterceptor;
 use crate::convert;
-use crate::ext::{EngineErrorExt, RequestExt};
-use crate::inference::visible_task;
+use crate::ext::{EngineErrorExt, EngineExt, RequestExt};
 
 /// The `Blocklist` service implementation, wrapping the engine.
 #[derive(Clone)]
@@ -113,7 +112,10 @@ impl Blocklist for BlocklistService {
             .map_err(Status::invalid_argument)?;
         // Before anything is said about the task: one the caller may not
         // read is missing.
-        let task = visible_task(&self.engine, &write.task_id, caller.as_ref()).await?;
+        let task = self
+            .engine
+            .visible_task(&write.task_id, caller.as_ref())
+            .await?;
         let written = self
             .engine
             .blocklist_add_task(

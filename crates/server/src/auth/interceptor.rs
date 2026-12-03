@@ -1,18 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use pasetors::Public;
-use pasetors::claims::ClaimsValidationRules;
-use pasetors::keys::AsymmetricPublicKey;
-use pasetors::token::UntrustedToken;
-use pasetors::version4::V4;
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
 
-use super::caller::Caller;
-use super::revocations::Revocations;
 use super::settings::AuthSettings;
 use super::verifier::Verifier;
 
@@ -36,7 +28,7 @@ pub struct AuthInterceptor {
 }
 
 impl AuthInterceptor {
-    /// No authentication: every request is allowed and carries no [`Caller`].
+    /// No authentication: every request is allowed and carries no [`Caller`](super::Caller).
     pub fn disabled() -> Self {
         Self { verifier: None }
     }
@@ -47,23 +39,8 @@ impl AuthInterceptor {
     /// serving, and [`watch_revocations`](Self::watch_revocations) to pick up
     /// later changes.
     pub fn new(settings: AuthSettings) -> Result<Self, AuthError> {
-        let key = AsymmetricPublicKey::<V4>::try_from(settings.public_key.as_str())
-            .map_err(|e| AuthError::Key(e.to_string()))?;
-        let verifier = Arc::new(Verifier {
-            key,
-            admins: settings.admin_subjects.into_iter().collect(),
-            blocklist_writers: settings.blocklist_subjects.into_iter().collect(),
-            revocations: RwLock::new(Revocations::default()),
-            file: settings.revocation_file,
-            loaded_mtime: Mutex::new(None),
-            from_file: Mutex::new(Revocations::default()),
-            from_db: Mutex::new(Revocations::default()),
-            shared: settings.shared_revocations,
-            db_failing: AtomicBool::new(false),
-        });
-        verifier.load()?;
         Ok(Self {
-            verifier: Some(verifier),
+            verifier: Some(Arc::new(Verifier::new(settings)?)),
         })
     }
 
@@ -74,27 +51,21 @@ impl AuthInterceptor {
 
     /// The revocation file in use, if any.
     pub fn revocation_file(&self) -> Option<&Path> {
-        self.verifier.as_ref()?.file.as_deref()
+        self.verifier.as_ref()?.file()
     }
 
     /// Whether revocations are also read from a shared database.
     pub fn has_shared_revocations(&self) -> bool {
-        self.verifier.as_ref().is_some_and(|v| v.shared.is_some())
+        self.verifier.as_ref().is_some_and(|v| v.has_shared())
     }
 
     /// The first read of the shared revocations, whose failure is returned
     /// (a server shouldn't start without them).
     pub async fn load_shared_revocations(&self) -> Result<(), String> {
-        let Some(verifier) = &self.verifier else {
-            return Ok(());
-        };
-        let Some(source) = &verifier.shared else {
-            return Ok(());
-        };
-        let list = source.revocations().await?;
-        *verifier.from_db.lock().expect("from_db lock poisoned") = Revocations::from_list(list);
-        verifier.apply();
-        Ok(())
+        match &self.verifier {
+            Some(verifier) => verifier.load_shared().await,
+            None => Ok(()),
+        }
     }
 
     /// Re-read the revocation file, and the shared revocations within
@@ -118,7 +89,7 @@ impl AuthInterceptor {
         let Some(verifier) = &self.verifier else {
             return;
         };
-        if verifier.file.is_none() && verifier.shared.is_none() {
+        if verifier.file().is_none() && !verifier.has_shared() {
             return;
         }
         let auth = self.clone();
@@ -131,44 +102,6 @@ impl AuthInterceptor {
                 auth.poll_once(every).await;
             }
         });
-    }
-
-    /// Verify `raw` (an `authorization` value) and identify the caller.
-    fn authenticate(verifier: &Verifier, raw: &str) -> Result<Caller, Status> {
-        let token = raw.strip_prefix("Bearer ").unwrap_or(raw).trim();
-        let untrusted = UntrustedToken::<Public, V4>::try_from(token)
-            .map_err(|_| Status::unauthenticated("malformed token"))?;
-
-        // Validate iat/nbf/exp; `allow_non_expiring` accepts long-lived API keys
-        // (tokens that *do* carry an exp are still checked against it).
-        let mut rules = ClaimsValidationRules::new();
-        rules.allow_non_expiring();
-        let trusted = pasetors::public::verify(&verifier.key, &untrusted, &rules, None, None)
-            .map_err(|_| Status::unauthenticated("token verification failed"))?;
-
-        let claims = trusted
-            .payload_claims()
-            .ok_or_else(|| Status::unauthenticated("token has no claims"))?;
-        let subject = claims
-            .get_claim("sub")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Status::unauthenticated("token has no subject"))?;
-        let token_id = claims.get_claim("jti").and_then(|v| v.as_str());
-
-        if verifier
-            .revocations
-            .read()
-            .expect("revocations lock poisoned")
-            .revokes(subject, token_id)
-        {
-            return Err(Status::unauthenticated("token has been revoked"));
-        }
-        Ok(Caller {
-            subject: subject.to_string(),
-            admin: verifier.admins.contains(subject),
-            blocklist_writer: verifier.blocklist_writers.contains(subject),
-        })
     }
 }
 
@@ -184,7 +117,7 @@ impl Interceptor for AuthInterceptor {
             .ok_or_else(|| Status::unauthenticated("missing authorization metadata"))?
             .to_str()
             .map_err(|_| Status::unauthenticated("authorization is not valid ASCII"))?;
-        let caller = Self::authenticate(verifier, raw)?;
+        let caller = verifier.authenticate(raw)?;
         request.extensions_mut().insert(caller);
         Ok(request)
     }

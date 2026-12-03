@@ -29,9 +29,9 @@ use apollo_proto::{
 };
 
 use super::staged_upload::StagedUpload;
-use crate::auth::{AuthInterceptor, Caller};
+use crate::auth::AuthInterceptor;
 use crate::convert::{self, Source, View, task_to_proto};
-use crate::ext::{EngineErrorExt, RequestExt, StatusExt};
+use crate::ext::{EngineErrorExt, EngineExt, RequestExt, StatusExt};
 
 /// The `Inference` service implementation, wrapping the engine.
 #[derive(Clone)]
@@ -107,13 +107,6 @@ fn check_content(
 impl InferenceService {
     pub fn new(engine: Engine) -> Self {
         Self { engine }
-    }
-
-    /// [`visible_task`] on this service's engine.
-    async fn visible_task(
-        &self, id: &str, caller: Option<&Caller>,
-    ) -> Result<apollo_domain::Task, Status> {
-        visible_task(&self.engine, id, caller).await
     }
 
     /// The task an earlier submission with this `request_id` created, if any.
@@ -486,7 +479,10 @@ impl Inference for InferenceService {
         let req = request.into_inner();
         let view = convert::view_from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "GetTask");
-        let task = self.visible_task(&req.task_id, caller.as_ref()).await?;
+        let task = self
+            .engine
+            .visible_task(&req.task_id, caller.as_ref())
+            .await?;
         Ok(Response::new(task_to_proto(task, view)))
     }
 
@@ -500,7 +496,9 @@ impl Inference for InferenceService {
         let view = convert::view_from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "WatchTask");
         // Authorize first; the watch itself re-reads the task.
-        self.visible_task(&req.task_id, caller.as_ref()).await?;
+        self.engine
+            .visible_task(&req.task_id, caller.as_ref())
+            .await?;
         let watch = self.engine.watch(&req.task_id);
         let stream = futures::stream::unfold(Some(watch), move |watch| async move {
             let mut watch = watch?;
@@ -550,12 +548,12 @@ impl Inference for InferenceService {
         let id = request.into_inner().task_id;
         tracing::info!(task = %id, "CancelTask");
         // Authorize before acting: a caller may only cancel tasks it can see.
-        self.visible_task(&id, caller.as_ref()).await?;
+        self.engine.visible_task(&id, caller.as_ref()).await?;
         self.engine
             .cancel(&id)
             .await
             .map_err(EngineError::into_status)?;
-        let task = self.visible_task(&id, caller.as_ref()).await?;
+        let task = self.engine.visible_task(&id, caller.as_ref()).await?;
         Ok(Response::new(task_to_proto(task, View::Summary)))
     }
 
@@ -566,7 +564,7 @@ impl Inference for InferenceService {
         let id = request.into_inner().task_id;
         tracing::info!(task = %id, "DeleteTask");
         // Authorize before acting: a caller may only delete tasks it can see.
-        self.visible_task(&id, caller.as_ref()).await?;
+        self.engine.visible_task(&id, caller.as_ref()).await?;
         let tombstone = self
             .engine
             .delete_task(&id)
@@ -584,32 +582,6 @@ impl Inference for InferenceService {
             .await
             .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::catalog_to_proto(catalog)))
-    }
-}
-
-/// Load task `id` from `engine` if `caller` may see it. A task that exists
-/// but belongs to someone else yields the same `NOT_FOUND` as a missing one.
-pub(crate) async fn visible_task(
-    engine: &Engine, id: &str, caller: Option<&Caller>,
-) -> Result<apollo_domain::Task, Status> {
-    match engine
-        .get_task(id)
-        .await
-        .map_err(EngineError::into_status)?
-    {
-        Some(task) if may_access(caller, &task) => Ok(task),
-        _ => Err(Status::not_found(format!("task '{id}' not found"))),
-    }
-}
-
-/// Whether `caller` may read / cancel / delete `task`: always without authentication;
-/// otherwise admins, and the subject that submitted it. Tasks submitted while
-/// authentication was disabled have no owner and are admin-only.
-pub(crate) fn may_access(caller: Option<&Caller>, task: &apollo_domain::Task) -> bool {
-    match caller {
-        None => true,
-        Some(c) if c.admin => true,
-        Some(c) => task.owner.as_deref() == Some(c.subject.as_str()),
     }
 }
 

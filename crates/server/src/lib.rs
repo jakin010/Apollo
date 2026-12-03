@@ -10,7 +10,8 @@
 //!   `[auth].blocklist_subjects` only.
 //! - `convert` — proto <-> `apollo-domain` conversions (the engine is wire-free,
 //!   so all protobuf knowledge lives here).
-//! - `ext` — engine errors and size limits as gRPC statuses, and who calls.
+//! - `ext` — engine errors and size limits as gRPC statuses, who calls, and
+//!   which tasks they may see.
 //! - `webhook` — [`GrpcWebhookSink`], the concrete outbound `TaskEvent` client
 //!   injected into the engine.
 //! - `auth` — PASETO v4 (asymmetric) token verification with per-token
