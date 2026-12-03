@@ -16,7 +16,7 @@ use apollo_domain::{
     Url,
 };
 use apollo_media::{
-    Confirm, FrameRef, FrameRequest, LocalMedia, MediaError, VideoInfo, VideoShare,
+    Confirm, DecodedImageExt, FrameRef, FrameRequest, LocalMedia, MediaError, VideoInfo, VideoShare,
 };
 
 use apollo_storage::Delivery;
@@ -1676,10 +1676,9 @@ impl Engine {
         let bytes = media.read_bytes()?;
         let hash = Some(known.unwrap_or_else(|| blake3_hex(&bytes)));
         let max_pixels = self.live().max_pixels;
-        let img =
-            tokio::task::spawn_blocking(move || apollo_media::decode_image(&bytes, max_pixels))
-                .await
-                .map_err(|e| EngineError::Join(e.to_string()))??;
+        let img = tokio::task::spawn_blocking(move || DecodedImage::decode(&bytes, max_pixels))
+            .await
+            .map_err(|e| EngineError::Join(e.to_string()))??;
         Ok((Fetched::Image(StillImage::new(img)), hash))
     }
 

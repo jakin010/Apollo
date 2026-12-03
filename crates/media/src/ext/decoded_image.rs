@@ -8,25 +8,54 @@ use apollo_domain::DecodedImage;
 
 use crate::error::MediaError;
 
-/// Decode encoded image bytes into a packed RGB8 [`DecodedImage`], rotated
-/// or flipped as its EXIF orientation says (the way viewers show it), so a
-/// phone photo stored sideways is classified and hashed upright.
-///
-/// `max_pixels` bounds the decoded resolution (`width * height`). A tiny, highly
-/// compressible image can otherwise declare enormous dimensions and decode to
-/// gigabytes of pixels; the dimensions are read from the header first and the
-/// image is rejected before the pixel buffer is ever allocated. `None` disables
-/// the cap.
-pub fn decode_image(bytes: &[u8], max_pixels: Option<u64>) -> Result<DecodedImage, MediaError> {
-    decode(bytes, max_pixels, true)
+/// Decoding and resizing images.
+pub trait DecodedImageExt: Sized {
+    /// Decode encoded image bytes into a packed RGB8 [`DecodedImage`], rotated
+    /// or flipped as its EXIF orientation says (the way viewers show it), so a
+    /// phone photo stored sideways is classified and hashed upright.
+    ///
+    /// `max_pixels` bounds the decoded resolution (`width * height`). A tiny, highly
+    /// compressible image can otherwise declare enormous dimensions and decode to
+    /// gigabytes of pixels; the dimensions are read from the header first and the
+    /// image is rejected before the pixel buffer is ever allocated. `None` disables
+    /// the cap.
+    fn decode(bytes: &[u8], max_pixels: Option<u64>) -> Result<Self, MediaError>;
+
+    /// [`Self::decode`] without applying the EXIF orientation: the pixels as
+    /// stored, as most image tools (Meta's PDQ hasher among them) read them.
+    fn decode_as_stored(bytes: &[u8], max_pixels: Option<u64>) -> Result<Self, MediaError>;
+
+    /// The image resized to `width`×`height`.
+    fn resized(&self, width: u32, height: u32) -> Result<Self, MediaError>;
 }
 
-/// [`decode_image`] without applying the EXIF orientation: the pixels as
-/// stored, as most image tools (Meta's PDQ hasher among them) read them.
-pub fn decode_image_as_stored(
-    bytes: &[u8], max_pixels: Option<u64>,
-) -> Result<DecodedImage, MediaError> {
-    decode(bytes, max_pixels, false)
+impl DecodedImageExt for DecodedImage {
+    fn decode(bytes: &[u8], max_pixels: Option<u64>) -> Result<Self, MediaError> {
+        decode(bytes, max_pixels, true)
+    }
+
+    fn decode_as_stored(bytes: &[u8], max_pixels: Option<u64>) -> Result<Self, MediaError> {
+        decode(bytes, max_pixels, false)
+    }
+
+    fn resized(&self, width: u32, height: u32) -> Result<Self, MediaError> {
+        if self.width == width && self.height == height {
+            return Ok(self.clone());
+        }
+        let view = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(
+            self.width,
+            self.height,
+            self.data.as_slice(),
+        )
+        .ok_or_else(|| MediaError::Decode("frame buffer does not match its dimensions".into()))?;
+        let resized =
+            image::imageops::resize(&view, width, height, image::imageops::FilterType::Triangle);
+        Ok(DecodedImage {
+            width,
+            height,
+            data: resized.into_raw(),
+        })
+    }
 }
 
 fn decode(
@@ -110,13 +139,13 @@ mod tests {
 
     #[test]
     fn exif_orientation_is_applied() {
-        let plain = decode_image(&jpeg_with_orientation(1), None).unwrap();
+        let plain = DecodedImage::decode(&jpeg_with_orientation(1), None).unwrap();
         assert_eq!((plain.width, plain.height), (4, 2));
         // 6 = rotate 90° clockwise: 4×2 becomes 2×4, and the left (black)
         // half ends up on top.
-        let rotated = decode_image(&jpeg_with_orientation(6), None).unwrap();
+        let rotated = DecodedImage::decode(&jpeg_with_orientation(6), None).unwrap();
         assert_eq!((rotated.width, rotated.height), (2, 4));
-        let stored = decode_image_as_stored(&jpeg_with_orientation(6), None).unwrap();
+        let stored = DecodedImage::decode_as_stored(&jpeg_with_orientation(6), None).unwrap();
         assert_eq!((stored.width, stored.height), (4, 2));
         assert!(rotated.data[0] < 64, "top-left is black");
         let bottom_left = ((3 * 2) * 3) as usize;
@@ -125,7 +154,21 @@ mod tests {
 
     #[test]
     fn the_pixel_cap_is_checked_before_decoding() {
-        let err = decode_image(&jpeg_with_orientation(1), Some(7)).unwrap_err();
+        let err = DecodedImage::decode(&jpeg_with_orientation(1), Some(7)).unwrap_err();
         assert!(err.to_string().contains("exceeds the 7-pixel"), "{err}");
+    }
+
+    #[test]
+    fn resize_is_a_no_op_at_the_target_size() {
+        let img = DecodedImage {
+            width: 2,
+            height: 2,
+            data: vec![7; 12],
+        };
+        assert_eq!(img.resized(2, 2).unwrap(), img);
+        let big = img.resized(4, 4).unwrap();
+        assert_eq!((big.width, big.height, big.data.len()), (4, 4, 48));
+        let wide = img.resized(6, 2).unwrap();
+        assert_eq!((wide.width, wide.height, wide.data.len()), (6, 2, 36));
     }
 }

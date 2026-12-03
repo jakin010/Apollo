@@ -34,9 +34,9 @@ use apollo_domain::DecodedImage;
 use super::VideoInfo;
 use super::scene::parse_showinfo_pts;
 use super::tool::{INPUT_GUARD, SHORT_TIMEOUT, Tool};
-use crate::decode::decode_image;
 use crate::dto::FrameRequest;
 use crate::error::MediaError;
+use crate::ext::DecodedImageExt;
 
 /// Targets closer than this (seconds) are decoded in one sequential pass rather
 /// than separate seeks. Decoding the gap costs about as much as a new process
@@ -304,7 +304,7 @@ async fn fallback(
     // The frame is resized right away, so no extra pixel cap is applied here
     // beyond the resolution check done when the video was probed.
     let img = extract_frame(path, timestamp, None).await?;
-    tokio::task::spawn_blocking(move || resize(&img, width, height))
+    tokio::task::spawn_blocking(move || img.resized(width, height))
         .await
         .map_err(|e| MediaError::Decode(format!("resize task failed: {e}")))?
 }
@@ -315,13 +315,13 @@ pub async fn extract_frame(
 ) -> Result<DecodedImage, MediaError> {
     // Primary: fast input-seek to the requested time (accurate on modern ffmpeg).
     if let Some(bytes) = grab_frame(path, &["-ss".into(), format!("{timestamp}")]).await? {
-        return decode_image(&bytes, max_pixels);
+        return DecodedImage::decode(&bytes, max_pixels);
     }
     // The seek landed past the last decodable frame (imprecise duration / VFR);
     // fall back to the file's final frame so a near-end sample still yields an
     // image instead of failing the whole scan.
     if let Some(bytes) = grab_frame(path, &["-sseof".into(), "-1".into()]).await? {
-        return decode_image(&bytes, max_pixels);
+        return DecodedImage::decode(&bytes, max_pixels);
     }
     Err(MediaError::Ffmpeg(format!(
         "ffmpeg produced no frame at t={timestamp} (no final frame either)"
@@ -353,26 +353,6 @@ pub async fn extract_frames(
         frames.push(extract_frame(path, t, max_pixels).await?);
     }
     Ok(frames)
-}
-
-/// Resize an RGB image to `width`×`height`.
-fn resize(img: &DecodedImage, width: u32, height: u32) -> Result<DecodedImage, MediaError> {
-    if img.width == width && img.height == height {
-        return Ok(img.clone());
-    }
-    let view = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(
-        img.width,
-        img.height,
-        img.data.as_slice(),
-    )
-    .ok_or_else(|| MediaError::Decode("frame buffer does not match its dimensions".into()))?;
-    let resized =
-        image::imageops::resize(&view, width, height, image::imageops::FilterType::Triangle);
-    Ok(DecodedImage {
-        width,
-        height,
-        data: resized.into_raw(),
-    })
 }
 
 #[cfg(test)]
@@ -456,20 +436,6 @@ mod tests {
             e,
             "gte(t\\,1.499000)*not(gte(prev_t\\,1.499000))+gte(t\\,1.999000)*not(gte(prev_t\\,1.999000))"
         );
-    }
-
-    #[test]
-    fn resize_is_a_no_op_at_the_target_size() {
-        let img = DecodedImage {
-            width: 2,
-            height: 2,
-            data: vec![7; 12],
-        };
-        assert_eq!(resize(&img, 2, 2).unwrap(), img);
-        let big = resize(&img, 4, 4).unwrap();
-        assert_eq!((big.width, big.height, big.data.len()), (4, 4, 48));
-        let wide = resize(&img, 6, 2).unwrap();
-        assert_eq!((wide.width, wide.height, wide.data.len()), (6, 2, 36));
     }
 }
 

@@ -13,6 +13,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
+use apollo_domain::DecodedImage;
+use apollo_media::DecodedImageExt;
 use clap::Args;
 
 #[derive(Args)]
@@ -52,9 +54,9 @@ pub(super) fn run(args: &HashArgs) -> anyhow::Result<()> {
     for file in files {
         let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let decoded = if args.as_stored {
-            apollo_media::decode_image_as_stored(&bytes, None)
+            DecodedImage::decode_as_stored(&bytes, None)
         } else {
-            apollo_media::decode_image(&bytes, None)
+            DecodedImage::decode(&bytes, None)
         };
         let image = match decoded {
             Ok(img) => img,

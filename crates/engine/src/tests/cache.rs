@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use apollo_domain::{Input, TaskState};
+use apollo_domain::{DecodedImage, Input, TaskState};
+use apollo_media::DecodedImageExt;
 
 use crate::scheduler::blake3_hex;
 use crate::testing::{config_in, pdq_config, ppm};
@@ -34,8 +35,7 @@ async fn emitted_hashes_come_back_fresh_and_from_the_cache() {
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
     let image = ppm(64, 64, 7);
-    let (hash, quality) =
-        apollo_inference::pdq_hash(&apollo_media::decode_image(&image, None).unwrap());
+    let (hash, quality) = apollo_inference::pdq_hash(&DecodedImage::decode(&image, None).unwrap());
     let want = [apollo_domain::PerceptualHash {
         hash: hash.to_string(),
         quality,

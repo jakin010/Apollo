@@ -14,8 +14,8 @@ use apollo_config::{SamplingKind, SamplingStep};
 
 use crate::dto::FrameRef;
 use crate::error::MediaError;
+use crate::ext::SamplingStepExt;
 use crate::ffmpeg::VideoInfo;
-use crate::sampling;
 use crate::share::VideoShare;
 
 /// Frames within this many seconds of an already-chosen frame are treated as
@@ -105,7 +105,8 @@ impl Planner {
         }
         let step = &self.steps[self.next];
         self.next += 1;
-        let mut samples: Vec<(f64, Option<f32>)> = sampling::step_samples(share, step, self.seed)
+        let mut samples: Vec<(f64, Option<f32>)> = step
+            .samples(share, self.seed)
             .await?
             .into_iter()
             .filter(|(t, _)| t.is_finite())
