@@ -2,8 +2,7 @@
 //!
 //! - [`fetch`]    — resolve a [`apollo_domain::Url`] (`main`, then `fallback`) to a local file: local paths and `file://` in place, `http(s)://` downloaded to a temp file.
 //! - [`decode`]   — decode image bytes to [`apollo_domain::DecodedImage`] (RGB8).
-//! - [`ffmpeg`]   — thin ffprobe/ffmpeg wrapper: probe metadata, extract a frame at a timestamp, list keyframes / scene changes. Requires `ffmpeg` and `ffprobe` on `PATH`.
-//! - [`extract`]  — batched extraction: many sampled frames per ffmpeg process, scaled to the model's input size.
+//! - [`ffmpeg`]   — thin ffprobe/ffmpeg wrapper: probe metadata, list keyframes / scene changes, extract a frame at a timestamp, or many sampled frames per process, scaled to the model's input size. Requires `ffmpeg` and `ffprobe` on `PATH`.
 //! - [`sampling`] — the five sampling methods (the plug-point for new ones); each is deterministic w.r.t. the input, which makes frame-level resume exact.
 //! - [`strategy`] — the ordered, de-duplicated multi-step frame plan.
 //!
@@ -15,7 +14,6 @@ pub mod confirm;
 pub mod decode;
 mod dto;
 pub mod error;
-pub mod extract;
 pub mod fetch;
 pub mod ffmpeg;
 pub mod sampling;
@@ -30,8 +28,9 @@ pub use confirm::Confirm;
 pub use decode::{decode_image, decode_image_as_stored};
 pub use dto::{FetchLimits, FrameRef, FrameRequest, ShareStats};
 pub use error::MediaError;
-pub use extract::{extract_frames_scaled, extract_frames_sized};
 pub use fetch::{LocalMedia, fetch};
-pub use ffmpeg::{VideoInfo, extract_frame, extract_frames, probe};
+pub use ffmpeg::{
+    VideoInfo, extract_frame, extract_frames, extract_frames_scaled, extract_frames_sized, probe,
+};
 pub use share::{VideoShare, Warmup};
 pub use strategy::{DEDUPE_TOLERANCE, Planner, plan, refine_plan};

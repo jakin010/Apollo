@@ -31,14 +31,17 @@ use tokio::process::Command;
 
 use apollo_domain::DecodedImage;
 
+use super::VideoInfo;
+use super::scene::parse_showinfo_pts;
+use super::tool::{INPUT_GUARD, SHORT_TIMEOUT, capture, run};
+use crate::decode::decode_image;
 use crate::dto::FrameRequest;
 use crate::error::MediaError;
-use crate::ffmpeg::{self, VideoInfo};
 
 /// Targets closer than this (seconds) are decoded in one sequential pass rather
 /// than separate seeks. Decoding the gap costs about as much as a new process
 /// plus seek at ~4 s of 1080p video.
-pub const MAX_RUN_GAP: f64 = 4.0;
+const MAX_RUN_GAP: f64 = 4.0;
 
 /// A run seeks this many seconds before its first target, so a frame just
 /// before it (rounded timestamps) is not skipped by the seek.
@@ -188,7 +191,7 @@ async fn extract_run(
             output,
         };
         let mut cmd = run_command(path, &spec, legacy);
-        match ffmpeg::run("ffmpeg", &mut cmd, RUN_TIMEOUT).await {
+        match run("ffmpeg", &mut cmd, RUN_TIMEOUT).await {
             // ffmpeg < 5.1 has no `-fps_mode`; retry with `-vsync`.
             Err(MediaError::Ffmpeg(msg)) if !legacy && msg.contains("fps_mode") => {
                 LEGACY_VSYNC.store(true, Ordering::Relaxed);
@@ -197,7 +200,7 @@ async fn extract_run(
         }
     };
 
-    let times: Vec<f64> = ffmpeg::parse_showinfo_pts(&out.stderr)
+    let times: Vec<f64> = parse_showinfo_pts(&out.stderr)
         .into_iter()
         .map(|t| t - info.start_time)
         .collect();
@@ -252,7 +255,7 @@ struct RunSpec<'a> {
 fn run_command(path: &Path, spec: &RunSpec<'_>, legacy_vsync: bool) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-nostats", "-v", "info"])
-        .args(ffmpeg::INPUT_GUARD);
+        .args(INPUT_GUARD);
     if spec.keyframes_only {
         cmd.args(["-skip_frame", "nokey"]);
     }
@@ -298,10 +301,56 @@ async fn fallback(
 ) -> Result<DecodedImage, MediaError> {
     // The frame is resized right away, so no extra pixel cap is applied here
     // beyond the resolution check done when the video was probed.
-    let img = ffmpeg::extract_frame(path, timestamp, None).await?;
+    let img = extract_frame(path, timestamp, None).await?;
     tokio::task::spawn_blocking(move || resize(&img, width, height))
         .await
         .map_err(|e| MediaError::Decode(format!("resize task failed: {e}")))?
+}
+
+/// Extract a single frame at `timestamp` seconds, decoded to RGB8.
+pub async fn extract_frame(
+    path: &Path, timestamp: f64, max_pixels: Option<u64>,
+) -> Result<DecodedImage, MediaError> {
+    // Primary: fast input-seek to the requested time.
+    if let Some(bytes) = grab_frame(path, &["-ss".into(), format!("{timestamp}")]).await? {
+        return decode_image(&bytes, max_pixels);
+    }
+    // The seek landed past the last decodable frame (imprecise duration / VFR);
+    // fall back to the file's final frame so a near-end sample still yields an
+    // image instead of failing the whole scan.
+    if let Some(bytes) = grab_frame(path, &["-sseof".into(), "-1".into()]).await? {
+        return decode_image(&bytes, max_pixels);
+    }
+    Err(MediaError::Ffmpeg(format!(
+        "ffmpeg produced no frame at t={timestamp} (no final frame either)"
+    )))
+}
+
+/// Run ffmpeg with the given pre-input seek args and grab a single PNG frame.
+/// `Ok(None)` means ffmpeg exited cleanly but produced no frame (seek past the end).
+async fn grab_frame(path: &Path, seek: &[String]) -> Result<Option<Vec<u8>>, MediaError> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error"])
+        .args(INPUT_GUARD)
+        .args(seek)
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+        ]);
+    let stdout = capture("ffmpeg", &mut cmd, SHORT_TIMEOUT).await?;
+    Ok((!stdout.is_empty()).then_some(stdout))
+}
+
+/// Extract frames at each `timestamp` (one ffmpeg seek per timestamp).
+pub async fn extract_frames(
+    path: &Path, timestamps: &[f64], max_pixels: Option<u64>,
+) -> Result<Vec<DecodedImage>, MediaError> {
+    let mut frames = Vec::with_capacity(timestamps.len());
+    for &t in timestamps {
+        frames.push(extract_frame(path, t, max_pixels).await?);
+    }
+    Ok(frames)
 }
 
 /// Resize an RGB image to `width`×`height`.
@@ -427,12 +476,13 @@ mod tests {
 #[cfg(test)]
 mod ffmpeg_tests {
     use super::*;
+    use crate::ffmpeg::{keyframe_packet_times, keyframe_timestamps, probe};
     use crate::testing::{have_ffmpeg, sample_video};
 
     /// Keyframes, a dense cluster, a sparse outlier, and two targets inside one
     /// frame interval (100 ms) that must both receive that frame.
     async fn requests(path: &Path, info: &VideoInfo) -> Vec<FrameRequest> {
-        let keyframes = ffmpeg::keyframe_timestamps(path).await.unwrap();
+        let keyframes = keyframe_timestamps(path).await.unwrap();
         assert!(keyframes.len() >= 4, "{keyframes:?}");
         let mut out: Vec<FrameRequest> = keyframes
             .iter()
@@ -458,7 +508,7 @@ mod ffmpeg_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = sample_video(dir.path());
-        let info = ffmpeg::probe(&path).await.unwrap();
+        let info = probe(&path).await.unwrap();
         let requests = requests(&path, &info).await;
 
         // At the native 64x48 size the scale filter is a no-op, so each frame
@@ -477,7 +527,7 @@ mod ffmpeg_tests {
                 .unwrap();
             for (&t, frame) in times.iter().zip(frames) {
                 let got = frame.unwrap_or_else(|| panic!("no frame for target {t}"));
-                let want = ffmpeg::extract_frame(&path, t, None).await.unwrap();
+                let want = extract_frame(&path, t, None).await.unwrap();
                 assert_eq!(got, want, "frame for target {t}");
             }
         }
@@ -509,8 +559,8 @@ mod ffmpeg_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = long_gop_video(dir.path());
-        let info = ffmpeg::probe(&path).await.unwrap();
-        let keyframes: Vec<f64> = ffmpeg::keyframe_packet_times(&path)
+        let info = probe(&path).await.unwrap();
+        let keyframes: Vec<f64> = keyframe_packet_times(&path)
             .await
             .unwrap()
             .iter()
@@ -543,7 +593,7 @@ mod ffmpeg_tests {
             .unwrap();
         for (&t, frame) in times.iter().zip(frames) {
             let got = frame.unwrap_or_else(|| panic!("no frame for target {t}"));
-            let want = ffmpeg::extract_frame(&path, t, None).await.unwrap();
+            let want = extract_frame(&path, t, None).await.unwrap();
             assert_eq!(got, want, "frame for target {t}");
         }
         // ...and, at a model size, to grouping by distance alone.
@@ -564,7 +614,7 @@ mod ffmpeg_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = sample_video(dir.path());
-        let info = ffmpeg::probe(&path).await.unwrap();
+        let info = probe(&path).await.unwrap();
         let requests = requests(&path, &info).await;
         let frames = extract_frames_scaled(&path, &info, &requests, 32, &[])
             .await

@@ -21,8 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
 use crate::dto::{FrameRequest, ShareStats};
 use crate::error::MediaError;
-use crate::extract::extract_frames_sized;
-use crate::ffmpeg::{self, VideoInfo};
+use crate::ffmpeg::{self, VideoInfo, extract_frames_sized};
 
 /// Decoded frames kept for later askers, per video (most recent first out).
 /// At a 224 px model input a frame is ~150 KB, so this is ~19 MB.
