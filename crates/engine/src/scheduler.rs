@@ -345,7 +345,7 @@ impl Engine {
             // Not for a local file: another host's file at that path, or the
             // same path rewritten, is other bytes.
             item_url(&item.input)
-                .filter(|u| !apollo_media::fetch::is_local_source(&u.main))
+                .filter(|u| !apollo_media::LocalMedia::is_local_source(&u.main))
                 .map(|u| blake3_hex(u.main.as_bytes()))
         };
 
@@ -1063,7 +1063,7 @@ impl Engine {
     /// normal run's own cache hits don't count them twice.
     async fn try_url_cache(&self, task_id: &str, idx: usize, item: &Item, url: &Url) -> bool {
         // A local file's path says nothing about its bytes.
-        if apollo_media::fetch::is_local_source(&url.main) {
+        if apollo_media::LocalMedia::is_local_source(&url.main) {
             return false;
         }
         let fresh_after = self.cache_fresh_after();
@@ -1657,7 +1657,7 @@ impl Engine {
         let started = std::time::Instant::now();
         let limits = self.live().fetch_limits.clone();
         let media = self
-            .unless_cancelled(apollo_media::fetch(url, &limits), cancel)
+            .unless_cancelled(LocalMedia::fetch(url, &limits), cancel)
             .await
             .ok_or(EngineError::Cancelled)??;
         let metrics = &self.inner.metrics;
