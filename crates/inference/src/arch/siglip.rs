@@ -38,7 +38,7 @@ use apollo_domain::{Classification, DecodedImage, Label, Prediction};
 use crate::ImageClassifier;
 use crate::error::InferenceError;
 use crate::hub::Hub;
-use crate::preprocess::{self, Normalization};
+use crate::normalization::Normalization;
 
 /// Per-label keep threshold for flat mode when the config doesn't set one.
 const DEFAULT_THRESHOLD: f32 = 0.5;
@@ -177,7 +177,7 @@ pub(crate) fn load(
         }
     };
 
-    let norm = preprocess::normalization_for(hub, config.vision_config.image_size)?;
+    let norm = Normalization::from_hub(hub, config.vision_config.image_size)?;
 
     Ok(SiglipClassifier {
         model,
@@ -196,7 +196,7 @@ impl ImageClassifier for SiglipClassifier {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let batch = preprocess::preprocess(images, &self.norm, &self.device)?;
+        let batch = self.norm.preprocess(images, &self.device)?;
         let image_features = self.model.get_image_features(&batch)?;
         let image_embeds = l2_normalize(&image_features)?; // (B, dim)
 

@@ -9,7 +9,7 @@ use apollo_domain::{Classification, DecodedImage, Label};
 use crate::ImageClassifier;
 use crate::error::InferenceError;
 use crate::hub::{Hub, labels_from_config};
-use crate::preprocess::{self, Normalization};
+use crate::normalization::Normalization;
 
 /// A loaded ViT image classifier: weights, labels, and the input normalization.
 pub(crate) struct VitClassifier {
@@ -33,7 +33,7 @@ pub(crate) fn load(hub: &Hub, device: &Device) -> Result<VitClassifier, Inferenc
     let model = vit::Model::new(&config, labels.len(), vb)?;
     let labels = Label::indexed(&labels);
 
-    let norm = preprocess::normalization_for(hub, config.image_size)?;
+    let norm = Normalization::from_hub(hub, config.image_size)?;
     Ok(VitClassifier {
         model,
         labels,
@@ -47,7 +47,7 @@ impl ImageClassifier for VitClassifier {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let batch = preprocess::preprocess(images, &self.norm, &self.device)?;
+        let batch = self.norm.preprocess(images, &self.device)?;
         let logits = self.model.forward(&batch)?;
         let probs = candle_nn::ops::softmax_last_dim(&logits)?;
         let rows: Vec<Vec<f32>> = probs.to_vec2()?;

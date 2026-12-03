@@ -27,7 +27,7 @@ mod error;
 mod fingerprint;
 mod hub;
 mod model;
-mod preprocess;
+mod normalization;
 #[cfg(test)]
 mod testing;
 
@@ -40,7 +40,7 @@ pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
 pub use fingerprint::{OUTPUT_VERSION, config_revision, output_fingerprint, pipeline_revision};
 pub use model::{ImageClassifier, ImageToText, LoadedModel, ModelFiles, TextClassifier};
-pub use preprocess::{Normalization, resize_to_input};
+pub use normalization::{Normalization, resize_to_input};
 
 /// The size a model that reads text (`paddleocr_vl`) reads an image of
 /// `width`×`height` at: its shape kept, scaled to the model's pixel range
