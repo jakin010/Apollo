@@ -1,4 +1,4 @@
-//! Multi-step planning + aggregation + early-exit decision.
+//! Multi-step planning.
 //!
 //! A [`Planner`] works out the sampling steps one at a time in `step` order —
 //! the engine classifies each step's frames before planning the next, so a scan
@@ -6,13 +6,11 @@
 //! within [`DEDUPE_TOLERANCE`] of one already chosen and assigning indices in
 //! processing order (cheap steps first). ([`plan`] gives all steps at once.) If
 //! nothing triggers, [`refine_plan`] adds the `refine` steps' frames around
-//! ambiguous scores, indexed after the plan. [`aggregate`] rolls the kept frames
-//! into one result.
+//! ambiguous scores, indexed after the plan.
 
 use std::cmp::Ordering;
 
-use apollo_config::{Aggregation, SamplingKind, SamplingStep};
-use apollo_domain::{Classification, Prediction};
+use apollo_config::{SamplingKind, SamplingStep};
 
 use crate::error::MediaError;
 use crate::ffmpeg::VideoInfo;
@@ -181,7 +179,7 @@ fn within_budget(fresh: Vec<(f64, Option<f32>)>, budget: usize) -> Vec<(f64, Opt
 /// within `window` seconds either side.
 ///
 /// `scored` holds the planned frames with their trigger score
-/// ([`trigger_score`]). At most `limit` frames are added: the most ambiguous
+/// ([`apollo_domain::Classification::trigger_score`]). At most `limit` frames are added: the most ambiguous
 /// frames (highest score) are looked at first, nearest frames first. New frames
 /// skip anything within [`DEDUPE_TOLERANCE`] of a planned frame or of each
 /// other and are indexed from `next_index` in that order. A pure function of its
@@ -236,17 +234,6 @@ pub fn refine_plan(
         }
     }
     picker.into_frames(next_index)
-}
-
-/// A frame's score for the trigger labels: the highest of their scores, or 0
-/// when none of them is predicted.
-pub fn trigger_score(class: &Classification, labels: &[u32]) -> f32 {
-    class
-        .predictions
-        .iter()
-        .filter(|p| labels.contains(&p.label))
-        .map(|p| p.score)
-        .fold(0.0, f32::max)
 }
 
 /// The latest timestamp worth seeking to. Imprecise container durations and
@@ -308,60 +295,6 @@ impl Picker {
     }
 }
 
-/// Roll per-frame classifications into one. Predictions are pooled by `max` or
-/// `mean` of each label's score across all frames (taxonomy child scores pool
-/// the same way, since they are now just flat predictions keyed by child id),
-/// then the standard top-5 ∪ >0.90 selection is applied. `mean` divides by the
-/// total frame count, so a category present in only a few frames pools to a low,
-/// prevalence-weighted score.
-pub fn aggregate(per_frame: &[Classification], how: Aggregation) -> Classification {
-    use std::collections::BTreeMap;
-
-    let denom = per_frame.len().max(1) as f32;
-
-    // Pool flat predictions by label id across all frames (keeping the name).
-    let mut flat: BTreeMap<u32, (&str, f32)> = BTreeMap::new();
-    for frame in per_frame {
-        for p in &frame.predictions {
-            let (_, entry) = flat.entry(p.label).or_insert((
-                &p.name,
-                match how {
-                    Aggregation::Max => f32::MIN,
-                    Aggregation::Mean => 0.0,
-                },
-            ));
-            match how {
-                Aggregation::Max => *entry = entry.max(p.score),
-                Aggregation::Mean => *entry += p.score,
-            }
-        }
-    }
-
-    let predictions = flat
-        .into_iter()
-        .map(|(label, (name, value))| {
-            let score = match how {
-                Aggregation::Max => value,
-                Aggregation::Mean => value / denom,
-            };
-            Prediction::new(label, name, score)
-        })
-        .collect::<Vec<_>>();
-
-    // Taxonomy results are flat predictions like any other model now, so there is
-    // a single rollup: the standard top-5 ∪ >0.90 selection.
-    Classification::from_top(predictions)
-}
-
-/// Whether any trigger label is predicted at or above `threshold` — the
-/// early-exit condition for a video scan.
-pub fn triggered(class: &Classification, labels: &[u32], threshold: f32) -> bool {
-    class
-        .predictions
-        .iter()
-        .any(|p| p.score >= threshold && labels.contains(&p.label))
-}
-
 fn cmp_f64(a: &f64, b: &f64) -> Ordering {
     a.partial_cmp(b).unwrap_or(Ordering::Equal)
 }
@@ -415,15 +348,6 @@ mod tests {
             timestamp,
             keyframe: false,
         }
-    }
-
-    fn classification(preds: &[(u32, f32)]) -> Classification {
-        Classification::new(
-            preds
-                .iter()
-                .map(|(l, s)| Prediction::new(*l, format!("l{l}"), *s))
-                .collect(),
-        )
     }
 
     #[tokio::test]
@@ -623,40 +547,5 @@ mod tests {
         let scored = [(frame(0, 1.0), 0.0001), (frame(1, 3.0), 0.02)];
         let steps = [refine_step(2, 0.1, 2.0, 5.0)];
         assert!(refine_plan(&info(10.0, 30.0), &steps, &scored, 0.85, 2, usize::MAX).is_empty());
-    }
-
-    #[test]
-    fn trigger_score_takes_the_highest_trigger_label() {
-        let c = classification(&[(0, 0.7), (1, 0.2), (3, 0.6)]);
-        assert!((trigger_score(&c, &[1, 3]) - 0.6).abs() < 1e-6);
-        assert_eq!(trigger_score(&c, &[9]), 0.0);
-    }
-
-    #[test]
-    fn aggregate_mean_and_max() {
-        let frames = vec![
-            classification(&[(1, 0.9), (2, 0.1)]),
-            classification(&[(1, 0.5)]),
-        ];
-
-        let mean = aggregate(&frames, Aggregation::Mean);
-        let cat = mean.predictions.iter().find(|p| p.label == 1).unwrap();
-        assert!((cat.score - 0.7).abs() < 1e-6);
-        let dog = mean.predictions.iter().find(|p| p.label == 2).unwrap();
-        assert!((dog.score - 0.05).abs() < 1e-6);
-
-        let max = aggregate(&frames, Aggregation::Max);
-        let cat = max.predictions.iter().find(|p| p.label == 1).unwrap();
-        assert!((cat.score - 0.9).abs() < 1e-6);
-        // Pooled predictions keep their label's name.
-        assert_eq!(cat.name, "l1");
-    }
-
-    #[test]
-    fn triggered_respects_labels_and_threshold() {
-        let c = classification(&[(1, 0.95), (2, 0.05)]);
-        assert!(triggered(&c, &[1], 0.85));
-        assert!(!triggered(&c, &[1], 0.99));
-        assert!(!triggered(&c, &[3], 0.5));
     }
 }

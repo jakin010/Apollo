@@ -1,3 +1,5 @@
+use crate::Aggregation;
+
 use super::{Classification, ModelOutput, Prediction, TextOutput};
 
 fn p(label: u32, score: f32) -> Prediction {
@@ -87,4 +89,48 @@ fn unions_high_confidence_beyond_five() {
     ];
     // all six exceed 0.90, so all six are returned even though that is > 5
     assert_eq!(Classification::from_top(preds).predictions.len(), 6);
+}
+
+fn classification(preds: &[(u32, f32)]) -> Classification {
+    Classification::new(
+        preds
+            .iter()
+            .map(|(l, s)| Prediction::new(*l, format!("l{l}"), *s))
+            .collect(),
+    )
+}
+
+#[test]
+fn trigger_score_takes_the_highest_trigger_label() {
+    let c = classification(&[(0, 0.7), (1, 0.2), (3, 0.6)]);
+    assert!((c.trigger_score(&[1, 3]) - 0.6).abs() < 1e-6);
+    assert_eq!(c.trigger_score(&[9]), 0.0);
+}
+
+#[test]
+fn aggregate_mean_and_max() {
+    let frames = vec![
+        classification(&[(1, 0.9), (2, 0.1)]),
+        classification(&[(1, 0.5)]),
+    ];
+
+    let mean = Classification::aggregate(&frames, Aggregation::Mean);
+    let cat = mean.predictions.iter().find(|p| p.label == 1).unwrap();
+    assert!((cat.score - 0.7).abs() < 1e-6);
+    let dog = mean.predictions.iter().find(|p| p.label == 2).unwrap();
+    assert!((dog.score - 0.05).abs() < 1e-6);
+
+    let max = Classification::aggregate(&frames, Aggregation::Max);
+    let cat = max.predictions.iter().find(|p| p.label == 1).unwrap();
+    assert!((cat.score - 0.9).abs() < 1e-6);
+    // Pooled predictions keep their label's name.
+    assert_eq!(cat.name, "l1");
+}
+
+#[test]
+fn triggered_respects_labels_and_threshold() {
+    let c = classification(&[(1, 0.95), (2, 0.05)]);
+    assert!(c.triggered(&[1], 0.85));
+    assert!(!c.triggered(&[1], 0.99));
+    assert!(!c.triggered(&[3], 0.5));
 }

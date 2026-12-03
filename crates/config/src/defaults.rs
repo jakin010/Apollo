@@ -4,7 +4,7 @@
 //! mirrored in the `Default` impls there, so a missing field and a missing
 //! section resolve to the same value.
 
-use crate::schema::Aggregation;
+use apollo_domain::Aggregation;
 
 pub(crate) fn endpoint() -> String {
     "0.0.0.0".to_string()

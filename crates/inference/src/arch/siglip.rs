@@ -32,7 +32,7 @@ use candle_transformers::models::siglip;
 use sha2::{Digest, Sha256};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
-use apollo_config::{Aggregation, ModelConfig, TaxonChild, Taxonomy};
+use apollo_config::{ModelConfig, TaxonChild, Taxonomy};
 use apollo_domain::{Classification, DecodedImage, Label, Prediction};
 
 use crate::ImageClassifier;
@@ -290,10 +290,7 @@ fn taxonomy_classification(
         .iter()
         .filter_map(|child| {
             let slice = &row[child.prompt_start..child.prompt_start + child.prompt_len];
-            let score = match child.aggregation {
-                Aggregation::Max => slice.iter().copied().fold(f32::MIN, f32::max),
-                Aggregation::Mean => slice.iter().sum::<f32>() / slice.len() as f32,
-            };
+            let score = child.aggregation.pool(slice, slice.len());
             let score = calibrated(score);
             // A child's own threshold replaces the model's.
             (score >= child.threshold.unwrap_or(threshold))
@@ -475,6 +472,8 @@ fn l2_normalize(t: &Tensor) -> Result<Tensor, InferenceError> {
 
 #[cfg(test)]
 mod tests {
+    use apollo_domain::Aggregation;
+
     use super::*;
 
     fn child(id: u32, start: usize, threshold: Option<f32>) -> TaxonChild {

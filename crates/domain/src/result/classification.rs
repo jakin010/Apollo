@@ -1,4 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
+
+use crate::Aggregation;
 
 use super::{ListMatch, PerceptualHash, Prediction};
 
@@ -68,5 +72,61 @@ impl Classification {
                 .map(|(_, p)| p)
                 .collect(),
         )
+    }
+
+    /// Roll per-frame classifications into one. Predictions are pooled by `max` or
+    /// `mean` of each label's score across all frames (taxonomy child scores pool
+    /// the same way, since they are now just flat predictions keyed by child id),
+    /// then the standard top-5 ∪ >0.90 selection is applied. `mean` divides by the
+    /// total frame count, so a category present in only a few frames pools to a low,
+    /// prevalence-weighted score.
+    pub fn aggregate(per_frame: &[Self], how: Aggregation) -> Self {
+        // Each label's scores across all frames (keeping the name).
+        let mut flat: BTreeMap<u32, (&str, Vec<f32>)> = BTreeMap::new();
+        for frame in per_frame {
+            for p in &frame.predictions {
+                let (_, scores) = flat.entry(p.label).or_insert_with(|| (&p.name, Vec::new()));
+                scores.push(p.score);
+            }
+        }
+
+        let predictions = flat
+            .into_iter()
+            .map(|(label, (name, scores))| {
+                Prediction::new(label, name, how.pool(&scores, per_frame.len()))
+            })
+            .collect::<Vec<_>>();
+
+        // Taxonomy results are flat predictions like any other model now, so there is
+        // a single rollup: the standard top-5 ∪ >0.90 selection.
+        Self::from_top(predictions)
+    }
+
+    /// A frame's score for the trigger labels: the highest of their scores, or 0
+    /// when none of them is predicted.
+    pub fn trigger_score(&self, labels: &[u32]) -> f32 {
+        self.predictions
+            .iter()
+            .filter(|p| labels.contains(&p.label))
+            .map(|p| p.score)
+            .fold(0.0, f32::max)
+    }
+
+    /// Whether any trigger label is predicted at or above `threshold` — the
+    /// early-exit condition for a video scan.
+    pub fn triggered(&self, labels: &[u32], threshold: f32) -> bool {
+        self.fired(labels, threshold).next().is_some()
+    }
+
+    /// The trigger labels predicted at or above `threshold`.
+    pub fn triggered_labels(&self, labels: &[u32], threshold: f32) -> BTreeSet<u32> {
+        self.fired(labels, threshold).collect()
+    }
+
+    fn fired(&self, labels: &[u32], threshold: f32) -> impl Iterator<Item = u32> {
+        self.predictions
+            .iter()
+            .filter(move |p| p.score >= threshold && labels.contains(&p.label))
+            .map(|p| p.label)
     }
 }

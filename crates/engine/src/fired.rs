@@ -55,12 +55,9 @@ pub(crate) fn report(model: &ModelConfig, output: &ModelOutput) -> (Vec<u32>, bo
         };
     }
     let labels = match (output, &model.trigger) {
-        (ModelOutput::Classification(c), Some(TriggerConfig { labels, threshold })) => c
-            .predictions
-            .iter()
-            .filter(|p| labels.contains(&p.label) && p.score >= *threshold)
-            .map(|p| p.label)
-            .collect(),
+        (ModelOutput::Classification(c), Some(TriggerConfig { labels, threshold })) => {
+            c.triggered_labels(labels, *threshold)
+        }
         (ModelOutput::Scan(scan), Some(_)) => scan.segments.iter().map(|s| s.label).collect(),
         _ => BTreeSet::new(),
     };

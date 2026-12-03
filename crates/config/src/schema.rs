@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::defaults;
-use apollo_domain::Architecture;
+use apollo_domain::{Aggregation, Architecture};
 
 /// Top-level configuration.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -589,15 +589,6 @@ pub struct StrategyConfig {
     /// Ordered sampling methods (run in `step` order). Must be non-empty.
     #[serde(default)]
     pub sampling: Vec<SamplingStep>,
-}
-
-/// Aggregation across classified frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Aggregation {
-    Max,
-    #[serde(alias = "average")]
-    Mean,
 }
 
 /// Where a `pdq` model's list comes from.

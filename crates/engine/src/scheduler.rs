@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use apollo_config::{Aggregation, ModelConfig, SamplingKind, StrategyConfig, TriggerConfig};
+use apollo_config::{ModelConfig, SamplingKind, StrategyConfig, TriggerConfig};
 use apollo_domain::{
-    Classification, DecodedImage, Input, Item, ItemState, MediaKind, Modality, ModelOutput,
-    ModelResult, ModelState, OutputKind, Sample, SystemTimeExt, TaskError, TextOutput, Url,
+    Aggregation, Classification, DecodedImage, Input, Item, ItemState, MediaKind, Modality,
+    ModelOutput, ModelResult, ModelState, OutputKind, Sample, SystemTimeExt, TaskError, TextOutput,
+    Url,
 };
 use apollo_media::{
     Confirm, FrameRef, FrameRequest, LocalMedia, MediaError, VideoInfo, VideoShare,
@@ -886,7 +887,7 @@ impl Engine {
 
                 if let (Some(stop), Some(gate)) = (&step.stop_if, step.gate_model())
                     && let Some(out) = item.results.get(gate).and_then(|r| r.output.as_ref())
-                    && output_triggers(out, &stop.labels, stop.threshold)
+                    && out.triggers(&stop.labels, stop.threshold)
                 {
                     // Record whose gate fired, then mark every model of the later
                     // steps Skipped.
@@ -2274,18 +2275,6 @@ fn model_done(item: &Item, label: &str) -> bool {
     )
 }
 
-/// Whether a model output trips a stop condition: any of `labels` scoring at or
-/// above `threshold` (checked on the aggregated result for a video scan).
-fn output_triggers(out: &ModelOutput, labels: &[u32], threshold: f32) -> bool {
-    let class = match out {
-        ModelOutput::Classification(c) => c,
-        ModelOutput::Scan(scan) => &scan.aggregated,
-        // No labels (validation keeps gates off models that read text).
-        ModelOutput::Text(_) => return false,
-    };
-    apollo_media::triggered(class, labels, threshold)
-}
-
 /// Backoff before the Nth retry: 1s, 2s, 4s, 8s, … capped at 30s.
 fn retry_backoff(attempt: u32) -> Duration {
     let secs = 1u64
@@ -2385,12 +2374,12 @@ impl Trigger {
 
     /// The frame's highest trigger-label score.
     fn score(&self, frame: &Sample) -> f32 {
-        apollo_media::trigger_score(&frame.classification, &self.labels)
+        frame.classification.trigger_score(&self.labels)
     }
 
     /// Whether the frame reaches the threshold on its own.
     fn reached(&self, frame: &Sample) -> bool {
-        apollo_media::triggered(&frame.classification, &self.labels, self.threshold)
+        frame.classification.triggered(&self.labels, self.threshold)
     }
 
     /// Whether the frame needs confirming: it reaches the threshold and was not

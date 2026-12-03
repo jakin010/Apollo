@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use apollo_config::Aggregation;
-use apollo_domain::{Classification, ListMatch, PerceptualHash, Sample, Scan, Segment};
+use apollo_domain::{
+    Aggregation, Classification, ListMatch, PerceptualHash, Sample, Scan, Segment,
+};
 use apollo_inference::PdqHash;
 use apollo_media::Confirm;
 
@@ -16,7 +17,7 @@ pub(crate) struct Flagging<'a> {
 }
 
 /// Assemble a [`Scan`] from classified samples: order them by time, roll them
-/// up via the strategy aggregation (delegates to [`apollo_media::aggregate`]),
+/// up via the strategy aggregation (delegates to [`Classification::aggregate`]),
 /// and, with `flagging`, find the [`Segment`]s where a trigger label reached its
 /// threshold. `duration` is the media's length, the last segment's outer bound.
 /// The samples' perceptual hashes (`pdq` with `emit_hashes`) go to the
@@ -40,7 +41,7 @@ pub(crate) fn scan(
             let scored: Vec<(f64, f32)> = samples
                 .iter()
                 .map(|s| {
-                    let score = apollo_media::trigger_score(&s.classification, f.labels);
+                    let score = s.classification.trigger_score(f.labels);
                     (s.start, score)
                 })
                 .collect();
@@ -57,7 +58,7 @@ pub(crate) fn scan(
         }
         segments = find_segments(&samples, &effective, f.labels, f.threshold, duration);
     }
-    let mut aggregated = apollo_media::aggregate(&effective, aggregation);
+    let mut aggregated = Classification::aggregate(&effective, aggregation);
     aggregated.hashes = distinct_hashes(&samples);
     aggregated.matches = scan_matches(&samples);
     Scan {

@@ -5,7 +5,7 @@
 //! - [`ffmpeg`]   — thin ffprobe/ffmpeg wrapper: probe metadata, extract a frame at a timestamp, list keyframes / scene changes. Requires `ffmpeg` and `ffprobe` on `PATH`.
 //! - [`extract`]  — batched extraction: many sampled frames per ffmpeg process, scaled to the model's input size.
 //! - [`sampling`] — the five sampling methods (the plug-point for new ones); each is deterministic w.r.t. the input, which makes frame-level resume exact.
-//! - [`strategy`] — the ordered, de-duplicated multi-step frame plan, plus the aggregation and early-exit helpers.
+//! - [`strategy`] — the ordered, de-duplicated multi-step frame plan.
 //!
 //! Boundary: this crate stays free of the inference and storage layers. The engine
 //! drives the scan — pull the plan from [`strategy::plan`], extract and classify
@@ -33,6 +33,4 @@ pub use fetch::{FetchLimits, LocalMedia, fetch};
 pub use ffmpeg::{VideoInfo, extract_frame, extract_frames, probe};
 pub use sampling::FrameRef;
 pub use share::{ShareStats, VideoShare, Warmup};
-pub use strategy::{
-    DEDUPE_TOLERANCE, Planner, aggregate, plan, refine_plan, trigger_score, triggered,
-};
+pub use strategy::{DEDUPE_TOLERANCE, Planner, plan, refine_plan};

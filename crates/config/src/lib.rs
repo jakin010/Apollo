@@ -25,10 +25,9 @@ pub use allow::Allowlist;
 pub use error::ConfigError;
 pub use load::Overrides;
 pub use schema::{
-    Aggregation, AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, Config,
-    DatabaseConfig, DevicePreference, HashSource, HealthConfig, LimitsConfig, MetricsConfig,
-    ModelConfig, PipelineConfig, PipelineStep, PostgresConfig, SamplingKind, SamplingStep,
-    SqliteConfig, StepModels, StopIf, StrategyConfig, SurrealdbConfig, TlsConfig, TriggerConfig,
-    WebhookConfig,
+    AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, Config, DatabaseConfig,
+    DevicePreference, HashSource, HealthConfig, LimitsConfig, MetricsConfig, ModelConfig,
+    PipelineConfig, PipelineStep, PostgresConfig, SamplingKind, SamplingStep, SqliteConfig,
+    StepModels, StopIf, StrategyConfig, SurrealdbConfig, TlsConfig, TriggerConfig, WebhookConfig,
 };
 pub use taxonomy::{TaxonChild, Taxonomy};

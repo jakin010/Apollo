@@ -3,6 +3,7 @@
 //! These are the internal representation, deliberately independent of the
 //! generated protobuf types in `apollo-proto`; `apollo-server` converts between them.
 
+pub mod aggregation;
 pub mod architecture;
 pub mod blocklist;
 pub mod decoded_image;
@@ -14,6 +15,7 @@ pub mod result;
 pub mod revocation;
 pub mod task;
 
+pub use aggregation::Aggregation;
 pub use architecture::{Architecture, ModelInput, OutputKind};
 pub use blocklist::{
     BlockedHash, BlocklistChange, BlocklistWrite, BlocklistWriteError, HashList, HashListEntry,

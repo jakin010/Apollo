@@ -11,7 +11,7 @@
 //! owns.
 
 use crate::error::ConfigError;
-use crate::schema::Aggregation;
+use apollo_domain::Aggregation;
 
 /// A flattened taxonomy ready for scoring.
 #[derive(Debug, Clone, PartialEq)]
