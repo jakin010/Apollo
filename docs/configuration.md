@@ -25,7 +25,7 @@ A running server picks up an edited file with `apollo reload` (or `SIGHUP`), wit
 
 ### Units
 
-- **Sizes** accept a suffix: `512mb`, `4gb`, `1024kb`, or a bare byte count. `0` means "no limit / off".
+- **Sizes** are a bare byte count or a number with a binary suffix: `kb`/`kib`/`k`, `mb`/`mib`/`m`, `gb`/`gib`/`g`, `tb`/`tib`/`t` (all powers of 1024), or `b`. Case and spaces don't matter, and decimals such as `1.5gb` work. Zero in any spelling (`0`, `0mb`) means "no limit / off". A value that is not a size, or an empty one, fails config validation with an error naming the key.
 - **Durations** in `retention` and cache TTLs use compact forms like `30d`, `12h`, `90m`, `3600s`.
 
 ---

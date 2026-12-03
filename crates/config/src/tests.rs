@@ -1291,3 +1291,67 @@ fn degraded_at_is_above_0_and_at_most_1() {
         );
     }
 }
+
+const SIZE_KEYS: [(&str, &str); 3] = [
+    ("app", "max_memory"),
+    ("limits", "max_download"),
+    ("limits", "max_text"),
+];
+
+#[test]
+fn a_size_that_does_not_parse_is_rejected_naming_its_key() {
+    for (section, key) in SIZE_KEYS {
+        for bad in ["5 megs", "", "garbage", "-1mb", "0.5b", "99999999999tb"] {
+            let err = load::from_str(&format!("[{section}]\n{key} = \"{bad}\"\n"))
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("{section}.{key}: `{bad}`")),
+                "{bad}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
+    for (section, key) in SIZE_KEYS {
+        for zero in ["0", "0mb", "0.0gb", "0b"] {
+            let cfg = load::from_str(&format!("[{section}]\n{key} = \"{zero}\"\n")).unwrap();
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("{key} = {zero}: {e}"));
+            let bytes = match key {
+                "max_memory" => cfg.app.max_memory_bytes(),
+                "max_download" => cfg.limits.max_download_bytes(),
+                _ => cfg.limits.max_text_bytes(),
+            };
+            assert_eq!(bytes, None, "{key} = {zero}");
+        }
+    }
+}
+
+#[test]
+fn every_size_key_reads_binary_units() {
+    let cfg = load::from_str(
+        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\n",
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.app.max_memory_bytes(), Some(2 << 30));
+    assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
+    assert_eq!(cfg.limits.max_text_bytes(), Some(64 << 10));
+}
+
+#[test]
+fn an_unvalidated_size_that_does_not_parse_keeps_the_default_cap() {
+    let cfg = load::from_str(
+        "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.app.max_memory_bytes(), Some(4 << 30));
+    assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
+    assert_eq!(cfg.limits.max_text_bytes(), Some(100 << 10));
+}
+

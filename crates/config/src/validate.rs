@@ -364,6 +364,16 @@ impl Config {
             ));
         }
 
+        for (key, value) in [
+            ("app.max_memory", &self.app.max_memory),
+            ("limits.max_download", &self.limits.max_download),
+            ("limits.max_text", &self.limits.max_text),
+        ] {
+            if let Err(e) = crate::units::parse_size(value) {
+                errs.push(format!("{key}: {e}"));
+            }
+        }
+
         match self.database.backend {
             Backend::Postgres if self.database.postgres.is_none() => {
                 errs.push(

@@ -322,9 +322,10 @@ pub enum DevicePreference {
 }
 
 impl AppConfig {
-    /// `max_memory` parsed to bytes; `None` means no limit.
+    /// `max_memory` parsed to bytes; `None` means no limit. `validate` rejects
+    /// a value that doesn't parse; unvalidated, it gives the default cap.
     pub fn max_memory_bytes(&self) -> Option<u64> {
-        crate::units::parse_size(&self.max_memory)
+        size_or_default(&self.max_memory, defaults::max_memory)
     }
 }
 
@@ -415,15 +416,26 @@ impl Default for LimitsConfig {
 }
 
 impl LimitsConfig {
-    /// `max_download` parsed to bytes; `None` means unlimited.
+    /// `max_download` parsed to bytes; `None` means unlimited. `validate`
+    /// rejects a value that doesn't parse; unvalidated, it gives the default cap.
     pub fn max_download_bytes(&self) -> Option<u64> {
-        crate::units::parse_size(&self.max_download)
+        size_or_default(&self.max_download, defaults::max_download)
     }
 
-    /// `max_text` parsed to bytes; `None` means unlimited.
+    /// `max_text` parsed to bytes; `None` means unlimited. `validate` rejects
+    /// a value that doesn't parse; unvalidated, it gives the default cap.
     pub fn max_text_bytes(&self) -> Option<u64> {
-        crate::units::parse_size(&self.max_text)
+        size_or_default(&self.max_text, defaults::max_text)
     }
+}
+
+/// A size that doesn't parse never turns a cap off: it falls back to the
+/// built-in default, which always parses.
+fn size_or_default(value: &str, default: fn() -> String) -> Option<u64> {
+    crate::units::parse_size(value)
+        .or_else(|_| crate::units::parse_size(&default()))
+        .ok()
+        .flatten()
 }
 
 /// `[database]` — persistence backend selection plus per-backend config.
