@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::app_config::AppConfig;
-use crate::defaults;
+use crate::config::defaults;
+use crate::sections::AppConfig;
 
 /// `[health]` — HTTP health checks for load balancers and orchestrators
 /// (`/livez`, `/readyz`, `/readyz/strict`, `/load`) on their own plaintext
@@ -15,7 +15,7 @@ pub struct HealthConfig {
     /// Bind host/IP. Unset binds where `[app].endpoint` does.
     #[serde(default)]
     pub endpoint: Option<String>,
-    #[serde(default = "crate::defaults::health_port")]
+    #[serde(default = "crate::config::defaults::health_port")]
     pub port: u16,
     /// IPs and CIDRs of the peers that may connect. Unset admits anyone who
     /// can reach the port; see [`HealthConfig::allowlist`].
@@ -27,7 +27,7 @@ pub struct HealthConfig {
     pub agent_port: u16,
     /// Utilization (0 to 1) at which the instance reports itself degraded
     /// for load, above 0 and at most 1. Applies on reload.
-    #[serde(default = "crate::defaults::degraded_at")]
+    #[serde(default = "crate::config::defaults::degraded_at")]
     pub degraded_at: f64,
 }
 

@@ -1,18 +1,18 @@
 use serde::{Deserialize, Serialize};
 
-use crate::defaults;
+use crate::config::defaults;
 
 /// `[database.sqlite]`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqliteConfig {
-    #[serde(default = "crate::defaults::sqlite_path")]
+    #[serde(default = "crate::config::defaults::sqlite_path")]
     pub path: String,
-    #[serde(default = "crate::defaults::wal")]
+    #[serde(default = "crate::config::defaults::wal")]
     pub wal: bool,
-    #[serde(default = "crate::defaults::busy_timeout")]
+    #[serde(default = "crate::config::defaults::busy_timeout")]
     pub busy_timeout: u32,
-    #[serde(default = "crate::defaults::sqlite_max_connections")]
+    #[serde(default = "crate::config::defaults::sqlite_max_connections")]
     pub max_connections: u32,
 }
 

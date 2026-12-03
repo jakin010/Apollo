@@ -1,28 +1,28 @@
 use serde::{Deserialize, Serialize};
 
-use crate::defaults;
-use crate::units::size_or_default;
+use crate::config::defaults;
+use crate::values::size_or_default;
 
 /// `[app]` — application-wide settings.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
-    #[serde(default = "crate::defaults::endpoint")]
+    #[serde(default = "crate::config::defaults::endpoint")]
     pub endpoint: String,
-    #[serde(default = "crate::defaults::port")]
+    #[serde(default = "crate::config::defaults::port")]
     pub port: u16,
     #[serde(default)]
     pub cache_dir: Option<String>,
     /// Global ceiling on concurrent in-flight inferences (VRAM budget).
-    #[serde(default = "crate::defaults::global_max_concurrent")]
+    #[serde(default = "crate::config::defaults::global_max_concurrent")]
     pub max_concurrent: u32,
     /// Seconds a model stays resident while idle before being unloaded, unless
     /// the model sets `keep_in_memory`.
-    #[serde(default = "crate::defaults::idle_timeout")]
+    #[serde(default = "crate::config::defaults::idle_timeout")]
     pub idle_timeout: u32,
     /// Log verbosity: one of `trace`, `debug`, `info`, `warn`, `error`. The
     /// `RUST_LOG` environment variable, if set, overrides this at startup.
-    #[serde(default = "crate::defaults::log_level")]
+    #[serde(default = "crate::config::defaults::log_level")]
     pub log_level: String,
     /// Canonical path the running daemon treats as authoritative (for writes and
     /// reloads). Does not locate the file initially — that's `--config` or the
@@ -33,15 +33,15 @@ pub struct AppConfig {
     /// physical footprint on macOS (including Metal buffers), resident set size
     /// elsewhere.
     /// New work is rejected with RESOURCE_EXHAUSTED while usage is above this.
-    #[serde(default = "crate::defaults::max_memory")]
+    #[serde(default = "crate::config::defaults::max_memory")]
     pub max_memory: String,
     /// Max items queued or in-flight before submissions are rejected with
     /// RESOURCE_EXHAUSTED (backpressure). `0` disables the limit.
-    #[serde(default = "crate::defaults::max_pending")]
+    #[serde(default = "crate::config::defaults::max_pending")]
     pub max_pending: u32,
     /// Max times a failed item is retried before it is marked failed. `0` disables
     /// retries.
-    #[serde(default = "crate::defaults::max_retries")]
+    #[serde(default = "crate::config::defaults::max_retries")]
     pub max_retries: u32,
     /// Compute backend for the model workers. `auto` picks CUDA → Metal → CPU.
     #[serde(default)]
@@ -58,7 +58,7 @@ pub struct AppConfig {
     pub drain_delay_secs: u32,
     /// Seconds a stop then waits for the calls still open before it cuts
     /// them (at most 3600; `0` = no limit).
-    #[serde(default = "crate::defaults::drain_timeout_secs")]
+    #[serde(default = "crate::config::defaults::drain_timeout_secs")]
     pub drain_timeout_secs: u32,
     /// Seconds a gRPC connection stays open before it is told to finish
     /// (GOAWAY), give or take 10%, so its client reconnects, perhaps to
@@ -67,7 +67,7 @@ pub struct AppConfig {
     pub max_connection_age_secs: u32,
     /// Seconds the calls still open on such a connection then get before it
     /// is cut (at least 300, the longest `wait_seconds`).
-    #[serde(default = "crate::defaults::max_connection_age_grace_secs")]
+    #[serde(default = "crate::config::defaults::max_connection_age_grace_secs")]
     pub max_connection_age_grace_secs: u32,
 }
 

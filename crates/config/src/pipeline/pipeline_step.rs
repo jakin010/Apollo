@@ -111,6 +111,6 @@ pub struct StopIf {
     #[serde(default)]
     pub model: Option<String>,
     pub labels: Vec<u32>,
-    #[serde(default = "crate::defaults::trigger_threshold")]
+    #[serde(default = "crate::config::defaults::trigger_threshold")]
     pub threshold: f32,
 }

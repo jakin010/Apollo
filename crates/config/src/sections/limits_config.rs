@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::defaults;
-use crate::units::size_or_default;
+use crate::config::defaults;
+use crate::values::size_or_default;
 
 /// Safety limits applied when fetching remote inputs (SSRF and resource guards).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

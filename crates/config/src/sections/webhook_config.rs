@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct WebhookConfig {
     /// Send webhooks. `false` turns delivery off but keeps the settings, like
     /// leaving the section out: nothing is sent, nor kept to send later.
-    #[serde(default = "crate::defaults::enabled")]
+    #[serde(default = "crate::config::defaults::enabled")]
     pub enabled: bool,
     /// gRPC target; scheme selects TLS (`https`) vs plaintext (`http`). Any path
     /// component is ignored — the gRPC method path is fixed by the service.
@@ -19,6 +19,6 @@ pub struct WebhookConfig {
     pub secret: Option<String>,
     /// How often (seconds) the background loop retries deliveries left pending by
     /// a failure. `0` disables periodic redelivery (still retried on restart).
-    #[serde(default = "crate::defaults::redelivery_secs")]
+    #[serde(default = "crate::config::defaults::redelivery_secs")]
     pub redelivery_secs: u32,
 }

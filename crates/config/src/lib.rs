@@ -7,45 +7,32 @@
 //! - [`Duration`] — a length of time as a person writes it (`30d`)
 //! - [`Allowlist`] — the peers a monitoring listener admits
 //! - [`ConfigError`] — what can go wrong
+//!
+//! Where things are:
+//!
+//! - `config`   — the whole config: load, overrides, validate, defaults, edit
+//! - `sections` — the settings types, one file per TOML section
+//! - `model`    — `[models.<label>]`, triggers and taxonomy files
+//! - `pipeline` — `[pipelines.<name>]` and their steps
+//! - `strategy` — `[strategies.<name>]` and their sampling steps
+//! - `values`   — allow lists, lengths of time and sizes
 
-mod allowlist;
-mod app_config;
-mod auth_config;
-mod blocklist_config;
-mod cache_config;
 mod config;
-mod database;
-mod defaults;
-mod document;
-mod duration;
 mod error;
-mod health_config;
-mod limits_config;
-mod metrics_config;
 mod model;
 mod pipeline;
+mod sections;
 mod strategy;
-mod taxonomy;
-mod tls_config;
-mod units;
-mod webhook_config;
+mod values;
 
-pub use allowlist::Allowlist;
-pub use app_config::{AppConfig, DevicePreference};
-pub use auth_config::AuthConfig;
-pub use blocklist_config::BlocklistConfig;
-pub use cache_config::CacheConfig;
-pub use config::{Config, Overrides};
-pub use database::{Backend, DatabaseConfig, PostgresConfig, SqliteConfig, SurrealdbConfig};
-pub use document::ConfigDocument;
-pub use duration::{Duration, DurationError};
+pub use config::{Config, ConfigDocument, Overrides};
 pub use error::ConfigError;
-pub use health_config::HealthConfig;
-pub use limits_config::LimitsConfig;
-pub use metrics_config::MetricsConfig;
-pub use model::{HashSource, ModelConfig, TriggerConfig};
+pub use model::{HashSource, ModelConfig, TaxonChild, Taxonomy, TriggerConfig};
 pub use pipeline::{PipelineConfig, PipelineStep, StepModels, StopIf};
+pub use sections::{
+    AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, DatabaseConfig, DevicePreference,
+    HealthConfig, LimitsConfig, MetricsConfig, PostgresConfig, SqliteConfig, SurrealdbConfig,
+    TlsConfig, WebhookConfig,
+};
 pub use strategy::{SamplingKind, SamplingStep, StrategyConfig};
-pub use taxonomy::{TaxonChild, Taxonomy};
-pub use tls_config::TlsConfig;
-pub use webhook_config::WebhookConfig;
+pub use values::{Allowlist, Duration, DurationError};

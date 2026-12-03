@@ -1,4 +1,6 @@
 mod config;
+pub(crate) mod defaults;
+mod document;
 mod listeners;
 mod load;
 mod overrides;
@@ -8,4 +10,5 @@ mod validate;
 mod tests;
 
 pub use config::Config;
+pub use document::ConfigDocument;
 pub use overrides::Overrides;

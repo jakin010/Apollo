@@ -14,7 +14,7 @@ const MAX_CONFIRM: u32 = 8;
 #[serde(deny_unknown_fields)]
 pub struct StrategyConfig {
     /// How per-frame scores roll up into one video result.
-    #[serde(default = "crate::defaults::aggregation")]
+    #[serde(default = "crate::config::defaults::aggregation")]
     pub aggregation: Aggregation,
     /// Whether this strategy stops as soon as a model's trigger fires. Requires
     /// the model to define `trigger.labels`, else it has no effect.
@@ -28,7 +28,7 @@ pub struct StrategyConfig {
     #[serde(default)]
     pub confirm: u32,
     /// Seconds either side of a triggering frame that `confirm` looks in.
-    #[serde(default = "crate::defaults::confirm_window")]
+    #[serde(default = "crate::config::defaults::confirm_window")]
     pub confirm_window: f64,
     /// Most frames the sampling (and `refine`) steps may classify per video,
     /// for a predictable worst case. Steps take frames in order; the step that

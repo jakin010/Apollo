@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::defaults;
+use crate::config::defaults;
 
 /// `[metrics]` — a Prometheus scrape endpoint (`GET /metrics`) on its own
 /// listener, separate from the gRPC port. Off by default. `allow` applies on
@@ -11,9 +11,9 @@ pub struct MetricsConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Bind host/IP. Loopback by default: the metrics are not authenticated.
-    #[serde(default = "crate::defaults::metrics_endpoint")]
+    #[serde(default = "crate::config::defaults::metrics_endpoint")]
     pub endpoint: String,
-    #[serde(default = "crate::defaults::metrics_port")]
+    #[serde(default = "crate::config::defaults::metrics_port")]
     pub port: u16,
     /// IPs and CIDRs of the peers that may connect. Unset admits anyone who
     /// can reach the port; see [`MetricsConfig::allowlist`].

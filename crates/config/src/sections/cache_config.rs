@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     /// Master switch. Defaults to true so `[cache]` alone enables caching.
-    #[serde(default = "crate::defaults::cache_enabled")]
+    #[serde(default = "crate::config::defaults::cache_enabled")]
     pub enabled: bool,
     /// Freshness window in seconds; entries older than this are ignored (and
     /// eligible for purge). Omit for entries that never expire.

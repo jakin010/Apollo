@@ -13,17 +13,17 @@ pub struct ModelConfig {
     /// Hugging Face repo. Required for `vit` and `siglip`; `pdq` has none.
     #[serde(default)]
     pub repo: String,
-    #[serde(default = "crate::defaults::revision")]
+    #[serde(default = "crate::config::defaults::revision")]
     pub revision: String,
-    #[serde(default = "crate::defaults::enabled")]
+    #[serde(default = "crate::config::defaults::enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub keep_in_memory: bool,
     /// GPU batch size for this model's worker.
-    #[serde(default = "crate::defaults::model_max_concurrent")]
+    #[serde(default = "crate::config::defaults::model_max_concurrent")]
     pub max_concurrent: u32,
     /// Max processing seconds per (input, model); queue wait excluded.
-    #[serde(default = "crate::defaults::timeout")]
+    #[serde(default = "crate::config::defaults::timeout")]
     pub timeout: u32,
     /// Most accepted, unfinished inputs that run this model. Past it, a
     /// submission is refused as overloaded, like `[app].max_pending` but per

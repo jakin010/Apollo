@@ -1,27 +1,27 @@
 //! Serde structs mirroring the TOML config (see `config.example.toml`).
 //!
 //! `architecture` is the model discriminator. Almost every field is optional via
-//! [`crate::defaults`].
+//! [`crate::config::defaults`].
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::app_config::AppConfig;
-use crate::auth_config::AuthConfig;
-use crate::blocklist_config::BlocklistConfig;
-use crate::cache_config::CacheConfig;
-use crate::database::DatabaseConfig;
 use crate::error::ConfigError;
-use crate::health_config::HealthConfig;
-use crate::limits_config::LimitsConfig;
-use crate::metrics_config::MetricsConfig;
 use crate::model::ModelConfig;
 use crate::pipeline::PipelineConfig;
+use crate::sections::AppConfig;
+use crate::sections::AuthConfig;
+use crate::sections::BlocklistConfig;
+use crate::sections::CacheConfig;
+use crate::sections::DatabaseConfig;
+use crate::sections::HealthConfig;
+use crate::sections::LimitsConfig;
+use crate::sections::MetricsConfig;
+use crate::sections::TlsConfig;
+use crate::sections::WebhookConfig;
 use crate::strategy::StrategyConfig;
-use crate::tls_config::TlsConfig;
-use crate::webhook_config::WebhookConfig;
 
 /// Top-level configuration.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

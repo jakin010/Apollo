@@ -8,6 +8,6 @@ pub struct TriggerConfig {
     /// `threshold` (a class index for vit; a label index or taxonomy child id
     /// for siglip; a class index for a text model).
     pub labels: Vec<u32>,
-    #[serde(default = "crate::defaults::trigger_threshold")]
+    #[serde(default = "crate::config::defaults::trigger_threshold")]
     pub threshold: f32,
 }

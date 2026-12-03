@@ -99,7 +99,7 @@ impl Config {
                         enabled: true,
                         url: u.clone(),
                         secret: None,
-                        redelivery_secs: crate::defaults::redelivery_secs(),
+                        redelivery_secs: crate::config::defaults::redelivery_secs(),
                     });
                 }
             }

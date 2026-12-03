@@ -5,11 +5,11 @@
 //! [`Config::has_models`].
 
 use super::Config;
-use crate::database::Backend;
-use crate::duration::{Duration, DurationError};
 use crate::error::ConfigError;
 use crate::model::{HashSource, ModelConfig};
+use crate::sections::Backend;
 use crate::strategy::SamplingKind;
+use crate::values::{Duration, DurationError};
 use apollo_domain::{Architecture, MAX_WAIT_SECONDS, NodeId, OutputKind};
 use std::path::Path;
 
@@ -111,7 +111,7 @@ impl Config {
             ("limits.max_download", &self.limits.max_download),
             ("limits.max_text", &self.limits.max_text),
         ] {
-            if let Err(e) = crate::units::parse_size(value) {
+            if let Err(e) = crate::values::parse_size(value) {
                 errs.push(format!("{key}: {e}"));
             }
         }
