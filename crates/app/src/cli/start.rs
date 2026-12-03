@@ -1,6 +1,6 @@
 //! `start`: load config, apply run-only overrides, optionally daemonize, serve.
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -8,14 +8,18 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use clap::Args;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use apollo_config::{Allowlist, Config, Overrides, TlsConfig};
-use apollo_domain::{IpAddrExt, SystemTimeExt};
-use apollo_engine::{Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step, WebhookSink};
+use apollo_config::{Config, Overrides, TlsConfig};
+use apollo_domain::SystemTimeExt;
+use apollo_engine::{Engine, Lifecycle, Step};
+use apollo_server::AuthInterceptor;
 
 use crate::allow::{Bound, Guard, Guarded, Published};
-use crate::ext::AllowlistExt;
+use crate::ext::{
+    AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, LifecycleExt,
+    MetricsConfigExt, TlsConfigExt,
+};
 
 #[derive(Args)]
 pub(super) struct StartArgs {
@@ -81,7 +85,7 @@ pub(super) fn run(args: &StartArgs) -> anyhow::Result<()> {
         },
     };
     let config = source.load()?;
-    check_ports(&config)?;
+    config.check_ports()?;
 
     if args.daemon {
         return spawn_detached(args);
@@ -107,7 +111,7 @@ async fn serve(
 ) -> anyhow::Result<()> {
     let log_filter = init_tracing(&config.app.log_level);
     let lc = Lifecycle::new();
-    stop_on_signals(lc.clone());
+    lc.stop_on_signals();
     // First, so probes answer while the steps below run.
     let health = crate::health::start(&config, &lc).await?;
     let run = Run {
@@ -120,42 +124,6 @@ async fn serve(
         hangup: true,
     };
     serve_with(config, run, lc).await
-}
-
-/// The listeners' ports checked on the addresses their hosts resolve to,
-/// before anything binds: validation compares the hosts as written, so a
-/// hostname that is another listener's IP passes it. A host that doesn't
-/// resolve is left to its listener, which reports it.
-fn check_ports(config: &Config) -> anyhow::Result<()> {
-    let resolved: Vec<(&str, SocketAddr)> = config
-        .listeners()
-        .into_iter()
-        .filter_map(|(field, host, port)| {
-            let addr = (host, port).to_socket_addrs().ok()?.next()?;
-            Some((field, addr))
-        })
-        .collect();
-    let clashes = port_clashes(&resolved);
-    if clashes.is_empty() {
-        return Ok(());
-    }
-    Err(apollo_config::ConfigError::Validation(clashes)).context("config is invalid")
-}
-
-/// A message for each two of `listeners` (field, address) that share a port
-/// where their addresses overlap.
-fn port_clashes(listeners: &[(&str, SocketAddr)]) -> Vec<String> {
-    let mut clashes = Vec::new();
-    for (i, &(field, addr)) in listeners.iter().enumerate() {
-        for &(other, other_addr) in &listeners[..i] {
-            if addr.port() == other_addr.port() && addr.ip().overlaps(other_addr.ip()) {
-                clashes.push(format!(
-                    "{field} {addr} is also {other} {other_addr}: give each listener its own port"
-                ));
-            }
-        }
-    }
-    clashes
 }
 
 /// What [`serve_with`] needs besides the config: where the config comes
@@ -179,26 +147,29 @@ struct Run {
 /// Start, following `lc`, and serve until it stops. A stop during startup
 /// ends the start, handing back what recovery took, and returns `Ok`.
 async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<()> {
-    log_stop_budget(&config.app);
+    config.app.log_stop_budget();
 
     let addr = (config.app.endpoint.as_str(), config.app.port)
         .to_socket_addrs()
         .with_context(|| format!("resolving {}:{}", config.app.endpoint, config.app.port))?
         .next()
         .ok_or_else(|| anyhow!("no address for {}:{}", config.app.endpoint, config.app.port))?;
-    let metrics_allow = metrics_allowlist(&config)?;
+    let metrics_allow = config.metrics.allowed()?;
 
     // open() runs migrations internally.
-    let Some(storage) = unless_stopped(&lc, apollo_storage::open(&config.database)).await else {
-        return stopped_starting(&lc, None).await;
+    let Some(storage) = lc
+        .unless_stopped(apollo_storage::open(&config.database))
+        .await
+    else {
+        return lc.stopped_starting(None).await;
     };
     let storage = storage.context("opening storage")?;
 
-    let webhook = webhook_sink(&config)?;
+    let webhook = config.webhook_sink()?;
 
     // Engine::with_lifecycle spawns background tasks, so it must run inside
     // the runtime.
-    let node = node_id(&config).context("reading the node id")?;
+    let node = config.node_id().context("reading the node id")?;
     let config = Arc::new(config);
     // Kept for the shared auth key and revocations.
     let db = Arc::clone(&storage);
@@ -222,12 +193,15 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
     }
 
     lc.starting(Step::ConfiguringAuth);
-    let Some(auth) = unless_stopped(&lc, configure_auth(&config, &db, engine.node())).await else {
-        return stopped_starting(&lc, Some(&engine)).await;
+    let Some(auth) = lc
+        .unless_stopped(AuthInterceptor::configure(&config, &db, engine.node()))
+        .await
+    else {
+        return lc.stopped_starting(Some(&engine)).await;
     };
     let auth = auth?;
     auth.watch_revocations(REVOCATION_POLL);
-    let tls = load_tls(config.tls.as_ref())?;
+    let tls = config.tls.as_ref().map(TlsConfig::settings).transpose()?;
 
     // Take the port before any task: a second start on the same database
     // (and port) must fail before it claims anything.
@@ -249,9 +223,9 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
     // tasks matching against less than the list. One not created yet stays
     // unloaded (its models' tasks fail as unavailable) until CreateList.
     lc.starting(Step::LoadingBlocklists);
-    let loaded = unless_stopped(&lc, engine.load_blocklists()).await;
+    let loaded = lc.unless_stopped(engine.load_blocklists()).await;
     let Some(loaded) = loaded else {
-        return stopped_starting(&lc, Some(&engine)).await;
+        return lc.stopped_starting(Some(&engine)).await;
     };
     loaded.context("loading the blocklists from the database")?;
 
@@ -261,8 +235,8 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
     lc.starting(Step::RecoveringTasks);
     // A stop drops only this wait: recovery runs in a task of its own to its
     // next safe point, and the hand-back waits for it.
-    let resumed = match unless_stopped(&lc, engine.recover()).await {
-        None => return stopped_starting(&lc, Some(&engine)).await,
+    let resumed = match lc.unless_stopped(engine.recover()).await {
+        None => return lc.stopped_starting(Some(&engine)).await,
         Some(Ok(n)) => n,
         Some(Err(e)) => {
             // Hand back whatever it took before failing.
@@ -291,20 +265,18 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
         config_file: run.config_file.map(|p| p.display().to_string()),
         database: match config.database.backend {
             // Instances sharing the database tell each other apart by node.
-            apollo_config::Backend::Surrealdb => format!(
-                "{} (node {})",
-                describe_database(&config.database),
-                engine.node()
-            ),
-            _ => describe_database(&config.database),
+            apollo_config::Backend::Surrealdb => {
+                format!("{} (node {})", config.database.describe(), engine.node())
+            }
+            _ => config.database.describe(),
         },
         log_file: std::env::var(DAEMON_LOG_ENV).ok(),
     };
     let _status_socket = start_status_socket(&engine, &info, &reloader, run.status_socket);
 
-    stop_after_drain_delay(engine.clone());
+    engine.stop_after_drain_delay();
     lc.starting(Step::LoadingModels);
-    ready_after_preloads(engine.clone());
+    engine.ready_after_preloads();
     let health = apollo_server::Health::new(&lc).await;
     tracing::info!(%addr, models = config.model_count(), "apollo listening");
     // Stopping closes the port; the drain timeout (as the config says when
@@ -332,196 +304,6 @@ async fn serve_with(config: Config, run: Run, lc: Lifecycle) -> anyhow::Result<(
     Ok(())
 }
 
-/// A Ctrl-C or SIGTERM drains; one while draining (or later) stops at once.
-fn stop_on_signals(lc: Lifecycle) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    // Listening from here on, so no signal is lost while one is handled.
-    match crate::daemon::Signals::listen() {
-        Ok(mut signals) => {
-            tokio::spawn(async move {
-                loop {
-                    signals.recv().await;
-                    if tx.send(()).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-        Err(e) => tracing::warn!(
-            error = %e,
-            "can't listen for SIGTERM and Ctrl-C: they won't drain the server"
-        ),
-    }
-    stop_on(lc, rx);
-}
-
-/// Each signal on `signals`: the first drains (drained by hand or not), any
-/// later one stops at once.
-fn stop_on(lc: Lifecycle, mut signals: mpsc::UnboundedReceiver<()>) {
-    tokio::spawn(async move {
-        while signals.recv().await.is_some() {
-            if lc.drain() {
-                tracing::info!("shutdown signal received; draining (a second one stops at once)");
-            } else {
-                tracing::warn!("another shutdown signal: stopping at once");
-                lc.force();
-            }
-        }
-    });
-}
-
-/// `step`, unless a stop is asked for first: then it is dropped, and `None`.
-async fn unless_stopped<T>(lc: &Lifecycle, step: impl Future<Output = T>) -> Option<T> {
-    tokio::select! {
-        biased;
-        () = lc.reached(Phase::Draining) => None,
-        done = step => Some(done),
-    }
-}
-
-/// End a start that a stop interrupted: hand back what recovery took
-/// (within the hand-back limit), unless a second signal says to stop at once.
-async fn stopped_starting(lc: &Lifecycle, engine: Option<&Engine>) -> anyhow::Result<()> {
-    lc.stopping();
-    tracing::info!("stopped while starting");
-    if let Some(engine) = engine {
-        tokio::select! {
-            _ = engine.hand_back() => {}
-            () = lc.until_forced() => {
-                tracing::warn!("stopping at once, without handing the tasks back");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Stop serving `[app].drain_delay_secs` after the drain begins (as the
-/// config says then), or at once when forced.
-fn stop_after_drain_delay(engine: Engine) {
-    tokio::spawn(async move {
-        let lc = engine.lifecycle().clone();
-        lc.reached(Phase::Draining).await;
-        let delay = Duration::from_secs(engine.config().app.drain_delay_secs.into());
-        if !delay.is_zero() {
-            tracing::info!(
-                ?delay,
-                "unready, and still serving while load balancers stop sending work here"
-            );
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {}
-                () = lc.until_forced() => {}
-            }
-        }
-        lc.stopping();
-    });
-}
-
-/// Serving, once every pinned model has tried its first load (loaded or
-/// not), unless a stop comes first.
-fn ready_after_preloads(engine: Engine) {
-    tokio::spawn(async move {
-        let lc = engine.lifecycle().clone();
-        tokio::select! {
-            () = engine.preloads_attempted() => {}
-            () = lc.reached(Phase::Draining) => return,
-        }
-        lc.serving();
-        if lc.ready() {
-            tracing::info!("apollo ready");
-        } else if lc.drained() && lc.phase() == Phase::Serving {
-            tracing::info!("apollo serving, but drained: `apollo drain --undo` makes it ready");
-        }
-    });
-}
-
-/// `apollo drain` (`drain`), or `apollo drain --undo`: take this instance out
-/// of rotation, or back in.
-#[cfg(unix)]
-fn drain_by_hand(lc: &Lifecycle, drain: bool) -> crate::status::DrainOutcome {
-    let changed = lc.set_drained(drain);
-    if changed && drain {
-        tracing::info!(
-            "drained (apollo drain): unready with weight 0, and taking no work over; \
-             still serving what it is sent"
-        );
-    } else if changed {
-        tracing::info!(ready = lc.ready(), "undrained (apollo drain --undo)");
-    }
-    crate::status::DrainOutcome {
-        drained: lc.drained(),
-        changed,
-        phase: lc.phase().name().to_string(),
-        ready: lc.ready(),
-    }
-}
-
-/// Log the longest a stop takes, for the process manager's grace period.
-fn log_stop_budget(app: &apollo_config::AppConfig) {
-    let hand_back = HAND_BACK_LIMIT.as_secs();
-    let delay = app.drain_delay_secs;
-    match app.drain_timeout_secs {
-        0 => tracing::info!(
-            drain_delay_secs = delay,
-            "a stop waits for the open calls with no time limit ([app].drain_timeout_secs = 0)"
-        ),
-        timeout => {
-            let budget = u64::from(delay) + u64::from(timeout) + hand_back;
-            tracing::info!(
-                "a stop takes at most {budget}s (drain delay {delay}s + drain timeout {timeout}s \
-                 + {hand_back}s to hand tasks back): give it that long, e.g. \
-                 terminationGracePeriodSeconds >= {budget}"
-            );
-        }
-    }
-}
-
-/// This instance's node id: `[app].node_id`, or one kept in the state directory
-/// for its upload directory (two instances on one machine with their own cache
-/// directories are two nodes), made on first use.
-pub(super) fn node_id(config: &Config) -> anyhow::Result<String> {
-    if let Some(node) = &config.app.node_id {
-        return Ok(node.clone());
-    }
-    let uploads = match &config.app.cache_dir {
-        Some(dir) => PathBuf::from(dir),
-        None => dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("apollo"),
-    };
-    // The same string whether or not the directory exists yet (it's made by
-    // the first upload), so the id doesn't change once it does.
-    let uploads = std::path::absolute(&uploads).unwrap_or(uploads);
-    let uploads = uploads
-        .to_string_lossy()
-        .trim_end_matches(std::path::MAIN_SEPARATOR)
-        .to_string();
-    // FNV-1a: a stable name for the directory, not a security boundary.
-    let key = uploads.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    let path = crate::daemon::state_dir()?.join(format!("node-{key:016x}"));
-    let read = |path: &std::path::Path| -> Option<String> {
-        let id = std::fs::read_to_string(path).ok()?.trim().to_string();
-        (!id.is_empty()).then_some(id)
-    };
-    if let Some(id) = read(&path) {
-        return Ok(id);
-    }
-    // Written aside, then linked into place: two starts racing agree on one.
-    let id = format!("n-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, &id).with_context(|| format!("writing {}", tmp.display()))?;
-    let linked = std::fs::hard_link(&tmp, &path);
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => Ok(id),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            read(&path).ok_or_else(|| anyhow!("{} is empty", path.display()))
-        }
-        Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
-    }
-}
-
 /// Set by `start --daemon` for the detached child: the log file it writes to.
 const DAEMON_LOG_ENV: &str = "APOLLO_DAEMON_LOG";
 
@@ -536,18 +318,6 @@ struct ServerInfo {
     config_file: Option<String>,
     database: String,
     log_file: Option<String>,
-}
-
-/// The `[webhook]` sink for `config`, if it has one and it's enabled.
-fn webhook_sink(config: &Config) -> anyhow::Result<Option<Arc<dyn WebhookSink>>> {
-    match &config.webhook {
-        Some(w) if w.enabled => {
-            let sink = apollo_server::GrpcWebhookSink::new(&w.url, w.secret.clone())
-                .context("configuring webhook client")?;
-            Ok(Some(Arc::new(sink) as Arc<dyn WebhookSink>))
-        }
-        _ => Ok(None),
-    }
 }
 
 /// Re-reads the config and applies it to the running server (`apollo reload`,
@@ -571,13 +341,13 @@ impl Reloader {
     async fn reload(&self) -> anyhow::Result<crate::status::ReloadOutcome> {
         let config = self.source.load()?;
         // A list that can't match the running listener keeps the running config.
-        let metrics_allow = metrics_allowlist(&config)?;
+        let metrics_allow = config.metrics.allowed()?;
         let warnings = match (&self.metrics, &metrics_allow) {
             (Some(bound), Some(list)) => bound.check("metrics.allow", list)?,
             _ => Vec::new(),
         };
         let next_start = self.check_health_allow(&config);
-        let webhook = webhook_sink(&config)?;
+        let webhook = config.webhook_sink()?;
         let level = config.app.log_level.clone();
         let report = self.engine.reload(config, webhook).await?;
         // `allow` is reloadable, so the list read is the one applied.
@@ -665,11 +435,6 @@ fn reload_on_hangup(reloader: Reloader) {
     let _ = reloader;
 }
 
-/// `[metrics].allow` parsed: `None` admits everyone.
-fn metrics_allowlist(config: &Config) -> anyhow::Result<Option<Arc<Allowlist>>> {
-    Allowlist::parsed("metrics.allow", config.metrics.allowlist())
-}
-
 /// Serve `GET /metrics` when `[metrics]` is enabled, to the peers the list
 /// in `rules` admits. The listener runs until the process exits. Returns its
 /// socket.
@@ -739,19 +504,6 @@ async fn metrics_handler(
         )],
         engine.metrics_text().await,
     )
-}
-
-/// The configured database, without credentials.
-fn describe_database(db: &apollo_config::DatabaseConfig) -> String {
-    use apollo_config::Backend;
-    match db.backend {
-        Backend::Sqlite => format!("sqlite {}", db.sqlite.clone().unwrap_or_default().path),
-        Backend::Surrealdb => match &db.surrealdb {
-            Some(s) => format!("surrealdb {} ({}/{})", s.url, s.namespace, s.database),
-            None => "surrealdb".into(),
-        },
-        Backend::Postgres => "postgres".into(),
-    }
 }
 
 /// Fail when a server answers on the status socket at `path`, or where the
@@ -834,7 +586,7 @@ fn serve_status(
         let reloader = reloader.clone();
         async move { reloader.reload().await }
     };
-    crate::status::serve_socket(path, report, reload, move |drain| drain_by_hand(&lc, drain))
+    crate::status::serve_socket(path, report, reload, move |drain| lc.drain_by_hand(drain))
 }
 
 #[cfg(not(unix))]
@@ -943,162 +695,6 @@ async fn build_report(engine: &Engine, info: &ServerInfo) -> crate::status::Stat
 /// How often a running server re-checks the token revocation file.
 const REVOCATION_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Read the `[tls]` PEM files, if configured.
-fn load_tls(tls: Option<&TlsConfig>) -> anyhow::Result<Option<apollo_server::TlsSettings>> {
-    let Some(tls) = tls else {
-        return Ok(None);
-    };
-    let read = |what: &str, path: &str| {
-        std::fs::read(path).with_context(|| format!("reading [tls].{what} {path}"))
-    };
-    Ok(Some(apollo_server::TlsSettings {
-        cert_pem: read("cert_file", &tls.cert_file)?,
-        key_pem: read("key_file", &tls.key_file)?,
-        client_ca_pem: tls
-            .client_ca_file
-            .as_deref()
-            .map(|p| read("client_ca_file", p))
-            .transpose()?,
-    }))
-}
-
-/// Build the auth interceptor. Authentication is on unless the config says
-/// `[auth] enabled = false`; without a configured `public_key` the server uses
-/// (creating it on first start) the local keypair that `apollo token` reads.
-async fn configure_auth(
-    config: &Config, storage: &Arc<dyn apollo_storage::Storage>, node: &str,
-) -> anyhow::Result<apollo_server::AuthInterceptor> {
-    use super::keys::{KeyChoice, within_db_timeout};
-    let auth = &config.auth;
-    if !auth.enabled {
-        tracing::warn!(
-            "authentication is DISABLED ([auth] enabled = false): anyone who can reach this \
-             port can submit work and read results"
-        );
-        if !auth.blocklist_subjects.is_empty() {
-            tracing::warn!(
-                "[auth].blocklist_subjects has no effect with authentication disabled: the \
-                 Blocklist service refuses every call"
-            );
-        }
-        return Ok(apollo_server::AuthInterceptor::disabled());
-    }
-    let shared = storage.shared().then(|| storage.as_ref());
-    let local_path = super::keys::local_key_path()?;
-    let secs = config.database.timeout;
-    let (public_key, choice) = within_db_timeout(
-        secs,
-        super::keys::resolve_public_key(auth, shared, node, &local_path),
-    )
-    .await
-    .context("resolving the auth public key")?;
-    let path = local_path.display();
-    match &choice {
-        KeyChoice::Local { created } => {
-            if *created {
-                tracing::info!(%path, "generated a new signing keypair");
-            }
-            tracing::info!(
-                %path,
-                "PASETO authentication enabled (local keypair); mint client tokens with \
-                 `apollo token --subject NAME`"
-            );
-        }
-        KeyChoice::Configured { published: false } if shared.is_none() => {
-            tracing::info!("PASETO authentication enabled (configured public key)");
-        }
-        KeyChoice::Configured { published } => tracing::info!(
-            key = %public_key,
-            "PASETO authentication enabled (configured public key, {})",
-            if *published {
-                "published to the database"
-            } else {
-                "matches the database's"
-            }
-        ),
-        KeyChoice::Published { created } => {
-            if *created {
-                tracing::info!(%path, "generated a new signing keypair");
-            }
-            tracing::info!(
-                %path,
-                key = %public_key,
-                "PASETO authentication enabled: published this host's public key to the \
-                 database; every instance sharing it verifies tokens with it — mint tokens on \
-                 this host"
-            );
-        }
-        KeyChoice::SharedLocal => tracing::info!(
-            %path,
-            key = %public_key,
-            "PASETO authentication enabled (local keypair, which is the database's shared key)"
-        ),
-        KeyChoice::Database { node: from, local } => {
-            let from = from.as_deref().unwrap_or("(unknown)");
-            match local {
-                None => tracing::info!(
-                    key = %public_key,
-                    node = from,
-                    "PASETO authentication enabled, with the database's shared public key; mint \
-                     tokens on that node or with its secret key"
-                ),
-                Some((_, true)) => tracing::info!(
-                    key = %public_key,
-                    node = from,
-                    "PASETO authentication enabled: another instance published its key first; \
-                     using it"
-                ),
-                Some((_, false)) => tracing::warn!(
-                    %path,
-                    key = %public_key,
-                    node = from,
-                    "this host's local keypair is not the database's shared key: tokens signed \
-                     with it are rejected here and on every instance sharing the database"
-                ),
-            }
-        }
-    }
-    let revocation_file = super::keys::revocation_file(auth)?;
-    if !auth.admin_subjects.is_empty() {
-        tracing::info!(admins = ?auth.admin_subjects, "admin subjects may access every task");
-    }
-    if !auth.blocklist_subjects.is_empty() {
-        tracing::info!(
-            subjects = ?auth.blocklist_subjects,
-            "blocklist subjects may use the Blocklist service"
-        );
-    }
-    let shared_revocations = shared.map(|_| {
-        Arc::new(super::keys::DbRevocations(Arc::clone(storage)))
-            as Arc<dyn apollo_server::RevocationSource>
-    });
-    let interceptor = apollo_server::AuthInterceptor::new(apollo_server::AuthSettings {
-        public_key,
-        admin_subjects: auth.admin_subjects.clone(),
-        blocklist_subjects: auth.blocklist_subjects.clone(),
-        revocation_file: Some(revocation_file.clone()),
-        shared_revocations,
-    })
-    .context("configuring authentication")?;
-    if shared.is_some() {
-        within_db_timeout(secs, async {
-            interceptor
-                .load_shared_revocations()
-                .await
-                .map_err(|e| anyhow!(e))
-        })
-        .await
-        .context("reading token revocations from the database")?;
-        tracing::info!(
-            file = %revocation_file.display(),
-            "token revocations: the file and the database (polled every 10 s)"
-        );
-    } else {
-        tracing::info!(file = %revocation_file.display(), "token revocation list (watched for changes)");
-    }
-    Ok(interceptor)
-}
-
 /// Changes the log filter of the running subscriber.
 type LogFilter =
     tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>;
@@ -1193,6 +789,9 @@ fn spawn_detached(args: &StartArgs) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use apollo_engine::Phase;
+    use tokio::sync::mpsc;
+
     use super::*;
     use crate::testing::{PROMPT, assert_in, get, start_health};
 
@@ -1217,87 +816,6 @@ mod tests {
              categories = {{ 1 = \"known\" }}\n",
             list.display()
         )
-    }
-
-    #[test]
-    fn listeners_clash_where_their_resolved_addresses_overlap() {
-        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        let clashes = |listeners: &[(&str, &str)]| {
-            let listeners: Vec<(&str, SocketAddr)> =
-                listeners.iter().map(|&(f, a)| (f, at(a))).collect();
-            port_clashes(&listeners)
-        };
-        assert_eq!(
-            clashes(&[
-                ("app.port", "127.0.0.1:8080"),
-                ("metrics.port", "127.0.0.1:8080")
-            ]),
-            [
-                "metrics.port 127.0.0.1:8080 is also app.port 127.0.0.1:8080: \
-              give each listener its own port"
-            ]
-        );
-        assert_eq!(
-            clashes(&[
-                ("app.port", "0.0.0.0:8080"),
-                ("metrics.port", "127.0.0.1:8080")
-            ])
-            .len(),
-            1
-        );
-        assert_eq!(
-            clashes(&[("app.port", "[::]:8080"), ("metrics.port", "10.0.0.5:8080")]).len(),
-            1
-        );
-        let apart: &[&[(&str, &str)]] = &[
-            &[
-                ("app.port", "[::1]:8080"),
-                ("metrics.port", "127.0.0.1:8080"),
-            ],
-            &[
-                ("app.port", "127.0.0.1:8080"),
-                ("metrics.port", "127.0.0.1:8081"),
-            ],
-            &[
-                ("app.port", "10.0.0.5:8080"),
-                ("metrics.port", "10.0.0.6:8080"),
-            ],
-        ];
-        for listeners in apart {
-            assert_eq!(clashes(listeners), Vec::<String>::new(), "{listeners:?}");
-        }
-    }
-
-    #[test]
-    fn a_hostname_that_is_another_listeners_address_fails_the_start() {
-        // Resolving `localhost` reads the hosts file; nothing binds.
-        let local = ("localhost", 0)
-            .to_socket_addrs()
-            .unwrap()
-            .next()
-            .unwrap()
-            .ip();
-        let config = |metrics: &str| {
-            let toml = format!(
-                "[app]\nendpoint = \"localhost\"\nport = 9464\n\
-                 [metrics]\nenabled = true\nendpoint = \"{metrics}\"\n"
-            );
-            let config = toml.parse::<Config>().unwrap();
-            // Validation compares the hosts as written: it can't tell.
-            config.validate().expect("valid as written");
-            config
-        };
-        let err = check_ports(&config(&local.to_string())).unwrap_err();
-        let addr = SocketAddr::new(local, 9464);
-        assert!(
-            format!("{err:#}").contains(&format!(
-                "metrics.port {addr} is also app.port {addr}: give each listener its own port"
-            )),
-            "{err:#}"
-        );
-        // The other loopback address is apart.
-        let other = if local.is_ipv4() { "::1" } else { "127.0.0.1" };
-        check_ports(&config(other)).unwrap();
     }
 
     /// A [`Run`] whose PID file and status socket are in `dir`, which reads
@@ -1342,7 +860,7 @@ mod tests {
         assert_in(&engine, dir);
         let (published, rules) = watch::channel(Published {
             generation: engine.config_generation().0,
-            metrics: metrics_allowlist(&config).unwrap(),
+            metrics: config.metrics.allowed().unwrap(),
         });
         let metrics = start_metrics(&config.metrics, engine.clone(), rules)
             .await
@@ -1358,16 +876,6 @@ mod tests {
             metrics,
             health,
         }
-    }
-
-    #[tokio::test]
-    async fn a_disabled_webhook_builds_no_sink() {
-        let config = |toml: &str| toml.parse::<Config>().unwrap();
-        let on = "[webhook]\nurl = \"http://127.0.0.1:1\"\n";
-        assert!(webhook_sink(&config(on)).unwrap().is_some());
-        let off = format!("{on}enabled = false\n");
-        assert!(webhook_sink(&config(&off)).unwrap().is_none());
-        assert!(webhook_sink(&config("")).unwrap().is_none());
     }
 
     #[cfg(unix)]
@@ -1388,7 +896,7 @@ mod tests {
         let config = toml.parse::<Config>().unwrap();
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
-        let sink = webhook_sink(&config).unwrap();
+        let sink = config.webhook_sink().unwrap();
         let engine = Engine::new(Arc::new(config.clone()), Arc::new(stalled), sink);
         assert_in(&engine, &dir);
         let (_tx, rx) = watch::channel(Published {
@@ -1406,7 +914,7 @@ mod tests {
             mutual_tls: false,
             auth: false,
             config_file: None,
-            database: describe_database(&config.database),
+            database: config.database.describe(),
             log_file: None,
         };
         let scrape = || async move {
@@ -1464,7 +972,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         let (health, agent) = start_with_agent("", &lc).await;
         let agent_line = || async move {
             let mut stream = tokio::net::TcpStream::connect(agent).await.unwrap();
@@ -1592,7 +1100,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
         let config = config_in(&dir, app, "").parse::<Config>().unwrap();
         let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
@@ -1640,7 +1148,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
         // A server from an earlier build: its PID file is unlocked, so here
         // the running one locks another path.
@@ -1682,7 +1190,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         // A drain delay the test never waits out.
         let app = "endpoint = \"127.0.0.1\"\nport = 0\ndrain_delay_secs = 600\n";
         let config = config_in(&dir, app, "").parse::<Config>().unwrap();
@@ -1716,7 +1224,7 @@ mod tests {
         let config = config_in(&dir, app, model).parse::<Config>().unwrap();
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
         until("never ready", Duration::from_secs(5), || {
             lc.ready() || served.is_finished()
@@ -1758,7 +1266,7 @@ mod tests {
 
         let lc = Lifecycle::new();
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         let served = tokio::spawn(serve_with(config, run_in(&dir, None), lc.clone()));
         let _download = tokio::time::timeout(Duration::from_secs(5), source.accept())
             .await
@@ -1797,7 +1305,7 @@ mod tests {
         let lc = Lifecycle::new();
         let (engine, gate) = engine_in(&dir, &lc, false).await;
         let (signal, signals) = mpsc::unbounded_channel();
-        stop_on(lc.clone(), signals);
+        lc.stop_on(signals);
         lc.starting(Step::RecoveringTasks);
 
         // The first signal ends the start, which hands the tasks back to a
@@ -1810,7 +1318,7 @@ mod tests {
         .await;
         let ended = tokio::spawn({
             let lc = lc.clone();
-            async move { stopped_starting(&lc, Some(&engine)).await }
+            async move { lc.stopped_starting(Some(&engine)).await }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!ended.is_finished(), "the store answered");
@@ -1824,21 +1332,6 @@ mod tests {
             .unwrap();
         assert!(ended.is_ok(), "{ended:?}");
         assert!(lc.forced());
-    }
-
-    #[tokio::test]
-    async fn signals_that_come_together_are_each_handled() {
-        let lc = Lifecycle::new();
-        lc.serving();
-        let (signal, signals) = mpsc::unbounded_channel();
-        // Both arrive before the loop has handled the first.
-        signal.send(()).unwrap();
-        signal.send(()).unwrap();
-        stop_on(lc.clone(), signals);
-        tokio::time::timeout(Duration::from_secs(1), lc.until_forced())
-            .await
-            .expect("the second one stops at once");
-        assert_eq!(lc.phase(), Phase::Stopping);
     }
 
     #[tokio::test]
@@ -2027,7 +1520,7 @@ mod tests {
         );
         assert_in(&engine, &dir);
         lc.starting(Step::LoadingModels);
-        ready_after_preloads(engine.clone());
+        engine.ready_after_preloads();
 
         // Not ready while it loads...
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

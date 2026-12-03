@@ -1,3 +1,25 @@
 mod allowlist;
+mod app_config;
+mod auth_interceptor;
+mod config;
+mod database;
+mod database_config;
+mod engine;
+mod lifecycle;
+mod metrics_config;
+mod phase;
+mod shared_key;
+mod tls_config;
 
 pub(crate) use allowlist::AllowlistExt;
+pub(crate) use app_config::AppConfigExt;
+pub(crate) use auth_interceptor::AuthInterceptorExt;
+pub(crate) use config::ConfigExt;
+pub(crate) use database::DatabaseExt;
+pub(crate) use database_config::DatabaseConfigExt;
+pub(crate) use engine::EngineExt;
+pub(crate) use lifecycle::LifecycleExt;
+pub(crate) use metrics_config::MetricsConfigExt;
+pub(crate) use phase::PhaseExt;
+pub(crate) use shared_key::SharedKeyExt;
+pub(crate) use tls_config::TlsConfigExt;

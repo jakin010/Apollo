@@ -32,10 +32,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use apollo_config::{Allowlist, Config};
-use apollo_engine::{Database, Lifecycle, LoadSnapshot, Phase};
+use apollo_engine::{Lifecycle, LoadSnapshot, Phase};
 
 use crate::allow::{Bound, Guard, PeerAddr};
-use crate::ext::AllowlistExt;
+use crate::ext::{AllowlistExt, DatabaseExt, PhaseExt};
 
 /// How long a connection may take to send its request's headers.
 pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -203,8 +203,10 @@ fn respond(
 /// load,database`, or `not ready: …`; with `verbose`, the details as JSON.
 fn readiness(lc: &Lifecycle, strict: bool, verbose: bool) -> Response<Body> {
     let load = lc.load();
-    let phase_reason = not_ready(lc.phase(), lc.drained(), lc.since().elapsed());
-    let database_reason = stale(load.database);
+    let phase_reason = lc
+        .phase()
+        .not_ready_reason(lc.drained(), lc.since().elapsed());
+    let database_reason = load.database.stale_reason();
     let reason = match &phase_reason {
         Some(reason) => Some(reason),
         None if strict => database_reason.as_ref(),
@@ -231,17 +233,6 @@ fn readiness(lc: &Lifecycle, strict: bool, verbose: bool) -> Response<Body> {
         response.headers_mut().insert("x-envoy-degraded", flag);
     }
     response
-}
-
-/// Why `/readyz/strict` fails for `database`: `database (no contact 47s)`.
-fn stale(database: Database) -> Option<String> {
-    match database {
-        Database::Stale { last_contact } => Some(format!(
-            "database (no contact {}s)",
-            last_contact.elapsed().as_secs()
-        )),
-        _ => None,
-    }
 }
 
 /// Whether the query asks for `verbose`.
@@ -332,22 +323,6 @@ fn rounded(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-/// Why a lifecycle in `phase` (for `elapsed`), `drained` or not, isn't
-/// ready for work, as `/readyz` says it: `starting (recovering tasks, 41s)`,
-/// `drained`, `draining`, `stopping`. `None` when it is ready.
-fn not_ready(phase: Phase, drained: bool, elapsed: Duration) -> Option<String> {
-    match phase {
-        Phase::Serving if drained => Some("drained".into()),
-        Phase::Serving => None,
-        Phase::Starting(step) => Some(format!(
-            "starting ({}, {}s)",
-            step.name(),
-            elapsed.as_secs()
-        )),
-        Phase::Draining | Phase::Stopping => Some(phase.name().to_string()),
-    }
-}
-
 /// A plain-text answer that no cache keeps.
 fn reply(status: StatusCode, body: String) -> Response<Body> {
     answer(status, body, "text/plain; charset=utf-8")
@@ -373,7 +348,7 @@ mod tests {
     use std::time::Instant;
 
     use apollo_engine::testing::Stalled;
-    use apollo_engine::{Engine, ModelLoad, Preload, Step};
+    use apollo_engine::{Database, Engine, ModelLoad, Preload, Step};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -429,30 +404,6 @@ mod tests {
         std::time::Instant::now()
             .checked_sub(Duration::from_secs(secs))
             .unwrap()
-    }
-
-    #[test]
-    fn the_reason_names_the_step_and_how_long_it_has_run() {
-        let secs = Duration::from_secs(41);
-        for drained in [false, true] {
-            assert_eq!(
-                not_ready(Phase::Starting(Step::RecoveringTasks), drained, secs).as_deref(),
-                Some("starting (recovering tasks, 41s)")
-            );
-            assert_eq!(
-                not_ready(Phase::Draining, drained, secs).as_deref(),
-                Some("draining")
-            );
-            assert_eq!(
-                not_ready(Phase::Stopping, drained, secs).as_deref(),
-                Some("stopping")
-            );
-        }
-        assert_eq!(not_ready(Phase::Serving, false, secs), None);
-        assert_eq!(
-            not_ready(Phase::Serving, true, secs).as_deref(),
-            Some("drained")
-        );
     }
 
     #[tokio::test]

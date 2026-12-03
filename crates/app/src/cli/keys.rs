@@ -22,7 +22,6 @@
 //! database, which every instance reads, and `publish-key` stores (or with
 //! `--replace` rotates) the shared key.
 
-use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +39,8 @@ use pasetors::version4::V4;
 use apollo_config::{AuthConfig, Config};
 use apollo_domain::Revocation;
 use apollo_storage::{SharedKey, Storage};
+
+use crate::ext::{ConfigExt, DatabaseConfigExt, SharedKeyExt};
 
 #[derive(Args)]
 pub(super) struct KeygenArgs {}
@@ -79,10 +80,12 @@ pub(super) struct TokenArgs {
 pub(super) fn run_token(args: &TokenArgs) -> Result<()> {
     let secret = load_secret(args.secret_key_file.as_deref())?;
     if !args.no_db_check
-        && let Some(config) = load_config(args.config.as_deref())?
+        && let Some(config) = Config::load_if_present(args.config.as_deref())?
     {
         let public = public_of(&secret)?;
-        let stored = with_shared_db(&config, |db| async move { Ok(db.auth_key().await?) })
+        let stored = config
+            .database
+            .with_shared(|db| async move { Ok(db.auth_key().await?) })
             .context(
                 "checking the key against the shared database; pass --no-db-check to mint \
                  without checking",
@@ -150,7 +153,7 @@ pub(super) fn run_revoke(args: RevokeArgs) -> Result<()> {
         (_, _, Some(subject)) => Revocation::Subject(subject.trim().to_string()),
         _ => unreachable!("clap requires one target"),
     };
-    let config = load_config(args.config.as_deref())?;
+    let config = Config::load_if_present(args.config.as_deref())?;
     if config.is_none() {
         eprintln!(
             "note: no config at {}: only this host's revocation file is changed, not a database \
@@ -176,7 +179,7 @@ pub(super) fn run_revoke(args: RevokeArgs) -> Result<()> {
         Some(config) => {
             let entry = entry.clone();
             let undo = args.undo;
-            with_shared_db(config, move |db| async move {
+            config.database.with_shared(move |db| async move {
                 if undo {
                     Ok(db.remove_revocation(&entry).await?)
                 } else {
@@ -380,18 +383,18 @@ pub(super) fn run_publish_key(args: &PublishKeyArgs) -> Result<()> {
         }
         None => Config::load(None).context("loading the config")?,
     };
-    let node = super::start::node_id(&config).context("reading the node id")?;
+    let node = config.node_id().context("reading the node id")?;
     let replace = args.replace;
     let key = public.clone();
-    let outcome = with_shared_db(&config, move |db| async move {
-        publish(db.as_ref(), &key, &node, replace).await
-    })?
-    .ok_or_else(|| {
-        anyhow!(
-            "the database isn't shared (SQLite): servers use [auth].public_key or their local \
+    let outcome = config
+        .database
+        .with_shared(move |db| async move { publish(db.as_ref(), &key, &node, replace).await })?
+        .ok_or_else(|| {
+            anyhow!(
+                "the database isn't shared (SQLite): servers use [auth].public_key or their local \
              keypair"
-        )
-    })?;
+            )
+        })?;
     match outcome {
         Published::Stored => println!("published {public} as the shared key"),
         Published::Already => println!("{public} is already the shared key"),
@@ -436,7 +439,7 @@ async fn publish(db: &dyn Storage, public: &str, node: &str, replace: bool) -> R
             "the database already holds a different key ({}, published by node {}); pass \
              --replace to rotate",
             stored.public_key,
-            node_name(&stored)
+            stored.node_name()
         ))
     }
 }
@@ -493,7 +496,7 @@ pub(crate) async fn resolve_public_key(
                 .await
                 .context("publishing [auth].public_key")?,
         };
-        parse_public(&stored.public_key).map_err(|_| invalid_stored(&stored))?;
+        parse_public(&stored.public_key).map_err(|_| stored.invalid_error())?;
         if same_key(&stored.public_key, configured) {
             let published = was_empty && stored.node.as_deref() == Some(node);
             return Ok((configured.clone(), KeyChoice::Configured { published }));
@@ -504,7 +507,7 @@ pub(crate) async fn resolve_public_key(
              one key: remove [auth].public_key to use the database's, or rotate the database's \
              key with `apollo publish-key --replace`.",
             stored.public_key,
-            node_name(&stored)
+            stored.node_name()
         ));
     }
     if let Some(stored) = db
@@ -512,7 +515,7 @@ pub(crate) async fn resolve_public_key(
         .await
         .context("reading the shared public key")?
     {
-        parse_public(&stored.public_key).map_err(|_| invalid_stored(&stored))?;
+        parse_public(&stored.public_key).map_err(|_| stored.invalid_error())?;
         // Only compared with the shared key: one that can't be read is none.
         let local = local_public_key_at(local_path).unwrap_or_else(|e| {
             tracing::warn!(error = %format!("{e:#}"), "this host's local keypair can't be read; ignored");
@@ -538,7 +541,7 @@ pub(crate) async fn resolve_public_key(
         .publish_auth_key(&local, node)
         .await
         .context("publishing this host's public key")?;
-    parse_public(&stored.public_key).map_err(|_| invalid_stored(&stored))?;
+    parse_public(&stored.public_key).map_err(|_| stored.invalid_error())?;
     if same_key(&stored.public_key, &local) {
         Ok((local, KeyChoice::Published { created }))
     } else {
@@ -576,8 +579,8 @@ fn minting_key_matches(public: &str, stored: Option<&SharedKey>) -> Result<()> {
              --secret-key-file / APOLLO_SECRET_KEY), or rotate with `apollo publish-key \
              --replace`.",
             stored.public_key,
-            node_name(stored),
-            node_name(stored)
+            stored.node_name(),
+            stored.node_name()
         )),
         None => {
             eprintln!(
@@ -587,70 +590,6 @@ fn minting_key_matches(public: &str, stored: Option<&SharedKey>) -> Result<()> {
             Ok(())
         }
     }
-}
-
-/// `work` on the configured database, if instances share it (SurrealDB;
-/// `None` for SQLite), each step within `[database].timeout`.
-fn with_shared_db<T, F, Fut>(config: &Config, work: F) -> Result<Option<T>>
-where
-    F: FnOnce(Arc<dyn Storage>) -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("starting a runtime")?;
-    let secs = config.database.timeout;
-    runtime.block_on(async {
-        let connect = async {
-            apollo_storage::connect_shared(&config.database)
-                .await
-                .context("connecting to the database")
-        };
-        let Some(db) = within_db_timeout(secs, connect).await? else {
-            return Ok(None);
-        };
-        within_db_timeout(secs, work(db)).await.map(Some)
-    })
-}
-
-/// `work`, failing after `secs` seconds (`0`: no limit), as `[database].timeout`
-/// says.
-pub(crate) async fn within_db_timeout<T>(
-    secs: u32, work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    match secs {
-        0 => work.await,
-        secs => {
-            let limit = Duration::from_secs(secs.into());
-            tokio::time::timeout(limit, work)
-                .await
-                .map_err(|_| anyhow!("the database didn't answer within {limit:?}"))?
-        }
-    }
-}
-
-/// The config at `path`, or at the standard path if there is a file there;
-/// either must load.
-fn load_config(path: Option<&Path>) -> Result<Option<Config>> {
-    let path = match path {
-        Some(path) => path.to_path_buf(),
-        None => {
-            let path = Config::default_path();
-            match std::fs::metadata(&path) {
-                Ok(_) => path,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => {
-                    return Err(
-                        anyhow::Error::new(e).context(format!("reading {}", path.display()))
-                    );
-                }
-            }
-        }
-    };
-    Config::load(Some(&path))
-        .map(Some)
-        .with_context(|| format!("loading {}", path.display()))
 }
 
 /// The secret key `apollo token` signs with: from `file`, else
@@ -699,22 +638,9 @@ fn same_key(a: &str, b: &str) -> bool {
     }
 }
 
-fn node_name(key: &SharedKey) -> &str {
-    key.node.as_deref().unwrap_or("(unknown)")
-}
-
-fn invalid_stored(stored: &SharedKey) -> anyhow::Error {
-    anyhow!(
-        "the database's shared public key is invalid ({}, published by node {}); replace it \
-         with `apollo publish-key --replace`",
-        stored.public_key,
-        node_name(stored)
-    )
-}
-
 /// The revocation file: `[auth].revocation_file`, else `revoked_tokens` in the
 /// state directory.
-pub(super) fn revocation_file(auth: &AuthConfig) -> Result<PathBuf> {
+pub(crate) fn revocation_file(auth: &AuthConfig) -> Result<PathBuf> {
     match &auth.revocation_file {
         Some(path) => Ok(PathBuf::from(path)),
         None => Ok(crate::daemon::state_dir()?.join("revoked_tokens")),
@@ -749,7 +675,7 @@ fn token_id_of(token: &str) -> Result<String> {
 
 /// Path of the server's local signing keypair (used when `[auth].public_key` is
 /// not configured).
-pub(super) fn local_key_path() -> Result<PathBuf> {
+pub(crate) fn local_key_path() -> Result<PathBuf> {
     Ok(crate::daemon::state_dir()?.join("auth.key"))
 }
 

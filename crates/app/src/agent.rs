@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::allow::{Bound, Guard};
+use crate::ext::LifecycleExt;
 
 /// How long a connection stays open after its line, for the checker to read
 /// it and close.
@@ -92,22 +93,11 @@ async fn serve(mut listener: TcpListener, guard: Guard, lc: Lifecycle) {
         let Ok(slot) = slot else {
             return;
         };
-        let line = line(&lc);
+        let line = lc.agent_line();
         tokio::spawn(async move {
             answer(stream, &line).await;
             drop(slot);
         });
-    }
-}
-
-/// The agent's line for `lc` as it stands now: `up ready NN%` while ready,
-/// with NN its weight (1 to 100), otherwise `drain`.
-fn line(lc: &Lifecycle) -> String {
-    let ready = lc.ready();
-    if ready {
-        format!("up ready {}%\n", lc.load().weight(ready))
-    } else {
-        "drain\n".into()
     }
 }
 
@@ -130,7 +120,7 @@ mod tests {
     use std::io;
     use std::time::Instant;
 
-    use apollo_engine::{Database, LoadSnapshot, Step};
+    use apollo_engine::LoadSnapshot;
 
     use super::*;
     use crate::testing::{closed, engine_in, health_config, start_with_agent};
@@ -161,54 +151,6 @@ mod tests {
             .expect("closed after the line")
             .unwrap();
         answer
-    }
-
-    #[test]
-    fn the_line_follows_the_lifecycle() {
-        let lc = Lifecycle::new();
-        for step in [
-            Step::OpeningDatabase,
-            Step::ConfiguringAuth,
-            Step::LoadingBlocklists,
-            Step::RecoveringTasks,
-            Step::LoadingModels,
-        ] {
-            lc.starting(step);
-            assert_eq!(line(&lc), "drain\n", "{step:?}");
-        }
-        lc.serving();
-        // No sample yet: idle.
-        assert_eq!(line(&lc), "up ready 100%\n");
-        let busy = LoadSnapshot {
-            utilization: 0.42,
-            ..LoadSnapshot::default()
-        };
-        lc.publish_load(busy.clone());
-        assert_eq!(line(&lc), "up ready 60%\n");
-        // Full, it keeps the lowest weight; it is never 0% while ready.
-        lc.publish_load(LoadSnapshot {
-            utilization: 1.0,
-            ..LoadSnapshot::default()
-        });
-        assert_eq!(line(&lc), "up ready 1%\n");
-        // Out of touch with a shared database: weight 1.
-        lc.publish_load(LoadSnapshot {
-            database: Database::Stale {
-                last_contact: Instant::now(),
-            },
-            ..busy.clone()
-        });
-        assert_eq!(line(&lc), "up ready 1%\n");
-        // Drained by hand, and back.
-        lc.publish_load(busy);
-        assert!(lc.set_drained(true));
-        assert_eq!(line(&lc), "drain\n");
-        assert!(lc.set_drained(false));
-        assert_eq!(line(&lc), "up ready 60%\n");
-        assert!(lc.drain());
-        assert_eq!(line(&lc), "drain\n");
-        lc.stopping();
-        assert_eq!(line(&lc), "drain\n");
     }
 
     #[test]
