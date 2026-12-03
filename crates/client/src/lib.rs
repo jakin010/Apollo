@@ -22,6 +22,10 @@
 //! enough — you do not need `apollo-proto` directly. Build requests with the
 //! [`ClassifyRequestExt`] constructors.
 //!
+//! Where things are: `client` (the client and its builder), `dto` (upload
+//! start data), `ext` (request constructors, connection setup) and `webhook`
+//! (the receiver).
+//!
 //! ```no_run
 //! # async fn ex() -> Result<(), Box<dyn std::error::Error>> {
 //! use apollo_client::{ClassifyRequest, ClassifyRequestExt, Client, TaskState};

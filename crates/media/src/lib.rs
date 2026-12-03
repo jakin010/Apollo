@@ -9,6 +9,14 @@
 //! Boundary: this crate stays free of the inference and storage layers. The engine
 //! drives the scan — pull the plan from a [`Planner`], extract and classify
 //! frames in batches, persist, and stop on early-exit — using the helpers here.
+//!
+//! - `dto`      — data types: fetch limits, frames to extract, share counts
+//! - `ext`      — methods on other crates' types
+//! - `fetch`    — downloading and resolving inputs
+//! - `ffmpeg`   — the ffprobe and ffmpeg calls
+//! - `sampling` — one file per sampling method
+//! - `share`    — one video's frames, shared by several models
+//! - `strategy` — which frames a scan takes, and in what order
 
 mod dto;
 pub mod error;

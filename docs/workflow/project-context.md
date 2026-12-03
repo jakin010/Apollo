@@ -66,6 +66,10 @@ apollo/
 └── taxonomy.example.toml   # example siglip taxonomy
 ```
 
+Directly in a crate's `src/` sit only `lib.rs` or `main.rs`, `error.rs` and
+`testing.rs` (and `descriptor.rs` in `apollo-proto`). The top of `lib.rs` or
+`main.rs` says what each folder holds.
+
 Where new files go:
 - A new type and its methods: a file named after the type, in the crate that
   owns it ([CLAUDE.md](../../CLAUDE.md), "Where code goes").
@@ -79,10 +83,11 @@ Where new files go:
 - A new gRPC method or message: `proto/<service>.proto`, converted in
   `crates/server/src/convert/`.
 - A new storage operation: a method on the `Storage` trait in
-  `crates/storage/src/storage.rs`, implemented in both `backends/sqlite/`
+  `crates/storage/src/storage/storage.rs`, implemented in both `backends/sqlite/`
   and `backends/surreal/`, in the file of its concern (`task.rs`, `lease.rs`).
-- A new config key: on its section's type in `crates/config/src/`
-  (`limits_config.rs`, `database/`), its default in `defaults.rs`, its check
+- A new config key: on its section's type in `crates/config/src/sections/`
+  (`model/`, `pipeline/` and `strategy/` for theirs), its default in
+  `config/defaults.rs`, its check
   in `config/validate.rs` or its section's `validate.rs`, its best value in
   `config.example.toml`, and its row in `docs/configuration.md`.
 - Unit tests: the module's `tests` submodule. Crate tests:
@@ -112,14 +117,14 @@ Where new files go:
     with `TryFrom` in `task_hashes_write.rs`. `crates/media/src/ffmpeg/` and
     `sampling/` are mostly free functions.
   - **A few small types beside the main one.** Files such as
-    `crates/engine/src/registry.rs` and `crates/engine/src/priority_gate.rs`
+    `crates/engine/src/live/registry.rs` and `crates/engine/src/limits/priority_gate.rs`
     hold the helper types their main type needs.
   - **Error types.** `apollo-client`, `-config`, `-engine`, `-inference`,
     `-media` and `-storage` have an `error.rs`. Errors of one type or call sit
     beside it: `AuthError` (server, `auth/interceptor.rs`), `ServeError`
     (server, `serve/serve.rs`), `SignatureError` (proto,
-    `webhook_signature.rs`), `DurationError` (config, `duration.rs`),
-    `WebhookError` (engine, `webhook_sink.rs`) and the parse errors in
+    `webhook/webhook_signature.rs`), `DurationError` (config, `values/duration.rs`),
+    `WebhookError` (engine, `engine/webhook/webhook_sink.rs`) and the parse errors in
     domain. The `apollo` binary uses `anyhow`.
 - Branches and commits: agents commit only when the user asks and never
   push; the user pushes, and opens and merges pull requests (`CLAUDE.md`,
@@ -188,7 +193,7 @@ Terms marked "two meanings" mean different things in different places.
   models at once, with optional gates.
 - **Gate** (two meanings): a pipeline step's stop condition
   (`stop_if`, `apollo_engine::Gate`). Also the priority admission gate in
-  `crates/engine/src/priority_gate.rs` that caps work in progress
+  `crates/engine/src/limits/priority_gate.rs` that caps work in progress
   (`max_concurrent`).
 - **Run**: what to run on an input: a set of models or a pipeline
   (`apollo_engine::Run`).
