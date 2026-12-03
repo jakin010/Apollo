@@ -1,5 +1,7 @@
 //! Storage error type.
 
+pub(crate) type Result<T> = std::result::Result<T, StorageError>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
@@ -47,5 +49,11 @@ pub enum StorageError {
 impl From<apollo_domain::BlocklistWriteError> for StorageError {
     fn from(e: apollo_domain::BlocklistWriteError) -> Self {
         Self::Invalid(e.to_string())
+    }
+}
+
+impl From<surrealdb::Error> for StorageError {
+    fn from(e: surrealdb::Error) -> Self {
+        Self::Surreal(e.to_string())
     }
 }

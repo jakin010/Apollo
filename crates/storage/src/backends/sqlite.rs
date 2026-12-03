@@ -20,14 +20,12 @@ use apollo_domain::{
     TaskState,
 };
 
-use crate::error::StorageError;
+use crate::error::{Result, StorageError};
 use crate::resume::PendingWebhook;
 use crate::{
     ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
     SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
 };
-
-type Result<T> = std::result::Result<T, StorageError>;
 
 /// A value bound into a dynamically built query.
 enum Bind {

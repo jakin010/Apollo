@@ -39,7 +39,7 @@ use apollo_domain::{
     TaskError, TaskState,
 };
 
-use crate::error::StorageError;
+use crate::error::{Result, StorageError};
 use crate::resume::PendingWebhook;
 use crate::{
     ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
@@ -49,16 +49,6 @@ use crate::{
 /// Who holds a claim, for operators: `<node>/<process>`.
 fn holder(lease: &Lease<'_>) -> String {
     format!("{}/{}", lease.node, lease.process)
-}
-
-type Result<T> = std::result::Result<T, StorageError>;
-
-// Convert SurrealDB errors at the crate boundary so `error.rs` stays free of the
-// SurrealDB types (and `?` works throughout this module).
-impl From<surrealdb::Error> for StorageError {
-    fn from(e: surrealdb::Error) -> Self {
-        StorageError::Surreal(e.to_string())
-    }
 }
 
 /// The shared auth tables: the public key (one record, `auth_key:current`)
