@@ -17,6 +17,8 @@
 //!   owns tasks or may use the `Blocklist` service.
 //! - `health` — [`Health`], the gRPC health names, following the engine's
 //!   lifecycle.
+//! - `staged_upload` — an uploaded file waiting for its task, removed when
+//!   no task takes it over.
 //! - `stop` — closing the port as the lifecycle stops, and
 //!   [`serve_until_stopped`], which cuts what is left at the drain deadline.
 //! - `age` — telling connections to reconnect at
@@ -34,6 +36,7 @@ mod blocklist;
 mod convert;
 mod health;
 mod service;
+mod staged_upload;
 mod stop;
 mod webhook;
 

@@ -14,11 +14,11 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
-use futures::Stream;
+use futures::{Stream, TryStreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{oneshot, watch};
 use tonic::metadata::MetadataValue;
@@ -41,6 +41,7 @@ use crate::auth::{AuthInterceptor, Caller};
 use crate::blocklist::blocklist_service;
 use crate::convert::{self, Source, View, task_to_proto};
 use crate::health::Health;
+use crate::staged_upload::StagedUpload;
 
 /// The `Inference` service implementation, wrapping the engine.
 #[derive(Clone)]
@@ -184,22 +185,23 @@ impl Inference for InferenceService {
                 self.engine
                     .check_submission(&probe, &accept.run)
                     .map_err(engine_to_status)?;
-                let (path, mut file) = self.create_upload().await?;
+                let (staged, mut file) = self.create_upload().await?;
                 let written = async {
                     file.write_all(&bytes).await?;
                     file.flush().await
                 }
                 .await;
                 if let Err(e) = written {
-                    let _ = tokio::fs::remove_file(&path).await;
+                    drop(file);
+                    staged.discard().await;
                     return Err(Status::internal(format!("writing upload: {e}")));
                 }
                 (
                     Input::Bytes {
-                        path: path.clone(),
+                        path: staged.path().to_path_buf(),
                         kind,
                     },
-                    Some(path),
+                    Some(staged),
                     Some(hash),
                 )
             }
@@ -261,73 +263,14 @@ impl Inference for InferenceService {
             .check_submission(&probe, &accept.run)
             .map_err(engine_to_status)?;
 
-        // Stage the streamed bytes to an owner-only file in the private upload
-        // dir, hashing them on the way (the task's content hash, so the
-        // worker need not read the file for it).
-        let (path, mut file) = self.create_upload().await?;
-        let mut hasher = blake3::Hasher::new();
-        let mut total: u64 = 0;
-        let mut saw_data = false;
-        let result = async {
-            while let Some(chunk) = stream.message().await? {
-                match chunk.payload {
-                    Some(Payload::Data(bytes)) => {
-                        total += bytes.len() as u64;
-                        if let Some(expected) = expected_size
-                            && total > expected
-                        {
-                            return Err(Status::invalid_argument(format!(
-                                "received more than expected_size ({expected} bytes) of content"
-                            )));
-                        }
-                        if let Some(max) = cap
-                            && total > max
-                        {
-                            return Err(too_large(format!("upload exceeds the {max}-byte limit")));
-                        }
-                        saw_data = true;
-                        hasher.update(&bytes);
-                        file.write_all(&bytes)
-                            .await
-                            .map_err(|e| Status::internal(format!("writing upload: {e}")))?;
-                    }
-                    Some(Payload::Init(_)) => {
-                        return Err(Status::invalid_argument("unexpected second init frame"));
-                    }
-                    None => {} // empty message — ignore
-                }
-            }
-            file.flush()
-                .await
-                .map_err(|e| Status::internal(format!("flushing upload: {e}")))?;
-            Ok(())
-        }
-        .await;
-
-        if let Err(status) = result {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(status);
-        }
-        if !saw_data {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(Status::invalid_argument("no content bytes received"));
-        }
-        let hash = hasher.finalize().to_hex().to_string();
-        if let Err(status) = check_content(
-            expected_size,
-            accept.expected_blake3.as_deref(),
-            total,
-            &hash,
-        ) {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(status);
-        }
-
+        let (staged, total, hash) = self
+            .stage_stream(stream, expected_size, accept.expected_blake3.as_deref())
+            .await?;
         let input = Input::Bytes {
-            path: path.clone(),
+            path: staged.path().to_path_buf(),
             kind,
         };
-        let task = self.accept(input, Some(path), Some(hash), accept).await?;
+        let task = self.accept(input, Some(staged), Some(hash), accept).await?;
         tracing::info!(task = %task.id, bytes = total, ?kind, "accepted ClassifyStream");
         Ok(Response::new(task))
     }
@@ -487,7 +430,8 @@ impl InferenceService {
     /// the upload file `input` reads, removed here when no task takes it over;
     /// `content_hash` its BLAKE3, computed while it was received.
     async fn accept(
-        &self, input: Input, staged: Option<PathBuf>, content_hash: Option<String>, accept: Accept,
+        &self, input: Input, staged: Option<StagedUpload>, content_hash: Option<String>,
+        accept: Accept,
     ) -> Result<Task, Status> {
         let submission = Submission {
             input,
@@ -496,34 +440,105 @@ impl InferenceService {
             request_id: accept.request_id.clone(),
             content_hash,
         };
-        let discard = |path: &Option<PathBuf>| {
-            if let Some(path) = path {
-                remove_upload(path);
-            }
-        };
-        let id = match self.engine.submit(submission, accept.owner.clone()).await {
-            Ok(Submitted { id, existing }) => {
-                if existing {
-                    discard(&staged);
-                    // Stored by a concurrent submission of the same key.
-                    self.same_content(&id, &accept).await?;
+        // In a task of its own, so the upload's fate is settled with the
+        // submission's outcome even when this call is dropped meanwhile (a
+        // client reset or a drain cut).
+        let engine = self.engine.clone();
+        let owner = accept.owner.clone();
+        let submitted = tokio::spawn(async move {
+            let result = engine.submit(submission, owner).await;
+            if let Some(staged) = staged {
+                match &result {
+                    // The new task reads the file and removes it when done.
+                    Ok(Submitted {
+                        existing: false, ..
+                    }) => staged.keep(),
+                    // The task may be in the hands of its store task, which
+                    // stores and runs it once the database answers (at worst
+                    // the file waits for the next start's sweep).
+                    Err(e) if e.is_storage_timeout() => staged.keep(),
+                    // An earlier task, or none: nothing reads this file.
+                    _ => staged.discard().await,
                 }
-                id
             }
-            Err(e) => {
-                // Validation failed before the task existed, so the task
-                // lifecycle will never clean this upload — remove it now. Not
-                // on a timeout: the task may be in the hands of its store task,
-                // which stores and runs it once the database answers (at worst
-                // it fails there, and the file waits for the next start's
-                // sweep).
-                if !e.is_storage_timeout() {
-                    discard(&staged);
-                }
-                return Err(engine_to_status(e));
-            }
-        };
+            result
+        });
+        let Submitted { id, existing } = submitted
+            .await
+            .map_err(|e| Status::internal(format!("submitting task: {e}")))?
+            .map_err(engine_to_status)?;
+        if existing {
+            // Stored by a concurrent submission of the same key.
+            self.same_content(&id, &accept).await?;
+        }
         self.respond(&id, &accept).await
+    }
+
+    /// Stage `chunks`, the frames after the init frame, to a new owner-only
+    /// upload file, checked against what the init frame announced; the upload,
+    /// its size in bytes and its BLAKE3 (the task's content hash, taken on the
+    /// way so the worker need not read the file for it).
+    async fn stage_stream(
+        &self, chunks: impl Stream<Item = Result<ClassifyChunk, Status>>,
+        expected_size: Option<u64>, expected_blake3: Option<&str>,
+    ) -> Result<(StagedUpload, u64, String), Status> {
+        let mut chunks = std::pin::pin!(chunks);
+        let (staged, mut file) = self.create_upload().await?;
+        let cap = self.engine.max_upload_bytes();
+        let mut hasher = blake3::Hasher::new();
+        let mut total: u64 = 0;
+        let mut saw_data = false;
+        let result = async {
+            while let Some(chunk) = chunks.try_next().await? {
+                match chunk.payload {
+                    Some(Payload::Data(bytes)) => {
+                        total += bytes.len() as u64;
+                        if let Some(expected) = expected_size
+                            && total > expected
+                        {
+                            return Err(Status::invalid_argument(format!(
+                                "received more than expected_size ({expected} bytes) of content"
+                            )));
+                        }
+                        if let Some(max) = cap
+                            && total > max
+                        {
+                            return Err(too_large(format!("upload exceeds the {max}-byte limit")));
+                        }
+                        saw_data = true;
+                        hasher.update(&bytes);
+                        file.write_all(&bytes)
+                            .await
+                            .map_err(|e| Status::internal(format!("writing upload: {e}")))?;
+                    }
+                    Some(Payload::Init(_)) => {
+                        return Err(Status::invalid_argument("unexpected second init frame"));
+                    }
+                    None => {} // empty message — ignore
+                }
+            }
+            file.flush()
+                .await
+                .map_err(|e| Status::internal(format!("flushing upload: {e}")))?;
+            Ok(())
+        }
+        .await;
+        drop(file);
+
+        if let Err(status) = result {
+            staged.discard().await;
+            return Err(status);
+        }
+        if !saw_data {
+            staged.discard().await;
+            return Err(Status::invalid_argument("no content bytes received"));
+        }
+        let hash = hasher.finalize().to_hex().to_string();
+        if let Err(status) = check_content(expected_size, expected_blake3, total, &hash) {
+            staged.discard().await;
+            return Err(status);
+        }
+        Ok((staged, total, hash))
     }
 
     /// Task `id` as the response to a submission: once finished or after
@@ -541,31 +556,32 @@ impl InferenceService {
     }
 
     /// A new owner-only file in the private upload dir.
-    async fn create_upload(&self) -> Result<(PathBuf, tokio::fs::File), Status> {
+    async fn create_upload(&self) -> Result<(StagedUpload, tokio::fs::File), Status> {
         let engine = self.engine.clone();
-        let dir = tokio::task::spawn_blocking(move || engine.ensure_upload_dir())
-            .await
-            .map_err(|e| Status::internal(format!("creating upload dir: {e}")))?
-            .map_err(|e| Status::internal(format!("creating upload dir: {e}")))?;
-        let path = dir.join(format!("{}.bin", uuid::Uuid::new_v4()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options
-            .open(&path)
-            .await
-            .map_err(|e| Status::internal(format!("creating upload file: {e}")))?;
-        Ok((path, file))
-    }
-}
-
-/// Best-effort removal of an upload no task will read.
-fn remove_upload(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %e, "failed to remove upload file");
+        // One blocking task creates the file and its guard, so a call dropped
+        // mid-open still removes what the open creates: the guard is dropped
+        // with the unclaimed result.
+        let created = tokio::task::spawn_blocking(move || {
+            let dir = engine
+                .ensure_upload_dir()
+                .map_err(|e| Status::internal(format!("creating upload dir: {e}")))?;
+            let path = dir.join(format!("{}.bin", uuid::Uuid::new_v4()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options
+                .open(&path)
+                .map_err(|e| Status::internal(format!("creating upload file: {e}")))?;
+            Ok::<_, Status>((StagedUpload::new(path), file))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("creating upload file: {e}")))?;
+        let (staged, file) = created?;
+        Ok((staged, tokio::fs::File::from_std(file)))
     }
 }
 
@@ -1075,6 +1091,102 @@ pub(crate) mod tests {
         }
     }
 
+    fn data_chunk(bytes: &[u8]) -> Result<ClassifyChunk, Status> {
+        Ok(ClassifyChunk {
+            payload: Some(Payload::Data(bytes.to_vec())),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_stream_dropped_mid_upload_removes_what_it_staged() {
+        use futures::StreamExt;
+        let f = fixture().await;
+        let svc = InferenceService::new(f.engine.clone());
+        let chunks = futures::stream::iter([data_chunk(b"abc")]).chain(futures::stream::pending());
+        let staging =
+            tokio::spawn(async move { svc.stage_stream(chunks, None, None).await.map(|_| ()) });
+        staged(&f.engine, 1).await;
+        // What hyper does with a handler whose client reset the stream.
+        staging.abort();
+        assert!(staging.await.unwrap_err().is_cancelled());
+        staged(&f.engine, 0).await;
+    }
+
+    #[tokio::test]
+    async fn create_upload_dropped_at_any_point_leaves_no_file() {
+        let f = fixture().await;
+        let svc = InferenceService::new(f.engine.clone());
+        for yields in 0..40 {
+            let mut create = std::pin::pin!(svc.create_upload());
+            for _ in 0..yields {
+                if futures::poll!(create.as_mut()).is_ready() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        staged(&f.engine, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_staged_stream_keeps_its_file_and_counts_its_bytes() {
+        let f = fixture().await;
+        let svc = InferenceService::new(f.engine.clone());
+        let empty = Ok(ClassifyChunk { payload: None });
+        let chunks = futures::stream::iter([data_chunk(b"ab"), empty, data_chunk(b"cde")]);
+        let (staged, total, _) = svc.stage_stream(chunks, None, None).await.unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(std::fs::read(staged.path()).unwrap(), b"abcde");
+        staged.discard().await;
+        assert_eq!(uploads(&f.engine), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_stream_leaves_no_upload() {
+        let f = fixture_with("[limits]\nmax_download = \"1kb\"\n").await;
+        let svc = InferenceService::new(f.engine.clone());
+        let init = || {
+            Ok(ClassifyChunk {
+                payload: Some(Payload::Init(apollo_proto::ClassifyStreamInit::default())),
+            })
+        };
+        let cases: [(&str, Vec<_>, tonic::Code); 5] = [
+            ("no frames", vec![], tonic::Code::InvalidArgument),
+            (
+                "only empty frames",
+                vec![Ok(ClassifyChunk { payload: None })],
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "a second init frame",
+                vec![data_chunk(b"abc"), init()],
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "more than the upload limit",
+                vec![data_chunk(&[0; 600]), data_chunk(&[0; 600])],
+                tonic::Code::ResourceExhausted,
+            ),
+            (
+                "a client error mid-upload",
+                vec![
+                    data_chunk(b"abc"),
+                    Err(Status::cancelled("client went away")),
+                ],
+                tonic::Code::Cancelled,
+            ),
+        ];
+        for (what, chunks, code) in cases {
+            let refused = svc
+                .stage_stream(futures::stream::iter(chunks), None, None)
+                .await
+                .map(|(_, total, _)| total)
+                .unwrap_err();
+            assert_eq!(refused.code(), code, "{what}: {refused}");
+            assert_eq!(uploads(&f.engine), 0, "{what}");
+        }
+    }
+
     fn uploads(engine: &Engine) -> usize {
         std::fs::read_dir(engine.upload_dir()).map_or(0, Iterator::count)
     }
@@ -1335,6 +1447,39 @@ pub(crate) mod tests {
         // its store task does once the database answers. The upload stays.
         let classify = svc.classify(Request::new(classify_data(&["nsfw"], "")));
         unavailable(&soon("Classify", classify).await.unwrap_err(), "Classify");
+        assert_eq!(uploads(&engine), 1, "the upload stays with its task");
+
+        gate.open();
+        let task = finished_task(&storage).await;
+        let error = task.items[0].error.clone().expect("the item failed");
+        assert_eq!(
+            error.kind,
+            ErrorKind::Decode,
+            "the task read its upload (3 bytes, not an image): {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_classify_dropped_while_its_task_is_stored_leaves_the_upload_to_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, storage) = one_second_db(&dir, NSFW).await;
+        let (stalled, gate) = apollo_engine::testing::Stalled::new(storage.clone());
+        let engine = Engine::new(Arc::new(config), Arc::new(stalled), None);
+        let svc = InferenceService::new(engine.clone());
+
+        gate.shut();
+        let classify = tokio::spawn(async move {
+            svc.classify(Request::new(classify_data(&["nsfw"], "")))
+                .await
+                .map(|_| ())
+        });
+        staged(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The client goes away while the task is being stored.
+        classify.abort();
+        assert!(classify.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(uploads(&engine), 1, "the upload stays with its task");
 
         gate.open();
@@ -2032,7 +2177,8 @@ pub(crate) mod tests {
         done.request_id = Some("order-1".into());
         f.storage.create_task(&done, None, None).await.unwrap();
         // Past the check before the content is read: it is staged already.
-        let (path, file) = svc.create_upload().await.unwrap();
+        let (staged, file) = svc.create_upload().await.unwrap();
+        let path = staged.path().to_path_buf();
         drop(file);
         f.engine.delete_task("gone").await.unwrap();
         let status = svc
@@ -2041,7 +2187,7 @@ pub(crate) mod tests {
                     path: path.clone(),
                     kind: apollo_domain::MediaKind::Image,
                 },
-                Some(path.clone()),
+                Some(staged),
                 None,
                 Accept::new(
                     Some("alice".into()),
