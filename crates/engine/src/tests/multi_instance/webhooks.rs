@@ -6,17 +6,9 @@ use std::time::Duration;
 
 use apollo_domain::{ItemState, TaskState};
 
-use super::{Call, Fleet, LEASE, SHORT_LEASE, SinkKind, fleet_test};
+use super::{Call, LEASE, SHORT_LEASE, SinkKind, fleet_test};
 use crate::Submission;
 use crate::testing::{NSFW, REDELIVERY, wait_within};
-
-/// How many times `who` claimed the delivery of `task`'s webhook.
-fn claims_of(fleet: &Fleet, who: &str, task: &str) -> usize {
-    fleet.log.count(|w, c| {
-        w == who
-            && matches!(c, Call::ClaimWebhooks(items) if items.iter().any(|(id, _)| id == task))
-    })
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crashed_instances_webhook_is_sent_once_its_claim_lapses() {
@@ -59,7 +51,7 @@ async fn a_slow_delivery_keeps_its_claim() {
         // A's delivery takes three leases, through B's redelivery rounds
         // (settled after the first): A's renewals keep the claim A's.
         tokio::time::sleep(3 * LEASE).await;
-        let taken = claims_of(&fleet, "b", &t);
+        let taken = fleet.log.delivery_claims("b", &t);
         hold.release();
         fleet.log.delivered("a", &t).await;
 
@@ -113,7 +105,7 @@ async fn an_instance_with_another_webhook_leaves_the_fleets_events() {
             .await;
         b.recover().await;
         tokio::time::sleep(3 * LEASE).await;
-        let (taken, sent) = (claims_of(&fleet, "b", &t), fleet.log.finished(&t));
+        let (taken, sent) = (fleet.log.delivery_claims("b", &t), fleet.log.finished(&t));
 
         // C sends to the fleet's receiver, as A did.
         let c = fleet.start("c", &toml).await;

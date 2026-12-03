@@ -224,8 +224,15 @@ impl Lifecycle {
         self.0.load.subscribe()
     }
 
-    pub(crate) fn publish_load(&self, snapshot: LoadSnapshot) {
+    pub(crate) fn set_load(&self, snapshot: LoadSnapshot) {
         self.0.load.send_replace(Arc::new(snapshot));
+    }
+
+    /// Publish `snapshot` as the latest load sample, as an engine's sampler
+    /// would.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn publish_load(&self, snapshot: LoadSnapshot) {
+        self.set_load(snapshot);
     }
 
     /// Whether this instance takes tasks and webhook deliveries over from

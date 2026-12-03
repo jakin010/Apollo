@@ -130,7 +130,6 @@ mod tests {
     use std::io;
     use std::time::Instant;
 
-    use apollo_engine::testing::publish_load;
     use apollo_engine::{Database, LoadSnapshot, Step};
 
     use super::*;
@@ -184,30 +183,24 @@ mod tests {
             utilization: 0.42,
             ..LoadSnapshot::default()
         };
-        publish_load(&lc, busy.clone());
+        lc.publish_load(busy.clone());
         assert_eq!(line(&lc), "up ready 60%\n");
         // Full, it keeps the lowest weight; it is never 0% while ready.
-        publish_load(
-            &lc,
-            LoadSnapshot {
-                utilization: 1.0,
-                ..LoadSnapshot::default()
-            },
-        );
+        lc.publish_load(LoadSnapshot {
+            utilization: 1.0,
+            ..LoadSnapshot::default()
+        });
         assert_eq!(line(&lc), "up ready 1%\n");
         // Out of touch with a shared database: weight 1.
-        publish_load(
-            &lc,
-            LoadSnapshot {
-                database: Database::Stale {
-                    last_contact: Instant::now(),
-                },
-                ..busy.clone()
+        lc.publish_load(LoadSnapshot {
+            database: Database::Stale {
+                last_contact: Instant::now(),
             },
-        );
+            ..busy.clone()
+        });
         assert_eq!(line(&lc), "up ready 1%\n");
         // Drained by hand, and back.
-        publish_load(&lc, busy);
+        lc.publish_load(busy);
         assert!(lc.set_drained(true));
         assert_eq!(line(&lc), "drain\n");
         assert!(lc.set_drained(false));
@@ -249,13 +242,10 @@ mod tests {
         assert_eq!(ask(addr, b"").await, "drain\n");
         lc.serving();
         assert_eq!(ask(addr, b"").await, "up ready 100%\n");
-        publish_load(
-            &lc,
-            LoadSnapshot {
-                utilization: 0.42,
-                ..LoadSnapshot::default()
-            },
-        );
+        lc.publish_load(LoadSnapshot {
+            utilization: 0.42,
+            ..LoadSnapshot::default()
+        });
         // What the checker sends is read and ignored.
         assert_eq!(ask(addr, b"hello\n").await, "up ready 60%\n");
         assert!(lc.drain());

@@ -297,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_strict_follows_the_database() {
-        use apollo_engine::{Database, testing::publish_load};
+        use apollo_engine::Database;
 
         let lc = Lifecycle::new();
         lc.serving();
@@ -313,17 +313,17 @@ mod tests {
             database,
             ..LoadSnapshot::default()
         };
-        publish_load(&lc, with(Database::Stale { last_contact }));
+        lc.publish_load(with(Database::Stale { last_contact }));
         assert_eq!(next(&mut strict).await, Some(Wire::NotServing));
         assert!(quiet(&mut ready).await, "readiness ignores the database");
         assert_eq!(check(&svc, "").await, Ok(Wire::Serving));
         // A sample that changes nothing sends nothing.
-        publish_load(&lc, with(Database::Stale { last_contact }));
+        lc.publish_load(with(Database::Stale { last_contact }));
         assert!(quiet(&mut strict).await);
 
-        publish_load(&lc, with(Database::Ok { last_contact }));
+        lc.publish_load(with(Database::Ok { last_contact }));
         assert_eq!(next(&mut strict).await, Some(Wire::Serving));
-        publish_load(&lc, with(Database::NotShared));
+        lc.publish_load(with(Database::NotShared));
         assert!(quiet(&mut strict).await, "n/a is as good as ok");
 
         assert!(lc.drain());

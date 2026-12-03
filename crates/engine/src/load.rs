@@ -345,7 +345,7 @@ where
         loop {
             tick.tick().await;
             let inputs = read().await;
-            lc.publish_load(sampler.sample(inputs, Instant::now()));
+            lc.set_load(sampler.sample(inputs, Instant::now()));
         }
     });
 }
@@ -355,7 +355,7 @@ impl Engine {
     pub(crate) fn spawn_load(&self) {
         let mut sampler = Sampler::default();
         let first = sampler.sample(self.load_inputs(None), Instant::now());
-        self.inner.lifecycle.publish_load(first);
+        self.inner.lifecycle.set_load(first);
         let engine = self.clone();
         spawn_sampler(self.inner.lifecycle.clone(), sampler, move || {
             let engine = engine.clone();

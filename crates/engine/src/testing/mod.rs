@@ -41,9 +41,3 @@ pub use stalled::{StallGate, Stalled};
 pub(crate) use task::{PLANTED, crashed_claim, task};
 #[cfg(test)]
 pub(crate) use wait::{WAIT, wait_terminal, wait_within};
-
-/// Publish `snapshot` as `lc`'s latest load sample, as an engine's sampler
-/// would.
-pub fn publish_load(lc: &crate::Lifecycle, snapshot: crate::LoadSnapshot) {
-    lc.publish_load(snapshot);
-}

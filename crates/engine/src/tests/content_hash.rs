@@ -1,10 +1,9 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use apollo_domain::{Input, TaskState};
 
 use crate::scheduler::blake3_hex;
-use crate::testing::{config_in, pdq_config, ppm};
+use crate::testing::{config_in, pdq_config, ppm, wait_terminal};
 use crate::{Engine, Run, Submission};
 
 #[tokio::test]
@@ -16,23 +15,9 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let engine = Engine::new(Arc::new(config), storage.clone(), None);
     let image = ppm(64, 64, 7);
-    let submission = Submission {
-        input: engine.upload(&image),
-        run: Run::Models(vec!["hash".into()]),
-        metadata: Default::default(),
-        request_id: None,
-        content_hash: None,
-    };
-    let id = engine.submit(submission, None).await.unwrap().id;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let task = loop {
-        let task = storage.get_task(&id).await.unwrap().unwrap();
-        if task.state.is_terminal() {
-            break task;
-        }
-        assert!(Instant::now() < deadline, "{id} didn't finish");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let task = engine
+        .run_to_end(&storage, engine.upload(&image), Run::hash_only())
+        .await;
     assert_eq!(task.state, TaskState::Completed);
     assert_eq!(
         task.items[0].content_hash.as_deref(),
@@ -61,15 +46,7 @@ async fn an_upload_hashed_by_its_caller_is_not_hashed_again() {
     // Stored with the task.
     let task = storage.get_task(&id).await.unwrap().unwrap();
     assert_eq!(task.items[0].content_hash.as_deref(), Some(given.as_str()));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let task = loop {
-        let task = storage.get_task(&id).await.unwrap().unwrap();
-        if task.state.is_terminal() {
-            break task;
-        }
-        assert!(Instant::now() < deadline, "{id} didn't finish");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let task = wait_terminal(&storage, &id).await;
     assert_eq!(task.state, TaskState::Completed);
     assert_eq!(task.items[0].content_hash.as_deref(), Some(given.as_str()));
 

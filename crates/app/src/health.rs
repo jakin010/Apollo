@@ -371,7 +371,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Instant;
 
-    use apollo_engine::testing::{Stalled, publish_load};
+    use apollo_engine::testing::Stalled;
     use apollo_engine::{Engine, ModelLoad, Preload, Step};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -766,7 +766,7 @@ mod tests {
             overloaded: true,
             ..LoadSnapshot::default()
         };
-        publish_load(&lc, busy.clone());
+        lc.publish_load(busy.clone());
         for path in ["/readyz", "/", "/readyz/strict"] {
             assert_eq!(
                 probe(addr, path).await,
@@ -782,7 +782,7 @@ mod tests {
             },
             ..busy
         };
-        publish_load(&lc, stale);
+        lc.publish_load(stale);
         assert_eq!(
             probe(addr, "/readyz").await,
             (200, "ok degraded: load,database\n".into(), true)
@@ -853,7 +853,7 @@ mod tests {
             }],
             ..LoadSnapshot::default()
         };
-        publish_load(&lc, sample.clone());
+        lc.publish_load(sample.clone());
         lc.serving();
         let (status, mut body) = json_at(addr, "/load").await;
         assert_eq!(status, 200);
@@ -880,15 +880,12 @@ mod tests {
         assert!(!body.to_string().contains("nsfw"), "{body}");
 
         // A stale database: ready but not strictly, weight 1.
-        publish_load(
-            &lc,
-            LoadSnapshot {
-                database: Database::Stale {
-                    last_contact: ago(3),
-                },
-                ..sample
+        lc.publish_load(LoadSnapshot {
+            database: Database::Stale {
+                last_contact: ago(3),
             },
-        );
+            ..sample
+        });
         let (status, body) = json_at(addr, "/load").await;
         assert_eq!(status, 200);
         assert_eq!(
@@ -929,13 +926,10 @@ mod tests {
     async fn a_drained_server_is_unready_with_weight_0_until_undone() {
         let lc = Lifecycle::new();
         lc.serving();
-        publish_load(
-            &lc,
-            LoadSnapshot {
-                utilization: 0.42,
-                ..LoadSnapshot::default()
-            },
-        );
+        lc.publish_load(LoadSnapshot {
+            utilization: 0.42,
+            ..LoadSnapshot::default()
+        });
         let addr = spawn(&lc, Limits::default()).await;
         assert!(lc.set_drained(true));
         assert_eq!(get(addr, "/livez").await, (200, "ok\n".into()));
@@ -1029,25 +1023,22 @@ mod tests {
     async fn verbose_details_over_a_connection() {
         let lc = Lifecycle::new();
         lc.serving();
-        publish_load(
-            &lc,
-            LoadSnapshot {
-                sampled_at: Some(tokio::time::Instant::now()),
-                database: Database::Stale {
-                    last_contact: ago(47),
-                },
-                models: vec![ModelLoad {
-                    label: "nsfw".into(),
-                    pinned: true,
-                    preload: Preload::Failed,
-                    admitted: 1,
-                    max_pending: 0,
-                }],
-                generation: 3,
-                restart_required: vec!["app.port".into()],
-                ..LoadSnapshot::default()
+        lc.publish_load(LoadSnapshot {
+            sampled_at: Some(tokio::time::Instant::now()),
+            database: Database::Stale {
+                last_contact: ago(47),
             },
-        );
+            models: vec![ModelLoad {
+                label: "nsfw".into(),
+                pinned: true,
+                preload: Preload::Failed,
+                admitted: 1,
+                max_pending: 0,
+            }],
+            generation: 3,
+            restart_required: vec!["app.port".into()],
+            ..LoadSnapshot::default()
+        });
         let addr = spawn(&lc, Limits::default()).await;
         let (status, body) = json_at(addr, "/readyz/strict?verbose").await;
         assert_eq!(status, 503);

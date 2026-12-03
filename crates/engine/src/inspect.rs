@@ -99,23 +99,7 @@ impl Engine {
     pub(crate) async fn classify_hash_output(
         &self, storage: &Arc<dyn Storage>, input: Input,
     ) -> Classification {
-        let submission = Submission {
-            input,
-            run: Run::hash_only(),
-            metadata: Default::default(),
-            request_id: None,
-            content_hash: None,
-        };
-        let id = self.submit(submission, None).await.unwrap().id;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let task = loop {
-            let task = storage.get_task(&id).await.unwrap().unwrap();
-            if task.state.is_terminal() {
-                break task;
-            }
-            assert!(Instant::now() < deadline, "{id} didn't finish");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let task = self.run_to_end(storage, input, Run::hash_only()).await;
         match &task.items[0].results["hash"].output {
             Some(ModelOutput::Classification(c)) => c.clone(),
             other => panic!("no classification: {other:?} in {task:?}"),

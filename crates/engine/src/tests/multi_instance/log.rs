@@ -30,6 +30,14 @@ impl Log {
         self.count(|w, c| w == who && matches!(c, Call::Claim(id, Some(_)) if id == task))
     }
 
+    /// How many times `who` claimed the delivery of `task`'s webhook.
+    pub(super) fn delivery_claims(&self, who: &str, task: &str) -> usize {
+        self.count(|w, c| {
+            w == who
+                && matches!(c, Call::ClaimWebhooks(items) if items.iter().any(|(id, _)| id == task))
+        })
+    }
+
     /// Who sent a finished webhook for `task`, and the task state each
     /// carried, in order.
     pub(super) fn finished(&self, task: &str) -> Vec<(&'static str, TaskState)> {
