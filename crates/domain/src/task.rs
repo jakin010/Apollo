@@ -82,6 +82,10 @@ pub enum TaskState {
     Failed,
     /// Cancelled by a client request before completing.
     Cancelled,
+    /// Its data was removed by a client (`DeleteTask`): a tombstone keeping
+    /// only the id, owner, request id and timestamps, so the request id is
+    /// not run again until retention forgets it.
+    Deleted,
 }
 
 /// Lifecycle state of one input within a task.
@@ -133,6 +137,7 @@ impl TaskState {
             TaskState::Completed => "completed",
             TaskState::Failed => "failed",
             TaskState::Cancelled => "cancelled",
+            TaskState::Deleted => "deleted",
         }
     }
 }
@@ -146,6 +151,7 @@ impl FromStr for TaskState {
             "completed" => TaskState::Completed,
             "failed" => TaskState::Failed,
             "cancelled" => TaskState::Cancelled,
+            "deleted" => TaskState::Deleted,
             _ => {
                 return Err(ParseStateError {
                     kind: "task",
@@ -279,47 +285,64 @@ pub struct ModelResult {
     pub output: Option<ModelOutput>,
     /// Present only when `state == ModelState::Failed`.
     pub error: Option<TaskError>,
+    /// The label ids the model's trigger fired on for this input, sorted and
+    /// distinct: worked out by the engine when the model ran, with the config
+    /// it ran with, so a later change of the trigger leaves it as it was.
+    /// Empty when it did not fire, and unless `state == ModelState::Done`.
+    #[serde(default)]
+    pub triggered_labels: Vec<u32>,
+    /// From a `pdq` model, when `state == ModelState::Done`: no usable hash
+    /// could be made of the input (an image below `min_quality`, or a video
+    /// none of whose sampled frames reached it), so it matched nothing
+    /// because it could not be checked.
+    #[serde(default)]
+    pub low_quality: bool,
+    /// The model's config revision (`cfg1:<sha-256 hex>`, see
+    /// `apollo_inference::config_revision`) in the config the run used:
+    /// recorded when the result is written, when `state` is
+    /// `ModelState::Done`, or `ModelState::Failed` from the model's own run.
+    /// `None` otherwise, and on results from before it was recorded.
+    #[serde(default)]
+    pub config_revision: Option<String>,
 }
 
 impl ModelResult {
-    pub fn queued() -> Self {
+    fn of(state: ModelState, output: Option<ModelOutput>, error: Option<TaskError>) -> Self {
         Self {
-            state: ModelState::Queued,
-            output: None,
-            error: None,
+            state,
+            output,
+            error,
+            triggered_labels: Vec::new(),
+            low_quality: false,
+            config_revision: None,
         }
+    }
+
+    pub fn queued() -> Self {
+        Self::of(ModelState::Queued, None, None)
     }
 
     pub fn processing() -> Self {
-        Self {
-            state: ModelState::Processing,
-            output: None,
-            error: None,
-        }
+        Self::of(ModelState::Processing, None, None)
     }
 
+    /// Done, with nothing triggered; the engine sets
+    /// [`ModelResult::triggered_labels`] and [`ModelResult::low_quality`].
     pub fn done(output: ModelOutput) -> Self {
-        Self {
-            state: ModelState::Done,
-            output: Some(output),
-            error: None,
-        }
+        Self::of(ModelState::Done, Some(output), None)
     }
 
     pub fn failed(error: TaskError) -> Self {
-        Self {
-            state: ModelState::Failed,
-            output: None,
-            error: Some(error),
-        }
+        Self::of(ModelState::Failed, None, Some(error))
     }
 
     pub fn skipped() -> Self {
-        Self {
-            state: ModelState::Skipped,
-            output: None,
-            error: None,
-        }
+        Self::of(ModelState::Skipped, None, None)
+    }
+
+    /// Whether the model's trigger fired on this input.
+    pub fn triggered(&self) -> bool {
+        !self.triggered_labels.is_empty()
     }
 }
 
@@ -348,6 +371,16 @@ pub struct Item {
     /// fetched or uploaded bytes, or the text), once it is known.
     #[serde(default)]
     pub content_hash: Option<String>,
+    /// For a pipeline item: the model whose `stop_if` gate fired, skipping
+    /// the later steps. `None` otherwise.
+    #[serde(default)]
+    pub stopped_by: Option<String>,
+    /// For a pipeline item: the revision of the pipeline's definition
+    /// (`pl1:<sha-256 hex>`, see `apollo_inference::pipeline_revision`) the
+    /// last run used, stored as that run starts. `None` for a plain set of
+    /// models, and before a run.
+    #[serde(default)]
+    pub pipeline_revision: Option<String>,
 }
 
 impl Item {
@@ -362,6 +395,8 @@ impl Item {
             error: None,
             retries: 0,
             content_hash: None,
+            stopped_by: None,
+            pipeline_revision: None,
         }
     }
 }

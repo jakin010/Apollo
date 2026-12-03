@@ -364,6 +364,7 @@ impl Engine {
                 ("completed", t.completed),
                 ("failed", t.failed),
                 ("cancelled", t.cancelled),
+                ("deleted", t.deleted),
             ] {
                 out.sample("apollo_tasks", &[("state", state)], n as f64);
             }

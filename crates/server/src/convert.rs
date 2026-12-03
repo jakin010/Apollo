@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use apollo_domain::{self as dom, MAX_WAIT_SECONDS};
-use apollo_engine::{Catalog, ListVersion, Run, TaskCursor, TaskQuery};
+use apollo_engine::{Catalog, ListVersion, Run, TaskCursor, TaskHashes, TaskQuery};
 use apollo_proto as pb;
 
 /// Metadata limits (see `ClassifyRequest.metadata`).
@@ -20,9 +20,10 @@ const MAX_REQUEST_ID: usize = 128;
 /// `ListTasks` page sizes.
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 500;
-/// Most hashes one `AddHashes` or `RemoveHashes` may carry. With the longest
-/// references that is about 1.7 MB, well under gRPC's 4 MiB message limit.
-const MAX_HASH_BATCH: usize = 5_000;
+/// Most hashes one `AddHashes`, `RemoveHashes` or `AddTaskHashes` may carry
+/// (or, for `AddTaskHashes`, select). With the longest references that is
+/// about 1.7 MB, well under gRPC's 4 MiB message limit.
+const MAX_HASH_BATCH: usize = apollo_engine::BLOCKLIST_WRITE_MAX;
 /// Longest accepted `BlockedHash.reference`, in bytes.
 const MAX_REFERENCE: usize = 256;
 /// `ListHashes` page sizes.
@@ -160,6 +161,18 @@ pub(crate) fn request_id(raw: String) -> Result<Option<String>, String> {
     Ok((!raw.is_empty()).then_some(raw))
 }
 
+/// A request's `expected_blake3`: `None` when empty, otherwise its 64 hex
+/// digits in lowercase (the form content hashes are stored and reported in).
+pub(crate) fn expected_blake3(raw: String) -> Result<Option<String>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("`expected_blake3` must be 64 hex digits".into());
+    }
+    Ok(Some(raw.to_ascii_lowercase()))
+}
+
 pub(crate) fn wait_seconds(secs: u32) -> Result<u32, String> {
     if secs > MAX_WAIT_SECONDS {
         return Err(format!(
@@ -221,6 +234,7 @@ fn task_state_from_proto(state: i32) -> Result<dom::TaskState, String> {
         Ok(pb::TaskState::Completed) => Ok(dom::TaskState::Completed),
         Ok(pb::TaskState::Failed) => Ok(dom::TaskState::Failed),
         Ok(pb::TaskState::Cancelled) => Ok(dom::TaskState::Cancelled),
+        Ok(pb::TaskState::Deleted) => Ok(dom::TaskState::Deleted),
         Ok(pb::TaskState::Unspecified) | Err(_) => Err(format!("unknown task state {state}")),
     }
 }
@@ -312,6 +326,75 @@ fn parse_hash(
     Ok(hash)
 }
 
+/// A `RemoveByReference` request's reference: 1 to [`MAX_REFERENCE`] bytes.
+pub(crate) fn removal_reference(reference: String) -> Result<String, String> {
+    if reference.is_empty() {
+        return Err("`reference` is empty".into());
+    }
+    if reference.len() > MAX_REFERENCE {
+        return Err(format!("`reference` is over {MAX_REFERENCE} bytes"));
+    }
+    Ok(reference)
+}
+
+/// An `AddTaskHashes` request, checked.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TaskHashesWrite {
+    pub list: String,
+    pub task_id: String,
+    pub category: u32,
+    pub reference: Option<String>,
+    pub pick: TaskHashes,
+}
+
+/// An `AddTaskHashes` request: the reference at most [`MAX_REFERENCE`]
+/// bytes; `hashes` normalized (lowercase), each once, at most
+/// [`MAX_HASH_BATCH`]; `from` and `to` seconds with `0 <= from <= to`, both
+/// 0 for no time filter.
+pub(crate) fn task_hashes_from_proto(
+    req: pb::AddTaskHashesRequest,
+) -> Result<TaskHashesWrite, String> {
+    let list = list_name(req.list)?;
+    if req.reference.len() > MAX_REFERENCE {
+        return Err(format!("`reference` is over {MAX_REFERENCE} bytes"));
+    }
+    let hashes = if req.hashes.is_empty() {
+        Vec::new()
+    } else {
+        removals_from_proto(req.hashes)?
+    };
+    let between = match (req.from, req.to) {
+        (from, to) if from == 0.0 && to == 0.0 => None,
+        (from, to) if from.is_finite() && to.is_finite() && 0.0 <= from && from <= to => {
+            Some((from, to))
+        }
+        _ => {
+            return Err(
+                "`from` and `to` must be seconds into the video, with 0 <= from <= to \
+                 (both 0 for no time filter)"
+                    .into(),
+            );
+        }
+    };
+    Ok(TaskHashesWrite {
+        list,
+        task_id: req.task_id,
+        category: req.category,
+        reference: (!req.reference.is_empty()).then_some(req.reference),
+        pick: TaskHashes {
+            model: (!req.model.is_empty()).then_some(req.model),
+            hashes,
+            between,
+        },
+    })
+}
+
+/// A `GetHash` request's hash, normalized (lowercase).
+pub(crate) fn lookup_hash(hash: &str) -> Result<String, String> {
+    dom::blocklist::normalize_hash(hash)
+        .ok_or_else(|| "`hash` is not a PDQ hash (64 hex digits)".to_string())
+}
+
 /// A `ListHashes` request's page: the hash to start after (from
 /// `page_token`) and the page size.
 pub(crate) fn hash_page(
@@ -344,16 +427,18 @@ pub(crate) fn hash_page_to_proto(
         _ => String::new(),
     };
     pb::ListHashesResponse {
-        hashes: entries
-            .into_iter()
-            .map(|e| pb::BlockedHash {
-                hash: e.hash,
-                category: e.category,
-                reference: e.reference.unwrap_or_default(),
-            })
-            .collect(),
+        hashes: entries.into_iter().map(blocked_hash_to_proto).collect(),
         next_page_token,
         version,
+    }
+}
+
+/// A list entry, as `ListHashes` and `GetHash` return it.
+pub(crate) fn blocked_hash_to_proto(e: dom::BlockedHash) -> pb::BlockedHash {
+    pb::BlockedHash {
+        hash: e.hash,
+        category: e.category,
+        reference: e.reference.unwrap_or_default(),
     }
 }
 
@@ -366,7 +451,8 @@ pub(crate) fn list_info_to_proto(header: dom::ListHeader) -> pb::BlocklistInfo {
     }
 }
 
-/// A write's outcome, as `AddHashes` and `RemoveHashes` return it.
+/// A write's outcome, as `AddHashes`, `RemoveHashes`, `RemoveByReference`
+/// and `AddTaskHashes` return it.
 pub(crate) fn list_version_to_proto(written: ListVersion) -> pb::WriteHashesResponse {
     pb::WriteHashesResponse {
         version: written.version,
@@ -393,45 +479,56 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         ..
     } = t;
     let item = items.into_iter().next();
-    let (results, pipeline, progress, retries, content_hash) = match item {
-        Some(item) => {
-            let total = item.models.len() as u32;
-            let mut stored = item.results;
-            let results: Vec<pb::ModelResult> = item
-                .models
-                .iter()
-                .map(|model| {
-                    let result = stored
-                        .remove(model)
-                        .unwrap_or_else(dom::ModelResult::queued);
-                    model_to_proto(model.clone(), result, cancelled, view)
-                })
-                .collect();
-            let finished = results
-                .iter()
-                .filter(|r| {
-                    [
-                        pb::ModelState::Completed,
-                        pb::ModelState::Failed,
-                        pb::ModelState::Skipped,
-                    ]
-                    .contains(&r.state())
-                })
-                .count() as u32;
-            let progress = pb::Progress {
-                models_total: total,
-                models_finished: finished,
-            };
-            (
-                results,
-                item.pipeline.unwrap_or_default(),
-                Some(progress),
-                item.retries,
-                item.content_hash.unwrap_or_default(),
-            )
-        }
-        None => (Vec::new(), String::new(), None, 0, String::new()),
-    };
+    let (results, pipeline, progress, retries, content_hash, stopped_by, pipeline_revision) =
+        match item {
+            Some(item) => {
+                let total = item.models.len() as u32;
+                let mut stored = item.results;
+                let results: Vec<pb::ModelResult> = item
+                    .models
+                    .iter()
+                    .map(|model| {
+                        let result = stored
+                            .remove(model)
+                            .unwrap_or_else(dom::ModelResult::queued);
+                        model_to_proto(model.clone(), result, cancelled, view)
+                    })
+                    .collect();
+                let finished = results
+                    .iter()
+                    .filter(|r| {
+                        [
+                            pb::ModelState::Completed,
+                            pb::ModelState::Failed,
+                            pb::ModelState::Skipped,
+                        ]
+                        .contains(&r.state())
+                    })
+                    .count() as u32;
+                let progress = pb::Progress {
+                    models_total: total,
+                    models_finished: finished,
+                };
+                (
+                    results,
+                    item.pipeline.unwrap_or_default(),
+                    Some(progress),
+                    item.retries,
+                    item.content_hash.unwrap_or_default(),
+                    item.stopped_by.unwrap_or_default(),
+                    item.pipeline_revision.unwrap_or_default(),
+                )
+            }
+            None => (
+                Vec::new(),
+                String::new(),
+                None,
+                0,
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
     pb::Task {
         id,
         state: state as i32,
@@ -446,6 +543,8 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
         progress,
         retries,
         content_hash,
+        stopped_by,
+        pipeline_revision,
     }
 }
 
@@ -463,6 +562,7 @@ fn task_state_to_proto(s: dom::TaskState) -> pb::TaskState {
         dom::TaskState::Completed => pb::TaskState::Completed,
         dom::TaskState::Failed => pb::TaskState::Failed,
         dom::TaskState::Cancelled => pb::TaskState::Cancelled,
+        dom::TaskState::Deleted => pb::TaskState::Deleted,
     }
 }
 
@@ -500,6 +600,24 @@ fn model_to_proto(
         ),
         Some(dom::ModelOutput::Text(_)) | None => None,
     };
+    // What fired, as stored when the model ran; a completed result's only.
+    let done = m.state == dom::ModelState::Done;
+    let (triggered_labels, low_quality) = match done {
+        true => (m.triggered_labels, m.low_quality),
+        false => (Vec::new(), false),
+    };
+    // The list entries a `pdq` model matched: an image's, or a scan's (on
+    // its aggregated result), in every view; a completed result's only.
+    let matches = match &m.output {
+        Some(dom::ModelOutput::Classification(c)) if done => matches_to_proto(&c.matches),
+        Some(dom::ModelOutput::Scan(s)) if done => matches_to_proto(&s.aggregated.matches),
+        _ => Vec::new(),
+    };
+    // The config it was given under: a completed or failed result's only.
+    let config_revision = match m.state {
+        dom::ModelState::Done | dom::ModelState::Failed => m.config_revision.unwrap_or_default(),
+        _ => String::new(),
+    };
     let output = m.output.map(|output| match output {
         dom::ModelOutput::Classification(c) => Output::Classification(classification_to_proto(c)),
         dom::ModelOutput::Scan(s) => Output::Scan(scan_to_proto(s, view)),
@@ -512,6 +630,11 @@ fn model_to_proto(
         output,
         hashes,
         list_versions,
+        triggered: !triggered_labels.is_empty(),
+        triggered_labels,
+        low_quality,
+        config_revision,
+        matches,
     }
 }
 
@@ -535,6 +658,18 @@ fn hashes_to_proto(hashes: &[dom::PerceptualHash]) -> Vec<pb::PerceptualHash> {
             hash: h.hash.clone(),
             quality: h.quality,
             at: h.at,
+        })
+        .collect()
+}
+
+fn matches_to_proto(matches: &[dom::ListMatch]) -> Vec<pb::ListMatch> {
+    matches
+        .iter()
+        .map(|m| pb::ListMatch {
+            hash: m.hash.clone(),
+            category: m.category,
+            distance: m.distance,
+            at: m.at,
         })
         .collect()
 }
@@ -660,6 +795,7 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
                 dom::OutputKind::Classification => pb::ModelOutputKind::Classification,
                 dom::OutputKind::Text => pb::ModelOutputKind::Text,
             } as i32,
+            config_revision: m.config_revision.unwrap_or_default(),
         })
         .collect();
     let pipelines = catalog
@@ -679,6 +815,7 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
                     input: s.input.unwrap_or_default(),
                 })
                 .collect(),
+            revision: p.revision,
         })
         .collect();
     pb::ListModelsResponse { models, pipelines }
@@ -811,6 +948,25 @@ mod tests {
     }
 
     #[test]
+    fn expected_hashes_are_64_hex_digits_in_either_case() {
+        assert_eq!(expected_blake3(String::new()), Ok(None));
+        let upper = "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262";
+        assert_eq!(
+            expected_blake3(upper.into()),
+            Ok(Some(upper.to_ascii_lowercase()))
+        );
+        for bad in [
+            &upper[..63],
+            &format!("{upper}0"),
+            &format!("{}g", &upper[..63]),
+        ] {
+            assert!(expected_blake3(bad.to_string()).is_err(), "{bad}");
+        }
+        // Not a hex string of another length in disguise.
+        assert!(expected_blake3(format!("{}é", &upper[..62])).is_err());
+    }
+
+    #[test]
     fn page_tokens_round_trip() {
         let cursor = TaskCursor {
             created_at: 1_760_000_000,
@@ -928,6 +1084,127 @@ mod tests {
     }
 
     #[test]
+    fn results_say_what_fired_and_the_task_whose_gate_stopped_it() {
+        let mut fired = dom::ModelResult::done(scan());
+        fired.triggered_labels = vec![1, 4];
+        let mut unreadable = dom::ModelResult::done(dom::ModelOutput::Classification(
+            dom::Classification::new(Vec::new()),
+        ));
+        unreadable.low_quality = true;
+        for view in [View::Summary, View::Full] {
+            let mut t = task(
+                dom::TaskState::Completed,
+                vec![
+                    ("nsfw", fired.clone()),
+                    ("general", unreadable.clone()),
+                    ("extra", dom::ModelResult::skipped()),
+                ],
+            );
+            t.items[0].stopped_by = Some("nsfw".into());
+            let pt = task_to_proto(t, view);
+            assert_eq!(pt.stopped_by, "nsfw");
+            let got: Vec<(bool, Vec<u32>, bool)> = pt
+                .results
+                .iter()
+                .map(|r| (r.triggered, r.triggered_labels.clone(), r.low_quality))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (true, vec![1, 4], false),
+                    (false, vec![], true),
+                    (false, vec![], false),
+                ],
+                "{view:?}"
+            );
+        }
+        // Only a completed result reports what fired; no gate, no name.
+        let mut stale = fired;
+        stale.state = dom::ModelState::Failed;
+        let pt = task_to_proto(
+            task(dom::TaskState::Completed, vec![("nsfw", stale)]),
+            View::Summary,
+        );
+        assert!(!pt.results[0].triggered && pt.results[0].triggered_labels.is_empty());
+        assert_eq!(pt.stopped_by, "");
+    }
+
+    #[test]
+    fn results_carry_their_config_revision_and_the_task_its_pipeline_revision() {
+        let revised = |mut r: dom::ModelResult, revision: &str| {
+            r.config_revision = Some(revision.into());
+            r
+        };
+        let mut t = task(
+            dom::TaskState::Completed,
+            vec![
+                ("nsfw", revised(dom::ModelResult::done(scan()), "cfg1:a")),
+                (
+                    "general",
+                    revised(
+                        dom::ModelResult::failed(dom::TaskError::internal("boom")),
+                        "cfg1:b",
+                    ),
+                ),
+                // A result still running reports none, whatever is stored.
+                ("extra", revised(dom::ModelResult::processing(), "cfg1:c")),
+            ],
+        );
+        t.items[0].pipeline_revision = Some("pl1:p".into());
+        for view in [View::Summary, View::Full] {
+            let pt = task_to_proto(t.clone(), view);
+            assert_eq!(pt.pipeline_revision, "pl1:p");
+            let got: Vec<&str> = pt
+                .results
+                .iter()
+                .map(|r| r.config_revision.as_str())
+                .collect();
+            assert_eq!(got, ["cfg1:a", "cfg1:b", ""], "{view:?}");
+        }
+        // None recorded: empty.
+        let pt = task_to_proto(
+            task(
+                dom::TaskState::Completed,
+                vec![("nsfw", dom::ModelResult::done(scan()))],
+            ),
+            View::Summary,
+        );
+        assert_eq!(pt.results[0].config_revision, "");
+        assert_eq!(pt.pipeline_revision, "");
+    }
+
+    #[test]
+    fn the_catalog_carries_the_current_revisions() {
+        let catalog = Catalog {
+            models: vec![apollo_engine::ModelInfo {
+                name: "nsfw".into(),
+                architecture: dom::Architecture::Vit,
+                repo: "org/nsfw".into(),
+                accepts: vec![dom::MediaKind::Image],
+                output: dom::OutputKind::Classification,
+                enabled: true,
+                loaded: false,
+                labels: Vec::new(),
+                trigger: None,
+                video_strategy: None,
+                config_revision: Some("cfg1:a".into()),
+            }],
+            pipelines: vec![apollo_engine::PipelineInfo {
+                name: "moderation".into(),
+                steps: Vec::new(),
+                revision: "pl1:p".into(),
+            }],
+        };
+        let mut disabled = catalog.clone();
+        disabled.models[0].enabled = false;
+        disabled.models[0].config_revision = None;
+        let resp = catalog_to_proto(catalog);
+        assert_eq!(resp.models[0].config_revision, "cfg1:a");
+        assert_eq!(resp.pipelines[0].revision, "pl1:p");
+        assert_eq!(catalog_to_proto(disabled).models[0].config_revision, "");
+    }
+
+    #[test]
     fn hashes_come_with_the_result_in_every_view() {
         let hash = |at| dom::PerceptualHash {
             hash: "ab".repeat(32),
@@ -971,6 +1248,58 @@ mod tests {
                 "{view:?}"
             );
             assert!(pt.results[2].hashes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_completed_result_names_the_list_entries_it_matched_in_every_view() {
+        let m = |hash: &str, category, distance, at| dom::ListMatch {
+            hash: hash.repeat(32),
+            category,
+            distance,
+            at,
+        };
+        let mut image = dom::Classification::new(vec![dom::Prediction::new(1, "known", 1.0)]);
+        image.matches = vec![m("ab", 1, 0, 0.0), m("cd", 2, 7, 0.0)];
+        let dom::ModelOutput::Scan(mut video) = scan() else {
+            unreachable!()
+        };
+        video.aggregated.matches = vec![m("ef", 1, 3, 2.0)];
+        // A sample's own matches are not returned.
+        video.samples[0].classification.matches = vec![m("01", 1, 9, 0.0)];
+        // Not finished: none, whatever it holds.
+        let mut running = dom::ModelResult::done(dom::ModelOutput::Classification(image.clone()));
+        running.state = dom::ModelState::Processing;
+        for view in [View::Summary, View::Full] {
+            let t = task(
+                dom::TaskState::Processing,
+                vec![
+                    (
+                        "nsfw",
+                        dom::ModelResult::done(dom::ModelOutput::Classification(image.clone())),
+                    ),
+                    (
+                        "general",
+                        dom::ModelResult::done(dom::ModelOutput::Scan(video.clone())),
+                    ),
+                    ("extra", running.clone()),
+                ],
+            );
+            let pt = task_to_proto(t, view);
+            let got = |i: usize| -> Vec<(String, u32, u32, f64)> {
+                pt.results[i]
+                    .matches
+                    .iter()
+                    .map(|m| (m.hash.clone(), m.category, m.distance, m.at))
+                    .collect()
+            };
+            assert_eq!(
+                got(0),
+                [("ab".repeat(32), 1, 0, 0.0), ("cd".repeat(32), 2, 7, 0.0)],
+                "{view:?}"
+            );
+            assert_eq!(got(1), [("ef".repeat(32), 1, 3, 2.0)], "{view:?}");
+            assert!(got(2).is_empty(), "{view:?}");
         }
     }
 
@@ -1079,6 +1408,113 @@ mod tests {
     }
 
     #[test]
+    fn blocklist_writes_by_reference_and_from_a_task_are_checked() {
+        assert_eq!(removal_reference("case 7".into()).unwrap(), "case 7");
+        assert_eq!(
+            removal_reference(String::new()).unwrap_err(),
+            "`reference` is empty"
+        );
+        assert!(removal_reference("r".repeat(MAX_REFERENCE)).is_ok());
+        assert_eq!(
+            removal_reference("r".repeat(MAX_REFERENCE + 1)).unwrap_err(),
+            "`reference` is over 256 bytes"
+        );
+
+        let hash = "ab".repeat(32);
+        let req = |f: &dyn Fn(&mut pb::AddTaskHashesRequest)| {
+            let mut r = pb::AddTaskHashesRequest {
+                list: "known".into(),
+                task_id: "t".into(),
+                category: 2,
+                ..Default::default()
+            };
+            f(&mut r);
+            task_hashes_from_proto(r)
+        };
+        // Empty fields select everything, with no reference.
+        assert_eq!(
+            req(&|_| {}).unwrap(),
+            TaskHashesWrite {
+                list: "known".into(),
+                task_id: "t".into(),
+                category: 2,
+                reference: None,
+                pick: TaskHashes::default(),
+            }
+        );
+        let full = req(&|r| {
+            r.reference = "case 7".into();
+            r.model = "hash".into();
+            r.hashes = vec![hash.to_uppercase()];
+            r.from = 1.5;
+            r.to = 1.5;
+        })
+        .unwrap();
+        assert_eq!(full.reference.as_deref(), Some("case 7"));
+        assert_eq!(
+            full.pick,
+            TaskHashes {
+                model: Some("hash".into()),
+                hashes: vec![hash.clone()],
+                between: Some((1.5, 1.5)),
+            }
+        );
+        // `to` alone is a range from the start.
+        assert_eq!(req(&|r| r.to = 3.0).unwrap().pick.between, Some((0.0, 3.0)));
+
+        for (f, needle) in [
+            (
+                &(|r: &mut pb::AddTaskHashesRequest| r.list.clear())
+                    as &dyn Fn(&mut pb::AddTaskHashesRequest),
+                "`list` is empty",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.reference = "r".repeat(MAX_REFERENCE + 1),
+                "`reference` is over 256 bytes",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.hashes = vec![hash.clone(), "x".into()],
+                "hashes[1] is not a PDQ hash",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| {
+                    r.hashes = vec![hash.clone(), hash.to_uppercase()]
+                },
+                "hashes[1] repeats an earlier hash",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| {
+                    r.hashes = (0..=MAX_HASH_BATCH).map(|i| format!("{i:064x}")).collect()
+                },
+                "5001 hashes in one call",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| {
+                    r.from = 5.0;
+                    r.to = 1.0;
+                },
+                "0 <= from <= to",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.from = -1.0,
+                "0 <= from <= to",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.to = f64::INFINITY,
+                "0 <= from <= to",
+            ),
+            (
+                &|r: &mut pb::AddTaskHashesRequest| r.to = f64::NAN,
+                "0 <= from <= to",
+            ),
+        ] {
+            let err = req(f).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(!err.contains(&hash), "{err}");
+        }
+    }
+
+    #[test]
     fn hash_pages_start_after_their_token() {
         let hash = "ab".repeat(32);
         assert_eq!(hash_page("", 0).unwrap(), (None, DEFAULT_HASH_PAGE));
@@ -1132,6 +1568,43 @@ mod tests {
             (pb::ErrorType::Fetch, "unreachable")
         );
         assert_eq!(pt.finished_at.unwrap().seconds, 110);
+    }
+
+    #[test]
+    fn a_tombstone_is_deleted_with_nothing_but_its_key_and_times() {
+        let mut t = dom::Task::new("gone", Vec::new(), Some("alice".into()));
+        t.state = dom::TaskState::Deleted;
+        t.request_id = Some("order-1".into());
+        t.created_at = 100;
+        t.updated_at = 120;
+        let pt = task_to_proto(t, View::Full);
+        assert_eq!(
+            pt,
+            pb::Task {
+                id: "gone".into(),
+                state: pb::TaskState::Deleted as i32,
+                request_id: "order-1".into(),
+                created_at: Some(pb::Timestamp {
+                    seconds: 100,
+                    nanos: 0
+                }),
+                updated_at: Some(pb::Timestamp {
+                    seconds: 120,
+                    nanos: 0
+                }),
+                ..Default::default()
+            }
+        );
+        // ListTasks takes DELETED as a filter.
+        let query = task_query(
+            pb::ListTasksRequest {
+                states: vec![pb::TaskState::Deleted as i32],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(query.states, [dom::TaskState::Deleted]);
     }
 
     #[test]

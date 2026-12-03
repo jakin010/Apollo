@@ -36,7 +36,7 @@ A running server picks up an edited file with `apollo reload` (or `SIGHUP`), wit
 |-------|------|---------|---------|
 | `endpoint` | string | `"0.0.0.0"` | Bind host/IP. (The example uses `127.0.0.1` for local‑only.) |
 | `port` | u16 | `8080` | Bind port. |
-| `cache_dir` | string | *(none)* | Optional directory for model/download caches. |
+| `cache_dir` | string | *(none)* | Optional directory for model/download caches and staged uploads (`uploads/`; without it, a per-user cache directory). Servers with different databases must not share it: each removes, when it starts, uploads over an hour old that no unfinished task in its own database reads. |
 | `max_concurrent` | u32 | `20` | Global ceiling on items being processed at once — fetching their input and running models (your VRAM budget). A slot is released while an item backs off between retries. |
 | `idle_timeout` | u32 (secs) | `300` | How long a model stays resident while idle before its weights are unloaded, unless it sets `keep_in_memory`. |
 | `log_level` | string | `"info"` | `trace`/`debug`/`info`/`warn`/`error`. The `RUST_LOG` env var overrides this at startup. |
@@ -83,7 +83,7 @@ Optional. Omit the whole section, or set `enabled = false`, to disable delivery 
 |-------|------|---------|---------|
 | `enabled` | bool | `true` | Require a token on every `Inference` and `Blocklist` RPC. Set `false` only on a trusted network — anyone who can reach the port can then submit work and read results (the server logs a warning at startup). `Blocklist` then refuses every call. |
 | `public_key` | string | *(none)* | PASERK‑encoded v4 **public** key (`k4.public.…`) used to verify tokens. When unset, the server uses a **local keypair** (below). On a shared SurrealDB it is also stored in the database if none is; a different stored key refuses the start. |
-| `admin_subjects` | list | `[]` | Token subjects that may read and cancel **every** task. Everyone else only sees tasks created by their own subject. |
+| `admin_subjects` | list | `[]` | Token subjects that may read, cancel and delete **every** task. Everyone else only sees tasks created by their own subject. |
 | `blocklist_subjects` | list | `[]` | Token subjects that may use the `Blocklist` service: create the [lists in the database](#lists-in-the-database), add and remove their hashes, and read them. Nobody else may, admins included, and nobody may with authentication disabled. Being listed gives no access to other subjects' tasks. Give every instance sharing a database the same list. |
 | `revocation_file` | string | `<state dir>/revoked_tokens` | Revoked token ids / subjects, written by `apollo revoke` and re‑read by running servers within ~10 s. Relative paths resolve from the config file's directory. On a shared database `apollo revoke` also stores the revocation there, and servers apply both lists. |
 
@@ -119,7 +119,7 @@ Then restart every instance (and change `public_key` where it is set): each veri
 
 To turn authentication off: `apollo config set auth.enabled false`.
 
-**Task ownership.** Every task records the subject (`sub`) of the token that submitted it. `GetTask` and `CancelTask` from any other subject return `NOT_FOUND` — the same answer as for an id that does not exist — unless the caller's subject is in `admin_subjects`. Tasks submitted while authentication was disabled have no owner and are visible only to admins once it is on. Give each client (or tenant) its own subject.
+**Task ownership.** Every task records the subject (`sub`) of the token that submitted it. `GetTask`, `WatchTask`, `CancelTask` and `DeleteTask` from any other subject return `NOT_FOUND` — the same answer as for an id that does not exist — unless the caller's subject is in `admin_subjects`. Tasks submitted while authentication was disabled have no owner and are visible only to admins once it is on. Give each client (or tenant) its own subject.
 
 **Revoking tokens.** `apollo token` gives every token a random id and prints it on stderr. To revoke without rotating the keypair:
 
@@ -164,7 +164,7 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `max_download` | size | `"512mb"` | Per‑input download cap (also the `ClassifyStream` upload cap). `0` = unlimited. |
+| `max_download` | size | `"512mb"` | Per‑input download cap (also the upload cap for `ClassifyStream` and inline `media.data`; an `expected_size` over it is refused before the content is accepted, and on `ClassifyStream` before any is sent). `0` = unlimited. |
 | `max_video_seconds` | u32 | `3600` | Reject videos longer than this. `0` = unlimited. |
 | `block_private_ips` | bool | `true` | Refuse hosts resolving to private / loopback / link‑local addresses (SSRF guard). |
 | `allowed_schemes` | list | `["http", "https"]` | URL schemes permitted for remote fetches. |
@@ -231,7 +231,7 @@ See [database.md](./database.md) for the full picture.
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `backend` | enum | `sqlite` | `sqlite` \| `postgres` \| `surrealdb`. (`postgres` is a future seam and currently fails at startup.) |
-| `retention` | duration | *(none)* | How long to keep finished tasks (e.g. `"30d"`). Omit to keep forever. |
+| `retention` | duration | *(none)* | How long to keep finished tasks, and the [tombstones](./database.md#deleted-tasks) of deleted ones (e.g. `"30d"`). Omit to keep forever. |
 | `lease_secs` | u32 | `30` | Seconds a task's claim lasts unless its runner renews it (every third of this); 1 to 3600. With instances sharing one database (SurrealDB), another instance takes a task over once its lease has lapsed this long. A runner whose last confirmed renewal was sent 5/6 of this ago stops its tasks and hands them back once the database answers: a database outage of a third to 5/6 of this can stop them, depending on when it starts. Also how long a finished webhook's delivery claim lasts unless renewed. Keep it the same on every instance. Restart-only. |
 | `timeout` | u32 (s) | `30` | How long a client's call waits for the database before it fails with `UNAVAILABLE`, and how long connecting to SurrealDB may take at startup (the schema migration after it has no limit). Background work (running tasks, webhooks) always waits, so none of its writes is dropped. A Classify told `UNAVAILABLE` may still have its task stored and run once the database answers: retry it with the same `request_id` to get that task. `0` waits as long as it takes, except for reads of [lists in the database](#lists-in-the-database) (at startup and each poll), which then wait at most 30 s each. Lease renewals have their own limit (a third of `lease_secs`), whatever this is. |
 
@@ -271,8 +271,8 @@ A named, reusable recipe: how to sample frames, how to aggregate their scores, a
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `aggregation` | enum | `mean` | How per‑frame scores roll up into one video result: `max` or `mean` (alias: `average`). |
-| `early_exit` | bool | `false` | Stop the scan as soon as a model's trigger fires (requires the model to define `early_exit.labels`, else no effect). |
-| `confirm` | u32 | `0` | Don't trust a single frame. A frame reaching the model's `early_exit.threshold` only counts as a trigger if at least this many **other** frames within `confirm_window` seconds of it reach it too; when the scan has no frames there, it samples `confirm` frames either side of it. An unconfirmed frame doesn't stop the scan, and in the video's aggregated result it counts as its surroundings (the highest score below the threshold around it), so a lone spike can't flag the video. Per‑frame results are reported as classified. Needs the model's `early_exit`; at most `8`. `0` trusts single frames. |
+| `early_exit` | bool | `false` | Stop the scan as soon as a model's trigger fires (requires the model to define `trigger.labels`, else no effect). |
+| `confirm` | u32 | `0` | Don't trust a single frame. A frame reaching the model's `trigger.threshold` only counts as a trigger if at least this many **other** frames within `confirm_window` seconds of it reach it too; when the scan has no frames there, it samples `confirm` frames either side of it. An unconfirmed frame doesn't stop the scan, and in the video's aggregated result it counts as its surroundings (the highest score below the threshold around it), so a lone spike can't flag the video. Per‑frame results are reported as classified. Needs the model's `trigger`; at most `8`. `0` trusts single frames. |
 | `max_frames` | u32 | *(none)* | Most frames the sampling and `refine` steps may classify per video, for a predictable worst case on small servers. Steps take frames in order; the step that doesn't fit is thinned to what's left — keeping its **strongest** scene cuts, or otherwise spreading its frames evenly across the video — and later steps get none; `refine` gets the remainder, looking at the most ambiguous frames first. Frames sampled to `confirm` a trigger don't count. |
 | `confirm_window` | float (s) | `0.25` | How far either side of a triggering frame `confirm` looks. Above `0.05`, at most `5`. Keep it short: real content lasts longer than a frame, while a model flickering on one frame doesn't. |
 | `sampling` | list | *(required, non‑empty)* | Ordered sampling steps (see below). |
@@ -288,7 +288,7 @@ Steps run in ascending `step` order (cheapest first, typically). Each step's req
 | `uniform` | `count` (u32) | N frames spread across the clip: one in each of N equal stretches, at its midpoint. With `random = true`, at a random time within each stretch instead, all chosen when the step is planned. The times are fixed per scan (a retry, a resume and every model scanning the input get the same frames) but can't be known before the task exists, so nothing can be placed between them on purpose. |
 | `every_nth` | `nth` (u32) | Take every Nth frame. |
 | `scene` | `threshold` (0..1) | One frame per shot change above the threshold. Optional `min_gap` (seconds, default 0): of cuts closer together than this, keep only the strongest (highest scene score). That caps the cost on fast‑cut video, but an insert shorter than `min_gap` has both its cuts (in and out) inside it, and only the frame at the cut *in* shows it, so it is found only when that cut scores higher: about half the time. Leave `min_gap` at 0 where short inserts matter and cap the cost with `max_frames`. Detection decodes every frame, including non‑reference (B‑)frames, where a cut no keyframe marks can land, and skips the deblocking filter. |
-| `refine` | `min_score` (0..1), `window` (s), `fps` | **Look closer.** After every other step has run without a trigger, sample at `fps` within `window` seconds either side of each frame whose trigger score was ambiguous — from `min_score` up to the model's `early_exit.threshold`. Needs the model's `early_exit` labels, and must be the last step(s). Clean, confidently scored video gets no extra frames. |
+| `refine` | `min_score` (0..1), `window` (s), `fps` | **Look closer.** After every other step has run without a trigger, sample at `fps` within `window` seconds either side of each frame whose trigger score was ambiguous — from `min_score` up to the model's `trigger.threshold`. Needs the model's `trigger` labels, and must be the last step(s). Clean, confidently scored video gets no extra frames. |
 
 Frames closer than 0.05 s to one already chosen by an earlier step are skipped, and a resumed scan re-plans exactly the same frames (including `refine`'s, which are planned from the stored scores).
 
@@ -364,7 +364,7 @@ Models are keyed by a **label** (how requests refer to them). `architecture` and
 |-------|------|---------|---------|
 | `architecture` | enum | *(required)* | Image models: `vit` (fixed‑head classifier), `siglip` (open‑vocabulary), or `pdq` (perceptual-hash block list; see [below](#perceptual-hash-block-lists-pdq)). Text models: `bert`, `distilbert`, `xlm_roberta` (also RoBERTa checkpoints; `roberta` is an alias), `modernbert`, `deberta_v2` (also DeBERTa-v3); see [text models](#text-models). Reading text in images: `paddleocr_vl`; see [reading text](#reading-text-in-images-paddleocr_vl). |
 | `repo` | string | *(required, except for `pdq`)* | Hugging Face repo. `pdq` has none. |
-| `revision` | string | `"main"` | Repo revision/branch/tag. Pin a commit sha when instances share a database: a branch can move between their downloads, and the result cache can't tell. |
+| `revision` | string | `"main"` | Repo revision/branch/tag. Pin a commit sha (see [Pinning the weights](#pinning-the-weights)): a branch can move between downloads, and neither the result cache nor a result's config revision can tell. |
 | `enabled` | bool | `true` | If `false`, the model is rejected at submit time. |
 | `keep_in_memory` | bool | `false` | Load the weights at startup and keep them resident (skip idle‑unload). |
 | `max_concurrent` | u32 | `8` | GPU **batch size** for this model's worker. |
@@ -372,7 +372,7 @@ Models are keyed by a **label** (how requests refer to them). `architecture` and
 | `priority` | i32 | `0` | Scheduling priority; higher is admitted from the queue ahead of earlier‑submitted lower‑priority work. May be negative. |
 | `max_pending` | u32 | `0` | Most accepted, unfinished inputs that run this model; more are refused as overloaded (`RESOURCE_EXHAUSTED`, tagged `apollo-overloaded: model`), like `[app].max_pending` but for one model. The model works through its inputs one batch at a time, so this says how many it can start soon; with several instances, a refused request goes to another one (see [operations.md → Several instances](./operations.md#several-instances-sending-work-to-a-less-busy-one)). An input counts toward each model it runs, from when it's accepted until it finishes; a pipeline input counts toward every model in the pipeline, including later steps and ones a `stop_if` may skip. `0` = no limit of its own. Changing it keeps the loaded model. |
 | `video_strategy` | string | *(none)* | Opts an image model into **video** input via the named strategy. |
-| `early_exit` | table | *(none)* | Video‑scan trigger for this model (see below). For a text model, the labels that mark segments of text read from a video. |
+| `trigger` | table | *(none)* | What counts as this model firing (see below): reported with each of its results, and what acts on its video scans. Not for a model that reads text. |
 | `labels` | list | *(empty)* | Candidate labels for open‑vocabulary models (`siglip`). Ignored by `vit` (which gets labels from the weights). Mutually exclusive with `taxonomy_file`. |
 | `prompt_template` | string | *(none)* | Wraps each `siglip` label before encoding, e.g. `"a photo of a {}"` (a `{}` is substituted; otherwise it's a prefix). The bare label is what's returned. |
 | `score_threshold` | f32 | `0.5` (taxonomy: none) | Keep `siglip` labels scoring at/above this: a number from 0 to 1 with at most 2 decimals. SigLIP scores are calibrated: a clear match scores about 0.5–0.9, noise below about 0.1 (see [Scores](#siglip-scores)). For video frame scans with `mean` aggregation, set it lower so labels seen in part of the video survive the average. A taxonomy with no threshold keeps every category. |
@@ -391,14 +391,22 @@ Models are keyed by a **label** (how requests refer to them). `architecture` and
 | `max_pixels` | u64 | `602112` | `paddleocr_vl`: images and video frames are read at up to this many pixels, larger ones scaled down keeping their shape (1008×560 for a 16:9 frame). Unlike `[limits].max_pixels`, nothing is refused. At least 147384, at most 2822400 (the model's range). |
 | `min_confidence` | f32 | `0.2` | `paddleocr_vl`: keep a read only when its first token is at least this likely (0–1); see [reading text](#reading-text-in-images-paddleocr_vl). `0` keeps everything. |
 
-### `[models.<label>.early_exit]`
+### Pinning the weights
 
-What counts as a trigger during a **video** frame scan (an image model needs a `video_strategy` for it to have any effect). A trigger stops the scan early when the strategy's `early_exit` is on, steers its `confirm` and `refine` steps, and defines the scan's **segments**: the stretches of the video where a trigger label reached the threshold (see [gRPC API → Segments](./grpc-api.md#segments)). A model without `early_exit` gets no segments. A text model's `early_exit` marks the segments of a video's text it classifies in a pipeline (a step's [`input`](#pipelinesname--ordered-gated-model-execution)); a model that reads text has none.
+Each result records the model's [config revision](./grpc-api.md#config-revisions) (`ModelResult.config_revision`), a hash of the settings that change its output, and `ListModels` reports the current one, so a client can find the results given under an older config. The weights are part of it by the `revision` **as written**, not by the commit it resolves to: Apollo resolves a branch or tag only when it downloads the weights (on a model's first use, once per cache), and never checks it again, so it cannot tell when the branch moved. Set `revision` to a full commit sha (`revision = "4d0f2a…"`) for the config revision, and the result cache, to change exactly when the weights do; with a branch such as the default `"main"`, updating the weights (clearing the Hub cache, or an instance downloading later than another) gives results under the same revision.
+
+### `[models.<label>.trigger]`
+
+What counts as this model **firing** on an input: any of `labels` scoring at or above `threshold`. Any model that gives scores may have one (an image model with or without a `video_strategy`, a text model, `pdq`); a model that reads text (`paddleocr_vl`) may not. This was `[models.<label>.early_exit]` before; that key is refused now, with a message naming the new one. (A strategy's own `early_exit = true`, which stops a scan when the trigger fires, keeps its name.)
+
+Every completed result says whether the model fired, and on which labels (`ModelResult.triggered` and `triggered_labels`, see [gRPC API → Triggers](./grpc-api.md#triggers)): on an image or a text, its trigger labels scoring at or above the threshold; on a video, the labels of the scan's segments. This is worked out when the model runs, with the trigger it ran with, and stored with the result: changing the trigger later leaves results already given as they were. A model without a trigger never fires, except `pdq`, which fires on every match (see [below](#perceptual-hash-block-lists-pdq)).
+
+In a **video** frame scan, the trigger also stops the scan early when the strategy's `early_exit` is on, steers its `confirm` and `refine` steps, and defines the scan's **segments**: the stretches of the video where a trigger label reached the threshold (see [gRPC API → Segments](./grpc-api.md#segments)). A model without a trigger gets no segments. A text model's trigger also marks the segments of a video's text it classifies in a pipeline (a step's [`input`](#pipelinesname--ordered-gated-model-execution)).
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `labels` | list of u32 | *(required, non‑empty)* | Category ids that trigger early exit (a class index for `vit`; a label index or taxonomy child id for `siglip`; a category id for `pdq`). |
-| `threshold` | f32 | `0.85` | The score a listed label must reach on a frame to trigger. |
+| `labels` | list of u32 | *(required, non‑empty)* | Category ids that fire (a class index for `vit` and text models; a label index or taxonomy child id for `siglip`; a category id for `pdq`). |
+| `threshold` | f32 | `0.85` | The score a listed label must reach (on the input, or on a frame) to fire. |
 
 Example:
 
@@ -416,7 +424,7 @@ architecture   = "vit"
 repo           = "Falconsai/nsfw_image_detection"
 video_strategy = "progressive_scan"
 
-[models.nsfw.early_exit]
+[models.nsfw.trigger]
 labels    = [1]
 threshold = 0.85
 
@@ -450,7 +458,7 @@ A multi‑model step can gate too; `stop_if.model` then names whose output is ch
 { model = ["nsfw", "violence"], order = 1, stop_if = { model = "nsfw", labels = [1] } }
 ```
 
-**`stop_if`** uses the `early_exit` shape (`labels` + `threshold`, default `0.85`) but is **independent** of a model's own `[models.<l>.early_exit]` (which governs video frame scans, not pipeline gating). For a video, it is checked on the scan's aggregated result.
+**`stop_if`** uses the `trigger` shape (`labels` + `threshold`, default `0.85`) but is **independent** of a model's own `[models.<l>.trigger]` (which says what its results report as triggered and acts on its video frame scans, not on pipeline gating). For a video, it is checked on the scan's aggregated result. A task whose gate fired names the gating model (`Task.stopped_by`).
 
 | Step field | Type | Meaning |
 |------------|------|---------|
@@ -469,7 +477,7 @@ steps = [
 ]
 ```
 
-For an image, each text model classifies what `ocr` read (with no predictions when it read nothing). For a video, it classifies each part of the text (what was on screen from one time to another) and gives a scan of them: each label's highest score over the parts, and segments where its `early_exit` labels fired. Such a pipeline takes what its first models take: an image or a video, not a text.
+For an image, each text model classifies what `ocr` read (with no predictions when it read nothing). For a video, it classifies each part of the text (what was on screen from one time to another) and gives a scan of them: each label's highest score over the parts, and segments where its `trigger` labels fired. Such a pipeline takes what its first models take: an image or a video, not a text.
 
 Validation rejects a step with no models, an unknown model, a model that appears in more than one step, a `stop_if.model` that is not one of its step's models, a multi‑model step whose `stop_if` names no model, a `stop_if` on a model that reads text (it has no labels), and an `input` that is not a text-reading model of an earlier step or whose step runs a model that is not a text model.
 
@@ -477,7 +485,9 @@ Validation rejects a step with no models, an unknown model, a model that appears
 
 ## Perceptual-hash block lists (`pdq`)
 
-A `pdq` model matches images against a list of known images, by their [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq) hashes: 256-bit perceptual hashes that stay close when an image is re-encoded, resized, recoloured or lightly edited. It needs no weights and runs on the CPU. Like any image model it works on images, on video (frame by frame, through a `video_strategy`), in sets and in pipelines, and its `early_exit` gives video **segments**.
+A `pdq` model matches images against a list of known images, by their [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq) hashes: 256-bit perceptual hashes that stay close when an image is re-encoded, resized, recoloured or lightly edited. It needs no weights and runs on the CPU. Like any image model it works on images, on video (frame by frame, through a `video_strategy`), in sets and in pipelines, and its `trigger` gives video **segments**.
+
+A `pdq` model's results report every match as triggered, with or without a `trigger`: `triggered_labels` are the categories it matched (for a video, those matched on any sampled frame, also on a frame a `confirm` rule left unconfirmed). Its `trigger` acts on its video scans only (stopping early, `confirm`, `refine`, segments). An image whose hash quality is below `min_quality`, or a video none of whose sampled frames reached it, matches nothing because it could not be checked: its result says so (`low_quality`), so it is not taken for a clean one. Each match names the list entry it came from (`ModelResult.matches`: the entry's hash, its category, the distance in bits and, for a video, the time of the first frame that came that close), so the entry's reference can be looked up (`Blocklist.GetHash`, for a list in the database); see [grpc-api.md → Results](./grpc-api.md#results).
 
 ```toml
 [models.blocklist]
@@ -486,7 +496,7 @@ hash_list      = "blocklist.txt"
 categories     = { 1 = "known", 2 = "spam" }
 max_distance   = 31                    # default
 video_strategy = "every_second"
-early_exit     = { labels = [1, 2], threshold = 0.87 }
+trigger        = { labels = [1, 2], threshold = 0.87 }
 ```
 
 The list has one entry per line: a hash (64 hex digits, as other PDQ tools write them) and a category id. Blank lines and `#` comments are allowed:
@@ -499,7 +509,7 @@ b2876d28d15e8657b8a56928c7ceb6570db1317b026ed881ad0145bf366ee993 1  # kyoto_1.jp
 
 `apollo hash --category 1 DIR >> blocklist.txt` writes such lines for a folder of images. The list is read and checked at startup and on every reload: a malformed line or an unknown category rejects the config, and the running list stays. Editing the file has no effect until `apollo reload` (or a restart); a reload that finds it changed loads the model again.
 
-An image is hashed and compared with every entry. With `match_rotations` (the default), its 8 dihedral hashes are compared: the hashes of its rotations by 90°, 180° and 270° and of its mirror images. They are derived from the same transform, as in Meta's reference. Each category with an entry within `max_distance` bits of any of them is predicted, with `score = 1 − distance / 256` for its closest entry, so an identical image scores 1. Any match scores at least `1 − max_distance / 256` (0.879 by default), so an `early_exit` threshold of 0.87 fires on every match. Results report the category ids and names from `categories`.
+An image is hashed and compared with every entry. With `match_rotations` (the default), its 8 dihedral hashes are compared: the hashes of its rotations by 90°, 180° and 270° and of its mirror images. They are derived from the same transform, as in Meta's reference. Each category with an entry within `max_distance` bits of any of them is predicted, with `score = 1 − distance / 256` for its closest entry, so an identical image scores 1. Any match scores at least `1 − max_distance / 256` (0.879 by default), so a `trigger` threshold of 0.87 fires on every match (in a video scan; its results report every match anyway). Results report the category ids and names from `categories`.
 
 What matches, measured on photos:
 
@@ -516,7 +526,7 @@ Flat or nearly blank images (hash quality below `min_quality`) never match, sinc
 
 ### Returning hashes
 
-With `emit_hashes = true`, each result also carries the PDQ hash the model computed, in `ModelResult.hashes` (see [grpc-api.md → Results](./grpc-api.md#results)), so a client can add the hash of an image it later finds abusive to a list without keeping the image. Hashes come back whether or not anything matched, and in every result view, so webhooks get them too.
+With `emit_hashes = true`, each result also carries the PDQ hash the model computed, in `ModelResult.hashes` (see [grpc-api.md → Results](./grpc-api.md#results)), so a client can add the hash of an image it later finds abusive to a list without keeping the image. With a list in the database, `AddTaskHashes` ([grpc-api.md → Blocklist](./grpc-api.md#blocklist)) adds a finished task's returned hashes to it directly, without the client sending them back, and `RemoveByReference` takes them off again by their reference. Hashes come back whether or not anything matched, and in every result view, so webhooks get them too.
 
 - **Images:** one hash, of the image upright (EXIF orientation applied), with its quality and `at = 0`. It is the hash `apollo hash` prints for the file (not `--as-stored`).
 - **Videos:** the hashes of the sampled frames, in time order, with `at` the frame's time in seconds. A frame within 8 bits of the last hash returned is left out, so a still shot gives one hash. Frames are hashed like images (resized to 512×512 only when larger than 512 px on a side), one at a time, so these are not [vPDQ](https://github.com/facebook/ThreatExchange/tree/main/vpdq) hashes.
@@ -535,13 +545,13 @@ hash_source    = "database"
 list           = "known"
 categories     = { 1 = "known", 2 = "spam" }
 video_strategy = "every_second"
-early_exit     = { labels = [1, 2], threshold = 0.87 }
+trigger        = { labels = [1, 2], threshold = 0.87 }
 
 [blocklist]
 poll_secs = 2                          # default
 ```
 
-- **Lists are edited through the [`Blocklist` service](./grpc-api.md#blocklist)**, by the token subjects in `[auth].blocklist_subjects` only (authentication must be on): `CreateList`, `AddHashes`, `RemoveHashes`, `ListHashes` and `GetVersion`, on an instance whose models name the list.
+- **Lists are edited through the [`Blocklist` service](./grpc-api.md#blocklist)**, by the token subjects in `[auth].blocklist_subjects` only (authentication must be on): `CreateList`, `AddHashes`, `RemoveHashes`, `RemoveByReference`, `AddTaskHashes`, `ListHashes`, `GetVersion` and `GetHash`, on an instance whose models name the list.
 - **A list must be created** before an instance can use it, with a `CreateList` call to a running instance whose models name it; it is never made by a first write, and a list missing from the database is an error, never an empty list. An instance loads each list its models name in full at startup (`starting (loading blocklists)`), before it runs any task. A list it can't read (the database doesn't answer within `[database].timeout` per read, or 30 s when that is `0`) fails the start. A list not created yet doesn't: the instance starts with it unloaded, logs a warning and counts `apollo_blocklist_sync_failures_total` on each poll, and its models fail their inputs as unavailable until the list is created. So on a first deployment, start the instances, then call `CreateList` once on any of them: that instance loads the list at once, the others at their next poll.
 - **Each instance matches against its own copy**, kept in step with the database: every `poll_secs` it reads each list's version, and reads the changes since its copy's version when there are some. Each of these reads waits at most `[database].timeout` (30 s when that is `0`). A write through an instance applies to its copy before the write returns, so its next tasks see it; other instances see it within a poll. The exception: when the instance can't bring its copy up after the write (the database stops answering right after committing it, or the list diverged, below), the write still stands and returns its version, but the copy doesn't have it yet. That counts in `apollo_blocklist_sync_failures_total`, and the copy catches up at the next poll that succeeds (never, for a diverged list). An input is matched against one copy for the whole of a model's run on it: every frame of a video scan uses the version the scan started with, even if the list changes meanwhile. The stored result records the version it was matched against (`list_version`, per frame for a video, so a scan resumed from the frames it saved, after a retry or a restart, may mix versions), and results return the oldest and newest of them (`ModelResult.list_versions`).
 - **A copy that can't follow stays as it is.** When a poll fails (the database doesn't answer), the instance keeps matching against the copy it has, counts `apollo_blocklist_sync_failures_total` and logs once until a poll succeeds. The same happens while the list is missing from the database. When the database's list has diverged from the one loaded (made again under the same name, so another epoch, or at a lower version than the copy, as after restoring a database), the instance logs an error and keeps the copy for good: every later poll and every write through it counts a failed sync, even once the database's version catches up with the copy's, since the history behind it differs, and writes are never merged into the copy. Restart the instance to load the list again. An instance sees a restore only while the database's version is behind its copy's (at a poll, or a write through it): one that the database's version catches up with between two polls goes unseen, so restart every instance after restoring a database. A model whose list never loaded (one not created yet, or one added by a reload, before its first poll) fails its inputs as unavailable instead of matching against nothing.
@@ -592,7 +602,7 @@ The repo needs a `config.json` (with `id2label`, which gives the labels), `model
 
 The same text without it scored 0.001. Text shorter than a window is classified in one piece, so short texts are unaffected.
 
-Text models take no `video_strategy` (they run no video scans), nor the `siglip` or `pdq` fields; their `early_exit` only marks segments when they classify text read from a video. They work in sets and pipelines like any model; a pipeline's models all need to accept the input, except those of a step that classifies text an earlier step read (its `input`).
+Text models take no `video_strategy` (they run no video scans), nor the `siglip` or `pdq` fields; their `trigger` says when their results fire, and marks segments when they classify text read from a video. They work in sets and pipelines like any model; a pipeline's models all need to accept the input, except those of a step that classifies text an earlier step read (its `input`).
 
 ---
 
@@ -669,8 +679,8 @@ SigLIP's own sigmoid probabilities against short prompts are tiny: a clear match
 
 `apollo start` validates the config before serving and reports **all** problems at once. Enforced rules include:
 
-- **Strategies:** `confirm` at most 8 with `confirm_window` in (0.05, 5] s, and only for models that define `early_exit`; at least one sampling step; unique `step` numbers; each method's required parameter present (`fps`→`fps`, `uniform`→`count`, `every_nth`→`nth`, `scene`→`threshold`, `refine`→`min_score` + `window` + `fps`); `min_gap` only on `scene` and ≥ 0; `refine` steps after all others, with `min_score` in 0..1, `window` in (0, 60] s and `fps` in (0, 60]. A model using a strategy with `refine` must define `early_exit`, with a `threshold` above the step's `min_score`. A `paddleocr_vl` model is exempt from both rules: `confirm` and `refine` do nothing for it.
-- **Models:** `repo` is required, except for `pdq`; text models cannot set `video_strategy`; `multi_label` only applies to text models, and `max_tokens` to text models (at least 16) and `paddleocr_vl` (at least 1); `max_pixels` (at least 147384) and `min_confidence` (0 to 1) only apply to `paddleocr_vl`, which cannot set `early_exit` or the `siglip` fields; a `pdq` model needs a `hash_list` whose lines parse and name its `categories`, or, with `hash_source = "database"`, a `list` name (and no `hash_list`); `list` only applies with `hash_source = "database"`, and models sharing a `list` must have the same `categories`; a `pdq` model cannot set `labels`, `taxonomy_file`, `prompt_template`, `score_threshold` or `max_results` (while the `pdq` fields are rejected on other architectures); `video_strategy` must name a defined strategy; `early_exit` must list at least one label, and on an image model requires a `video_strategy`; `labels` and `taxonomy_file` are mutually exclusive; a referenced `taxonomy_file` must exist on disk.
+- **Strategies:** `confirm` at most 8 with `confirm_window` in (0.05, 5] s, and only for models that define `trigger`; at least one sampling step; unique `step` numbers; each method's required parameter present (`fps`→`fps`, `uniform`→`count`, `every_nth`→`nth`, `scene`→`threshold`, `refine`→`min_score` + `window` + `fps`); `min_gap` only on `scene` and ≥ 0; `refine` steps after all others, with `min_score` in 0..1, `window` in (0, 60] s and `fps` in (0, 60]. A model using a strategy with `refine` must define `trigger`, with a `threshold` above the step's `min_score`. A `paddleocr_vl` model is exempt from both rules: `confirm` and `refine` do nothing for it.
+- **Models:** `repo` is required, except for `pdq`; text models cannot set `video_strategy`; `multi_label` only applies to text models, and `max_tokens` to text models (at least 16) and `paddleocr_vl` (at least 1); `max_pixels` (at least 147384) and `min_confidence` (0 to 1) only apply to `paddleocr_vl`, which cannot set `trigger` or the `siglip` fields; a `pdq` model needs a `hash_list` whose lines parse and name its `categories`, or, with `hash_source = "database"`, a `list` name (and no `hash_list`); `list` only applies with `hash_source = "database"`, and models sharing a `list` must have the same `categories`; a `pdq` model cannot set `labels`, `taxonomy_file`, `prompt_template`, `score_threshold` or `max_results` (while the `pdq` fields are rejected on other architectures); `video_strategy` must name a defined strategy; `trigger` must list at least one label (and a model's `early_exit` is refused: it is `trigger` now); `labels` and `taxonomy_file` are mutually exclusive; a referenced `taxonomy_file` must exist on disk.
 - **Pipelines:** at least one step; no empty step; every `model` must be defined, and in at most one step; unique `order`s; a `stop_if` must list at least one label id, name its step's model (`stop_if.model`) when the step runs several, and not check a `paddleocr_vl` model (it has no labels); a step's `input` must be a `paddleocr_vl` model of an earlier step, and the step's models text models.
 - **Taxonomies:** a category `threshold` must be a number from 0 to 1 with at most 2 decimals, as must a `siglip` model's `score_threshold`.
 - **Listeners:** no port may be 0 (`[health].agent_port = 0` is off). The gRPC port, the health port and the agent port (when `[health]` is enabled) and the metrics port (when `[metrics]` is enabled) must differ wherever their addresses overlap: the same address, `0.0.0.0` and any IPv4 address, or `::` and any address. Validation compares the hosts as written (a hostname matches only itself and the wildcards); `apollo start` then compares the addresses they resolve to before anything binds, so a hostname that resolves to another listener's address fails the start too. `drain_delay_secs` and `drain_timeout_secs` are at most 3600, and `max_connection_age_grace_secs` is at least 300. `[health].degraded_at` is above 0 and at most 1.
@@ -714,7 +724,7 @@ apollo revoke (--id ID | --token TOKEN | --subject NAME) [--config PATH]
   `--watch` (`-w`) keeps the view open and refreshes it in place every second (`-n 0.5` for twice a second; minimum 0.2) until Ctrl‑C, adding live throughput: images per second per model and in total. If the server stops or restarts, it shows that and waits for it. With `--json`, `--watch` prints one JSON object per line per refresh (`time`, `running`, `status`, `rates`, `error`); when the output is not a terminal, each refresh is printed in sequence instead of redrawn. The server answers on a Unix socket, `apollo.sock`, in its private per‑user state directory next to `apollo.pid` (`~/.local/state/apollo` on Linux, `~/Library/Application Support/apollo` on macOS), so only the same OS user can query it — run `apollo status` as that user and with its `HOME`, e.g. `sudo -H -u apollo apollo status` for a server running as `apollo`. The place follows `HOME` (and `XDG_STATE_HOME` on Linux), not the login session: systemd's `User=`, SSH, cron, `su -` and `sudo -H` all find it as long as they see the same `XDG_STATE_HOME` — unset by default; if you set it, set it in the unit's `Environment=` too, since one exported in a shell profile reaches only login shells. A command run with another user's `HOME` (plain `sudo` on macOS, `sudo -E`) or `XDG_STATE_HOME` (`sudo -E`, `su` or `runuser` without `-l`) looks in that user's directory. Where the state directory can't hold a socket (a socket path, the state directory plus `/apollo.sock`, over 107 bytes on Linux or 103 on macOS, or a home on a filesystem without sockets, such as sshfs), a Linux server that has `XDG_RUNTIME_DIR` (a login session) uses `$XDG_RUNTIME_DIR/apollo/apollo.sock` instead and logs a warning; only sessions with the same `XDG_RUNTIME_DIR` reach it there, not `sudo`, cron or systemd units. Otherwise (and always on macOS) the server runs without the socket and logs `status socket disabled`. `status`, `reload` and `drain` look in the runtime directory second, with the same limit. That also finds a server from an earlier build started in a login session: earlier builds put the socket in `$XDG_RUNTIME_DIR/apollo/` whenever the server had `XDG_RUNTIME_DIR`, and in the state directory otherwise. The socket answers once tasks are recovered, so the `starting` step it shows is `loading models`. Before that, while the database opens, `apollo status` says the server isn't running (it has no PID file yet), and while auth is set up, the blocklists load or tasks are recovered, that it didn't answer on its socket; the health port shows those steps (`/readyz`, and `/readyz?verbose` from loopback).
 - **`reload`** re-reads the config file and applies it to the running server, then reports which models were added, reloaded, kept or removed, and which changed settings need a restart. An invalid config is rejected and the running one stays. `SIGHUP` does the same. See [operations.md → Live config reload](./operations.md#live-config-reload).
 - **`drain`** takes the running server out of load balancers' rotation without stopping it: its readiness checks fail and its weight is 0, while it still serves what it is sent and takes no work over from other instances. `--undo` takes it back. It prints what changed, and fails when no server answers on the status socket, as during startup until tasks are recovered. A restart starts undrained. See [operations.md → Taking an instance out of rotation](./operations.md#taking-an-instance-out-of-rotation).
-- **`calibrate`** measures a model's precision, recall and F1 on labelled examples over a range of thresholds (0.05–0.95, and down to 0.0001 for low-scoring labels), and recommends the lowest threshold reaching `--target-precision`. `--write` stores it in `early_exit.threshold`, or per category in the model's taxonomy file. See [operations.md → Threshold calibration](./operations.md#threshold-calibration).
+- **`calibrate`** measures a model's precision, recall and F1 on labelled examples over a range of thresholds (0.05–0.95, and down to 0.0001 for low-scoring labels), and recommends the lowest threshold reaching `--target-precision`. `--write` stores it in `trigger.threshold`, or per category in the model's taxonomy file. See [operations.md → Threshold calibration](./operations.md#threshold-calibration).
 - **`config get|set|remove`** edit the file by **dotted key** (e.g. `models.nsfw.repo`), format‑preserving. `set` creates missing tables — and a default `[app]`‑only file — as needed.
 - **`hash`** prints the PDQ hash of each image given (directories are searched recursively), upright (EXIF orientation applied, as the server decodes it), so the hashes equal those a `pdq` model with `emit_hashes` returns. `--as-stored` hashes the pixels as stored instead, so the hashes equal those of Meta's PDQ tools. With `--category`, each line is a block-list entry (`<hash> <category>  # file (quality N)`) ready to append to a `hash_list`. Images below `--min-quality` are skipped with a note on stderr.
 - **`keygen`** prints a fresh public/secret PASERK keypair.

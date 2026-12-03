@@ -32,7 +32,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use apollo_config::{HashSource, ModelConfig};
-use apollo_domain::{Classification, DecodedImage, Label, PerceptualHash, Prediction};
+use apollo_domain::{Classification, DecodedImage, Label, ListMatch, PerceptualHash, Prediction};
 
 use crate::ImageClassifier;
 use crate::error::InferenceError;
@@ -349,6 +349,28 @@ pub struct ListEntry {
     pub category: u32,
 }
 
+/// A list entry an image matched, and how many bits apart they are (the
+/// closest of the image's variants): see [`HashIndex::matches`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryMatch {
+    pub entry: ListEntry,
+    pub distance: u32,
+}
+
+impl EntryMatch {
+    /// Whether this is a better match than `other`: fewer bits apart, or as
+    /// many and a lower hash as written (hex, most significant first), so
+    /// the choice between entries at one distance doesn't depend on their
+    /// order in the list.
+    fn better_than(&self, other: &EntryMatch) -> bool {
+        let key = |m: &EntryMatch| {
+            let w = m.entry.hash.0;
+            (m.distance, [w[3], w[2], w[1], w[0]])
+        };
+        key(self) < key(other)
+    }
+}
+
 /// Parse a hash list: one `<hash> <category id>` per line; blank lines and
 /// `#` comments (also after an entry) are ignored.
 pub fn parse_hash_list(text: &str) -> Result<Vec<ListEntry>, String> {
@@ -413,20 +435,31 @@ impl HashIndex {
         self.entries.is_empty()
     }
 
-    /// The categories whose closest entry is within `max_distance` of any
-    /// of `hashes` (an image's variants), with that distance.
-    pub fn matches(&self, hashes: &[PdqHash], max_distance: u32) -> BTreeMap<u32, u32> {
-        let mut best: BTreeMap<u32, u32> = BTreeMap::new();
+    /// The categories with an entry within `max_distance` of any of
+    /// `hashes` (an image's variants), each with its entry closest to them
+    /// (of those as close, the lowest hash: see [`EntryMatch`]).
+    pub fn matches(&self, hashes: &[PdqHash], max_distance: u32) -> BTreeMap<u32, EntryMatch> {
+        let mut best: BTreeMap<u32, EntryMatch> = BTreeMap::new();
         for entry in &self.entries {
-            let d = hashes
+            let distance = hashes
                 .iter()
                 .map(|h| h.distance(&entry.hash))
                 .min()
                 .unwrap_or(u32::MAX);
-            if d <= max_distance {
-                let slot = best.entry(entry.category).or_insert(d);
-                *slot = (*slot).min(d);
+            if distance > max_distance {
+                continue;
             }
+            let found = EntryMatch {
+                entry: *entry,
+                distance,
+            };
+            best.entry(entry.category)
+                .and_modify(|m| {
+                    if found.better_than(m) {
+                        *m = found;
+                    }
+                })
+                .or_insert(found);
         }
         best
     }
@@ -505,12 +538,13 @@ pub(crate) fn load(
 }
 
 /// The predictions for the categories `matches` found (by id, with their
-/// distance), best first: each scores `1 - distance / 256`. A category not
+/// best entry), best first: each scores `1 - distance / 256`. A category not
 /// among `labels` keeps its id, with an empty name.
-fn predictions(matches: BTreeMap<u32, u32>, labels: &[Label]) -> Vec<Prediction> {
+fn predictions(matches: &BTreeMap<u32, EntryMatch>, labels: &[Label]) -> Vec<Prediction> {
     let mut predictions: Vec<Prediction> = matches
-        .into_iter()
-        .map(|(category, d)| {
+        .iter()
+        .map(|(&category, m)| {
+            let d = m.distance;
             let name = labels
                 .iter()
                 .find(|l| l.id == category)
@@ -522,12 +556,27 @@ fn predictions(matches: BTreeMap<u32, u32>, labels: &[Label]) -> Vec<Prediction>
     predictions
 }
 
+/// The entries `matches` found, by category, as a result reports them (at
+/// 0: a scan gives each frame's its time when it rolls them up).
+fn list_matches(matches: &BTreeMap<u32, EntryMatch>) -> Vec<ListMatch> {
+    matches
+        .iter()
+        .map(|(&category, m)| ListMatch {
+            hash: m.entry.hash.to_string(),
+            category,
+            distance: m.distance,
+            at: 0.0,
+        })
+        .collect()
+}
+
 /// Match a classification from a `pdq` model with `hash_source =
 /// "database"` (`cfg`) against `index`, the engine's copy of its list: its
-/// [`Classification::match_hashes`] become its predictions, as a
-/// `hash_list` model's worker would give them for the same entries, and
-/// `list_version` says which version of the list it was. One without hashes
-/// (below `min_quality`) matches nothing.
+/// [`Classification::match_hashes`] become its predictions and
+/// [`Classification::matches`], as a `hash_list` model's worker would give
+/// them for the same entries, and `list_version` says which version of the
+/// list it was. One without hashes
+/// (below `min_quality`, so `low_quality`) matches nothing.
 pub fn match_hashes(
     cfg: &ModelConfig,
     index: &HashIndex,
@@ -542,7 +591,9 @@ pub fn match_hashes(
         return Ok(());
     }
     let max_distance = cfg.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE);
-    c.predictions = predictions(index.matches(&hashes, max_distance), &category_labels(cfg)?);
+    let matches = index.matches(&hashes, max_distance);
+    c.predictions = predictions(&matches, &category_labels(cfg)?);
+    c.matches = list_matches(&matches);
     Ok(())
 }
 
@@ -562,7 +613,10 @@ impl ImageClassifier for PdqClassifier {
                 // `min_quality` is not returned either: it matches unreliably.
                 let hash = hashes[0];
                 if quality < self.min_quality {
-                    return Classification::default();
+                    return Classification {
+                        low_quality: true,
+                        ..Classification::default()
+                    };
                 }
                 let emitted = self
                     .emit_hashes
@@ -582,11 +636,10 @@ impl ImageClassifier for PdqClassifier {
                         ..Classification::default()
                     };
                 }
+                let matches = self.list.matches(&hashes, self.max_distance);
                 Classification {
-                    predictions: predictions(
-                        self.list.matches(&hashes, self.max_distance),
-                        &self.labels,
-                    ),
+                    predictions: predictions(&matches, &self.labels),
+                    matches: list_matches(&matches),
                     hashes: emitted,
                     ..Classification::default()
                 }
@@ -956,7 +1009,91 @@ mod tests {
         assert!(p.score > 1.0 - 31.0 / 256.0 && p.score < 1.0, "{}", p.score);
         assert!(out[2].predictions.is_empty(), "{:?}", out[2]);
         assert!(out[3].predictions.is_empty(), "low quality never matches");
+        // ... and says so, unlike an image that was checked and is clean.
+        assert!(out[3].low_quality);
+        assert!(out[..3].iter().all(|c| !c.low_quality));
         assert!(out.iter().all(|c| c.hashes.is_empty()), "not asked to");
+        // Each match names the list entry it came from (not the image's
+        // hash), with the distance its score was made from.
+        assert_eq!(
+            out[0].matches,
+            [ListMatch {
+                hash: ha.to_string(),
+                category: 1,
+                distance: 0,
+                at: 0.0,
+            }]
+        );
+        let m = &out[1].matches;
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            (m[0].hash.as_str(), m[0].category),
+            (ha.to_string().as_str(), 1)
+        );
+        assert!(m[0].distance > 0 && m[0].distance <= DEFAULT_MAX_DISTANCE);
+        assert_eq!(p.score, 1.0 - m[0].distance as f32 / 256.0);
+        assert!(out[2].matches.is_empty() && out[3].matches.is_empty());
+    }
+
+    #[test]
+    fn each_category_reports_its_closest_entry_and_ties_go_to_the_lowest_hash() {
+        let input = PdqHash([0; 4]);
+        // Two bits from the input, as hex: the first ends in `3`, the second
+        // has its `3` in the 16th digit, so it is the higher hash although
+        // its words compare lower.
+        let low = PdqHash([0b11, 0, 0, 0]);
+        let high = PdqHash([0, 0, 0, 0b11]);
+        assert!(low.to_string() < high.to_string() && low > high);
+        let entry = |hash, category| ListEntry { hash, category };
+        let entries = vec![
+            entry(PdqHash([0b111, 0, 0, 0]), 1),
+            entry(high, 1),
+            entry(low, 1),
+            entry(PdqHash([0, 0b1, 0, 0]), 2),
+            entry(PdqHash([u64::MAX, 0, 0, 0]), 3),
+        ];
+        let best = |list: &[ListEntry]| {
+            let index = HashIndex::new(0, "", list.to_vec());
+            let found = index.matches(&[PdqHash([u64::MAX; 4]), input], 31);
+            found
+                .into_iter()
+                .map(|(c, m)| (c, m.entry.hash, m.entry.category, m.distance))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![(1, low, 1, 2), (2, PdqHash([0, 0b1, 0, 0]), 2, 1)];
+        // The closest of the input's variants counts; category 3 is too far.
+        assert_eq!(best(&entries), expected);
+        // The same whatever the order of the list.
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        assert_eq!(best(&reversed), expected);
+        // The scores are the closest distances, as before.
+        let index = HashIndex::new(0, "", entries);
+        let matches = index.matches(&[input], 31);
+        assert_eq!(
+            predictions(&matches, &[]),
+            [
+                Prediction::new(2, "", 1.0 - 1.0 / 256.0),
+                Prediction::new(1, "", 1.0 - 2.0 / 256.0),
+            ]
+        );
+        assert_eq!(
+            list_matches(&matches),
+            [
+                ListMatch {
+                    hash: low.to_string(),
+                    category: 1,
+                    distance: 2,
+                    at: 0.0,
+                },
+                ListMatch {
+                    hash: PdqHash([0, 0b1, 0, 0]).to_string(),
+                    category: 2,
+                    distance: 1,
+                    at: 0.0,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1007,7 +1144,11 @@ mod tests {
             assert!(out[1].predictions.is_empty());
             assert_eq!(out[1].hashes[0].hash, other.to_string());
             // Below `min_quality`: no hash.
-            assert_eq!(out[2], Classification::default(), "rotations {rotations}");
+            let low = Classification {
+                low_quality: true,
+                ..Classification::default()
+            };
+            assert_eq!(out[2], low, "rotations {rotations}");
         }
     }
 
@@ -1050,7 +1191,11 @@ mod tests {
         assert_eq!(out[0].match_hashes.len(), 8);
         assert_eq!(out[0].match_hashes[0], ha.0);
         assert_eq!(out[0].hashes[0].hash, ha.to_string());
-        assert_eq!(out[3], Classification::default(), "below min_quality");
+        let low = Classification {
+            low_quality: true,
+            ..Classification::default()
+        };
+        assert_eq!(out[3], low, "below min_quality");
 
         // Matched against the index, as the same list in a file matches.
         let file = PdqClassifier {
@@ -1069,9 +1214,13 @@ mod tests {
             assert!(c.match_hashes.is_empty());
             assert_eq!(c.list_version, Some(7));
             assert_eq!(c.predictions, want.predictions);
+            assert_eq!(c.matches, want.matches);
             assert_eq!(c.hashes, want.hashes);
+            assert_eq!(c.low_quality, want.low_quality);
         }
+        assert!(out[3].low_quality);
         assert_eq!(out[0].predictions, [Prediction::new(1, "known", 1.0)]);
+        assert_eq!(out[0].matches[0].hash, ha.to_string());
         // A category the model doesn't name keeps its id, with no name.
         let mut b = worker.classify(&[&picture(640, 480, 5)]).unwrap();
         match_hashes(&db, &index, &mut b[0]).unwrap();

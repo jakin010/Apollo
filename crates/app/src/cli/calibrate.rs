@@ -45,7 +45,7 @@ pub struct CalibrateArgs {
     #[arg(long)]
     config: Option<PathBuf>,
     /// A label to report (name or id; repeatable). Default: every label in the
-    /// data, else the model's `early_exit` labels.
+    /// data, else the model's `trigger` labels.
     #[arg(long = "label")]
     labels: Vec<String>,
     /// The precision the recommended threshold must reach.
@@ -54,7 +54,7 @@ pub struct CalibrateArgs {
     /// Print the results as JSON.
     #[arg(long)]
     json: bool,
-    /// Write the recommended thresholds: the model's `early_exit.threshold`
+    /// Write the recommended thresholds: the model's `trigger.threshold`
     /// (for its trigger labels), and per-category thresholds in its taxonomy
     /// file. Comments and formatting are kept.
     #[arg(long)]
@@ -362,6 +362,7 @@ async fn score_all(
                     run: Run::Models(vec![model.to_string()]),
                     metadata: Default::default(),
                     request_id: None,
+                    content_hash: None,
                 },
                 None,
             )
@@ -643,7 +644,7 @@ async fn calibrate(args: CalibrateArgs) -> anyhow::Result<()> {
         let seen: BTreeSet<u32> = truth.iter().flatten().copied().collect();
         if seen.is_empty() {
             model_cfg
-                .early_exit
+                .trigger
                 .as_ref()
                 .map(|e| e.labels.iter().copied().collect())
                 .unwrap_or_default()
@@ -729,7 +730,7 @@ fn write_thresholds(
 
     // The model's trigger: one threshold for all its labels, so the highest
     // recommendation among them (each keeps at least the target precision).
-    if let Some(trigger) = &cfg.early_exit {
+    if let Some(trigger) = &cfg.trigger {
         let ours: Vec<&LabelReport> = labels
             .iter()
             .filter(|l| trigger.labels.contains(&l.id))
@@ -747,7 +748,7 @@ fn write_thresholds(
             }
             let value = toml_threshold(highest);
             let mut doc = edit::load_document(config_path)?;
-            let key = format!("models.{model}.early_exit.threshold");
+            let key = format!("models.{model}.trigger.threshold");
             edit::set_value(&mut doc, &key, value.into())?;
             edit::save_document(config_path, &doc)?;
             written.push(format!("{key} = {value} in {}", config_path.display()));
@@ -778,7 +779,7 @@ fn write_thresholds(
 
     if written.is_empty() {
         bail!(
-            "nothing to write: no evaluated label is one of '{model}'s early_exit labels or taxonomy categories with a recommended threshold"
+            "nothing to write: no evaluated label is one of '{model}'s trigger labels or taxonomy categories with a recommended threshold"
         );
     }
     Ok(written)
@@ -837,9 +838,9 @@ fn render(r: &Report, cfg: &apollo_config::ModelConfig) -> String {
             )),
         }
     }
-    if let Some(trigger) = &cfg.early_exit {
+    if let Some(trigger) = &cfg.trigger {
         out.push_str(&format!(
-            "\ncurrent early_exit: labels {:?}, threshold {}\n",
+            "\ncurrent trigger: labels {:?}, threshold {}\n",
             trigger.labels, trigger.threshold
         ));
     }
@@ -1022,7 +1023,7 @@ mod tests {
         let config = dir.path().join("config.toml");
         std::fs::write(
             &config,
-            "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n# the trigger\nearly_exit = { labels = [1], threshold = 0.85 }\n",
+            "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n# the trigger\ntrigger = { labels = [1], threshold = 0.85 }\n",
         )
         .unwrap();
         let cfg = load::load_from(&config).unwrap().models["nsfw"].clone();
@@ -1052,13 +1053,13 @@ mod tests {
         assert_eq!(written.len(), 1);
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(
-            text.contains("# the trigger\nearly_exit = { labels = [1], threshold = 0.7 }"),
+            text.contains("# the trigger\ntrigger = { labels = [1], threshold = 0.7 }"),
             "{text}"
         );
 
         // A model with neither a trigger nor a taxonomy has nothing to write.
         let mut plain = cfg.clone();
-        plain.early_exit = None;
+        plain.trigger = None;
         assert!(write_thresholds(&config, "nsfw", &plain, &[label(1, 0.5)]).is_err());
     }
 

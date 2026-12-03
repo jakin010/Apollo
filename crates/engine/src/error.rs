@@ -89,6 +89,17 @@ pub enum EngineError {
     /// A blocklist write would take the list past `[blocklist].max_entries`.
     #[error("{0}")]
     ListFull(String),
+
+    /// A request refused for what it asked, before anything was written
+    /// (say, a blocklist write from a task naming a hash the task doesn't
+    /// have).
+    #[error("{0}")]
+    Invalid(String),
+
+    /// A request refused for the state of what it is about, before anything
+    /// was written (say, a blocklist write from a task that hasn't finished).
+    #[error("{0}")]
+    Precondition(String),
 }
 
 impl EngineError {
@@ -125,6 +136,8 @@ impl EngineError {
             | EngineError::Config(_)
             | EngineError::UnknownList(_)
             | EngineError::ListFull(_)
+            | EngineError::Invalid(_)
+            | EngineError::Precondition(_)
             | EngineError::ShuttingDown => false,
         }
     }

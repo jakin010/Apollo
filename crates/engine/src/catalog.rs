@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use apollo_config::EarlyExit;
+use apollo_config::TriggerConfig;
 use apollo_domain::{Architecture, Label, MediaKind, ModelInput, OutputKind};
 
 use crate::Engine;
@@ -33,9 +33,13 @@ pub struct ModelInfo {
     pub loaded: bool,
     /// Empty when they cannot be read without downloading the model.
     pub labels: Vec<Label>,
-    /// What counts as a trigger (`[models.<l>.early_exit]`).
+    /// What counts as a trigger (`[models.<l>.trigger]`).
     pub trigger: Option<Trigger>,
     pub video_strategy: Option<String>,
+    /// Its config revision (see [`apollo_inference::config_revision`]): what
+    /// its new results record. `None` when it is disabled, or its files
+    /// can't be read.
+    pub config_revision: Option<String>,
 }
 
 /// One configured pipeline, its steps in run order.
@@ -43,6 +47,10 @@ pub struct ModelInfo {
 pub struct PipelineInfo {
     pub name: String,
     pub steps: Vec<PipelineStepInfo>,
+    /// The revision of its definition (see
+    /// [`apollo_inference::pipeline_revision`]): what a task that runs it
+    /// now records.
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +97,9 @@ impl Engine {
         .await
         .map_err(|e| EngineError::Join(e.to_string()))?;
 
-        let config = &self.config();
+        // One snapshot for the config and the revisions its workers have.
+        let live = self.live();
+        let config = &live.config;
         let models = labels
             .into_iter()
             .filter_map(|(name, labels)| {
@@ -101,11 +111,15 @@ impl Engine {
                     }
                     ModelInput::Image => vec![MediaKind::Image],
                 };
-                let loaded = self
-                    .live()
+                let loaded = live
                     .registry
                     .get(&name)
                     .is_some_and(|h| h.snapshot().loaded);
+                let config_revision = live
+                    .registry
+                    .config_revision(&name)
+                    .as_deref()
+                    .map(str::to_string);
                 Some(ModelInfo {
                     architecture: cfg.architecture,
                     repo: cfg.repo.clone(),
@@ -115,13 +129,14 @@ impl Engine {
                     loaded,
                     labels,
                     trigger: cfg
-                        .early_exit
+                        .trigger
                         .as_ref()
-                        .map(|EarlyExit { labels, threshold }| Trigger {
+                        .map(|TriggerConfig { labels, threshold }| Trigger {
                             labels: labels.clone(),
                             threshold: *threshold,
                         }),
                     video_strategy: cfg.video_strategy.clone(),
+                    config_revision,
                     name,
                 })
             })
@@ -132,6 +147,7 @@ impl Engine {
             .iter()
             .map(|(name, p)| PipelineInfo {
                 name: name.clone(),
+                revision: apollo_inference::pipeline_revision(p),
                 steps: p
                     .ordered_steps()
                     .into_iter()

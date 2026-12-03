@@ -433,6 +433,10 @@ enum Call {
     /// With whether it was written.
     SetItemState(String, usize, ItemState, bool),
     ModelResult(String, usize, String, ModelState),
+    /// A batch of scan samples, with whether it was written.
+    AppendSamples(String, bool),
+    /// A task deleted, with whether this call deleted it.
+    Delete(String, bool),
     /// With the new count.
     IncrementAttempts(String, u32),
     /// A claim of the task, with its attempts if it won.
@@ -757,10 +761,17 @@ impl Storage for Probe {
         item: usize,
         label: &str,
         samples: &[Sample],
-    ) -> Result<(), StorageError> {
-        self.inner
-            .append_samples(task_id, item, label, samples)
-            .await
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.pass(Call::AppendSamples(task_id.into(), false)).await;
+        let r = self
+            .inner
+            .append_samples(task_id, item, label, samples, fence)
+            .await;
+        if let Ok(written) = &r {
+            self.done(Call::AppendSamples(task_id.into(), *written));
+        }
+        r
     }
     async fn load_samples(
         &self,
@@ -776,9 +787,10 @@ impl Storage for Probe {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .set_steps_completed(task_id, item, label, steps)
+            .set_steps_completed(task_id, item, label, steps, fence)
             .await
     }
     async fn steps_completed(
@@ -978,6 +990,22 @@ impl Storage for Probe {
         }
         r
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.pass(Call::BlocklistWrite(list.into(), 0)).await;
+        let r = self
+            .inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await;
+        if let Ok((removed, _)) = &r {
+            self.done(Call::BlocklistWrite(list.into(), removed.version));
+        }
+        r
+    }
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -993,6 +1021,13 @@ impl Storage for Probe {
         limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
+    }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
     }
     async fn items_pending_webhook(&self) -> Result<Vec<PendingWebhook>, StorageError> {
         self.inner.items_pending_webhook().await
@@ -1038,6 +1073,38 @@ impl Storage for Probe {
             .set_item_content_hash(task_id, item, content_hash, fence)
             .await
     }
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_stopped_by(task_id, item, model, fence)
+            .await
+    }
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_pipeline_revision(task_id, item, revision, fence)
+            .await
+    }
+    async fn delete_task(
+        &self,
+        id: &str,
+    ) -> Result<Option<apollo_storage::DeletedTask>, StorageError> {
+        let r = self.inner.delete_task(id).await;
+        if let Ok(Some(deleted)) = &r {
+            self.done(Call::Delete(id.into(), deleted.deleted_now));
+        }
+        r
+    }
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
@@ -1054,13 +1121,15 @@ impl Storage for Probe {
     }
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &ModelOutput,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .cache_store(content_hash, model, revision, output)
+            .cache_store(task_id, content_hash, model, revision, output, fence)
             .await
     }
     async fn url_cache_lookup(
@@ -1076,13 +1145,15 @@ impl Storage for Probe {
     }
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .url_cache_store(url_hash, model, revision, content_hash)
+            .url_cache_store(task_id, url_hash, model, revision, content_hash, fence)
             .await
     }
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
@@ -1308,6 +1379,7 @@ fn image_at(url: &str) -> Submission {
         run: Run::Models(vec!["nsfw".into()]),
         metadata: Default::default(),
         request_id: None,
+        content_hash: None,
     }
 }
 

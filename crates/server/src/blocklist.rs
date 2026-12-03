@@ -1,12 +1,15 @@
 //! gRPC `Blocklist` service: `CreateList`, `AddHashes`, `RemoveHashes`,
-//! `ListHashes` and `GetVersion`, on the PDQ blocklists kept in the database
-//! (`pdq` models with `hash_source = "database"`).
+//! `RemoveByReference`, `AddTaskHashes`, `ListHashes`, `GetVersion` and
+//! `GetHash`, on the PDQ blocklists kept in the database (`pdq` models with
+//! `hash_source = "database"`).
 //!
 //! Only subjects listed in `[auth].blocklist_subjects` may call it, reads
 //! included: everyone else gets `PERMISSION_DENIED`, and so does everyone with
 //! authentication disabled, since a caller with no token could otherwise
 //! empty a list one call at a time. Each call is for a list a model of this
-//! instance matches against (else `FAILED_PRECONDITION`).
+//! instance matches against (else `FAILED_PRECONDITION`). `AddTaskHashes`
+//! also needs the task to be one the caller may read, as `GetTask` does:
+//! its own, or any as an admin (else `NOT_FOUND`).
 
 use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status};
@@ -14,13 +17,14 @@ use tonic::{Request, Response, Status};
 use apollo_engine::Engine;
 use apollo_proto::blocklist_server::{Blocklist, BlocklistServer};
 use apollo_proto::{
-    AddHashesRequest, BlocklistInfo, CreateListRequest, GetVersionRequest, ListHashesRequest,
-    ListHashesResponse, RemoveHashesRequest, WriteHashesResponse,
+    AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CreateListRequest,
+    GetHashRequest, GetVersionRequest, ListHashesRequest, ListHashesResponse,
+    RemoveByReferenceRequest, RemoveHashesRequest, WriteHashesResponse,
 };
 
 use crate::auth::{AuthInterceptor, Caller};
 use crate::convert;
-use crate::service::engine_to_status;
+use crate::service::{caller, engine_to_status, visible_task};
 
 /// The `Blocklist` service implementation, wrapping the engine.
 #[derive(Clone)]
@@ -100,6 +104,49 @@ impl Blocklist for BlocklistService {
         Ok(Response::new(convert::list_version_to_proto(written)))
     }
 
+    async fn remove_by_reference(
+        &self,
+        request: Request<RemoveByReferenceRequest>,
+    ) -> Result<Response<WriteHashesResponse>, Status> {
+        let subject = require_blocklist_writer(&request)?;
+        let req = request.into_inner();
+        let invalid = Status::invalid_argument;
+        let list = convert::list_name(req.list).map_err(invalid)?;
+        let reference = convert::removal_reference(req.reference).map_err(invalid)?;
+        let written = self
+            .engine
+            .blocklist_remove_reference(&list, &reference, &subject)
+            .await
+            .map_err(engine_to_status)?;
+        Ok(Response::new(convert::list_version_to_proto(written)))
+    }
+
+    async fn add_task_hashes(
+        &self,
+        request: Request<AddTaskHashesRequest>,
+    ) -> Result<Response<WriteHashesResponse>, Status> {
+        let subject = require_blocklist_writer(&request)?;
+        let caller = caller(&request);
+        let write = convert::task_hashes_from_proto(request.into_inner())
+            .map_err(Status::invalid_argument)?;
+        // Before anything is said about the task: one the caller may not
+        // read is missing.
+        let task = visible_task(&self.engine, &write.task_id, caller.as_ref()).await?;
+        let written = self
+            .engine
+            .blocklist_add_task(
+                &write.list,
+                &task,
+                &write.pick,
+                write.category,
+                write.reference,
+                &subject,
+            )
+            .await
+            .map_err(engine_to_status)?;
+        Ok(Response::new(convert::list_version_to_proto(written)))
+    }
+
     async fn list_hashes(
         &self,
         request: Request<ListHashesRequest>,
@@ -136,6 +183,26 @@ impl Blocklist for BlocklistService {
             .map_err(engine_to_status)?;
         Ok(Response::new(convert::list_info_to_proto(header)))
     }
+
+    async fn get_hash(
+        &self,
+        request: Request<GetHashRequest>,
+    ) -> Result<Response<BlockedHash>, Status> {
+        require_blocklist_writer(&request)?;
+        let req = request.into_inner();
+        let invalid = Status::invalid_argument;
+        let list = convert::list_name(req.list).map_err(invalid)?;
+        let hash = convert::lookup_hash(&req.hash).map_err(invalid)?;
+        let entry = self
+            .engine
+            .blocklist_get(&list, &hash)
+            .await
+            .map_err(engine_to_status)?
+            .ok_or_else(|| {
+                Status::not_found(format!("blocklist '{list}' doesn't have the hash"))
+            })?;
+        Ok(Response::new(convert::blocked_hash_to_proto(entry)))
+    }
 }
 
 /// Wrap an [`Engine`] as the `Blocklist` tonic service with the PASETO auth
@@ -152,7 +219,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use apollo_proto::BlockedHash;
     use tonic::Code;
 
     use crate::auth::AuthSettings;
@@ -197,6 +263,13 @@ mod tests {
         GetVersionRequest { list: list.into() }
     }
 
+    fn get(list: &str, hash: &str) -> GetHashRequest {
+        GetHashRequest {
+            list: list.into(),
+            hash: hash.into(),
+        }
+    }
+
     fn add(list: &str, hashes: Vec<BlockedHash>) -> AddHashesRequest {
         AddHashesRequest {
             list: list.into(),
@@ -230,7 +303,7 @@ mod tests {
         subject: Option<&str>,
         admin: bool,
         writer: bool,
-    ) -> [Code; 5] {
+    ) -> [Code; 6] {
         let caller = |msg| as_caller(msg, subject, admin, writer);
         [
             code(svc.create_list(caller(create("known"))).await),
@@ -242,6 +315,10 @@ mod tests {
                     writer,
                 ))
                 .await,
+            ),
+            code(
+                svc.get_hash(as_caller(get("known", &hash(1)), subject, admin, writer))
+                    .await,
             ),
             code(
                 svc.remove_hashes(as_caller(
@@ -266,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn only_blocklist_subjects_may_call_it() {
         let (_f, svc) = service().await;
-        let denied = [Code::PermissionDenied; 5];
+        let denied = [Code::PermissionDenied; 6];
         // No caller (authentication disabled), another subject, and an admin
         // who isn't a blocklist subject: refused, reads included.
         assert_eq!(codes(&svc, None, false, false).await, denied);
@@ -276,7 +353,7 @@ mod tests {
         let err = svc.get_version(writer(version("known"))).await.unwrap_err();
         assert_eq!(err.code(), Code::NotFound, "{err:?}");
 
-        assert_eq!(codes(&svc, Some("lists"), false, true).await, [Code::Ok; 5]);
+        assert_eq!(codes(&svc, Some("lists"), false, true).await, [Code::Ok; 6]);
     }
 
     #[tokio::test]
@@ -314,6 +391,27 @@ mod tests {
             [hash(2), hash(0xab)]
         );
         assert_eq!(stored[0].reference.as_deref(), Some("case 7"));
+        // One entry by its hash, in either case, with its category and
+        // reference.
+        for spelling in [hash(0xab), hash(0xab).to_uppercase()] {
+            let found = svc
+                .get_hash(writer(get("known", &spelling)))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(found, entry(&hash(0xab), 1));
+        }
+        let found = svc
+            .get_hash(writer(get("known", &hash(2))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(found, entry(&hash(2), 2));
+        let err = svc
+            .get_hash(writer(get("known", &hash(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::NotFound, "never added: {err:?}");
         let removed = svc
             .remove_hashes(writer(remove("known", vec![hash(0xab).to_uppercase()])))
             .await
@@ -327,6 +425,13 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!((none.version, none.changed), (2, 0));
+        // A removed hash is no longer found.
+        let err = svc
+            .get_hash(writer(get("known", &hash(0xab))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::NotFound, "removed: {err:?}");
+        assert!(!err.message().contains(&hash(0xab)), "{err:?}");
 
         let info = svc
             .get_version(writer(version("known")))
@@ -416,6 +521,16 @@ mod tests {
                 .code(),
             Code::NotFound
         );
+        assert_eq!(
+            code(svc.get_hash(writer(get("other", &hash(1)))).await),
+            Code::FailedPrecondition
+        );
+        let err = svc
+            .get_hash(writer(get("known", &hash(1))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::NotFound, "{err:?}");
+        assert!(err.message().contains("known"), "no such list: {err:?}");
 
         svc.create_list(writer(create("known"))).await.unwrap();
         let too_many: Vec<BlockedHash> = (0..5_001u32)
@@ -466,6 +581,14 @@ mod tests {
         assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
         let err = svc.get_version(writer(version(""))).await.unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+        for (req, needle) in [
+            (get("known", "abc"), "`hash` is not a PDQ hash"),
+            (get("", &hash(1)), "`list` is empty"),
+        ] {
+            let err = svc.get_hash(writer(req)).await.unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+            assert!(err.message().contains(needle), "{err:?}");
+        }
 
         // Nothing above was written.
         let info = svc
@@ -474,6 +597,298 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!((info.version, info.count), (0, 0));
+    }
+
+    fn by_reference(list: &str, reference: &str) -> RemoveByReferenceRequest {
+        RemoveByReferenceRequest {
+            list: list.into(),
+            reference: reference.into(),
+        }
+    }
+
+    fn from_task(task_id: &str, category: u32, reference: &str) -> AddTaskHashesRequest {
+        AddTaskHashesRequest {
+            list: "known".into(),
+            task_id: task_id.into(),
+            category,
+            reference: reference.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Store the task `id` of `owner`, in `state`, whose `hash` result
+    /// returned `hashes` (as a `pdq` model with `emit_hashes` does).
+    async fn plant_task(
+        f: &Fixture,
+        id: &str,
+        owner: Option<&str>,
+        state: apollo_domain::TaskState,
+        hashes: &[String],
+    ) {
+        use apollo_domain::{
+            Classification, Input, Item, ItemState, ModelOutput, ModelResult, PerceptualHash, Url,
+        };
+        let input = Input::Image(Url {
+            main: "https://example.com/a.png".into(),
+            fallback: None,
+        });
+        let mut task = apollo_domain::Task::new(
+            id,
+            vec![Item::new(input, vec!["hash".into()], None)],
+            owner.map(str::to_string),
+        );
+        task.state = state;
+        task.items[0].state = ItemState::Completed;
+        let output = Classification {
+            hashes: hashes
+                .iter()
+                .map(|h| PerceptualHash {
+                    hash: h.clone(),
+                    quality: 100,
+                    at: 0.0,
+                })
+                .collect(),
+            ..Classification::default()
+        };
+        task.items[0].results.insert(
+            "hash".into(),
+            ModelResult::done(ModelOutput::Classification(output)),
+        );
+        f.storage.create_task(&task, None, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_by_reference_removes_every_hash_with_it() {
+        let (_f, svc) = service().await;
+        // Not a blocklist subject: refused, admins too.
+        for (subject, admin) in [(None, false), (Some("alice"), false), (Some("ops"), true)] {
+            let err = svc
+                .remove_by_reference(as_caller(
+                    by_reference("known", "case 7"),
+                    subject,
+                    admin,
+                    false,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+        }
+        assert_eq!(
+            code(
+                svc.remove_by_reference(writer(by_reference("known", "case 7")))
+                    .await
+            ),
+            Code::NotFound
+        );
+        assert_eq!(
+            code(
+                svc.remove_by_reference(writer(by_reference("other", "case 7")))
+                    .await
+            ),
+            Code::FailedPrecondition
+        );
+        svc.create_list(writer(create("known"))).await.unwrap();
+        for (reference, needle) in [
+            (String::new(), "`reference` is empty"),
+            ("r".repeat(257), "`reference` is over 256 bytes"),
+        ] {
+            let err = svc
+                .remove_by_reference(writer(by_reference("known", &reference)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+            assert!(err.message().contains(needle), "{err:?}");
+        }
+
+        let other = BlockedHash {
+            reference: "case 8".into(),
+            ..entry(&hash(3), 1)
+        };
+        svc.add_hashes(writer(add(
+            "known",
+            vec![entry(&hash(1), 1), entry(&hash(2), 2), other.clone()],
+        )))
+        .await
+        .unwrap();
+        let removed = svc
+            .remove_by_reference(writer(by_reference("known", "case 7")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((removed.version, removed.changed), (2, 2));
+        let left = svc
+            .list_hashes(writer(page("known", 0, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((left.hashes, left.version), (vec![other], 2));
+        // Nothing left with it: no version.
+        let none = svc
+            .remove_by_reference(writer(by_reference("known", "case 7")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((none.version, none.changed), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
+        use apollo_domain::TaskState;
+
+        let (f, svc) = service().await;
+        let mine = [hash(1), hash(2)];
+        plant_task(&f, "mine", Some("lists"), TaskState::Completed, &mine).await;
+        plant_task(
+            &f,
+            "alices",
+            Some("alice"),
+            TaskState::Completed,
+            &[hash(3)],
+        )
+        .await;
+        plant_task(&f, "running", Some("lists"), TaskState::Processing, &mine).await;
+        plant_task(&f, "unhashed", Some("lists"), TaskState::Completed, &[]).await;
+        let many: Vec<String> = (0..5001u32).map(|i| format!("{i:064x}")).collect();
+        plant_task(&f, "many", Some("lists"), TaskState::Completed, &many).await;
+
+        // Not a blocklist subject: refused, even the task's owner or an admin.
+        for (subject, admin) in [(None, false), (Some("lists"), false), (Some("ops"), true)] {
+            let err = svc
+                .add_task_hashes(as_caller(from_task("mine", 1, ""), subject, admin, false))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+        }
+        svc.create_list(writer(create("known"))).await.unwrap();
+
+        // Another's task, or none: missing, as GetTask says, whatever else
+        // the request asks.
+        for req in [
+            from_task("alices", 1, ""),
+            from_task("nope", 1, ""),
+            AddTaskHashesRequest {
+                hashes: vec![hash(9)],
+                ..from_task("alices", 1, "")
+            },
+            from_task("alices", 9, ""),
+        ] {
+            let err = svc.add_task_hashes(writer(req)).await.unwrap_err();
+            assert_eq!(err.code(), Code::NotFound, "{err:?}");
+            assert!(err.message().ends_with("not found"), "{err:?}");
+        }
+        // Not finished, whatever else the request asks, or with no hashes.
+        for category in [1, 9] {
+            let err = svc
+                .add_task_hashes(writer(from_task("running", category, "")))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+            assert!(err.message().contains("completed"), "{err:?}");
+        }
+        let err = svc
+            .add_task_hashes(writer(from_task("unhashed", 1, "")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+        assert!(err.message().contains("emit_hashes"), "{err:?}");
+        // A hash the task doesn't have, by its place; a category, model or
+        // time range that can't be.
+        for (req, needle) in [
+            (
+                AddTaskHashesRequest {
+                    hashes: vec![hash(1), hash(9)],
+                    ..from_task("mine", 1, "")
+                },
+                "hashes[1] is not among",
+            ),
+            (from_task("mine", 9, ""), "category 9"),
+            (
+                AddTaskHashesRequest {
+                    model: "nope".into(),
+                    ..from_task("mine", 1, "")
+                },
+                "no result of model 'nope'",
+            ),
+            (
+                AddTaskHashesRequest {
+                    from: 2.0,
+                    to: 1.0,
+                    ..from_task("mine", 1, "")
+                },
+                "0 <= from <= to",
+            ),
+            (from_task("mine", 1, &"r".repeat(257)), "over 256 bytes"),
+            (from_task("many", 1, ""), "at most 5000"),
+        ] {
+            let err = svc.add_task_hashes(writer(req)).await.unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+            assert!(err.message().contains(needle), "{err:?}");
+            assert!(!err.message().contains(&hash(9)), "{err:?}");
+        }
+        // A time range keeps only a video's frames: an image's hash isn't one.
+        let err = svc
+            .add_task_hashes(writer(AddTaskHashesRequest {
+                to: 5.0,
+                ..from_task("mine", 1, "")
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+        let info = svc
+            .get_version(writer(version("known")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((info.version, info.count), (0, 0), "nothing written");
+
+        // One of them, then all: the one already there is left alone.
+        let one = svc
+            .add_task_hashes(writer(AddTaskHashesRequest {
+                hashes: vec![hash(2).to_uppercase()],
+                ..from_task("mine", 2, "case 3")
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((one.version, one.changed), (1, 1));
+        let all = svc
+            .add_task_hashes(writer(from_task("mine", 2, "case 3")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((all.version, all.changed), (2, 1));
+        let found = svc
+            .get_hash(writer(get("known", &hash(1))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            found,
+            BlockedHash {
+                hash: hash(1),
+                category: 2,
+                reference: "case 3".into(),
+            }
+        );
+        // An admin among the blocklist subjects may add from anyone's task.
+        let theirs = svc
+            .add_task_hashes(as_caller(
+                from_task("alices", 1, ""),
+                Some("lists"),
+                true,
+                true,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((theirs.version, theirs.changed), (3, 1));
+        // And all of the task's go together by their reference.
+        let removed = svc
+            .remove_by_reference(writer(by_reference("known", "case 3")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((removed.version, removed.changed), (4, 2));
     }
 
     #[tokio::test]
@@ -558,6 +973,37 @@ mod tests {
         let created = lists.create_blocklist("known").await.unwrap();
         let info = lists.blocklist_version("known").await.unwrap();
         assert_eq!(info, created);
+        lists
+            .add_blocked_hashes("known", vec![entry(&hash(1), 1)])
+            .await
+            .unwrap();
+        let found = lists.get_blocked_hash("known", hash(1)).await.unwrap();
+        assert_eq!(found, entry(&hash(1), 1));
+        match lists
+            .add_task_hashes(AddTaskHashesRequest {
+                list: "known".into(),
+                task_id: "nope".into(),
+                category: 1,
+                ..Default::default()
+            })
+            .await
+        {
+            Err(apollo_client::ClientError::Status(s)) => {
+                assert_eq!(s.code(), Code::NotFound, "{s:?}")
+            }
+            other => panic!("expected NOT_FOUND, got {other:?}"),
+        }
+        let removed = lists
+            .remove_blocked_reference("known", "case 7")
+            .await
+            .unwrap();
+        assert_eq!((removed.version, removed.changed), (2, 1));
+        match lists.get_blocked_hash("known", hash(2)).await {
+            Err(apollo_client::ClientError::Status(s)) => {
+                assert_eq!(s.code(), Code::NotFound, "{s:?}")
+            }
+            other => panic!("expected NOT_FOUND, got {other:?}"),
+        }
 
         f.engine.lifecycle().stopping();
         ends_within(served, Duration::from_secs(10)).await;

@@ -17,8 +17,8 @@ use apollo_domain::{
     ModelState, PerceptualHash, Prediction, Revocation, Sample, Task, TaskError, TaskState, Url,
 };
 use apollo_storage::{
-    ClaimMode, Delivery, Fence, Held, Lease, ListVersion, PendingWebhook, Renewal, SqliteStorage,
-    Storage, StorageError, SurrealStorage, TaskCursor, TaskQuery,
+    ClaimMode, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, PendingWebhook, Renewal,
+    SqliteStorage, Storage, StorageError, SurrealStorage, TaskCursor, TaskQuery,
 };
 use std::time::Duration;
 
@@ -57,6 +57,8 @@ fn sample_task(id: &str) -> Task {
             error: None,
             retries: 0,
             content_hash: None,
+            stopped_by: None,
+            pipeline_revision: None,
         }],
         Some(format!("owner-of-{id}")),
     )
@@ -146,7 +148,7 @@ async fn exercise(store: &dyn Storage) {
     // --- steps marker on a model with no result row yet: starts processing
     assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 0);
     store
-        .set_steps_completed("t1", 0, "general", 5)
+        .set_steps_completed("t1", 0, "general", 5, Fence::Unchecked)
         .await
         .unwrap();
     assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 5);
@@ -162,6 +164,17 @@ async fn exercise(store: &dyn Storage) {
     let mut class = Classification::new(vec![Prediction::new(7, "seven", 0.99)]);
     class.hashes = vec![hash(0.0)];
     let out = ModelOutput::Classification(class);
+    let mut done = ModelResult::done(out.clone());
+    done.triggered_labels = vec![1, 7];
+    done.low_quality = true;
+    done.config_revision = Some(format!("cfg1:{}", "a".repeat(64)));
+    store
+        .upsert_model_result("t1", 0, "general", &done, Fence::Unchecked)
+        .await
+        .unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert_eq!(t.items[0].results["general"], done);
+    // A later write of the result replaces what fired with its own.
     store
         .upsert_model_result(
             "t1",
@@ -172,10 +185,14 @@ async fn exercise(store: &dyn Storage) {
         )
         .await
         .unwrap();
+    let t = store.get_task("t1").await.unwrap().unwrap();
+    assert!(t.items[0].results["general"].triggered_labels.is_empty());
+    assert!(!t.items[0].results["general"].low_quality);
+    assert_eq!(t.items[0].results["general"].config_revision, None);
     // A result write keeps the steps marker, and a marker write keeps the result.
     assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 5);
     store
-        .set_steps_completed("t1", 0, "general", 6)
+        .set_steps_completed("t1", 0, "general", 6, Fence::Unchecked)
         .await
         .unwrap();
     assert_eq!(store.steps_completed("t1", 0, "general").await.unwrap(), 6);
@@ -195,7 +212,12 @@ async fn exercise(store: &dyn Storage) {
     let first: Vec<Sample> = (0..3u32)
         .map(|i| Sample::frame(i, i as f64, Classification::default()))
         .collect();
-    store.append_samples("t1", 0, "nsfw", &first).await.unwrap();
+    assert!(
+        store
+            .append_samples("t1", 0, "nsfw", &first, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
     // A second batch: replaces sample 2, adds 3 and 4.
     let batch: Vec<Sample> = (2..5u32)
         .map(|i| {
@@ -205,8 +227,18 @@ async fn exercise(store: &dyn Storage) {
             Sample::frame(i, i as f64 + 0.5, class)
         })
         .collect();
-    store.append_samples("t1", 0, "nsfw", &batch).await.unwrap();
-    store.append_samples("t1", 0, "nsfw", &[]).await.unwrap();
+    assert!(
+        store
+            .append_samples("t1", 0, "nsfw", &batch, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .append_samples("t1", 0, "nsfw", &[], Fence::Unchecked)
+            .await
+            .unwrap()
+    );
     let samples = store.load_samples("t1", 0, "nsfw").await.unwrap();
     assert_eq!(
         samples.iter().map(|f| f.index).collect::<Vec<_>>(),
@@ -254,6 +286,40 @@ async fn exercise(store: &dyn Storage) {
             .as_deref(),
         Some("ab12")
     );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].stopped_by,
+        None
+    );
+    assert!(
+        store
+            .set_item_stopped_by("t1", 0, Some("nsfw"), Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0]
+            .stopped_by
+            .as_deref(),
+        Some("nsfw")
+    );
+    assert_eq!(
+        store.get_task("t1").await.unwrap().unwrap().items[0].pipeline_revision,
+        None
+    );
+    for revision in ["pl1:one", "pl1:two"] {
+        assert!(
+            store
+                .set_item_pipeline_revision("t1", 0, revision, Fence::Unchecked)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap().items[0]
+                .pipeline_revision
+                .as_deref(),
+            Some(revision)
+        );
+    }
 
     // --- counts by state (t1 processing, anon + anon2 queued)
     let mut counts = store.count_tasks_by_state().await.unwrap();
@@ -412,8 +478,14 @@ async fn exercise(store: &dyn Storage) {
     assert_eq!(anon.items[0].error, Some(err));
 
     // --- result cache + purge
-    store.cache_store("h", "m", "main", &out).await.unwrap();
-    store.url_cache_store("u", "m", "main", "h").await.unwrap();
+    store
+        .cache_store("t", "h", "m", "main", &out, Fence::Unchecked)
+        .await
+        .unwrap();
+    store
+        .url_cache_store("t", "u", "m", "main", "h", Fence::Unchecked)
+        .await
+        .unwrap();
     assert_eq!(
         store.cache_lookup("h", "m", "main", 0).await.unwrap(),
         Some(out.clone())
@@ -452,7 +524,10 @@ async fn exercise(store: &dyn Storage) {
     // Storing again replaces the entry.
     let newer =
         ModelOutput::Classification(Classification::new(vec![Prediction::new(8, "eight", 0.5)]));
-    store.cache_store("h", "m", "main", &newer).await.unwrap();
+    store
+        .cache_store("t", "h", "m", "main", &newer, Fence::Unchecked)
+        .await
+        .unwrap();
     assert_eq!(
         store.cache_lookup("h", "m", "main", 0).await.unwrap(),
         Some(newer)
@@ -648,6 +723,449 @@ async fn exercise(store: &dyn Storage) {
     }
 }
 
+/// Deleting a task: its data goes, with the cache entries made from its
+/// content; a tombstone keeps its id, owner and request id (found by the
+/// key, not listed unless asked for) until retention; no runner's write
+/// lands after it.
+async fn exercise_delete(store: &dyn Storage) {
+    let token = "tok-d";
+    let held = Held {
+        task_id: "d1".into(),
+        token: token.into(),
+    };
+    let mut t = sample_task("d1");
+    t.owner = Some("deleter".into());
+    t.request_id = Some("req-d".into());
+    t.metadata.insert("record".into(), "7".into());
+    t.items[0].input = Input::Bytes {
+        path: "/uploads/d1.bin".into(),
+        kind: apollo_domain::MediaKind::Image,
+    };
+    t.items[0].content_hash = Some("c1".into());
+    store
+        .create_task(
+            &t,
+            Some(&lease(token, "n1", Duration::from_secs(60))),
+            Some("n1"),
+        )
+        .await
+        .unwrap();
+    let fence = Fence::Claim(token);
+    let out =
+        ModelOutput::Classification(Classification::new(vec![Prediction::new(1, "one", 0.9)]));
+    assert!(
+        store
+            .upsert_model_result("d1", 0, "nsfw", &ModelResult::processing(), fence)
+            .await
+            .unwrap()
+    );
+    let frames: Vec<Sample> = (0..3u32)
+        .map(|i| Sample::frame(i, i as f64, Classification::default()))
+        .collect();
+    assert!(
+        store
+            .append_samples("d1", 0, "nsfw", &frames, fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_steps_completed("d1", 0, "nsfw", 2, fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_item_state("d1", 0, ItemState::Completed, None, fence, OPEN)
+            .await
+            .unwrap()
+    );
+    assert!(has(&store.items_pending_webhook().await.unwrap(), "d1"));
+    // Its content's cache entries, and another content's.
+    for (content, url) in [("c1", "u1"), ("c2", "u2")] {
+        assert!(
+            store
+                .cache_store("d1", content, "m", "main", &out, fence)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .cache_store("d1", content, "m", "other", &out, fence)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .url_cache_store("d1", url, "m", "main", content, fence)
+                .await
+                .unwrap()
+        );
+    }
+    let before = store.get_task("d1").await.unwrap().unwrap();
+
+    let deleted = store.delete_task("d1").await.unwrap().unwrap();
+    assert_eq!(
+        deleted,
+        DeletedTask {
+            deleted_now: true,
+            uploads: vec!["/uploads/d1.bin".into()],
+            cache_entries: 3,
+        }
+    );
+    let tomb = store.get_task("d1").await.unwrap().unwrap();
+    assert_eq!(tomb.state, TaskState::Deleted);
+    assert!(tomb.items.is_empty());
+    assert!(tomb.metadata.is_empty());
+    assert_eq!(tomb.owner.as_deref(), Some("deleter"));
+    assert_eq!(tomb.request_id.as_deref(), Some("req-d"));
+    assert_eq!(tomb.created_at, before.created_at);
+    assert!(tomb.updated_at >= before.updated_at);
+    assert_eq!(tomb.finished_at, None);
+    // The key still finds it.
+    assert_eq!(
+        store
+            .find_task_by_request(Some("deleter"), "req-d")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("d1")
+    );
+    // Its data is gone, with its pending webhook.
+    assert!(
+        store
+            .load_samples("d1", 0, "nsfw")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.steps_completed("d1", 0, "nsfw").await.unwrap(), 0);
+    assert!(!has(&store.items_pending_webhook().await.unwrap(), "d1"));
+    // So are the cache entries of its content (every revision), and the URL
+    // hints pointing at it; another content's stay.
+    for rev in ["main", "other"] {
+        assert!(
+            store
+                .cache_lookup("c1", "m", rev, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .cache_lookup("c2", "m", rev, 0)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(
+        store
+            .url_cache_lookup("u1", "m", "main", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .url_cache_lookup("u2", "m", "main", 0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("c2")
+    );
+
+    // The runner's claim is gone: none of its writes lands, and nothing
+    // comes back.
+    assert!(
+        !store
+            .append_samples("d1", 0, "nsfw", &frames, fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .load_samples("d1", 0, "nsfw")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !store
+            .set_steps_completed("d1", 0, "nsfw", 3, fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .upsert_model_result("d1", 0, "nsfw", &ModelResult::done(out.clone()), fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_item_state("d1", 0, ItemState::Failed, None, fence, OPEN)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_item_content_hash("d1", 0, "c3", fence)
+            .await
+            .unwrap()
+    );
+    // Its content isn't cached again either.
+    assert!(
+        !store
+            .cache_store("d1", "c1", "m", "main", &out, fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .url_cache_store("d1", "u1", "m", "main", "c1", fence)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .cache_lookup("c1", "m", "main", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .url_cache_lookup("u1", "m", "main", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for state in [TaskState::Processing, TaskState::Completed] {
+        assert!(!store.set_task_state("d1", state, fence).await.unwrap());
+        assert!(
+            !store
+                .set_task_state("d1", state, Fence::Unchecked)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(!store.cancel_task_if_active("d1").await.unwrap());
+    assert_eq!(
+        store
+            .renew_claims(std::slice::from_ref(&held), Duration::from_secs(60))
+            .await
+            .unwrap(),
+        [Renewal::Lost]
+    );
+    assert_eq!(store.release_claims(&[held]).await.unwrap(), 0);
+    // Never claimable again, in any mode.
+    assert_eq!(
+        claimable(store, "d1", "n1", Duration::ZERO).await,
+        [None, None, None]
+    );
+    assert_eq!(
+        store
+            .claim_task(
+                "d1",
+                &lease("tok-e", "n1", Duration::from_secs(60)),
+                ClaimMode::Force,
+                Duration::ZERO
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        !store
+            .load_incomplete_tasks()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.id == "d1")
+    );
+    let after = store.get_task("d1").await.unwrap().unwrap();
+    assert_eq!(after, tomb);
+
+    // Idempotent: a tombstone is left as it is.
+    assert_eq!(
+        store.delete_task("d1").await.unwrap(),
+        Some(DeletedTask::default())
+    );
+    assert_eq!(store.get_task("d1").await.unwrap().unwrap(), tomb);
+    assert_eq!(store.delete_task("missing").await.unwrap(), None);
+
+    // A task that never ran, with no content hash: deleted as well.
+    let mut queued = sample_task("d2");
+    queued.owner = Some("deleter".into());
+    store.create_task(&queued, None, None).await.unwrap();
+    let deleted = store.delete_task("d2").await.unwrap().unwrap();
+    assert_eq!(
+        deleted,
+        DeletedTask {
+            deleted_now: true,
+            uploads: Vec::new(),
+            cache_entries: 0,
+        }
+    );
+    assert!(
+        store
+            .cache_lookup("c2", "m", "main", 0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Listed only when asked for by name; counted.
+    let mine = TaskQuery {
+        owner: Some(Some("deleter".into())),
+        ..query()
+    };
+    assert!(store.list_tasks(&mine).await.unwrap().tasks.is_empty());
+    let listed = store
+        .list_tasks(&TaskQuery {
+            states: vec![TaskState::Deleted],
+            ..mine.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["d2", "d1"]
+    );
+    let counts = store.count_tasks_by_state().await.unwrap();
+    assert!(counts.contains(&(TaskState::Deleted, 2)), "{counts:?}");
+
+    // Retention forgets the tombstones like any finished task: then the key
+    // is free again.
+    store.purge_finished_before(now() - 3600).await.unwrap();
+    assert!(store.get_task("d1").await.unwrap().is_some());
+    let purged = store.purge_finished_before(now() + 10).await.unwrap();
+    assert!(purged >= 2, "{purged}");
+    assert!(store.get_task("d1").await.unwrap().is_none());
+    assert!(store.get_task("d2").await.unwrap().is_none());
+    assert!(
+        store
+            .find_task_by_request(Some("deleter"), "req-d")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A delete while the task's run keeps saving checkpoints (through `other`, a
+/// connection of its own): it goes through, takes every frame, and no later
+/// checkpoint is written.
+async fn exercise_delete_of_a_running_scan(store: &dyn Storage, other: &dyn Storage) {
+    let token = "tok-scan";
+    let fence = Fence::Claim(token);
+    store
+        .create_task(
+            &sample_task("scan"),
+            Some(&lease(token, "n1", Duration::from_secs(60))),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .upsert_model_result("scan", 0, "nsfw", &ModelResult::processing(), fence)
+        .await
+        .unwrap();
+    let frame = |i: u32| Sample::frame(i, f64::from(i), Classification::default());
+    for chunk in (0..6000).collect::<Vec<u32>>().chunks(1000) {
+        let frames: Vec<Sample> = chunk.iter().copied().map(frame).collect();
+        assert!(
+            store
+                .append_samples("scan", 0, "nsfw", &frames, fence)
+                .await
+                .unwrap()
+        );
+    }
+    // A checkpoint every few milliseconds, until one isn't written.
+    let scan = async {
+        let mut written = 0u32;
+        for i in 6000u32.. {
+            match other
+                .append_samples("scan", 0, "nsfw", &[frame(i)], fence)
+                .await
+            {
+                Ok(true) => written += 1,
+                Ok(false) => break,
+                // A checkpoint may lose to a concurrent write; the next one
+                // goes on.
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        written
+    };
+    let delete = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store.delete_task("scan").await
+    };
+    let (written, deleted) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(scan, delete)
+    })
+    .await
+    .expect("the scan is stopped by the delete");
+    assert!(written > 0, "the scan was running");
+    assert!(deleted.unwrap().unwrap().deleted_now);
+    assert!(
+        store
+            .load_samples("scan", 0, "nsfw")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.get_task("scan").await.unwrap().unwrap().state,
+        TaskState::Deleted
+    );
+}
+
+/// A task read while it is deleted is the whole task or the tombstone, never
+/// part of one.
+async fn exercise_reads_during_a_delete(store: &dyn Storage, other: &dyn Storage) {
+    let out =
+        ModelOutput::Classification(Classification::new(vec![Prediction::new(1, "one", 0.9)]));
+    for n in 0..40u64 {
+        let id = format!("read-{n}");
+        let mut t = sample_task(&id);
+        t.state = TaskState::Completed;
+        // Several items, so a read of it in pieces takes a while.
+        t.items[0].state = ItemState::Completed;
+        for label in t.items[0].models.clone() {
+            t.items[0]
+                .results
+                .insert(label, ModelResult::done(out.clone()));
+        }
+        t.items = vec![t.items[0].clone(); 4];
+        store.create_task(&t, None, None).await.unwrap();
+        let whole = store.get_task(&id).await.unwrap().unwrap();
+        assert_eq!(whole.items, t.items);
+        let reads = async {
+            loop {
+                let read = other.get_task(&id).await.unwrap().unwrap();
+                if read.state == TaskState::Deleted {
+                    assert!(read.items.is_empty() && read.metadata.is_empty());
+                    return;
+                }
+                assert_eq!(read, whole, "half a task");
+            }
+        };
+        let delete = async {
+            tokio::time::sleep(Duration::from_micros(500 * (n % 10))).await;
+            store.delete_task(&id).await.unwrap().unwrap()
+        };
+        let ((), deleted) = tokio::join!(reads, delete);
+        assert!(deleted.deleted_now);
+    }
+}
+
 /// A lease for `token`, held by node `node`, for `ttl`.
 fn lease<'a>(token: &'a str, node: &'a str, ttl: Duration) -> Lease<'a> {
     Lease {
@@ -755,6 +1273,22 @@ async fn exercise_leases(store: &dyn Storage) {
         assert_eq!(
             store
                 .set_item_content_hash("L1", 0, "cd34", fence)
+                .await
+                .unwrap(),
+            ours,
+            "{fence:?}"
+        );
+        assert_eq!(
+            store
+                .set_item_stopped_by("L1", 0, Some("general"), fence)
+                .await
+                .unwrap(),
+            ours,
+            "{fence:?}"
+        );
+        assert_eq!(
+            store
+                .set_item_pipeline_revision("L1", 0, "pl1:x", fence)
                 .await
                 .unwrap(),
             ours,
@@ -1099,6 +1633,86 @@ async fn exercise_leases(store: &dyn Storage) {
         claims.iter().filter(|c| c.is_some()).count(),
         1,
         "{claims:?}"
+    );
+}
+
+/// What fired on a result, the config revision it was given under, and
+/// whose gate stopped a pipeline, through creation, updates and failure.
+async fn exercise_results(store: &dyn Storage) {
+    // Results a task is created with keep what fired, and their revision.
+    let mut r1 = sample_task("R1");
+    let mut fired = ModelResult::done(ModelOutput::Classification(Classification::default()));
+    fired.triggered_labels = vec![2, 9];
+    fired.low_quality = true;
+    fired.config_revision = Some(format!("cfg1:{}", "b".repeat(64)));
+    r1.items[0].results.insert("general".into(), fired.clone());
+    store.create_task(&r1, None, None).await.unwrap();
+    let got = store.get_task("R1").await.unwrap().unwrap();
+    assert_eq!(got.items[0].results["general"], fired);
+    assert_eq!(got.items[0].results["nsfw"], ModelResult::queued());
+    assert_eq!(got.items[0].stopped_by, None);
+    assert_eq!(got.items[0].content_hash, None);
+
+    // An item that arrives with its content hash (an upload hashed while it
+    // was staged) has it stored with the task.
+    let mut hashed = sample_task("R-hashed");
+    hashed.items[0].content_hash = Some("cd56".into());
+    store.create_task(&hashed, None, None).await.unwrap();
+    assert_eq!(
+        store.get_task("R-hashed").await.unwrap().unwrap().items[0]
+            .content_hash
+            .as_deref(),
+        Some("cd56")
+    );
+
+    // Failing the item keeps the results it leaves alone; a model failed
+    // with it has nothing fired, whatever an earlier write of it said.
+    let mut half = ModelResult::done(ModelOutput::Classification(Classification::default()));
+    half.triggered_labels = vec![4];
+    half.config_revision = Some("cfg1:half".into());
+    store
+        .upsert_model_result("R1", 0, "nsfw", &half, Fence::Unchecked)
+        .await
+        .unwrap();
+    store
+        .set_item_stopped_by("R1", 0, Some("general"), Fence::Unchecked)
+        .await
+        .unwrap();
+    let err = TaskError::custom("boom");
+    assert!(
+        store
+            .set_item_failed("R1", 0, &err, &["nsfw".to_string()], Fence::Unchecked, OPEN)
+            .await
+            .unwrap()
+    );
+    let got = store.get_task("R1").await.unwrap().unwrap();
+    assert_eq!(got.items[0].results["general"], fired);
+    let failed = &got.items[0].results["nsfw"];
+    assert_eq!(failed.state, ModelState::Failed);
+    assert!(failed.triggered_labels.is_empty() && !failed.low_quality);
+    assert_eq!(failed.config_revision, None);
+    assert_eq!(got.items[0].stopped_by.as_deref(), Some("general"));
+
+    // A failed result keeps the revision its run recorded.
+    let mut own = ModelResult::failed(TaskError::custom("model errored"));
+    own.config_revision = Some("cfg1:own".into());
+    store
+        .upsert_model_result("R1", 0, "general", &own, Fence::Unchecked)
+        .await
+        .unwrap();
+    let got = store.get_task("R1").await.unwrap().unwrap();
+    assert_eq!(got.items[0].results["general"], own);
+
+    // A name stored can be cleared again.
+    assert!(
+        store
+            .set_item_stopped_by("R1", 0, None, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_task("R1").await.unwrap().unwrap().items[0].stopped_by,
+        None
     );
 }
 
@@ -1511,6 +2125,7 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
             .is_empty()
     );
     assert!(all_changes(store, "bl", (0, ""), 10).await.is_empty());
+    assert_eq!(store.blocklist_get("bl", &pdq('a')).await.unwrap(), None);
 
     // Creating: version 0, no entries; again (from anywhere) is the same list.
     let created = store.blocklist_create("bl").await.unwrap();
@@ -1592,6 +2207,23 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     assert_eq!(apply(vec![c.clone()], vec![pdq('a')]).await, changed(6, 2));
     assert_eq!(header().await.count, 2);
     assert_eq!(all_entries(store, "bl", 10).await, [b3r.clone(), c.clone()]);
+
+    // One entry by its hash, in any case: an active one of this list only,
+    // with its category and reference.
+    let get = |list: &'static str, hash: String| async move {
+        store.blocklist_get(list, &hash).await.unwrap()
+    };
+    assert_eq!(get("bl", pdq('b')).await, Some(b3r.clone()));
+    assert_eq!(get("bl", pdq('c').to_uppercase()).await, Some(c.clone()));
+    assert_eq!(get("bl", pdq('a')).await, None, "removed");
+    assert_eq!(get("bl", pdq('d')).await, None, "never added");
+    assert_eq!(get("bl2", pdq('b')).await, None, "another list's");
+    assert_eq!(get("nope", pdq('b')).await, None, "no such list");
+    assert_eq!(get("bl", "abc".into()).await, None, "not a hash");
+    assert_eq!(
+        other.blocklist_get("bl", &pdq('b')).await.unwrap(),
+        Some(b3r.clone())
+    );
 
     // Hashes are keys whatever their case: uppercase finds the lowercase
     // entry.
@@ -1685,6 +2317,7 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     );
     assert_eq!(all[1].entry, c, "a change carries the entry");
     assert_eq!(all[2].entry.category, 3, "a tombstone keeps its category");
+    assert_eq!(all[2].entry.reference, None, "but not its reference");
     for page in [1, 2, 3] {
         assert_eq!(all_changes(store, "bl", (0, ""), page).await, all);
     }
@@ -1808,6 +2441,195 @@ async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     assert_eq!(all_entries(store, "bl3", 5).await, [without]);
 }
 
+/// Removing a list's entries by reference, and tombstones without one.
+async fn exercise_blocklist_references(store: &dyn Storage) {
+    let refused = store
+        .blocklist_remove_reference("refs", "case-1", "admin")
+        .await;
+    assert!(
+        matches!(refused, Err(StorageError::NoSuchList(ref l)) if l == "refs"),
+        "{refused:?}"
+    );
+    let created = store.blocklist_create("refs").await.unwrap();
+    let changed = |version, changed| ListVersion {
+        version,
+        epoch: created.epoch.clone(),
+        changed,
+    };
+    let refused = store.blocklist_remove_reference("refs", "", "admin").await;
+    assert!(
+        matches!(refused, Err(StorageError::Invalid(_))),
+        "{refused:?}"
+    );
+    let apply = |adds: Vec<BlockedHash>, removes: Vec<String>| async move {
+        store
+            .blocklist_apply("refs", &adds, &removes, "admin")
+            .await
+            .unwrap()
+    };
+    let remove = |reference: &'static str| async move {
+        store
+            .blocklist_remove_reference("refs", reference, "admin")
+            .await
+            .unwrap()
+    };
+    let header = || async { store.blocklist_header("refs").await.unwrap().unwrap() };
+
+    // Three entries with `case-1`, of two categories; others with another
+    // reference, one differing only in case, and none.
+    let adds = vec![
+        blocked('1', 1, Some("case-1")),
+        blocked('2', 2, Some("case-1")),
+        blocked('3', 1, Some("case-1")),
+        blocked('4', 1, Some("case-2")),
+        blocked('5', 1, Some("Case-1")),
+        blocked('6', 1, None),
+    ];
+    assert_eq!(apply(adds, vec![]).await, changed(1, 6));
+    // One of them removed by hash: its tombstone keeps no reference.
+    assert_eq!(apply(vec![], vec![pdq('3')]).await, changed(2, 1));
+    // The changes after version 1 (past every hash of it).
+    let tomb = all_changes(store, "refs", (1, &pdq('f')), 10).await;
+    assert_eq!(
+        tomb,
+        [BlocklistChange {
+            entry: blocked('3', 1, None),
+            removed: true,
+            version: 2,
+        }]
+    );
+
+    // A reference no active entry has: nothing, and no version.
+    assert_eq!(remove("case-9").await, (changed(2, 0), vec![]));
+    // Every active entry with it, exactly, under one version.
+    assert_eq!(
+        remove("case-1").await,
+        (changed(3, 2), vec![pdq('1'), pdq('2')])
+    );
+    let h = header().await;
+    assert_eq!((h.version, h.count), (3, 3));
+    assert_eq!(
+        all_entries(store, "refs", 10).await,
+        [
+            blocked('4', 1, Some("case-2")),
+            blocked('5', 1, Some("Case-1")),
+            blocked('6', 1, None),
+        ]
+    );
+    // Their tombstones keep their category, not their reference.
+    assert_eq!(
+        all_changes(store, "refs", (2, &pdq('f')), 10).await,
+        [
+            BlocklistChange {
+                entry: blocked('1', 1, None),
+                removed: true,
+                version: 3,
+            },
+            BlocklistChange {
+                entry: blocked('2', 2, None),
+                removed: true,
+                version: 3,
+            },
+        ]
+    );
+    // Again: nothing left with it.
+    assert_eq!(remove("case-1").await, (changed(3, 0), vec![]));
+    // Added back with it, it goes the same way.
+    assert_eq!(
+        apply(vec![blocked('1', 1, Some("case-1"))], vec![]).await,
+        changed(4, 1)
+    );
+    assert_eq!(remove("case-1").await, (changed(5, 1), vec![pdq('1')]));
+
+    // However many share it, in one version.
+    let many: Vec<BlockedHash> = (0..300u32)
+        .map(|i| BlockedHash {
+            hash: format!("{:064x}", 0xa000 + i),
+            category: 1,
+            reference: Some("batch".into()),
+        })
+        .collect();
+    assert_eq!(apply(many.clone(), vec![]).await, changed(6, 300));
+    let (written, hashes) = remove("batch").await;
+    assert_eq!(written, changed(7, 300));
+    assert_eq!(
+        hashes,
+        many.iter().map(|e| e.hash.clone()).collect::<Vec<_>>()
+    );
+    let h = header().await;
+    assert_eq!((h.version, h.count), (7, 3));
+    // Another list's entries with it are its own.
+    store.blocklist_create("refs2").await.unwrap();
+    store
+        .blocklist_apply("refs2", &[blocked('4', 1, Some("case-2"))], &[], "admin")
+        .await
+        .unwrap();
+    assert_eq!(remove("case-2").await, (changed(8, 1), vec![pdq('4')]));
+    assert_eq!(
+        all_entries(store, "refs2", 10).await,
+        [blocked('4', 1, Some("case-2"))]
+    );
+}
+
+/// The list `old` with two entries with the reference `case-1`, before
+/// [`assert_old_tombstones_cleared`]: the caller then removes `pdq('7')` by
+/// hand, keeping its reference, as removals did before they cleared it.
+async fn plant_old_tombstone_list(store: &dyn Storage) {
+    store.blocklist_create("old").await.unwrap();
+    store
+        .blocklist_apply(
+            "old",
+            &[
+                blocked('7', 1, Some("case-1")),
+                blocked('8', 1, Some("case-1")),
+            ],
+            &[],
+            "admin",
+        )
+        .await
+        .unwrap();
+}
+
+/// After [`plant_old_tombstone_list`] and the hand-made tombstone: removal
+/// by reference leaves it alone, and the migration clears its reference.
+async fn assert_old_tombstones_cleared(store: &dyn Storage) {
+    let (written, hashes) = store
+        .blocklist_remove_reference("old", "case-1", "admin")
+        .await
+        .unwrap();
+    assert_eq!((written.version, written.changed), (2, 1));
+    assert_eq!(hashes, [pdq('8')]);
+    let before = all_changes(store, "old", (0, ""), 10).await;
+    assert_eq!(
+        before[0].entry,
+        blocked('7', 1, Some("case-1")),
+        "an old tombstone"
+    );
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let after = all_changes(store, "old", (0, ""), 10).await;
+    assert_eq!(
+        after,
+        [
+            BlocklistChange {
+                entry: blocked('7', 1, None),
+                removed: true,
+                version: 1,
+            },
+            BlocklistChange {
+                entry: blocked('8', 1, None),
+                removed: true,
+                version: 2,
+            },
+        ]
+    );
+    // Active entries keep theirs.
+    assert_eq!(
+        store.blocklist_get("refs", &pdq('5')).await.unwrap(),
+        Some(blocked('5', 1, Some("Case-1")))
+    );
+}
+
 /// Each token tries to claim L6 at the same moment.
 async fn futures_lite_join(store: &dyn Storage, tokens: &[String]) -> Vec<Option<u32>> {
     let leases: Vec<Lease<'_>> = tokens
@@ -1839,10 +2661,15 @@ async fn sqlite_backend_contract() {
     let store = SqliteStorage::connect(&cfg).await.unwrap();
     exercise(&store).await;
     exercise_leases(&store).await;
+    exercise_results(&store).await;
     exercise_webhook_claims(&store).await;
     exercise_auth(&store).await;
+    exercise_delete(&store).await;
     let other = SqliteStorage::connect(&cfg).await.unwrap();
+    exercise_delete_of_a_running_scan(&store, &other).await;
+    exercise_reads_during_a_delete(&store, &other).await;
     exercise_blocklist(&store, &other).await;
+    exercise_blocklist_references(&store).await;
     // Blocklist rows of the wrong shape (written by hand) are left out, not
     // a failure of every read.
     let raw = sqlx::SqlitePool::connect(&format!("sqlite://{}", cfg.path))
@@ -1866,6 +2693,25 @@ async fn sqlite_backend_contract() {
         .unwrap();
     }
     assert_blocklist_skips_malformed(&store).await;
+    // A tombstone from before removals cleared the reference.
+    plant_old_tombstone_list(&store).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE pdq_entry SET removed = 1 WHERE list = 'old' AND hash = '{}'",
+        pdq('7')
+    )))
+    .execute(&raw)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE pdq_list SET count = count - 1 WHERE list = 'old'")
+        .execute(&raw)
+        .await
+        .unwrap();
+    // A database from before that migration: without the reference index.
+    sqlx::query("DROP INDEX idx_pdq_entry_reference")
+        .execute(&raw)
+        .await
+        .unwrap();
+    assert_old_tombstones_cleared(&store).await;
 }
 
 /// After [`exercise_blocklist`] and rows of the wrong shape planted in `bl`:
@@ -1876,6 +2722,22 @@ async fn assert_blocklist_skips_malformed(store: &dyn Storage) {
     let changes = all_changes(store, "bl", (0, ""), 3).await;
     assert_eq!(changes.len(), 16);
     assert!(changes.iter().all(|c| c.version <= version));
+    // Nor is one read by its hash.
+    for bad in [0xbad1, 0xbad2, 0xbad3, 0xbad5, 0xbad6] {
+        let hash = format!("{bad:064x}");
+        assert_eq!(
+            store.blocklist_get("bl", &hash).await.unwrap(),
+            None,
+            "{hash}"
+        );
+    }
+    assert!(
+        store
+            .blocklist_get("bl", &pdq('c'))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -1919,10 +2781,16 @@ async fn surreal_backend_contract() {
     let outcome = tokio::spawn(async move {
         exercise(&store).await;
         exercise_leases(&store).await;
+        exercise_results(&store).await;
         exercise_webhook_claims(&store).await;
         exercise_auth(&store).await;
+        exercise_delete(&store).await;
         let other = SurrealStorage::connect(&other_cfg).await.unwrap();
+        exercise_delete_of_a_running_scan(&store, &other).await;
+        exercise_reads_during_a_delete(&store, &other).await;
         exercise_blocklist(&store, &other).await;
+        exercise_blocklist_references(&store).await;
+        plant_old_tombstone_list(&store).await;
         // A revocation row of the wrong shape (written by hand) is left out,
         // not a failure of every read.
         let raw = surrealdb::engine::any::connect(raw_url).await.unwrap();
@@ -1938,7 +2806,50 @@ async fn surreal_backend_contract() {
             .check()
             .unwrap();
         assert_eq!(store.revocations().await.unwrap().len(), 2);
-        // So is a blocklist row, and one whose fields don't match its id.
+        // A delete that stopped after its first step (a crash, say) left a
+        // tombstone with its data. It reads as empty, and deleting it again
+        // removes the rest.
+        let mut half = sample_task("half");
+        half.items[0].content_hash = Some("half-c".into());
+        store.create_task(&half, None, None).await.unwrap();
+        let sample = Sample::frame(0, 0.0, Classification::default());
+        let out = ModelOutput::Classification(Classification::default());
+        store
+            .append_samples("half", 0, "nsfw", &[sample], Fence::Unchecked)
+            .await
+            .unwrap();
+        store
+            .cache_store("half", "half-c", "m", "main", &out, Fence::Unchecked)
+            .await
+            .unwrap();
+        raw.query("UPDATE task:half SET state = 'deleted'")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let tomb = store.get_task("half").await.unwrap().unwrap();
+        assert_eq!(tomb.state, TaskState::Deleted);
+        assert!(tomb.items.is_empty());
+        let again = store.delete_task("half").await.unwrap().unwrap();
+        assert!(again.deleted_now);
+        assert_eq!(again.cache_entries, 1);
+        assert!(
+            store
+                .load_samples("half", 0, "nsfw")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut resp = raw
+            .query("SELECT VALUE idx FROM item WHERE task_id = 'half'")
+            .await
+            .unwrap();
+        assert_eq!(resp.take::<Vec<i64>>(0).unwrap(), Vec::<i64>::new());
+        assert_eq!(
+            store.delete_task("half").await.unwrap(),
+            Some(DeletedTask::default())
+        );
+        // A blocklist row of the wrong shape is left out too, and one whose fields don't match its id.
         let (h7, h8, h9) = (
             format!("{:064x}", 0xbad7),
             format!("{:064x}", 0xbad8),
@@ -2007,6 +2918,37 @@ async fn surreal_backend_contract() {
             .unwrap();
         }
         assert_blocklist_skips_malformed(&store).await;
+        // A tombstone from before removals cleared the reference, in a
+        // database from before that migration.
+        raw.query(format!(
+            "UPDATE pdq_entry:['old', '{}'] SET removed = true;
+             UPDATE pdq_list:old SET count -= 1;
+             DELETE migration:tombstone_references;",
+            pdq('7')
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_old_tombstones_cleared(&store).await;
+        // It runs once: later starts leave the table alone.
+        let h7 = pdq('7');
+        raw.query(format!(
+            "UPDATE pdq_entry:['old', '{h7}'] SET reference = 'case-1'"
+        ))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        store.migrate().await.unwrap();
+        let mut kept = raw
+            .query(format!(
+                "SELECT VALUE reference FROM ONLY pdq_entry:['old', '{h7}']"
+            ))
+            .await
+            .unwrap();
+        let kept: Option<String> = kept.take(0).unwrap();
+        assert_eq!(kept.as_deref(), Some("case-1"));
         // A write to a list whose header was broken by hand fails at once,
         // with the statement's own error: nothing to retry.
         raw.query("UPDATE pdq_list:bl3 SET version = 'x'")

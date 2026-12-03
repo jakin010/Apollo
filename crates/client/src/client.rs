@@ -13,11 +13,12 @@ use apollo_proto::classify_chunk::Payload;
 use apollo_proto::classify_stream_init::Run;
 use apollo_proto::inference_client::InferenceClient;
 use apollo_proto::{
-    AddHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest, ClassifyChunk,
-    ClassifyRequest, ClassifyStreamInit, CreateListRequest, GetTaskRequest, GetVersionRequest,
-    ListHashesRequest, ListHashesResponse, ListModelsRequest, ListModelsResponse, ListTasksRequest,
-    ListTasksResponse, MediaKind, ModelList, RemoveHashesRequest, ResultView, Task,
-    WatchTaskRequest, WriteHashesResponse,
+    AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CancelTaskRequest,
+    ClassifyChunk, ClassifyRequest, ClassifyStreamInit, CreateListRequest, DeleteTaskRequest,
+    GetHashRequest, GetTaskRequest, GetVersionRequest, ListHashesRequest, ListHashesResponse,
+    ListModelsRequest, ListModelsResponse, ListTasksRequest, ListTasksResponse, MediaKind,
+    ModelList, RemoveByReferenceRequest, RemoveHashesRequest, ResultView, Task, WatchTaskRequest,
+    WriteHashesResponse,
 };
 
 use pasetors::claims::Claims;
@@ -69,11 +70,21 @@ pub struct StreamInit {
     pub pipeline: Option<String>,
     /// Echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
-    /// Idempotency key: resubmitting with it returns the existing task.
+    /// Idempotency key: resubmitting with it returns the existing task. A
+    /// repeat whose task was deleted is refused (`FAILED_PRECONDITION`) until
+    /// retention removes the tombstone.
     pub request_id: Option<String>,
     /// Wait up to this many seconds (at most 300) for the task to finish.
     pub wait_seconds: u32,
     pub view: ResultView,
+    /// BLAKE3 of the content (64 hex digits): the server refuses an upload
+    /// that hashes differently, and a repeat of `request_id` whose task holds
+    /// other content. [`Client::classify_stream_bytes`] fills it in.
+    pub expected_blake3: Option<String>,
+    /// Size of the content in bytes: the server refuses an upload of another
+    /// size, and one over its upload cap before any of it is sent.
+    /// [`Client::classify_stream_bytes`] fills it in.
+    pub expected_size: Option<u64>,
 }
 
 impl StreamInit {
@@ -87,7 +98,16 @@ impl StreamInit {
             request_id: None,
             wait_seconds: 0,
             view: ResultView::Summary,
+            expected_blake3: None,
+            expected_size: None,
         }
+    }
+
+    /// Expect exactly `data`: set [`expected_blake3`](Self::expected_blake3)
+    /// and [`expected_size`](Self::expected_size) from it.
+    pub fn expect_content(&mut self, data: &[u8]) {
+        self.expected_blake3 = Some(blake3::hash(data).to_hex().to_string());
+        self.expected_size = Some(data.len() as u64);
     }
 
     /// Run the named pipeline on streamed content of `kind`.
@@ -110,6 +130,8 @@ impl StreamInit {
             request_id: self.request_id.unwrap_or_default(),
             wait_seconds: self.wait_seconds,
             view: self.view as i32,
+            expected_blake3: self.expected_blake3.unwrap_or_default(),
+            expected_size: self.expected_size.unwrap_or_default(),
         }
     }
 }
@@ -277,12 +299,17 @@ impl Client {
     }
 
     /// Convenience over [`classify_stream`](Self::classify_stream) for content
-    /// already fully in memory: streams a single buffer.
+    /// already fully in memory: streams a single buffer. Unless `init` sets
+    /// them, the expected hash and size are those of `data`, so the server
+    /// checks it received exactly that.
     pub async fn classify_stream_bytes(
         &self,
-        init: StreamInit,
+        mut init: StreamInit,
         data: Vec<u8>,
     ) -> Result<Task, ClientError> {
+        if init.expected_blake3.is_none() && init.expected_size.is_none() {
+            init.expect_content(&data);
+        }
         self.classify_stream(init, futures::stream::once(async move { data }))
             .await
     }
@@ -308,7 +335,7 @@ impl Client {
     }
 
     /// Follow a task: the task now, then again each time it changes; the
-    /// stream ends once the task is completed, failed or cancelled.
+    /// stream ends once the task is completed, failed, cancelled or deleted.
     pub async fn watch_task(
         &self,
         task_id: impl Into<String>,
@@ -340,6 +367,20 @@ impl Client {
             task_id: task_id.into(),
         })?;
         let resp = self.inner.clone().cancel_task(req).await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Delete a task's data now rather than at retention: its results,
+    /// samples, upload and the result-cache entries made from its content
+    /// (stopping it first if it still runs). Returns the tombstone left in
+    /// its place (`DELETED`, no results), which keeps its `request_id`: a
+    /// resubmission with that key is refused with `FAILED_PRECONDITION` until
+    /// retention removes the tombstone. Deleting it again returns it again.
+    pub async fn delete_task(&self, task_id: impl Into<String>) -> Result<Task, ClientError> {
+        let req = self.request(DeleteTaskRequest {
+            task_id: task_id.into(),
+        })?;
+        let resp = self.inner.clone().delete_task(req).await?;
         Ok(resp.into_inner())
     }
 
@@ -400,6 +441,45 @@ impl Client {
             .into_inner())
     }
 
+    /// Remove every hash of the blocklist `list` whose reference is
+    /// `reference` (1 to 256 bytes, compared exactly), however many, under
+    /// one new version; `changed` says how many. A reference no hash has
+    /// changes nothing.
+    pub async fn remove_blocked_reference(
+        &self,
+        list: impl Into<String>,
+        reference: impl Into<String>,
+    ) -> Result<WriteHashesResponse, ClientError> {
+        let req = self.request(RemoveByReferenceRequest {
+            list: list.into(),
+            reference: reference.into(),
+        })?;
+        Ok(self
+            .blocklist
+            .clone()
+            .remove_by_reference(req)
+            .await?
+            .into_inner())
+    }
+
+    /// Add the PDQ hashes a finished task's `pdq` models returned (with
+    /// `emit_hashes`) to a blocklist: those `request` selects (its `model`,
+    /// `hashes`, `from` and `to`; all of them when left empty), with its
+    /// `category` and `reference`. The task must be one this client may
+    /// read with [`Client::get_task`].
+    pub async fn add_task_hashes(
+        &self,
+        request: AddTaskHashesRequest,
+    ) -> Result<WriteHashesResponse, ClientError> {
+        let req = self.request(request)?;
+        Ok(self
+            .blocklist
+            .clone()
+            .add_task_hashes(req)
+            .await?
+            .into_inner())
+    }
+
     /// A blocklist's hashes in hash order, a page at a time (pass the
     /// response's `next_page_token` as the next request's `page_token`).
     pub async fn list_blocked_hashes(
@@ -417,6 +497,21 @@ impl Client {
     ) -> Result<BlocklistInfo, ClientError> {
         let req = self.request(GetVersionRequest { list: list.into() })?;
         Ok(self.blocklist.clone().get_version(req).await?.into_inner())
+    }
+
+    /// The entry for `hash` on the blocklist `list`, with its category and
+    /// reference: say, one a result's `matches` names. `NOT_FOUND` when the
+    /// list doesn't have it (never added, or removed).
+    pub async fn get_blocked_hash(
+        &self,
+        list: impl Into<String>,
+        hash: impl Into<String>,
+    ) -> Result<BlockedHash, ClientError> {
+        let req = self.request(GetHashRequest {
+            list: list.into(),
+            hash: hash.into(),
+        })?;
+        Ok(self.blocklist.clone().get_hash(req).await?.into_inner())
     }
 }
 
@@ -570,5 +665,26 @@ impl ClientBuilder {
             (None, None) => None,
         };
         Ok(Client::on(channel, auth))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_init_carries_the_expected_content() {
+        let mut init = StreamInit::models(MediaKind::Image, ["nsfw"]);
+        let unchecked = init.clone().into_proto();
+        assert_eq!(unchecked.expected_blake3, "");
+        assert_eq!(unchecked.expected_size, 0);
+
+        init.expect_content(b"hello");
+        let proto = init.into_proto();
+        assert_eq!(
+            proto.expected_blake3,
+            "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+        );
+        assert_eq!(proto.expected_size, 5);
     }
 }

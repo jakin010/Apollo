@@ -27,13 +27,17 @@ struct Worker {
     /// [`apollo_inference::output_fingerprint`]); `None` when its results
     /// aren't cached (its files couldn't be read, or its `pdq` list is in the
     /// database). Not part of [`LoadKey`] on purpose: a change of
-    /// strategy or `early_exit` keeps the loaded model, not its cached results.
+    /// strategy or `trigger` keeps the loaded model, not its cached results.
     fingerprint: Option<Arc<str>>,
+    /// Its config revision, recorded with each of its results (see
+    /// [`apollo_inference::config_revision`]); `None` when its files couldn't
+    /// be read.
+    config_revision: Option<Arc<str>>,
 }
 
 /// The parts of a model's config (and the files it reads: a taxonomy, a hash
 /// list) its loaded state depends on. Fields read per use — `timeout`,
-/// `priority`, `max_pending`, `video_strategy`, `early_exit` — are left out,
+/// `priority`, `max_pending`, `video_strategy`, `trigger` — are left out,
 /// so changing them keeps the loaded model.
 #[derive(PartialEq)]
 struct LoadKey {
@@ -49,7 +53,7 @@ impl LoadKey {
         config.priority = 0;
         config.max_pending = 0;
         config.video_strategy = None;
-        config.early_exit = None;
+        config.trigger = None;
         Self {
             config,
             files: apollo_inference::ModelFiles::read(model),
@@ -108,6 +112,8 @@ impl Registry {
             let fingerprint: Option<Arc<str>> =
                 apollo_inference::output_fingerprint(model, &key.files, strategy, env.kind)
                     .map(Arc::from);
+            let config_revision: Option<Arc<str>> =
+                apollo_inference::config_revision(model, &key.files, strategy).map(Arc::from);
             let old = previous.and_then(|p| p.workers.get(label));
             if old.is_none_or(|w| w.fingerprint != fingerprint) {
                 tracing::info!(
@@ -129,6 +135,7 @@ impl Registry {
                             handle: Arc::clone(&w.handle),
                             key,
                             fingerprint,
+                            config_revision,
                         },
                     );
                     continue;
@@ -143,6 +150,7 @@ impl Registry {
                     handle: Arc::new(handle),
                     key,
                     fingerprint,
+                    config_revision,
                 },
             );
         }
@@ -171,6 +179,14 @@ impl Registry {
     /// worker, or its results aren't cached.
     pub(crate) fn fingerprint(&self, label: &str) -> Option<Arc<str>> {
         self.workers.get(label).and_then(|w| w.fingerprint.clone())
+    }
+
+    /// `label`'s config revision; `None` when it has no worker (it isn't
+    /// configured, or is disabled), or its files couldn't be read.
+    pub(crate) fn config_revision(&self, label: &str) -> Option<Arc<str>> {
+        self.workers
+            .get(label)
+            .and_then(|w| w.config_revision.clone())
     }
 
     /// Validate one item's input against its requested models. Rejects unknown or

@@ -34,11 +34,26 @@ service Blocklist {
   // have are left alone.
   rpc RemoveHashes (RemoveHashesRequest) returns (WriteHashesResponse);
 
+  // Remove every hash of the list whose reference is the one given, under
+  // one new version. A reference no hash has changes nothing.
+  rpc RemoveByReference (RemoveByReferenceRequest) returns (WriteHashesResponse);
+
+  // Add the PDQ hashes a finished task's `pdq` models returned
+  // (`ModelResult.hashes`, from models with `emit_hashes`) to the list, all
+  // with one category and reference: an AddHashes of those hashes. The task
+  // must be one the caller may read (GetTask): NOT_FOUND otherwise.
+  rpc AddTaskHashes (AddTaskHashesRequest) returns (WriteHashesResponse);
+
   // The list's hashes in hash order, a page at a time.
   rpc ListHashes (ListHashesRequest) returns (ListHashesResponse);
 
   // The list's version and size.
   rpc GetVersion (GetVersionRequest) returns (BlocklistInfo);
+
+  // One hash on the list, with its category and reference: say, the entry a
+  // result's `ModelResult.matches` names. NOT_FOUND when the list doesn't
+  // have it (never added, or removed).
+  rpc GetHash (GetHashRequest) returns (BlockedHash);
 }
 
 // A hash on a list.
@@ -73,6 +88,35 @@ message RemoveHashesRequest {
   reserved 3;
 }
 
+message RemoveByReferenceRequest {
+  string list = 1;
+  // The reference to remove, compared exactly (bytes, case included): 1 to
+  // 256 bytes. Every hash of the list with it is removed, however many.
+  string reference = 2;
+}
+
+message AddTaskHashesRequest {
+  string list = 1;
+  // A task the caller may read, COMPLETED (else FAILED_PRECONDITION).
+  string task_id = 2;
+  // The category the hashes block: a key of the models' `categories`.
+  uint32 category = 3;
+  // Stored with each hash, as `BlockedHash.reference`: up to 256 bytes;
+  // empty for none.
+  string reference = 4;
+  // Only the hashes of this model's results; empty for every result's.
+  string model = 5;
+  // Only these of the task's hashes (64 hex digits, either case; each once,
+  // at most 5000); empty for all of them. One the task's selected results
+  // don't have is refused (INVALID_ARGUMENT).
+  repeated string hashes = 6;
+  // Only a video's frame hashes taken from `from` to `to` seconds into it
+  // (`PerceptualHash.at`, both ends included); an image's hash is then left
+  // out. Both 0: no time filter.
+  double from = 7;
+  double to = 8;
+}
+
 message WriteHashesResponse {
   // The list's version after the call: the one the call made, or the current
   // one when it changed nothing. A call sent again after its answer was lost
@@ -101,6 +145,12 @@ message ListHashesResponse {
 
 message GetVersionRequest {
   string list = 1;
+}
+
+message GetHashRequest {
+  string list = 1;
+  // A PDQ hash: 64 hex digits, either case.
+  string hash = 2;
 }
 
 // A list's state.

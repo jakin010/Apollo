@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use apollo_config::{Aggregation, EarlyExit, ModelConfig, SamplingKind, StrategyConfig};
+use apollo_config::{Aggregation, ModelConfig, SamplingKind, StrategyConfig, TriggerConfig};
 use apollo_domain::{
     Classification, DecodedImage, Input, Item, ItemState, MediaKind, Modality, ModelOutput,
     ModelResult, ModelState, OutputKind, Sample, TaskError, TextOutput, Url,
@@ -274,7 +274,9 @@ impl Engine {
             content_hash,
             used_fallback,
         } = loop {
-            let fetched = self.fetch_item(&item.input).await;
+            let fetched = self
+                .fetch_item(&item.input, item.content_hash.as_deref())
+                .await;
             if let Err(e) = &fetched {
                 self.inner.metrics.fetch_failed(e.is_transient());
             }
@@ -307,19 +309,28 @@ impl Engine {
         };
 
         // Reported with the task; its webhooks carry it from the next event on.
-        if let Some(ch) = &content_hash {
-            item.content_hash = Some(ch.clone());
-            if let Err(e) = self
+        // An upload hashed while it was staged has it stored already.
+        if let Some(ch) = &content_hash
+            && item.content_hash.as_ref() != Some(ch)
+        {
+            match self
                 .inner
                 .storage
                 .set_item_content_hash(&task_id, idx, ch, self.fence())
                 .await
             {
-                tracing::warn!(task = %task_id, item = idx, error = %e, "store content hash");
+                Ok(true) => item.content_hash = Some(ch.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(task = %task_id, item = idx, error = %e, "store content hash")
+                }
             }
         }
-        // The cache is keyed by the content hash only when it is enabled.
-        let content_hash = content_hash.filter(|_| self.cache_enabled());
+        // The cache is keyed by the content hash, only when it is enabled, and
+        // only by a hash stored with the item: a delete of the task finds the
+        // content's cache entries by it.
+        let content_hash = content_hash
+            .filter(|ch| self.cache_enabled() && item.content_hash.as_ref() == Some(ch));
 
         let fresh_after = self.cache_fresh_after();
         // The url->content hint is keyed by `main`, so only record it when the
@@ -553,14 +564,18 @@ impl Engine {
                     tracing::debug!(task = %task_id, model = %label, "cached output of another kind; ignored");
                 }
                 Ok(Some(output)) => {
-                    let done = ModelResult::done(output);
-                    let _ = self
+                    let done = self.done_result(label, output);
+                    let stored = self
                         .inner
                         .storage
                         .upsert_model_result(task_id, idx, label, &done, self.fence())
                         .await;
-                    if let Some(uh) = url_hash {
-                        let _ = self.inner.storage.url_cache_store(uh, label, rev, ch).await;
+                    // A result that wasn't stored (its task was deleted, say)
+                    // leaves no hint either.
+                    if let Some(uh) = url_hash
+                        && matches!(stored, Ok(true))
+                    {
+                        self.store_url_hint(task_id, label, rev, uh, ch).await;
                     }
                     tracing::debug!(task = %task_id, item = idx, model = %label, "cache hit");
                     self.inner
@@ -590,7 +605,8 @@ impl Engine {
 
         // A video scan resuming from frames a previous run saved may mix in
         // frames of another config (they carry no key): its result isn't
-        // cached. (Before the run: its own frames are saved as it goes.)
+        // cached, and carries no config revision. (Before the run: its own
+        // frames are saved as it goes.)
         let resumed = ctx.text_input.is_none()
             && ctx.item.input.modality() == Modality::Video
             && !matches!(
@@ -611,22 +627,15 @@ impl Engine {
         };
         let outcome = match run {
             Ok(output) => {
-                if !resumed {
-                    self.store_in_cache(
-                        task_id,
-                        label,
-                        key.as_deref(),
-                        content_hash,
-                        url_hash,
-                        &output,
-                    )
-                    .await;
+                let mut done = self.done_result(label, output);
+                if resumed {
+                    done.config_revision = None;
                 }
-                SetOutcome::Finished(ModelResult::done(output))
+                SetOutcome::Finished(done)
             }
             Err(EngineError::Cancelled) => return SetOutcome::Cancelled,
             Err(e) => SetOutcome::Failed {
-                result: ModelResult::failed(e.to_model_error()),
+                result: self.failed_result(label, e.to_model_error()),
                 transient: e.is_transient(),
             },
         };
@@ -634,11 +643,32 @@ impl Engine {
             SetOutcome::Finished(r) | SetOutcome::Failed { result: r, .. } => r,
             SetOutcome::Cancelled => unreachable!("returned above"),
         };
-        let _ = self
+        let stored = self
             .inner
             .storage
             .upsert_model_result(task_id, idx, label, result, self.fence())
             .await;
+        // Cached only once its result is stored under the claim, and by writes
+        // under the claim too: a run whose task was deleted (or taken over)
+        // meanwhile doesn't cache the deleted content again, even before it
+        // learns that its claim is gone.
+        if let SetOutcome::Finished(ModelResult {
+            output: Some(output),
+            ..
+        }) = &outcome
+            && !resumed
+            && matches!(stored, Ok(true))
+        {
+            self.store_in_cache(
+                task_id,
+                label,
+                key.as_deref(),
+                content_hash,
+                url_hash,
+                output,
+            )
+            .await;
+        }
         outcome
     }
 
@@ -656,12 +686,32 @@ impl Engine {
         let (Some(ch), Some(rev)) = (content_hash, key) else {
             return;
         };
-        if let Err(e) = self.inner.storage.cache_store(ch, label, rev, output).await {
-            tracing::warn!(task = %task_id, model = %label, error = %e, "cache store failed");
+        match self
+            .inner
+            .storage
+            .cache_store(task_id, ch, label, rev, output, self.fence())
+            .await
+        {
+            Ok(true) => {}
+            // The claim is gone: no hint either.
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(task = %task_id, model = %label, error = %e, "cache store failed")
+            }
         }
         if let Some(uh) = url_hash {
-            let _ = self.inner.storage.url_cache_store(uh, label, rev, ch).await;
+            self.store_url_hint(task_id, label, rev, uh, ch).await;
         }
+    }
+
+    /// Record the content a URL resolved to. Best-effort, fenced like the
+    /// cached output.
+    async fn store_url_hint(&self, task_id: &str, label: &str, rev: &str, url: &str, ch: &str) {
+        let _ = self
+            .inner
+            .storage
+            .url_cache_store(task_id, url, label, rev, ch, self.fence())
+            .await;
     }
 
     /// Run an item through a named pipeline: its steps in `order`, each step's
@@ -699,6 +749,19 @@ impl Engine {
         };
         let steps = config.ordered_steps();
         let max_retries = self.config().app.max_retries;
+
+        // The definition this run follows (a resumed run, after a reload or
+        // on another instance, may follow another than the run before).
+        let revision = apollo_inference::pipeline_revision(config);
+        if item.pipeline_revision.as_deref() != Some(revision.as_str())
+            && let Err(e) = self
+                .inner
+                .storage
+                .set_item_pipeline_revision(task_id, idx, &revision, self.fence())
+                .await
+        {
+            tracing::warn!(task = %task_id, item = idx, error = %e, "store the pipeline revision");
+        }
 
         let stopped_at = 'attempt: loop {
             for (i, step) in steps.iter().enumerate() {
@@ -803,7 +866,32 @@ impl Engine {
             break 'attempt None;
         };
 
-        // A gate fired: mark every model of the later steps Skipped.
+        // Record whose gate fired, if one did, then mark every model of the
+        // later steps Skipped. A resumed run whose gate no longer fires (its
+        // config changed since: a reload, or another instance took the task
+        // over) ran the later steps, so it clears the name an earlier run
+        // stored, unless that run had already skipped some of them (skipped
+        // models are not re-run): those were skipped by that gate.
+        let stopped_by = match stopped_at {
+            Some(i) => steps[i].gate_model(),
+            None if item
+                .results
+                .values()
+                .any(|r| r.state == ModelState::Skipped) =>
+            {
+                item.stopped_by.as_deref()
+            }
+            None => None,
+        };
+        if stopped_by != item.stopped_by.as_deref()
+            && let Err(e) = self
+                .inner
+                .storage
+                .set_item_stopped_by(task_id, idx, stopped_by, self.fence())
+                .await
+        {
+            tracing::warn!(task = %task_id, item = idx, error = %e, "store the gate that stopped the pipeline");
+        }
         if let Some(i) = stopped_at {
             for model in steps.iter().skip(i + 1).flat_map(|s| s.models()) {
                 if !model_done(&item, model) {
@@ -977,12 +1065,18 @@ impl Engine {
                 Some(_) => Some(None),
             };
         }
-        if let Some(Some(ch)) = content {
-            let _ = self
-                .inner
-                .storage
-                .set_item_content_hash(task_id, idx, &ch, self.fence())
-                .await;
+        // Not stored: the item is fetched, rather than finished without its
+        // content's hash.
+        if let Some(Some(ch)) = content
+            && !matches!(
+                self.inner
+                    .storage
+                    .set_item_content_hash(task_id, idx, &ch, self.fence())
+                    .await,
+                Ok(true)
+            )
+        {
+            return false;
         }
         for (label, output) in resolved {
             self.inner
@@ -996,7 +1090,7 @@ impl Engine {
                     task_id,
                     idx,
                     &label,
-                    &ModelResult::done(output),
+                    &self.done_result(&label, output),
                     self.fence(),
                 )
                 .await;
@@ -1136,20 +1230,36 @@ impl Engine {
 
     /// Best-effort removal of `Input::Bytes` upload files for a finished task.
     fn cleanup_uploads(&self, items: &[Item]) {
-        for item in items {
-            if let Input::Bytes { path, .. } = &item.input
-                && self.is_staged_upload(path)
-            {
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!(
+        self.remove_uploads(items.iter().filter_map(|item| match &item.input {
+            Input::Bytes { path, .. } => Some(path.as_path()),
+            _ => None,
+        }));
+    }
+
+    /// Best-effort removal of the files among `paths` that are staged uploads
+    /// in this node's upload directory (any other path is left alone).
+    pub(crate) fn remove_uploads<'a>(&self, paths: impl IntoIterator<Item = &'a std::path::Path>) {
+        for path in paths {
+            if !self.is_staged_upload(path) {
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
                         path = %path.display(),
                         error = %e,
                         "failed to remove upload file"
-                    ),
+                    );
+                    continue;
                 }
             }
+            self.inner
+                .uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(path);
         }
     }
 
@@ -1352,7 +1462,7 @@ impl Engine {
     /// Classify text an earlier pipeline step read (`input = "<model>"`): an
     /// image's text once, giving a classification (with no predictions when
     /// there is no text); a video's parts one by one, giving a scan of them —
-    /// each label's highest score, and segments where the model's `early_exit`
+    /// each label's highest score, and segments where the model's `trigger`
     /// labels reach its threshold. The video's frames without text count as
     /// clear samples for the segments (ending one, and bounding it), but are
     /// not listed. Parts go to the model a batch at a time, each
@@ -1404,9 +1514,9 @@ impl Engine {
                 ));
             }
             let flagging = model
-                .early_exit
+                .trigger
                 .as_ref()
-                .map(|EarlyExit { labels, threshold }| aggregate::Flagging {
+                .map(|TriggerConfig { labels, threshold }| aggregate::Flagging {
                     labels,
                     threshold: *threshold,
                     rule: None,
@@ -1429,8 +1539,18 @@ impl Engine {
     }
 
     /// Fetch the input once: download (with fallback), then decode an image or
-    /// probe a video.
-    async fn fetch_item(&self, input: &Input) -> Result<FetchedInput, EngineError> {
+    /// probe a video. `known` is the item's stored content hash: an upload
+    /// ([`Input::Bytes`]) that has one, hashed while it was staged, is not
+    /// hashed again. A URL's content may have changed since, so it always is.
+    async fn fetch_item(
+        &self,
+        input: &Input,
+        known: Option<&str>,
+    ) -> Result<FetchedInput, EngineError> {
+        let known = match input {
+            Input::Bytes { .. } => known.map(str::to_string),
+            _ => None,
+        };
         if let Input::Bytes { path, .. } = input
             && !self.is_staged_upload(path)
         {
@@ -1442,7 +1562,7 @@ impl Engine {
         let (media, video) = match input {
             Input::Image(url) => (self.fetch_url(url).await?, false),
             Input::Video(url) => (self.fetch_url(url).await?, true),
-            Input::Text(text) => return self.text_input(text.as_str().into()),
+            Input::Text(text) => return self.text_input(text.as_str().into(), None),
             Input::Bytes {
                 path,
                 kind: MediaKind::Text,
@@ -1451,7 +1571,7 @@ impl Engine {
                 let text = String::from_utf8(bytes).map_err(|_| {
                     EngineError::Media(MediaError::Decode("the uploaded text is not UTF-8".into()))
                 })?;
-                return self.text_input(text.into());
+                return self.text_input(text.into(), known);
             }
             Input::Bytes { path, kind } => (
                 LocalMedia::adopt(path.clone()),
@@ -1473,9 +1593,9 @@ impl Engine {
         };
         let used_fallback = media.used_fallback();
         let (fetched, content_hash) = if video {
-            self.video_from_media(media).await?
+            self.video_from_media(media, known).await?
         } else {
-            self.image_from_media(media).await?
+            self.image_from_media(media, known).await?
         };
         Ok(FetchedInput {
             fetched,
@@ -1484,8 +1604,13 @@ impl Engine {
         })
     }
 
-    /// A text input, checked against `[limits].max_text` and hashed.
-    fn text_input(&self, text: Arc<str>) -> Result<FetchedInput, EngineError> {
+    /// A text input, checked against `[limits].max_text` and hashed (unless
+    /// its hash is `known`).
+    fn text_input(
+        &self,
+        text: Arc<str>,
+        known: Option<String>,
+    ) -> Result<FetchedInput, EngineError> {
         if let Some(max) = self.config().limits.max_text_bytes()
             && text.len() as u64 > max
         {
@@ -1494,7 +1619,7 @@ impl Engine {
                 text.len()
             ))));
         }
-        let content_hash = Some(blake3_hex(text.as_bytes()));
+        let content_hash = Some(known.unwrap_or_else(|| blake3_hex(text.as_bytes())));
         Ok(FetchedInput {
             fetched: Fetched::Text(text),
             content_hash,
@@ -1515,13 +1640,15 @@ impl Engine {
         Ok(media)
     }
 
-    /// Decode `media` as an image, hashing its raw bytes.
+    /// Decode `media` as an image, hashing its raw bytes (unless the hash is
+    /// `known`).
     async fn image_from_media(
         &self,
         media: LocalMedia,
+        known: Option<String>,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         let bytes = media.read_bytes()?;
-        let hash = Some(blake3_hex(&bytes));
+        let hash = Some(known.unwrap_or_else(|| blake3_hex(&bytes)));
         let max_pixels = self.live().max_pixels;
         let img =
             tokio::task::spawn_blocking(move || apollo_media::decode_image(&bytes, max_pixels))
@@ -1530,11 +1657,13 @@ impl Engine {
         Ok((Fetched::Image(StillImage::new(img)), hash))
     }
 
-    /// Probe `media` as a video, hashing the file. A hash failure leaves the
-    /// item without a content hash (and uncached), never an error.
+    /// Probe `media` as a video, hashing the file (unless the hash is
+    /// `known`). A hash failure leaves the item without a content hash (and
+    /// uncached), never an error.
     async fn video_from_media(
         &self,
         media: LocalMedia,
+        known: Option<String>,
     ) -> Result<(Fetched, Option<String>), EngineError> {
         // Read the keyframe positions, which plan the frame extraction runs,
         // while the video is probed. Dropped (stopping it) if the video is refused.
@@ -1561,12 +1690,15 @@ impl Engine {
                 ))));
             }
         }
-        let hash = {
-            let p = media.path().to_path_buf();
-            tokio::task::spawn_blocking(move || blake3_file(&p))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
+        let hash = match known {
+            Some(hash) => Some(hash),
+            None => {
+                let p = media.path().to_path_buf();
+                tokio::task::spawn_blocking(move || blake3_file(&p))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            }
         };
         let keyframes = (&mut keyframes.0).await.ok().and_then(Result::ok);
         let share = Arc::new(
@@ -1991,15 +2123,16 @@ impl Engine {
     /// Persist classified frames as one checkpoint; a failure is logged, not
     /// fatal (the frames are only re-done on resume).
     async fn save_checkpoint(&self, scan: &FrameScanRun<'_>, frames: &[Sample]) {
-        // A run that lost its claim writes nothing more (checkpoints aren't
-        // fenced).
+        // A run that lost its claim writes nothing more; the write is fenced
+        // too, so it doesn't land once the claim is gone (taken over, or the
+        // task deleted) either.
         if self.lost() {
             return;
         }
         if let Err(e) = self
             .inner
             .storage
-            .append_samples(scan.task_id, scan.idx, scan.label, frames)
+            .append_samples(scan.task_id, scan.idx, scan.label, frames, self.fence())
             .await
         {
             tracing::warn!(task = %scan.task_id, model = %scan.label, error = %e, "frame checkpoint failed");
@@ -2007,6 +2140,35 @@ impl Engine {
     }
 
     // ------------------------- small config lookups -------------------------
+
+    /// `label`'s done result for `output`, with what fired (see
+    /// [`crate::fired`]) and the model's config revision, by the config this
+    /// item runs with (its handle is pinned to one for the whole task).
+    fn done_result(&self, label: &str, output: ModelOutput) -> ModelResult {
+        let live = self.live();
+        let mut result = crate::fired::done(live.config.models.get(label), output);
+        result.config_revision = live
+            .registry
+            .config_revision(label)
+            .as_deref()
+            .map(str::to_string);
+        result
+    }
+
+    /// `label`'s failed result for `error`, a failure of its own run, with
+    /// its config revision in the config this item runs with.
+    fn failed_result(&self, label: &str, error: TaskError) -> ModelResult {
+        let mut result = ModelResult::failed(error);
+        result.config_revision = self.config_revision(label).as_deref().map(str::to_string);
+        result
+    }
+
+    /// The model's config revision (see
+    /// [`apollo_inference::config_revision`]) in the config this handle
+    /// uses; `None` when it has no worker, or its files couldn't be read.
+    pub(crate) fn config_revision(&self, label: &str) -> Option<Arc<str>> {
+        self.live().registry.config_revision(label)
+    }
 
     pub(crate) fn model_cfg(&self, label: &str) -> Result<ModelConfig, EngineError> {
         self.config()
@@ -2200,7 +2362,7 @@ fn blake3_file(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 /// How a frame scan treats triggers: the model's trigger labels and threshold
-/// (`[models.<l>.early_exit]`), whether the strategy stops on one, and its
+/// (`[models.<l>.trigger]`), whether the strategy stops on one, and its
 /// confirmation rule.
 struct Trigger {
     labels: Vec<u32>,
@@ -2213,8 +2375,8 @@ struct Trigger {
 impl Trigger {
     /// `None` when the model defines no trigger labels.
     fn for_scan(strategy: &StrategyConfig, model: &ModelConfig) -> Option<Self> {
-        match &model.early_exit {
-            Some(EarlyExit { labels, threshold }) if !labels.is_empty() => Some(Self {
+        match &model.trigger {
+            Some(TriggerConfig { labels, threshold }) if !labels.is_empty() => Some(Self {
                 labels: labels.clone(),
                 threshold: *threshold,
                 stop: strategy.early_exit,

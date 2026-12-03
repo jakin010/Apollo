@@ -39,7 +39,7 @@ pub(crate) fn model_max_concurrent() -> u32 {
 pub(crate) fn timeout() -> u32 {
     30
 }
-pub(crate) fn early_exit_threshold() -> f32 {
+pub(crate) fn trigger_threshold() -> f32 {
     0.85
 }
 pub(crate) fn confirm_window() -> f64 {

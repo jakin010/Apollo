@@ -121,9 +121,10 @@ impl Storage for HeldCreate {
         item: usize,
         label: &str,
         samples: &[apollo_domain::Sample],
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .append_samples(task_id, item, label, samples)
+            .append_samples(task_id, item, label, samples, fence)
             .await
     }
     async fn load_samples(
@@ -140,9 +141,10 @@ impl Storage for HeldCreate {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .set_steps_completed(task_id, item, label, steps)
+            .set_steps_completed(task_id, item, label, steps, fence)
             .await
     }
     async fn steps_completed(
@@ -280,6 +282,16 @@ impl Storage for HeldCreate {
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await
+    }
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -295,6 +307,13 @@ impl Storage for HeldCreate {
         limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
+    }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
     }
     async fn items_pending_webhook(
         &self,
@@ -333,6 +352,34 @@ impl Storage for HeldCreate {
             .set_item_content_hash(task_id, item, content_hash, fence)
             .await
     }
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_stopped_by(task_id, item, model, fence)
+            .await
+    }
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_pipeline_revision(task_id, item, revision, fence)
+            .await
+    }
+    async fn delete_task(
+        &self,
+        id: &str,
+    ) -> Result<Option<apollo_storage::DeletedTask>, StorageError> {
+        self.inner.delete_task(id).await
+    }
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
     }
@@ -349,13 +396,15 @@ impl Storage for HeldCreate {
     }
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &apollo_domain::ModelOutput,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .cache_store(content_hash, model, revision, output)
+            .cache_store(task_id, content_hash, model, revision, output, fence)
             .await
     }
     async fn url_cache_lookup(
@@ -371,13 +420,15 @@ impl Storage for HeldCreate {
     }
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .url_cache_store(url_hash, model, revision, content_hash)
+            .url_cache_store(task_id, url_hash, model, revision, content_hash, fence)
             .await
     }
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
@@ -613,10 +664,12 @@ impl Storage for Stalled {
         item: usize,
         label: &str,
         samples: &[apollo_domain::Sample],
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.call(
             "append_samples",
-            self.inner.append_samples(task_id, item, label, samples),
+            self.inner
+                .append_samples(task_id, item, label, samples, fence),
         )
         .await
     }
@@ -638,10 +691,12 @@ impl Storage for Stalled {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.call(
             "set_steps_completed",
-            self.inner.set_steps_completed(task_id, item, label, steps),
+            self.inner
+                .set_steps_completed(task_id, item, label, steps, fence),
         )
         .await
     }
@@ -821,6 +876,19 @@ impl Storage for Stalled {
         )
         .await
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.call(
+            "blocklist_remove_reference",
+            self.inner
+                .blocklist_remove_reference(list, reference, actor),
+        )
+        .await
+    }
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -844,6 +912,14 @@ impl Storage for Stalled {
             self.inner.blocklist_page(list, after_hash, limit),
         )
         .await
+    }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.call("blocklist_get", self.inner.blocklist_get(list, hash))
+            .await
     }
     async fn items_pending_webhook(
         &self,
@@ -890,6 +966,39 @@ impl Storage for Stalled {
         )
         .await
     }
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.call(
+            "set_item_stopped_by",
+            self.inner.set_item_stopped_by(task_id, item, model, fence),
+        )
+        .await
+    }
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.call(
+            "set_item_pipeline_revision",
+            self.inner
+                .set_item_pipeline_revision(task_id, item, revision, fence),
+        )
+        .await
+    }
+    async fn delete_task(
+        &self,
+        id: &str,
+    ) -> Result<Option<apollo_storage::DeletedTask>, StorageError> {
+        self.call("delete_task", self.inner.delete_task(id)).await
+    }
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.call(
             "purge_finished_before",
@@ -913,15 +1022,17 @@ impl Storage for Stalled {
     }
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &apollo_domain::ModelOutput,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.call(
             "cache_store",
             self.inner
-                .cache_store(content_hash, model, revision, output),
+                .cache_store(task_id, content_hash, model, revision, output, fence),
         )
         .await
     }
@@ -941,15 +1052,17 @@ impl Storage for Stalled {
     }
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.call(
             "url_cache_store",
             self.inner
-                .url_cache_store(url_hash, model, revision, content_hash),
+                .url_cache_store(task_id, url_hash, model, revision, content_hash, fence),
         )
         .await
     }
@@ -963,10 +1076,14 @@ impl Storage for Stalled {
 }
 
 /// A store that fails the next `failures` writes of a finished task state, as
-/// when the database drops the connection then. Everything else goes to `inner`.
+/// when the database drops the connection then; the next `hash_failures`
+/// content-hash writes; and the next `delete_failures` deletes, once they have
+/// landed. Everything else goes to `inner`.
 pub struct FailFinish {
     pub inner: Arc<dyn Storage>,
     pub failures: Arc<AtomicU32>,
+    pub hash_failures: Arc<AtomicU32>,
+    pub delete_failures: Arc<AtomicU32>,
 }
 
 impl FailFinish {
@@ -974,8 +1091,16 @@ impl FailFinish {
         Self {
             inner,
             failures: Arc::new(AtomicU32::new(failures)),
+            hash_failures: Arc::default(),
+            delete_failures: Arc::default(),
         }
     }
+}
+
+/// Whether to fail this time: one fewer left to fail.
+fn fails(left: &AtomicU32) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 #[async_trait::async_trait]
@@ -1004,11 +1129,7 @@ impl Storage for FailFinish {
             state,
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled
         );
-        let fail = finish
-            && self
-                .failures
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
+        let fail = finish && fails(&self.failures);
         if fail {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
@@ -1071,9 +1192,10 @@ impl Storage for FailFinish {
         item: usize,
         label: &str,
         samples: &[apollo_domain::Sample],
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .append_samples(task_id, item, label, samples)
+            .append_samples(task_id, item, label, samples, fence)
             .await
     }
     async fn load_samples(
@@ -1090,9 +1212,10 @@ impl Storage for FailFinish {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .set_steps_completed(task_id, item, label, steps)
+            .set_steps_completed(task_id, item, label, steps, fence)
             .await
     }
     async fn steps_completed(
@@ -1230,6 +1353,16 @@ impl Storage for FailFinish {
     ) -> Result<apollo_storage::ListVersion, StorageError> {
         self.inner.blocklist_apply(list, adds, removes, actor).await
     }
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(apollo_storage::ListVersion, Vec<String>), StorageError> {
+        self.inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await
+    }
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -1245,6 +1378,13 @@ impl Storage for FailFinish {
         limit: usize,
     ) -> Result<Vec<apollo_domain::BlockedHash>, StorageError> {
         self.inner.blocklist_page(list, after_hash, limit).await
+    }
+    async fn blocklist_get(
+        &self,
+        list: &str,
+        hash: &str,
+    ) -> Result<Option<apollo_domain::BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
     }
     async fn items_pending_webhook(
         &self,
@@ -1279,9 +1419,44 @@ impl Storage for FailFinish {
         content_hash: &str,
         fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
+        if fails(&self.hash_failures) {
+            return Err(StorageError::Surreal("write conflict".into()));
+        }
         self.inner
             .set_item_content_hash(task_id, item, content_hash, fence)
             .await
+    }
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_stopped_by(task_id, item, model, fence)
+            .await
+    }
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .set_item_pipeline_revision(task_id, item, revision, fence)
+            .await
+    }
+    async fn delete_task(
+        &self,
+        id: &str,
+    ) -> Result<Option<apollo_storage::DeletedTask>, StorageError> {
+        let deleted = self.inner.delete_task(id).await;
+        if fails(&self.delete_failures) {
+            return Err(StorageError::Contended("write conflict".into()));
+        }
+        deleted
     }
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
         self.inner.purge_finished_before(cutoff_unix_secs).await
@@ -1299,13 +1474,15 @@ impl Storage for FailFinish {
     }
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &apollo_domain::ModelOutput,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .cache_store(content_hash, model, revision, output)
+            .cache_store(task_id, content_hash, model, revision, output, fence)
             .await
     }
     async fn url_cache_lookup(
@@ -1321,13 +1498,15 @@ impl Storage for FailFinish {
     }
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<(), StorageError> {
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
         self.inner
-            .url_cache_store(url_hash, model, revision, content_hash)
+            .url_cache_store(task_id, url_hash, model, revision, content_hash, fence)
             .await
     }
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {

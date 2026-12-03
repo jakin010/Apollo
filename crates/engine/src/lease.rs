@@ -205,6 +205,24 @@ impl Engine {
         self.inner.cancelled.notify_waiters();
     }
 
+    /// Stop this process's run of `task_id`, if there is one, as a run whose
+    /// claim is gone (its task was deleted): its items stop at their next
+    /// checkpoint, and it writes nothing more.
+    pub(crate) fn stop_run(&self, task_id: &str) {
+        let run = self
+            .inner
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_id)
+            .cloned();
+        if let Some(run) = run
+            && !run.lost()
+        {
+            self.lose(&run);
+        }
+    }
+
     fn runs(&self) -> Vec<Arc<RunCtl>> {
         self.inner
             .runs

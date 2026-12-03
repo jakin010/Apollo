@@ -42,8 +42,8 @@ use crate::error::StorageError;
 use crate::now;
 use crate::resume::PendingWebhook;
 use crate::{
-    ClaimMode, Claimable, Delivery, Fence, Held, Lease, ListVersion, Renewal, SharedKey, Storage,
-    TaskCursor, TaskPage, TaskQuery,
+    ClaimMode, Claimable, DeletedTask, Delivery, Fence, Held, Lease, ListVersion, Renewal,
+    SharedKey, Storage, TaskCursor, TaskPage, TaskQuery,
 };
 
 /// Who holds a claim, for operators: `<node>/<process>`.
@@ -89,11 +89,28 @@ const SCHEMA: &str = concat!(
     DEFINE INDEX IF NOT EXISTS item_webhook ON TABLE item FIELDS webhook_delivered, state;
     DEFINE INDEX IF NOT EXISTS mr_item ON TABLE model_result FIELDS task_id, item_idx;
     DEFINE INDEX IF NOT EXISTS frame_key ON TABLE frame FIELDS task_id, item_idx, label;
+    DEFINE INDEX IF NOT EXISTS cache_content ON TABLE cache FIELDS content_hash;
+    DEFINE INDEX IF NOT EXISTS url_cache_content ON TABLE url_cache FIELDS content_hash;
     DEFINE TABLE IF NOT EXISTS pdq_list SCHEMALESS;
     DEFINE TABLE IF NOT EXISTS pdq_entry SCHEMALESS;
     DEFINE INDEX IF NOT EXISTS pdq_entry_version ON TABLE pdq_entry FIELDS list, version, hash;
+    DEFINE INDEX IF NOT EXISTS pdq_entry_reference ON TABLE pdq_entry FIELDS list, reference;
+    DEFINE TABLE IF NOT EXISTS migration SCHEMALESS;
 "
 );
+
+/// Clear the reference of tombstones written before removals dropped it,
+/// once: `migration:tombstone_references` records that it ran, so later
+/// starts don't read every `pdq_entry` record again. The update is
+/// idempotent, so stopping between it and the record only means it runs
+/// again on the next start.
+const CLEAR_TOMBSTONE_REFERENCES: &str = "
+    IF !(SELECT VALUE done FROM ONLY migration:tombstone_references) {
+        UPDATE pdq_entry SET reference = NONE WHERE removed = true AND reference != NONE
+            RETURN NONE;
+        UPSERT migration:tombstone_references SET done = true RETURN NONE;
+    };
+";
 
 /// Run `op` until it isn't refused with a write conflict (instances doing the
 /// same at the same moment), a little later each time; at most 8 more tries.
@@ -110,6 +127,27 @@ where
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
             }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Run a transaction until it isn't refused with a write conflict, a little
+/// later each time; at most 8 more tries, then [`StorageError::Contended`].
+async fn retry_contended<T, F, Fut>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, surrealdb::Error>>,
+{
+    let mut tries = 0u64;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(e) if is_conflict(&e) && tries < 8 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+            }
+            Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
             Err(e) => return Err(e.into()),
         }
     }
@@ -190,7 +228,8 @@ const FAIL_ITEM: &str = concat!(
             FOR $label IN $models {
                 UPSERT type::record('model_result', [$tid, $idx, $label]) SET
                     task_id = $tid, item_idx = $idx, label = $label,
-                    state = $mstate, output_json = NONE, error = $error;
+                    state = $mstate, output_json = NONE, error = $error,
+                    triggered_labels = NONE, low_quality = NONE, config_revision = NONE;
             };
             UPDATE type::record('task', $tid) SET updated_at = $ts;
         };
@@ -207,7 +246,9 @@ const UPSERT_RESULT: &str = concat!(
     " {
         UPSERT type::record('model_result', [$tid, $idx, $label]) SET
             task_id = $tid, item_idx = $idx, label = $label,
-            state = $state, output_json = $output, error = $error;
+            state = $state, output_json = $output, error = $error,
+            triggered_labels = $triggered, low_quality = $low_quality,
+            config_revision = $config_revision;
         UPDATE type::record('task', $tid) SET updated_at = $ts;
         true
     } ELSE { false }"
@@ -230,9 +271,158 @@ const SET_CONTENT_HASH: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET content_hash = $ch RETURN VALUE idx);
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
         array::len($set) > 0
     } ELSE { false }"
 );
+
+/// Record (or clear, `$model = NONE`) the model whose pipeline gate fired on
+/// an item while the fence holds.
+const SET_STOPPED_BY: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        LET $set = (UPDATE type::record('item', [$tid, $idx]) SET stopped_by = $model RETURN VALUE idx);
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        array::len($set) > 0
+    } ELSE { false }"
+);
+
+/// Record the revision of the pipeline definition an item's run uses while
+/// the fence holds.
+const SET_PIPELINE_REVISION: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        LET $set = (UPDATE type::record('item', [$tid, $idx]) SET pipeline_revision = $rev RETURN VALUE idx);
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        array::len($set) > 0
+    } ELSE { false }"
+);
+
+/// Append a batch of samples (`$frames`) while the fence holds; returns
+/// whether it did. It writes the task row too (its `checkpoint_at`, which no
+/// read returns), so it conflicts with a delete of the task, as other fenced
+/// writes conflict with a takeover: the frames can't land after the delete.
+const APPEND_SAMPLES: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        FOR $f IN $frames {
+            UPSERT type::record('frame', [$tid, $idx, $label, $f.frame_index]) SET
+                task_id = $tid, item_idx = $idx, label = $label,
+                frame_index = $f.frame_index, timestamp = $f.timestamp,
+                class_json = $f.class_json;
+        };
+        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        true
+    } ELSE { false }"
+);
+
+/// Record the steps-completed marker while the fence holds (see
+/// [`APPEND_SAMPLES`] for the task row's write). On a fresh row `state` is
+/// unset, so it defaults to 'processing'; on an existing row the conditional
+/// preserves whatever state is already there.
+const SET_STEPS: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        UPSERT type::record('model_result', [$tid, $idx, $label]) SET
+            task_id = $tid, item_idx = $idx, label = $label,
+            steps_completed = $steps,
+            state = IF state THEN state ELSE 'processing' END;
+        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        true
+    } ELSE { false }"
+);
+
+/// Cache a model output while the fence holds; returns whether it did. Like
+/// [`APPEND_SAMPLES`], it writes the task row too, so it can't land after a
+/// delete of the task, which removed the content's entries.
+const CACHE_STORE: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        UPSERT type::record('cache', [$ch, $model, $rev]) SET
+            content_hash = $ch, model = $model, revision = $rev,
+            output_json = $output, created_at = $ts;
+        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        true
+    } ELSE { false }"
+);
+
+/// Record a URL's content hash while the fence holds (see [`CACHE_STORE`]).
+const URL_CACHE_STORE: &str = concat!(
+    "IF ",
+    held!(),
+    " {
+        UPSERT type::record('url_cache', [$uh, $model, $rev]) SET
+            url_hash = $uh, model = $model, revision = $rev,
+            content_hash = $ch, created_at = $ts;
+        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        true
+    } ELSE { false }"
+);
+
+/// The first step of a delete: make the task a tombstone, touching nothing
+/// but its row, so it is quick enough to land between a run's writes to that
+/// row (its checkpoints). Afterwards every fenced write is refused. Says
+/// whether the task was found, whether it was made a tombstone now, and what
+/// the second step needs of its items (those left, for a tombstone whose
+/// second step failed).
+const ENTOMB_TASK: &str = "{
+    LET $t = (SELECT VALUE state FROM ONLY type::record('task', $tid));
+    LET $items = (SELECT input_json, content_hash FROM item WHERE task_id = $tid);
+    IF $t != NONE AND $t != 'deleted' {
+        UPDATE type::record('task', $tid) SET
+            state = 'deleted', metadata_json = NONE, claim = NONE, claimed_by = NONE,
+            lease_until = NONE, pin = NONE, finished_at = NONE, updated_at = $ts;
+    };
+    {
+        found: $t != NONE,
+        now: $t != NONE AND $t != 'deleted',
+        inputs: $items.map(|$i| $i.input_json),
+        hashes: array::distinct(
+            $items.filter(|$i| $i.content_hash != NONE).map(|$i| $i.content_hash))
+    }
+}";
+
+/// The second step: remove a tombstone's data (SurrealDB does not cascade, so
+/// by hand), and the cache entries of its items' content (`$hashes`), in one
+/// transaction. No run writes the rows it removes any more, so it conflicts
+/// with little. Returns how many items and cache entries it removed.
+const REMOVE_TASK_DATA: &str = "
+    BEGIN TRANSACTION;
+    LET $gone = (SELECT VALUE state FROM ONLY type::record('task', $tid)) = 'deleted';
+    LET $items = IF $gone { (SELECT VALUE idx FROM item WHERE task_id = $tid) } ELSE { [] };
+    LET $cached = IF array::len($hashes) = 0 { [] } ELSE {
+        array::concat(
+            (SELECT VALUE id FROM cache WHERE content_hash IN $hashes),
+            (SELECT VALUE id FROM url_cache WHERE content_hash IN $hashes)
+        )
+    };
+    IF $gone {
+        DELETE frame WHERE task_id = $tid;
+        DELETE model_result WHERE task_id = $tid;
+        DELETE item WHERE task_id = $tid;
+    };
+    FOR $r IN $cached { DELETE $r; };
+    RETURN { items: array::len($items), cached: array::len($cached) };
+    COMMIT TRANSACTION;
+";
+
+/// A task with its items and their results, read in one statement, so it is
+/// the task as it was at one moment.
+const LOAD_TASK: &str = "RETURN {
+    task: (SELECT state, owner, metadata_json, request_id, created_at, updated_at, finished_at
+        FROM ONLY type::record('task', $tid)),
+    items: (SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash,
+            stopped_by, pipeline_revision
+        FROM item WHERE task_id = $tid ORDER BY idx),
+    results: (SELECT item_idx, label, state, output_json, error, triggered_labels, low_quality,
+            config_revision
+        FROM model_result WHERE task_id = $tid)
+}";
 
 /// Claimable states: unfinished, or cancelled with unfinished items (`$tid`'s,
 /// for a claim of one task).
@@ -297,13 +487,14 @@ const CREATE_TASK: &str = "
         CREATE type::record('item', [$tid, $it.idx]) SET
             task_id = $tid, idx = $it.idx, input_json = $it.input_json,
             models_json = $it.models_json, pipeline = $it.pipeline, state = $it.state, error = $it.error,
-            webhook_delivered = false, retries = 0;
+            content_hash = $it.content_hash, webhook_delivered = false, retries = 0;
     };
     FOR $mr IN $mrs {
         CREATE type::record('model_result', [$tid, $mr.item_idx, $mr.label]) SET
             task_id = $tid, item_idx = $mr.item_idx, label = $mr.label,
             state = $mr.state, output_json = $mr.output_json, error = $mr.error,
-            steps_completed = 0;
+            triggered_labels = $mr.triggered_labels, low_quality = $mr.low_quality,
+            config_revision = $mr.config_revision, steps_completed = 0;
     };
     COMMIT TRANSACTION;
 ";
@@ -341,7 +532,8 @@ const BLOCKLIST_APPLY: &str = "
     };
     FOR $h IN $drop {
         UPDATE type::record('pdq_entry', [$list, $h]) SET
-            removed = true, version = $v, updated_by = $actor, updated_at = time::now();
+            removed = true, reference = NONE, version = $v, updated_by = $actor,
+            updated_at = time::now();
     };
     RETURN { found: $head != NONE, version: $v ?? 0, epoch: $head.epoch ?? '', changed: $changed };
     COMMIT TRANSACTION;
@@ -360,6 +552,37 @@ macro_rules! pdq_entry_valid {
             AND (reference = NONE OR type::is_string(reference))"
     };
 }
+
+/// Remove every active entry of `$list` whose reference is `$reference`, as
+/// `$actor`, in one transaction, as [`BLOCKLIST_APPLY`] removes: under the
+/// list's next version, the header's `count` down by as many, nothing
+/// written when none matches. Entries are found by the `(list, reference)`
+/// index. The last statement (before the commit) says what it did, with the
+/// hashes removed.
+const BLOCKLIST_REMOVE_REFERENCE: &str = concat!(
+    "
+    BEGIN TRANSACTION;
+    LET $head = (SELECT version, epoch FROM ONLY type::record('pdq_list', $list));
+    LET $drop = IF $head = NONE { [] } ELSE {
+        (SELECT VALUE hash FROM pdq_entry
+         WHERE list = $list AND reference = $reference AND removed = false AND ",
+    pdq_entry_valid!(),
+    ")
+    };
+    LET $changed = array::len($drop);
+    LET $v = IF $changed = 0 { $head.version } ELSE {
+        (UPDATE type::record('pdq_list', $list) SET
+            version += 1, count -= $changed RETURN VALUE version)[0]
+    };
+    FOR $h IN $drop {
+        UPDATE type::record('pdq_entry', [$list, $h]) SET
+            removed = true, reference = NONE, version = $v, updated_by = $actor,
+            updated_at = time::now();
+    };
+    RETURN { found: $head != NONE, version: $v ?? 0, epoch: $head.epoch ?? '', hashes: $drop };
+    COMMIT TRANSACTION;
+"
+);
 
 // ------------------------------- row types -------------------------------
 // Deserialized from query results / serialized for binds. These implement
@@ -428,6 +651,36 @@ struct AppliedRow {
 }
 
 #[derive(SurrealValue)]
+struct RemovedRow {
+    found: bool,
+    version: i64,
+    epoch: String,
+    hashes: Vec<String>,
+}
+
+#[derive(SurrealValue)]
+struct EntombedRow {
+    found: bool,
+    now: bool,
+    inputs: Vec<String>,
+    hashes: Vec<String>,
+}
+
+#[derive(SurrealValue)]
+struct DataRemovedRow {
+    items: i64,
+    cached: i64,
+}
+
+/// What [`LOAD_TASK`] returns.
+#[derive(SurrealValue)]
+struct LoadedRow {
+    task: Option<TaskStateRow>,
+    items: Vec<ItemRow>,
+    results: Vec<ModelRow>,
+}
+
+#[derive(SurrealValue)]
 struct TaskStateRow {
     state: String,
     owner: Option<String>,
@@ -454,14 +707,23 @@ struct ItemRow {
     error: Option<String>,
     retries: i64,
     content_hash: Option<String>,
+    stopped_by: Option<String>,
+    pipeline_revision: Option<String>,
 }
 
+/// A stored result; rows from before triggers were stored have neither
+/// `triggered_labels` nor `low_quality` (read back as none fired), and rows
+/// from before config revisions were, no `config_revision`.
 #[derive(SurrealValue)]
 struct ModelRow {
+    item_idx: i64,
     label: String,
     state: String,
     output_json: Option<String>,
     error: Option<String>,
+    triggered_labels: Option<Vec<i64>>,
+    low_quality: Option<bool>,
+    config_revision: Option<String>,
 }
 
 #[derive(SurrealValue)]
@@ -500,6 +762,7 @@ struct ItemInsert {
     pipeline: Option<String>,
     state: String,
     error: Option<String>,
+    content_hash: Option<String>,
 }
 
 #[derive(SurrealValue)]
@@ -522,6 +785,14 @@ struct ModelInsert {
     state: String,
     output_json: Option<String>,
     error: Option<String>,
+    triggered_labels: Option<Vec<i64>>,
+    low_quality: Option<bool>,
+    config_revision: Option<String>,
+}
+
+/// A result's `triggered_labels` field: `NONE` (left out) when empty.
+fn triggered(labels: &[u32]) -> Option<Vec<i64>> {
+    (!labels.is_empty()).then(|| labels.iter().map(|&id| i64::from(id)).collect())
 }
 
 /// SurrealDB-backed [`Storage`].
@@ -560,17 +831,20 @@ impl SurrealStorage {
     /// Shared reconstruction used by `get_task` and `load_incomplete_tasks`.
     /// Every requested model starts `Queued`; stored `model_result` rows overlay
     /// that baseline, so a model that hasn't started still reads back as queued.
+    /// A tombstone reads as having no items, also while they are being removed
+    /// (see [`Storage::delete_task`]).
     async fn load_task(&self, id: &str) -> Result<Option<Task>> {
         let mut resp = self
             .db
-            .query(
-                "SELECT state, owner, metadata_json, request_id, created_at, updated_at, finished_at
-                 FROM type::record('task', $tid)",
-            )
+            .query(LOAD_TASK)
             .bind(("tid", id.to_string()))
             .await?;
-        let trows: Vec<TaskStateRow> = resp.take(0)?;
-        let Some(trow) = trows.into_iter().next() else {
+        let Some(LoadedRow {
+            task: Some(trow),
+            items: mut irows,
+            results: mrows,
+        }) = resp.take(0)?
+        else {
             return Ok(None);
         };
         let state = trow.state.parse::<TaskState>()?;
@@ -580,15 +854,13 @@ impl SurrealStorage {
             None => Default::default(),
         };
 
-        let mut resp = self
-            .db
-            .query(
-                "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash
-                 FROM item WHERE task_id = $tid ORDER BY idx",
-            )
-            .bind(("tid", id.to_string()))
-            .await?;
-        let irows: Vec<ItemRow> = resp.take(0)?;
+        if state == TaskState::Deleted {
+            irows.clear();
+        }
+        let mut by_item = std::collections::HashMap::<i64, Vec<ModelRow>>::new();
+        for mr in mrows {
+            by_item.entry(mr.item_idx).or_default().push(mr);
+        }
 
         let mut items = Vec::with_capacity(irows.len());
         for ir in irows {
@@ -600,17 +872,7 @@ impl SurrealStorage {
                 results.insert(label.clone(), ModelResult::queued());
             }
 
-            let mut resp = self
-                .db
-                .query(
-                    "SELECT label, state, output_json, error
-                     FROM model_result WHERE task_id = $tid AND item_idx = $idx",
-                )
-                .bind(("tid", id.to_string()))
-                .bind(("idx", ir.idx))
-                .await?;
-            let mrows: Vec<ModelRow> = resp.take(0)?;
-            for mr in mrows {
+            for mr in by_item.remove(&ir.idx).unwrap_or_default() {
                 let output = match mr.output_json {
                     Some(j) => Some(serde_json::from_str::<ModelOutput>(&j)?),
                     None => None,
@@ -621,6 +883,14 @@ impl SurrealStorage {
                         state: mr.state.parse::<ModelState>()?,
                         output,
                         error: crate::error_from_stored(mr.error),
+                        triggered_labels: mr
+                            .triggered_labels
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|id| id as u32)
+                            .collect(),
+                        low_quality: mr.low_quality.unwrap_or(false),
+                        config_revision: mr.config_revision,
                     },
                 );
             }
@@ -634,6 +904,8 @@ impl SurrealStorage {
                 error: crate::error_from_stored(ir.error),
                 retries: ir.retries as u32,
                 content_hash: ir.content_hash,
+                stopped_by: ir.stopped_by,
+                pipeline_revision: ir.pipeline_revision,
             });
         }
 
@@ -658,6 +930,13 @@ impl Storage for SurrealStorage {
         // the same moment, and SurrealDB refuses some of them with a write
         // conflict: try again, a little later.
         retry_conflicts(|| async { self.db.query(SCHEMA).await.and_then(|r| r.check()) }).await?;
+        retry_conflicts(|| async {
+            self.db
+                .query(CLEAR_TOMBSTONE_REFERENCES)
+                .await
+                .and_then(|r| r.check())
+        })
+        .await?;
         Ok(())
     }
 
@@ -678,6 +957,7 @@ impl Storage for SurrealStorage {
                 pipeline: item.pipeline.clone(),
                 state: item.state.as_str().to_string(),
                 error: crate::error_to_json(item.error.as_ref())?,
+                content_hash: item.content_hash.clone(),
             });
             for (label, mr) in &item.results {
                 mrs.push(ModelInsert {
@@ -689,6 +969,9 @@ impl Storage for SurrealStorage {
                         None => None,
                     },
                     error: crate::error_to_json(mr.error.as_ref())?,
+                    triggered_labels: triggered(&mr.triggered_labels),
+                    low_quality: mr.low_quality.then_some(true),
+                    config_revision: mr.config_revision.clone(),
                 });
             }
         }
@@ -871,11 +1154,59 @@ impl Storage for SurrealStorage {
             .bind(("state", result.state.as_str().to_string()))
             .bind(("output", output_json))
             .bind(("error", crate::error_to_json(result.error.as_ref())?))
+            .bind(("triggered", triggered(&result.triggered_labels)))
+            .bind(("low_quality", result.low_quality.then_some(true)))
+            .bind(("config_revision", result.config_revision.clone()))
             .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
+    }
+
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
+        let entombed = retry_contended(|| async {
+            let mut resp = self
+                .db
+                .query(ENTOMB_TASK)
+                .bind(("tid", id.to_string()))
+                .bind(("ts", now()))
+                .await?;
+            resp.take::<Option<EntombedRow>>(0)
+        })
+        .await?;
+        let Some(task) = entombed.filter(|r| r.found) else {
+            return Ok(None);
+        };
+        if !task.now && task.inputs.is_empty() {
+            return Ok(Some(DeletedTask::default()));
+        }
+        // The content hashes as the first step read them: a retention purge
+        // meanwhile may have removed the items that held them.
+        let removed = retry_contended(|| async {
+            let mut resp = self
+                .db
+                .query(REMOVE_TASK_DATA)
+                .bind(("tid", id.to_string()))
+                .bind(("hashes", task.hashes.clone()))
+                .await?;
+            if let Some(e) = transaction_error(resp.take_errors()) {
+                return Err(e);
+            }
+            let last = resp.num_statements().saturating_sub(2);
+            resp.take::<Option<DataRemovedRow>>(last)
+        })
+        .await?
+        .ok_or_else(|| StorageError::Corrupt("a delete returned nothing".into()))?;
+        Ok(Some(DeletedTask {
+            deleted_now: task.now || removed.items > 0,
+            uploads: task
+                .inputs
+                .iter()
+                .filter_map(|input| crate::upload_path(input))
+                .collect(),
+            cache_entries: removed.cached.max(0) as u64,
+        }))
     }
 
     async fn append_samples(
@@ -884,9 +1215,10 @@ impl Storage for SurrealStorage {
         item: usize,
         label: &str,
         samples: &[Sample],
-    ) -> Result<()> {
+        fence: Fence<'_>,
+    ) -> Result<bool> {
         if samples.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut rows = Vec::with_capacity(samples.len());
         for sample in samples {
@@ -897,24 +1229,18 @@ impl Storage for SurrealStorage {
             });
         }
         // One round trip and one transaction for the whole batch.
-        self.db
-            .query(
-                "BEGIN TRANSACTION;
-                 FOR $f IN $frames {
-                     UPSERT type::record('frame', [$tid, $idx, $label, $f.frame_index]) SET
-                         task_id = $tid, item_idx = $idx, label = $label,
-                         frame_index = $f.frame_index, timestamp = $f.timestamp,
-                         class_json = $f.class_json;
-                 };
-                 COMMIT TRANSACTION;",
-            )
+        let mut resp = self
+            .db
+            .query(APPEND_SAMPLES)
             .bind(("tid", task_id.to_string()))
             .bind(("idx", item as i64))
             .bind(("label", label.to_string()))
             .bind(("frames", rows))
-            .await?
-            .check()?;
-        Ok(())
+            .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
     }
 
     async fn load_samples(&self, task_id: &str, item: usize, label: &str) -> Result<Vec<Sample>> {
@@ -966,7 +1292,10 @@ impl Storage for SurrealStorage {
         if query.owner.is_some() {
             conditions.push("owner = $owner");
         }
-        if !query.states.is_empty() {
+        if query.states.is_empty() {
+            // Tombstones only when asked for by name.
+            conditions.push("state != 'deleted'");
+        } else {
             conditions.push("state IN $states");
         }
         if query.created_after.is_some() {
@@ -1014,7 +1343,9 @@ impl Storage for SurrealStorage {
         let mut page = TaskPage::default();
         let mut last = None;
         for row in rows.into_iter().take(limit) {
-            if let Some(task) = self.load_task(&row.key).await? {
+            if let Some(task) = self.load_task(&row.key).await?
+                && query.lists(task.state)
+            {
                 page.tasks.push(task);
             }
             last = Some(TaskCursor {
@@ -1034,24 +1365,21 @@ impl Storage for SurrealStorage {
         item: usize,
         label: &str,
         steps: u32,
-    ) -> Result<()> {
-        // Upsert so a scan that hasn't recorded a result row yet still works. On a
-        // fresh row `state` is unset, so default it to 'processing'; on an existing
-        // row the conditional preserves whatever state is already there.
-        self.db
-            .query(
-                "UPSERT type::record('model_result', [$tid, $idx, $label]) SET
-                    task_id = $tid, item_idx = $idx, label = $label,
-                    steps_completed = $steps,
-                    state = IF state THEN state ELSE 'processing' END",
-            )
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        // Upsert so a scan that hasn't recorded a result row yet still works.
+        let mut resp = self
+            .db
+            .query(SET_STEPS)
             .bind(("tid", task_id.to_string()))
             .bind(("idx", item as i64))
             .bind(("label", label.to_string()))
             .bind(("steps", steps as i64))
-            .await?
-            .check()?;
-        Ok(())
+            .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
     }
 
     async fn steps_completed(&self, task_id: &str, item: usize, label: &str) -> Result<u32> {
@@ -1514,6 +1842,47 @@ impl Storage for SurrealStorage {
             .bind(("idx", item as i64))
             .bind(("ch", content_hash.to_string()))
             .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
+    }
+
+    async fn set_item_stopped_by(
+        &self,
+        task_id: &str,
+        item: usize,
+        model: Option<&str>,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let mut resp = self
+            .db
+            .query(SET_STOPPED_BY)
+            .bind(("tid", task_id.to_string()))
+            .bind(("idx", item as i64))
+            .bind(("model", model.map(str::to_string)))
+            .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
+    }
+
+    async fn set_item_pipeline_revision(
+        &self,
+        task_id: &str,
+        item: usize,
+        revision: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let mut resp = self
+            .db
+            .query(SET_PIPELINE_REVISION)
+            .bind(("tid", task_id.to_string()))
+            .bind(("idx", item as i64))
+            .bind(("rev", revision.to_string()))
+            .bind(("fence", fence.token().map(str::to_string)))
+            .bind(("ts", now()))
             .await?;
         let written: Option<bool> = resp.take(0)?;
         Ok(written == Some(true))
@@ -1527,7 +1896,8 @@ impl Storage for SurrealStorage {
             .db
             .query(
                 "SELECT VALUE key FROM task
-                 WHERE state IN ['completed', 'failed', 'cancelled'] AND updated_at < $cutoff",
+                 WHERE state IN ['completed', 'failed', 'cancelled', 'deleted']
+                   AND updated_at < $cutoff",
             )
             .bind(("cutoff", cutoff_unix_secs))
             .await?;
@@ -1536,17 +1906,25 @@ impl Storage for SurrealStorage {
             return Ok(0);
         }
 
-        self.db
+        // The tasks are checked again: one deleted meanwhile is a fresh
+        // tombstone, which stays (with no children to lose).
+        let mut resp = self
+            .db
             .query(
                 "DELETE frame WHERE task_id IN $ids;
                  DELETE model_result WHERE task_id IN $ids;
                  DELETE item WHERE task_id IN $ids;
-                 DELETE task WHERE key IN $ids;",
+                 DELETE task WHERE key IN $ids
+                   AND state IN ['completed', 'failed', 'cancelled', 'deleted']
+                   AND updated_at < $cutoff
+                 RETURN VALUE $before.key;",
             )
-            .bind(("ids", ids.clone()))
+            .bind(("ids", ids))
+            .bind(("cutoff", cutoff_unix_secs))
             .await?
             .check()?;
-        Ok(ids.len() as u64)
+        let purged: Vec<String> = resp.take(3)?;
+        Ok(purged.len() as u64)
     }
 
     async fn cache_lookup(
@@ -1576,26 +1954,27 @@ impl Storage for SurrealStorage {
 
     async fn cache_store(
         &self,
+        task_id: &str,
         content_hash: &str,
         model: &str,
         revision: &str,
         output: &ModelOutput,
-    ) -> Result<()> {
+        fence: Fence<'_>,
+    ) -> Result<bool> {
         let json = serde_json::to_string(output)?;
-        self.db
-            .query(
-                "UPSERT type::record('cache', [$ch, $model, $rev]) SET
-                    content_hash = $ch, model = $model, revision = $rev,
-                    output_json = $output, created_at = $ts",
-            )
+        let mut resp = self
+            .db
+            .query(CACHE_STORE)
+            .bind(("tid", task_id.to_string()))
             .bind(("ch", content_hash.to_string()))
             .bind(("model", model.to_string()))
             .bind(("rev", revision.to_string()))
             .bind(("output", json))
+            .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
-            .await?
-            .check()?;
-        Ok(())
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
     }
 
     async fn url_cache_lookup(
@@ -1622,25 +2001,26 @@ impl Storage for SurrealStorage {
 
     async fn url_cache_store(
         &self,
+        task_id: &str,
         url_hash: &str,
         model: &str,
         revision: &str,
         content_hash: &str,
-    ) -> Result<()> {
-        self.db
-            .query(
-                "UPSERT type::record('url_cache', [$uh, $model, $rev]) SET
-                    url_hash = $uh, model = $model, revision = $rev,
-                    content_hash = $ch, created_at = $ts",
-            )
+        fence: Fence<'_>,
+    ) -> Result<bool> {
+        let mut resp = self
+            .db
+            .query(URL_CACHE_STORE)
+            .bind(("tid", task_id.to_string()))
             .bind(("uh", url_hash.to_string()))
             .bind(("model", model.to_string()))
             .bind(("rev", revision.to_string()))
             .bind(("ch", content_hash.to_string()))
+            .bind(("fence", fence.token().map(str::to_string)))
             .bind(("ts", now()))
-            .await?
-            .check()?;
-        Ok(())
+            .await?;
+        let written: Option<bool> = resp.take(0)?;
+        Ok(written == Some(true))
     }
 
     async fn purge_cache_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
@@ -1887,6 +2267,62 @@ impl Storage for SurrealStorage {
         }
     }
 
+    async fn blocklist_remove_reference(
+        &self,
+        list: &str,
+        reference: &str,
+        actor: &str,
+    ) -> Result<(ListVersion, Vec<String>)> {
+        if reference.is_empty() {
+            return Err(StorageError::Invalid("the reference is empty".into()));
+        }
+        // Retried on a write conflict, as `blocklist_apply` is.
+        let mut tries = 0u64;
+        let removed = loop {
+            let attempt = async {
+                let mut resp = self
+                    .db
+                    .query(BLOCKLIST_REMOVE_REFERENCE)
+                    .bind(("list", list.to_string()))
+                    .bind(("reference", reference.to_string()))
+                    .bind(("actor", actor.to_string()))
+                    .await?;
+                if let Some(e) = transaction_error(resp.take_errors()) {
+                    return Err(e);
+                }
+                let last = resp.num_statements().saturating_sub(2);
+                resp.take::<Option<RemovedRow>>(last)
+            };
+            match attempt.await {
+                Ok(row) => break row,
+                Err(e) if is_conflict(&e) && tries < 8 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+                }
+                Err(e) if is_conflict(&e) => return Err(StorageError::Contended(e.to_string())),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        match removed {
+            Some(r) if r.found => {
+                let mut hashes = r.hashes;
+                hashes.sort();
+                Ok((
+                    ListVersion {
+                        version: r.version as u64,
+                        epoch: r.epoch,
+                        changed: hashes.len() as u64,
+                    },
+                    hashes,
+                ))
+            }
+            Some(_) => Err(StorageError::NoSuchList(list.to_string())),
+            None => Err(StorageError::Corrupt(
+                "a blocklist removal returned nothing".into(),
+            )),
+        }
+    }
+
     async fn blocklist_changes(
         &self,
         list: &str,
@@ -1967,6 +2403,27 @@ impl Storage for SurrealStorage {
                 reference: r.reference,
             })
             .collect())
+    }
+
+    async fn blocklist_get(&self, list: &str, hash: &str) -> Result<Option<BlockedHash>> {
+        // The one record by its id; a row whose fields don't match its id
+        // (written by hand) reads as none, as in a page.
+        let mut resp = self
+            .db
+            .query(concat!(
+                "SELECT hash, category, reference FROM type::record('pdq_entry', [$list, $hash])
+                 WHERE removed = false AND ",
+                pdq_entry_valid!()
+            ))
+            .bind(("list", list.to_string()))
+            .bind(("hash", hash.to_ascii_lowercase()))
+            .await?;
+        let rows: Vec<EntryRow> = resp.take(0)?;
+        Ok(rows.into_iter().next().map(|r| BlockedHash {
+            hash: r.hash,
+            category: r.category as u32,
+            reference: r.reference,
+        }))
     }
 }
 
