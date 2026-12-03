@@ -168,8 +168,11 @@ fn jitter_ms() -> u64 {
 ///
 /// A fenced write is one statement (an `IF` block), which SurrealDB runs as one
 /// transaction and re-runs itself on a write conflict. It also writes the task
-/// row (its `updated_at`), so it conflicts with a takeover's claim of that row:
-/// a stale runner's write and the new claim can't both commit.
+/// row, so it conflicts with a takeover's claim of that row, or a delete: a
+/// stale runner's write and the new claim can't both commit. What it writes
+/// there is a new random `touch` (no read returns it): SurrealDB leaves out an
+/// update that changes nothing, such as the same `updated_at` again within a
+/// second, and then nothing conflicts.
 macro_rules! held {
     () => {
         "$fence = NONE OR (SELECT VALUE claim FROM ONLY type::record('task', $tid)) = $fence"
@@ -184,7 +187,7 @@ const SET_ITEM_STATE: &str = concat!(
     " {
         LET $won = (UPDATE type::record('item', [$tid, $idx]) SET state = $state, error = $error
             WHERE state IN ['queued', 'processing', 'retrying'] RETURN VALUE state);
-        IF array::len($won) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        IF array::len($won) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid(); };
         array::len($won) > 0
     } ELSE { false }"
 );
@@ -209,7 +212,7 @@ const FINISH_ITEM_STATE: &str = concat!(
     delivery_fields!(),
     "
             WHERE state IN ['queued', 'processing', 'retrying'] RETURN VALUE state);
-        IF array::len($won) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        IF array::len($won) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid(); };
         array::len($won) > 0
     } ELSE { false }"
 );
@@ -231,7 +234,7 @@ const FAIL_ITEM: &str = concat!(
                     state = $mstate, output_json = NONE, error = $error,
                     triggered_labels = NONE, low_quality = NONE, config_revision = NONE;
             };
-            UPDATE type::record('task', $tid) SET updated_at = $ts;
+            UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid();
         };
         array::len($won) > 0
     } ELSE { false }"
@@ -249,7 +252,7 @@ const UPSERT_RESULT: &str = concat!(
             state = $state, output_json = $output, error = $error,
             triggered_labels = $triggered, low_quality = $low_quality,
             config_revision = $config_revision;
-        UPDATE type::record('task', $tid) SET updated_at = $ts;
+        UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid();
         true
     } ELSE { false }"
 );
@@ -260,7 +263,7 @@ const SET_RETRIES: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET retries = $retries RETURN VALUE retries);
-        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid(); };
         array::len($set) > 0
     } ELSE { false }"
 );
@@ -271,7 +274,7 @@ const SET_CONTENT_HASH: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET content_hash = $ch RETURN VALUE idx);
-        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid(); };
         array::len($set) > 0
     } ELSE { false }"
 );
@@ -283,7 +286,7 @@ const SET_STOPPED_BY: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET stopped_by = $model RETURN VALUE idx);
-        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid(); };
         array::len($set) > 0
     } ELSE { false }"
 );
@@ -295,15 +298,14 @@ const SET_PIPELINE_REVISION: &str = concat!(
     held!(),
     " {
         LET $set = (UPDATE type::record('item', [$tid, $idx]) SET pipeline_revision = $rev RETURN VALUE idx);
-        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts; };
+        IF array::len($set) > 0 { UPDATE type::record('task', $tid) SET updated_at = $ts, touch = rand::uuid(); };
         array::len($set) > 0
     } ELSE { false }"
 );
 
 /// Append a batch of samples (`$frames`) while the fence holds; returns
-/// whether it did. It writes the task row too (its `checkpoint_at`, which no
-/// read returns), so it conflicts with a delete of the task, as other fenced
-/// writes conflict with a takeover: the frames can't land after the delete.
+/// whether it did. Not a change to the task, so it only writes the task row's
+/// `touch` (see `held!`): the frames can't land after a delete of the task.
 const APPEND_SAMPLES: &str = concat!(
     "IF ",
     held!(),
@@ -314,7 +316,7 @@ const APPEND_SAMPLES: &str = concat!(
                 frame_index = $f.frame_index, timestamp = $f.timestamp,
                 class_json = $f.class_json;
         };
-        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        UPDATE type::record('task', $tid) SET touch = rand::uuid();
         true
     } ELSE { false }"
 );
@@ -331,7 +333,7 @@ const SET_STEPS: &str = concat!(
             task_id = $tid, item_idx = $idx, label = $label,
             steps_completed = $steps,
             state = IF state THEN state ELSE 'processing' END;
-        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        UPDATE type::record('task', $tid) SET touch = rand::uuid();
         true
     } ELSE { false }"
 );
@@ -346,7 +348,7 @@ const CACHE_STORE: &str = concat!(
         UPSERT type::record('cache', [$ch, $model, $rev]) SET
             content_hash = $ch, model = $model, revision = $rev,
             output_json = $output, created_at = $ts;
-        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        UPDATE type::record('task', $tid) SET touch = rand::uuid();
         true
     } ELSE { false }"
 );
@@ -359,7 +361,7 @@ const URL_CACHE_STORE: &str = concat!(
         UPSERT type::record('url_cache', [$uh, $model, $rev]) SET
             url_hash = $uh, model = $model, revision = $rev,
             content_hash = $ch, created_at = $ts;
-        UPDATE type::record('task', $tid) SET checkpoint_at = $ts;
+        UPDATE type::record('task', $tid) SET touch = rand::uuid();
         true
     } ELSE { false }"
 );
@@ -771,7 +773,7 @@ struct StateCountRow {
     n: i64,
 }
 
-#[derive(SurrealValue)]
+#[derive(Clone, SurrealValue)]
 struct SampleInsert {
     frame_index: i64,
     timestamp: f64,
@@ -1145,22 +1147,28 @@ impl Storage for SurrealStorage {
             Some(o) => Some(serde_json::to_string(o)?),
             None => None,
         };
-        let mut resp = self
-            .db
-            .query(UPSERT_RESULT)
-            .bind(("tid", task_id.to_string()))
-            .bind(("idx", item as i64))
-            .bind(("label", label.to_string()))
-            .bind(("state", result.state.as_str().to_string()))
-            .bind(("output", output_json))
-            .bind(("error", crate::error_to_json(result.error.as_ref())?))
-            .bind(("triggered", triggered(&result.triggered_labels)))
-            .bind(("low_quality", result.low_quality.then_some(true)))
-            .bind(("config_revision", result.config_revision.clone()))
-            .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
-            .await?;
-        let written: Option<bool> = resp.take(0)?;
+        let error = crate::error_to_json(result.error.as_ref())?;
+        // A task's models write its row at the same time; SurrealDB's own
+        // re-runs can run out.
+        let written = retry_contended(|| async {
+            let mut resp = self
+                .db
+                .query(UPSERT_RESULT)
+                .bind(("tid", task_id.to_string()))
+                .bind(("idx", item as i64))
+                .bind(("label", label.to_string()))
+                .bind(("state", result.state.as_str().to_string()))
+                .bind(("output", output_json.clone()))
+                .bind(("error", error.clone()))
+                .bind(("triggered", triggered(&result.triggered_labels)))
+                .bind(("low_quality", result.low_quality.then_some(true)))
+                .bind(("config_revision", result.config_revision.clone()))
+                .bind(("fence", fence.token().map(str::to_string)))
+                .bind(("ts", now()))
+                .await?;
+            resp.take::<Option<bool>>(0)
+        })
+        .await?;
         Ok(written == Some(true))
     }
 
@@ -1229,17 +1237,22 @@ impl Storage for SurrealStorage {
             });
         }
         // One round trip and one transaction for the whole batch.
-        let mut resp = self
-            .db
-            .query(APPEND_SAMPLES)
-            .bind(("tid", task_id.to_string()))
-            .bind(("idx", item as i64))
-            .bind(("label", label.to_string()))
-            .bind(("frames", rows))
-            .bind(("fence", fence.token().map(str::to_string)))
-            .bind(("ts", now()))
-            .await?;
-        let written: Option<bool> = resp.take(0)?;
+        // A task's models write its row at the same time; SurrealDB's own
+        // re-runs can run out.
+        let written = retry_contended(|| async {
+            let mut resp = self
+                .db
+                .query(APPEND_SAMPLES)
+                .bind(("tid", task_id.to_string()))
+                .bind(("idx", item as i64))
+                .bind(("label", label.to_string()))
+                .bind(("frames", rows.clone()))
+                .bind(("fence", fence.token().map(str::to_string)))
+                .bind(("ts", now()))
+                .await?;
+            resp.take::<Option<bool>>(0)
+        })
+        .await?;
         Ok(written == Some(true))
     }
 
