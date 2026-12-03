@@ -42,7 +42,7 @@ mod serve;
 mod testing;
 mod webhook;
 
-pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, Revocation, RevocationSource};
+pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource};
 pub use blocklist::{BlocklistService, blocklist_service};
 pub use health::Health;
 pub use inference::{InferenceService, inference_service};

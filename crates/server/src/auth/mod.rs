@@ -29,7 +29,6 @@ mod settings;
 mod tests;
 mod verifier;
 
-pub use apollo_domain::Revocation;
 pub use caller::Caller;
 pub use interceptor::{AuthError, AuthInterceptor};
 pub use revocations::RevocationSource;

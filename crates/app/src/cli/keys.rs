@@ -38,7 +38,7 @@ use pasetors::token::UntrustedToken;
 use pasetors::version4::V4;
 
 use apollo_config::{AuthConfig, Config};
-use apollo_server::Revocation;
+use apollo_domain::Revocation;
 use apollo_storage::{SharedKey, Storage};
 
 #[derive(Args)]
