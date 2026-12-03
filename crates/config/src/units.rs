@@ -23,7 +23,7 @@ const UNITS: [(&str, u64); 13] = [
 /// `0.0gb`) means "no limit" and gives `Ok(None)`.
 ///
 /// The error says why the text is not a size; the caller names the key.
-pub fn parse_size(s: &str) -> Result<Option<u64>, String> {
+pub(crate) fn parse_size(s: &str) -> Result<Option<u64>, String> {
     let text = s.trim().to_ascii_lowercase();
     let (number, multiplier) = UNITS
         .iter()

@@ -14,7 +14,7 @@ pub trait ImageClassifier: Send + Sync {
     /// skip resizing (video frames are extracted at this size).
     fn input_size(&self) -> u32;
     /// Whether `classify` only uses an image after resizing it to
-    /// `input_size` with [`resize_to_input`](crate::resize_to_input), so a caller may resize ahead of
+    /// `input_size` with [`DecodedImageExt::resized_to_input`](crate::DecodedImageExt::resized_to_input), so a caller may resize ahead of
     /// time, off the model's thread, and get the same result. `false` for a
     /// model that reads the full image (`pdq`).
     fn resizes_to_input(&self) -> bool {

@@ -1,35 +1,34 @@
 //! `apollo-config` — TOML configuration: types, defaults, load, validate, edit.
 //!
 //! - [`Config`]   — serde structs mirroring the TOML, one file per section
-//! - [`defaults`] — default values for optional fields
 //! - [`Config::load`] — discovery + parsing (resolution order); [`Overrides`] for one run
 //! - [`Config::validate`] — invariants (reference integrity, sampling params, ...)
 //! - [`ConfigDocument`] — format-preserving `get` / `set` / `remove` + default creation
-//! - [`allow`]    — [`Allowlist`], the peers a monitoring listener admits
-//! - [`error`]    — [`ConfigError`]
+//! - [`Allowlist`] — the peers a monitoring listener admits
+//! - [`ConfigError`] — what can go wrong
 
-pub mod allow;
+mod allowlist;
 mod app_config;
 mod auth_config;
 mod blocklist_config;
 mod cache_config;
 mod config;
 mod database;
-pub mod defaults;
+mod defaults;
 mod document;
-pub mod error;
+mod error;
 mod health_config;
 mod limits_config;
 mod metrics_config;
 mod model;
 mod pipeline;
 mod strategy;
-pub mod taxonomy;
+mod taxonomy;
 mod tls_config;
-pub mod units;
+mod units;
 mod webhook_config;
 
-pub use allow::Allowlist;
+pub use allowlist::Allowlist;
 pub use app_config::{AppConfig, DevicePreference};
 pub use auth_config::AuthConfig;
 pub use blocklist_config::BlocklistConfig;

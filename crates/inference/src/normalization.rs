@@ -5,6 +5,7 @@ use candle_core::{DType, Device, Tensor};
 use apollo_domain::DecodedImage;
 
 use crate::error::InferenceError;
+use crate::ext::DecodedImageExt;
 use crate::hub::Hub;
 
 /// How a model wants its pixels: square resize target plus per-channel mean/std.
@@ -55,7 +56,7 @@ impl Normalization {
 
         let mut tensors = Vec::with_capacity(images.len());
         for img in images {
-            let resized = resize_rgb(img, self.size as u32)?;
+            let resized = img.resized_to_input(self.size as u32)?.data;
             let t = Tensor::from_vec(resized, (self.size, self.size, 3), device)?
                 .to_dtype(DType::F32)?
                 .permute((2, 0, 1))? // HWC -> CHW
@@ -65,41 +66,6 @@ impl Normalization {
         }
         Ok(Tensor::stack(&tensors, 0)?)
     }
-}
-
-/// `img` at `size`×`size`, resized as `Normalization::preprocess` resizes it,
-/// so a model classifying the result scores it exactly as it would score
-/// `img`. Lets the engine resize on its blocking pool instead of on the model's thread.
-pub fn resize_to_input(img: &DecodedImage, size: u32) -> Result<DecodedImage, InferenceError> {
-    Ok(DecodedImage {
-        width: size,
-        height: size,
-        data: resize_rgb(img, size)?,
-    })
-}
-
-/// The pixels at `size`×`size`: copied as-is when the image already has that
-/// size (e.g. video frames extracted at the model size), else resized from a
-/// borrowed view of the buffer (no copy of the full-resolution image).
-fn resize_rgb(img: &DecodedImage, size: u32) -> Result<Vec<u8>, InferenceError> {
-    if img.width == size && img.height == size {
-        if img.data.len() != img.pixel_count() * 3 {
-            return Err(InferenceError::Preprocess(
-                "image buffer length does not match dimensions".into(),
-            ));
-        }
-        return Ok(img.data.clone());
-    }
-    let view = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(
-        img.width,
-        img.height,
-        img.data.as_slice(),
-    )
-    .ok_or_else(|| {
-        InferenceError::Preprocess("image buffer length does not match dimensions".into())
-    })?;
-    let resized = image::imageops::resize(&view, size, size, image::imageops::FilterType::Triangle);
-    Ok(resized.into_raw())
 }
 
 fn read_triple(v: &serde_json::Value, key: &str) -> Option<[f32; 3]> {
@@ -214,7 +180,7 @@ mod tests {
             data,
         };
         let norm = Normalization::centered(16);
-        let resized = resize_to_input(&img, 16).unwrap();
+        let resized = img.resized_to_input(16).unwrap();
         assert_eq!((resized.width, resized.height), (16, 16));
         let direct = norm.preprocess(&[&img], &Device::Cpu).unwrap();
         let ahead = norm.preprocess(&[&resized], &Device::Cpu).unwrap();

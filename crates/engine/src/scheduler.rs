@@ -15,7 +15,7 @@ use apollo_domain::{
     ModelOutput, ModelResult, ModelState, OutputKind, Sample, SystemTimeExt, TaskError, TextOutput,
     Url,
 };
-use apollo_inference::{ModelConfigExt, PipelineConfigExt};
+use apollo_inference::{DecodedImageExt as _, ModelConfigExt, PipelineConfigExt};
 use apollo_media::{
     Confirm, DecodedImageExt, FrameRef, FrameRequest, LocalMedia, MediaError, VideoInfo, VideoShare,
 };
@@ -83,12 +83,10 @@ impl StillImage {
         let resized = cell
             .get_or_try_init(|| async {
                 let full = Arc::clone(&self.full);
-                let img = tokio::task::spawn_blocking(move || {
-                    apollo_inference::resize_to_input(&full, size)
-                })
-                .await
-                .map_err(|e| EngineError::Join(e.to_string()))?
-                .map_err(|e| EngineError::Inference(e.to_string()))?;
+                let img = tokio::task::spawn_blocking(move || full.resized_to_input(size))
+                    .await
+                    .map_err(|e| EngineError::Join(e.to_string()))?
+                    .map_err(|e| EngineError::Inference(e.to_string()))?;
                 Ok::<_, EngineError>(Arc::new(img))
             })
             .await?;
@@ -2530,7 +2528,7 @@ mod tests {
         let (a, b) = (a.unwrap(), b.unwrap());
         assert!(Arc::ptr_eq(&a, &b), "concurrent models share one resize");
         assert_eq!((a.width, a.height), (16, 16));
-        let expected = apollo_inference::resize_to_input(&still.full, 16).unwrap();
+        let expected = still.full.resized_to_input(16).unwrap();
         assert_eq!(a.data, expected.data);
 
         let again = still.input_for(shape(16, true)).await.unwrap();

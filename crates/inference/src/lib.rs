@@ -30,7 +30,7 @@ pub use arch::pdq::{
 };
 pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
-pub use ext::{ModelConfigExt, PipelineConfigExt};
+pub use ext::{DecodedImageExt, ModelConfigExt, PipelineConfigExt};
 pub use fingerprint::OUTPUT_VERSION;
 pub use model::{ImageClassifier, ImageToText, LoadedModel, ModelFiles, TextClassifier};
-pub use normalization::{Normalization, resize_to_input};
+pub use normalization::Normalization;

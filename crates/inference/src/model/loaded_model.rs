@@ -11,7 +11,7 @@ use crate::arch::paddleocr_vl::PaddleOcrVl;
 use crate::arch::pdq::PdqClassifier;
 use crate::arch::siglip::SiglipClassifier;
 use crate::arch::text::TextModel;
-use crate::arch::vit;
+use crate::arch::vit::VitClassifier;
 use crate::hub::Hub;
 
 /// A loaded model, by what it takes and gives.
@@ -33,7 +33,7 @@ impl LoadedModel {
         match cfg.architecture {
             Architecture::Vit => {
                 let hub = Hub::open(cfg, cache_dir)?;
-                image(Box::new(vit::load(&hub, device)?))
+                image(Box::new(VitClassifier::load(&hub, device)?))
             }
             Architecture::Siglip => {
                 let hub = Hub::open(cfg, cache_dir)?;

@@ -44,7 +44,7 @@ pub(crate) struct InputShape {
     /// at it); 0 for a text model.
     pub(crate) size: u32,
     /// Still images may be resized to `size` before they are sent, with
-    /// `apollo_inference::resize_to_input`, so the worker thread doesn't spend
+    /// `apollo_inference::DecodedImageExt::resized_to_input`, so the worker thread doesn't spend
     /// its time resizing while the GPU waits. False when the model needs the
     /// full image (`pdq`).
     pub(crate) resize_ahead: bool,

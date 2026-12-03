@@ -19,27 +19,29 @@ pub(crate) struct VitClassifier {
     device: Device,
 }
 
-/// Load a ViT classifier from a Hub repo. Expects `config.json` (HF `ViTConfig`
-/// plus `id2label`) and a single `model.safetensors`.
-pub(crate) fn load(hub: &Hub, device: &Device) -> Result<VitClassifier, InferenceError> {
-    let config_bytes = std::fs::read(hub.file("config.json")?)?;
-    let config: vit::Config = serde_json::from_slice(&config_bytes)
-        .map_err(|e| InferenceError::Config(format!("vit config: {e}")))?;
-    let labels = labels_from_config(&config_bytes)?;
+impl VitClassifier {
+    /// Load a ViT classifier from a Hub repo. Expects `config.json` (HF `ViTConfig`
+    /// plus `id2label`) and a single `model.safetensors`.
+    pub(crate) fn load(hub: &Hub, device: &Device) -> Result<Self, InferenceError> {
+        let config_bytes = std::fs::read(hub.file("config.json")?)?;
+        let config: vit::Config = serde_json::from_slice(&config_bytes)
+            .map_err(|e| InferenceError::Config(format!("vit config: {e}")))?;
+        let labels = labels_from_config(&config_bytes)?;
 
-    let weights = hub.weights()?;
-    // SAFETY: mmap of a trusted, locally-cached safetensors file.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device)? };
-    let model = vit::Model::new(&config, labels.len(), vb)?;
-    let labels = Label::indexed(&labels);
+        let weights = hub.weights()?;
+        // SAFETY: mmap of a trusted, locally-cached safetensors file.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device)? };
+        let model = vit::Model::new(&config, labels.len(), vb)?;
+        let labels = Label::indexed(&labels);
 
-    let norm = Normalization::from_hub(hub, config.image_size)?;
-    Ok(VitClassifier {
-        model,
-        labels,
-        norm,
-        device: device.clone(),
-    })
+        let norm = Normalization::from_hub(hub, config.image_size)?;
+        Ok(Self {
+            model,
+            labels,
+            norm,
+            device: device.clone(),
+        })
+    }
 }
 
 impl ImageClassifier for VitClassifier {
