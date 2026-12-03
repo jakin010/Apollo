@@ -310,6 +310,14 @@ fn a_negative_cache_ttl_is_rejected_at_load() {
 }
 
 #[test]
+fn the_upload_idle_timeout_has_a_default_and_takes_0() {
+    let timeout = |toml: &str| toml.parse::<Config>().unwrap().limits.upload_idle_timeout;
+    assert_eq!(timeout(""), 60);
+    assert_eq!(timeout("[limits]\nupload_idle_timeout = 0\n"), 0);
+    assert_eq!(timeout("[limits]\nupload_idle_timeout = 5\n"), 5);
+}
+
+#[test]
 fn the_download_timeouts_have_defaults_and_take_0() {
     let timeouts = |toml: &str| {
         let limits = toml.parse::<Config>().unwrap().limits;

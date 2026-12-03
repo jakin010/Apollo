@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::defaults;
 use crate::values::size_or_default;
 
-/// Safety limits applied when fetching remote inputs (SSRF and resource guards).
+/// Safety limits on inputs, fetched or uploaded (SSRF and resource guards).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LimitsConfig {
@@ -17,6 +17,9 @@ pub struct LimitsConfig {
     pub read_timeout: u32,
     /// Seconds one download may take altogether (`0` = no limit).
     pub download_timeout: u32,
+    /// Seconds a `ClassifyStream` upload may go without content before it is
+    /// ended (`0` = no limit). An empty message doesn't count as content.
+    pub upload_idle_timeout: u32,
     /// Reject videos longer than this many seconds (`0` = unlimited).
     pub max_video_seconds: u32,
     /// Reject hosts resolving to private / loopback / link-local addresses.
@@ -43,6 +46,7 @@ impl Default for LimitsConfig {
             connect_timeout: defaults::connect_timeout(),
             read_timeout: defaults::read_timeout(),
             download_timeout: defaults::download_timeout(),
+            upload_idle_timeout: defaults::upload_idle_timeout(),
             max_video_seconds: defaults::max_video_seconds(),
             block_private_ips: defaults::block_private_ips(),
             allowed_schemes: defaults::allowed_schemes(),

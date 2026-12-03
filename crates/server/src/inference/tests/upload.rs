@@ -44,6 +44,81 @@ async fn create_upload_dropped_at_any_point_leaves_no_file() {
     staged(&f.engine, 0).await;
 }
 
+const STALLS: &str = "[limits]\nupload_idle_timeout = 1\n";
+
+#[tokio::test]
+async fn an_upload_that_stalls_is_ended_and_removed() {
+    use futures::StreamExt;
+    let f = fixture_with(STALLS).await;
+    let svc = InferenceService::new(f.engine.clone());
+    // Empty messages are no content: they don't keep the upload open.
+    let empties = futures::stream::unfold((), |()| async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        Some((Ok(ClassifyChunk { payload: None }), ()))
+    });
+    let empty_data = futures::stream::unfold((), |()| async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        Some((data_chunk(b""), ()))
+    });
+    let rests = [
+        ("silence", futures::stream::pending().boxed()),
+        ("empty messages", empties.boxed()),
+        ("empty data", empty_data.boxed()),
+    ];
+    for (what, rest) in rests {
+        let chunks = futures::stream::iter([data_chunk(b"abc")]).chain(rest);
+        let stalled = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            svc.stage_stream(chunks, None, None),
+        )
+        .await
+        .expect(what)
+        .map(|(_, total, _)| total)
+        .unwrap_err();
+        assert_eq!(stalled.code(), tonic::Code::DeadlineExceeded, "{what}");
+        assert!(stalled.message().contains("upload_idle_timeout"), "{what}");
+        assert_eq!(uploads(&f.engine), 0, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_upload_that_keeps_sending_is_kept() {
+    use futures::StreamExt;
+    let f = fixture_with(STALLS).await;
+    let svc = InferenceService::new(f.engine.clone());
+    // Longer altogether than the limit, each wait well under it.
+    let chunks = futures::stream::iter(0..8).then(|_| async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        data_chunk(b"a")
+    });
+    let (staged, total, _) = svc.stage_stream(chunks, None, None).await.unwrap();
+    assert_eq!(total, 8);
+    staged.discard().await;
+}
+
+#[tokio::test]
+async fn a_stream_that_never_sends_its_first_message_is_ended() {
+    let f = fixture_with(STALLS).await;
+    let (mut client, _stop) = served(&f.engine).await;
+    let silent = client.classify_stream(futures::stream::pending::<ClassifyChunk>());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(20), silent)
+        .await
+        .expect("the server ends it")
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+}
+
+#[tokio::test]
+async fn without_a_limit_an_upload_may_stall() {
+    use futures::StreamExt;
+    let f = fixture_with("[limits]\nupload_idle_timeout = 0\n").await;
+    let svc = InferenceService::new(f.engine.clone());
+    let chunks = futures::stream::iter([data_chunk(b"abc")]).chain(futures::stream::pending());
+    let staging = svc.stage_stream(chunks, None, None);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), staging).await;
+    assert!(waited.is_err(), "still waiting");
+}
+
 #[tokio::test]
 async fn a_staged_stream_keeps_its_file_and_counts_its_bytes() {
     let f = fixture().await;

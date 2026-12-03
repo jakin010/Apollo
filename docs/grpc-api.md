@@ -53,7 +53,7 @@ Submits one input as a byte stream instead of a URL, useful for local content yo
 
 The `init` frame is validated (kind, models or pipeline, a well-formed `expected_blake3`, server capacity) **before** any content is accepted, so a bad request fails fast without uploading anything. A `request_id` already used by the caller returns the existing task without reading the content (or `FAILED_PRECONDITION` when `expected_blake3` shows it is other content, or when its task was deleted; see [idempotency](#classifyclassifyrequest--task)). An `expected_size` over the upload cap is refused with `RESOURCE_EXHAUSTED` at once, before any content is sent. The server streams the bytes to an owner‑only staging file (under `[app].cache_dir/uploads`, or a per‑user cache directory), hashing them with BLAKE3 as they arrive and enforcing the upload byte cap (`[limits].max_download`) **incrementally**, then submits it exactly like `Classify`, with its `content_hash` set from the start (the worker does not read the file again for it).
 
-With `expected_size`, the stream is refused with `INVALID_ARGUMENT` as soon as more bytes than that arrive, or once it ends short of it; with `expected_blake3`, once it ends with content that hashes differently (the message gives the BLAKE3 received). Either way nothing is queued. A second `init`, a stream with no data, or exceeding the cap is rejected too (`INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED`). Every refused upload's staging file is removed at once; an accepted one's once its task finishes.
+With `expected_size`, the stream is refused with `INVALID_ARGUMENT` as soon as more bytes than that arrive, or once it ends short of it; with `expected_blake3`, once it ends with content that hashes differently (the message gives the BLAKE3 received). Either way nothing is queued. A second `init`, a stream with no data, or exceeding the cap is rejected too (`INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED`). A client that sends no content for `[limits].upload_idle_timeout` seconds (60 by default) gets `DEADLINE_EXCEEDED`. Every refused upload's staging file is removed at once; an accepted one's once its task finishes.
 
 ### `GetTask(GetTaskRequest) → Task`
 
@@ -532,6 +532,7 @@ message BlocklistInfo {
 | `Blocklist`: a subject not in `[auth].blocklist_subjects`, or authentication disabled | `PERMISSION_DENIED` |
 | Overloaded: `[app].max_pending` inputs in flight, the memory ceiling exceeded, or a model's own `max_pending` reached | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `memory` or `model` |
 | Content over the upload cap (or an `expected_size` over it), or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
+| A `ClassifyStream` without content for `[limits].upload_idle_timeout` | `DEADLINE_EXCEEDED` |
 | The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |
 | The server is stopping (ends an open `WatchTask`) | `UNAVAILABLE` |
 | `Blocklist`: a write kept conflicting with other instances' writes to the list; nothing was written, so retry it | `UNAVAILABLE` |

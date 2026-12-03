@@ -1,3 +1,4 @@
+mod idle;
 mod inference_service;
 mod staged_upload;
 #[cfg(test)]

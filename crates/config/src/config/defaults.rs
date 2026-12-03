@@ -91,6 +91,9 @@ pub(crate) fn read_timeout() -> u32 {
 pub(crate) fn download_timeout() -> u32 {
     600
 }
+pub(crate) fn upload_idle_timeout() -> u32 {
+    60
+}
 pub(crate) fn max_video_seconds() -> u32 {
     3600
 }

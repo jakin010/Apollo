@@ -168,6 +168,7 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 | `connect_timeout` | u32 | `10` | Seconds a download may take to connect: the DNS lookup, TCP and TLS together. `0` = no limit of its own (`read_timeout` then covers connecting too). |
 | `read_timeout` | u32 | `30` | Seconds a download may wait for the next piece of its content. The first answer may take `connect_timeout` and `read_timeout` together (40 s with the defaults). `0` = no limit. |
 | `download_timeout` | u32 | `600` | Seconds one download may take altogether, so a server that sends a few bytes at a time can't hold an item forever. Raise it for large files on slow links. `0` = no limit. |
+| `upload_idle_timeout` | u32 | `60` | Seconds a `ClassifyStream` upload may go without content (the first message counts too), so a client that stalls can't keep a half-sent file open. The call then ends with `DEADLINE_EXCEEDED` and its file is removed. Empty messages don't count as content, and a message counts once it has arrived whole: on slow links, send small pieces. `0` = no limit. |
 | `max_video_seconds` | u32 | `3600` | Reject videos longer than this. `0` = unlimited. |
 | `block_private_ips` | bool | `true` | Refuse hosts resolving to private / loopback / link‑local addresses (SSRF guard). |
 | `allowed_schemes` | list | `["http", "https"]` | URL schemes permitted for remote fetches. |

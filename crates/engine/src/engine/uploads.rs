@@ -57,6 +57,15 @@ impl Engine {
         Ok(dir)
     }
 
+    /// How long an upload stream may go without content
+    /// (`[limits].upload_idle_timeout`). `None` means no limit.
+    pub fn upload_idle_timeout(&self) -> Option<Duration> {
+        match self.config().limits.upload_idle_timeout {
+            0 => None,
+            secs => Some(Duration::from_secs(secs.into())),
+        }
+    }
+
     /// Hard cap on accepted upload bytes, mirroring the remote-download cap
     /// (`[limits].max_download`). `None` means unlimited.
     pub fn max_upload_bytes(&self) -> Option<u64> {

@@ -28,6 +28,7 @@ use apollo_proto::{
     WatchTaskRequest,
 };
 
+use super::idle::Idle;
 use super::staged_upload::StagedUpload;
 use crate::auth::AuthInterceptor;
 use crate::convert::{self, Source, View, task_to_proto};
@@ -218,8 +219,9 @@ impl InferenceService {
         let mut hasher = blake3::Hasher::new();
         let mut total: u64 = 0;
         let mut saw_data = false;
+        let mut idle = Idle::new(self.engine.upload_idle_timeout());
         let result = async {
-            while let Some(chunk) = chunks.try_next().await? {
+            while let Some(chunk) = idle.wait(chunks.try_next()).await? {
                 match chunk.payload {
                     Some(Payload::Data(bytes)) => {
                         total += bytes.len() as u64;
@@ -238,10 +240,15 @@ impl InferenceService {
                             )));
                         }
                         saw_data = true;
+                        if bytes.is_empty() {
+                            continue;
+                        }
                         hasher.update(&bytes);
                         file.write_all(&bytes)
                             .await
                             .map_err(|e| Status::failed(format!("writing upload: {e}")))?;
+                        // Counted from here: the write is the server's time.
+                        idle.reset();
                     }
                     Some(Payload::Init(_)) => {
                         return Err(Status::invalid_argument("unexpected second init frame"));
@@ -417,8 +424,8 @@ impl Inference for InferenceService {
         let mut stream = request.into_inner();
 
         // The opening frame must be `init`.
-        let first = stream
-            .message()
+        let first = Idle::new(self.engine.upload_idle_timeout())
+            .wait(stream.message())
             .await?
             .ok_or_else(|| Status::invalid_argument("empty stream"))?;
         let init = match first.payload {
