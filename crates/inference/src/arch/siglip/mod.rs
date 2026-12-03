@@ -7,7 +7,7 @@
 //! encodes the image, takes its cosine similarity to each prompt embedding,
 //! applies SigLIP's learned scale + bias and a sigmoid — yielding an INDEPENDENT
 //! probability per prompt. Those raw probabilities are tiny for short prompts,
-//! so every score is calibrated ([`calibrated`](siglip_classifier::calibrated)) onto a usable 0–1 scale.
+//! so every score is calibrated ([`calibrated`](mode::calibrated)) onto a usable 0–1 scale.
 //!
 //! Two shapes of configuration are supported:
 //!   * **flat** — a `labels` list. Each label is a candidate; results are the
@@ -22,6 +22,11 @@
 //!     these children keyed by parent, reconstructable from the taxonomy. With no
 //!     `score_threshold` set, every child is kept; `max_results` caps them.
 
+mod embed_cache;
+mod mode;
+mod prompts;
 mod siglip_classifier;
+#[cfg(test)]
+mod tests;
 
-pub(crate) use siglip_classifier::load;
+pub(crate) use siglip_classifier::SiglipClassifier;

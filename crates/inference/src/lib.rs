@@ -107,7 +107,9 @@ pub fn load(
         }
         Architecture::Siglip => {
             let hub = hub::Hub::open(cfg, cache_dir)?;
-            image(Box::new(arch::siglip::load(&hub, cfg, files, device)?))
+            image(Box::new(arch::siglip::SiglipClassifier::load(
+                &hub, cfg, files, device,
+            )?))
         }
         // Runs on the CPU, with no weights to fetch.
         Architecture::Pdq => image(Box::new(arch::pdq::PdqClassifier::load(cfg, files)?)),
