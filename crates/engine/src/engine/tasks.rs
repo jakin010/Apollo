@@ -1,13 +1,16 @@
-//! Reading, cancelling and deleting tasks.
+//! Reading, running, cancelling and deleting tasks.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use apollo_domain::Task;
-use apollo_storage::{TaskPage, TaskQuery};
+use apollo_domain::{Task, TaskState};
+use apollo_storage::{Renewal, TaskPage, TaskQuery};
 
-use super::joined;
+use super::{Reservation, joined};
 use crate::Engine;
 use crate::error::EngineError;
+use crate::ext::TaskExt;
+use crate::lease::Running;
 
 impl Engine {
     /// A page of tasks (backs `ListTasks`).
@@ -108,5 +111,105 @@ impl Engine {
         self.get_task(task_id)
             .await?
             .ok_or_else(|| EngineError::UnknownTask(task_id.to_string()))
+    }
+
+    /// Drive one task to completion under the claim `run` holds: mark it
+    /// processing, run every item concurrently (each bounded by the global
+    /// semaphore), then mark it completed once all items are terminal.
+    /// `reservations` holds one per item, in item order; each item gives its
+    /// own back when it ends. Every write is fenced by the claim.
+    pub(crate) async fn run_task(&self, task: Task, run: Running, reservations: Vec<Reservation>) {
+        let task_id = task.id.clone();
+        let uploads: Vec<PathBuf> = task.upload_paths().collect();
+        self.run_claimed(task, run, reservations).await;
+        // A task deleted meanwhile (through any instance) leaves its upload
+        // here, on the node its input is local to: the deleting instance
+        // could only remove its own, and the tombstone no longer names it.
+        // The run has ended, so nothing reads the file any more. (A run that
+        // finished its task has removed it already.)
+        if uploads.iter().any(|p| p.exists()) && self.deleted(&task_id).await {
+            tracing::info!(task = %task_id, "task deleted; removing its upload");
+            self.remove_uploads(uploads.iter().map(std::path::PathBuf::as_path));
+        }
+    }
+
+    /// Whether task `id` is deleted: a tombstone, or gone. `false` when the
+    /// database can't say.
+    pub(crate) async fn deleted(&self, id: &str) -> bool {
+        match self.inner.storage.get_task(id).await {
+            Ok(Some(task)) => task.state == TaskState::Deleted,
+            Ok(None) => true,
+            Err(e) => {
+                tracing::warn!(task = %id, error = %e, "could not check whether the task was deleted");
+                false
+            }
+        }
+    }
+
+    /// [`Engine::run_task`], once its uploads are noted.
+    async fn run_claimed(&self, task: Task, run: Running, reservations: Vec<Reservation>) {
+        let task_id = task.id.clone();
+        let n_items = task.items.len();
+        // The items run on the config in effect now, even if it is reloaded
+        // while they run, and write only while the claim holds.
+        let runner = self.running(&run);
+        let cancel = run.ctl.cancel.clone();
+
+        // Mark it processing, unless it has finished meanwhile or isn't ours
+        // any more: then there is nothing left to run. One cancelled while we
+        // still hold it (through another instance, or before this run
+        // registered) still has its items finish, as cancelled.
+        if !cancel.load(Ordering::SeqCst) {
+            let started = self
+                .inner
+                .storage
+                .set_task_state(&task_id, TaskState::Processing, runner.fence())
+                .await;
+            match started {
+                Ok(true) => {}
+                Ok(false) => match self.renew_one(&run.ctl).await {
+                    Renewal::Held(TaskState::Cancelled) => cancel.store(true, Ordering::SeqCst),
+                    renewal => {
+                        tracing::info!(task = %task_id, "task already finished, or not this instance's; not running it");
+                        // Perhaps still ours: hand it back (fenced by token).
+                        if renewal != Renewal::Lost {
+                            self.unrelease_later(&run.ctl);
+                        }
+                        // Dropping `reservations` gives every item's back.
+                        return;
+                    }
+                },
+                Err(e) => {
+                    tracing::error!(task = %task_id, error = %e, "failed to mark task processing");
+                    // Still ours: hand it back once the database answers.
+                    self.unrelease_later(&run.ctl);
+                    return;
+                }
+            }
+        }
+
+        let pinned = runner;
+        let mut handles = Vec::with_capacity(n_items);
+        debug_assert_eq!(reservations.len(), n_items);
+        for ((idx, item), reservation) in task.items.into_iter().enumerate().zip(reservations) {
+            let engine = pinned.clone();
+            let tid = task_id.clone();
+            let token = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                engine.run_item(tid, idx, item, token, reservation).await;
+            }));
+        }
+        for h in handles {
+            if let Err(e) = h.await {
+                tracing::error!(task = %task_id, error = %e, "item task panicked");
+            }
+        }
+
+        // Reflect the items: a backstop in case an item task panicked before it
+        // could roll up, and the point where a cancelled task's uploads are
+        // removed. (A cancel wrote the task's state before signalling.) A run
+        // that lost its claim writes nothing.
+        pinned.rollup_task_state(&task_id).await;
+        drop(run);
     }
 }

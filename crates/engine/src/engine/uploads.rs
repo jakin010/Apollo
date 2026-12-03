@@ -1,8 +1,17 @@
-//! Where uploads are staged, and their size limit.
+//! Where uploads are staged, their size limit, and sweeping orphaned ones.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use apollo_domain::Task;
 
 use crate::Engine;
+use crate::ext::{MetadataExt, TaskExt};
+
+/// Upload files younger than this are never swept: one may still be arriving
+/// (a `ClassifyStream`), here or at another instance sharing the directory.
+const UPLOAD_SWEEP_AGE: Duration = Duration::from_secs(3600);
 
 impl Engine {
     /// Directory under which `ClassifyStream` uploads are staged:
@@ -52,5 +61,109 @@ impl Engine {
     /// (`[limits].max_download`). `None` means unlimited.
     pub fn max_upload_bytes(&self) -> Option<u64> {
         self.live().fetch_limits.max_download_bytes
+    }
+
+    /// Remove upload files no longer referenced by any incomplete task and
+    /// older than [`UPLOAD_SWEEP_AGE`] (a shared upload directory may have one
+    /// arriving at another instance). Runs at startup.
+    pub(super) fn sweep_uploads(&self, keep_tasks: &[Task]) {
+        let dir = self.upload_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "upload sweep: cannot read dir");
+                return;
+            }
+        };
+        let keep: HashSet<PathBuf> = keep_tasks.iter().flat_map(TaskExt::upload_paths).collect();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if keep.contains(&path) {
+                continue;
+            }
+            if !entry
+                .metadata()
+                .is_ok_and(|m| m.is_file_aged(UPLOAD_SWEEP_AGE))
+            {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "upload sweep: remove failed");
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::info!(removed, "swept orphaned upload files");
+        }
+    }
+
+    /// Remember `task`'s uploads that are staged on this node, for
+    /// [`Engine::sweep_own_uploads`].
+    pub(crate) fn note_uploads(&self, task: &Task) {
+        let mut known = self
+            .inner
+            .uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.extend(task.upload_paths().filter(|p| self.is_staged_upload(p)));
+    }
+
+    /// Remove the old uploads of this process's tasks ([`Engine::note_uploads`])
+    /// that no unfinished task reads any more: those of a task deleted through
+    /// another instance while it wasn't running here. Runs hourly. Unlike
+    /// [`Engine::sweep_uploads`] it leaves every other file alone, so it can't
+    /// remove the uploads of a server with another database that shares the
+    /// directory.
+    pub(crate) async fn sweep_own_uploads(&self) {
+        let known: Vec<PathBuf> = {
+            let known = self
+                .inner
+                .uploads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.iter().cloned().collect()
+        };
+        let mut gone = Vec::new();
+        let mut old = Vec::new();
+        for path in known {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file_aged(UPLOAD_SWEEP_AGE) => old.push(path),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(path),
+                Err(_) => {}
+            }
+        }
+        {
+            let mut known = self
+                .inner
+                .uploads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in &gone {
+                known.remove(path);
+            }
+        }
+        if old.is_empty() {
+            return;
+        }
+        // Read after the paths: a path is noted once its task is stored, so
+        // any that is still needed is found here.
+        let tasks = match self.inner.storage.load_incomplete_tasks().await {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                tracing::warn!(error = %e, "upload sweep: could not load the tasks");
+                return;
+            }
+        };
+        let keep: HashSet<PathBuf> = tasks.iter().flat_map(TaskExt::upload_paths).collect();
+        old.retain(|p| !keep.contains(p));
+        if !old.is_empty() {
+            self.remove_uploads(old.iter().map(std::path::PathBuf::as_path));
+            tracing::info!(removed = old.len(), "swept orphaned upload files");
+        }
     }
 }

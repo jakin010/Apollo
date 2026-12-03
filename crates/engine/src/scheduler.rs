@@ -969,7 +969,7 @@ impl Engine {
     /// fresh: `now - ttl`, or `0` (no cutoff) when no TTL is configured.
     fn cache_fresh_after(&self) -> i64 {
         match self.config().cache.as_ref().and_then(|c| c.ttl_secs) {
-            Some(ttl) => crate::queue::cutoff_before(SystemTime::now().unix_secs(), ttl),
+            Some(ttl) => crate::engine::cutoff_before(SystemTime::now().unix_secs(), ttl),
             None => 0,
         }
     }

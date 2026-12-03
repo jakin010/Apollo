@@ -1,8 +1,8 @@
 //! `apollo-engine` — async orchestration core. Wires storage + inference + media
 //! into a runnable pipeline.
 //!
-//! - `engine`    — the [`Engine`] handle: admission, submission, tasks, uploads
-//! - `queue`     — startup recovery, maintenance timer
+//! - `engine`    — the [`Engine`] handle: admission, submission, tasks, uploads,
+//!   startup recovery, maintenance, config reload, status, catalog, metrics text
 //! - `lease`     — which tasks this process runs; takeover and hand-back
 //! - `scheduler` — per-task dispatch: fetch-once, fan-out, global concurrency cap
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
@@ -11,12 +11,11 @@
 //! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
 //! - `webhook`   — task-event delivery via an injected sink
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
-//! - `catalog`   — the configured models and pipelines (`ListModels`)
-//! - `live`      — the reloadable part of the engine, and config reload
+//! - `live`      — the reloadable part of the engine
 //! - `dto`       — data types: submissions, status, catalog, load, events
 //! - `lifecycle` — starting, serving, draining and stopping
 //! - `load`      — the load figure and database contact load balancers read
-//! - `metrics`   — Prometheus counters, histograms and the text format
+//! - `metrics`   — Prometheus counters, histograms and the text writer
 //!
 //! [`Engine`] is a cheap clonable handle around a shared `Inner`; cloning it does
 //! not duplicate any models or state. What a config reload can change (the
@@ -25,7 +24,6 @@
 //! snapshot it started with.
 
 mod blocklist;
-mod catalog;
 mod dto;
 mod engine;
 mod error;
@@ -37,10 +35,8 @@ mod live;
 mod load;
 mod memory;
 mod metrics;
-mod queue;
 mod registry;
 mod scheduler;
-mod status;
 mod watch;
 mod webhook;
 mod worker;
