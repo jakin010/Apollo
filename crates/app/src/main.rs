@@ -10,6 +10,7 @@ mod cli;
 mod daemon;
 mod ext;
 mod health;
+mod metrics;
 mod status;
 #[cfg(test)]
 mod testing;

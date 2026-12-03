@@ -47,7 +47,7 @@ pub(super) enum Command {
 impl Cli {
     pub(crate) fn run(self) -> anyhow::Result<()> {
         match self.command {
-            Command::Start(args) => start::run(&args),
+            Command::Start(args) => args.run(),
             Command::Stop(args) => stop::run(args),
             Command::Status(args) => status::run(&args),
             Command::Reload(args) => reload::run(&args),
