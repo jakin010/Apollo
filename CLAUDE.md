@@ -189,7 +189,12 @@ user asks.
 - **What belongs to a type stays in its file:** its methods, its conversions,
   and a small type that exists only for it, such as its error enum.
 - **`mod.rs` and `lib.rs` declare and re-export,** nothing else.
-- **No folder for one file.** A type without relatives is a plain file.
+- **The top of `src/` holds only** `lib.rs` or `main.rs`, `error.rs` and
+  `testing.rs` (and `descriptor.rs` in `apollo-proto`, beside the generated
+  code). Everything else sits in a folder named after its concept, and the
+  top of `lib.rs` or `main.rs` lists the folders with a line each.
+- **No folder for one file,** except directly under `src/`. Elsewhere a type
+  without relatives is a plain file in its concept's folder.
 - **Data types live in a `dto/` folder, never a `dto.rs` file,** one file per
   type, re-exported by the folder's `mod.rs`.
 - **A DTO carries data.** Once it gains behaviour beyond a conversion or a
