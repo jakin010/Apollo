@@ -4,13 +4,12 @@
 //! - [`DecodedImageExt`] — decode image bytes to [`apollo_domain::DecodedImage`] (RGB8).
 //! - [`ffmpeg`]   — thin ffprobe/ffmpeg wrapper: probe metadata, list keyframes / scene changes, extract a frame at a timestamp, or many sampled frames per process, scaled to the model's input size. Requires `ffmpeg` and `ffprobe` on `PATH`.
 //! - [`sampling`] — the five sampling methods (the plug-point for new ones); each is deterministic w.r.t. the input, which makes frame-level resume exact.
-//! - [`strategy`] — the ordered, de-duplicated multi-step frame plan.
+//! - [`Planner`] — the ordered, de-duplicated multi-step frame plan.
 //!
 //! Boundary: this crate stays free of the inference and storage layers. The engine
-//! drives the scan — pull the plan from [`strategy::plan`], extract and classify
+//! drives the scan — pull the plan from a [`Planner`], extract and classify
 //! frames in batches, persist, and stop on early-exit — using the helpers here.
 
-pub mod confirm;
 mod dto;
 pub mod error;
 mod ext;
@@ -18,13 +17,12 @@ mod fetch;
 pub mod ffmpeg;
 pub mod sampling;
 mod share;
-pub mod strategy;
+mod strategy;
 #[cfg(any(test, feature = "test-util"))]
 // Test helpers: a failed unwrap is a failed test.
 #[allow(clippy::unwrap_used)]
 pub mod testing;
 
-pub use confirm::Confirm;
 pub use dto::{FetchLimits, FrameRef, FrameRequest, ShareStats};
 pub use error::MediaError;
 pub use ext::DecodedImageExt;
@@ -33,4 +31,4 @@ pub use ffmpeg::{
     VideoInfo, extract_frame, extract_frames, extract_frames_scaled, extract_frames_sized,
 };
 pub use share::{VideoShare, Warmup};
-pub use strategy::{DEDUPE_TOLERANCE, Planner, plan, refine_plan};
+pub use strategy::{Confirm, DEDUPE_TOLERANCE, MAX_PLANNED_FRAMES, Planner};

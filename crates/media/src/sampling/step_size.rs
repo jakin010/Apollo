@@ -1,7 +1,7 @@
 use crate::error::MediaError;
 
 /// Most timestamps one `fps` or `every_nth` step may list before the plan's
-/// own cap ([`crate::strategy::MAX_PLANNED_FRAMES`]) thins them. The duration
+/// own cap ([`crate::MAX_PLANNED_FRAMES`]) thins them. The duration
 /// comes from the (untrusted) file, so a step that would list more is refused
 /// instead of building the list. 46 hours at 60 fps fit.
 pub const MAX_STEP_TIMESTAMPS: usize = 10_000_000;

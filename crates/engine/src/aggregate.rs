@@ -26,7 +26,7 @@ pub(crate) struct Flagging<'a> {
 ///
 /// With a confirmation rule, an unconfirmed sample's trigger-label scores count
 /// as its surroundings in the roll-up and the segments
-/// ([`apollo_media::confirm::confirmed_scores`]), so a lone spike cannot flag the
+/// ([`Confirm::confirmed_scores`]), so a lone spike cannot flag the
 /// video; the per-sample results stay as classified.
 pub(crate) fn scan(
     mut samples: Vec<Sample>, aggregation: Aggregation, flagging: Option<Flagging<'_>>,
@@ -45,7 +45,7 @@ pub(crate) fn scan(
                     (s.start, score)
                 })
                 .collect();
-            let confirmed = apollo_media::confirm::confirmed_scores(&scored, f.threshold, rule);
+            let confirmed = rule.confirmed_scores(&scored, f.threshold);
             for ((class, (_, raw)), cap) in effective.iter_mut().zip(&scored).zip(confirmed) {
                 if cap < *raw {
                     for p in &mut class.predictions {

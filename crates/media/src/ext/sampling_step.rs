@@ -60,7 +60,7 @@ impl SamplingStepExt for SamplingStep {
                     .collect())
             }
             // Planned from the scores of the other steps' frames, after they are
-            // classified — see [`crate::strategy::refine_plan`].
+            // classified — see [`crate::Planner::refine`].
             SamplingKind::Refine => Ok(Vec::new()),
         }
     }

@@ -1862,7 +1862,7 @@ impl Engine {
         {
             let all: Vec<(f64, f32)> = frames.iter().map(|f| (f.start, t.score(f))).collect();
             let effective = match t.rule {
-                Some(rule) => apollo_media::confirm::confirmed_scores(&all, t.threshold, rule),
+                Some(rule) => rule.confirmed_scores(&all, t.threshold),
                 None => all.iter().map(|&(_, s)| s).collect(),
             };
             let by_index: HashMap<u32, f32> = frames
@@ -1874,7 +1874,7 @@ impl Engine {
                 .iter()
                 .filter_map(|f| by_index.get(&f.index).map(|&score| (*f, score)))
                 .collect();
-            let extra = apollo_media::refine_plan(
+            let extra = apollo_media::Planner::refine(
                 info,
                 &strategy.sampling,
                 &scored,
@@ -1992,7 +1992,7 @@ impl Engine {
 
     /// Decide `candidates` (frames that reached the trigger) under the strategy's
     /// confirmation rule, first sampling around those the scan has no frames
-    /// near (see [`apollo_media::confirm::targets`]; frames already classified,
+    /// near (see [`Confirm::targets`]; frames already classified,
     /// e.g. before a resume, are reused). Returns whether any is confirmed.
     async fn confirm_candidates(
         &self, scan: &FrameScanRun<'_>, model: &ModelConfig, trigger: &Trigger,
@@ -2011,9 +2011,7 @@ impl Engine {
                     frames
                         .iter()
                         .position(|f| f.index == c.index)
-                        .is_some_and(|i| {
-                            apollo_media::confirm::is_confirmed(&scored, i, trigger.threshold, rule)
-                        })
+                        .is_some_and(|i| rule.is_confirmed(&scored, i, trigger.threshold))
                 })
                 .collect()
         };
@@ -2025,7 +2023,7 @@ impl Engine {
         // Sample around the others, where the scan has no frames yet.
         let mut targets: Vec<FrameRef> = Vec::new();
         for (c, _) in candidates.iter().zip(&before).filter(|(_, done)| !**done) {
-            for t in apollo_media::confirm::targets(scan.info, c, rule) {
+            for t in rule.targets(scan.info, c) {
                 let near = |u: f64| (u - t.timestamp).abs() <= apollo_media::DEDUPE_TOLERANCE;
                 let have = frames.iter().any(|f| f.index == t.index || near(f.start))
                     || targets.iter().any(|x| near(x.timestamp));
@@ -2384,7 +2382,7 @@ impl Trigger {
     /// Whether the frame needs confirming: it reaches the threshold and was not
     /// itself sampled to confirm another frame.
     fn candidate(&self, frame: &Sample) -> bool {
-        self.reached(frame) && !apollo_media::confirm::is_confirmation_frame(frame.index)
+        self.reached(frame) && !Confirm::is_confirmation_frame(frame.index)
     }
 
     fn flagging(&self) -> aggregate::Flagging<'_> {

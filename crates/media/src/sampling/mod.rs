@@ -2,7 +2,7 @@
 //! which is what makes frame-level resume exact. Pure methods (`uniform`, `fps`,
 //! `every_nth`) are computed from [`crate::ffmpeg::VideoInfo`]; `iframes` and `scene` probe the
 //! file with ffmpeg. `refine` is planned later, from the classified frames'
-//! scores ([`crate::strategy::refine_plan`]), and is deterministic given those.
+//! scores ([`crate::Planner::refine`]), and is deterministic given those.
 
 pub mod every_nth;
 pub mod fps;
