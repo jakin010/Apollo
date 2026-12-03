@@ -46,56 +46,56 @@ impl Aging {
         let share = random as f64 / u64::MAX as f64;
         self.age.mul_f64(0.9 + 0.2 * share)
     }
-}
 
-/// Serve each connection `incoming` gives on a server of its own, which tells
-/// it to finish at its age and cuts it `grace` later. Once `incoming` ends
-/// (the stop), every open connection is told to finish at once; this ends
-/// when they have.
-pub(crate) async fn serve<S>(router: Router, incoming: S, aging: Aging)
-where
-    S: Stream<Item = io::Result<Connection>>,
-{
-    let (stop, stopping) = watch::channel(false);
-    let mut open = JoinSet::new();
-    tokio::pin!(incoming);
-    loop {
-        tokio::select! {
-            conn = incoming.next() => match conn {
-                Some(Ok(conn)) => {
-                    open.spawn(serve_one(router.clone(), conn, aging, stopping.clone()));
-                }
-                // As tonic does: note it and accept the next.
-                Some(Err(e)) => tracing::debug!(error = %e, "accept error"),
-                None => break,
-            },
-            Some(_) = open.join_next() => {}
+    /// Serve each connection `incoming` gives on a server of its own, which tells
+    /// it to finish at its age and cuts it `grace` later. Once `incoming` ends
+    /// (the stop), every open connection is told to finish at once; this ends
+    /// when they have.
+    pub(crate) async fn serve<S>(self, router: Router, incoming: S)
+    where
+        S: Stream<Item = io::Result<Connection>>,
+    {
+        let (stop, stopping) = watch::channel(false);
+        let mut open = JoinSet::new();
+        tokio::pin!(incoming);
+        loop {
+            tokio::select! {
+                conn = incoming.next() => match conn {
+                    Some(Ok(conn)) => {
+                        open.spawn(self.serve_one(router.clone(), conn, stopping.clone()));
+                    }
+                    // As tonic does: note it and accept the next.
+                    Some(Err(e)) => tracing::debug!(error = %e, "accept error"),
+                    None => break,
+                },
+                Some(_) = open.join_next() => {}
+            }
         }
+        let _ = stop.send(true);
+        while open.join_next().await.is_some() {}
     }
-    let _ = stop.send(true);
-    while open.join_next().await.is_some() {}
-}
 
-/// Serve `conn` until it closes. It is told to finish at its age or at the
-/// stop, whichever comes first, and cut `grace` after its age.
-async fn serve_one(
-    router: Router, conn: Connection, aging: Aging, mut stopping: watch::Receiver<bool>,
-) {
-    let age = aging.pick();
-    let (conn, closed) = conn.cut_after(age + aging.grace);
-    let old = tokio::time::sleep(age);
-    let finish = async move {
-        tokio::select! {
-            () = old => tracing::debug!(?age, "a connection reached its age: telling it to reconnect"),
-            _ = stopping.wait_for(|stop| *stop) => {}
-            // It closed first: nothing is left to serve.
-            _ = closed => {}
+    /// Serve `conn` until it closes. It is told to finish at its age or at the
+    /// stop, whichever comes first, and cut `grace` after its age.
+    async fn serve_one(
+        self, router: Router, conn: Connection, mut stopping: watch::Receiver<bool>,
+    ) {
+        let age = self.pick();
+        let (conn, closed) = conn.cut_after(age + self.grace);
+        let old = tokio::time::sleep(age);
+        let finish = async move {
+            tokio::select! {
+                () = old => tracing::debug!(?age, "a connection reached its age: telling it to reconnect"),
+                _ = stopping.wait_for(|stop| *stop) => {}
+                // It closed first: nothing is left to serve.
+                _ = closed => {}
+            }
+        };
+        let conn = futures::stream::once(async { Ok::<_, io::Error>(conn) })
+            .chain(futures::stream::pending());
+        if let Err(e) = router.serve_with_incoming_shutdown(conn, finish).await {
+            tracing::debug!(error = %e, "serving a connection failed");
         }
-    };
-    let conn =
-        futures::stream::once(async { Ok::<_, io::Error>(conn) }).chain(futures::stream::pending());
-    if let Err(e) = router.serve_with_incoming_shutdown(conn, finish).await {
-        tracing::debug!(error = %e, "serving a connection failed");
     }
 }
 

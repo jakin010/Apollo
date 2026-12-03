@@ -14,7 +14,7 @@ use crate::blocklist::blocklist_service;
 use crate::health::Health;
 use crate::service::inference_service;
 
-use super::aging::{self, Aging};
+use super::aging::Aging;
 use super::stop;
 use super::tls::{TlsSettings, install_crypto_provider};
 
@@ -124,7 +124,7 @@ pub(crate) async fn serve_aging(
         "gRPC connections are told to reconnect at max_connection_age, give or take 10%"
     );
     // The end of `incoming` is the stop.
-    aging::serve(router, incoming, aging).await;
+    aging.serve(router, incoming).await;
     Ok(())
 }
 
