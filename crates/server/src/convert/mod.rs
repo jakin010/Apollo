@@ -1,9 +1,11 @@
 //! Conversions between proto messages and `apollo-domain` / engine types.
 //!
-//! Free functions rather than `From` impls: both sides are foreign to this crate,
-//! so the orphan rule rules out trait impls. Domain -> proto powers every task
-//! response and webhook delivery; proto -> domain turns a request into an engine
-//! [`Submission`], or a `Blocklist` request into the entries it writes.
+//! Both sides are foreign to this crate, so the orphan rule rules out `From`
+//! impls: conversions are free functions, except the constructors of this
+//! module's own types (`Source`, `View`, `TaskHashesWrite`). Domain -> proto
+//! powers every task response and webhook delivery; proto -> domain turns a
+//! request into the parts of an engine [`Submission`](apollo_engine::Submission),
+//! or a `Blocklist` request into the entries it writes.
 
 mod blocklist;
 mod catalog;
@@ -25,8 +27,8 @@ pub(crate) use request::{
     check_metadata, classify_run, expected_blake3, media_kind_from_proto, request_id, stream_run,
     wait_seconds,
 };
-pub(crate) use source::{Source, input_from_proto};
+pub(crate) use source::Source;
 pub(crate) use task::task_to_proto;
-pub(crate) use task_hashes_write::task_hashes_from_proto;
+pub(crate) use task_hashes_write::TaskHashesWrite;
 pub(crate) use task_query::{page_token, task_query};
-pub(crate) use view::{View, view_from_proto};
+pub(crate) use view::View;

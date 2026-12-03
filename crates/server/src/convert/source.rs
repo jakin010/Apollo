@@ -15,46 +15,48 @@ pub(crate) enum Source {
     },
 }
 
-/// A request's `Media`.
-/// A `ClassifyRequest`'s input: `media`, or inline `text`.
-pub(crate) fn input_from_proto(
-    input: Option<pb::classify_request::Input>,
-) -> Result<Source, String> {
-    use pb::classify_request::Input;
-    match input {
-        Some(Input::Media(m)) => media_from_proto(Some(m)),
-        Some(Input::Text(t)) if t.is_empty() => Err("`text` is empty".into()),
-        Some(Input::Text(t)) => Ok(Source::Input(dom::Input::Text(t))),
-        None => Err("request has no `media` or `text`".into()),
+impl Source {
+    /// A `ClassifyRequest`'s input: `media`, or inline `text`.
+    pub(crate) fn from_classify_input(
+        input: Option<pb::classify_request::Input>,
+    ) -> Result<Self, String> {
+        use pb::classify_request::Input;
+        match input {
+            Some(Input::Media(m)) => Self::from_media(Some(m)),
+            Some(Input::Text(t)) if t.is_empty() => Err("`text` is empty".into()),
+            Some(Input::Text(t)) => Ok(Self::Input(dom::Input::Text(t))),
+            None => Err("request has no `media` or `text`".into()),
+        }
     }
-}
 
-pub(crate) fn media_from_proto(media: Option<pb::Media>) -> Result<Source, String> {
-    let media = media.ok_or("request has no `media`")?;
-    let kind = media_kind_from_proto(media.kind)?;
-    match media.source {
-        Some(pb::media::Source::Url(_)) if kind == dom::MediaKind::Text => Err(
-            "text cannot come from a `url`; send it as `text`, as `media.data`, or with ClassifyStream"
-                .into(),
-        ),
-        Some(pb::media::Source::Url(url)) if !url.is_empty() => {
-            let url = dom::Url {
-                main: url,
-                fallback: (!media.fallback_url.is_empty()).then_some(media.fallback_url),
-            };
-            Ok(Source::Input(match kind {
-                dom::MediaKind::Image => dom::Input::Image(url),
-                dom::MediaKind::Video => dom::Input::Video(url),
-                dom::MediaKind::Audio => dom::Input::Audio(url),
-                dom::MediaKind::Text => unreachable!("rejected above"),
-            }))
-        }
-        Some(pb::media::Source::Data(bytes)) if !bytes.is_empty() => {
-            if !media.fallback_url.is_empty() {
-                return Err("`media.fallback_url` only applies to a `url`".into());
+    /// A request's `Media`.
+    pub(super) fn from_media(media: Option<pb::Media>) -> Result<Self, String> {
+        let media = media.ok_or("request has no `media`")?;
+        let kind = media_kind_from_proto(media.kind)?;
+        match media.source {
+            Some(pb::media::Source::Url(_)) if kind == dom::MediaKind::Text => Err(
+                "text cannot come from a `url`; send it as `text`, as `media.data`, or with ClassifyStream"
+                    .into(),
+            ),
+            Some(pb::media::Source::Url(url)) if !url.is_empty() => {
+                let url = dom::Url {
+                    main: url,
+                    fallback: (!media.fallback_url.is_empty()).then_some(media.fallback_url),
+                };
+                Ok(Self::Input(match kind {
+                    dom::MediaKind::Image => dom::Input::Image(url),
+                    dom::MediaKind::Video => dom::Input::Video(url),
+                    dom::MediaKind::Audio => dom::Input::Audio(url),
+                    dom::MediaKind::Text => unreachable!("rejected above"),
+                }))
             }
-            Ok(Source::Data { kind, bytes })
+            Some(pb::media::Source::Data(bytes)) if !bytes.is_empty() => {
+                if !media.fallback_url.is_empty() {
+                    return Err("`media.fallback_url` only applies to a `url`".into());
+                }
+                Ok(Self::Data { kind, bytes })
+            }
+            _ => Err("`media` needs a `url` or `data`".into()),
         }
-        _ => Err("`media` needs a `url` or `data`".into()),
     }
 }

@@ -24,7 +24,7 @@ use apollo_proto::{
 };
 
 use crate::auth::AuthInterceptor;
-use crate::convert;
+use crate::convert::{self, TaskHashesWrite};
 use crate::ext::{EngineErrorExt, EngineExt, RequestExt};
 
 /// The `Blocklist` service implementation, wrapping the engine.
@@ -108,8 +108,8 @@ impl Blocklist for BlocklistService {
     ) -> Result<Response<WriteHashesResponse>, Status> {
         let subject = request.blocklist_writer()?;
         let caller = request.caller();
-        let write = convert::task_hashes_from_proto(request.into_inner())
-            .map_err(Status::invalid_argument)?;
+        let write =
+            TaskHashesWrite::try_from(request.into_inner()).map_err(Status::invalid_argument)?;
         // Before anything is said about the task: one the caller may not
         // read is missing.
         let task = self

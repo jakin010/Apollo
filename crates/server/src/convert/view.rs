@@ -7,10 +7,12 @@ pub(crate) enum View {
     Full,
 }
 
-pub(crate) fn view_from_proto(view: i32) -> Result<View, String> {
-    match pb::ResultView::try_from(view) {
-        Ok(pb::ResultView::Unspecified | pb::ResultView::Summary) => Ok(View::Summary),
-        Ok(pb::ResultView::Full) => Ok(View::Full),
-        Err(_) => Err(format!("unknown result view {view}")),
+impl View {
+    pub(crate) fn from_proto(view: i32) -> Result<Self, String> {
+        match pb::ResultView::try_from(view) {
+            Ok(pb::ResultView::Unspecified | pb::ResultView::Summary) => Ok(Self::Summary),
+            Ok(pb::ResultView::Full) => Ok(Self::Full),
+            Err(_) => Err(format!("unknown result view {view}")),
+        }
     }
 }

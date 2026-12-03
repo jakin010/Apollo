@@ -23,9 +23,7 @@ pub(crate) fn media_kind_from_proto(kind: i32) -> Result<dom::MediaKind, String>
 }
 
 /// A request's `run` oneof, given as its two arms.
-pub(crate) fn run_from_proto(
-    models: Option<pb::ModelList>, pipeline: Option<String>,
-) -> Result<Run, String> {
+fn run_from_proto(models: Option<pb::ModelList>, pipeline: Option<String>) -> Result<Run, String> {
     match (models, pipeline) {
         (Some(list), _) if !list.names.is_empty() => Ok(Run::Models(list.names)),
         (_, Some(name)) if !name.is_empty() => Ok(Run::Pipeline(name)),

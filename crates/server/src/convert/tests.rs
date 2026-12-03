@@ -5,14 +5,11 @@ use apollo_engine::{Catalog, Run, TaskCursor, TaskHashes};
 use apollo_proto as pb;
 
 use super::blocklist::{DEFAULT_HASH_PAGE, MAX_HASH_BATCH, MAX_HASH_PAGE, MAX_REFERENCE};
-use super::source::media_from_proto;
-use super::task_hashes_write::TaskHashesWrite;
 use super::task_query::MAX_PAGE_SIZE;
 use super::{
-    Source, View, catalog_to_proto, check_metadata, classify_run, expected_blake3, hash_page,
-    hash_page_to_proto, hashes_from_proto, input_from_proto, list_name, page_token,
-    removal_reference, removals_from_proto, request_id, task_hashes_from_proto, task_query,
-    task_to_proto, wait_seconds,
+    Source, TaskHashesWrite, View, catalog_to_proto, check_metadata, classify_run, expected_blake3,
+    hash_page, hash_page_to_proto, hashes_from_proto, list_name, page_token, removal_reference,
+    removals_from_proto, request_id, task_query, task_to_proto, wait_seconds,
 };
 
 fn media(kind: pb::MediaKind, source: pb::media::Source, fallback: &str) -> Option<pb::Media> {
@@ -26,7 +23,7 @@ fn media(kind: pb::MediaKind, source: pb::media::Source, fallback: &str) -> Opti
 #[test]
 fn media_urls_map_to_inputs_by_kind() {
     use pb::media::Source as S;
-    let image = media_from_proto(media(
+    let image = Source::from_media(media(
         pb::MediaKind::Image,
         S::Url("http://x/cat.jpg".into()),
         "file:///cat.jpg",
@@ -39,12 +36,12 @@ fn media_urls_map_to_inputs_by_kind() {
             fallback: Some("file:///cat.jpg".into()),
         }))
     );
-    let video = media_from_proto(media(pb::MediaKind::Video, S::Url("v".into()), "")).unwrap();
+    let video = Source::from_media(media(pb::MediaKind::Video, S::Url("v".into()), "")).unwrap();
     assert!(matches!(
         video,
         Source::Input(dom::Input::Video(dom::Url { fallback: None, .. }))
     ));
-    let data = media_from_proto(media(pb::MediaKind::Video, S::Data(vec![1, 2]), "")).unwrap();
+    let data = Source::from_media(media(pb::MediaKind::Video, S::Data(vec![1, 2]), "")).unwrap();
     assert_eq!(
         data,
         Source::Data {
@@ -59,12 +56,12 @@ fn text_comes_inline_or_as_data_but_not_from_a_url() {
     use pb::classify_request::Input;
     use pb::media::Source as S;
     assert_eq!(
-        input_from_proto(Some(Input::Text("hello".into()))),
+        Source::from_classify_input(Some(Input::Text("hello".into()))),
         Ok(Source::Input(dom::Input::Text("hello".into())))
     );
-    assert!(input_from_proto(Some(Input::Text(String::new()))).is_err());
-    assert!(input_from_proto(None).is_err());
-    let data = media_from_proto(media(pb::MediaKind::Text, S::Data(b"hi".to_vec()), "")).unwrap();
+    assert!(Source::from_classify_input(Some(Input::Text(String::new()))).is_err());
+    assert!(Source::from_classify_input(None).is_err());
+    let data = Source::from_media(media(pb::MediaKind::Text, S::Data(b"hi".to_vec()), "")).unwrap();
     assert_eq!(
         data,
         Source::Data {
@@ -72,7 +69,7 @@ fn text_comes_inline_or_as_data_but_not_from_a_url() {
             bytes: b"hi".to_vec()
         }
     );
-    let err = media_from_proto(media(
+    let err = Source::from_media(media(
         pb::MediaKind::Text,
         S::Url("https://x/a.txt".into()),
         "",
@@ -84,11 +81,11 @@ fn text_comes_inline_or_as_data_but_not_from_a_url() {
 #[test]
 fn incomplete_media_is_rejected() {
     use pb::media::Source as S;
-    assert!(media_from_proto(None).is_err());
-    assert!(media_from_proto(media(pb::MediaKind::Unspecified, S::Url("u".into()), "")).is_err());
-    assert!(media_from_proto(media(pb::MediaKind::Image, S::Url(String::new()), "")).is_err());
-    assert!(media_from_proto(media(pb::MediaKind::Image, S::Data(Vec::new()), "")).is_err());
-    assert!(media_from_proto(media(pb::MediaKind::Image, S::Data(vec![1]), "x")).is_err());
+    assert!(Source::from_media(None).is_err());
+    assert!(Source::from_media(media(pb::MediaKind::Unspecified, S::Url("u".into()), "")).is_err());
+    assert!(Source::from_media(media(pb::MediaKind::Image, S::Url(String::new()), "")).is_err());
+    assert!(Source::from_media(media(pb::MediaKind::Image, S::Data(Vec::new()), "")).is_err());
+    assert!(Source::from_media(media(pb::MediaKind::Image, S::Data(vec![1]), "x")).is_err());
 }
 
 #[test]
@@ -611,7 +608,7 @@ fn blocklist_writes_by_reference_and_from_a_task_are_checked() {
             ..Default::default()
         };
         f(&mut r);
-        task_hashes_from_proto(r)
+        TaskHashesWrite::try_from(r)
     };
     // Empty fields select everything, with no reference.
     assert_eq!(

@@ -67,7 +67,7 @@ impl Accept {
             metadata,
             request_id: convert::request_id(request_id).map_err(invalid)?,
             wait_seconds: convert::wait_seconds(wait_seconds).map_err(invalid)?,
-            view: convert::view_from_proto(view).map_err(invalid)?,
+            view: View::from_proto(view).map_err(invalid)?,
             expected_blake3: None,
         })
     }
@@ -323,7 +323,7 @@ impl Inference for InferenceService {
         let owner = request.caller().map(|c| c.subject);
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
-        let source = convert::input_from_proto(req.input).map_err(invalid)?;
+        let source = Source::from_classify_input(req.input).map_err(invalid)?;
         let run = convert::classify_run(req.run).map_err(invalid)?;
         let mut accept = Accept::new(
             owner, run, req.metadata, req.request_id, req.wait_seconds, req.view,
@@ -477,7 +477,7 @@ impl Inference for InferenceService {
     async fn get_task(&self, request: Request<GetTaskRequest>) -> Result<Response<Task>, Status> {
         let caller = request.caller();
         let req = request.into_inner();
-        let view = convert::view_from_proto(req.view).map_err(Status::invalid_argument)?;
+        let view = View::from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "GetTask");
         let task = self
             .engine
@@ -493,7 +493,7 @@ impl Inference for InferenceService {
     ) -> Result<Response<TaskStream>, Status> {
         let caller = request.caller();
         let req = request.into_inner();
-        let view = convert::view_from_proto(req.view).map_err(Status::invalid_argument)?;
+        let view = View::from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "WatchTask");
         // Authorize first; the watch itself re-reads the task.
         self.engine
