@@ -26,7 +26,7 @@ A running server picks up an edited file with `apollo reload` (or `SIGHUP`), wit
 ### Units
 
 - **Sizes** are a bare byte count or a number with a binary suffix: `kb`/`kib`/`k`, `mb`/`mib`/`m`, `gb`/`gib`/`g`, `tb`/`tib`/`t` (all powers of 1024), or `b`. Case and spaces don't matter, and decimals such as `1.5gb` work. Zero in any spelling (`0`, `0mb`) means "no limit / off". A value that is not a size, or an empty one, fails config validation with an error naming the key.
-- **Durations** in `retention` and cache TTLs use compact forms like `30d`, `12h`, `90m`, `3600s`.
+- **Durations** in `retention` and cache TTLs use compact forms like `30d`, `12h`, `90m`, `3600s`: a whole number and one unit, `s`, `m`, `h`, `d` or `w`.
 
 ---
 
@@ -733,5 +733,5 @@ apollo revoke (--id ID | --token TOKEN | --subject NAME) [--config PATH]
 - **`config get|set|remove`** edit the file by **dotted key** (e.g. `models.nsfw.repo`), format‑preserving. `set` creates missing tables — and a default `[app]`‑only file — as needed.
 - **`hash`** prints the PDQ hash of each image given (directories are searched recursively), upright (EXIF orientation applied, as the server decodes it), so the hashes equal those a `pdq` model with `emit_hashes` returns. `--as-stored` hashes the pixels as stored instead, so the hashes equal those of Meta's PDQ tools. With `--category`, each line is a block-list entry (`<hash> <category>  # file (quality N)`) ready to append to a `hash_list`. Images below `--min-quality` are skipped with a note on stderr.
 - **`keygen`** prints a fresh public/secret PASERK keypair.
-- **`token`** signs an API token with the secret key. The key is read from `--secret-key-file` (a bare PASERK or `keygen` output), else the `APOLLO_SECRET_KEY` env var, else the server's local keypair file (`auth.key` in the state directory). `--expires` accepts `s`/`m`/`h`/`d` suffixes; omit it for a non‑expiring key. The token goes to stdout (it goes in the client's `authorization` metadata) and its id to stderr.
+- **`token`** signs an API token with the secret key. The key is read from `--secret-key-file` (a bare PASERK or `keygen` output), else the `APOLLO_SECRET_KEY` env var, else the server's local keypair file (`auth.key` in the state directory). `--expires` accepts `s`/`m`/`h`/`d`/`w` suffixes; omit it for a non‑expiring key. The token goes to stdout (it goes in the client's `authorization` metadata) and its id to stderr.
 - **`revoke`** adds a token id or a subject to the revocation file (see [Authentication](#auth--authentication)); running servers apply it within ~10 s.

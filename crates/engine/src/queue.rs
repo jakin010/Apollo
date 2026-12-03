@@ -376,11 +376,11 @@ impl Engine {
                 tick.tick().await;
                 let config = engine.config();
                 let retention = config.database.retention.as_deref().and_then(|spec| {
-                    let window = apollo_storage::retention::parse(spec);
-                    if window.is_none() {
+                    let window = spec.parse::<apollo_config::Duration>();
+                    if window.is_err() {
                         tracing::warn!(retention = %spec, "could not parse retention window; skipped");
                     }
-                    window.map(|w| w.as_secs())
+                    window.ok().map(apollo_config::Duration::as_secs)
                 });
                 let cache_ttl = config
                     .cache

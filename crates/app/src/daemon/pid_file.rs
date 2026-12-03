@@ -36,22 +36,22 @@ impl PidFile {
         // Another start can remove the file between our open and our lock;
         // the lock then holds a file nobody finds, so take the new one.
         for _ in 0..3 {
-            let file = open_pid_file(&path)?;
+            let file = Self::open(&path)?;
             match lock(&file) {
                 Ok(()) => {}
-                Err(fs::TryLockError::WouldBlock) => return Err(held_by_another(&path)),
-                Err(fs::TryLockError::Error(e)) if locks_unsupported(&e) => {
+                Err(fs::TryLockError::WouldBlock) => return Err(Self::held_by_another(&path)),
+                Err(fs::TryLockError::Error(e)) if Self::locks_unsupported(&e) => {
                     tracing::warn!(
                         pid_file = %path.display(),
                         error = %e,
                         "the PID file can't be locked here; checking its PID instead, which \
                          can't stop two starts at the same moment"
                     );
-                    if let Some(pid) = read_pid(&path)?
+                    if let Some(pid) = Self::read_at(&path)?
                         && pid != std::process::id()
                         && is_alive(pid)
                     {
-                        return Err(held_by_another(&path));
+                        return Err(Self::held_by_another(&path));
                     }
                 }
                 Err(fs::TryLockError::Error(e)) => {
@@ -59,7 +59,7 @@ impl PidFile {
                         .context(format!("locking PID file {}", path.display())));
                 }
             }
-            if !is_at(&file, &path)? {
+            if !Self::is_at(&file, &path)? {
                 continue;
             }
             let pid = std::process::id().to_string();
@@ -78,81 +78,81 @@ impl PidFile {
 
     /// Read the recorded PID, if a PID file exists.
     pub(crate) fn read() -> anyhow::Result<Option<u32>> {
-        read_pid(&pid_path()?)
+        Self::read_at(&pid_path()?)
+    }
+
+    /// Open the PID file at `path` for writing, without truncating it: another
+    /// process may hold it.
+    fn open(path: &Path) -> anyhow::Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening PID file {}", path.display()))
+    }
+
+    /// The error for a PID file at `path` that another process holds.
+    fn held_by_another(path: &Path) -> anyhow::Error {
+        match Self::read_at(path) {
+            Ok(Some(pid)) => anyhow!(
+                "apollo is already running (pid {pid}); its PID file is {}",
+                path.display()
+            ),
+            _ => anyhow!(
+                "apollo is already running: another process holds the PID file {}",
+                path.display()
+            ),
+        }
+    }
+
+    /// Whether `e` says the file system can't lock files at all (no `flock`,
+    /// or NFS without a lock daemon), rather than that this lock failed.
+    fn locks_unsupported(e: &std::io::Error) -> bool {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ENOLCK) {
+            return true;
+        }
+        e.kind() == std::io::ErrorKind::Unsupported
+    }
+
+    /// The PID recorded at `path`, if the file exists and holds one.
+    fn read_at(path: &Path) -> anyhow::Result<Option<u32>> {
+        match fs::read_to_string(path) {
+            Ok(s) => Ok(s.trim().parse::<u32>().ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+        }
+    }
+
+    /// Whether `path` still names the open `file`.
+    #[cfg(unix)]
+    fn is_at(file: &fs::File, path: &Path) -> anyhow::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let open = file
+            .metadata()
+            .with_context(|| format!("reading PID file {}", path.display()))?;
+        match fs::symlink_metadata(path) {
+            Ok(at) => Ok(at.dev() == open.dev() && at.ino() == open.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn is_at(_file: &fs::File, path: &Path) -> anyhow::Result<bool> {
+        Ok(path.exists())
     }
 }
 
 impl Drop for PidFile {
     fn drop(&mut self) {
         // A file at the path that isn't ours belongs to a later start.
-        if is_at(&self.file, &self.path).unwrap_or(false) {
+        if Self::is_at(&self.file, &self.path).unwrap_or(false) {
             let _ = fs::remove_file(&self.path);
         }
     }
-}
-
-/// Open the PID file at `path` for writing, without truncating it: another
-/// process may hold it.
-fn open_pid_file(path: &Path) -> anyhow::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("opening PID file {}", path.display()))
-}
-
-/// The error for a PID file at `path` that another process holds.
-fn held_by_another(path: &Path) -> anyhow::Error {
-    match read_pid(path) {
-        Ok(Some(pid)) => anyhow!(
-            "apollo is already running (pid {pid}); its PID file is {}",
-            path.display()
-        ),
-        _ => anyhow!(
-            "apollo is already running: another process holds the PID file {}",
-            path.display()
-        ),
-    }
-}
-
-/// Whether `e` says the file system can't lock files at all (no `flock`,
-/// or NFS without a lock daemon), rather than that this lock failed.
-fn locks_unsupported(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    if e.raw_os_error() == Some(libc::ENOLCK) {
-        return true;
-    }
-    e.kind() == std::io::ErrorKind::Unsupported
-}
-
-/// The PID recorded at `path`, if the file exists and holds one.
-fn read_pid(path: &Path) -> anyhow::Result<Option<u32>> {
-    match fs::read_to_string(path) {
-        Ok(s) => Ok(s.trim().parse::<u32>().ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
-    }
-}
-
-/// Whether `path` still names the open `file`.
-#[cfg(unix)]
-fn is_at(file: &fs::File, path: &Path) -> anyhow::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let open = file
-        .metadata()
-        .with_context(|| format!("reading PID file {}", path.display()))?;
-    match fs::symlink_metadata(path) {
-        Ok(at) => Ok(at.dev() == open.dev() && at.ino() == open.ino()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
-    }
-}
-
-#[cfg(not(unix))]
-fn is_at(_file: &fs::File, path: &Path) -> anyhow::Result<bool> {
-    Ok(path.exists())
 }
 
 #[cfg(test)]
@@ -169,7 +169,7 @@ mod tests {
         let path = dir.path().join("apollo.pid");
         let pid_file = PidFile::create_at(path.clone()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), ours());
-        assert_eq!(read_pid(&path).unwrap(), Some(std::process::id()));
+        assert_eq!(PidFile::read_at(&path).unwrap(), Some(std::process::id()));
         drop(pid_file);
         assert!(!path.exists(), "the PID file stayed");
     }

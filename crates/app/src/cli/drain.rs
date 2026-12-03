@@ -15,28 +15,30 @@ pub(super) struct DrainArgs {
     undo: bool,
 }
 
-pub(super) fn run(args: &DrainArgs) -> anyhow::Result<()> {
-    let pid = crate::daemon::PidFile::read()?
-        .ok_or_else(|| anyhow!("apollo is not running (or is still opening its database)"))?;
-    if !crate::daemon::is_alive(pid) {
-        return Err(anyhow!(
-            "apollo is not running (stale PID file for pid {pid})"
-        ));
+impl DrainArgs {
+    pub(super) fn run(&self) -> anyhow::Result<()> {
+        let pid = crate::daemon::PidFile::read()?
+            .ok_or_else(|| anyhow!("apollo is not running (or is still opening its database)"))?;
+        if !crate::daemon::is_alive(pid) {
+            return Err(anyhow!(
+                "apollo is not running (stale PID file for pid {pid})"
+            ));
+        }
+        let what = if self.undo { "undo its drain" } else { "drain" };
+        let outcome = self.request().with_context(|| {
+            format!("asking apollo (pid {pid}) to {what} (it answers once tasks are recovered)")
+        })?;
+        print!("{}", outcome.render());
+        Ok(())
     }
-    let what = if args.undo { "undo its drain" } else { "drain" };
-    let outcome = request(!args.undo).with_context(|| {
-        format!("asking apollo (pid {pid}) to {what} (it answers once tasks are recovered)")
-    })?;
-    print!("{}", outcome.render());
-    Ok(())
-}
 
-#[cfg(unix)]
-fn request(drain: bool) -> anyhow::Result<DrainOutcome> {
-    Client::local()?.drain(drain)
-}
+    #[cfg(unix)]
+    fn request(&self) -> anyhow::Result<DrainOutcome> {
+        Client::local()?.drain(!self.undo)
+    }
 
-#[cfg(not(unix))]
-fn request(_drain: bool) -> anyhow::Result<DrainOutcome> {
-    Err(anyhow!("`drain` is only supported on Unix platforms"))
+    #[cfg(not(unix))]
+    fn request(&self) -> anyhow::Result<DrainOutcome> {
+        Err(anyhow!("`drain` is only supported on Unix platforms"))
+    }
 }

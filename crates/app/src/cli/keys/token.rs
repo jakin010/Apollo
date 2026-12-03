@@ -1,8 +1,7 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use apollo_config::Config;
+use apollo_config::{Config, Duration};
 use clap::Args;
 use pasetors::claims::Claims;
 
@@ -62,9 +61,9 @@ impl TokenArgs {
             .map_err(|e| anyhow!("setting token id: {e}"))?;
         match &self.expires {
             Some(spec) => {
-                let d = parse_duration(spec)?;
+                let d = spec.parse::<Duration>()?;
                 claims
-                    .set_expires_in(&d)
+                    .set_expires_in(&d.into())
                     .map_err(|e| anyhow!("setting expiry: {e}"))?;
             }
             None => claims.non_expiring(),
@@ -76,27 +75,4 @@ impl TokenArgs {
         println!("{token}");
         Ok(())
     }
-}
-
-/// Parse a compact duration like `30d`, `12h`, `90m`, `45s`.
-pub(super) fn parse_duration(s: &str) -> Result<Duration> {
-    let s = s.trim();
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .ok_or_else(|| anyhow!("duration '{s}' needs a unit suffix (s/m/h/d)"))?;
-    let (num, unit) = s.split_at(split);
-    let n: u64 = num
-        .parse()
-        .with_context(|| format!("invalid number in duration '{s}'"))?;
-    let unit_secs = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        other => return Err(anyhow!("unknown duration unit '{other}' (use s/m/h/d)")),
-    };
-    let secs = n
-        .checked_mul(unit_secs)
-        .ok_or_else(|| anyhow!("duration '{s}' is too large"))?;
-    Ok(Duration::from_secs(secs))
 }

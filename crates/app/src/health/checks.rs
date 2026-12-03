@@ -50,20 +50,20 @@ impl Checks {
         &self, method: &Method, uri: &Uri, headers: &HeaderMap,
     ) -> Response<Body> {
         let Some(probe) = Probe::at(uri.path()) else {
-            return reply(StatusCode::NOT_FOUND, "not found\n".into());
+            return Self::reply(StatusCode::NOT_FOUND, "not found\n".into());
         };
         let allowed = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
         let mut response = if !allowed {
-            reply(
+            Self::reply(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed\n".into(),
             )
         } else {
             match probe {
-                Probe::Live => reply(StatusCode::OK, "ok\n".into()),
-                Probe::Load => reply_json(StatusCode::OK, &self.load_body(&self.lc.load())),
+                Probe::Live => Self::reply(StatusCode::OK, "ok\n".into()),
+                Probe::Load => Self::reply_json(StatusCode::OK, &self.load_body(&self.lc.load())),
                 Probe::Ready | Probe::Strict => {
-                    let verbose = wants_verbose(uri) && self.may_see_details(headers);
+                    let verbose = Self::wants_verbose(uri) && self.may_see_details(headers);
                     self.readiness(probe == Probe::Strict, verbose)
                 }
             }
@@ -96,14 +96,14 @@ impl Checks {
         let degraded = load.degraded();
         let mut response = if verbose {
             let reasons: Vec<&String> = phase_reason.iter().chain(&database_reason).collect();
-            reply_json(status, &self.verbose_body(&load, &reasons))
+            Self::reply_json(status, &self.verbose_body(&load, &reasons))
         } else {
             let body = match reason {
                 Some(reason) => format!("not ready: {reason}\n"),
                 None if degraded.is_empty() => "ok\n".into(),
                 None => format!("ok degraded: {}\n", degraded.join(",")),
             };
-            reply(status, body)
+            Self::reply(status, body)
         };
         if status == StatusCode::OK && !degraded.is_empty() {
             let flag = HeaderValue::from_static("1");
@@ -186,37 +186,37 @@ impl Checks {
             "restart_required": load.restart_required,
         })
     }
-}
 
-/// Whether the query asks for `verbose`.
-fn wants_verbose(uri: &Uri) -> bool {
-    uri.query().is_some_and(|query| {
-        query
-            .split('&')
-            .any(|pair| pair.split('=').next() == Some("verbose"))
-    })
+    /// Whether the query asks for `verbose`.
+    fn wants_verbose(uri: &Uri) -> bool {
+        uri.query().is_some_and(|query| {
+            query
+                .split('&')
+                .any(|pair| pair.split('=').next() == Some("verbose"))
+        })
+    }
+
+    /// A plain-text answer that no cache keeps.
+    fn reply(status: StatusCode, body: String) -> Response<Body> {
+        Self::answer(status, body, "text/plain; charset=utf-8")
+    }
+
+    /// A JSON answer that no cache keeps.
+    fn reply_json(status: StatusCode, body: &Value) -> Response<Body> {
+        Self::answer(status, format!("{body}\n"), "application/json")
+    }
+
+    fn answer(status: StatusCode, body: String, content_type: &'static str) -> Response<Body> {
+        let mut response = Response::new(Body::from(body));
+        *response.status_mut() = status;
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
 }
 
 /// `v` to 3 decimals.
 fn rounded(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
-}
-
-/// A plain-text answer that no cache keeps.
-fn reply(status: StatusCode, body: String) -> Response<Body> {
-    answer(status, body, "text/plain; charset=utf-8")
-}
-
-/// A JSON answer that no cache keeps.
-fn reply_json(status: StatusCode, body: &Value) -> Response<Body> {
-    answer(status, format!("{body}\n"), "application/json")
-}
-
-fn answer(status: StatusCode, body: String, content_type: &'static str) -> Response<Body> {
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }

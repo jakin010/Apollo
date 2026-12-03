@@ -40,7 +40,7 @@ pub(crate) use drain_outcome::DrainOutcome;
 pub(crate) use dto::ServerInfo;
 pub(crate) use reload_outcome::ReloadOutcome;
 #[cfg(unix)]
-pub(crate) use request::Request;
+use request::Request;
 #[cfg(unix)]
 pub(crate) use server::Server;
 #[cfg(unix)]

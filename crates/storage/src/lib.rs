@@ -8,7 +8,6 @@ mod dto;
 pub mod error;
 mod ext;
 mod lease;
-pub mod retention;
 mod storage;
 #[cfg(feature = "test-util")]
 // Test helpers: a failed unwrap is a failed test.

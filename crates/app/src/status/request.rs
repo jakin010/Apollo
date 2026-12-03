@@ -5,7 +5,7 @@ use tokio::net::UnixStream;
 
 /// What a client asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Request {
+pub(super) enum Request {
     Status,
     Reload,
     Drain,

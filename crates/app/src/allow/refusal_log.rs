@@ -15,7 +15,7 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// at most once a minute, and at most [`MAX_LINES`] lines a minute in all;
 /// the rest go into a summary, logged once a minute. IPv6 sources are
 /// grouped by /64.
-pub(crate) struct RefusalLog {
+pub(super) struct RefusalLog {
     listener: &'static str,
     local: SocketAddr,
     field: &'static str,
@@ -32,7 +32,7 @@ pub(crate) struct RefusalLog {
 }
 
 impl RefusalLog {
-    pub(crate) fn new(
+    pub(super) fn new(
         listener: &'static str, local: SocketAddr, field: &'static str, now: Instant,
     ) -> Self {
         Self {
@@ -49,7 +49,7 @@ impl RefusalLog {
     }
 
     /// A refusal of `peer` at `now`: the line to log, if it gets one.
-    pub(crate) fn refused(&mut self, peer: IpAddr, now: Instant) -> Option<String> {
+    pub(super) fn refused(&mut self, peer: IpAddr, now: Instant) -> Option<String> {
         let peer = peer.to_canonical();
         let source = Self::source_of(peer);
         if now.saturating_duration_since(self.minute) >= MINUTE {
@@ -94,7 +94,7 @@ impl RefusalLog {
     }
 
     /// The summary of the refusals left out since the last one, if any.
-    pub(crate) fn summary(&mut self) -> Option<String> {
+    pub(super) fn summary(&mut self) -> Option<String> {
         if self.skipped == 0 {
             return None;
         }

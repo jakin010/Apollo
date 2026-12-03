@@ -4,6 +4,7 @@
 //! - [`Config::load`] — discovery + parsing (resolution order); [`Overrides`] for one run
 //! - [`Config::validate`] — invariants (reference integrity, sampling params, ...)
 //! - [`ConfigDocument`] — format-preserving `get` / `set` / `remove` + default creation
+//! - [`Duration`] — a length of time as a person writes it (`30d`)
 //! - [`Allowlist`] — the peers a monitoring listener admits
 //! - [`ConfigError`] — what can go wrong
 
@@ -16,6 +17,7 @@ mod config;
 mod database;
 mod defaults;
 mod document;
+mod duration;
 mod error;
 mod health_config;
 mod limits_config;
@@ -36,6 +38,7 @@ pub use cache_config::CacheConfig;
 pub use config::{Config, Overrides};
 pub use database::{Backend, DatabaseConfig, PostgresConfig, SqliteConfig, SurrealdbConfig};
 pub use document::ConfigDocument;
+pub use duration::{Duration, DurationError};
 pub use error::ConfigError;
 pub use health_config::HealthConfig;
 pub use limits_config::LimitsConfig;

@@ -1,11 +1,8 @@
-use std::time::Duration;
-
 use apollo_storage::{SharedKey, Storage};
 use pasetors::claims::Claims;
 
 use super::publish_key::KeyPublished;
 use super::revoke::token_id_of;
-use super::token::parse_duration;
 use crate::auth::Keypair;
 use crate::testing::db_in;
 
@@ -61,22 +58,4 @@ fn token_id_is_read_from_the_token() {
     let err = token_id_of(&mint(None)).unwrap_err().to_string();
     assert!(err.contains("--subject ci"), "{err}");
     assert!(token_id_of("garbage").is_err());
-}
-
-#[test]
-fn a_duration_past_u64_seconds_is_an_error_naming_it() {
-    assert_eq!(
-        parse_duration(" 2d ").unwrap(),
-        Duration::from_secs(172_800)
-    );
-    for spec in [
-        "213503982334602d",
-        "5124095576030432h",
-        "307445734561825861m",
-    ] {
-        let err = parse_duration(spec).unwrap_err().to_string();
-        assert_eq!(err, format!("duration '{spec}' is too large"));
-    }
-    assert!(parse_duration("213503982334601d").is_ok());
-    assert!(parse_duration("18446744073709551615s").is_ok());
 }
