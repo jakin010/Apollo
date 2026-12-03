@@ -1060,6 +1060,57 @@ async fn exercise_delete(store: &dyn Storage) {
     );
 }
 
+/// Deletes racing a run that saves checkpoints as fast as it can (through
+/// `other`): a save in progress as the task is deleted either lands before the
+/// delete, which removes it, or is refused. Many saves fall in one second, so
+/// what each writes must not depend on the second.
+async fn exercise_deletes_racing_checkpoints(store: &dyn Storage, other: &dyn Storage) {
+    for round in 0..30u32 {
+        let (id, token) = (format!("race-{round}"), format!("tok-race-{round}"));
+        let fence = Fence::Claim(&token);
+        store
+            .create_task(
+                &sample_task(&id),
+                Some(&lease(&token, "n1", Duration::from_secs(60))),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_model_result(&id, 0, "nsfw", &ModelResult::processing(), fence)
+            .await
+            .unwrap();
+        let scan = async {
+            let mut written = 0u32;
+            for i in 0u32.. {
+                let frames: Vec<Sample> = (0..20)
+                    .map(|k| Sample::frame(i * 20 + k, f64::from(i), Classification::default()))
+                    .collect();
+                match other.append_samples(&id, 0, "nsfw", &frames, fence).await {
+                    Ok(true) => written += 1,
+                    Ok(false) => break,
+                    // It may lose to the delete; the next one is refused.
+                    Err(_) => {}
+                }
+            }
+            written
+        };
+        let delete = async {
+            tokio::time::sleep(Duration::from_millis(30 + u64::from(round % 7))).await;
+            store.delete_task(&id).await
+        };
+        let (written, deleted) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(scan, delete)
+        })
+        .await
+        .expect("the scan is stopped by the delete");
+        assert!(written > 0, "round {round}: the scan was running");
+        assert!(deleted.unwrap().unwrap().deleted_now);
+        let left = store.load_samples(&id, 0, "nsfw").await.unwrap();
+        assert!(left.is_empty(), "round {round}: {} frames left", left.len());
+    }
+}
+
 /// A delete while the task's run keeps saving checkpoints (through `other`, a
 /// connection of its own): it goes through, takes every frame, and no later
 /// checkpoint is written.
@@ -2664,6 +2715,7 @@ async fn sqlite_backend_contract() {
     exercise_delete(&store).await;
     let other = SqliteStorage::connect(&cfg).await.unwrap();
     exercise_delete_of_a_running_scan(&store, &other).await;
+    exercise_deletes_racing_checkpoints(&store, &other).await;
     exercise_reads_during_a_delete(&store, &other).await;
     exercise_blocklist(&store, &other).await;
     exercise_blocklist_references(&store).await;
@@ -2784,6 +2836,7 @@ async fn surreal_backend_contract() {
         exercise_delete(&store).await;
         let other = SurrealStorage::connect(&other_cfg).await.unwrap();
         exercise_delete_of_a_running_scan(&store, &other).await;
+        exercise_deletes_racing_checkpoints(&store, &other).await;
         exercise_reads_during_a_delete(&store, &other).await;
         exercise_blocklist(&store, &other).await;
         exercise_blocklist_references(&store).await;
