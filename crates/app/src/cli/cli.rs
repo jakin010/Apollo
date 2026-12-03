@@ -53,7 +53,7 @@ impl Cli {
             Command::Reload(args) => reload::run(&args),
             Command::Drain(args) => drain::run(&args),
             Command::Config(cmd) => config::run(cmd),
-            Command::Calibrate(args) => calibrate::run(args),
+            Command::Calibrate(args) => args.run(),
             Command::Hash(args) => hash::run(&args),
             Command::Keygen(args) => args.run(),
             Command::Token(args) => args.run(),
