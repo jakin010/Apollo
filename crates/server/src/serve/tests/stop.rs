@@ -3,9 +3,9 @@ use std::time::Duration;
 use apollo_proto::ClassifyRequest;
 use tonic_health::pb::health_check_response::ServingStatus as Wire;
 
-use super::held_upload;
 use crate::testing::{
-    NSFW, classify_data, ends_within, fixture, fixture_with, serve_stoppable, staged, stored_task,
+    NSFW, classify_data, ends_within, fixture, fixture_with, held_upload, serve_stoppable, staged,
+    stored_task,
 };
 
 async fn health_client(

@@ -11,12 +11,14 @@ use apollo_proto::inference_server::Inference;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
-use super::{blake3_hex, served, stream_of};
 use crate::auth::AuthInterceptor;
 use crate::ext::{OVERLOADED_HEADER, StatusExt};
 use crate::inference::inference_service::InferenceService;
 use crate::serve::serve_with_shutdown;
-use crate::testing::{NSFW, as_caller, classify_data, fixture, fixture_with, stored_task, uploads};
+use crate::testing::{
+    NSFW, as_caller, blake3_hex, classify_data, fixture, fixture_with, served, stored_task,
+    stream_of, uploads,
+};
 
 #[tokio::test]
 async fn bad_requests_are_rejected_and_leave_no_upload() {

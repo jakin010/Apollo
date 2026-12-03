@@ -3,9 +3,8 @@ use apollo_proto::inference_server::Inference;
 use apollo_proto::{CancelTaskRequest, ListTasksRequest, Task};
 use tonic::{Request, Response, Status};
 
-use super::get;
 use crate::inference::inference_service::InferenceService;
-use crate::testing::{as_caller, fixture, stored_task};
+use crate::testing::{as_caller, fixture, get_request, stored_task};
 
 #[tokio::test]
 async fn tasks_are_scoped_to_their_owner() {
@@ -26,30 +25,30 @@ async fn tasks_are_scoped_to_their_owner() {
     // Owner, admin, and an auth-disabled server may read it.
     assert_eq!(
         ok(svc
-            .get_task(as_caller(get("alice-task"), Some("alice"), false))
+            .get_task(as_caller(get_request("alice-task"), Some("alice"), false))
             .await),
         "alice-task"
     );
     assert_eq!(
         ok(svc
-            .get_task(as_caller(get("alice-task"), Some("ops"), true))
+            .get_task(as_caller(get_request("alice-task"), Some("ops"), true))
             .await),
         "alice-task"
     );
     assert_eq!(
         ok(svc
-            .get_task(as_caller(get("alice-task"), None, false))
+            .get_task(as_caller(get_request("alice-task"), None, false))
             .await),
         "alice-task"
     );
 
     // Another subject gets exactly what an unknown id gets.
     let other = denied(
-        svc.get_task(as_caller(get("alice-task"), Some("bob"), false))
+        svc.get_task(as_caller(get_request("alice-task"), Some("bob"), false))
             .await,
     );
     let missing = denied(
-        svc.get_task(as_caller(get("no-such"), Some("bob"), false))
+        svc.get_task(as_caller(get_request("no-such"), Some("bob"), false))
             .await,
     );
     assert_eq!(other.code(), tonic::Code::NotFound);
@@ -61,7 +60,7 @@ async fn tasks_are_scoped_to_their_owner() {
     // Ownerless tasks (submitted without auth) are admin-only once auth is on.
     assert_eq!(
         denied(
-            svc.get_task(as_caller(get("anon-task"), Some("alice"), false))
+            svc.get_task(as_caller(get_request("anon-task"), Some("alice"), false))
                 .await
         )
         .code(),
@@ -69,7 +68,7 @@ async fn tasks_are_scoped_to_their_owner() {
     );
     assert_eq!(
         ok(svc
-            .get_task(as_caller(get("anon-task"), Some("ops"), true))
+            .get_task(as_caller(get_request("anon-task"), Some("ops"), true))
             .await),
         "anon-task"
     );

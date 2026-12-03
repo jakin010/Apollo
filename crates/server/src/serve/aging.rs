@@ -21,17 +21,17 @@ use super::connection::Connection;
 
 /// How long connections stay open.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Aging {
+pub(super) struct Aging {
     /// A connection is told to finish this long after it opened, give or
     /// take 10%.
-    pub(crate) age: Duration,
+    pub(super) age: Duration,
     /// It is cut this long after that.
-    pub(crate) grace: Duration,
+    pub(super) grace: Duration,
 }
 
 impl Aging {
     /// From `[app]`'s seconds; `None` when the age is 0 (off).
-    pub(crate) fn from_secs(age: u32, grace: u32) -> Option<Self> {
+    pub(super) fn from_secs(age: u32, grace: u32) -> Option<Self> {
         (age > 0).then(|| Self {
             age: Duration::from_secs(age.into()),
             grace: Duration::from_secs(grace.into()),
@@ -51,7 +51,7 @@ impl Aging {
     /// it to finish at its age and cuts it `grace` later. Once `incoming` ends
     /// (the stop), every open connection is told to finish at once; this ends
     /// when they have.
-    pub(crate) async fn serve<S>(self, router: Router, incoming: S)
+    pub(super) async fn serve<S>(self, router: Router, incoming: S)
     where
         S: Stream<Item = io::Result<Connection>>,
     {

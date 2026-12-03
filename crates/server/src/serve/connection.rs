@@ -11,7 +11,7 @@ use tonic::transport::server::{Connected, TcpConnectInfo};
 
 /// An accepted connection, which fails once the server is dropped (or it is
 /// too old), so the calls still open on it end too.
-pub(crate) struct Connection {
+pub(super) struct Connection {
     pub(super) io: TcpStream,
     /// Ends when the connection is to be cut.
     cutting: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -33,7 +33,7 @@ impl Connection {
 
     /// This connection, also cut `limit` from now, and a receiver that ends
     /// once it is dropped.
-    pub(crate) fn cut_after(self, limit: Duration) -> (Self, oneshot::Receiver<()>) {
+    pub(super) fn cut_after(self, limit: Duration) -> (Self, oneshot::Receiver<()>) {
         let (closed, on_closed) = oneshot::channel();
         let (server, too_old) = (self.cutting, tokio::time::sleep(limit));
         let conn = Self {

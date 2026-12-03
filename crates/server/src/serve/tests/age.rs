@@ -5,14 +5,13 @@ use apollo_engine::Engine;
 use apollo_proto::ClassifyRequest;
 use tokio::io::AsyncWriteExt;
 
-use super::held_upload;
 use crate::auth::AuthInterceptor;
 use crate::health::Health;
 use crate::serve::aging::Aging;
 use crate::serve::serve::serve_aging;
 use crate::testing::{
-    NSFW, Served, classify_data, ends_within, fixture, fixture_with, serve_stoppable, staged,
-    stored_task,
+    NSFW, Served, classify_data, ends_within, fixture, fixture_with, held_upload, serve_stoppable,
+    staged, stored_task,
 };
 
 /// [`serve_stoppable`] with no drain timeout and connections aging as

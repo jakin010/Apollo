@@ -8,9 +8,11 @@ use apollo_proto::{
     CancelTaskRequest, DeleteTaskRequest, GetTaskRequest, ListTasksRequest, WatchTaskRequest,
 };
 
-use super::{get, served, stream_of};
 use crate::inference::inference_service::{Accept, InferenceService};
-use crate::testing::{NSFW, as_caller, classify_data, fixture_with, stored_task, uploads};
+use crate::testing::{
+    NSFW, as_caller, classify_data, fixture_with, get_request, served, stored_task, stream_of,
+    uploads,
+};
 
 #[tokio::test]
 async fn a_deleted_task_stays_as_a_tombstone_whose_key_is_refused() {
@@ -71,13 +73,13 @@ async fn a_deleted_task_stays_as_a_tombstone_whose_key_is_refused() {
 
     // GetTask and CancelTask show it as it is, to its owner only.
     let got = svc
-        .get_task(as_caller(get("alice-task"), Some("alice"), false))
+        .get_task(as_caller(get_request("alice-task"), Some("alice"), false))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(got, tomb);
     let err = svc
-        .get_task(as_caller(get("alice-task"), Some("bob"), false))
+        .get_task(as_caller(get_request("alice-task"), Some("bob"), false))
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::NotFound);

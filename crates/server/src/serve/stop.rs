@@ -20,7 +20,7 @@ use super::connection::Connection;
 /// listener is dropped, and `closed` fires so the server tells the open
 /// connections to finish. Each connection fails once `server`'s sender is
 /// dropped.
-pub(crate) fn incoming(
+pub(super) fn incoming(
     listener: TcpListener, lc: Lifecycle, closed: oneshot::Sender<()>, server: watch::Receiver<()>,
 ) -> impl Stream<Item = io::Result<Connection>> {
     // As tonic's own listener does: small gRPC frames go out at once.

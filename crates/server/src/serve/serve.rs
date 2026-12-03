@@ -98,7 +98,7 @@ pub async fn serve_on(
 }
 
 /// [`serve_on`], with connections told to finish at `aging`'s age, if any.
-pub(crate) async fn serve_aging(
+pub(super) async fn serve_aging(
     engine: Engine, listener: tokio::net::TcpListener, health: Health, auth: AuthInterceptor,
     tls: Option<TlsSettings>, aging: Option<Aging>,
 ) -> Result<(), tonic::transport::Error> {

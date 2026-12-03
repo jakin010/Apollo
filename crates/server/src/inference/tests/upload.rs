@@ -2,9 +2,10 @@ use apollo_proto::classify_chunk::Payload;
 use apollo_proto::{ClassifyChunk, Task};
 use tonic::Status;
 
-use super::{blake3_hex, served, stream_of};
 use crate::inference::inference_service::InferenceService;
-use crate::testing::{NSFW, classify_data, fixture, fixture_with, staged, uploads};
+use crate::testing::{
+    NSFW, blake3_hex, classify_data, fixture, fixture_with, served, staged, stream_of, uploads,
+};
 
 fn data_chunk(bytes: &[u8]) -> Result<ClassifyChunk, Status> {
     Ok(ClassifyChunk {

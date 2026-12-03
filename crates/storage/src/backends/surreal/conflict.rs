@@ -18,7 +18,7 @@ where
     loop {
         match op().await {
             Ok(v) => return Ok(v),
-            Err(e) if tries < 8 && e.to_string().contains("conflict") => {
+            Err(e) if e.is_conflict() && tries < 8 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
             }
@@ -110,6 +110,21 @@ mod tests {
         ]))
         .unwrap();
         assert!(e.is_conflict(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_error_marked_as_a_conflict_is_retried_whatever_its_text() {
+        let mut tries = 0;
+        let refused =
+            || surrealdb::Error::query("try again".into(), QueryError::TransactionConflict);
+        let res = retry_conflicts(|| {
+            tries += 1;
+            let first = tries == 1;
+            async move { if first { Err(refused()) } else { Ok(()) } }
+        })
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(tries, 2);
     }
 
     #[test]
