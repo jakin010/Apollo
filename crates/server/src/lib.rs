@@ -40,7 +40,7 @@ mod staged_upload;
 mod stop;
 mod webhook;
 
-pub use auth::{AuthInterceptor, AuthSettings, Caller, KeyError, Revocation, RevocationSource};
+pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, Revocation, RevocationSource};
 pub use blocklist::{BlocklistService, blocklist_service};
 pub use health::Health;
 pub use service::{

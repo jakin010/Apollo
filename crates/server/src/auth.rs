@@ -37,10 +37,17 @@ use pasetors::version4::V4;
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
 
-/// Failure parsing the configured PASERK public key.
+/// Failure setting up authentication.
 #[derive(Debug, thiserror::Error)]
-#[error("invalid PASETO public key: {0}")]
-pub struct KeyError(String);
+pub enum AuthError {
+    #[error("invalid PASETO public key: {0}")]
+    Key(String),
+    #[error("cannot read revocation file `{}`: {source}", path.display())]
+    RevocationFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
 
 /// The authenticated caller of an `Inference` or `Blocklist` RPC, attached to
 /// the request's extensions by [`AuthInterceptor`]. Absent when
@@ -207,12 +214,42 @@ impl Verifier {
         }
     }
 
+    /// The first read of the revocation file. A missing file means nothing is
+    /// revoked; any other read error is returned, so a server never starts
+    /// with an empty list it could not read.
+    fn load(&self) -> Result<(), AuthError> {
+        let Some(path) = &self.file else {
+            return Ok(());
+        };
+        self.read_file()
+            .map(|_| ())
+            .map_err(|source| AuthError::RevocationFile {
+                path: path.clone(),
+                source,
+            })
+    }
+
     /// Re-read the revocation file if it changed since the last load. A file
     /// that cannot be read keeps the previous list (fail closed); a deleted file
     /// clears it. Returns whether what is in force changed.
     fn reload(&self) -> bool {
+        match self.read_file() {
+            Ok(changed) => changed,
+            Err(e) => {
+                if let Some(path) = &self.file {
+                    tracing::error!(file = %path.display(), error = %e, "cannot read revocation file; keeping the previous list");
+                }
+                false
+            }
+        }
+    }
+
+    /// Read the revocation file if it changed since the last load and put it
+    /// in force. A read error changes nothing. Returns whether what is in
+    /// force changed.
+    fn read_file(&self) -> std::io::Result<bool> {
         let Some(path) = &self.file else {
-            return false;
+            return Ok(false);
         };
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         let mut loaded = self
@@ -220,7 +257,7 @@ impl Verifier {
             .lock()
             .expect("loaded_mtime lock poisoned");
         if mtime == *loaded && mtime.is_some() {
-            return false;
+            return Ok(false);
         }
         let next = match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -231,15 +268,12 @@ impl Verifier {
                 parsed
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Revocations::default(),
-            Err(e) => {
-                tracing::error!(file = %path.display(), error = %e, "cannot read revocation file; keeping the previous list");
-                return false;
-            }
+            Err(e) => return Err(e),
         };
         *loaded = mtime;
         drop(loaded);
         *self.from_file.lock().expect("from_file lock poisoned") = next;
-        self.apply()
+        Ok(self.apply())
     }
 }
 
@@ -256,14 +290,14 @@ impl AuthInterceptor {
         Self { verifier: None }
     }
 
-    /// Enforce authentication with `settings`. Loads the revocation file now;
-    /// with shared revocations, call
+    /// Enforce authentication with `settings`. Loads the revocation file now,
+    /// and fails when it exists but can't be read; with shared revocations, call
     /// [`load_shared_revocations`](Self::load_shared_revocations) before
     /// serving, and [`watch_revocations`](Self::watch_revocations) to pick up
     /// later changes.
-    pub fn new(settings: AuthSettings) -> Result<Self, KeyError> {
+    pub fn new(settings: AuthSettings) -> Result<Self, AuthError> {
         let key = AsymmetricPublicKey::<V4>::try_from(settings.public_key.as_str())
-            .map_err(|e| KeyError(e.to_string()))?;
+            .map_err(|e| AuthError::Key(e.to_string()))?;
         let verifier = Arc::new(Verifier {
             key,
             admins: settings.admin_subjects.into_iter().collect(),
@@ -276,7 +310,7 @@ impl AuthInterceptor {
             shared: settings.shared_revocations,
             db_failing: AtomicBool::new(false),
         });
-        verifier.reload();
+        verifier.load()?;
         Ok(Self {
             verifier: Some(verifier),
         })
@@ -632,6 +666,115 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(auth.verifier.as_ref().unwrap().reload());
         assert!(call(&mut auth, &t1).is_ok());
+    }
+
+    fn settings(keys: &Keys, file: Option<PathBuf>) -> AuthSettings {
+        AuthSettings {
+            public_key: keys.public.clone(),
+            admin_subjects: Vec::new(),
+            blocklist_subjects: Vec::new(),
+            revocation_file: file,
+            shared_revocations: None,
+        }
+    }
+
+    fn startup_error(file: &Path) -> String {
+        let k = keys();
+        match AuthInterceptor::new(settings(&k, Some(file.to_path_buf()))) {
+            Ok(_) => panic!("started with an unreadable revocation file"),
+            Err(e @ AuthError::RevocationFile { .. }) => e.to_string(),
+            Err(e) => panic!("wrong error: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_revocation_file_at_startup_revokes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = keys();
+        let mut auth = AuthInterceptor::new(settings(&k, Some(dir.path().join("absent")))).unwrap();
+        assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-1"))).is_ok());
+    }
+
+    #[test]
+    fn no_revocation_file_configured_starts() {
+        let k = keys();
+        let mut auth = AuthInterceptor::new(settings(&k, None)).unwrap();
+        assert!(call(&mut auth, &token(&k, Some("alice"), None)).is_ok());
+    }
+
+    #[test]
+    fn a_readable_revocation_file_is_in_force_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("revoked_tokens");
+        std::fs::write(&file, "id id-1\nnot a revocation\nsubject bob\n").unwrap();
+        let k = keys();
+        let mut auth = AuthInterceptor::new(settings(&k, Some(file))).unwrap();
+        assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-1"))).is_err());
+        assert!(call(&mut auth, &token(&k, Some("bob"), None)).is_err());
+        assert!(call(&mut auth, &token(&k, Some("alice"), Some("id-2"))).is_ok());
+    }
+
+    #[test]
+    fn a_revocation_file_that_is_a_directory_stops_startup_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("revoked_tokens");
+        std::fs::create_dir(&file).unwrap();
+        let message = startup_error(&file);
+        assert!(message.contains(&file.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn a_revocation_file_that_is_not_utf8_stops_startup_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("revoked_tokens");
+        std::fs::write(&file, b"id id-1\n\xff\xfe\n").unwrap();
+        let message = startup_error(&file);
+        assert!(message.contains(&file.display().to_string()), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revocation_file_without_read_permission_stops_startup_naming_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("revoked_tokens");
+        std::fs::write(&file, "id id-1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Running as root: permissions don't stop reads.
+            return;
+        }
+        let message = startup_error(&file);
+        assert!(message.contains(&file.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn an_invalid_public_key_is_a_key_error() {
+        let k = keys();
+        let mut bad = settings(&k, None);
+        bad.public_key = "k4.public.nope".into();
+        assert!(matches!(AuthInterceptor::new(bad), Err(AuthError::Key(_))));
+    }
+
+    #[test]
+    fn a_revocation_file_that_becomes_unreadable_later_keeps_the_previous_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("revoked_tokens");
+        std::fs::write(&file, "id id-1\n").unwrap();
+        let k = keys();
+        let mut auth = AuthInterceptor::new(settings(&k, Some(file.clone()))).unwrap();
+        let t1 = token(&k, Some("alice"), Some("id-1"));
+        assert!(call(&mut auth, &t1).is_err());
+        std::fs::write(&file, b"\xff\n").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(!auth.verifier.as_ref().unwrap().reload());
+        assert!(call(&mut auth, &t1).is_err(), "still revoked");
     }
 
     #[test]
