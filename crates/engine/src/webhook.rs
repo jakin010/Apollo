@@ -17,7 +17,7 @@ use apollo_domain::{Task, TaskState};
 use apollo_storage::{ClaimMode, Delivery, PendingWebhook};
 
 use crate::live::Live;
-use crate::{Engine, Inner, aggregate};
+use crate::{Engine, Inner};
 
 /// An error from a webhook delivery attempt.
 #[derive(Debug, thiserror::Error)]
@@ -113,8 +113,8 @@ impl Engine {
             return Pushed::Done;
         }
         if kind == EventKind::Finished
-            && !aggregate::task_terminal(task.state)
-            && aggregate::task_terminal(aggregate::task_state_for(&task))
+            && !task.state.is_terminal()
+            && task.state_from_items().is_terminal()
         {
             // The task's rollup didn't land (a storage error as its last item
             // finished): do it now, so the finished event goes out rather than
@@ -123,11 +123,11 @@ impl Engine {
             match self.load_task_for_webhook(task_id).await {
                 // Deleted meanwhile.
                 Some(t) if t.state == TaskState::Deleted => return Pushed::Done,
-                Some(t) if aggregate::task_terminal(t.state) => task = t,
+                Some(t) if t.state.is_terminal() => task = t,
                 _ => return Pushed::Failed,
             }
         }
-        let finished = aggregate::task_terminal(task.state);
+        let finished = task.state.is_terminal();
         let kind = match kind {
             EventKind::Progress if finished => return Pushed::Done,
             EventKind::Finished if !finished => EventKind::Progress,

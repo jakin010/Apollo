@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime};
 use apollo_domain::{Input, Task, TaskError, TaskState};
 use apollo_storage::Renewal;
 
-use crate::aggregate;
 use crate::error::EngineError;
 use crate::lease::{MAX_RESUME_ATTEMPTS, Running, Scope};
 use crate::{Engine, Phase, Reservation};
@@ -142,7 +141,7 @@ impl Engine {
                 && now.state == TaskState::Cancelled
             {
                 for (idx, item) in now.items.iter().enumerate() {
-                    if !aggregate::item_terminal(item.state) {
+                    if !item.state.is_terminal() {
                         self.cancel_item(&task.id, idx).await;
                     }
                 }
@@ -153,7 +152,7 @@ impl Engine {
             "task interrupted by {MAX_RESUME_ATTEMPTS} crashes; giving up"
         ));
         for (idx, item) in task.items.iter().enumerate() {
-            if !aggregate::item_terminal(item.state) {
+            if !item.state.is_terminal() {
                 self.fail_item(&task.id, idx, item, err.clone()).await;
             }
         }

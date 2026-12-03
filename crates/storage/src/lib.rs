@@ -204,24 +204,6 @@ pub struct TaskPage {
     pub next: Option<TaskCursor>,
 }
 
-/// Whether a task in `state` is finished (it gets a `finished_at`). A
-/// deleted task is never written by [`Storage::set_task_state`]; it counts as
-/// finished all the same.
-pub(crate) fn is_terminal(state: TaskState) -> bool {
-    matches!(
-        state,
-        TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Deleted
-    )
-}
-
-/// Whether an item in `state` is finished (its finished webhook is due).
-pub(crate) fn item_terminal(state: ItemState) -> bool {
-    matches!(
-        state,
-        ItemState::Completed | ItemState::Failed | ItemState::Cancelled
-    )
-}
-
 /// The stored form of a task's metadata (`None` when empty).
 pub(crate) fn metadata_to_json(
     metadata: &std::collections::BTreeMap<String, String>,

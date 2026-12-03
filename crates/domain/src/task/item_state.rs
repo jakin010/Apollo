@@ -30,6 +30,14 @@ impl ItemState {
             ItemState::Cancelled => "cancelled",
         }
     }
+
+    /// Whether an item in this state is finished (its finished webhook is due).
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            ItemState::Completed | ItemState::Failed | ItemState::Cancelled
+        )
+    }
 }
 
 impl FromStr for ItemState {

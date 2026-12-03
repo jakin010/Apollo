@@ -166,7 +166,7 @@ async fn nobody_takes_over_a_dead_instances_task() {
             .log
             .count(|who, c| who == "b" && matches!(c, Call::Claim(id, Some(1)) if *id == t));
         assert!(
-            claimed == 1 && finished(fleet.task(&t).await.state),
+            claimed == 1 && fleet.task(&t).await.state.is_terminal(),
             "B never took over the task of the instance that died: after {took:?} \
              it is {state:?}, B's claims {claimed}"
         );

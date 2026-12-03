@@ -195,7 +195,7 @@ impl Engine {
         let _reservation = reservation;
 
         // recover() already re-fired webhooks for terminal items.
-        if aggregate::item_terminal(item.state) {
+        if item.state.is_terminal() {
             return;
         }
         // Cancelled before this item started: mark it and stop.
@@ -1236,10 +1236,10 @@ impl Engine {
                 return false;
             }
         };
-        let state = if aggregate::task_terminal(task.state) {
+        let state = if task.state.is_terminal() {
             task.state
         } else {
-            let desired = aggregate::task_state_for(&task);
+            let desired = task.state_from_items();
             if desired != task.state
                 && let Err(e) = self
                     .inner
@@ -1256,12 +1256,7 @@ impl Engine {
         // them, remove any staged upload files. They persist across restarts (so
         // resume can re-read them) and are cleaned exactly here — including for
         // cancelled and failed tasks.
-        if aggregate::task_terminal(state)
-            && task
-                .items
-                .iter()
-                .all(|it| aggregate::item_terminal(it.state))
-        {
+        if state.is_terminal() && task.items.iter().all(|it| it.state.is_terminal()) {
             self.cleanup_uploads(&task.items);
         }
         true

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Item, TaskState};
+use super::{Item, ItemState, TaskError, TaskState};
 
 /// The longest a `Classify` may wait for its task (`wait_seconds`).
 pub const MAX_WAIT_SECONDS: u32 = 300;
@@ -51,5 +51,32 @@ impl Task {
             updated_at: 0,
             finished_at: None,
         }
+    }
+
+    /// The task state implied by its items: once every item is terminal, `Failed`
+    /// when every item failed and `Completed` otherwise; until then `Processing`.
+    /// The single source of truth for the task-completion invariant — the
+    /// scheduler rolls the task up through this as each item finishes.
+    pub fn state_from_items(&self) -> TaskState {
+        if !self.items.iter().all(|it| it.state.is_terminal()) {
+            TaskState::Processing
+        } else if !self.items.is_empty()
+            && self.items.iter().all(|it| it.state == ItemState::Failed)
+        {
+            TaskState::Failed
+        } else {
+            TaskState::Completed
+        }
+    }
+
+    /// Why the task failed: its (first) failed item's error.
+    pub fn error(&self) -> Option<&TaskError> {
+        if self.state != TaskState::Failed {
+            return None;
+        }
+        self.items
+            .iter()
+            .filter(|it| it.state == ItemState::Failed)
+            .find_map(|it| it.error.as_ref())
     }
 }

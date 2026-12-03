@@ -503,7 +503,7 @@ impl Log {
         let finished_one = self.count(|w, c| {
             w == who
                 && matches!(c, Call::SetItemState(id, _, state, true)
-                    if id == task && crate::aggregate::item_terminal(*state))
+                    if id == task && state.is_terminal())
         }) > 0;
         if finished_one {
             self.delivered(who, task).await;
@@ -1296,10 +1296,6 @@ fn ppm(w: u32, h: u32, seed: u8) -> Vec<u8> {
 /// The cache's key for `bytes` (lowercase hex BLAKE3).
 fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
-}
-
-fn finished(state: TaskState) -> bool {
-    crate::aggregate::task_terminal(state)
 }
 
 /// Not ignored: checks the harness itself, so it runs wherever a SurrealDB

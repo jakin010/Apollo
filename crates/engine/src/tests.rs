@@ -1745,9 +1745,7 @@ async fn wait_delivered(storage: &Arc<dyn Storage>, id: &str, limit: Duration) {
     loop {
         let task = storage.get_task(id).await.unwrap().unwrap();
         let pending = storage.items_pending_webhook().await.unwrap();
-        if crate::aggregate::item_terminal(task.items[0].state)
-            && !pending.iter().any(|p| p.task_id == id)
-        {
+        if task.items[0].state.is_terminal() && !pending.iter().any(|p| p.task_id == id) {
             return;
         }
         assert!(Instant::now() < deadline, "still pending: {pending:?}");
@@ -2228,7 +2226,7 @@ async fn classify_hash_output(
     let deadline = Instant::now() + Duration::from_secs(10);
     let task = loop {
         let task = storage.get_task(&id).await.unwrap().unwrap();
-        if crate::aggregate::task_terminal(task.state) {
+        if task.state.is_terminal() {
             break task;
         }
         assert!(Instant::now() < deadline, "{id} didn't finish");
@@ -2378,7 +2376,7 @@ async fn a_task_reports_its_inputs_blake3_without_the_cache() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let task = loop {
         let task = storage.get_task(&id).await.unwrap().unwrap();
-        if crate::aggregate::task_terminal(task.state) {
+        if task.state.is_terminal() {
             break task;
         }
         assert!(Instant::now() < deadline, "{id} didn't finish");
@@ -2415,7 +2413,7 @@ async fn an_upload_hashed_by_its_caller_is_not_hashed_again() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let task = loop {
         let task = storage.get_task(&id).await.unwrap().unwrap();
-        if crate::aggregate::task_terminal(task.state) {
+        if task.state.is_terminal() {
             break task;
         }
         assert!(Instant::now() < deadline, "{id} didn't finish");
@@ -4494,7 +4492,7 @@ async fn wait_terminal(storage: &Arc<dyn Storage>, id: &str) -> Task {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let task = storage.get_task(id).await.unwrap().unwrap();
-        if crate::aggregate::task_terminal(task.state) {
+        if task.state.is_terminal() {
             return task;
         }
         assert!(Instant::now() < deadline, "{id} didn't finish");

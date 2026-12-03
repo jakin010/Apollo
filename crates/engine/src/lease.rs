@@ -20,7 +20,7 @@ use apollo_domain::{ErrorKind, Input, Task, TaskError, TaskState};
 use apollo_storage::{ClaimMode, Claimable, Fence, Held, Lease, Renewal, StorageError, TaskCursor};
 
 use crate::error::{EngineError, Overload};
-use crate::{Engine, Inner, Phase, Reservation, Run, aggregate};
+use crate::{Engine, Inner, Phase, Reservation, Run};
 
 /// Resume attempts before a task is declared poison and failed.
 pub(crate) const MAX_RESUME_ATTEMPTS: u32 = 3;
@@ -364,9 +364,7 @@ impl Engine {
                             // Finished or cancelled elsewhere (a cancel through
                             // another instance, say): the items stop and finish
                             // as cancelled.
-                            if aggregate::task_terminal(state)
-                                && !run.cancel.swap(true, Ordering::SeqCst)
-                            {
+                            if state.is_terminal() && !run.cancel.swap(true, Ordering::SeqCst) {
                                 tracing::info!(task = %run.task_id, state = state.as_str(), "task finished elsewhere; stopping it");
                                 self.inner.cancelled.notify_waiters();
                             }
@@ -872,11 +870,7 @@ impl Engine {
     /// Whether every unfinished item of `task` can run here: its models (or
     /// pipeline, unchanged) are configured and take its input.
     pub(crate) fn runs_here(&self, task: &Task) -> Result<(), String> {
-        for item in task
-            .items
-            .iter()
-            .filter(|i| !aggregate::item_terminal(i.state))
-        {
+        for item in task.items.iter().filter(|i| !i.state.is_terminal()) {
             let run = match &item.pipeline {
                 Some(name) => Run::Pipeline(name.clone()),
                 None => Run::Models(item.models.clone()),
@@ -899,7 +893,7 @@ impl Engine {
         task.items
             .iter()
             .map(|item| {
-                if aggregate::item_terminal(item.state) {
+                if item.state.is_terminal() {
                     Ok(self.reserve_resumed(&item.models))
                 } else {
                     self.reserve(&item.models)
@@ -924,7 +918,7 @@ impl Engine {
     /// Fail every unfinished item of `task` with `err`, and roll it up.
     async fn fail_unfinished(&self, task: &Task, err: TaskError) {
         for (idx, item) in task.items.iter().enumerate() {
-            if !aggregate::item_terminal(item.state) {
+            if !item.state.is_terminal() {
                 self.fail_item(&task.id, idx, item, err.clone()).await;
             }
         }

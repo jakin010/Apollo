@@ -1044,7 +1044,7 @@ impl Storage for SurrealStorage {
     async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
         // Conditional on the current state, like `cancel_task_if_active`, and
         // on the claim.
-        let query = if crate::is_terminal(state) {
+        let query = if state.is_terminal() {
             "UPDATE type::record('task', $tid) SET state = $state, updated_at = $ts, finished_at = $ts
              WHERE state IN ['queued', 'processing'] AND ($fence = NONE OR claim = $fence)
              RETURN VALUE state"
@@ -1088,7 +1088,7 @@ impl Storage for SurrealStorage {
         &self, task_id: &str, item: usize, state: ItemState, error: Option<&TaskError>,
         fence: Fence<'_>, delivery: Delivery<'_>,
     ) -> Result<bool> {
-        let finish = crate::item_terminal(state);
+        let finish = state.is_terminal();
         let q = self
             .db
             .query(if finish {

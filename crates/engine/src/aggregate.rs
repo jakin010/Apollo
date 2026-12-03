@@ -1,56 +1,11 @@
-//! Result and lifecycle-state assembly.
+//! Result assembly.
 
 use std::collections::BTreeMap;
 
 use apollo_config::Aggregation;
-use apollo_domain::{
-    Classification, ItemState, ListMatch, PerceptualHash, Sample, Scan, Segment, Task, TaskError,
-    TaskState,
-};
+use apollo_domain::{Classification, ListMatch, PerceptualHash, Sample, Scan, Segment};
 use apollo_inference::PdqHash;
 use apollo_media::Confirm;
-
-/// Whether an item has reached a terminal state.
-pub(crate) fn item_terminal(state: ItemState) -> bool {
-    matches!(
-        state,
-        ItemState::Completed | ItemState::Failed | ItemState::Cancelled
-    )
-}
-
-/// Whether a task has reached a terminal (final) state. A deleted task (a
-/// tombstone) is terminal too: nothing about it changes any more.
-pub(crate) fn task_terminal(state: TaskState) -> bool {
-    matches!(
-        state,
-        TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Deleted
-    )
-}
-
-/// The task state implied by its items: once every item is terminal, `Failed`
-/// when every item failed and `Completed` otherwise; until then `Processing`.
-/// The single source of truth for the task-completion invariant — the
-/// scheduler rolls the task up through this as each item finishes.
-pub(crate) fn task_state_for(task: &Task) -> TaskState {
-    if !task.items.iter().all(|it| item_terminal(it.state)) {
-        TaskState::Processing
-    } else if !task.items.is_empty() && task.items.iter().all(|it| it.state == ItemState::Failed) {
-        TaskState::Failed
-    } else {
-        TaskState::Completed
-    }
-}
-
-/// Why a task failed: its (first) failed item's error.
-pub fn task_error(task: &Task) -> Option<&TaskError> {
-    if task.state != TaskState::Failed {
-        return None;
-    }
-    task.items
-        .iter()
-        .filter(|it| it.state == ItemState::Failed)
-        .find_map(|it| it.error.as_ref())
-}
 
 /// What counts as flagged in a scan: the model's trigger labels and threshold,
 /// and the strategy's confirmation rule (if any).
@@ -483,28 +438,5 @@ mod tests {
         // but the entry the frame matched is still listed, from the raw frame.
         assert!((nsfw(&out) - 0.3).abs() < 1e-6);
         assert_eq!(out.aggregated.matches, [ListMatch { at: 5.0, ..entry }]);
-    }
-
-    #[test]
-    fn a_task_whose_only_item_failed_is_failed() {
-        use apollo_domain::{Input, Item, Url};
-        let mut item = Item::new(
-            Input::Image(Url {
-                main: "x".into(),
-                fallback: None,
-            }),
-            vec!["m".into()],
-            None,
-        );
-        item.state = ItemState::Failed;
-        item.error = Some(TaskError::fetch("unreachable"));
-        let mut task = Task::new("t", vec![item.clone()], None);
-        assert_eq!(task_state_for(&task), TaskState::Failed);
-        task.state = TaskState::Failed;
-        assert_eq!(task_error(&task).unwrap().message, "unreachable");
-
-        item.state = ItemState::Completed;
-        task.items.push(item);
-        assert_eq!(task_state_for(&task), TaskState::Completed);
     }
 }

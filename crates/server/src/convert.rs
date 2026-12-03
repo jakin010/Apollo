@@ -459,7 +459,7 @@ pub(crate) fn list_version_to_proto(written: &ListVersion) -> pb::WriteHashesRes
 /// (its first item); each of its models gets a result, in run order.
 pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
     let state = task_state_to_proto(t.state);
-    let error = apollo_engine::task_error(&t).cloned().map(error_to_proto);
+    let error = t.error().cloned().map(error_to_proto);
     let cancelled = t.state == dom::TaskState::Cancelled;
     let dom::Task {
         id,

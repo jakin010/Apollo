@@ -18,7 +18,6 @@ use apollo_storage::{
     StorageError, TaskCursor, TaskPage, TaskQuery,
 };
 
-use crate::aggregate;
 use crate::error::EngineError;
 use crate::{Engine, Phase};
 
@@ -444,7 +443,7 @@ impl TaskWatch {
                 }
                 continue;
             }
-            self.done = aggregate::task_terminal(task.state);
+            self.done = task.state.is_terminal();
             self.last = Some(task.clone());
             return Ok(Some(task));
         }

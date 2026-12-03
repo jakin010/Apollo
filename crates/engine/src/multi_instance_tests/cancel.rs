@@ -56,7 +56,7 @@ async fn finishing_overwrites_a_cancel_from_another_instance() {
         // to write it failed.
         let hold = a.hold_storage(
             1,
-            |c| matches!(c, Call::SetTaskState(_, s, _) if finished(*s)),
+            |c| matches!(c, Call::SetTaskState(_, s, _) if s.is_terminal()),
         );
         let t = a.submit(refused()).await.id;
         hold.entered("a marks the task failed").await;

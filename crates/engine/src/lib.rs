@@ -63,7 +63,6 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
-pub use aggregate::task_error;
 pub use apollo_storage::{DeletedTask, ListVersion, StorageError, TaskCursor, TaskPage, TaskQuery};
 pub use blocklist::{BLOCKLIST_WRITE_MAX, BlocklistStatus, TaskHashes, task_hashes};
 pub use catalog::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
@@ -873,7 +872,7 @@ impl Engine {
             .get_task(task_id)
             .await?
             .ok_or_else(|| EngineError::UnknownTask(task_id.to_string()))?;
-        if aggregate::task_terminal(task.state) {
+        if task.state.is_terminal() {
             return Ok(());
         }
         // The rest runs in a task of its own, so a caller that stops waiting

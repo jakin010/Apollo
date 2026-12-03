@@ -595,7 +595,7 @@ impl Storage for SqliteStorage {
 
     async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
         let ts = now();
-        let finished = crate::is_terminal(state).then_some(ts);
+        let finished = state.is_terminal().then_some(ts);
         let res = sqlx::query(
             "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
              WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
@@ -718,7 +718,7 @@ impl Storage for SqliteStorage {
         &self, task_id: &str, item: usize, state: ItemState, error: Option<&TaskError>,
         fence: Fence<'_>, delivery: Delivery<'_>,
     ) -> Result<bool> {
-        let finish = crate::item_terminal(state);
+        let finish = state.is_terminal();
         let set = if finish {
             format!(", {DELIVERY_SET}")
         } else {

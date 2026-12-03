@@ -149,7 +149,7 @@ async fn an_upload_to_a_dead_instance_fails_elsewhere_at_once() {
             .count(|who, call| who == "b" && matches!(call, Call::Claim(id, Some(_)) if *id == t));
 
         assert!(
-            !finished(task.state) && claims == 0,
+            !task.state.is_terminal() && claims == 0,
             "B took over a task uploaded to A within its grace: {:?}, B's claims {claims}",
             task.items[0].error
         );
@@ -275,7 +275,7 @@ async fn an_instance_without_the_model_fails_a_task_it_takes_over() {
             .count(|who, call| who == "b" && matches!(call, Call::Claim(id, Some(_)) if *id == t));
 
         assert!(
-            !finished(task.state) && claims == 0 && origin.hits() == 3,
+            !task.state.is_terminal() && claims == 0 && origin.hits() == 3,
             "B took over a task for a model it doesn't have: {:?}, B's claims {claims}",
             task.items[0].results.get("special")
         );
@@ -390,7 +390,7 @@ async fn a_wait_on_another_instance_misses_the_finish() {
         let (state, took) = waiting.await.unwrap();
 
         assert!(
-            finished(state) && took < Duration::from_secs(4),
+            state.is_terminal() && took < Duration::from_secs(4),
             "B's wait missed A finishing the task: after {took:?} it returned {state:?}"
         );
     })

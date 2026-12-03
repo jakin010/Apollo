@@ -33,6 +33,16 @@ impl TaskState {
             TaskState::Deleted => "deleted",
         }
     }
+
+    /// Whether a task in this state is finished (it gets a `finished_at`). A
+    /// deleted task (a tombstone) is terminal too: nothing about it changes
+    /// any more.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Deleted
+        )
+    }
 }
 
 impl FromStr for TaskState {
