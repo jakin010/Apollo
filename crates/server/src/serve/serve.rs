@@ -9,9 +9,9 @@ use tonic::transport::Server;
 
 use apollo_engine::Engine;
 
+use super::Health;
 use crate::auth::AuthInterceptor;
 use crate::blocklist::blocklist_service;
-use crate::health::Health;
 use crate::inference::inference_service;
 
 use super::aging::Aging;

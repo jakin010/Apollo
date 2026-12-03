@@ -6,7 +6,7 @@ use apollo_proto::ClassifyRequest;
 use tokio::io::AsyncWriteExt;
 
 use crate::auth::AuthInterceptor;
-use crate::health::Health;
+use crate::serve::Health;
 use crate::serve::aging::Aging;
 use crate::serve::serve::serve_aging;
 use crate::testing::{

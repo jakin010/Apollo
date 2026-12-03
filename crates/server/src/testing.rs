@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tonic::Request;
 
 use crate::auth::{AuthInterceptor, Caller};
-use crate::health::Health;
+use crate::serve::Health;
 use crate::serve::{serve_on, serve_with_shutdown};
 
 pub(crate) struct Fixture {

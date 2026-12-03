@@ -18,9 +18,8 @@
 //!   revocation, applied to the `Inference` and `Blocklist` services as a tonic
 //!   interceptor (health/reflection stay open); identifies the [`Caller`] that
 //!   owns tasks or may use the `Blocklist` service.
-//! - `health` — [`Health`], the gRPC health names, following the engine's
-//!   lifecycle.
-//! - `serve` — serving the services on a port, optionally over TLS; closing
+//! - `serve` — serving the services on a port, optionally over TLS; [`Health`],
+//!   the gRPC health names, following the engine's lifecycle; closing
 //!   the port as the lifecycle stops, with [`serve_until_stopped`] cutting what
 //!   is left at the drain deadline; and telling connections to reconnect at
 //!   `[app].max_connection_age_secs`.
@@ -35,7 +34,6 @@ mod auth;
 mod blocklist;
 mod convert;
 mod ext;
-mod health;
 mod inference;
 mod serve;
 #[cfg(test)]
@@ -44,10 +42,9 @@ mod webhook;
 
 pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource};
 pub use blocklist::{BlocklistService, blocklist_service};
-pub use health::Health;
 pub use inference::{InferenceService, inference_service};
 pub use serve::{
-    ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,
+    Health, ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,
     serve_with_shutdown,
 };
 pub use webhook::GrpcWebhookSink;
