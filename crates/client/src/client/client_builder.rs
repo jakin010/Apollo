@@ -1,14 +1,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use pasetors::keys::AsymmetricSecretKey;
 use pasetors::version4::V4;
 
 use super::auth::Auth;
-use super::client::{Client, endpoint_with_tls};
+use super::client::Client;
 use crate::error::ClientError;
+use crate::ext::EndpointExt;
 
 /// Default lifetime of a minted auth token. A fresh token is signed per request,
 /// so a short lifetime costs nothing and limits the damage of a leaked token.
@@ -151,7 +152,7 @@ impl ClientBuilder {
         if let Some(domain) = self.tls_domain {
             tls = tls.domain_name(domain);
         }
-        let endpoint = endpoint_with_tls(self.endpoint, tls)?;
+        let endpoint = Endpoint::parse_with_tls(self.endpoint, tls)?;
         let channel = if self.lazy {
             endpoint.connect_lazy()
         } else {

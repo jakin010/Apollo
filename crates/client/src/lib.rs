@@ -65,6 +65,7 @@
 mod client;
 mod dto;
 mod error;
+mod ext;
 mod webhook;
 
 pub mod item;

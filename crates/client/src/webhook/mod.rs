@@ -7,6 +7,7 @@
 //! [`webhook_signature`](crate::webhook_signature) for the scheme, e.g. to verify
 //! deliveries in a receiver you build yourself.
 
+mod signature;
 mod verified;
 mod webhook_handler;
 mod webhook_receiver;

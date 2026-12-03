@@ -9,6 +9,7 @@ use tonic::transport::server::Router;
 use apollo_proto::webhook_server::WebhookServer;
 use apollo_proto::webhook_signature::DEFAULT_TOLERANCE;
 
+use super::signature::Signature;
 use super::verified::Verified;
 use super::webhook_handler::{Handler, WebhookHandler};
 
@@ -74,14 +75,29 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
         let router = match self.secret {
             Some(secret) => Server::builder().add_service(Verified {
                 inner: server,
-                secret: Arc::from(secret.into_bytes()),
-                tolerance: self.tolerance,
+                signature: Signature {
+                    secret: Arc::from(secret.into_bytes()),
+                    tolerance: self.tolerance,
+                },
             }),
             None => Server::builder().add_service(server),
         };
         #[cfg(feature = "reflection")]
-        let router = router.add_service(reflection_service());
+        let router = router.add_service(Self::reflection());
         router
+    }
+
+    /// Build the v1 server-reflection service for a webhook receiver. Present only
+    /// with the `reflection` feature; advertises the `Webhook` service (and the
+    /// shared messages) — not `Inference`.
+    #[cfg(feature = "reflection")]
+    fn reflection() -> tonic_reflection::server::v1::ServerReflectionServer<
+        impl tonic_reflection::server::v1::ServerReflection,
+    > {
+        tonic_reflection::server::Builder::configure()
+            .register_encoded_file_descriptor_set(apollo_proto::WEBHOOK_DESCRIPTOR_SET)
+            .build_v1()
+            .expect("apollo Webhook reflection descriptor must be valid")
     }
 
     /// Serve the webhook receiver on `addr` until the process exits.
@@ -98,19 +114,6 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
     {
         self.router().serve_with_shutdown(addr, shutdown).await
     }
-}
-
-/// Build the v1 server-reflection service for a webhook receiver. Present only
-/// with the `reflection` feature; advertises the `Webhook` service (and the
-/// shared messages) — not `Inference`.
-#[cfg(feature = "reflection")]
-fn reflection_service() -> tonic_reflection::server::v1::ServerReflectionServer<
-    impl tonic_reflection::server::v1::ServerReflection,
-> {
-    tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(apollo_proto::WEBHOOK_DESCRIPTOR_SET)
-        .build_v1()
-        .expect("apollo Webhook reflection descriptor must be valid")
 }
 
 /// Serve the webhook receiver on `addr` until the process exits. Convenience for

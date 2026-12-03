@@ -10,7 +10,7 @@ use apollo_proto::webhook_client::WebhookClient;
 use apollo_proto::webhook_signature::{self, SIGNATURE_HEADER, TIMESTAMP_HEADER};
 use apollo_proto::{Ack, TaskEvent};
 
-use super::verified::{grpc_message, unix_now};
+use super::signature::{grpc_message, unix_now};
 use super::{WebhookHandler, WebhookReceiver};
 
 const SECRET: &str = "s3cret";

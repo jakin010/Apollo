@@ -9,23 +9,7 @@ use apollo_proto::inference_client::InferenceClient;
 use super::auth::Auth;
 use super::client_builder::ClientBuilder;
 use crate::error::ClientError;
-
-/// Parse `endpoint`, enabling TLS (system + webpki trust roots) for `https://`.
-fn endpoint(endpoint: impl Into<String>) -> Result<Endpoint, ClientError> {
-    endpoint_with_tls(endpoint, ClientTlsConfig::new())
-}
-
-/// Parse `endpoint`; for `https://`, apply `tls` on top of the system + webpki
-/// trust roots.
-pub(super) fn endpoint_with_tls(
-    endpoint: impl Into<String>, tls: ClientTlsConfig,
-) -> Result<Endpoint, ClientError> {
-    let ep = Endpoint::from_shared(endpoint.into())?;
-    if ep.uri().scheme_str() == Some("https") {
-        return Ok(ep.tls_config(tls.with_enabled_roots())?);
-    }
-    Ok(ep)
-}
+use crate::ext::EndpointExt;
 
 /// A connection to an apollo server: its `Inference` service, and its
 /// `Blocklist` service for the subjects allowed to use it.
@@ -50,14 +34,16 @@ impl Client {
     /// Connect eagerly with no authentication; errors immediately if the server
     /// is unreachable. `https://` endpoints use TLS.
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, ClientError> {
-        let channel = self::endpoint(endpoint)?.connect().await?;
+        let channel = Endpoint::parse_with_tls(endpoint, ClientTlsConfig::new())?
+            .connect()
+            .await?;
         Ok(Self::with_channel(channel))
     }
 
     /// Build a client that connects on first use and reconnects automatically,
     /// with no authentication. `https://` endpoints use TLS.
     pub fn connect_lazy(endpoint: impl Into<String>) -> Result<Self, ClientError> {
-        let channel = self::endpoint(endpoint)?.connect_lazy();
+        let channel = Endpoint::parse_with_tls(endpoint, ClientTlsConfig::new())?.connect_lazy();
         Ok(Self::with_channel(channel))
     }
 
