@@ -118,9 +118,9 @@ This file wins where it and the workflow files disagree:
   A `#[test]` function may unwrap (`clippy.toml`); a test helper outside one
   still warns, except in a test-only file or `testing` module that allows
   `clippy::unwrap_used` itself. A new crate gets `[lints] workspace = true`.
-- **Errors:** a library crate's error type lives in its `error.rs` (config,
-  engine, inference, media and storage have one; client, server and proto
-  still keep theirs next to the code). The `apollo` binary uses `anyhow`. A
+- **Errors:** a library crate's error type lives in its `error.rs` (client,
+  config, engine, inference, media and storage have one; domain, server and
+  proto keep theirs next to the code). The `apollo` binary uses `anyhow`. A
   misconfiguration is a config error variant, never a silent pass.
 - **Names:** clear words over abbreviations. Derive-generated identifiers use
   a `__` prefix.

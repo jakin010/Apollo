@@ -1,5 +1,5 @@
 # Project context
-Last updated: 2026-12-01
+Last updated: 2026-12-03
 
 <!-- Filled in by the one-time setup in feature-workflow.md (section 3).
 Describe only what is actually there. -->
@@ -47,12 +47,12 @@ apollo/
 │   ├── config/             # apollo-config: TOML schema, defaults, validation, edits
 │   ├── proto/              # apollo-proto: generated gRPC types, webhook signing
 │   ├── storage/            # apollo-storage: Storage trait, SQLite and SurrealDB backends
-│   ├── inference/          # apollo-inference: candle models; src/arch/ holds one file per model family
+│   ├── inference/          # apollo-inference: candle models; src/arch/ holds one file or folder per model family
 │   ├── media/              # apollo-media: fetch, decode, probe, frame sampling (src/sampling/)
 │   ├── engine/             # apollo-engine: queue, scheduler, workers, leases, webhook, metrics
 │   ├── server/             # apollo-server: Inference and Blocklist services, auth, proto conversion
 │   ├── client/             # apollo-client: Rust client SDK and webhook receiver
-│   └── app/                # apollo: the binary; src/cli/ has a file per subcommand or group (keys.rs: keygen, token, revoke, publish-key)
+│   └── app/                # apollo: the binary; src/cli/ has a file or folder per subcommand or group (keys/: keygen, token, revoke, publish-key)
 ├── proto/                  # .proto files: inference, blocklist, webhook, common
 ├── docs/                   # user and operator docs; docs/README.md indexes them
 │   ├── develop/            # notes for working on the code
@@ -69,23 +69,25 @@ apollo/
 Where new files go:
 - A new type and its methods: a file named after the type, in the crate that
   owns it ([CLAUDE.md](../../CLAUDE.md), "Where code goes").
-- A new model family: `crates/inference/src/arch/<name>.rs`, with its arm in
-  `crate::load` (`arch/mod.rs`). A new text architecture:
-  `crates/inference/src/arch/text.rs`, which covers all five.
+- A new model family: `crates/inference/src/arch/<name>.rs`, or a folder
+  `arch/<name>/` when it has several types, with its arm in
+  `LoadedModel::load` (`crates/inference/src/model/loaded_model.rs`). A new
+  text architecture: `crates/inference/src/arch/text/backbone.rs`.
 - A new frame sampling method: `crates/media/src/sampling/<name>.rs`.
 - A new CLI subcommand: `crates/app/src/cli/<name>.rs`, or the file of its
   group.
 - A new gRPC method or message: `proto/<service>.proto`, converted in
-  `crates/server/src/convert.rs`.
+  `crates/server/src/convert/`.
 - A new storage operation: a method on the `Storage` trait in
-  `crates/storage/src/lib.rs`, implemented in both `backends/sqlite.rs` and
-  `backends/surreal.rs`.
-- A new config key: `crates/config/src/schema.rs`, its default in
-  `defaults.rs`, its check in `validate.rs`, its best value in
+  `crates/storage/src/storage.rs`, implemented in both `backends/sqlite/`
+  and `backends/surreal/`, in the file of its concern (`task.rs`, `lease.rs`).
+- A new config key: on its section's type in `crates/config/src/`
+  (`limits_config.rs`, `database/`), its default in `defaults.rs`, its check
+  in `config/validate.rs` or its section's `validate.rs`, its best value in
   `config.example.toml`, and its row in `docs/configuration.md`.
 - Unit tests: the module's `tests` submodule. Crate tests:
   `crates/<crate>/tests/`. Test helpers for other crates: the crate's
-  `testing.rs`, behind its `test-util` feature.
+  `testing` module (`testing.rs` or `testing/`), behind its `test-util` feature.
 - Docs for users and operators: `docs/<topic>.md`, listed in `docs/README.md`.
 - Agent lessons: `ai/lessons/YYYY-MM-DD-topic.md` (format in `ai/README.md`).
 
@@ -93,13 +95,11 @@ Where new files go:
 - Naming, code style, comments, errors, lints: `CLAUDE.md` (Coding style).
 - Where code goes: `CLAUDE.md` (Where code goes).
 - Tests: where they live, how they're named, which need external services.
-  - Unit tests sit in each module. The engine also has two crate-level test
-    modules: `crates/engine/src/tests.rs` (about 4,000 lines) and
-    `crates/engine/src/multi_instance_tests/` (one file per area: recovery,
-    cancel, drain, webhooks and so on). `apollo-config` keeps its tests in
-    `crates/config/src/tests.rs`.
-  - Crate tests: `crates/storage/tests/backends.rs` (one contract run on
-    each backend), `crates/storage/tests/surreal_outage.rs`,
+  - Unit tests sit in each module. The engine also has crate-level tests in
+    `crates/engine/src/tests/`, one file per area, with the tests of several
+    instances on one database in `tests/multi_instance/`.
+  - Crate tests: `crates/storage/tests/backends/` (one contract run on each
+    backend), `crates/storage/tests/surreal_outage.rs`,
     `crates/proto/tests/schema.rs`.
   - SurrealDB tests skip without `APOLLO_TEST_SURREAL_URL` (rules in
     `CLAUDE.md`, Tests). Video tests need `ffmpeg` on the `PATH` and skip
@@ -107,44 +107,20 @@ Where new files go:
     weights.
 - Where existing code uses two patterns, new work follows `CLAUDE.md`, and
   existing code stays as it is:
-  - **One type's `impl` spread across files named after concepts.**
-    `impl Engine` has blocks in 11 files of `crates/engine/src/` besides
-    `lib.rs`, among them `queue.rs`, `scheduler.rs`, `watch.rs`,
-    `webhook.rs`, `lease.rs` and `metrics.rs`. `CLAUDE.md` allows a split
-    `impl` in sibling files inside the type's own module, or in another
-    module whose private parts it needs, in a file named after the type.
-  - **Several main types in one file.** `crates/domain/src/result.rs` holds
-    `Prediction`, `Label`, `Classification`, `Sample`, `Segment`, `Scan`,
-    `TextOutput` and `ModelOutput`. `crates/config/src/schema.rs` holds 27
-    config types. `crates/engine/src/catalog.rs` holds `Catalog`,
-    `ModelInfo`, `PipelineInfo`, `Trigger` and `Gate`.
-    `crates/storage/src/lease.rs` holds `Lease`, `Fence`, `Delivery`,
-    `Claimable`, `Held` and `Renewal`.
-  - **Free functions over a type.** `crates/engine/src/aggregate.rs` has
-    `task_state_for(&Task)` and `task_error(&Task)`.
-    `crates/server/src/convert.rs` converts with free functions
-    (`task_to_proto`, `media_from_proto`, `catalog_to_proto`) rather than
-    `From`/`TryFrom`. `crates/media/src/decode.rs` builds a `DecodedImage`
-    with `decode_image`. `crates/domain/src/blocklist.rs` has
-    `normalize_hash`, and `crates/domain/src/result.rs` has `select_top`.
-  - **Data types outside `dto/`.** No crate has a `dto/` folder. Plain data
-    types sit in `lib.rs` (`TaskQuery`, `TaskCursor`, `TaskPage`,
-    `SharedKey`, `ListVersion` in `crates/storage/src/lib.rs`; `Run`,
-    `Submission`, `Submitted` in `crates/engine/src/lib.rs`) or beside their
-    users (`crates/engine/src/status.rs`, `crates/engine/src/catalog.rs`).
-  - **`lib.rs` and `mod.rs` with more than declarations.**
-    `crates/storage/src/lib.rs` holds the `Storage` trait, `open`,
-    `connect_shared` and JSON helpers. `crates/engine/src/lib.rs` holds
-    `Engine`. `crates/app/src/cli/mod.rs` holds `Cli`, and
-    `crates/media/src/sampling/mod.rs` holds `FrameRef` and `step_samples`.
-  - **The same helper twice.** `item_terminal` is in both
-    `crates/storage/src/lib.rs` and `crates/engine/src/aggregate.rs`;
-    `is_terminal` (storage) and `task_terminal` (engine) do the same job.
-  - **Error types.** `apollo-config`, `-engine`, `-inference`, `-media` and
-    `-storage` have an `error.rs`. `apollo-server` defines its errors in
-    `auth.rs` and `service.rs`, `apollo-client` in `client.rs`,
-    `apollo-proto` in `webhook_signature.rs`, and `apollo-domain` its
-    `ParseStateError` in `task.rs`. The `apollo` binary uses `anyhow`.
+  - **Free functions over a type.** `crates/server/src/convert/` converts
+    mostly with free functions (`task_to_proto`, `catalog_to_proto`), and
+    with `TryFrom` in `task_hashes_write.rs`. `crates/media/src/ffmpeg/` and
+    `sampling/` are mostly free functions.
+  - **A few small types beside the main one.** Files such as
+    `crates/engine/src/registry.rs` and `crates/engine/src/priority_gate.rs`
+    hold the helper types their main type needs.
+  - **Error types.** `apollo-client`, `-config`, `-engine`, `-inference`,
+    `-media` and `-storage` have an `error.rs`. Errors of one type or call sit
+    beside it: `AuthError` (server, `auth/interceptor.rs`), `ServeError`
+    (server, `serve/serve.rs`), `SignatureError` (proto,
+    `webhook_signature.rs`), `DurationError` (config, `duration.rs`),
+    `WebhookError` (engine, `webhook_sink.rs`) and the parse errors in
+    domain. The `apollo` binary uses `anyhow`.
 - Branches and commits: agents commit only when the user asks and never
   push; the user pushes, and opens and merges pull requests (`CLAUDE.md`,
   Working rules). Branches are `feature/<topic>`, cut from `main`.
@@ -176,15 +152,13 @@ Where new files go:
 
 ## Known issues
 Each entry is removed when it is fixed.
-- **No `#[ignore]`d tests right now.** `crates/engine/src/multi_instance_tests/mod.rs`
+- **No `#[ignore]`d tests right now.** `crates/engine/src/tests/multi_instance/mod.rs`
   describes `#[ignore]`d tests that reproduce multi-instance problems, but
   none carry the attribute today. Open multi-instance problems are tracked in
   `__local/testing/multi-instance.md` (main checkout), among them auth-off or
   different `admin_subjects` instances on a shared database.
 - **Postgres is not built.** `[database.postgres]` exists in the config, but
-  `crates/storage/src/backends/postgres.rs` is a stub and `open` returns
-  `UnsupportedBackend`.
-- **Duplicated helpers** between storage and engine (see Conventions).
+  there is no backend for it and `open` returns `UnsupportedBackend`.
 - **Disk:** `target/` grows to tens of GB per worktree;
   [docs/develop/cleaning-target.md](../develop/cleaning-target.md).
 - **Version numbers say 1.0.0** (`Cargo.toml`, `crates/client/Cargo.toml`),
@@ -196,9 +170,7 @@ Terms marked "two meanings" mean different things in different places.
 - **Task**: one submission: one input, the models or pipeline to run on it,
   and their results. Created by `Classify` or `ClassifyStream`.
 - **Item** (two meanings): inside a task, the input with its per-model
-  progress (`apollo_domain::Item`; a task holds one). In `apollo-client`,
-  `item` is the module of helpers that build a `ClassifyRequest`. Log
-  messages and the gate's docs also say "item" for a task being processed.
+  progress (`apollo_domain::Item`; a task holds one). Log messages and the gate's docs also say "item" for a task being processed.
 - **Model**: a `[models.<label>]` entry: an architecture, a Hugging Face repo
   and options.
 - **Label** (two meanings): the name of a model, the key in
@@ -216,7 +188,7 @@ Terms marked "two meanings" mean different things in different places.
   models at once, with optional gates.
 - **Gate** (two meanings): a pipeline step's stop condition
   (`stop_if`, `apollo_engine::Gate`). Also the priority admission gate in
-  `crates/engine/src/gate.rs` that caps work in progress
+  `crates/engine/src/priority_gate.rs` that caps work in progress
   (`max_concurrent`).
 - **Run**: what to run on an input: a set of models or a pipeline
   (`apollo_engine::Run`).
