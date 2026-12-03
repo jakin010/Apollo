@@ -25,7 +25,7 @@
 //! `conflict.rs`, and the `SurrealValue` rows in `dto/` — plus the error
 //! conversion in `error.rs`, and `ext/surreal_error.rs` and
 //! `ext/surreal_query.rs` (and, for tests, the throwaway databases in `testing.rs` and
-//! `tests/backends.rs`). Moving to another major version means bumping the
+//! `tests/backends/`). Moving to another major version means bumping the
 //! version and revisiting only those.
 
 mod auth;
