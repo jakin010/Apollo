@@ -26,7 +26,7 @@ use apollo_proto::{
 use crate::auth::AuthInterceptor;
 use crate::convert;
 use crate::ext::{EngineErrorExt, RequestExt};
-use crate::service::visible_task;
+use crate::inference::visible_task;
 
 /// The `Blocklist` service implementation, wrapping the engine.
 #[derive(Clone)]

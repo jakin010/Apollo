@@ -12,7 +12,7 @@ use apollo_engine::Engine;
 use crate::auth::AuthInterceptor;
 use crate::blocklist::blocklist_service;
 use crate::health::Health;
-use crate::service::inference_service;
+use crate::inference::inference_service;
 
 use super::aging::Aging;
 use super::stop;

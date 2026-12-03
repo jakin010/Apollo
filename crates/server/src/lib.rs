@@ -1,8 +1,9 @@
 //! `apollo-server` — the gRPC surface.
 //!
-//! - `service` — the `Inference` service (Classify, ClassifyStream, GetTask,
+//! - `inference` — the `Inference` service (Classify, ClassifyStream, GetTask,
 //!   WatchTask, ListTasks, CancelTask, ListModels), backed by an
-//!   [`apollo_engine::Engine`].
+//!   [`apollo_engine::Engine`]; its uploads wait as files for their task, removed
+//!   when no task takes them over.
 //! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
 //!   RemoveHashes, RemoveByReference, AddTaskHashes, ListHashes, GetVersion,
 //!   GetHash) on the PDQ blocklists in the database, for
@@ -18,8 +19,6 @@
 //!   owns tasks or may use the `Blocklist` service.
 //! - `health` — [`Health`], the gRPC health names, following the engine's
 //!   lifecycle.
-//! - `staged_upload` — an uploaded file waiting for its task, removed when
-//!   no task takes it over.
 //! - `serve` — serving the services on a port, optionally over TLS; closing
 //!   the port as the lifecycle stops, with [`serve_until_stopped`] cutting what
 //!   is left at the drain deadline; and telling connections to reconnect at
@@ -36,9 +35,8 @@ mod blocklist;
 mod convert;
 mod ext;
 mod health;
+mod inference;
 mod serve;
-mod service;
-mod staged_upload;
 #[cfg(test)]
 mod testing;
 mod webhook;
@@ -46,9 +44,9 @@ mod webhook;
 pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, Revocation, RevocationSource};
 pub use blocklist::{BlocklistService, blocklist_service};
 pub use health::Health;
+pub use inference::{InferenceService, inference_service};
 pub use serve::{
     ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,
     serve_with_shutdown,
 };
-pub use service::{InferenceService, inference_service};
 pub use webhook::GrpcWebhookSink;
