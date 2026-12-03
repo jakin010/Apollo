@@ -15,7 +15,7 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status};
 
 use apollo_domain::PdqHex;
-use apollo_engine::Engine;
+use apollo_engine::{Engine, EngineError};
 use apollo_proto::blocklist_server::{Blocklist, BlocklistServer};
 use apollo_proto::{
     AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CreateListRequest,
@@ -23,9 +23,10 @@ use apollo_proto::{
     RemoveByReferenceRequest, RemoveHashesRequest, WriteHashesResponse,
 };
 
-use crate::auth::{AuthInterceptor, Caller};
+use crate::auth::AuthInterceptor;
 use crate::convert;
-use crate::service::{caller, engine_to_status, visible_task};
+use crate::ext::{EngineErrorExt, RequestExt};
+use crate::service::visible_task;
 
 /// The `Blocklist` service implementation, wrapping the engine.
 #[derive(Clone)]
@@ -39,41 +40,26 @@ impl BlocklistService {
     }
 }
 
-/// The subject of a caller allowed to use the service: one listed in
-/// `[auth].blocklist_subjects`. `PERMISSION_DENIED` for anyone else, and when
-/// authentication is disabled (no caller).
-fn require_blocklist_writer<T>(request: &Request<T>) -> Result<String, Status> {
-    match request.extensions().get::<Caller>() {
-        Some(c) if c.blocklist_writer => Ok(c.subject.clone()),
-        Some(_) => Err(Status::permission_denied(
-            "only the subjects in [auth].blocklist_subjects may use the Blocklist service",
-        )),
-        None => Err(Status::permission_denied(
-            "the Blocklist service needs authentication, which is disabled on this server",
-        )),
-    }
-}
-
 #[tonic::async_trait]
 impl Blocklist for BlocklistService {
     async fn create_list(
         &self, request: Request<CreateListRequest>,
     ) -> Result<Response<BlocklistInfo>, Status> {
-        let subject = require_blocklist_writer(&request)?;
+        let subject = request.blocklist_writer()?;
         let list =
             convert::list_name(&request.into_inner().list).map_err(Status::invalid_argument)?;
         let header = self
             .engine
             .blocklist_create(list.as_str(), &subject)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::list_info_to_proto(header)))
     }
 
     async fn add_hashes(
         &self, request: Request<AddHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
-        let subject = require_blocklist_writer(&request)?;
+        let subject = request.blocklist_writer()?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(&req.list).map_err(invalid)?;
@@ -82,14 +68,14 @@ impl Blocklist for BlocklistService {
             .engine
             .blocklist_add(list.as_str(), adds, &subject)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn remove_hashes(
         &self, request: Request<RemoveHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
-        let subject = require_blocklist_writer(&request)?;
+        let subject = request.blocklist_writer()?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(&req.list).map_err(invalid)?;
@@ -98,14 +84,14 @@ impl Blocklist for BlocklistService {
             .engine
             .blocklist_remove(list.as_str(), removes, &subject)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn remove_by_reference(
         &self, request: Request<RemoveByReferenceRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
-        let subject = require_blocklist_writer(&request)?;
+        let subject = request.blocklist_writer()?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(&req.list).map_err(invalid)?;
@@ -114,15 +100,15 @@ impl Blocklist for BlocklistService {
             .engine
             .blocklist_remove_reference(list.as_str(), &reference, &subject)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn add_task_hashes(
         &self, request: Request<AddTaskHashesRequest>,
     ) -> Result<Response<WriteHashesResponse>, Status> {
-        let subject = require_blocklist_writer(&request)?;
-        let caller = caller(&request);
+        let subject = request.blocklist_writer()?;
+        let caller = request.caller();
         let write = convert::task_hashes_from_proto(request.into_inner())
             .map_err(Status::invalid_argument)?;
         // Before anything is said about the task: one the caller may not
@@ -139,14 +125,14 @@ impl Blocklist for BlocklistService {
                 &subject,
             )
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::list_version_to_proto(&written)))
     }
 
     async fn list_hashes(
         &self, request: Request<ListHashesRequest>,
     ) -> Result<Response<ListHashesResponse>, Status> {
-        require_blocklist_writer(&request)?;
+        request.blocklist_writer()?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(&req.list).map_err(invalid)?;
@@ -156,7 +142,7 @@ impl Blocklist for BlocklistService {
             .engine
             .blocklist_page(list.as_str(), after.as_ref().map(PdqHex::as_str), limit + 1)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::hash_page_to_proto(
             entries, limit, header.version,
         )))
@@ -165,21 +151,21 @@ impl Blocklist for BlocklistService {
     async fn get_version(
         &self, request: Request<GetVersionRequest>,
     ) -> Result<Response<BlocklistInfo>, Status> {
-        require_blocklist_writer(&request)?;
+        request.blocklist_writer()?;
         let list =
             convert::list_name(&request.into_inner().list).map_err(Status::invalid_argument)?;
         let header = self
             .engine
             .blocklist_version(list.as_str())
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::list_info_to_proto(header)))
     }
 
     async fn get_hash(
         &self, request: Request<GetHashRequest>,
     ) -> Result<Response<BlockedHash>, Status> {
-        require_blocklist_writer(&request)?;
+        request.blocklist_writer()?;
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let list = convert::list_name(&req.list).map_err(invalid)?;
@@ -188,7 +174,7 @@ impl Blocklist for BlocklistService {
             .engine
             .blocklist_get(list.as_str(), hash.as_str())
             .await
-            .map_err(engine_to_status)?
+            .map_err(EngineError::into_status)?
             .ok_or_else(|| {
                 Status::not_found(format!("blocklist '{list}' doesn't have the hash"))
             })?;

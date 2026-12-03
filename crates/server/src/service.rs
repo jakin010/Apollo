@@ -15,12 +15,11 @@ use std::time::Duration;
 
 use futures::{Stream, TryStreamExt};
 use tokio::io::AsyncWriteExt;
-use tonic::metadata::MetadataValue;
 use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status};
 
 use apollo_domain::Input;
-use apollo_engine::{Engine, EngineError, Run, StorageError, Submission, Submitted};
+use apollo_engine::{Engine, EngineError, Run, Submission, Submitted};
 use apollo_proto::classify_chunk::Payload;
 use apollo_proto::inference_server::{Inference, InferenceServer};
 use apollo_proto::{
@@ -31,6 +30,7 @@ use apollo_proto::{
 
 use crate::auth::{AuthInterceptor, Caller};
 use crate::convert::{self, Source, View, task_to_proto};
+use crate::ext::{EngineErrorExt, RequestExt, StatusExt};
 use crate::staged_upload::StagedUpload;
 
 /// The `Inference` service implementation, wrapping the engine.
@@ -113,7 +113,7 @@ fn check_content(
 #[tonic::async_trait]
 impl Inference for InferenceService {
     async fn classify(&self, request: Request<ClassifyRequest>) -> Result<Response<Task>, Status> {
-        let owner = caller(&request).map(|c| c.subject);
+        let owner = request.caller().map(|c| c.subject);
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let source = convert::input_from_proto(req.input).map_err(invalid)?;
@@ -145,7 +145,7 @@ impl Inference for InferenceService {
                     && expected > max
                     && expected != size
                 {
-                    return Err(too_large(format!(
+                    return Err(Status::too_large(format!(
                         "expected_size {expected} exceeds the {max}-byte upload limit"
                     )));
                 }
@@ -164,7 +164,9 @@ impl Inference for InferenceService {
                 if let Some(max) = cap
                     && size > max
                 {
-                    return Err(too_large(format!("content exceeds the {max}-byte limit")));
+                    return Err(Status::too_large(format!(
+                        "content exceeds the {max}-byte limit"
+                    )));
                 }
                 // Refuse a request this instance can't take before writing its
                 // bytes to disk (a proxy may resend it elsewhere).
@@ -174,7 +176,7 @@ impl Inference for InferenceService {
                 };
                 self.engine
                     .check_submission(&probe, &accept.run)
-                    .map_err(engine_to_status)?;
+                    .map_err(EngineError::into_status)?;
                 let (staged, mut file) = self.create_upload().await?;
                 let written = async {
                     file.write_all(&bytes).await?;
@@ -204,7 +206,7 @@ impl Inference for InferenceService {
     async fn classify_stream(
         &self, request: Request<tonic::Streaming<ClassifyChunk>>,
     ) -> Result<Response<Task>, Status> {
-        let owner = caller(&request).map(|c| c.subject);
+        let owner = request.caller().map(|c| c.subject);
         let mut stream = request.into_inner();
 
         // The opening frame must be `init`.
@@ -237,7 +239,7 @@ impl Inference for InferenceService {
         if let (Some(max), Some(size)) = (cap, expected_size)
             && size > max
         {
-            return Err(too_large(format!(
+            return Err(Status::too_large(format!(
                 "expected_size {size} exceeds the {max}-byte upload limit"
             )));
         }
@@ -251,7 +253,7 @@ impl Inference for InferenceService {
         };
         self.engine
             .check_submission(&probe, &accept.run)
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
 
         let (staged, total, hash) = self
             .stage_stream(stream, expected_size, accept.expected_blake3.as_deref())
@@ -266,7 +268,7 @@ impl Inference for InferenceService {
     }
 
     async fn get_task(&self, request: Request<GetTaskRequest>) -> Result<Response<Task>, Status> {
-        let caller = caller(&request);
+        let caller = request.caller();
         let req = request.into_inner();
         let view = convert::view_from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "GetTask");
@@ -279,7 +281,7 @@ impl Inference for InferenceService {
     async fn watch_task(
         &self, request: Request<WatchTaskRequest>,
     ) -> Result<Response<TaskStream>, Status> {
-        let caller = caller(&request);
+        let caller = request.caller();
         let req = request.into_inner();
         let view = convert::view_from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "WatchTask");
@@ -291,7 +293,7 @@ impl Inference for InferenceService {
             match watch.next().await {
                 Ok(Some(task)) => Some((Ok(task_to_proto(task, view)), Some(watch))),
                 Ok(None) => None,
-                Err(e) => Some((Err(engine_to_status(e)), None)),
+                Err(e) => Some((Err(e.into_status()), None)),
             }
         });
         Ok(Response::new(Box::pin(stream)))
@@ -302,7 +304,7 @@ impl Inference for InferenceService {
     ) -> Result<Response<ListTasksResponse>, Status> {
         // Admins (and an auth-disabled server) see every task; anyone else
         // their own.
-        let scope = match caller(&request) {
+        let scope = match request.caller() {
             Some(c) if !c.admin => Some(Some(c.subject)),
             _ => None,
         };
@@ -312,7 +314,7 @@ impl Inference for InferenceService {
             .engine
             .list_tasks(&query)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(ListTasksResponse {
             tasks: page
                 .tasks
@@ -330,12 +332,15 @@ impl Inference for InferenceService {
     async fn cancel_task(
         &self, request: Request<CancelTaskRequest>,
     ) -> Result<Response<Task>, Status> {
-        let caller = caller(&request);
+        let caller = request.caller();
         let id = request.into_inner().task_id;
         tracing::info!(task = %id, "CancelTask");
         // Authorize before acting: a caller may only cancel tasks it can see.
         self.visible_task(&id, caller.as_ref()).await?;
-        self.engine.cancel(&id).await.map_err(engine_to_status)?;
+        self.engine
+            .cancel(&id)
+            .await
+            .map_err(EngineError::into_status)?;
         let task = self.visible_task(&id, caller.as_ref()).await?;
         Ok(Response::new(task_to_proto(task, View::Summary)))
     }
@@ -343,7 +348,7 @@ impl Inference for InferenceService {
     async fn delete_task(
         &self, request: Request<DeleteTaskRequest>,
     ) -> Result<Response<Task>, Status> {
-        let caller = caller(&request);
+        let caller = request.caller();
         let id = request.into_inner().task_id;
         tracing::info!(task = %id, "DeleteTask");
         // Authorize before acting: a caller may only delete tasks it can see.
@@ -352,14 +357,18 @@ impl Inference for InferenceService {
             .engine
             .delete_task(&id)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(task_to_proto(tombstone, View::Summary)))
     }
 
     async fn list_models(
         &self, _request: Request<ListModelsRequest>,
     ) -> Result<Response<ListModelsResponse>, Status> {
-        let catalog = self.engine.catalog().await.map_err(engine_to_status)?;
+        let catalog = self
+            .engine
+            .catalog()
+            .await
+            .map_err(EngineError::into_status)?;
         Ok(Response::new(convert::catalog_to_proto(catalog)))
     }
 }
@@ -381,7 +390,7 @@ impl InferenceService {
             .engine
             .find_request_settled(accept.owner.as_deref(), rid)
             .await
-            .map_err(engine_to_status)?
+            .map_err(EngineError::into_status)?
         else {
             return Ok(None);
         };
@@ -389,7 +398,7 @@ impl InferenceService {
         self.engine
             .refuse_deleted(&id)
             .await
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         self.same_content(&id, accept).await?;
         Ok(Some(self.respond(&id, accept).await?))
     }
@@ -401,7 +410,11 @@ impl InferenceService {
         let Some(expected) = &accept.expected_blake3 else {
             return Ok(());
         };
-        let task = self.engine.get_task(id).await.map_err(engine_to_status)?;
+        let task = self
+            .engine
+            .get_task(id)
+            .await
+            .map_err(EngineError::into_status)?;
         let differs = task
             .iter()
             .flat_map(|t| &t.items)
@@ -455,7 +468,7 @@ impl InferenceService {
         let Submitted { id, existing } = submitted
             .await
             .map_err(|e| Status::internal(format!("submitting task: {e}")))?
-            .map_err(engine_to_status)?;
+            .map_err(EngineError::into_status)?;
         if existing {
             // Stored by a concurrent submission of the same key.
             self.same_content(&id, &accept).await?;
@@ -492,7 +505,9 @@ impl InferenceService {
                         if let Some(max) = cap
                             && total > max
                         {
-                            return Err(too_large(format!("upload exceeds the {max}-byte limit")));
+                            return Err(Status::too_large(format!(
+                                "upload exceeds the {max}-byte limit"
+                            )));
                         }
                         saw_data = true;
                         hasher.update(&bytes);
@@ -539,7 +554,7 @@ impl InferenceService {
         } else {
             self.engine.get_task(id).await
         }
-        .map_err(engine_to_status)?
+        .map_err(EngineError::into_status)?
         .ok_or_else(|| Status::internal(format!("task '{id}' disappeared")))?;
         Ok(task_to_proto(task, accept.view))
     }
@@ -579,15 +594,14 @@ impl InferenceService {
 pub(crate) async fn visible_task(
     engine: &Engine, id: &str, caller: Option<&Caller>,
 ) -> Result<apollo_domain::Task, Status> {
-    match engine.get_task(id).await.map_err(engine_to_status)? {
+    match engine
+        .get_task(id)
+        .await
+        .map_err(EngineError::into_status)?
+    {
         Some(task) if may_access(caller, &task) => Ok(task),
         _ => Err(Status::not_found(format!("task '{id}' not found"))),
     }
-}
-
-/// The authenticated caller, or `None` when authentication is disabled.
-pub(crate) fn caller<T>(request: &Request<T>) -> Option<Caller> {
-    request.extensions().get::<Caller>().cloned()
 }
 
 /// Whether `caller` may read / cancel / delete `task`: always without authentication;
@@ -599,60 +613,6 @@ pub(crate) fn may_access(caller: Option<&Caller>, task: &apollo_domain::Task) ->
         Some(c) if c.admin => true,
         Some(c) => task.owner.as_deref() == Some(c.subject.as_str()),
     }
-}
-
-/// Map engine errors to gRPC status codes. Submit-time validation failures are
-/// client errors, and a database that didn't answer in time is unavailable;
-/// everything else is internal.
-pub(crate) fn engine_to_status(e: EngineError) -> Status {
-    match e {
-        // Probably unreachable for now, so worth retrying. A Classify told so may
-        // still have its task stored and run once the database answers: a retry
-        // with the same `request_id` then gets that task instead of another.
-        e if e.is_storage_timeout() => Status::unavailable(e.to_string()),
-        EngineError::UnknownModel(_) | EngineError::Incompatible(_) | EngineError::Config(_) => {
-            Status::invalid_argument(e.to_string())
-        }
-        EngineError::UnknownTask(_) => Status::not_found(e.to_string()),
-        // Blocklists: a list no model here matches against, one not created
-        // yet, a write refused before anything was written, and one that kept
-        // conflicting with other writers (nothing written; worth retrying).
-        EngineError::UnknownList(_) => Status::failed_precondition(e.to_string()),
-        EngineError::Storage(StorageError::NoSuchList(_)) => Status::not_found(e.to_string()),
-        EngineError::Storage(StorageError::Invalid(_)) => Status::invalid_argument(e.to_string()),
-        EngineError::Storage(StorageError::Contended(_)) => Status::unavailable(e.to_string()),
-        EngineError::Invalid(_) => Status::invalid_argument(e.to_string()),
-        EngineError::Precondition(_) => Status::failed_precondition(e.to_string()),
-        // Every instance would refuse it too.
-        EngineError::ListFull(message) => too_large(message),
-        // A watch ended by the stop: another instance can take it up.
-        EngineError::ShuttingDown => Status::unavailable("server stopping; watch again"),
-        EngineError::Overloaded { reason, .. } => {
-            // Nothing was stored, so the request may be sent to another
-            // instance; the tag lets a proxy or client tell this apart from a
-            // size limit, which every instance would refuse.
-            let mut status = Status::resource_exhausted(e.to_string());
-            status.metadata_mut().insert(
-                OVERLOADED_HEADER,
-                MetadataValue::from_static(reason.as_str()),
-            );
-            status
-        }
-        other => Status::internal(other.to_string()),
-    }
-}
-
-/// Response metadata on an overloaded refusal: `queue`, `memory` or `model`.
-const OVERLOADED_HEADER: &str = "apollo-overloaded";
-
-/// A size-limit refusal. Every instance would refuse it too, so it tells gRPC
-/// retry policies not to retry (`grpc-retry-pushback-ms: -1`).
-fn too_large(message: String) -> Status {
-    let mut status = Status::resource_exhausted(message);
-    status
-        .metadata_mut()
-        .insert("grpc-retry-pushback-ms", MetadataValue::from_static("-1"));
-    status
 }
 
 /// Wrap an [`Engine`] as a tonic service with the PASETO auth interceptor applied,
@@ -672,73 +632,14 @@ mod tests {
 
     use apollo_config::{Config, DatabaseConfig, SqliteConfig};
     use apollo_domain::{ErrorKind, TaskState, Url};
-    use apollo_storage::{Storage, StorageError};
+    use apollo_storage::Storage;
     use tokio::sync::oneshot;
 
+    use crate::ext::OVERLOADED_HEADER;
     use crate::serve::serve_with_shutdown;
     use crate::testing::{
         NSFW, as_caller, classify_data, fixture, fixture_with, staged, stored_task, uploads,
     };
-
-    #[test]
-    fn a_storage_timeout_is_unavailable_and_other_storage_errors_internal() {
-        let timeout = EngineError::Storage(StorageError::Timeout(Duration::from_secs(30)));
-        assert_eq!(engine_to_status(timeout).code(), tonic::Code::Unavailable);
-        let other = EngineError::Storage(StorageError::Surreal("boom".into()));
-        assert_eq!(engine_to_status(other).code(), tonic::Code::Internal);
-    }
-
-    #[test]
-    fn blocklist_errors_map_to_their_codes() {
-        use tonic::Code;
-        for (error, code) in [
-            (
-                EngineError::UnknownList("l".into()),
-                Code::FailedPrecondition,
-            ),
-            (
-                EngineError::Storage(StorageError::NoSuchList("l".into())),
-                Code::NotFound,
-            ),
-            (
-                EngineError::Storage(StorageError::Invalid("adds[0]".into())),
-                Code::InvalidArgument,
-            ),
-            (
-                EngineError::Storage(StorageError::Contended("conflict".into())),
-                Code::Unavailable,
-            ),
-            (
-                EngineError::Config("category 9".into()),
-                Code::InvalidArgument,
-            ),
-            (
-                EngineError::Invalid("hashes[1]".into()),
-                Code::InvalidArgument,
-            ),
-            (
-                EngineError::Precondition("not completed".into()),
-                Code::FailedPrecondition,
-            ),
-        ] {
-            assert_eq!(engine_to_status(error).code(), code);
-        }
-        // A full list: every instance would refuse it too.
-        let full = engine_to_status(EngineError::ListFull("over 2".into()));
-        assert_eq!(
-            (full.code(), full.message()),
-            (Code::ResourceExhausted, "over 2")
-        );
-        assert_eq!(full.metadata().get("grpc-retry-pushback-ms").unwrap(), "-1");
-        assert!(full.metadata().get(OVERLOADED_HEADER).is_none());
-    }
-
-    #[test]
-    fn shutting_down_maps_to_unavailable() {
-        let status = engine_to_status(EngineError::ShuttingDown);
-        assert_eq!(status.code(), tonic::Code::Unavailable);
-        assert_eq!(status.message(), "server stopping; watch again");
-    }
 
     fn get(id: &str) -> GetTaskRequest {
         GetTaskRequest {
@@ -1026,7 +927,7 @@ mod tests {
         assert!(status.metadata().get("grpc-retry-pushback-ms").is_none());
 
         // Too large: every instance would refuse it, so no tag and no retries.
-        let big = too_large("content exceeds the 1-byte limit".into());
+        let big = Status::too_large("content exceeds the 1-byte limit".into());
         assert_eq!(big.code(), tonic::Code::ResourceExhausted);
         assert_eq!(big.metadata().get("grpc-retry-pushback-ms").unwrap(), "-1");
         assert!(big.metadata().get(OVERLOADED_HEADER).is_none());
