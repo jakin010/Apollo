@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use apollo_domain::{ItemState, TaskState};
 
+use crate::engine::lease;
 use crate::testing::{Fixture, NSFW, config_in, crashed_claim, pdq_config, ppm, task, wait_within};
 use crate::{Engine, Submission};
 
@@ -66,13 +67,7 @@ async fn a_draining_engine_starts_no_takeover_pass() {
     sqlite.create_task(&queued, None, None).await.unwrap();
 
     assert!(engine.lifecycle().drain());
-    assert_eq!(
-        engine
-            .take_over(crate::lease::Scope::All, None)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(engine.take_over(lease::Scope::All, None).await.unwrap(), 0);
     // Nor does the takeover loop take it, a few of its ticks on.
     engine.spawn_takeover();
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -94,13 +89,7 @@ async fn a_draining_engine_starts_no_takeover_pass() {
     // One that isn't draining takes it.
     let (store, _gate) = crate::testing::Stalled::new_shared(sqlite.clone());
     let other = Engine::new(engine.config(), Arc::new(store), None);
-    assert_eq!(
-        other
-            .take_over(crate::lease::Scope::All, None)
-            .await
-            .unwrap(),
-        1
-    );
+    assert_eq!(other.take_over(lease::Scope::All, None).await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -118,7 +107,7 @@ async fn a_takeover_pass_in_progress_yields_to_a_drain() {
         gate.shut();
         let pass = tokio::spawn({
             let engine = engine.clone();
-            async move { engine.take_over(crate::lease::Scope::All, None).await }
+            async move { engine.take_over(lease::Scope::All, None).await }
         });
         tokio::time::sleep(Duration::from_millis(800)).await;
         gate.open();
@@ -156,13 +145,7 @@ async fn a_drained_engine_takes_nothing_over_until_undrained() {
     sqlite.create_task(&queued, None, None).await.unwrap();
 
     assert!(engine.lifecycle().set_drained(true));
-    assert_eq!(
-        engine
-            .take_over(crate::lease::Scope::All, None)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(engine.take_over(lease::Scope::All, None).await.unwrap(), 0);
     // Nor does the takeover loop take it, a few of its ticks on.
     engine.spawn_takeover();
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -216,7 +199,7 @@ async fn a_drain_during_a_candidates_read_claims_nothing() {
         gate.shut_after("claimable_tasks", false);
         let pass = tokio::spawn({
             let engine = engine.clone();
-            async move { engine.take_over(crate::lease::Scope::All, None).await }
+            async move { engine.take_over(lease::Scope::All, None).await }
         });
         assert!(wait_within(Duration::from_secs(2), || gate.is_shut()).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -311,7 +294,7 @@ async fn a_drained_engine_finds_its_own_pinned_task_behind_a_backlog() {
     let (engine, sqlite) = (f.engine, f.storage);
     // More tasks any instance may run than a pass reads pages of, all older
     // than this node's own upload.
-    for i in 0..crate::lease::PAGE * crate::lease::PASS_PAGES {
+    for i in 0..lease::PAGE * lease::PASS_PAGES {
         let open = task(
             &format!("a{i:03}"),
             TaskState::Queued,

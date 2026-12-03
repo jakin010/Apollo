@@ -11,12 +11,13 @@ use apollo_config::Config;
 use apollo_storage::{Storage, StorageError};
 use tokio::sync::broadcast;
 
+use super::lease::{RunCtl, Takeover};
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::live::Live;
 use crate::priority_gate::PriorityGate;
 use crate::registry::{Registry, WorkerEnv};
-use crate::{Lifecycle, WebhookSink, blocklist, lease, metrics, watch};
+use crate::{Lifecycle, WebhookSink, blocklist, metrics, watch};
 
 /// The orchestration engine. Clone freely — all clones share one core.
 #[derive(Clone)]
@@ -27,7 +28,7 @@ pub struct Engine {
     pub(crate) pinned: Option<Arc<Live>>,
     /// The run this handle works for: its claim fences the handle's writes
     /// (see [`Engine::running`]).
-    pub(crate) run: Option<Arc<lease::RunCtl>>,
+    pub(crate) run: Option<Arc<RunCtl>>,
 }
 
 pub(crate) struct Inner {
@@ -57,7 +58,7 @@ pub(crate) struct Inner {
     pub(crate) admitted: Mutex<HashMap<String, usize>>,
     /// The tasks this process runs, by id: each run's claim and its
     /// cooperative cancel signal.
-    pub(crate) runs: Mutex<HashMap<String, Arc<lease::RunCtl>>>,
+    pub(crate) runs: Mutex<HashMap<String, Arc<RunCtl>>>,
     /// Claims of runs stopped because no renewal was confirmed in time, not
     /// yet handed back: the renewal loop hands them back once the database
     /// answers.
@@ -88,7 +89,7 @@ pub(crate) struct Inner {
     /// When the engine was built.
     pub(crate) epoch: Instant,
     /// Serializes takeover passes, and what they remember between passes.
-    pub(crate) takeover: tokio::sync::Mutex<lease::Takeover>,
+    pub(crate) takeover: tokio::sync::Mutex<Takeover>,
     /// Shutting down: no new runs, no takeovers.
     pub(crate) closing: AtomicBool,
     /// Woken as `closing` is set, so a takeover pass in progress ends.
@@ -211,7 +212,7 @@ impl Engine {
                 connected_since: Mutex::new(Some(Instant::now())),
                 last_ok: AtomicU64::new(0),
                 epoch: Instant::now(),
-                takeover: tokio::sync::Mutex::new(lease::Takeover::default()),
+                takeover: tokio::sync::Mutex::new(Takeover::default()),
                 closing: AtomicBool::new(false),
                 closed: tokio::sync::Notify::new(),
                 lifecycle,

@@ -1,6 +1,7 @@
 mod admission;
 mod catalog;
 mod engine;
+pub(crate) mod lease;
 mod load;
 mod maintenance;
 mod metrics;

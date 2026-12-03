@@ -2,8 +2,8 @@
 //! into a runnable pipeline.
 //!
 //! - `engine`    — the [`Engine`] handle: admission, submission, tasks, uploads,
-//!   startup recovery, maintenance, config reload, status, catalog, metrics text
-//! - `lease`     — which tasks this process runs; takeover and hand-back
+//!   startup recovery, maintenance, config reload, status, catalog, metrics
+//!   text, and `lease` (which tasks this process runs; takeover and hand-back)
 //! - `scheduler` — per-task dispatch: fetch-once, fan-out, global concurrency cap
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
 //! - `registry`  — loaded-model registry + submission validation
@@ -28,7 +28,6 @@ mod dto;
 mod engine;
 mod error;
 mod ext;
-mod lease;
 mod lifecycle;
 mod live;
 mod load;

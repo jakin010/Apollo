@@ -5,8 +5,8 @@ use std::time::Duration;
 use apollo_domain::{Task, TaskError, TaskState};
 
 use super::joined;
+use super::lease::{MAX_RESUME_ATTEMPTS, Scope};
 use crate::error::EngineError;
-use crate::lease::{MAX_RESUME_ATTEMPTS, Scope};
 use crate::{Engine, Phase};
 
 impl Engine {

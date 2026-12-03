@@ -6,11 +6,11 @@ use std::sync::atomic::Ordering;
 use apollo_domain::{Task, TaskState};
 use apollo_storage::{Renewal, TaskPage, TaskQuery};
 
+use super::lease::Running;
 use super::{Reservation, joined};
 use crate::Engine;
 use crate::error::EngineError;
 use crate::ext::TaskExt;
-use crate::lease::Running;
 
 impl Engine {
     /// A page of tasks (backs `ListTasks`).
