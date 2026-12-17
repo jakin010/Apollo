@@ -305,6 +305,8 @@ video_strategy = "representative"
 architecture   = "vit"
 repo           = "Falconsai/nsfw_image_detection"
 video_strategy = "coverage_scan"
+id2label       = { 0 = "normal", 1 = "nsfw" }   # its labels, listed before the repo is downloaded;
+                                                # without it they come from the repo's config.json
 
 [models.nsfw.trigger]           # what counts as the model firing: reported with each result
                                 # (`triggered`). Absent -> never triggered, no early exit and
