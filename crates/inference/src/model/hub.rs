@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use hf_hub::api::sync::{Api, ApiBuilder, ApiError, ApiRepo};
 use hf_hub::{Cache, Repo, RepoType};
 
-use apollo_config::ModelConfig;
+use apollo_config::{LabelMap, ModelConfig};
 
 use crate::error::InferenceError;
 
@@ -138,30 +138,18 @@ fn record_missing(marker: &Path) {
     }
 }
 
-/// Read `id2label` from a model `config.json`, returning labels ordered by index.
+/// The `id2label` of a model `config.json`, as names ordered by id. It
+/// follows the rules of [`LabelMap`]: ids 0 to n-1, names distinct and not
+/// blank.
 pub(crate) fn labels_from_config(bytes: &[u8]) -> Result<Vec<String>, InferenceError> {
     let v: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
-    let Some(map) = v.get("id2label").and_then(|m| m.as_object()) else {
+    if v.get("id2label").is_none() {
         return Err(InferenceError::Config("config.json has no id2label".into()));
-    };
-    let mut labels = vec![String::new(); map.len()];
-    for (k, val) in map {
-        let idx: usize = k
-            .parse()
-            .map_err(|_| InferenceError::Config(format!("id2label key '{k}' is not an index")))?;
-        let slot = labels.get_mut(idx).ok_or_else(|| {
-            InferenceError::Config(format!(
-                "id2label index {idx} is out of range for {} labels",
-                map.len()
-            ))
-        })?;
-        *slot = val
-            .as_str()
-            .ok_or_else(|| InferenceError::Config(format!("id2label name of '{k}' is not text")))?
-            .to_string();
     }
-    Ok(labels)
+    let map = LabelMap::from_json(bytes)
+        .map_err(|e| InferenceError::Config(format!("config.json `id2label` {e}")))?;
+    Ok(map.names().to_vec())
 }
 
 #[cfg(test)]
@@ -176,13 +164,35 @@ mod tests {
     }
 
     #[test]
-    fn a_label_index_past_the_count_or_a_name_that_is_not_text_is_refused() {
-        for json in [
-            r#"{"id2label":{"0":"a","2":"b"}}"#,
-            r#"{"id2label":{"0":7}}"#,
+    fn an_id2label_that_breaks_the_label_map_rules_is_refused() {
+        for (json, why) in [
+            (r#"{"id2label":{"0":"a","2":"b"}}"#, "id 1 is missing"),
+            (r#"{"id2label":{"0":7}}"#, "not text"),
+            (r#"{"id2label":{}}"#, "has no labels"),
+            (r#"{"id2label":{"0":"a","1":"a"}}"#, "the same name 'a'"),
+            (r#"{"id2label":{"0":"a","1":" "}}"#, "id 1 is empty"),
+            (
+                r#"{"id2label":{"0":"a","01":"b"}}"#,
+                "'01' is not a label id",
+            ),
+            (r#"{"id2label":["a"]}"#, "is not an object"),
+            (r#"{"num_labels":2}"#, "has no id2label"),
+            ("not json", "config.json: "),
         ] {
-            assert!(labels_from_config(json.as_bytes()).is_err(), "{json}");
+            let err = labels_from_config(json.as_bytes()).unwrap_err().to_string();
+            assert!(err.contains(why), "{json}: {err}");
         }
+    }
+
+    #[test]
+    fn a_broken_id2label_error_names_the_file_and_key() {
+        let err = labels_from_config(br#"{"id2label":{"0":"a","2":"b"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("config.json `id2label` id 1 is missing (ids run from 0 to 2)"),
+            "{err}"
+        );
     }
 
     #[test]

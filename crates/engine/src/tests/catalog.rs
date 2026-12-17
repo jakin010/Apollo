@@ -48,3 +48,45 @@ async fn the_catalog_lists_models_labels_and_pipelines() {
     assert_eq!(catalog.models[1].config_revision, None);
     assert_eq!(p.revision, config.pipelines["moderation"].revision());
 }
+
+#[tokio::test]
+async fn configured_labels_are_listed_with_an_empty_cache_and_no_hub() {
+    let (f, _gate) = Fixture::failing(|dir| {
+        let bare = dir.join("bare.json");
+        std::fs::write(&bare, r#"{"1": "nsfw", "0": "normal"}"#).unwrap();
+        let config_json = dir.join("config.json");
+        std::fs::write(
+            &config_json,
+            r#"{"id2label": {"0": "neutral", "1": "toxic"}, "hidden_size": 768}"#,
+        )
+        .unwrap();
+        format!(
+            "[models.inline]\narchitecture = \"vit\"\nrepo = \"test/inline\"\n\
+             id2label = {{ 0 = \"safe\", 1 = \"unsafe\" }}\n\
+             labels_file = \"{}\"\n\
+             [models.bare]\narchitecture = \"vit\"\nrepo = \"test/bare\"\nlabels_file = {:?}\n\
+             [models.config]\narchitecture = \"bert\"\nrepo = \"test/config\"\nlabels_file = {:?}\n",
+            dir.join("missing.json").display(),
+            bare.display().to_string(),
+            config_json.display().to_string(),
+        )
+    })
+    .await;
+    let catalog = f.engine.catalog().await.unwrap();
+    let listed: Vec<(&str, Vec<(u32, &str)>)> = catalog
+        .models
+        .iter()
+        .map(|m| {
+            let labels = m.labels.iter().map(|l| (l.id, l.name.as_str())).collect();
+            (m.name.as_str(), labels)
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("bare", vec![(0, "normal"), (1, "nsfw")]),
+            ("config", vec![(0, "neutral"), (1, "toxic")]),
+            ("inline", vec![(0, "safe"), (1, "unsafe")]),
+        ]
+    );
+}

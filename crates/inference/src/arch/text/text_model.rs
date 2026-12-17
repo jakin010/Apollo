@@ -1,14 +1,16 @@
+use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use tokenizers::Tokenizer;
 
-use apollo_config::ModelConfig;
+use apollo_config::{LabelMap, ModelConfig};
 use apollo_domain::{Classification, Label};
 
 use super::backbone::Backbone;
 use super::specials::Specials;
 use crate::TextClassifier;
 use crate::error::InferenceError;
+use crate::ext::MmapedSafetensorsExt;
 use crate::model::{Hub, labels_from_config};
 
 /// Tokens per window by default (at most the model's limit). Smaller
@@ -43,14 +45,19 @@ struct Window {
 }
 
 impl TextModel {
-    /// Load the text classifier `cfg` names from its Hub repo.
+    /// Load the text classifier `cfg` names from its Hub repo. Its labels are
+    /// the `configured` ones when given, else the repo `config.json`'s
+    /// `id2label`; either way their count must match the classifier head.
     pub(crate) fn load(
-        hub: &Hub, cfg: &ModelConfig, device: &Device,
+        hub: &Hub, cfg: &ModelConfig, configured: Option<&LabelMap>, device: &Device,
     ) -> Result<Self, InferenceError> {
         let config_bytes = std::fs::read(hub.file("config.json")?)?;
         let config: serde_json::Value = serde_json::from_slice(&config_bytes)
             .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
-        let names = labels_from_config(&config_bytes)?;
+        let names = match configured {
+            Some(map) => map.names().to_vec(),
+            None => labels_from_config(&config_bytes)?,
+        };
         let labels = Label::indexed(&names);
         let multi_label = cfg.multi_label.unwrap_or_else(|| {
             config.get("problem_type").and_then(|v| v.as_str())
@@ -59,9 +66,11 @@ impl TextModel {
 
         let weights = hub.weights()?;
         // SAFETY: mmap of a trusted, locally-cached safetensors file.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device)? };
+        let tensors = unsafe { MmapedSafetensors::multi(&[weights])? };
+        tensors.check_head(Backbone::head(cfg.architecture), names.len(), cfg)?;
+        let vb = VarBuilder::from_backend(Box::new(tensors), DType::F32, device.clone());
         let (backbone, model_max) =
-            Backbone::load(cfg.architecture, &config, &config_bytes, labels.len(), &vb)?;
+            Backbone::load(cfg.architecture, &config, &config_bytes, &names, &vb)?;
 
         let window = cfg
             .max_tokens

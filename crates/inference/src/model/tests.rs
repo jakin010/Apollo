@@ -2,16 +2,8 @@ use std::sync::Arc;
 
 use apollo_config::{LabelMap, ModelConfig, PipelineConfig, StrategyConfig};
 
+use crate::testing::model;
 use crate::{DeviceKind, ModelConfigExt, ModelFiles, PipelineConfigExt};
-
-fn model(toml: &str) -> ModelConfig {
-    format!("[models.m]\n{toml}")
-        .parse::<apollo_config::Config>()
-        .unwrap()
-        .models
-        .remove("m")
-        .unwrap()
-}
 
 fn strategy(toml: &str) -> StrategyConfig {
     format!("[models.m]\narchitecture = \"vit\"\nrepo = \"r\"\n[strategies.s]\n{toml}")
@@ -616,4 +608,39 @@ fn a_labels_file_that_cannot_be_read_or_parsed_gives_no_fingerprint() {
         assert_eq!(cfg.output_fingerprint(&files, None, DeviceKind::Cpu), None);
         assert_eq!(cfg.config_revision(&files, None), None);
     }
+}
+
+#[test]
+fn a_labels_file_that_cannot_be_read_fails_the_load_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    std::fs::write(&path, r#"{"0": "a", "1": "b"}"#).unwrap();
+    let cfg = with_labels_file(&path, None);
+    std::fs::remove_file(&path).unwrap();
+    let files = ModelFiles::read(&cfg);
+    let err = crate::LoadedModel::load(&cfg, &files, &candle_core::Device::Cpu, None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("`labels_file` '"), "{err}");
+    assert!(err.contains("could not be read: "), "{err}");
+}
+
+#[test]
+fn inline_id2label_wins_over_a_broken_labels_file_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    std::fs::write(&path, "not json").unwrap();
+    let cfg = with_labels_file(&path, Some("{ 0 = \"x\", 1 = \"y\" }"));
+    let configured = crate::LoadedModel::configured_labels(&cfg, &ModelFiles::read(&cfg))
+        .unwrap()
+        .unwrap();
+    assert_eq!(configured.names(), ["x", "y"]);
+}
+
+#[test]
+fn a_model_without_id2label_or_labels_file_has_no_configured_labels() {
+    let cfg = model(VIT);
+    let configured = crate::LoadedModel::configured_labels(&cfg, &ModelFiles::read(&cfg)).unwrap();
+    assert!(configured.is_none());
 }

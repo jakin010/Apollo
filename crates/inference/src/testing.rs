@@ -4,15 +4,64 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use apollo_config::ModelConfig;
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};
 
 use crate::model::Hub;
 
+/// The repo of the fake Hub and of the models [`classifier`] builds.
+pub(crate) const REPO: &str = "test/model";
+
 /// The commit the fake repo's cache points `main` at.
 pub(crate) const COMMIT: &str = "0123abcd";
+
+/// The model `m` of a config whose `[models.m]` table holds `toml`.
+pub(crate) fn model(toml: &str) -> ModelConfig {
+    format!("[models.m]\n{toml}")
+        .parse::<apollo_config::Config>()
+        .unwrap()
+        .models
+        .remove("m")
+        .unwrap()
+}
+
+/// A model of `architecture` on [`REPO`], with the settings in `toml`.
+pub(crate) fn classifier(architecture: &str, toml: &str) -> ModelConfig {
+    model(&format!(
+        "architecture = \"{architecture}\"\nrepo = \"{REPO}\"\n{toml}"
+    ))
+}
+
+/// The bytes of the safetensors file `write` saves to the path it is given,
+/// such as `|path| vars.save(path).unwrap()` for a `VarMap`.
+pub(crate) fn safetensors(write: impl FnOnce(&Path)) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.safetensors");
+    write(&path);
+    std::fs::read(path).unwrap()
+}
+
+fn repo() -> Repo {
+    Repo::with_revision(REPO.into(), RepoType::Model, "main".into())
+}
+
+/// A Hub cache in which [`REPO`]'s `main` is at [`COMMIT`] and holds the
+/// `cached` files.
+pub(crate) fn cache_with(cached: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let cache = tempfile::tempdir().unwrap();
+    let cache_repo = Cache::new(cache.path().to_path_buf()).repo(repo());
+    cache_repo.create_ref(COMMIT).unwrap();
+    let snapshot = cache_repo.pointer_path(COMMIT);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for (name, bytes) in cached {
+        std::fs::write(snapshot.join(name), bytes).unwrap();
+    }
+    cache
+}
 
 /// What the fake Hub server answers for a file: an HTTP status, or
 /// [`DROP_CONNECTION`].
@@ -34,16 +83,9 @@ impl FakeHub {
     /// `cached` files are already in the local cache at [`COMMIT`]; a fetch of
     /// `name` in `statuses` answers that status, and of any other file 404.
     pub(crate) fn new(cached: &[(&str, &[u8])], statuses: &[(&str, u16)]) -> Self {
-        let cache = tempfile::tempdir().unwrap();
-        let repo = Repo::with_revision("test/model".into(), RepoType::Model, "main".into());
+        let cache = cache_with(cached);
+        let repo = repo();
         let hf_cache = Cache::new(cache.path().to_path_buf());
-        let cache_repo = hf_cache.repo(repo.clone());
-        cache_repo.create_ref(COMMIT).unwrap();
-        let snapshot = cache_repo.pointer_path(COMMIT);
-        std::fs::create_dir_all(&snapshot).unwrap();
-        for (name, bytes) in cached {
-            std::fs::write(snapshot.join(name), bytes).unwrap();
-        }
 
         let statuses: Statuses = Arc::new(Mutex::new(
             statuses

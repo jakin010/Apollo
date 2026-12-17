@@ -131,7 +131,8 @@ impl Worker {
                 Ok(shape)
             }
             Ok(Err(e)) => Err(EngineError::ModelUnavailable(format!(
-                "model load failed: {e}"
+                "model '{}' failed to load: {e}",
+                self.spec.name
             ))),
             Err(panic) => Err(EngineError::ModelUnavailable(format!(
                 "model load panicked: {}",

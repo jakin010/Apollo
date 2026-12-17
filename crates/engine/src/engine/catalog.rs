@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use apollo_config::TriggerConfig;
 use apollo_domain::{MediaKind, ModelInput};
-use apollo_inference::{ModelConfigExt, PipelineConfigExt};
+use apollo_inference::{ModelConfigExt, ModelFiles, PipelineConfigExt};
 
 use crate::Engine;
 use crate::dto::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
@@ -18,13 +18,14 @@ impl Engine {
         let live = self.live();
         let config = live.config.clone();
         let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
-        // Reading a taxonomy or a cached config.json is file I/O.
+        // Reading the model files or a cached config.json is file I/O.
         let labels = tokio::task::spawn_blocking(move || {
             config
                 .models
                 .iter()
                 .map(|(name, cfg)| {
-                    let labels = cfg.labels(cache_dir.as_deref());
+                    let files = ModelFiles::read(cfg);
+                    let labels = cfg.labels(&files, cache_dir.as_deref());
                     (name.clone(), labels.unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
