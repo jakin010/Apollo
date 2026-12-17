@@ -8,8 +8,7 @@ use apollo_config::Config;
 
 use crate::dto::ReloadReport;
 use crate::ext::ConfigExt;
-use crate::live::Live;
-use crate::live::{Registry, WorkerEnv};
+use crate::live::{Live, WorkerEnv};
 use crate::{Engine, EngineError, WebhookSink};
 
 impl Engine {
@@ -49,9 +48,9 @@ impl Engine {
             preloaded: &self.inner.preloaded,
             load_hook: self.inner.load_hook.as_ref(),
         };
-        let (registry, models) = Registry::build(&config, &env, Some(&current.registry))?;
         let generation = current.generation + 1;
-        let mut live = Live::new(Arc::new(config), registry, webhook, generation);
+        let (mut live, models) =
+            Live::build(Arc::new(config), &env, Some(&current), webhook, generation)?;
         live.restart_required = restart_required.clone();
         *self
             .inner
@@ -61,6 +60,8 @@ impl Engine {
         // A pinned model still loading may be gone, or no longer pinned: the
         // readiness wait looks again.
         self.inner.preloaded.notify_waiters();
+        // Under the reload lock, which the downloads write their results under.
+        self.refresh_label_fetches(Some(&current.config));
 
         tracing::info!(
             generation,

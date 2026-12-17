@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::{Config, Overrides};
-use apollo_engine::{Engine, Lifecycle};
+use apollo_engine::Lifecycle;
 use tokio::sync::watch;
 
 use crate::cli::start::{ConfigSource, Reloader, Run, StatusSocket};
@@ -68,7 +68,7 @@ pub(super) async fn reloader_in(
 ) -> Reloader {
     let config = toml.parse::<Config>().unwrap();
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::with_lifecycle(
+    let engine = apollo_engine::testing::offline_engine_with_lifecycle(
         Arc::new(config.clone()),
         storage,
         None,

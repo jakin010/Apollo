@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crossbeam_channel::Sender;
 use tokio::sync::oneshot;
 
-use apollo_domain::{Classification, DecodedImage};
+use apollo_domain::{Classification, DecodedImage, Label};
 
 use super::job::{Job, Payload};
 use super::output::Output;
@@ -57,6 +57,11 @@ impl ModelHandle {
     /// one that isn't pinned).
     pub(crate) fn preload_attempted(&self) -> bool {
         self.stats.preload_attempted.load(Ordering::SeqCst)
+    }
+
+    /// The labels the model's weights were loaded with, once they have been.
+    pub(crate) fn labels(&self) -> Option<&[Label]> {
+        self.stats.labels.get().map(Vec::as_slice)
     }
 
     /// Wait until the model's weights are loaded and return its input shape.

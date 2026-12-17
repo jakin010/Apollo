@@ -12,6 +12,7 @@ impl Engine {
     /// database takes; the server calls [`Engine::hand_back`], which gives up
     /// after [`HAND_BACK_LIMIT`].
     pub async fn shutdown(&self) {
+        self.stop_label_fetches();
         self.hand_back_all().await;
     }
 

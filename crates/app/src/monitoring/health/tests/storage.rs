@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_config::Config;
+use apollo_engine::Lifecycle;
 use apollo_engine::testing::Stalled;
-use apollo_engine::{Engine, Lifecycle};
 
 use super::setup::{fetch, probe, spawn};
 use crate::monitoring::health::Limits;
@@ -83,7 +83,7 @@ async fn a_database_out_for_every_instance_keeps_readyz_and_fails_strict_everywh
         // As if shared: the engine keeps in touch, and reports it.
         let (stalled, gate) = Stalled::new_shared(storage);
         let lc = Lifecycle::new();
-        let engine = Engine::with_lifecycle(
+        let engine = apollo_engine::testing::offline_engine_with_lifecycle(
             Arc::new(config),
             Arc::new(stalled),
             None,

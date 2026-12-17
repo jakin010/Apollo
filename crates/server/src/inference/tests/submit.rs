@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
 use apollo_domain::{Input, Url};
-use apollo_engine::{Engine, Run, Submission};
+use apollo_engine::{Run, Submission};
 use apollo_proto::Task;
 use apollo_proto::classify_chunk::Payload;
 use apollo_proto::inference_server::Inference;
@@ -143,7 +143,8 @@ async fn a_repeat_during_the_first_store_gets_the_task_not_a_refusal() {
     config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
     let storage = apollo_storage::open(&config.database).await.unwrap();
     let (held, release) = apollo_engine::testing::HeldCreate::new(storage.clone(), false);
-    let engine = Engine::new(Arc::new(config), Arc::new(held), None).unwrap();
+    let engine =
+        apollo_engine::testing::offline_engine(Arc::new(config), Arc::new(held), None).unwrap();
     let svc = InferenceService::new(engine.clone());
 
     // The first caller gives up while its task is being stored.

@@ -16,14 +16,17 @@
 //! - `device` — the backends and picking one
 //! - `ext`    — methods on other crates' types
 //! - `model`  — the traits, loading, Hub access and revision fingerprints
+//! - `testing` — helpers for this and other crates' tests (`test-util`)
 
 mod arch;
 mod device;
 mod error;
 mod ext;
 mod model;
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "test-util"))]
+// Test helpers: a failed unwrap is a failed test.
+#[allow(clippy::unwrap_used)]
+pub mod testing;
 
 pub use arch::Normalization;
 pub use arch::pdq::{
@@ -35,5 +38,6 @@ pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
 pub use ext::{DecodedImageExt, ModelConfigExt, PipelineConfigExt};
 pub use model::{
-    ImageClassifier, ImageToText, LoadedModel, ModelFiles, OUTPUT_VERSION, TextClassifier,
+    Hub, ImageClassifier, ImageToText, LabelDownloadError, LoadedModel, ModelFiles, OUTPUT_VERSION,
+    TextClassifier,
 };

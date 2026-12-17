@@ -49,17 +49,14 @@ struct LoadKey {
 }
 
 impl LoadKey {
-    fn of(model: &ModelConfig) -> Self {
+    fn of(model: &ModelConfig, files: apollo_inference::ModelFiles) -> Self {
         let mut config = model.clone();
         config.timeout = 0;
         config.priority = 0;
         config.max_pending = 0;
         config.video_strategy = None;
         config.trigger = None;
-        Self {
-            config,
-            files: apollo_inference::ModelFiles::read(model),
-        }
+        Self { config, files }
     }
 }
 
@@ -78,10 +75,12 @@ pub(crate) struct WorkerEnv<'a> {
 
 impl Registry {
     /// A worker per enabled model, each with its own `kind` device (never a
-    /// shared one — see [`apollo_inference::open_device`]). With `previous`,
-    /// workers whose [`LoadKey`] is unchanged are carried over.
+    /// shared one — see [`apollo_inference::open_device`]), loading from the
+    /// model's `files` (read once, see [`Live::build`](crate::live::Live::build)).
+    /// With `previous`, workers whose [`LoadKey`] is unchanged are carried over.
     pub(crate) fn build(
-        config: &Config, env: &WorkerEnv<'_>, previous: Option<&Registry>,
+        config: &Config, files: &HashMap<String, apollo_inference::ModelFiles>,
+        env: &WorkerEnv<'_>, previous: Option<&Registry>,
     ) -> Result<(Self, RegistryChanges), EngineError> {
         let mut changes = RegistryChanges::default();
         let mut workers = HashMap::new();
@@ -89,7 +88,11 @@ impl Registry {
             if !model.enabled {
                 continue;
             }
-            let key = LoadKey::of(model);
+            let files = files
+                .get(label)
+                .cloned()
+                .unwrap_or_else(|| apollo_inference::ModelFiles::read(model));
+            let key = LoadKey::of(model, files);
             let strategy = model
                 .video_strategy
                 .as_deref()

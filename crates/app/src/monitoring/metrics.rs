@@ -109,7 +109,12 @@ mod tests {
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
         let sink = config.webhook_sink().unwrap();
-        let engine = Engine::new(Arc::new(config.clone()), Arc::new(stalled), sink).unwrap();
+        let engine = apollo_engine::testing::offline_engine(
+            Arc::new(config.clone()),
+            Arc::new(stalled),
+            sink,
+        )
+        .unwrap();
         assert_in(&engine, &dir);
         let (_tx, rx) = watch::channel(Published {
             generation: 1,

@@ -1,43 +1,25 @@
 //! The configured models and pipelines, for `ListModels`.
 
-use std::path::PathBuf;
-
 use apollo_config::TriggerConfig;
 use apollo_domain::{MediaKind, ModelInput};
-use apollo_inference::{ModelConfigExt, ModelFiles, PipelineConfigExt};
+use apollo_inference::PipelineConfigExt;
 
 use crate::Engine;
 use crate::dto::{Catalog, Gate, ModelInfo, PipelineInfo, PipelineStepInfo, Trigger};
 use crate::error::EngineError;
+use crate::live::LabelState;
 
 impl Engine {
-    /// The configured models (with their labels, read without loading or
-    /// downloading anything) and pipelines.
+    /// The configured models (with their labels when known; never read
+    /// from disk or downloaded here) and pipelines.
     pub async fn catalog(&self) -> Result<Catalog, EngineError> {
         // One snapshot, for the labels, the config and the workers alike.
         let live = self.live();
-        let config = live.config.clone();
-        let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
-        // Reading the model files or a cached config.json is file I/O.
-        let labels = tokio::task::spawn_blocking(move || {
-            config
-                .models
-                .iter()
-                .map(|(name, cfg)| {
-                    let files = ModelFiles::read(cfg);
-                    let labels = cfg.labels(&files, cache_dir.as_deref());
-                    (name.clone(), labels.unwrap_or_default())
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|e| EngineError::Join(e.to_string()))?;
-
         let config = &live.config;
-        let models = labels
-            .into_iter()
-            .filter_map(|(name, labels)| {
-                let cfg = config.models.get(&name)?;
+        let models = config
+            .models
+            .iter()
+            .map(|(name, cfg)| {
                 let accepts = match cfg.architecture.input() {
                     ModelInput::Text => vec![MediaKind::Text],
                     ModelInput::Image if cfg.video_strategy.is_some() => {
@@ -45,23 +27,24 @@ impl Engine {
                     }
                     ModelInput::Image => vec![MediaKind::Image],
                 };
-                let loaded = live
-                    .registry
-                    .get(&name)
-                    .is_some_and(|h| h.snapshot().loaded);
+                let loaded = live.registry.get(name).is_some_and(|h| h.snapshot().loaded);
                 let config_revision = live
                     .registry
-                    .config_revision(&name)
+                    .config_revision(name)
                     .as_deref()
                     .map(str::to_string);
-                Some(ModelInfo {
+                ModelInfo {
                     architecture: cfg.architecture,
                     repo: cfg.repo.clone(),
                     accepts,
                     output: cfg.architecture.output(),
                     enabled: cfg.enabled,
                     loaded,
-                    labels,
+                    labels: live
+                        .labels
+                        .get(name)
+                        .map(LabelState::listed)
+                        .unwrap_or_default(),
                     trigger: cfg
                         .trigger
                         .as_ref()
@@ -71,8 +54,8 @@ impl Engine {
                         }),
                     video_strategy: cfg.video_strategy.clone(),
                     config_revision,
-                    name,
-                })
+                    name: name.clone(),
+                }
             })
             .collect();
 

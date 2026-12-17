@@ -100,31 +100,14 @@ mod tests {
     use std::collections::HashMap;
 
     use candle_core::Tensor;
-    use candle_nn::VarMap;
 
     use apollo_config::ModelConfig;
 
     use super::*;
-    use crate::testing::{FakeHub, classifier, safetensors};
+    use crate::testing::{
+        FakeHub, classifier, safetensors, tiny_vit_config as config, tiny_vit_weights as weights,
+    };
     use crate::{LoadedModel, ModelConfigExt, ModelFiles};
-
-    const CONFIG: &str = r#"{"hidden_size": 8, "num_hidden_layers": 1, "num_attention_heads": 2,
-        "intermediate_size": 16, "hidden_act": "gelu", "layer_norm_eps": 1e-12,
-        "image_size": 4, "patch_size": 2, "num_channels": 3, "qkv_bias": true"#;
-
-    /// A `config.json` for a tiny vit, with `extra` fields (`, "id2label": ...`).
-    fn config(extra: &str) -> Vec<u8> {
-        format!("{CONFIG}{extra}}}").into_bytes()
-    }
-
-    /// The weights of a whole tiny vit whose head gives `outputs` scores.
-    fn weights(outputs: usize) -> Vec<u8> {
-        let config: vit::Config = serde_json::from_slice(&config("")).unwrap();
-        let vars = VarMap::new();
-        let vb = VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu);
-        vit::Model::new(&config, outputs, vb).unwrap();
-        safetensors(|path| vars.save(path).unwrap())
-    }
 
     /// Weights with only a classifier head of `outputs` scores: a model
     /// built from them fails.

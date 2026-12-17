@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use apollo_config::{Config, SqliteConfig};
 use apollo_domain::ErrorKind;
-use apollo_engine::Engine;
 use apollo_proto::inference_server::Inference;
 use apollo_proto::{
     CancelTaskRequest, ClassifyRequest, GetTaskRequest, ListTasksRequest, WatchTaskRequest,
@@ -81,7 +80,8 @@ async fn calls_are_unavailable_while_the_database_stalls_and_their_work_still_ru
     let dir = tempfile::tempdir().unwrap();
     let (config, storage) = one_second_db(&dir, NSFW).await;
     let (stalled, gate) = apollo_engine::testing::Stalled::new(storage.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), None).unwrap();
+    let engine =
+        apollo_engine::testing::offline_engine(Arc::new(config), Arc::new(stalled), None).unwrap();
     let svc = InferenceService::new(engine.clone());
 
     gate.shut();
@@ -124,7 +124,8 @@ async fn a_classify_dropped_while_its_task_is_stored_leaves_the_upload_to_the_ta
     let dir = tempfile::tempdir().unwrap();
     let (config, storage) = one_second_db(&dir, NSFW).await;
     let (stalled, gate) = apollo_engine::testing::Stalled::new(storage.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), None).unwrap();
+    let engine =
+        apollo_engine::testing::offline_engine(Arc::new(config), Arc::new(stalled), None).unwrap();
     let svc = InferenceService::new(engine.clone());
 
     gate.shut();
@@ -163,7 +164,9 @@ fn a_process_that_stops_while_a_task_is_stored_leaves_its_upload() {
     let (engine, _gate) = runtime.block_on(async {
         let (config, storage) = one_second_db(&dir, NSFW).await;
         let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
-        let engine = Engine::new(Arc::new(config), Arc::new(stalled), None).unwrap();
+        let engine =
+            apollo_engine::testing::offline_engine(Arc::new(config), Arc::new(stalled), None)
+                .unwrap();
         let svc = InferenceService::new(engine.clone());
         gate.shut();
         tokio::spawn(async move {
@@ -186,7 +189,8 @@ async fn a_classify_told_unavailable_still_runs_its_task_which_a_retry_gets() {
     let (config, storage) = one_second_db(&dir, NSFW).await;
     // The database is slow to store the task.
     let (held, release) = apollo_engine::testing::HeldCreate::new(storage.clone(), false);
-    let engine = Engine::new(Arc::new(config), Arc::new(held), None).unwrap();
+    let engine =
+        apollo_engine::testing::offline_engine(Arc::new(config), Arc::new(held), None).unwrap();
     let svc = InferenceService::new(engine.clone());
     let request = || ClassifyRequest {
         input: Some(classify_request::Input::Media(Media {
