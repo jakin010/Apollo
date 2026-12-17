@@ -4,7 +4,7 @@ use apollo_domain::{Input, Item, MediaKind, ModelResult, ModelState, Task, TaskS
 use apollo_inference::PipelineConfigExt;
 use apollo_storage::Fence;
 
-use crate::testing::{config_in, gated_pipeline, pdq_config, ppm};
+use crate::testing::{NSFW, config_in, gated_pipeline, pdq_config, ppm};
 use crate::{Engine, Run};
 
 #[tokio::test]
@@ -192,4 +192,66 @@ async fn a_pipeline_task_records_the_revision_of_the_pipeline_it_ran() {
         before.items[0].pipeline_revision.as_deref(),
         Some(first.as_str())
     );
+}
+
+#[tokio::test]
+async fn a_model_revision_follows_its_configured_labels_from_either_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    let file = format!("labels_file = {:?}\n", path.display().to_string());
+    let normal_nsfw = "id2label = { 0 = \"normal\", 1 = \"nsfw\" }\n";
+    let normal_porn = "id2label = { 0 = \"normal\", 1 = \"porn\" }\n";
+    let config = |keys: &str| config_in(&dir, &format!("{NSFW}{keys}"));
+    let storage = apollo_storage::open(&config("").database).await.unwrap();
+    let engine = Engine::new(Arc::new(config("")), storage, None).unwrap();
+    let revision = |engine: &Engine| engine.config_revision("nsfw").unwrap().to_string();
+    let unlabelled = revision(&engine);
+
+    // A `config.json` as `labels_file`: its `id2label` counts, nothing else.
+    std::fs::write(
+        &path,
+        r#"{"id2label": {"0": "normal", "1": "nsfw"}, "hidden_size": 768}"#,
+    )
+    .unwrap();
+    engine.reload(config(&file), None).await.unwrap();
+    let from_file = revision(&engine);
+    assert_ne!(from_file, unlabelled);
+    std::fs::write(
+        &path,
+        r#"{"id2label": {"0": "normal", "1": "nsfw"}, "hidden_size": 1024}"#,
+    )
+    .unwrap();
+    engine.reload(config(&file), None).await.unwrap();
+    assert_eq!(revision(&engine), from_file);
+
+    // The same names inline: the same revision.
+    engine.reload(config(normal_nsfw), None).await.unwrap();
+    assert_eq!(revision(&engine), from_file);
+
+    // Other names inline: another revision, which the file it overrides
+    // doesn't change, not even when it is gone.
+    engine
+        .reload(config(&format!("{normal_porn}{file}")), None)
+        .await
+        .unwrap();
+    let renamed = revision(&engine);
+    assert_ne!(renamed, from_file);
+    std::fs::remove_file(&path).unwrap();
+    engine
+        .reload(config(&format!("{normal_porn}{file}")), None)
+        .await
+        .unwrap();
+    assert_eq!(revision(&engine), renamed);
+
+    // The file's own names, once it alone gives them.
+    std::fs::write(&path, r#"{"0": "normal", "1": "porn"}"#).unwrap();
+    engine.reload(config(&file), None).await.unwrap();
+    assert_eq!(revision(&engine), renamed);
+    std::fs::write(&path, r#"{"0": "normal", "1": "nsfw"}"#).unwrap();
+    engine.reload(config(&file), None).await.unwrap();
+    assert_eq!(revision(&engine), from_file);
+
+    // Unset again: as before labels were configured.
+    engine.reload(config(""), None).await.unwrap();
+    assert_eq!(revision(&engine), unlabelled);
 }

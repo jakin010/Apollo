@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::{HashSource, ModelConfig};
+use super::{HashSource, LabelMap, ModelConfig, Taxonomy};
+use crate::error::ConfigError;
 use apollo_domain::{Architecture, HashList, ListName, ModelInput, OutputKind, ParseHashListError};
 
 /// The fewest pixels PaddleOCR-VL reads an image at (its
@@ -18,8 +19,9 @@ pub(crate) fn is_score_threshold(t: f64) -> bool {
 }
 
 impl ModelConfig {
-    /// Collect the model's own problems.
-    pub(crate) fn validate(&self, label: &str, errs: &mut Vec<String>) {
+    /// Collect the model's own problems. Gives the labels `id2label` or
+    /// `labels_file` names, when they are valid.
+    pub(crate) fn validate(&self, label: &str, errs: &mut Vec<String>) -> Option<LabelMap> {
         // Any model that gives scores may have a trigger: its results say
         // whether it fired. (A model that reads text has none: refused in
         // `check_architecture`.)
@@ -47,6 +49,82 @@ impl ModelConfig {
             ));
         }
         self.check_architecture(label, errs);
+        let labels = self.configured_labels(label, errs);
+        if let (Some(labels), Some(trigger)) = (&labels, &self.trigger) {
+            let source = if self.id2label.is_some() {
+                "`id2label`"
+            } else {
+                "`labels_file`"
+            };
+            for &id in trigger.labels.iter().filter(|&&id| !labels.contains(id)) {
+                errs.push(format!(
+                    "model '{label}': trigger label id {id} is not one of its labels (ids 0 to {} in {source})",
+                    labels.len() - 1
+                ));
+            }
+        }
+        labels
+    }
+
+    /// A `siglip` model scores its `labels` or its taxonomy's prompts, so it
+    /// needs one of them, and a taxonomy that parses. (Both set, or a missing
+    /// file, is `validate`'s.)
+    fn check_siglip_labels(&self, label: &str, errs: &mut Vec<String>) {
+        match &self.taxonomy_file {
+            None if self.labels.is_empty() => errs.push(format!(
+                "model '{label}': siglip models need `labels` or a `taxonomy_file`"
+            )),
+            Some(file) if Path::new(file).exists() => {
+                let problem = match std::fs::read_to_string(file) {
+                    Err(e) => Some(format!("cannot be read: {e}")),
+                    Ok(text) => Taxonomy::parse(&text).err().map(|e| match e {
+                        ConfigError::Parse(message) => format!(
+                            "does not parse: {}",
+                            message.strip_prefix("taxonomy: ").unwrap_or(&message)
+                        ),
+                        other => other.to_string(),
+                    }),
+                };
+                if let Some(problem) = problem {
+                    errs.push(format!(
+                        "model '{label}': `taxonomy_file` '{file}' {problem}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `vit` and the text models name their labels by id; the others have
+    /// labels of their own (`siglip`, `pdq`) or none (`paddleocr_vl`).
+    fn takes_label_map(&self) -> bool {
+        self.architecture == Architecture::Vit || self.architecture.input() == ModelInput::Text
+    }
+
+    /// The labels of inline `id2label`, else of `labels_file`, which is then
+    /// not read. `None` when neither is set, the architecture takes neither,
+    /// or they are invalid (the error is in `errs`).
+    fn configured_labels(&self, label: &str, errs: &mut Vec<String>) -> Option<LabelMap> {
+        if !self.takes_label_map() {
+            return None;
+        }
+        let parsed = match (self.inline_labels(), &self.labels_file) {
+            (Some(inline), _) => inline.map_err(|e| format!("`id2label` {e}")),
+            (None, Some(path)) => match std::fs::read(path) {
+                Ok(bytes) => {
+                    LabelMap::from_json(&bytes).map_err(|e| format!("`labels_file` '{path}' {e}"))
+                }
+                Err(e) => Err(format!("`labels_file` '{path}' cannot be read: {e}")),
+            },
+            (None, None) => return None,
+        };
+        match parsed {
+            Ok(labels) => Some(labels),
+            Err(e) => {
+                errs.push(format!("model '{label}': {e}"));
+                None
+            }
+        }
     }
 
     /// The fields each architecture needs, and those it cannot use.
@@ -81,6 +159,14 @@ impl ModelConfig {
         ];
         let is_text = self.architecture.input() == ModelInput::Text;
         let reads_text = self.architecture.output() == OutputKind::Text;
+        if !self.takes_label_map() {
+            for (field, set) in [
+                ("id2label", self.id2label.is_some()),
+                ("labels_file", self.labels_file.is_some()),
+            ] {
+                not_for(field, set, "only applies to vit and text models");
+            }
+        }
         if self.architecture != Architecture::Pdq {
             for (field, set) in pdq_fields {
                 not_for(field, set, "only applies to architecture \"pdq\"");
@@ -123,6 +209,15 @@ impl ModelConfig {
                     errs.push(format!(
                         "model '{label}': score_threshold must be from 0 to 1 with at most 2 decimals (got {t})"
                     ));
+                }
+                if self.architecture == Architecture::Vit {
+                    not_for(
+                        "labels",
+                        !self.labels.is_empty(),
+                        "only applies to siglip; a vit model names its labels with `id2label` or `labels_file`",
+                    );
+                } else {
+                    self.check_siglip_labels(label, errs);
                 }
             }
             Architecture::Pdq => {

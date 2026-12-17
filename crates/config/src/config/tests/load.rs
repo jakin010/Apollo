@@ -334,3 +334,44 @@ fn the_download_timeouts_have_defaults_and_take_0() {
     );
     assert_eq!(timeouts("[limits]\nread_timeout = 5\n"), (10, 5, 600));
 }
+
+#[test]
+fn a_relative_labels_file_resolves_from_the_config_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("labels")).unwrap();
+    std::fs::write(
+        dir.join("labels/nsfw.json"),
+        r#"{"0": "normal", "1": "nsfw"}"#,
+    )
+    .unwrap();
+    let absolute = dir.join("toxic.json");
+    std::fs::write(&absolute, r#"{"id2label": {"0": "ok", "1": "toxic"}}"#).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\nlabels_file = \"labels/nsfw.json\"\n\
+             trigger = {{ labels = [1] }}\n\
+             [models.toxic]\narchitecture = \"bert\"\nrepo = \"a/t\"\nlabels_file = \"{}\"\n",
+            absolute.display()
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(
+        cfg.models["nsfw"]
+            .labels_file
+            .as_deref()
+            .map(std::path::Path::new),
+        Some(dir.join("labels/nsfw.json").as_path())
+    );
+    assert_eq!(
+        cfg.models["toxic"]
+            .labels_file
+            .as_deref()
+            .map(std::path::Path::new),
+        Some(absolute.as_path())
+    );
+}

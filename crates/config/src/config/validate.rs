@@ -6,11 +6,12 @@
 
 use super::Config;
 use crate::error::ConfigError;
-use crate::model::{HashSource, ModelConfig};
+use crate::model::{HashSource, LabelMap, ModelConfig};
 use crate::sections::Backend;
 use crate::strategy::SamplingKind;
 use crate::values::{Duration, DurationError};
 use apollo_domain::{Architecture, MAX_WAIT_SECONDS, NodeId, OutputKind};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 impl Config {
@@ -24,10 +25,10 @@ impl Config {
         for (name, strat) in &self.strategies {
             strat.check_limits(name, &mut errs);
         }
-        self.check_models(&mut errs);
+        let labels = self.check_models(&mut errs);
         self.check_shared_lists(&mut errs);
         for (name, pipeline) in &self.pipelines {
-            pipeline.validate(name, &self.models, &mut errs);
+            pipeline.validate(name, &self.models, &labels, &mut errs);
         }
 
         if let Some(tls) = &self.tls {
@@ -164,7 +165,10 @@ impl Config {
     }
 
     /// Each model: how it fits the strategy it names, then its own checks.
-    fn check_models(&self, errs: &mut Vec<String>) {
+    /// Returns the labels each model configures in `id2label` or
+    /// `labels_file`, for the pipeline checks.
+    fn check_models(&self, errs: &mut Vec<String>) -> BTreeMap<String, LabelMap> {
+        let mut labels = BTreeMap::new();
         for (label, model) in &self.models {
             if let Some(vs) = &model.video_strategy
                 && !self.strategies.contains_key(vs)
@@ -211,8 +215,11 @@ impl Config {
                     }
                 }
             }
-            model.validate(label, errs);
+            if let Some(map) = model.validate(label, errs) {
+                labels.insert(label.clone(), map);
+            }
         }
+        labels
     }
 
     /// Models naming one database `list` share it, so they must agree on

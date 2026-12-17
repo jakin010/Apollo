@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::label_map::{LabelMap, LabelMapError};
 use super::trigger_config::TriggerConfig;
 use apollo_domain::Architecture;
 
@@ -48,11 +49,25 @@ pub struct ModelConfig {
     /// labels that mark the segments. Not for a model that reads text.
     #[serde(default)]
     pub trigger: Option<TriggerConfig>,
-    /// Candidate labels for open-vocabulary architectures (siglip). Each is
-    /// embedded via the text tower and scored against the image; ignored by
-    /// fixed-head architectures (vit) that get their labels from the weights.
+    /// `siglip`: the candidate labels. Each is embedded via the text tower
+    /// and scored against the image. Only for `siglip`; `vit` and the text
+    /// models name theirs with `id2label` or `labels_file`.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// `vit` and text models: the label names by id, e.g. `id2label = { 0 =
+    /// "normal", 1 = "nsfw" }`, ids 0 to n-1. Used instead of `labels_file`
+    /// and the repo's `config.json`. Read with [`ModelConfig::inline_labels`];
+    /// the names are TOML values so that one that isn't text is an error
+    /// naming the model, not a parse error.
+    #[serde(default)]
+    pub id2label: Option<BTreeMap<String, toml::Value>>,
+    /// `vit` and text models: a JSON file with the label names by id, either
+    /// a bare map (`{"0": "normal"}`) or a Hugging Face `config.json`, read
+    /// for its `id2label`. Used instead of the repo's `config.json`; skipped
+    /// when `id2label` is set. Relative paths resolve from the config file's
+    /// directory.
+    #[serde(default)]
+    pub labels_file: Option<String>,
     /// Optional prompt template wrapping each label before encoding, e.g.
     /// `"a photo of a {}"` (a `{}` placeholder is substituted; otherwise the
     /// template is prefixed). The bare label is what's returned in results.
@@ -137,6 +152,13 @@ pub struct ModelConfig {
     /// everything.
     #[serde(default)]
     pub min_confidence: Option<f32>,
+}
+
+impl ModelConfig {
+    /// The labels of the inline `id2label`, when it is set.
+    pub fn inline_labels(&self) -> Option<Result<LabelMap, LabelMapError>> {
+        self.id2label.as_ref().map(LabelMap::try_from)
+    }
 }
 
 /// Where a `pdq` model's list comes from.

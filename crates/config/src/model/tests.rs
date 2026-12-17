@@ -336,3 +336,298 @@ fn ocr_models_take_max_pixels_and_max_tokens() {
         assert!(err.contains(needle), "{toml}: {err}");
     }
 }
+
+/// The validation errors of `toml`, or none.
+fn validation_errors(toml: &str) -> Result<(), String> {
+    toml.parse::<Config>()
+        .map_err(|e| format!("parse: {e}"))?
+        .validate()
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn vit_and_text_models_take_id2label_or_a_labels_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("labels.json");
+    std::fs::write(&bare, r#"{"1": "nsfw", "0": "normal"}"#).unwrap();
+    let hf = dir.path().join("config.json");
+    std::fs::write(
+        &hf,
+        r#"{"architectures": ["X"], "id2label": {"0": "neutral", "1": "toxic"}, "label2id": {}}"#,
+    )
+    .unwrap();
+    for arch in [
+        "vit", "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
+    ] {
+        for keys in [
+            "id2label = { 1 = \"nsfw\", 0 = \"normal\" }".to_string(),
+            format!("labels_file = \"{}\"", bare.display()),
+            format!("labels_file = \"{}\"", hf.display()),
+        ] {
+            let toml = format!(
+                "[models.k]\narchitecture = \"{arch}\"\nrepo = \"a/b\"\n{keys}\ntrigger = {{ labels = [1] }}\n"
+            );
+            validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+        }
+    }
+    let cfg = "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nid2label = { 1 = \"nsfw\", 0 = \"normal\" }\n"
+        .parse::<Config>()
+        .unwrap();
+    let labels = cfg.models["k"].inline_labels().unwrap().unwrap();
+    assert_eq!(labels.names(), ["normal", "nsfw"]);
+    assert!(cfg.models["k"].labels_file.is_none());
+}
+
+#[test]
+fn a_bad_id2label_or_labels_file_is_an_error_naming_the_model_and_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let not_json = file("not.json", "{0: normal");
+    let array = file("array.json", r#"["normal"]"#);
+    let gap = file("gap.json", r#"{"0": "a", "2": "b"}"#);
+    let hf_bad = file(
+        "config.json",
+        r#"{"id2label": {"0": "a", "1": "a"}, "model_type": "vit"}"#,
+    );
+    let hf_without = file("plain.json", r#"{"model_type": "vit"}"#);
+    let missing = dir.path().join("none.json").display().to_string();
+    let inline = |table: &str| format!("id2label = {table}");
+    let path = |p: &str| format!("labels_file = \"{p}\"");
+    for (arch, keys, needles) in [
+        (
+            "vit",
+            inline("{ 0 = \"a\", 2 = \"b\" }"),
+            vec!["`id2label` id 1 is missing"],
+        ),
+        ("bert", inline("{}"), vec!["`id2label` has no labels"]),
+        (
+            "vit",
+            inline("{ x = \"a\" }"),
+            vec!["`id2label` id 'x' is not a label id"],
+        ),
+        (
+            "vit",
+            inline("{ 0 = \"a\", 1 = \"\" }"),
+            vec!["`id2label` the name of id 1 is empty"],
+        ),
+        (
+            "vit",
+            inline("{ 0 = \"a\", 1 = 7 }"),
+            vec!["`id2label` the name of id 1 is not text"],
+        ),
+        (
+            "modernbert",
+            inline("{ 0 = \"a\", 1 = \"a\" }"),
+            vec!["`id2label` ids 0 and 1 have the same name 'a'"],
+        ),
+        (
+            "vit",
+            path(&missing),
+            vec!["`labels_file`", &missing, "cannot be read"],
+        ),
+        (
+            "vit",
+            path(&not_json),
+            vec!["`labels_file`", &not_json, "is not JSON"],
+        ),
+        (
+            "bert",
+            path(&array),
+            vec!["`labels_file`", &array, "is not a JSON object"],
+        ),
+        (
+            "vit",
+            path(&gap),
+            vec!["`labels_file`", &gap, "id 1 is missing"],
+        ),
+        (
+            "vit",
+            path(&hf_bad),
+            vec!["`labels_file`", &hf_bad, "the same name 'a'"],
+        ),
+        (
+            "vit",
+            path(&hf_without),
+            vec!["`labels_file`", &hf_without, "needs an `id2label`"],
+        ),
+    ] {
+        let toml = format!("[models.k]\narchitecture = \"{arch}\"\nrepo = \"a/b\"\n{keys}\n");
+        let err = validation_errors(&toml).unwrap_err();
+        assert!(err.contains("model 'k': "), "{toml}: {err}");
+        for needle in needles {
+            assert!(err.contains(needle), "{toml}: {needle}: {err}");
+        }
+    }
+}
+
+#[test]
+fn with_id2label_set_the_labels_file_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("broken.json");
+    std::fs::write(&broken, "not json").unwrap();
+    let missing = dir.path().join("none.json");
+    for file in [&broken, &missing] {
+        let toml = format!(
+            "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nid2label = {{ 0 = \"a\", 1 = \"b\" }}\nlabels_file = \"{}\"\n",
+            file.display()
+        );
+        validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+    }
+    // A bad inline map is still an error, and the file stays unread.
+    let toml = format!(
+        "[models.k]\narchitecture = \"vit\"\nrepo = \"a/b\"\nid2label = {{}}\nlabels_file = \"{}\"\n",
+        missing.display()
+    );
+    let err = validation_errors(&toml).unwrap_err();
+    assert!(err.contains("model 'k': `id2label` has no labels"), "{err}");
+    assert!(!err.contains("labels_file"), "{err}");
+}
+
+#[test]
+fn id2label_and_labels_file_only_apply_to_vit_and_text_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("blocklist.txt");
+    std::fs::write(&list, "").unwrap();
+    let pdq = format!(
+        "architecture = \"pdq\"\nhash_list = \"{}\"\ncategories = {{ 1 = \"a\" }}",
+        list.display()
+    );
+    for base in [
+        "architecture = \"siglip\"\nrepo = \"a/b\"\nlabels = [\"cat\"]",
+        pdq.as_str(),
+        "architecture = \"paddleocr_vl\"\nrepo = \"a/b\"",
+    ] {
+        for (key, line) in [
+            ("id2label", "id2label = { 0 = \"a\" }"),
+            // Not read: the misplaced key is the only error.
+            ("labels_file", "labels_file = \"/no/such/labels.json\""),
+        ] {
+            let toml = format!("[models.k]\n{base}\n{line}\n");
+            let err = validation_errors(&toml).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "model 'k': `{key}` only applies to vit and text models"
+                )),
+                "{toml}: {err}"
+            );
+            assert_eq!(err.matches("model 'k'").count(), 1, "{toml}: {err}");
+        }
+    }
+}
+
+#[test]
+fn labels_only_apply_to_siglip() {
+    for (arch, needle) in [
+        ("vit", "model 'k': `labels` only applies to siglip"),
+        ("bert", "model 'k': `labels` does not apply"),
+        ("deberta_v2", "model 'k': `labels` does not apply"),
+    ] {
+        let toml =
+            format!("[models.k]\narchitecture = \"{arch}\"\nrepo = \"a/b\"\nlabels = [\"x\"]\n");
+        let err = validation_errors(&toml).unwrap_err();
+        assert!(err.contains(needle), "{toml}: {err}");
+    }
+}
+
+#[test]
+fn a_siglip_model_needs_labels_or_a_taxonomy_that_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("good.toml");
+    std::fs::write(
+        &good,
+        "[nsfw]\nid = 1\n[nsfw.explicit]\nid = 10\nprompts = [\"a photo\"]\n",
+    )
+    .unwrap();
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(&bad, "[nsfw]\nid = 1\n[nsfw.explicit]\nid = 10\n").unwrap();
+    let not_toml = dir.path().join("not.toml");
+    std::fs::write(&not_toml, "[nsfw\n").unwrap();
+    let siglip =
+        |line: String| format!("[models.k]\narchitecture = \"siglip\"\nrepo = \"a/b\"\n{line}\n");
+    let taxonomy = |path: &std::path::Path| format!("taxonomy_file = \"{}\"", path.display());
+
+    validation_errors(&siglip("labels = [\"cat\"]".into())).unwrap();
+    validation_errors(&siglip(taxonomy(&good))).unwrap();
+
+    let err = validation_errors(&siglip(String::new())).unwrap_err();
+    assert!(
+        err.contains("model 'k': siglip models need `labels` or a `taxonomy_file`"),
+        "{err}"
+    );
+    for path in [&bad, &not_toml] {
+        let err = validation_errors(&siglip(taxonomy(path))).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "model 'k': `taxonomy_file` '{}' does not parse: ",
+                path.display()
+            )),
+            "{err}"
+        );
+    }
+    // A missing file is reported once, as missing.
+    let err = validation_errors(&siglip("taxonomy_file = \"/no/such/t.toml\"".into())).unwrap_err();
+    assert!(
+        err.contains("taxonomy file `/no/such/t.toml` does not exist"),
+        "{err}"
+    );
+    assert_eq!(err.matches("model 'k'").count(), 1, "{err}");
+}
+
+#[test]
+fn a_trigger_id_outside_the_configured_labels_is_an_error_naming_the_model_and_the_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let three = dir.path().join("three.json");
+    std::fs::write(&three, r#"{"0": "a", "1": "b", "2": "c"}"#).unwrap();
+    let file = format!("labels_file = \"{}\"", three.display());
+    let model = |arch: &str, keys: &str, trigger: &str| {
+        format!(
+            "[models.k]\narchitecture = \"{arch}\"\nrepo = \"a/b\"\n{keys}\ntrigger = {{ labels = {trigger} }}\n"
+        )
+    };
+    let two = "id2label = { 0 = \"a\", 1 = \"b\" }";
+    for (arch, keys, trigger, needle) in [
+        (
+            "vit",
+            two,
+            "[2]",
+            "model 'k': trigger label id 2 is not one of its labels (ids 0 to 1 in `id2label`)",
+        ),
+        (
+            "bert",
+            two,
+            "[0, 9]",
+            "model 'k': trigger label id 9 is not one of its labels",
+        ),
+        (
+            "vit",
+            file.as_str(),
+            "[3]",
+            "model 'k': trigger label id 3 is not one of its labels (ids 0 to 2 in `labels_file`)",
+        ),
+        // Inline wins: the file's third label doesn't count.
+        (
+            "vit",
+            &format!("{two}\n{file}"),
+            "[2]",
+            "model 'k': trigger label id 2 is not one of its labels (ids 0 to 1 in `id2label`)",
+        ),
+    ] {
+        let toml = model(arch, keys, trigger);
+        let err = validation_errors(&toml).unwrap_err();
+        assert!(err.contains(needle), "{toml}: {err}");
+    }
+    for (arch, keys, trigger) in [
+        ("vit", two, "[0, 1]"),
+        ("vit", file.as_str(), "[2]"),
+        // Labels from Hugging Face aren't known yet, so they aren't checked.
+        ("vit", "", "[99]"),
+        ("xlm_roberta", "", "[7]"),
+    ] {
+        let toml = model(arch, keys, trigger);
+        validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+    }
+}

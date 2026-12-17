@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::pipeline_step::PipelineStep;
-use crate::model::ModelConfig;
+use crate::model::{LabelMap, ModelConfig};
 use apollo_domain::OutputKind;
 
 /// `[pipelines.<name>]` — an ordered, gated sequence of models for one input.
@@ -34,9 +34,11 @@ impl PipelineConfig {
             .collect()
     }
 
-    /// Collect the pipeline's problems; `configured` is every model defined.
+    /// Collect the pipeline's problems; `configured` is every model defined,
+    /// `labels` the labels of those that set `id2label` or `labels_file`.
     pub(crate) fn validate(
-        &self, name: &str, configured: &BTreeMap<String, ModelConfig>, errs: &mut Vec<String>,
+        &self, name: &str, configured: &BTreeMap<String, ModelConfig>,
+        labels: &BTreeMap<String, LabelMap>, errs: &mut Vec<String>,
     ) {
         if self.steps.is_empty() {
             errs.push(format!("pipeline '{name}': has no steps"));
@@ -97,6 +99,25 @@ impl PipelineConfig {
                         step.order
                     )),
                     _ => {}
+                }
+                // Labels from Hugging Face aren't known yet, so only
+                // configured ones are checked.
+                if let Some(gate) = step.gate_model()
+                    && models.iter().any(|m| m == gate)
+                    && let Some(known) = labels.get(gate)
+                {
+                    let source = if configured.get(gate).is_some_and(|m| m.id2label.is_some()) {
+                        "`id2label`"
+                    } else {
+                        "`labels_file`"
+                    };
+                    for &id in stop.labels.iter().filter(|&&id| !known.contains(id)) {
+                        errs.push(format!(
+                            "pipeline '{name}': step {} stop_if label id {id} is not one of the labels of model '{gate}' (ids 0 to {} in {source})",
+                            step.order,
+                            known.len() - 1
+                        ));
+                    }
                 }
             }
         }

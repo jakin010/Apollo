@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use apollo_config::{ModelConfig, PipelineConfig, StrategyConfig};
+use apollo_config::{LabelMap, ModelConfig, PipelineConfig, StrategyConfig};
 
 use crate::{DeviceKind, ModelConfigExt, ModelFiles, PipelineConfigExt};
 
@@ -498,4 +498,122 @@ fn a_hash_list_that_cannot_be_read_fails_the_load_with_the_reason() {
         err.contains("could not be read: ") && err.contains("UTF-8"),
         "{err}"
     );
+}
+
+fn labelled(toml: &str) -> ModelConfig {
+    model(&format!("{VIT}{toml}"))
+}
+
+/// A vit model whose `labels_file` is `path`, with `id2label` too when
+/// `inline` is given.
+fn with_labels_file(path: &std::path::Path, inline: Option<&str>) -> ModelConfig {
+    let inline = inline
+        .map(|map| format!("id2label = {map}\n"))
+        .unwrap_or_default();
+    labelled(&format!(
+        "{inline}labels_file = {:?}\n",
+        path.display().to_string()
+    ))
+}
+
+fn fp_rev(cfg: &ModelConfig, files: &ModelFiles) -> (String, String) {
+    (fp(cfg, files, None), rev(cfg, files, None))
+}
+
+#[test]
+fn configured_labels_change_the_fingerprint_and_revision() {
+    let none = ModelFiles::default();
+    let base = fp_rev(&model(VIT), &none);
+    let ab = labelled("id2label = { 0 = \"a\", 1 = \"b\" }\n");
+    let ac = labelled("id2label = { 0 = \"a\", 1 = \"c\" }\n");
+    assert_ne!(fp_rev(&ab, &none), base);
+    assert_ne!(fp_rev(&ac, &none), fp_rev(&ab, &none));
+    // Pinned: the map hashes as its names in id order, under `id2label`.
+    assert_eq!(
+        rev(&ab, &none, None),
+        "cfg1:2941cab575508896f3843de4a35738233e5e544d5ad65c9b8f658be5fb633cf1"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    let cfg = with_labels_file(&path, None);
+    std::fs::write(&path, r#"{"0": "a", "1": "b"}"#).unwrap();
+    let files_ab = ModelFiles::read(&cfg);
+    assert_eq!(files_ab.labels.as_ref().map(LabelMap::len), Some(2));
+    assert_ne!(fp_rev(&cfg, &files_ab), base);
+    std::fs::write(&path, r#"{"0": "a", "1": "c"}"#).unwrap();
+    let files_ac = ModelFiles::read(&cfg);
+    assert_ne!(files_ac, files_ab);
+    assert_ne!(fp_rev(&cfg, &files_ac), fp_rev(&cfg, &files_ab));
+}
+
+#[test]
+fn the_same_labels_hash_the_same_from_either_key() {
+    let none = ModelFiles::default();
+    let inline = fp_rev(&labelled("id2label = { 0 = \"a\", 1 = \"b\" }\n"), &none);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    let cfg = with_labels_file(&path, None);
+    for json in [
+        // A bare map, in any key order and spacing.
+        r#"{"0": "a", "1": "b"}"#,
+        r#"{ "1":"b","0":"a" }"#,
+        // A `config.json`, by its `id2label` only.
+        r#"{"id2label": {"0": "a", "1": "b"}, "hidden_size": 768}"#,
+        r#"{"id2label": {"0": "a", "1": "b"}, "hidden_size": 1024, "label2id": {}}"#,
+    ] {
+        std::fs::write(&path, json).unwrap();
+        assert_eq!(fp_rev(&cfg, &ModelFiles::read(&cfg)), inline, "{json}");
+    }
+}
+
+#[test]
+fn a_labels_file_that_id2label_overrides_is_not_read_or_hashed() {
+    let inline = "{ 0 = \"a\", 1 = \"b\" }";
+    let alone = labelled(&format!("id2label = {inline}\n"));
+    let expected = fp_rev(&alone, &ModelFiles::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    let cfg = with_labels_file(&path, Some(inline));
+    for contents in [
+        None,
+        Some(r#"{"0": "x", "1": "y"}"#),
+        Some(r#"{"0": "z"}"#),
+        Some("not json"),
+    ] {
+        match contents {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => assert!(!path.exists()),
+        }
+        let files = ModelFiles::read(&cfg);
+        assert_eq!(files, ModelFiles::default(), "{contents:?}");
+        assert_eq!(files.reason(&path.display().to_string()), "");
+        assert_eq!(fp_rev(&cfg, &files), expected, "{contents:?}");
+    }
+}
+
+#[test]
+fn a_labels_file_that_cannot_be_read_or_parsed_gives_no_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    let cfg = with_labels_file(&path, None);
+    for (contents, why) in [
+        (None, "No such file"),
+        (Some(&[0xff, 0xfe][..]), "UTF-8"),
+        (Some(b"not json"), "is not JSON"),
+        (Some(br#"{"0": "a", "2": "b"}"#), "id 1 is missing"),
+        (Some(b"{}"), "has no labels"),
+        (Some(br#"{"id2label": {}}"#), "has no labels"),
+    ] {
+        match contents {
+            Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            None => assert!(!path.exists()),
+        }
+        let files = ModelFiles::read(&cfg);
+        assert_eq!(files.labels, None);
+        let reason = files.reason(&path.display().to_string());
+        assert!(reason.contains(why), "{why}: {reason}");
+        assert_eq!(cfg.output_fingerprint(&files, None, DeviceKind::Cpu), None);
+        assert_eq!(cfg.config_revision(&files, None), None);
+    }
 }

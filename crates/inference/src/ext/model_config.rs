@@ -158,7 +158,7 @@ impl ModelConfigExt for ModelConfig {
 /// follows).
 /// Scheduling settings (`timeout`, `priority`, ...), file paths and the
 /// strategy's name are left out. `None` when a file it names couldn't be
-/// read.
+/// read, or its labels are not a valid map.
 fn output_settings(
     cfg: &ModelConfig, files: &ModelFiles, strategy: Option<&StrategyConfig>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -177,6 +177,9 @@ fn output_settings(
         video_strategy: _,
         trigger,
         labels,
+        // Read through `inline_labels`.
+        id2label: _,
+        labels_file,
         prompt_template,
         score_threshold,
         max_results,
@@ -203,6 +206,14 @@ fn output_settings(
     };
     let taxonomy = contents(taxonomy_file, &files.taxonomy)?;
     let hash_list = contents(hash_list, &files.hash_list)?;
+    // The parsed map, whichever key gave it, so the same labels hash the
+    // same; a `labels_file` that `id2label` overrides isn't read.
+    let inline = cfg.inline_labels().transpose().ok()?;
+    let id2label = match (&inline, labels_file) {
+        (Some(inline), _) => Some(inline.names()),
+        (None, Some(_)) => Some(files.labels.as_ref()?.names()),
+        (None, None) => None,
+    };
     let mut v = serde_json::json!({
         "architecture": architecture,
         "repo": repo,
@@ -212,6 +223,7 @@ fn output_settings(
         // their cached results, for nothing.
         "early_exit": trigger,
         "labels": labels,
+        "id2label": id2label,
         "prompt_template": prompt_template,
         "score_threshold": score_threshold,
         "max_results": max_results,
