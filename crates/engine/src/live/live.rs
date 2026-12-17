@@ -15,15 +15,19 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use apollo_config::Config;
+use apollo_inference::ModelFiles;
 use apollo_media::FetchLimits;
 
-use crate::live::Registry;
+use crate::dto::RegistryChanges;
+use crate::live::{ModelLabels, Registry, WorkerEnv};
 use crate::{EngineError, Overload, WebhookSink};
 
 /// One config and everything derived from it.
 pub(crate) struct Live {
     pub(crate) config: Arc<Config>,
     pub(crate) registry: Registry,
+    /// The labels of every configured model, enabled or not.
+    pub(crate) labels: ModelLabels,
     pub(crate) webhook: Option<Arc<dyn WebhookSink>>,
     /// The receiver [`Live::webhook`] delivers to (see [`WebhookSink::target`]).
     pub(crate) webhook_target: Option<String>,
@@ -43,9 +47,35 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    pub(crate) fn new(
-        config: Arc<Config>, registry: Registry, webhook: Option<Arc<dyn WebhookSink>>,
-        generation: u64,
+    /// The snapshot of `config`: its workers (carrying over those of
+    /// `previous` whose load key is unchanged) and its models' labels, both
+    /// from one read of each model's files.
+    pub(crate) fn build(
+        config: Arc<Config>, env: &WorkerEnv<'_>, previous: Option<&Live>,
+        webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
+    ) -> Result<(Self, RegistryChanges), EngineError> {
+        let files: HashMap<String, ModelFiles> = config
+            .models
+            .iter()
+            .map(|(label, model)| (label.clone(), ModelFiles::read(model)))
+            .collect();
+        let (registry, changes) =
+            Registry::build(&config, &files, env, previous.map(|p| &p.registry))?;
+        let labels = ModelLabels::build(
+            &config,
+            &files,
+            env.cache_dir.map(PathBuf::as_path),
+            previous.map(|p| &p.labels),
+        );
+        Ok((
+            Self::new(config, registry, labels, webhook, generation),
+            changes,
+        ))
+    }
+
+    fn new(
+        config: Arc<Config>, registry: Registry, labels: ModelLabels,
+        webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
     ) -> Self {
         let limits = &config.limits;
         let fetch_limits = FetchLimits {
@@ -64,6 +94,7 @@ impl Live {
             max_memory_bytes: config.app.max_memory_bytes(),
             max_pending: config.app.max_pending as usize,
             registry,
+            labels,
             webhook_target: webhook.as_ref().map(|s| s.target()),
             webhook,
             generation,

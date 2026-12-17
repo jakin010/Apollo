@@ -86,20 +86,7 @@ impl CalibrateArgs {
             .context("opening the calibration database")?;
         let engine = Engine::new(Arc::new(cfg.0), storage, None)?;
         eprintln!("loading {}…", self.model);
-        engine
-            .load_model(&self.model)
-            .await
-            .with_context(|| format!("loading model '{}'", self.model))?;
-        let labels = Labels(
-            engine
-                .catalog()
-                .await?
-                .models
-                .into_iter()
-                .find(|m| m.name == self.model)
-                .map(|m| m.labels)
-                .unwrap_or_default(),
-        );
+        let labels = Labels::load(&engine, &self.model).await?;
 
         // Ground truth by id, checked before anything runs.
         let truth: Vec<BTreeSet<u32>> = examples

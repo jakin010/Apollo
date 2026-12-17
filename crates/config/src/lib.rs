@@ -13,7 +13,7 @@
 //!
 //! - `config`   — the whole config: load, overrides, validate, defaults, edit
 //! - `sections` — the settings types, one file per TOML section
-//! - `model`    — `[models.<label>]`, triggers and taxonomy files
+//! - `model`    — `[models.<label>]`, triggers, label maps and taxonomy files
 //! - `pipeline` — `[pipelines.<name>]` and their steps
 //! - `strategy` — `[strategies.<name>]` and their sampling steps
 //! - `values`   — allow lists, lengths of time, sizes and secrets
@@ -28,7 +28,9 @@ mod values;
 
 pub use config::{Config, ConfigDocument, Overrides};
 pub use error::ConfigError;
-pub use model::{HashSource, ModelConfig, TaxonChild, Taxonomy, TriggerConfig};
+pub use model::{
+    HashSource, LabelMap, LabelMapError, ModelConfig, TaxonChild, Taxonomy, TriggerConfig,
+};
 pub use pipeline::{PipelineConfig, PipelineStep, StepModels, StopIf};
 pub use sections::{
     AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, DatabaseConfig, DevicePreference,

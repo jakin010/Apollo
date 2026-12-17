@@ -193,7 +193,10 @@ message ModelInfo {
   bool enabled = 5;
   // Weights currently in memory.
   bool loaded = 6;
-  // The model's labels; empty if they could not be read.
+  // The model's labels. A model whose `output` is CLASSIFICATION has at
+  // least one once they are known, so an empty list on it means they are
+  // not known yet (its repo's config.json is not downloaded yet, say; the
+  // log says why). Only a TEXT model has none.
   repeated Label labels = 7;
   // What counts as this model firing (`[models.<name>.trigger]`): what its
   // results report as `triggered`, and, in video scans, what stops them early

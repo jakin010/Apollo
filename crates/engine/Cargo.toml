@@ -34,6 +34,10 @@ tempfile = "3"
 apollo-storage = { path = "../storage", features = ["test-util"] }
 # Videos made with ffmpeg, for the scan tests.
 apollo-media = { path = "../media", features = ["test-util"] }
+# A Hub cache holding a repo's config.json, for the labels tests.
+apollo-inference = { path = "../inference", features = ["test-util"] }
+# The engine's log lines, for the label download tests.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # Paused time, for the load sampler's tests.
 tokio = { workspace = true, features = ["test-util"] }
 

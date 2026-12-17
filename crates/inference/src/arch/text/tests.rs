@@ -1,12 +1,17 @@
 use std::path::Path;
 
+use candle_core::{DType, Device};
+use candle_nn::{VarBuilder, VarMap};
 use tokenizers::Tokenizer;
 
+use apollo_config::ModelConfig;
+
 use super::TextModel;
-use super::backbone::modernbert_config;
+use super::backbone::{Backbone, modernbert_config};
 use super::specials::Specials;
 use super::text_model::{combine, scores};
-use crate::testing::FakeHub;
+use crate::testing::{FakeHub, classifier, safetensors};
+use crate::{InferenceError, LoadedModel, ModelConfigExt, ModelFiles, TextClassifier};
 
 const VOCAB: &[u8] = b"[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\nHello\n";
 
@@ -234,4 +239,117 @@ fn long_text_is_split_into_overlapping_windows() {
     assert_eq!(specials.windows(&[], 4, 1), [vec![100, 101, 102]]);
     // Exactly one window's worth.
     assert_eq!(specials.windows(&[1, 2, 3, 4], 4, 1).len(), 1);
+}
+
+const TEXT_ARCHITECTURES: [&str; 5] = [
+    "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
+];
+
+/// A `config.json` every tiny text architecture reads, with `extra` fields
+/// (`, "id2label": ...`).
+fn text_config(extra: &str) -> Vec<u8> {
+    format!(
+        r#"{{"vocab_size": 16, "hidden_size": 8, "num_hidden_layers": 1,
+        "num_attention_heads": 2, "intermediate_size": 16, "hidden_act": "gelu",
+        "hidden_dropout_prob": 0.0, "attention_probs_dropout_prob": 0.0,
+        "max_position_embeddings": 64, "type_vocab_size": 2, "initializer_range": 0.02,
+        "layer_norm_eps": 1e-12, "pad_token_id": 0, "position_embedding_type": "absolute",
+        "dim": 8, "n_layers": 1, "n_heads": 2, "hidden_dim": 16, "activation": "gelu",
+        "global_attn_every_n_layers": 1, "global_rope_theta": 10000.0,
+        "local_attention": 16, "local_rope_theta": 10000.0,
+        "relative_attention": false, "max_relative_positions": -1,
+        "position_biased_input": true, "pos_att_type": [], "pooler_hidden_size": 8,
+        "pooler_hidden_act": "gelu", "pooler_dropout": 0.0{extra}}}"#
+    )
+    .into_bytes()
+}
+
+/// The weights of a whole tiny model of `architecture` whose head gives
+/// `outputs` scores.
+fn text_weights(architecture: &str, outputs: usize) -> Vec<u8> {
+    let cfg = classifier(architecture, "");
+    let bytes = text_config("");
+    let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let names: Vec<String> = (0..outputs).map(|i| format!("LABEL_{i}")).collect();
+    let vars = VarMap::new();
+    let vb = VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu);
+    Backbone::load(cfg.architecture, &config, &bytes, &names, &vb).unwrap();
+    safetensors(|path| vars.save(path).unwrap())
+}
+
+fn load_text(
+    config_json: &[u8], weights: &[u8], cfg: &ModelConfig,
+) -> Result<TextModel, InferenceError> {
+    let fake = FakeHub::new(
+        &[
+            ("config.json", config_json),
+            ("model.safetensors", weights),
+            ("vocab.txt", VOCAB),
+        ],
+        &[],
+    );
+    let configured = LoadedModel::configured_labels(cfg, &ModelFiles::read(cfg)).unwrap();
+    TextModel::load(fake.hub(), cfg, configured.as_ref(), &Device::Cpu)
+}
+
+fn label_names(model: &TextModel) -> Vec<&str> {
+    model.labels().iter().map(|l| l.name.as_str()).collect()
+}
+
+#[test]
+fn every_text_architecture_loads_with_id2label_and_a_repo_config_without_one() {
+    for arch in TEXT_ARCHITECTURES {
+        let cfg = classifier(arch, "id2label = { 0 = \"ok\", 1 = \"toxic\" }");
+        let model = load_text(&text_config(""), &text_weights(arch, 2), &cfg)
+            .unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(label_names(&model), ["ok", "toxic"], "{arch}");
+    }
+}
+
+#[test]
+fn every_text_architecture_takes_configured_names_over_the_repo_id2label() {
+    let repo = text_config(r#", "id2label": {"0": "LABEL_0", "1": "LABEL_1"}"#);
+    for arch in TEXT_ARCHITECTURES {
+        let cfg = classifier(arch, "id2label = { 0 = \"ok\", 1 = \"toxic\" }");
+        let model = load_text(&repo, &text_weights(arch, 2), &cfg)
+            .unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(label_names(&model), ["ok", "toxic"], "{arch}");
+    }
+}
+
+#[test]
+fn every_text_architecture_without_configured_labels_takes_the_repo_id2label() {
+    let repo = text_config(r#", "id2label": {"1": "toxic", "0": "ok"}"#);
+    for arch in TEXT_ARCHITECTURES {
+        let model = load_text(&repo, &text_weights(arch, 2), &classifier(arch, ""))
+            .unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(label_names(&model), ["ok", "toxic"], "{arch}");
+    }
+}
+
+#[test]
+fn every_text_architecture_fails_on_an_id2label_count_that_differs_from_its_head() {
+    for arch in TEXT_ARCHITECTURES {
+        let cfg = classifier(arch, "id2label = { 0 = \"a\", 1 = \"b\", 2 = \"c\" }");
+        let err = load_text(&text_config(""), &text_weights(arch, 2), &cfg)
+            .err()
+            .unwrap_or_else(|| panic!("{arch} loaded"))
+            .to_string();
+        assert!(err.contains("`id2label` has 3 labels"), "{arch}: {err}");
+        assert!(err.contains("has 2 outputs"), "{arch}: {err}");
+    }
+}
+
+#[test]
+fn a_text_classify_names_its_predictions_like_the_listed_labels() {
+    let cfg = classifier("bert", "id2label = { 0 = \"ok\", 1 = \"toxic\" }");
+    let model = load_text(&text_config(""), &text_weights("bert", 2), &cfg).unwrap();
+    let listed = cfg.labels(&ModelFiles::read(&cfg), None).unwrap();
+    assert_eq!(model.labels(), listed.as_slice());
+    let result = model.classify(&["hello"]).unwrap().remove(0);
+    assert_eq!(result.predictions.len(), 2);
+    for p in &result.predictions {
+        let label = listed.iter().find(|l| l.id == p.label).unwrap();
+        assert_eq!(p.name, label.name);
+    }
 }

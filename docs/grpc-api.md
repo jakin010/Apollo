@@ -91,7 +91,7 @@ Deleting a deleted task returns the tombstone again. A delete that answers `UNAV
 
 ### `ListModels(ListModelsRequest) → ListModelsResponse`
 
-The configured models and pipelines, so clients need not hard-code them. Each model lists the input kinds it accepts, what it outputs (a classification, or the text it read), whether it is enabled and currently loaded, its labels (id and name, as in predictions), its trigger (`[models.<name>.trigger]`) and its video strategy. Labels are read without loading or downloading the model: from the config for `siglip` and `pdq` (its `categories`), from the cached `config.json` for `vit` and the text models. A `vit` or text model that was never downloaded has no labels listed until its first use; a model that reads text (`paddleocr_vl`) has none. Each model also has its current `config_revision`, and each pipeline its `revision`: compare them with the revisions stored with results (see [Config revisions](#config-revisions)) to find the results given under an older config, without submitting anything.
+The configured models and pipelines, so clients need not hard-code them. Each model lists the input kinds it accepts, what it outputs (a classification, or the text it read), whether it is enabled and currently loaded, its labels (id and name, as in predictions), its trigger (`[models.<name>.trigger]`) and its video strategy. Labels are listed without loading or downloading the model: from the config for `siglip` (its `labels` or taxonomy) and `pdq` (its `categories`); for `vit` and the text models, from the config's `id2label` or `labels_file` when set, else from the repo's `config.json`, which Apollo downloads in the background at start (see [configuration → Labels of `vit` and text models](./configuration.md#labels-of-vit-and-text-models)). Every model whose `output` is `CLASSIFICATION` has at least one label once its labels are known, so an **empty `labels` list on such a model means they are not known yet**: the repo's `config.json` is still downloading, its download failed and is retried, or it has no usable `id2label`. The log says why. The labels appear once the download or a load of the model gives them; call `ListModels` again. Only a model whose `output` is `TEXT` (`paddleocr_vl`) has no labels. Each model also has its current `config_revision`, and each pipeline its `revision`: compare them with the revisions stored with results (see [Config revisions](#config-revisions)) to find the results given under an older config, without submitting anything.
 
 ---
 
@@ -304,7 +304,7 @@ Every `COMPLETED` result, and every `FAILED` one whose model ran, carries the mo
 It covers:
 
 - the model itself: `architecture`, `repo` and `revision` (the weights, by the configured `revision` as written: pin it to a commit for the config revision to follow weight updates, see [configuration → Pinning the weights](./configuration.md#pinning-the-weights));
-- its output settings: `labels`, `prompt_template`, `score_threshold`, `max_results`, `max_tokens`, `multi_label`, `max_pixels`, `min_confidence`, and a `pdq` model's `categories`, `max_distance`, `min_quality`, `match_rotations` and `emit_hashes`;
+- its output settings: a `siglip` model's `labels`, a `vit` or text model's labels from `id2label` or `labels_file` (the labels, not the file's path; labels from the repo are covered by `repo` and `revision`), `prompt_template`, `score_threshold`, `max_results`, `max_tokens`, `multi_label`, `max_pixels`, `min_confidence`, and a `pdq` model's `categories`, `max_distance`, `min_quality`, `match_rotations` and `emit_hashes`;
 - its `trigger` (what its results report as fired, and what its video scans act on);
 - the contents of its video strategy (not its name), and with a strategy that confirms triggers, `max_concurrent`;
 - the contents of its `taxonomy_file` or `hash_list` (not their paths), or for a list in the database (`hash_source = "database"`) the list's name: the list's entries change under it, and each result says which versions it was matched against (`list_versions`);
@@ -393,7 +393,7 @@ message ModelInfo {
   string name = 1;  string architecture = 2;  string repo = 3;
   repeated MediaKind accepts = 4;           // IMAGE (+ VIDEO with a video strategy), or TEXT
   bool enabled = 5;  bool loaded = 6;       // loaded = weights in memory now
-  repeated Label labels = 7;                // empty if not readable offline
+  repeated Label labels = 7;                // empty on a CLASSIFICATION model: not known yet
   Trigger trigger = 8;                      // the model's trigger, if any
   string video_strategy = 9;
   ModelOutputKind output = 10;              // CLASSIFICATION, or TEXT (it reads text)

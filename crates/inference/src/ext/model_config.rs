@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use apollo_config::{HashSource, ModelConfig, StrategyConfig, Taxonomy};
+use apollo_config::{HashSource, LabelMap, ModelConfig, StrategyConfig, Taxonomy};
 use apollo_domain::{Architecture, Label};
 
 use crate::arch::paddleocr_vl::PaddleOcrVl;
@@ -24,10 +24,15 @@ pub trait ModelConfigExt {
     /// when the image is too long and thin for the model.
     fn read_size(&self, width: u32, height: u32) -> Option<(u32, u32)>;
 
-    /// The model's labels, read without loading or downloading anything: from the config (siglip `labels` or `taxonomy_file`) or the
-    /// repo's cached `config.json` (vit). `None` when they cannot be read that way
-    /// (e.g. a vit model that was never downloaded).
-    fn labels(&self, cache_dir: Option<&Path>) -> Option<Vec<Label>>;
+    /// The model's labels, read without loading or downloading anything, and
+    /// never from a configured path: the model's `files` hold those. A vit or
+    /// text model's come from the first source that is set, and only from it:
+    /// inline `id2label`, then `labels_file`, then the repo's `config.json` in
+    /// the cache. A siglip model's come from `labels` or `taxonomy_file`, a
+    /// `pdq` model's from `categories`. `None` when they are not known that
+    /// way: the source that is set is broken, or the repo's `config.json` is
+    /// not cached or has no valid `id2label`.
+    fn labels(&self, files: &ModelFiles, cache_dir: Option<&Path>) -> Option<Vec<Label>>;
 
     /// The model's categories (`categories = { 1 = "csam" }`) as labels.
     fn category_labels(&self) -> Result<Vec<Label>, InferenceError>;
@@ -74,11 +79,11 @@ impl ModelConfigExt for ModelConfig {
         }
     }
 
-    fn labels(&self, cache_dir: Option<&Path>) -> Option<Vec<Label>> {
+    fn labels(&self, files: &ModelFiles, cache_dir: Option<&Path>) -> Option<Vec<Label>> {
         match self.architecture {
-            Architecture::Siglip => match self.taxonomy_file.as_deref() {
-                Some(path) => {
-                    let tax = Taxonomy::load(Path::new(path)).ok()?;
+            Architecture::Siglip => match self.taxonomy_file {
+                Some(_) => {
+                    let tax = Taxonomy::parse(files.taxonomy.as_deref()?).ok()?;
                     Some(
                         tax.children
                             .into_iter()
@@ -100,6 +105,12 @@ impl ModelConfigExt for ModelConfig {
             | Architecture::XlmRoberta
             | Architecture::Modernbert
             | Architecture::DebertaV2 => {
+                if let Some(inline) = self.inline_labels() {
+                    return inline.ok().map(|map| map.labels());
+                }
+                if self.labels_file.is_some() {
+                    return files.labels.as_ref().map(LabelMap::labels);
+                }
                 let path = Hub::cached_file(self, cache_dir, "config.json")?;
                 let bytes = std::fs::read(path).ok()?;
                 let names = labels_from_config(&bytes).ok()?;
@@ -158,7 +169,7 @@ impl ModelConfigExt for ModelConfig {
 /// follows).
 /// Scheduling settings (`timeout`, `priority`, ...), file paths and the
 /// strategy's name are left out. `None` when a file it names couldn't be
-/// read.
+/// read, or its labels are not a valid map.
 fn output_settings(
     cfg: &ModelConfig, files: &ModelFiles, strategy: Option<&StrategyConfig>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -177,6 +188,9 @@ fn output_settings(
         video_strategy: _,
         trigger,
         labels,
+        // Read through `inline_labels`.
+        id2label: _,
+        labels_file,
         prompt_template,
         score_threshold,
         max_results,
@@ -203,6 +217,14 @@ fn output_settings(
     };
     let taxonomy = contents(taxonomy_file, &files.taxonomy)?;
     let hash_list = contents(hash_list, &files.hash_list)?;
+    // The parsed map, whichever key gave it, so the same labels hash the
+    // same; a `labels_file` that `id2label` overrides isn't read.
+    let inline = cfg.inline_labels().transpose().ok()?;
+    let id2label = match (&inline, labels_file) {
+        (Some(inline), _) => Some(inline.names()),
+        (None, Some(_)) => Some(files.labels.as_ref()?.names()),
+        (None, None) => None,
+    };
     let mut v = serde_json::json!({
         "architecture": architecture,
         "repo": repo,
@@ -212,6 +234,7 @@ fn output_settings(
         // their cached results, for nothing.
         "early_exit": trigger,
         "labels": labels,
+        "id2label": id2label,
         "prompt_template": prompt_template,
         "score_threshold": score_threshold,
         "max_results": max_results,
@@ -245,5 +268,210 @@ fn output_settings(
     match v {
         serde_json::Value::Object(map) => Some(map),
         _ => unreachable!("built as an object"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::testing::{REPO, cache_with, classifier, model};
+
+    /// `extra` with `labels_file = <path>`.
+    fn with_file(extra: &str, path: &Path) -> String {
+        format!("{extra}labels_file = {:?}\n", path.display().to_string())
+    }
+
+    fn cache_with_config(contents: &str) -> tempfile::TempDir {
+        cache_with(&[("config.json", contents.as_bytes())])
+    }
+
+    fn names(labels: Option<Vec<Label>>) -> Option<Vec<(u32, String)>> {
+        labels.map(|l| l.into_iter().map(|l| (l.id, l.name)).collect())
+    }
+
+    fn pairs(names: &[&str]) -> Option<Vec<(u32, String)>> {
+        Some(
+            (0..)
+                .zip(names)
+                .map(|(id, name)| (id, (*name).to_string()))
+                .collect(),
+        )
+    }
+
+    const INLINE: &str = "id2label = { 1 = \"nsfw\", 0 = \"normal\" }\n";
+    const REPO_CONFIG: &str = r#"{"id2label": {"0": "repo-a", "1": "repo-b"}}"#;
+    const TEXT_ARCHITECTURES: [&str; 6] = [
+        "vit", "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
+    ];
+
+    #[test]
+    fn inline_id2label_gives_the_labels_with_an_empty_cache() {
+        let empty = tempfile::tempdir().unwrap();
+        for arch in TEXT_ARCHITECTURES {
+            let cfg = classifier(arch, INLINE);
+            let files = ModelFiles::read(&cfg);
+            assert_eq!(
+                names(cfg.labels(&files, Some(empty.path()))),
+                pairs(&["normal", "nsfw"]),
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_labels_file_in_either_shape_gives_its_labels_with_an_empty_cache() {
+        let empty = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.json");
+        for json in [
+            r#"{"1": "nsfw", "0": "normal"}"#,
+            r#"{"id2label": {"0": "normal", "1": "nsfw"}, "hidden_size": 768}"#,
+        ] {
+            std::fs::write(&path, json).unwrap();
+            let cfg = classifier("vit", &with_file("", &path));
+            let files = ModelFiles::read(&cfg);
+            assert_eq!(
+                names(cfg.labels(&files, Some(empty.path()))),
+                pairs(&["normal", "nsfw"]),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_id2label_wins_over_a_labels_file_and_the_repo_whatever_the_file_holds() {
+        let cache = cache_with_config(REPO_CONFIG);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.json");
+        let cfg = classifier("vit", &with_file(INLINE, &path));
+        for contents in [
+            None,
+            Some("not json"),
+            Some(r#"{"0": "a", "2": "b"}"#),
+            Some(r#"{"0": "file-a", "1": "file-b"}"#),
+        ] {
+            if let Some(text) = contents {
+                std::fs::write(&path, text).unwrap();
+            }
+            let files = ModelFiles::read(&cfg);
+            assert_eq!(
+                names(cfg.labels(&files, Some(cache.path()))),
+                pairs(&["normal", "nsfw"]),
+                "{contents:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_labels_file_wins_over_the_repo_config() {
+        let cache = cache_with_config(REPO_CONFIG);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.json");
+        std::fs::write(&path, r#"{"0": "file-a", "1": "file-b", "2": "file-c"}"#).unwrap();
+        let cfg = classifier("bert", &with_file("", &path));
+        let files = ModelFiles::read(&cfg);
+        assert_eq!(
+            names(cfg.labels(&files, Some(cache.path()))),
+            pairs(&["file-a", "file-b", "file-c"])
+        );
+    }
+
+    #[test]
+    fn a_broken_labels_file_leaves_the_labels_not_known_without_falling_back_to_the_repo() {
+        let cache = cache_with_config(REPO_CONFIG);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.json");
+        let cfg = classifier("vit", &with_file("", &path));
+        for contents in [None, Some("not json"), Some(r#"{"0": "a", "2": "b"}"#)] {
+            if let Some(text) = contents {
+                std::fs::write(&path, text).unwrap();
+            }
+            let files = ModelFiles::read(&cfg);
+            assert_eq!(cfg.labels(&files, Some(cache.path())), None, "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_inline_id2label_leaves_the_labels_not_known_without_falling_back() {
+        let cache = cache_with_config(REPO_CONFIG);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.json");
+        std::fs::write(&path, r#"{"0": "file-a"}"#).unwrap();
+        let broken = "id2label = { 0 = \"a\", 2 = \"b\" }\n";
+        for cfg in [
+            classifier("vit", broken),
+            classifier("vit", &with_file(broken, &path)),
+        ] {
+            let files = ModelFiles::read(&cfg);
+            assert_eq!(cfg.labels(&files, Some(cache.path())), None);
+        }
+    }
+
+    #[test]
+    fn without_either_key_the_labels_come_from_the_cached_repo_config() {
+        let cache = cache_with_config(REPO_CONFIG);
+        for arch in TEXT_ARCHITECTURES {
+            let cfg = classifier(arch, "");
+            assert_eq!(
+                names(cfg.labels(&ModelFiles::default(), Some(cache.path()))),
+                pairs(&["repo-a", "repo-b"]),
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_either_key_and_nothing_cached_the_labels_are_not_known() {
+        let empty = tempfile::tempdir().unwrap();
+        let cfg = classifier("vit", "");
+        assert_eq!(cfg.labels(&ModelFiles::default(), Some(empty.path())), None);
+    }
+
+    #[test]
+    fn a_repo_config_whose_id2label_breaks_the_rules_leaves_the_labels_not_known() {
+        for json in [
+            r#"{"id2label": {}}"#,
+            r#"{"id2label": {"0": "a", "2": "c"}}"#,
+            r#"{"id2label": {"0": "a", "1": "a"}}"#,
+            r#"{"id2label": {"0": "a", "1": ""}}"#,
+            r#"{"id2label": {"0": 1}}"#,
+            r#"{"num_labels": 2}"#,
+            r#"{"0": "a", "1": "b"}"#,
+            "not json",
+        ] {
+            let cache = cache_with_config(json);
+            let cfg = classifier("vit", "");
+            assert_eq!(
+                cfg.labels(&ModelFiles::default(), Some(cache.path())),
+                None,
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn siglip_labels_come_from_the_taxonomy_in_the_model_files_not_its_path() {
+        let taxonomy = "[p]\nid = 1\n[p.c]\nid = 10\nprompts = [\"x\"]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tax.toml");
+        std::fs::write(&path, taxonomy).unwrap();
+        let cfg = model(&format!(
+            "architecture = \"siglip\"\nrepo = \"{REPO}\"\ntaxonomy_file = {:?}\n",
+            path.display().to_string()
+        ));
+        let files = ModelFiles::read(&cfg);
+        std::fs::remove_file(&path).unwrap();
+        let expected: Vec<(u32, String)> = Taxonomy::parse(taxonomy)
+            .unwrap()
+            .children
+            .into_iter()
+            .map(|c| (c.id, c.name))
+            .collect();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(names(cfg.labels(&files, None)), Some(expected));
+        // Files that hold no taxonomy give none, though the path is set.
+        assert_eq!(cfg.labels(&ModelFiles::default(), None), None);
     }
 }

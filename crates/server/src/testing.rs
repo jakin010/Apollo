@@ -41,7 +41,8 @@ pub(crate) async fn fixture_with(toml: &str) -> Fixture {
     };
     config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
     let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = Engine::new(Arc::new(config), storage.clone(), None).unwrap();
+    let engine =
+        apollo_engine::testing::offline_engine(Arc::new(config), storage.clone(), None).unwrap();
     Fixture {
         engine,
         storage,

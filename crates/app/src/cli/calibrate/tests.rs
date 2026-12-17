@@ -1,5 +1,13 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use apollo_config::Config;
 use apollo_domain::Label;
+use apollo_engine::Lifecycle;
+use apollo_engine::testing::engine_with_load_hook;
+use apollo_inference::testing::{
+    REPO, add_to_cache, cache_with, tiny_vit_config, tiny_vit_weights,
+};
 
 use super::calibration_config::without_thresholds;
 use super::dto::{LabelReport, Point};
@@ -121,6 +129,92 @@ fn labels_resolve_by_name_or_id() {
     assert!(labels.resolve("cat").is_err());
     // Unknown label set: any id goes.
     assert_eq!(Labels(Vec::new()).resolve("7").unwrap(), 7);
+}
+
+/// Log lines written into a shared buffer.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl LogBuffer {
+    fn contains(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).contains(text)
+    }
+}
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn label_names_resolve_after_a_load_on_an_empty_cache() {
+    // The engine's tasks log on this thread.
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let cache = cache_with(&[]);
+    let config = format!(
+        "[app]\ncache_dir = {:?}\n[models.m]\narchitecture = \"vit\"\nrepo = \"{REPO}\"\n",
+        cache.path().display().to_string()
+    )
+    .parse::<Config>()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CalibrationConfig::new(&config, "m", dir.path(), Vec::new())
+        .unwrap()
+        .0;
+    let storage = apollo_storage::open(&cfg.database).await.unwrap();
+    let files = (
+        tiny_vit_config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#),
+        tiny_vit_weights(2),
+    );
+    let cache_dir = cache.path().to_path_buf();
+    // The weights download, once the engine's label download, which goes
+    // nowhere in tests, has failed and waits a minute to retry: only the
+    // load can give the labels.
+    let failed = logs.clone();
+    let download = move |_: &str| {
+        let started = Instant::now();
+        while !failed.contains("could not download the labels") {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no label download failed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        add_to_cache(
+            &cache_dir,
+            &[
+                ("config.json", &files.0),
+                ("model.safetensors", &files.1),
+                ("preprocessor_config.json", b"{}"),
+            ],
+        );
+    };
+    let engine = engine_with_load_hook(
+        Arc::new(cfg),
+        storage,
+        None,
+        "node".into(),
+        Lifecycle::new(),
+        download,
+    );
+
+    let labels = Labels::load(&engine, "m").await.unwrap();
+    assert_eq!(labels.resolve("nsfw").unwrap(), 1);
+    assert_eq!(labels.name_of(0), "normal");
 }
 
 #[test]

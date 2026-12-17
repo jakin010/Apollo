@@ -14,7 +14,8 @@ mod text_classifier;
 mod tests;
 
 pub use fingerprint::OUTPUT_VERSION;
-pub(crate) use hub::{Hub, labels_from_config};
+pub(crate) use hub::labels_from_config;
+pub use hub::{Hub, LabelDownloadError};
 pub use image_classifier::ImageClassifier;
 pub use image_to_text::ImageToText;
 pub use loaded_model::LoadedModel;

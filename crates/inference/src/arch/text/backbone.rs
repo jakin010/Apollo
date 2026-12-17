@@ -30,13 +30,22 @@ pub(super) enum Backbone {
 }
 
 impl Backbone {
-    /// Load the backbone of `architecture` with a head for `n` labels, from the
-    /// repo's `config.json` (`config`, its bytes `config_bytes`) and its weights.
-    /// With it, the most tokens it takes at once.
+    /// The classifier head's weight in the weights file of `architecture`.
+    pub(super) fn head(architecture: Architecture) -> &'static str {
+        match architecture {
+            Architecture::XlmRoberta => "classifier.out_proj.weight",
+            _ => "classifier.weight",
+        }
+    }
+
+    /// Load the backbone of `architecture` with a head for `labels` (names by
+    /// id), from the repo's `config.json` (`config`, its bytes `config_bytes`)
+    /// and its weights. With it, the most tokens it takes at once.
     pub(super) fn load(
-        architecture: Architecture, config: &serde_json::Value, config_bytes: &[u8], n: usize,
-        vb: &VarBuilder<'_>,
+        architecture: Architecture, config: &serde_json::Value, config_bytes: &[u8],
+        labels: &[String], vb: &VarBuilder<'_>,
     ) -> Result<(Self, usize), InferenceError> {
+        let n = labels.len();
         let parse = |what: &str| {
             let what = what.to_string();
             move |e: serde_json::Error| InferenceError::Config(format!("{what} config: {e}"))
@@ -101,11 +110,18 @@ impl Backbone {
                 (backbone, max_position)
             }
             Architecture::DebertaV2 => {
-                let c: debertav2::Config =
+                let mut c: debertav2::Config =
                     serde_json::from_slice(config_bytes).map_err(parse("deberta-v2"))?;
-                let backbone = Self::DebertaV2(Box::new(
-                    debertav2::DebertaV2SeqClassificationModel::load(vb.pp("deberta"), &c, None)?,
-                ));
+                // candle refuses a repo `id2label` that differs from the one
+                // passed in; the labels given here win.
+                c.id2label = None;
+                let id2label = (0u32..).zip(labels.iter().cloned()).collect();
+                let backbone =
+                    Self::DebertaV2(Box::new(debertav2::DebertaV2SeqClassificationModel::load(
+                        vb.pp("deberta"),
+                        &c,
+                        Some(id2label),
+                    )?));
                 (backbone, max_position)
             }
             other => {

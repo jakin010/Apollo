@@ -1,10 +1,30 @@
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use apollo_domain::Label;
+use apollo_engine::Engine;
 
 /// A model's labels; empty when it has no fixed set.
 pub(super) struct Labels(pub(super) Vec<Label>);
 
 impl Labels {
+    /// Load `model` in `engine`, then read its labels: the load gives the
+    /// labels of a model that takes them from its repo, even on an empty
+    /// cache.
+    pub(super) async fn load(engine: &Engine, model: &str) -> anyhow::Result<Self> {
+        engine
+            .load_model(model)
+            .await
+            .with_context(|| format!("loading model '{model}'"))?;
+        let labels = engine
+            .catalog()
+            .await?
+            .models
+            .into_iter()
+            .find(|m| m.name == model)
+            .map(|m| m.labels)
+            .unwrap_or_default();
+        Ok(Self(labels))
+    }
+
     /// A label as written (a name, or an id) to its id.
     pub(super) fn resolve(&self, raw: &str) -> anyhow::Result<u32> {
         let labels = &self.0;

@@ -198,7 +198,9 @@ impl Engine {
             })
     }
 
-    /// The worker of model `label`, once its weights are loaded, the
+    /// The worker of model `label`, once its weights are loaded (and the
+    /// labels they were loaded with are listed, see
+    /// [`Engine::publish_loaded_labels`]), the
     /// model's input shape, and the model's config in the snapshot the worker
     /// was taken from: what the worker was built with, whatever a reload
     /// changes while it loads. A cold model may download and load for up to
@@ -215,7 +217,11 @@ impl Engine {
         let model = model.clone();
         drop(live);
         match tokio::time::timeout(MODEL_LOAD_TIMEOUT, handle.ensure_loaded()).await {
-            Ok(loaded) => Ok((handle, loaded?, model)),
+            Ok(loaded) => {
+                let shape = loaded?;
+                self.publish_loaded_labels(&model, &handle).await;
+                Ok((handle, shape, model))
+            }
             Err(_) => Err(EngineError::ModelUnavailable(format!(
                 "model '{label}' did not load within {}s",
                 MODEL_LOAD_TIMEOUT.as_secs()

@@ -1,11 +1,11 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 
-use apollo_domain::{DecodedImage, SystemTimeExt};
+use apollo_domain::{DecodedImage, Label, SystemTimeExt};
 use apollo_inference::LoadedModel;
 
 use super::job::{Job, Payload, RunReply};
@@ -29,6 +29,9 @@ pub(super) struct WorkerStats {
     pub(super) classified: AtomicU64,
     /// Unix milliseconds of the last classification (0 = never).
     pub(super) last_used_ms: AtomicU64,
+    /// The labels of the first successful load, set before its reply. A
+    /// worker's loader never changes, so neither do they.
+    pub(super) labels: OnceLock<Vec<Label>>,
 }
 
 pub(super) struct Worker {
@@ -119,6 +122,7 @@ impl Worker {
                     "model loaded"
                 );
                 let shape = InputShape::from(&m);
+                self.stats.labels.get_or_init(|| m.labels().to_vec());
                 self.model = Some(m);
                 self.stats.input_size.store(shape.size, Ordering::Relaxed);
                 self.stats.loads.fetch_add(1, Ordering::Relaxed);
@@ -131,7 +135,8 @@ impl Worker {
                 Ok(shape)
             }
             Ok(Err(e)) => Err(EngineError::ModelUnavailable(format!(
-                "model load failed: {e}"
+                "model '{}' failed to load: {e}",
+                self.spec.name
             ))),
             Err(panic) => Err(EngineError::ModelUnavailable(format!(
                 "model load panicked: {}",

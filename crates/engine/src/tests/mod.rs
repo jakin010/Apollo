@@ -14,6 +14,7 @@ mod delete;
 mod downloads;
 mod drain;
 mod drain_webhooks;
+mod label_fetch;
 mod late_runner;
 mod lease;
 mod load;

@@ -279,6 +279,14 @@ async fn load_failure_is_reported_and_retried() {
 }
 
 #[tokio::test]
+async fn a_load_error_names_the_model_and_keeps_the_loader_reason() {
+    let h = spawn(Arc::new(AtomicUsize::new(0)), true, false);
+    let err = h.ensure_loaded().await.unwrap_err().to_string();
+    assert!(err.contains("model 'test'"), "{err}");
+    assert!(err.contains("hub unreachable"), "{err}");
+}
+
+#[tokio::test]
 async fn non_finite_scores_are_an_error() {
     let h = spawn(Arc::new(AtomicUsize::new(0)), false, false);
     let err = h.classify_image(img(13)).await.unwrap_err();

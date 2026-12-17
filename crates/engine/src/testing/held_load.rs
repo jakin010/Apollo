@@ -19,6 +19,7 @@ pub fn engine_with_load_hook(
         node,
         lifecycle,
         Some(Arc::new(hook)),
+        Some(crate::Engine::OFFLINE_HUB.to_string()),
     )
     .unwrap()
 }

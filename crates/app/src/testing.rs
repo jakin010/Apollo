@@ -115,7 +115,7 @@ pub(crate) async fn engine_in(
     if stall {
         gate.shut();
     }
-    let engine = Engine::with_lifecycle(
+    let engine = apollo_engine::testing::offline_engine_with_lifecycle(
         Arc::new(config),
         Arc::new(stalled),
         None,

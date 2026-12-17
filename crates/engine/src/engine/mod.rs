@@ -3,6 +3,7 @@ mod blocklist;
 mod catalog;
 mod engine;
 mod item;
+mod label_fetch;
 pub(crate) mod lease;
 mod load;
 mod maintenance;

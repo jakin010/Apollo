@@ -44,6 +44,8 @@ tempfile = "3"
 apollo-storage = { path = "../storage", features = ["test-util"] }
 # Stalled storage, for the health probe tests.
 apollo-engine = { path = "../engine", features = ["test-util"] }
+# A tiny vit in a Hub cache, for the calibrate labels test.
+apollo-inference = { path = "../inference", features = ["test-util"] }
 tonic = { workspace = true }
 
 [features]

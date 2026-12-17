@@ -11,13 +11,13 @@ use apollo_config::Config;
 use apollo_storage::{Storage, StorageError};
 use tokio::sync::{Semaphore, broadcast};
 
+use super::label_fetch::LabelFetches;
 use super::lease::{RunCtl, Takeover};
 use super::webhook::MAX_DELIVERING;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::limits::PriorityGate;
-use crate::live::Live;
-use crate::live::{Registry, WorkerEnv};
+use crate::live::{Live, WorkerEnv};
 use crate::{Lifecycle, WebhookSink, blocklist, metrics, watch};
 
 /// The orchestration engine. Clone freely — all clones share one core.
@@ -104,6 +104,11 @@ pub(crate) struct Inner {
     pub(crate) preloaded: Arc<tokio::sync::Notify>,
     /// Called before each load of a model's weights (tests only).
     pub(crate) load_hook: Option<LoadHook>,
+    /// Where the labels of models whose labels come from the repo are
+    /// downloaded from instead of huggingface.co (tests only).
+    pub(crate) hub_endpoint: Option<String>,
+    /// The label downloads running or waiting to retry.
+    pub(crate) label_fetches: Mutex<LabelFetches>,
     /// Ids of changed tasks, announced by the storage wrapper.
     pub(crate) changes: broadcast::Sender<Arc<str>>,
     /// One lock per `(owner, request_id)` in use: serializes submissions with
@@ -121,12 +126,29 @@ pub(crate) type LoadHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Locks by `(owner, request_id)`; an entry nobody holds is dropped.
 pub(super) type RequestLocks = HashMap<(Option<String>, String), Weak<tokio::sync::Mutex<()>>>;
 impl Engine {
+    /// A Hub endpoint on a local port nothing can listen on: a label
+    /// download through it fails at once and never leaves the machine. Test
+    /// engines use it ([`crate::testing::offline_engine`]); tests that serve
+    /// labels pass a fake Hub's endpoint to [`Engine::build`] instead.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) const OFFLINE_HUB: &str = "http://127.0.0.1:0";
+
+    /// Where the public constructors download labels from: huggingface.co,
+    /// except in this crate's own tests. Only `cfg(test)` changes it, never a
+    /// feature, so no binary built with `test-util` loses its labels.
+    #[cfg(test)]
+    const DEFAULT_HUB: Option<&str> = Some(Self::OFFLINE_HUB);
+    #[cfg(not(test))]
+    const DEFAULT_HUB: Option<&str> = None;
+
     /// Build the engine: select the compute device, spawn one worker per enabled
     /// model, and start the maintenance timer. Fails when the OS refuses a
     /// worker its thread.
     ///
     /// Must be called within a Tokio runtime (it spawns background tasks). Loading
-    /// of model weights is lazy — workers load on first use, not here. Its node
+    /// of model weights is lazy — workers load on first use, not here; the
+    /// labels of a model whose labels come from its repo are downloaded in
+    /// the background, without waiting for them. Its node
     /// id is new each time (see [`Engine::with_node`]).
     pub fn new(
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
@@ -153,13 +175,23 @@ impl Engine {
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String, lifecycle: Lifecycle,
     ) -> Result<Engine, EngineError> {
-        Self::build(config, storage, webhook, node, lifecycle, None)
+        Self::build(
+            config,
+            storage,
+            webhook,
+            node,
+            lifecycle,
+            None,
+            Self::DEFAULT_HUB.map(str::to_string),
+        )
     }
 
-    /// [`Engine::with_lifecycle`], with a `load_hook` for its workers.
+    /// [`Engine::with_lifecycle`], with a `load_hook` for its workers, and
+    /// label downloads from `hub_endpoint` (else huggingface.co).
     pub(crate) fn build(
         config: Arc<Config>, storage: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
         node: String, lifecycle: Lifecycle, load_hook: Option<LoadHook>,
+        hub_endpoint: Option<String>,
     ) -> Result<Engine, EngineError> {
         let (_probe, kind) = apollo_inference::select_device(config.app.device);
         tracing::info!(device = %kind, "selected compute device");
@@ -176,7 +208,8 @@ impl Engine {
             preloaded: &preloaded,
             load_hook: load_hook.as_ref(),
         };
-        let (registry, _) = Registry::build(&config, &env, None)?;
+        let (live, _) = Live::build(config, &env, None, webhook, 1)?;
+        let config = &live.config;
         let lease_ttl = Duration::from_secs(config.database.lease_secs.max(1).into());
         let shared = storage.shared();
         let gate = Arc::new(PriorityGate::new(config.app.max_concurrent.max(1) as usize));
@@ -194,7 +227,7 @@ impl Engine {
                 device: kind,
                 cache_dir,
                 idle_ms,
-                live: RwLock::new(Arc::new(Live::new(config, registry, webhook, 1))),
+                live: RwLock::new(Arc::new(live)),
                 blocklists: blocklist::Blocklists::default(),
                 reloading: tokio::sync::Mutex::new(()),
                 metrics,
@@ -223,6 +256,8 @@ impl Engine {
                 lifecycle,
                 preloaded,
                 load_hook,
+                hub_endpoint,
+                label_fetches: Mutex::new(HashMap::new()),
             }),
             pinned: None,
             run: None,
@@ -231,6 +266,7 @@ impl Engine {
         engine.spawn_redelivery();
         engine.spawn_load();
         engine.spawn_blocklist_sync();
+        engine.refresh_label_fetches(None);
         if shared {
             engine.spawn_renewal();
             engine.spawn_deadlines();
@@ -277,14 +313,19 @@ impl Engine {
     }
 
     /// Load `model`'s weights now (downloading them if needed) instead of on
-    /// first use.
+    /// first use. Labels the load took from the model's repo are listed by
+    /// the time it returns.
     pub async fn load_model(&self, model: &str) -> Result<(), EngineError> {
-        let handle = self
-            .live()
+        let live = self.live();
+        let handle = live
             .registry
             .get(model)
             .ok_or_else(|| EngineError::UnknownModel(model.to_string()))?;
-        handle.ensure_loaded().await.map(|_| ())
+        handle.ensure_loaded().await?;
+        if let Some(cfg) = live.config.models.get(model) {
+            self.publish_loaded_labels(cfg, &handle).await;
+        }
+        Ok(())
     }
 
     /// `work`, a wait for the database on a client's behalf, failing with a

@@ -13,6 +13,7 @@ mod held_create;
 mod held_load;
 #[cfg(test)]
 mod input;
+mod offline_engine;
 #[cfg(test)]
 mod recorder;
 mod stalled;
@@ -34,6 +35,7 @@ pub use held_create::HeldCreate;
 pub use held_load::{HeldLoad, engine_with_load_hook};
 #[cfg(test)]
 pub(crate) use input::{image, ppm};
+pub use offline_engine::{offline_engine, offline_engine_with_lifecycle};
 #[cfg(test)]
 pub(crate) use recorder::Recorder;
 pub use stalled::{StallGate, Stalled};
