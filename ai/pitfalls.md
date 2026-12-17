@@ -85,6 +85,12 @@ comes back in review after the tests have passed.
   path, so the two overwrite each other's artifacts and one checkout's
   uncommitted code breaks the other's build with errors its own source
   doesn't have.
+- A dev-dependency's features are unified into the normal build under
+  `cargo test` and `--all-targets` (resolver 2), so code behind a
+  `test-util` feature ends up in the real `apollo` binary those builds make.
+  Never let such a feature change what a public constructor does; give tests
+  their own helper in the crate's `testing` module, and use `cfg(test)` only
+  for the crate's own tests.
 
 ## SurrealDB
 
