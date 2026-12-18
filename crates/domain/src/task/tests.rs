@@ -1,4 +1,9 @@
-use super::{RedactedSource, TaskState};
+use super::{
+    Basis, Progress, RedactedSource, RequestKey, RunProfile, SkipReason, StepResult, StepState,
+    Task, TaskKind, TaskState,
+};
+use crate::plan::{StepName, ValueRef};
+use crate::slot::{Slot, Unit};
 
 fn redacted(source: &str) -> String {
     RedactedSource::from(source).to_string()
@@ -154,4 +159,292 @@ fn finished_task_states_are_terminal() {
     for state in [TaskState::Queued, TaskState::Processing] {
         assert!(!state.is_terminal(), "{state:?}");
     }
+}
+
+fn step(name: &str) -> StepName {
+    name.parse().unwrap()
+}
+
+fn gated_by(name: &str) -> StepState {
+    StepState::Skipped(SkipReason::Gated { by: step(name) })
+}
+
+fn every_step_state() -> Vec<StepState> {
+    vec![
+        StepState::Queued,
+        StepState::Running,
+        StepState::Done,
+        StepState::Failed,
+        gated_by("ocr"),
+        StepState::Cancelled,
+    ]
+}
+
+fn result_in(name: &str, state: StepState) -> StepResult {
+    let mut result = StepResult::queued(
+        Unit::Part(0),
+        step(name),
+        "nsfw".parse().unwrap(),
+        ValueRef::Input,
+    );
+    result.state = state;
+    result
+}
+
+fn classify_task() -> Task {
+    Task::new(
+        "t1",
+        TaskKind::Classify,
+        "plan-hash",
+        RunProfile::Normal,
+        Some("alice".into()),
+    )
+}
+
+#[test]
+fn step_state_tokens_round_trip() {
+    for state in every_step_state() {
+        let skip_reason = state.skip_reason().map(SkipReason::to_string);
+        let read = StepState::from_tokens(state.as_str(), skip_reason.as_deref()).unwrap();
+        assert_eq!(read, state);
+    }
+}
+
+#[test]
+fn step_state_tokens_are_stable() {
+    let tokens: Vec<_> = every_step_state()
+        .iter()
+        .map(|state| {
+            (
+                state.as_str(),
+                state.skip_reason().map(SkipReason::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            ("queued", None),
+            ("running", None),
+            ("done", None),
+            ("failed", None),
+            ("skipped", Some("gated:ocr".to_string())),
+            ("cancelled", None),
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_step_state_fails_naming_it() {
+    let err = StepState::from_tokens("processing", None).unwrap_err();
+    assert_eq!(err.to_string(), r#"unknown step state "processing""#);
+}
+
+#[test]
+fn a_skipped_step_state_without_a_reason_fails() {
+    let err = StepState::from_tokens("skipped", None).unwrap_err();
+    assert_eq!(err.to_string(), "step state `skipped` has no skip reason");
+}
+
+#[test]
+fn a_step_state_other_than_skipped_with_a_reason_fails_naming_both() {
+    let err = StepState::from_tokens("done", Some("gated:ocr")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "step state `done` has a skip reason `gated:ocr`; only `skipped` may"
+    );
+}
+
+#[test]
+fn an_unknown_skip_reason_fails_naming_it() {
+    for reason in ["", "gated", "stopped:ocr", "Gated:ocr"] {
+        let err = StepState::from_tokens("skipped", Some(reason)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("skip reason `{reason}` is unknown")
+        );
+    }
+}
+
+#[test]
+fn a_skip_reason_with_a_bad_step_name_fails_naming_it() {
+    let err = "gated:a b".parse::<SkipReason>().unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("skip reason `gated:a b` is invalid: step name `a b` is invalid"),
+        "{err}"
+    );
+    let err = "gated:input".parse::<SkipReason>().unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("skip reason `gated:input` is invalid: step name `input` is reserved"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_gated_skip_round_trips_through_serde() {
+    let state = gated_by("ocr");
+    let json = serde_json::to_string(&state).unwrap();
+    assert_eq!(json, r#"{"Skipped":{"Gated":{"by":"ocr"}}}"#);
+    assert_eq!(serde_json::from_str::<StepState>(&json).unwrap(), state);
+    let err =
+        serde_json::from_str::<StepState>(r#"{"Skipped":{"Gated":{"by":"a b"}}}"#).unwrap_err();
+    assert!(
+        err.to_string().contains("step name `a b` is invalid"),
+        "{err}"
+    );
+}
+
+#[test]
+fn only_queued_and_running_steps_are_unfinished() {
+    for state in every_step_state() {
+        let unfinished = matches!(state, StepState::Queued | StepState::Running);
+        assert_eq!(state.is_finished(), !unfinished, "{state:?}");
+    }
+}
+
+#[test]
+fn task_kind_tokens_round_trip_and_an_unknown_one_fails_naming_it() {
+    assert_eq!(TaskKind::Classify.as_str(), "classify");
+    assert_eq!("classify".parse::<TaskKind>().unwrap(), TaskKind::Classify);
+    let err = "judge".parse::<TaskKind>().unwrap_err();
+    assert_eq!(err.to_string(), "task kind `judge` is unknown");
+}
+
+#[test]
+fn run_profile_tokens_round_trip_and_an_unknown_one_fails_naming_it() {
+    for (profile, token) in [
+        (RunProfile::Normal, "normal"),
+        (RunProfile::Calibration, "calibration"),
+    ] {
+        assert_eq!(profile.as_str(), token);
+        assert_eq!(token.parse::<RunProfile>().unwrap(), profile);
+    }
+    let err = "Calibration".parse::<RunProfile>().unwrap_err();
+    assert_eq!(err.to_string(), "run profile `Calibration` is unknown");
+}
+
+#[test]
+fn basis_tokens_round_trip_and_an_unknown_one_fails_naming_it() {
+    assert_eq!(Basis::Dataset.as_str(), "dataset");
+    assert_eq!("dataset".parse::<Basis>().unwrap(), Basis::Dataset);
+    let err = "audit".parse::<Basis>().unwrap_err();
+    assert_eq!(err.to_string(), "basis `audit` is unknown");
+}
+
+#[test]
+fn the_calibration_profile_keeps_every_score_without_early_exit_or_cache() {
+    let profile = RunProfile::Calibration;
+    assert!(!profile.early_exit());
+    assert!(!profile.uses_cache());
+    assert!(profile.keeps_every_score());
+    assert_eq!(profile.basis(), Some(Basis::Dataset));
+}
+
+#[test]
+fn the_normal_profile_leaves_every_setting_as_configured() {
+    let profile = RunProfile::default();
+    assert_eq!(profile, RunProfile::Normal);
+    assert!(profile.early_exit());
+    assert!(profile.uses_cache());
+    assert!(!profile.keeps_every_score());
+    assert_eq!(profile.basis(), None);
+}
+
+#[test]
+fn progress_counts_done_failed_skipped_and_cancelled_steps_as_done() {
+    let mut task = classify_task();
+    task.state = TaskState::Processing;
+    task.results = every_step_state()
+        .into_iter()
+        .enumerate()
+        .map(|(i, state)| result_in(&format!("s{i}"), state))
+        .collect();
+    assert_eq!(
+        Progress::new(&task, 0),
+        Progress {
+            state: TaskState::Processing,
+            steps_done: 4,
+            steps_total: 6,
+            queue_position: 0,
+        }
+    );
+}
+
+#[test]
+fn progress_of_a_queued_task_carries_its_queue_position() {
+    let mut task = classify_task();
+    task.results = vec![
+        result_in("a", StepState::Queued),
+        result_in("b", StepState::Queued),
+    ];
+    assert_eq!(
+        Progress::new(&task, 3),
+        Progress {
+            state: TaskState::Queued,
+            steps_done: 0,
+            steps_total: 2,
+            queue_position: 3,
+        }
+    );
+}
+
+#[test]
+fn progress_of_a_task_without_results_is_zero_of_zero() {
+    let progress = Progress::new(&classify_task(), 1);
+    assert_eq!((progress.steps_done, progress.steps_total), (0, 0));
+}
+
+#[test]
+fn a_new_task_is_a_queued_task_with_nothing_set() {
+    let task = classify_task();
+    assert_eq!(task.kind, TaskKind::Classify);
+    assert_eq!(task.state, TaskState::Queued);
+    assert_eq!(task.revision, "plan-hash");
+    assert!(task.results.is_empty());
+    assert_eq!(task.threshold_version, None);
+    assert_eq!(task.stopped_by, None);
+    assert_eq!(task.request_key(), None);
+}
+
+#[test]
+fn a_task_with_a_request_id_has_a_request_key_with_its_owner() {
+    let mut task = classify_task();
+    task.request_id = Some("r1".into());
+    assert_eq!(
+        task.request_key(),
+        Some(RequestKey::new(Some("alice".into()), "r1"))
+    );
+    task.owner = None;
+    assert_eq!(task.request_key(), Some(RequestKey::new(None, "r1")));
+}
+
+#[test]
+fn a_step_result_lives_in_the_slot_of_its_unit_and_step() {
+    let result = result_in("ocr", StepState::Queued);
+    assert_eq!(
+        result.slot(),
+        Slot::Unit {
+            unit: Unit::Part(0),
+            step: step("ocr"),
+        }
+    );
+}
+
+#[test]
+fn a_task_with_results_round_trips_through_serde() {
+    let mut task = classify_task();
+    task.profile = RunProfile::Calibration;
+    task.stopped_by = Some(step("nsfw"));
+    task.threshold_version = Some(0);
+    task.metadata.insert("k".into(), "v".into());
+    let mut done = result_in("nsfw", StepState::Done);
+    done.triggered = vec![1, 3];
+    done.complete = true;
+    done.basis = Some(Basis::Dataset);
+    done.mr1 = Some("mr1:abc".into());
+    task.results = vec![done, result_in("tox", gated_by("nsfw"))];
+    let json = serde_json::to_string(&task).unwrap();
+    assert_eq!(serde_json::from_str::<Task>(&json).unwrap(), task);
 }
