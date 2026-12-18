@@ -7,8 +7,10 @@
 //! - `ext`       — methods on standard-library types
 //! - `identity`  — names, instance ids and token revocations
 //! - `legacy`    — the item-era task model (temporary, removed in Step 7)
-//! - `model`     — model families, kinds of input and decoded pixels
-//! - `task`      — what tasks share: states, errors and inputs
+//! - `model`     — model families, names, kinds of input and decoded pixels
+//! - `plan`      — what a task runs: stages of steps, what each reads, gates
+//! - `slot`      — where a task's results live: units and slots
+//! - `task`      — tasks, their step results and progress; states, errors, inputs
 //! - `value`     — what models return: predictions, scans, text
 
 pub mod blocklist;
@@ -16,6 +18,8 @@ pub mod ext;
 pub mod identity;
 pub mod legacy;
 pub mod model;
+pub mod plan;
+pub mod slot;
 pub mod task;
 pub mod value;
 
