@@ -316,3 +316,29 @@ fn a_text_classify_names_its_predictions_like_the_listed_labels() {
         assert_eq!(p.name, label.name);
     }
 }
+
+/// Several windows of one text, and several texts, run as one batch.
+fn classify_batched(arch: &str) -> Result<Vec<apollo_domain::Classification>, InferenceError> {
+    let cfg = classifier(
+        arch,
+        "max_tokens = 16\nid2label = { 0 = \"ok\", 1 = \"toxic\" }",
+    );
+    let model = load_text(&text_config(""), &text_weights(arch, 2), &cfg)?;
+    let long = ["hello"; 40].join(" ");
+    model.classify(&[long.as_str(), "hello"])
+}
+
+#[test]
+fn every_text_architecture_but_deberta_v2_classifies_a_text_longer_than_one_window() {
+    for arch in TEXT_ARCHITECTURES.iter().filter(|a| **a != "deberta_v2") {
+        let out = classify_batched(arch).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(out.len(), 2, "{arch}");
+    }
+}
+
+#[test]
+#[ignore = "needs the candle fork's apollo branch with the debertav2 broadcast fix pushed, and Cargo.lock moved to it"]
+fn deberta_v2_classifies_a_text_longer_than_one_window() {
+    let out = classify_batched("deberta_v2").unwrap();
+    assert_eq!(out.len(), 2);
+}
