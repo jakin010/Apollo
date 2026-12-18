@@ -2,7 +2,8 @@
 //! of the device a case ran on, built from parts read on this machine.
 //!
 //! - CPU: `cpu-<arch>` and the speed flags, as `numerics` in
-//!   `crates/inference/src/model/fingerprint.rs` gives them, then
+//!   `crates/inference/src/model/fingerprint.rs` gives them, `+threads=<n>`
+//!   when the thread count changes scores (`threads.rs`), then
 //!   `-macos<build>` when candle runs its matmuls on Accelerate.
 //! - Metal: `metal-<architecture>-macos<build>-msl<major>.<minor>[-fastmath]`.
 
@@ -42,6 +43,10 @@ impl Numerics {
             key.push_str("+v4-factor=");
             key.push_str(factor.trim());
         }
+        if let Some(threads) = probe.threads {
+            key.push_str("+threads=");
+            key.push_str(&threads.to_string());
+        }
         if probe.accelerate
             && let Some(build) = &probe.os_build
         {
@@ -59,12 +64,11 @@ impl Numerics {
             .fast_math_env
             .as_deref()
             .is_none_or(|v| matches!(v, "true" | "t" | "yes" | "y" | "1"));
-        let major = probe.language_version >> 16;
-        let minor = probe.language_version & 0xffff;
         Self::Metal(format!(
-            "metal-{}-macos{}-msl{major}.{minor}{}",
+            "metal-{}-macos{}-{}{}",
             probe.architecture,
             probe.os_build,
+            probe.language(),
             if fast_math { "-fastmath" } else { "" }
         ))
     }
@@ -116,6 +120,8 @@ pub(crate) struct CpuProbe {
     pub(crate) v4_factor_env: Option<String>,
     /// `kern.osversion`, read only with Accelerate.
     pub(crate) os_build: Option<String>,
+    /// The CPU thread count, set only for a run whose scores depend on it.
+    pub(crate) threads: Option<usize>,
 }
 
 impl CpuProbe {
@@ -132,6 +138,7 @@ impl CpuProbe {
             fast_gelu_env: std::env::var("CANDLE_FAST_GELU").ok(),
             v4_factor_env: std::env::var("GEMM_X86_V4_FACTOR").ok(),
             os_build: if accelerate { os_build() } else { None },
+            threads: None,
         }
     }
 }
@@ -168,6 +175,13 @@ impl MetalProbe {
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn current() -> Option<Self> {
         None
+    }
+
+    /// The language version as the key writes it, such as `msl4.0`.
+    pub(crate) fn language(&self) -> String {
+        let major = self.language_version >> 16;
+        let minor = self.language_version & 0xffff;
+        format!("msl{major}.{minor}")
     }
 }
 
@@ -299,6 +313,47 @@ mod tests {
             ..cpu("aarch64")
         };
         assert_eq!(Numerics::cpu(&plain).as_str(), "cpu-aarch64");
+    }
+
+    #[test]
+    fn a_thread_count_goes_after_the_flags_and_before_the_os_build() {
+        let plain = CpuProbe {
+            threads: Some(1),
+            ..cpu("x86_64")
+        };
+        assert_eq!(Numerics::cpu(&plain).as_str(), "cpu-x86_64+threads=1");
+        let full = CpuProbe {
+            avx512: true,
+            v4_factor_env: Some("2".into()),
+            threads: Some(8),
+            ..cpu("x86_64")
+        };
+        assert_eq!(
+            Numerics::cpu(&full).as_str(),
+            "cpu-x86_64+avx512+v4-factor=2+threads=8"
+        );
+        let accelerate = CpuProbe {
+            accelerate: true,
+            os_build: Some("25A354".into()),
+            threads: Some(10),
+            ..cpu("aarch64")
+        };
+        let key = Numerics::cpu(&accelerate);
+        assert_eq!(
+            key.as_str(),
+            "cpu-aarch64+accelerate+threads=10-macos25A354"
+        );
+        assert_eq!(key.unusable(), None);
+    }
+
+    #[test]
+    fn the_language_version_is_major_dot_minor() {
+        assert_eq!(metal().language(), "msl3.2");
+        let four = MetalProbe {
+            language_version: 4 << 16,
+            ..metal()
+        };
+        assert_eq!(four.language(), "msl4.0");
     }
 
     #[test]

@@ -4,11 +4,20 @@
 //! the case ran on. `<numerics>` is the F-004/R-26 string, built in
 //! `golden/key.rs`.
 //!
-//! Each family runs on the CPU, and on Metal when a Metal device opens.
+//! Each family runs on the CPU, and on Metal when a Metal device opens. On
+//! the CPU it runs in two child runs of this binary, at 1 thread and at more
+//! (`golden/threads.rs`), and a line says whether the thread count changes
+//! its scores; only when it does, the key carries `+threads=<n>`. On Metal a
+//! line says which language version the OS picks and whether bf16 kernels
+//! run on it (`golden/metal.rs`).
 //!
 //! - `APOLLO_RECORD_FIXTURES=1` writes the files of this machine's keys
 //!   instead of comparing with them, each after the privacy check in
 //!   `golden/privacy.rs` (no home path, host or user name).
+//! - `APOLLO_FIXTURES_DIR=<folder>` reads and writes the files there instead
+//!   of in `tests/fixtures`, such as a temp folder to try a record run in.
+//! - Video cases need ffmpeg: without it the families with video skip
+//!   (`APOLLO_TEST_REQUIRE_FFMPEG=1` fails instead).
 //! - Without a file for its key a family skips, naming the key.
 //!   `APOLLO_TEST_REQUIRE_FIXTURES=1` (`bin/check --fixtures`) makes a missing
 //!   CPU file fail; with `CI` set a missing CPU file skips with a GitHub
@@ -25,23 +34,37 @@
 mod fixture_file;
 #[path = "golden/key.rs"]
 mod key;
+#[path = "golden/metal.rs"]
+mod metal;
+#[path = "golden/ocr.rs"]
+mod ocr;
 #[path = "golden/privacy.rs"]
 mod privacy;
+#[path = "golden/siglip.rs"]
+mod siglip;
+#[path = "golden/text.rs"]
+mod text;
+#[path = "golden/threads.rs"]
+mod threads;
+#[path = "golden/vit.rs"]
+mod vit;
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
 use apollo_domain::{Input, MediaKind};
 use apollo_engine::testing::{offline_engine, wait_terminal};
 use apollo_engine::{Run, Submission};
-use apollo_inference::testing::{REPO, cache_with, tiny_vit_config, tiny_vit_weights};
+use apollo_inference::testing::{COMMIT, TEXT_VOCAB, text_config, text_weights};
 use apollo_inference::{DeviceKind, open_device};
 
 use fixture_file::{CaseResult, FixtureFile, Outcome, Rules};
 use key::{CpuProbe, MetalProbe, Numerics};
+use metal::Bf16Probe;
 use privacy::Privacy;
+use threads::{ChildRun, ThreadFinding};
 
 /// Where a case runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,28 +97,32 @@ impl Target {
     }
 }
 
+/// The files of one repo's snapshot, by name.
+type Files = Vec<(&'static str, Vec<u8>)>;
+
 /// One input run through the engine, with the models of `toml`.
 struct Case {
     name: &'static str,
     /// The `[models.*]` tables (and anything else) of the case's config.
     toml: String,
-    /// The files of the fake repo's snapshot in the Hub cache.
-    repo: Vec<(&'static str, Vec<u8>)>,
+    /// The repos in the Hub cache, by repo id, each with its snapshot's files.
+    repos: Vec<(&'static str, Files)>,
     upload: Vec<u8>,
     kind: MediaKind,
     run: Run,
+    /// What the case's results must show before they are compared or
+    /// recorded, such as a trigger label outside the top 5; panics if not.
+    shape: Option<fn(&CaseResult)>,
 }
 
 impl Case {
     /// The case's results on `target`.
     async fn run(&self, target: Target) -> CaseResult {
         let dir = tempfile::tempdir().unwrap();
-        let files: Vec<(&str, &[u8])> = self
-            .repo
-            .iter()
-            .map(|(name, bytes)| (*name, bytes.as_slice()))
-            .collect();
-        let cache = cache_with(&files);
+        let cache = tempfile::tempdir().unwrap();
+        for (repo, files) in &self.repos {
+            add_repo(cache.path(), repo, files);
+        }
         let toml = format!("[app]\ndevice = \"{}\"\n{}", target.device(), self.toml);
         let mut config: Config = toml.parse().unwrap();
         config.validate().unwrap();
@@ -124,28 +151,115 @@ impl Case {
         };
         let id = engine.submit(submission, None).await.unwrap().id;
         let task = wait_terminal(&storage, &id).await;
-        CaseResult::from_item(self.name, &task.items[0]).unwrap()
+        let result =
+            CaseResult::from_item(self.name, &task.items[0]).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(shape) = self.shape {
+            shape(&result);
+        }
+        result
     }
 }
 
-/// Run `cases` of `family` on `target` and settle them with its fixture file.
-async fn golden(target: Target, family: &str, cases: &[Case]) {
+/// The files a model loads only when its repo has them.
+const OPTIONAL_FILES: [&str; 3] = [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "preprocessor_config.json",
+];
+
+/// Put `repo` into the Hub cache `cache` as an earlier load leaves it: `main`
+/// at [`COMMIT`], whose snapshot holds `files`, and each optional file it
+/// lacks marked missing, so the offline engine never asks the Hub for it.
+fn add_repo(cache: &Path, repo: &str, files: &Files) {
+    let folder = cache.join(format!("models--{}", repo.replace('/', "--")));
+    std::fs::create_dir_all(folder.join("refs")).unwrap();
+    std::fs::write(folder.join("refs/main"), COMMIT).unwrap();
+    let snapshot = folder.join("snapshots").join(COMMIT);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(snapshot.join(name), bytes).unwrap();
+    }
+    let missing = folder.join(".no_exist").join(COMMIT);
+    std::fs::create_dir_all(&missing).unwrap();
+    for name in OPTIONAL_FILES {
+        if files.iter().all(|(file, _)| *file != name) {
+            std::fs::write(missing.join(name), b"").unwrap();
+        }
+    }
+}
+
+/// A tiny text model of `architecture` with two outputs: `config.json`,
+/// weights and a `vocab.txt` (a lower-casing WordPiece tokenizer).
+fn text_repo(architecture: &str) -> Files {
+    vec![
+        ("config.json", text_config("")),
+        ("model.safetensors", text_weights(architecture, 2)),
+        ("vocab.txt", TEXT_VOCAB.to_vec()),
+    ]
+}
+
+/// Run `cases` of `family` on `target` and settle them with its fixture
+/// files. `test` is the name of the calling test, which a CPU run starts
+/// again in its child runs.
+async fn golden(target: Target, test: &str, family: &str, cases: &[Case]) {
     let Some(numerics) = target.numerics() else {
         say(&format!("skipping {family} on {target:?}: no device opens"));
         return;
     };
+    if let Some(output) = ChildRun::output_from_env() {
+        let run = FixtureFile::new(&numerics, family, run_all(target, cases).await);
+        std::fs::write(&output, run.to_json()).unwrap();
+        return;
+    }
+    let runs = match target {
+        Target::Cpu => thread_runs(test, family),
+        Target::Metal => vec![FixtureFile::new(
+            &numerics,
+            family,
+            run_all(target, cases).await,
+        )],
+    };
+    let root = std::env::var_os("APOLLO_FIXTURES_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(
+            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
+            PathBuf::from,
+        );
+    let privacy = Privacy::current();
+    let mut failures = Vec::new();
+    for run in runs {
+        match run.settle(&root, Rules::from_env(), &privacy) {
+            Outcome::Matched => {}
+            Outcome::Recorded(path) => say(&format!("recorded {path}")),
+            Outcome::Skipped(message) => say(&message),
+            Outcome::Failed(message) => failures.push(message),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+async fn run_all(target: Target, cases: &[Case]) -> Vec<CaseResult> {
     let mut results = Vec::new();
     for case in cases {
         results.push(case.run(target).await);
     }
-    let run = FixtureFile::new(&numerics, family, results);
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    match run.settle(&root, Rules::from_env(), &Privacy::current()) {
-        Outcome::Matched => {}
-        Outcome::Recorded(path) => say(&format!("recorded {path}")),
-        Outcome::Skipped(message) => say(&message),
-        Outcome::Failed(message) => panic!("{message}"),
-    }
+    results
+}
+
+/// The CPU runs of `test` at 1 thread and at candle's own count (at least
+/// 2), keyed as their [`ThreadFinding`] says.
+fn thread_runs(test: &str, family: &str) -> Vec<FixtureFile> {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let [one, many] = ChildRun::pair(candle_core::utils::get_num_threads(), dir.path());
+    let ran = |run: &ChildRun| {
+        tokio::task::block_in_place(|| run.run(&exe, test)).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let runs = [(one.threads, ran(&one)), (many.threads, ran(&many))];
+    let finding = ThreadFinding::new(&runs[0].1, &runs[1].1);
+    let probe = CpuProbe::current();
+    say(&finding.summary(family, &probe, [one.threads, many.threads]));
+    finding.files(&probe, family, runs)
 }
 
 /// A line on standard output that the test harness doesn't capture, so a
@@ -155,60 +269,78 @@ fn say(line: &str) {
     let _ = writeln!(out, "{line}");
 }
 
-/// A `w`×`h` binary PPM image, its pixels a fixed pattern.
-fn ppm(w: u32, h: u32) -> Vec<u8> {
+/// A `w`×`h` binary PPM image of the RGB bytes `pixels`.
+fn ppm(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
     let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for y in 0..h {
-        for x in 0..w {
-            bytes.extend([(x * 16) as u8, (y * 16) as u8, ((x + y) * 8) as u8 ^ 0x5a]);
-        }
-    }
+    bytes.extend_from_slice(pixels);
     bytes
 }
 
-/// The smoke case: a tiny vit with two labels on one image.
-fn vit_image() -> Case {
-    Case {
-        name: "image",
-        // nsfw scores about 0.49, so the trigger fires.
-        toml: format!(
-            "[models.vit]\narchitecture = \"vit\"\nrepo = \"{REPO}\"\n\
-             id2label = {{ 0 = \"normal\", 1 = \"nsfw\" }}\n\
-             trigger = {{ labels = [1], threshold = 0.45 }}\n"
-        ),
-        repo: vec![
-            ("config.json", tiny_vit_config("")),
-            ("model.safetensors", tiny_vit_weights(2)),
-            ("preprocessor_config.json", b"{}".to_vec()),
-        ],
-        upload: ppm(16, 16),
-        kind: MediaKind::Image,
-        run: Run::Models(vec!["vit".into()]),
+/// The `w`×`h` RGB pixels `(i * 37 + seed * 101) as u8`, byte `i` at a
+/// time: different seeds give the tiny models very different scores.
+fn pattern(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    (0..w * h * 3)
+        .map(|i| (i * 37 + seed * 101) as u8)
+        .collect()
+}
+
+/// Whether ffmpeg is installed, saying so when a family skips without it
+/// (`APOLLO_TEST_REQUIRE_FFMPEG=1` fails instead).
+fn have_ffmpeg(family: &str) -> bool {
+    let found = apollo_media::testing::have_ffmpeg();
+    if !found {
+        say(&format!("skipping {family}: ffmpeg is not installed"));
     }
+    found
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_vit_smoke_case_matches_its_cpu_fixture() {
-    golden(Target::Cpu, "vit", &[vit_image()]).await;
+/// A lossless video of `w`×`h` RGB `scenes` at 10 frames per second, each
+/// scene held for 1 s: raw RGB in NUT, so every machine decodes the same
+/// pixels whatever its ffmpeg's encoders do.
+fn video(w: u32, h: u32, scenes: &[Vec<u8>]) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("frames.rgb");
+    let frames: Vec<u8> = scenes
+        .iter()
+        .flat_map(|scene| std::iter::repeat_n(scene.as_slice(), 10).flatten().copied())
+        .collect();
+    std::fs::write(&raw, frames).unwrap();
+    let path = dir.path().join("video.nut");
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
+        .args(["-s", &format!("{w}x{h}"), "-r", "10", "-i"])
+        .arg(&raw)
+        .args(["-c:v", "rawvideo", "-pix_fmt", "rgb24"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "could not create the test video");
+    std::fs::read(&path).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_vit_smoke_case_matches_its_metal_fixture() {
-    golden(Target::Metal, "vit", &[vit_image()]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_smoke_case_gives_the_same_bits_twice_and_names_its_scores() {
-    let first = vit_image().run(Target::Cpu).await;
-    let second = vit_image().run(Target::Cpu).await;
-    assert_eq!(first, second);
-    let scores: Vec<&str> = first.models[0]
+/// The scores of `result`'s model `model` whose place starts with `at`.
+fn scores_at(result: &CaseResult, model: &str, at: &str) -> Vec<(String, f32)> {
+    let model = result
+        .models
+        .iter()
+        .find(|m| m.model == model)
+        .unwrap_or_else(|| panic!("case `{}` has no model `{model}`", result.name));
+    model
         .scores
         .iter()
-        .map(|s| s.at.as_str())
-        .collect();
-    let mut sorted = scores.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, ["label 0 (normal)", "label 1 (nsfw)"]);
-    assert_eq!(first.models[0].triggered_labels, [1]);
+        .filter(|s| s.at.starts_with(at))
+        .map(|s| (s.at.clone(), s.to_f32().unwrap()))
+        .collect()
+}
+
+#[test]
+fn metal_reports_its_language_version_and_whether_bf16_kernels_run() {
+    let device = open_device(DeviceKind::Metal);
+    let probe = MetalProbe::current();
+    match probe {
+        Some(probe) if DeviceKind::from(&device) == DeviceKind::Metal => {
+            say(&Bf16Probe::run(&device).summary(&probe));
+        }
+        _ => say("skipping the Metal bf16 probe: no Metal device opens"),
+    }
 }
