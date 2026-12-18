@@ -353,3 +353,40 @@ fn similarity_is_one_minus_the_edit_distance_share() {
     assert!(!is_fragment(&chars("pammi"), &chars("stopspamming")));
     assert!(!is_fragment(&chars("stopspamming"), &chars("stop")));
 }
+
+mod tiny {
+    use candle_core::Device;
+
+    use apollo_domain::DecodedImage;
+
+    use crate::testing::{FakeHub, classifier, tiny_paddleocr_vl_repo};
+    use crate::{LoadedModel, ModelFiles};
+
+    #[test]
+    fn the_tiny_paddleocr_vl_loads_through_the_fake_hub_and_reads_text_from_an_image_on_the_cpu() {
+        let repo = tiny_paddleocr_vl_repo();
+        let files: Vec<(&str, &[u8])> = repo.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        let fake = FakeHub::new(&files, &[]);
+        let cfg = classifier("paddleocr_vl", "max_tokens = 6\nmin_confidence = 0.0");
+        let model = LoadedModel::load(
+            &cfg,
+            &ModelFiles::read(&cfg),
+            &Device::Cpu,
+            Some(fake.cache_dir()),
+        )
+        .unwrap();
+        let LoadedModel::ImageToText(ocr) = model else {
+            panic!("paddleocr_vl reads text");
+        };
+        let image = DecodedImage {
+            width: 56,
+            height: 28,
+            data: (0..56 * 28 * 3u32).map(|i| (i * 37) as u8).collect(),
+        };
+        let text = ocr.read(&[&image]).unwrap().remove(0);
+        assert!(!text.is_empty());
+        // Each word is one token, and reading stops at `max_tokens`.
+        assert!(text.split_whitespace().count() <= 6, "{text}");
+        assert_eq!(ocr.read(&[&image]).unwrap().remove(0), text);
+    }
+}

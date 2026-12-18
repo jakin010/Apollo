@@ -5,14 +5,28 @@
 //! - `weights`  — safetensors bytes, and weights that are the same everywhere
 //! - `vit`      — a tiny vit
 //! - `text`     — tiny text models of every text architecture
+//! - `siglip`   — a tiny siglip repo
+//! - `paddleocr_vl` — a tiny paddleocr_vl repo
+//! - `tokenizer` — a word-level `tokenizer.json` for the tiny repos
 
 mod fake_hub;
+mod paddleocr_vl;
+mod siglip;
 mod text;
+mod tokenizer;
 mod vit;
 mod weights;
 
 pub use fake_hub::{
     COMMIT, DROP_CONNECTION, FakeHub, REPO, add_to_cache, cache_with, classifier, model,
+};
+pub use paddleocr_vl::{
+    TINY_PADDLEOCR_VL_WORDS, tiny_paddleocr_vl_config, tiny_paddleocr_vl_repo,
+    tiny_paddleocr_vl_tokenizer, tiny_paddleocr_vl_weights,
+};
+pub use siglip::{
+    TINY_SIGLIP_PREPROCESSOR, TINY_SIGLIP_WORDS, tiny_siglip_config, tiny_siglip_repo,
+    tiny_siglip_tokenizer, tiny_siglip_weights,
 };
 pub use text::{TEXT_ARCHITECTURES, TEXT_VOCAB, text_config, text_weights};
 pub use vit::{tiny_vit_config, tiny_vit_weights};

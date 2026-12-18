@@ -64,3 +64,56 @@ fn max_results_caps_taxonomy_categories() {
     let kept: Vec<u32> = c.predictions.iter().map(|p| p.label).collect();
     assert_eq!(kept, [2, 3]);
 }
+
+mod tiny {
+    use candle_core::Device;
+
+    use apollo_domain::DecodedImage;
+
+    use crate::testing::{FakeHub, classifier, tiny_siglip_repo};
+    use crate::{LoadedModel, ModelFiles};
+
+    fn image(seed: u8) -> DecodedImage {
+        DecodedImage {
+            width: 8,
+            height: 8,
+            data: (0..192u32)
+                .map(|i| (i * 37 + u32::from(seed) * 101) as u8)
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_tiny_siglip_loads_through_the_fake_hub_and_scores_an_image_on_the_cpu() {
+        let repo = tiny_siglip_repo();
+        let files: Vec<(&str, &[u8])> = repo.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        let fake = FakeHub::new(&files, &[]);
+        let cfg = classifier(
+            "siglip",
+            "labels = [\"safe\", \"nsfw\", \"cat\"]\nscore_threshold = 0.0",
+        );
+        let model = LoadedModel::load(
+            &cfg,
+            &ModelFiles::read(&cfg),
+            &Device::Cpu,
+            Some(fake.cache_dir()),
+        )
+        .unwrap();
+        let LoadedModel::Image(siglip) = model else {
+            panic!("siglip is an image classifier");
+        };
+        let scores = |seed| {
+            let c = siglip.classify(&[&image(seed)]).unwrap().remove(0);
+            let mut scores: Vec<(u32, f32)> =
+                c.predictions.iter().map(|p| (p.label, p.score)).collect();
+            scores.sort_by_key(|&(label, _)| label);
+            scores
+        };
+        let (high, low) = (scores(0), scores(1));
+        assert_eq!(high.iter().map(|&(l, _)| l).collect::<Vec<_>>(), [0, 1, 2]);
+        // The scores are spread out: one image scores high, another low.
+        assert!(high.iter().all(|&(_, s)| s > 0.9), "{high:?}");
+        assert!(low.iter().all(|&(_, s)| s < 0.1), "{low:?}");
+        assert_eq!(scores(0), high, "the same image scores the same");
+    }
+}
