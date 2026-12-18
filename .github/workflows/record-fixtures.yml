@@ -1,0 +1,84 @@
+name: Record fixtures
+
+# Records or checks the golden fixtures (crates/engine/tests/golden.rs) on an
+# ubuntu x86 runner, so the x86 and CI-runner fixtures come from CI. Started
+# by hand only; GitHub offers it once this file is on the default branch, and
+# a dispatch may then pick any ref to run on.
+#
+# - record: runs the golden test with APOLLO_RECORD_FIXTURES=1 and uploads
+#   crates/engine/tests/fixtures/ as the artifact `fixtures`. It commits and
+#   pushes nothing: download the artifact and add the files yourself.
+# - check: runs `bin/check --fast --fixtures`, which fails when the runner's
+#   numerics key has no fixture.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "record writes and uploads the fixtures; check fails on a missing or different one"
+        type: choice
+        options:
+          - record
+          - check
+        default: check
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fixtures:
+    name: ${{ inputs.mode }} golden fixtures (ubuntu x86)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # apollo-proto's build.rs runs `protoc`; the video cases run ffmpeg.
+      - name: Install protoc and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler ffmpeg
+
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Record the golden fixtures
+        if: inputs.mode == 'record'
+        env:
+          APOLLO_RECORD_FIXTURES: "1"
+          APOLLO_TEST_REQUIRE_FFMPEG: "1"
+        run: |
+          set -o pipefail
+          cargo test -p apollo-engine --test golden -- --nocapture 2>&1 | tee golden.log
+          {
+            echo "### Thread count"
+            echo
+            grep '^thread count:' golden.log || echo "no thread-count line in the log"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The recorded files must also pass on the runner that wrote them.
+      - name: Compare with the recorded fixtures
+        if: inputs.mode == 'record'
+        env:
+          APOLLO_TEST_REQUIRE_FIXTURES: "1"
+          APOLLO_TEST_REQUIRE_FFMPEG: "1"
+        run: cargo test -p apollo-engine --test golden
+
+      - name: Upload the fixtures
+        if: inputs.mode == 'record'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixtures
+          path: crates/engine/tests/fixtures/
+          if-no-files-found: error
+
+      - name: bin/check --fast --fixtures
+        if: inputs.mode == 'check'
+        env:
+          APOLLO_TEST_REQUIRE_FFMPEG: "1"
+        run: bin/check --fast --fixtures
