@@ -7,7 +7,7 @@ use apollo_domain::Architecture;
 use crate::error::InferenceError;
 
 /// The architecture-specific part: token ids and mask to logits.
-pub(super) enum Backbone {
+pub(crate) enum Backbone {
     Bert {
         model: bert::BertModel,
         pooler: Linear,
@@ -41,7 +41,7 @@ impl Backbone {
     /// Load the backbone of `architecture` with a head for `labels` (names by
     /// id), from the repo's `config.json` (`config`, its bytes `config_bytes`)
     /// and its weights. With it, the most tokens it takes at once.
-    pub(super) fn load(
+    pub(crate) fn load(
         architecture: Architecture, config: &serde_json::Value, config_bytes: &[u8],
         labels: &[String], vb: &VarBuilder<'_>,
     ) -> Result<(Self, usize), InferenceError> {

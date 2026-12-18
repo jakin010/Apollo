@@ -27,4 +27,6 @@ mod tests;
 mod text_model;
 mod tokenizer;
 
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use backbone::Backbone;
 pub(crate) use text_model::TextModel;

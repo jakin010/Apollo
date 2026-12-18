@@ -1,5 +1,5 @@
-//! Helpers for tests, compiled for this crate's tests and with the
-//! `test-util` feature (enabled only by other crates' dev-dependencies).
+//! A local stand-in for the Hugging Face Hub and its cache, and the model
+//! configs tests load from it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -7,9 +7,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use apollo_config::ModelConfig;
-use candle_core::{DType, Device};
-use candle_nn::{VarBuilder, VarMap};
-use candle_transformers::models::vit;
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};
 use sha2::{Digest, Sha256};
@@ -37,34 +34,6 @@ pub fn classifier(architecture: &str, toml: &str) -> ModelConfig {
     model(&format!(
         "architecture = \"{architecture}\"\nrepo = \"{REPO}\"\n{toml}"
     ))
-}
-
-/// The bytes of the safetensors file `write` saves to the path it is given,
-/// such as `|path| vars.save(path).unwrap()` for a `VarMap`.
-pub fn safetensors(write: impl FnOnce(&Path)) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("model.safetensors");
-    write(&path);
-    std::fs::read(path).unwrap()
-}
-
-/// The fields of a tiny vit's `config.json`, without the closing brace.
-const TINY_VIT: &str = r#"{"hidden_size": 8, "num_hidden_layers": 1, "num_attention_heads": 2,
-    "intermediate_size": 16, "hidden_act": "gelu", "layer_norm_eps": 1e-12,
-    "image_size": 4, "patch_size": 2, "num_channels": 3, "qkv_bias": true"#;
-
-/// A `config.json` for a tiny vit, with `extra` fields (`, "id2label": ...`).
-pub fn tiny_vit_config(extra: &str) -> Vec<u8> {
-    format!("{TINY_VIT}{extra}}}").into_bytes()
-}
-
-/// The weights of a whole tiny vit whose head gives `outputs` scores.
-pub fn tiny_vit_weights(outputs: usize) -> Vec<u8> {
-    let config: vit::Config = serde_json::from_slice(&tiny_vit_config("")).unwrap();
-    let vars = VarMap::new();
-    let vb = VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu);
-    vit::Model::new(&config, outputs, vb).unwrap();
-    safetensors(|path| vars.save(path).unwrap())
 }
 
 fn repo() -> Repo {

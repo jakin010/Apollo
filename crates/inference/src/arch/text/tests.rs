@@ -1,19 +1,18 @@
 use std::path::Path;
 
-use candle_core::{DType, Device};
-use candle_nn::{VarBuilder, VarMap};
+use candle_core::Device;
 use tokenizers::Tokenizer;
 
 use apollo_config::ModelConfig;
 
 use super::TextModel;
-use super::backbone::{Backbone, modernbert_config};
+use super::backbone::modernbert_config;
 use super::specials::Specials;
 use super::text_model::{combine, scores};
-use crate::testing::{FakeHub, classifier, safetensors};
+use crate::testing::{
+    FakeHub, TEXT_ARCHITECTURES, TEXT_VOCAB as VOCAB, classifier, text_config, text_weights,
+};
 use crate::{InferenceError, LoadedModel, ModelConfigExt, ModelFiles, TextClassifier};
-
-const VOCAB: &[u8] = b"[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\nHello\n";
 
 /// The id `text`'s one word gets, between `[CLS]` and `[SEP]`.
 fn word_id(tokenizer: &Tokenizer, text: &str) -> u32 {
@@ -239,42 +238,6 @@ fn long_text_is_split_into_overlapping_windows() {
     assert_eq!(specials.windows(&[], 4, 1), [vec![100, 101, 102]]);
     // Exactly one window's worth.
     assert_eq!(specials.windows(&[1, 2, 3, 4], 4, 1).len(), 1);
-}
-
-const TEXT_ARCHITECTURES: [&str; 5] = [
-    "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
-];
-
-/// A `config.json` every tiny text architecture reads, with `extra` fields
-/// (`, "id2label": ...`).
-fn text_config(extra: &str) -> Vec<u8> {
-    format!(
-        r#"{{"vocab_size": 16, "hidden_size": 8, "num_hidden_layers": 1,
-        "num_attention_heads": 2, "intermediate_size": 16, "hidden_act": "gelu",
-        "hidden_dropout_prob": 0.0, "attention_probs_dropout_prob": 0.0,
-        "max_position_embeddings": 64, "type_vocab_size": 2, "initializer_range": 0.02,
-        "layer_norm_eps": 1e-12, "pad_token_id": 0, "position_embedding_type": "absolute",
-        "dim": 8, "n_layers": 1, "n_heads": 2, "hidden_dim": 16, "activation": "gelu",
-        "global_attn_every_n_layers": 1, "global_rope_theta": 10000.0,
-        "local_attention": 16, "local_rope_theta": 10000.0,
-        "relative_attention": false, "max_relative_positions": -1,
-        "position_biased_input": true, "pos_att_type": [], "pooler_hidden_size": 8,
-        "pooler_hidden_act": "gelu", "pooler_dropout": 0.0{extra}}}"#
-    )
-    .into_bytes()
-}
-
-/// The weights of a whole tiny model of `architecture` whose head gives
-/// `outputs` scores.
-fn text_weights(architecture: &str, outputs: usize) -> Vec<u8> {
-    let cfg = classifier(architecture, "");
-    let bytes = text_config("");
-    let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let names: Vec<String> = (0..outputs).map(|i| format!("LABEL_{i}")).collect();
-    let vars = VarMap::new();
-    let vb = VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu);
-    Backbone::load(cfg.architecture, &config, &bytes, &names, &vb).unwrap();
-    safetensors(|path| vars.save(path).unwrap())
 }
 
 fn load_text(
