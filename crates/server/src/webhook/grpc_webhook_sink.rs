@@ -22,7 +22,7 @@ use apollo_proto::WebhookSecret;
 use apollo_proto::webhook_client::WebhookClient;
 use apollo_proto::webhook_signature::{SIGNATURE_HEADER, TIMESTAMP_HEADER};
 
-use crate::convert::{View, task_to_proto};
+use crate::convert::legacy::{View, task_to_proto};
 
 /// Deadline for establishing a connection to the receiver.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

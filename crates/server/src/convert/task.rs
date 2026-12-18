@@ -1,0 +1,95 @@
+use apollo_domain::task::{ErrorKind, Progress, Task, TaskError, TaskKind, TaskState};
+use apollo_proto as pb;
+
+use super::View;
+use super::progress::progress_to_proto;
+use super::step_result::step_result_to_proto;
+
+/// A task as `Get`, `Watch` and the other task RPCs return it: its results in
+/// the order the task holds them (one per step and unit, in plan order), and
+/// its progress with `queue_position` tasks ahead of it.
+pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::Task {
+    let progress = Progress::new(&task, queue_position);
+    let Task {
+        id,
+        kind,
+        state,
+        request_id,
+        revision,
+        metadata,
+        results,
+        stopped_by,
+        threshold_version,
+        error,
+        attempts,
+        created_at,
+        updated_at,
+        finished_at,
+        ..
+    } = task;
+    pb::Task {
+        id,
+        kind: task_kind_to_proto(kind) as i32,
+        state: task_state_to_proto(state) as i32,
+        revision,
+        results: results
+            .into_iter()
+            .map(|result| step_result_to_proto(result, view))
+            .collect(),
+        stopped_by: stopped_by.map(String::from).unwrap_or_default(),
+        threshold_version: threshold_version.unwrap_or_default(),
+        metadata,
+        request_id: request_id.unwrap_or_default(),
+        error: error.map(error_to_proto),
+        attempts,
+        created_at: timestamp(created_at),
+        updated_at: timestamp(updated_at),
+        finished_at: finished_at.and_then(timestamp),
+        progress: Some(progress_to_proto(progress)),
+    }
+}
+
+fn task_kind_to_proto(kind: TaskKind) -> pb::TaskKind {
+    match kind {
+        TaskKind::Classify => pb::TaskKind::Classify,
+    }
+}
+
+/// Unix seconds as a timestamp; unset for 0 (never set) or earlier.
+pub(super) fn timestamp(unix_secs: i64) -> Option<pb::Timestamp> {
+    (unix_secs > 0).then_some(pb::Timestamp {
+        seconds: unix_secs,
+        nanos: 0,
+    })
+}
+
+pub(super) fn task_state_to_proto(s: TaskState) -> pb::TaskState {
+    match s {
+        TaskState::Queued => pb::TaskState::Queued,
+        TaskState::Processing => pb::TaskState::Processing,
+        TaskState::Completed => pb::TaskState::Completed,
+        TaskState::Failed => pb::TaskState::Failed,
+        TaskState::Cancelled => pb::TaskState::Cancelled,
+        TaskState::Deleted => pb::TaskState::Deleted,
+    }
+}
+
+pub(super) fn error_to_proto(e: TaskError) -> pb::Error {
+    pb::Error {
+        kind: error_kind_to_proto(e.kind) as i32,
+        message: e.message,
+    }
+}
+
+fn error_kind_to_proto(k: ErrorKind) -> pb::ErrorType {
+    match k {
+        ErrorKind::Unspecified => pb::ErrorType::Unspecified,
+        ErrorKind::Fetch => pb::ErrorType::Fetch,
+        ErrorKind::Decode => pb::ErrorType::Decode,
+        ErrorKind::Inference => pb::ErrorType::Inference,
+        ErrorKind::Timeout => pb::ErrorType::Timeout,
+        ErrorKind::Cancelled => pb::ErrorType::Cancelled,
+        ErrorKind::ModelUnavailable => pb::ErrorType::ModelUnavailable,
+        ErrorKind::Internal => pb::ErrorType::Internal,
+    }
+}

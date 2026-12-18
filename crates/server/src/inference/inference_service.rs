@@ -31,7 +31,8 @@ use apollo_proto::legacy::{
 use super::idle::Idle;
 use super::staged_upload::StagedUpload;
 use crate::auth::AuthInterceptor;
-use crate::convert::{self, Source, View, task_to_proto};
+use crate::convert;
+use crate::convert::legacy::{self, Source, View, task_to_proto};
 use crate::ext::{EngineErrorExt, EngineExt, RequestExt, StatusExt};
 
 /// The `Inference` service implementation, wrapping the engine.
@@ -77,8 +78,7 @@ impl Accept {
     /// kept for the repeat check, and return its `expected_size` (`None`
     /// for 0).
     fn expecting(&mut self, blake3: &str, size: u64) -> Result<Option<u64>, Status> {
-        self.expected_blake3 =
-            convert::expected_blake3(blake3).map_err(Status::invalid_argument)?;
+        self.expected_blake3 = legacy::expected_blake3(blake3).map_err(Status::invalid_argument)?;
         Ok((size != 0).then_some(size))
     }
 }
@@ -331,7 +331,7 @@ impl Inference for InferenceService {
         let req = request.into_inner();
         let invalid = Status::invalid_argument;
         let source = Source::from_classify_input(req.input).map_err(invalid)?;
-        let run = convert::classify_run(req.run).map_err(invalid)?;
+        let run = legacy::classify_run(req.run).map_err(invalid)?;
         let mut accept = Accept::new(
             owner, run, req.metadata, req.request_id, req.wait_seconds, req.view,
         )?;
@@ -438,7 +438,7 @@ impl Inference for InferenceService {
         };
         let invalid = Status::invalid_argument;
         let kind = convert::media_kind_from_proto(init.kind).map_err(invalid)?;
-        let run = convert::stream_run(init.run).map_err(invalid)?;
+        let run = legacy::stream_run(init.run).map_err(invalid)?;
         let mut accept = Accept::new(
             owner, run, init.metadata, init.request_id, init.wait_seconds, init.view,
         )?;
@@ -528,7 +528,7 @@ impl Inference for InferenceService {
             _ => None,
         };
         let query =
-            convert::task_query(&request.into_inner(), scope).map_err(Status::invalid_argument)?;
+            legacy::task_query(&request.into_inner(), scope).map_err(Status::invalid_argument)?;
         let page = self
             .engine
             .list_tasks(&query)
@@ -588,7 +588,7 @@ impl Inference for InferenceService {
             .catalog()
             .await
             .map_err(EngineError::into_status)?;
-        Ok(Response::new(convert::catalog_to_proto(catalog)))
+        Ok(Response::new(legacy::catalog_to_proto(catalog)))
     }
 }
 

@@ -1,7 +1,7 @@
 use apollo_domain as dom;
 use apollo_proto as pb;
 
-use super::media_kind_from_proto;
+use crate::convert::media_kind_from_proto;
 
 /// Where a request's content comes from.
 #[derive(Debug, PartialEq)]
