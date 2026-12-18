@@ -41,8 +41,12 @@ jobs:
         with:
           key: aarch64-apple-darwin
 
+      # Unset so the binary keeps the deployment target the toolchain picks,
+      # whatever the runner's environment holds.
       - name: Build
-        run: cargo build --release --locked -p apollo --target aarch64-apple-darwin
+        run: |
+          unset MACOSX_DEPLOYMENT_TARGET
+          cargo build --release --locked -p apollo --target aarch64-apple-darwin
 
       - name: Package
         run: |
@@ -77,8 +81,12 @@ jobs:
         with:
           key: x86_64-apple-darwin
 
+      # Unset so the binary keeps the deployment target the toolchain picks,
+      # whatever the runner's environment holds.
       - name: Build
-        run: cargo build --release --locked -p apollo --target x86_64-apple-darwin
+        run: |
+          unset MACOSX_DEPLOYMENT_TARGET
+          cargo build --release --locked -p apollo --target x86_64-apple-darwin
 
       - name: Package
         run: |

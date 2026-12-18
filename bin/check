@@ -3,15 +3,25 @@
 # pushing. Works from any folder.
 #
 # Usage:
-#   bin/check          every check, SurrealDB tests included
-#   bin/check --fast   skips the SurrealDB tests (SQLite only)
-#   bin/check --help   prints this
+#   bin/check              every check, SurrealDB tests included
+#   bin/check --fast       skips the SurrealDB tests (SQLite only)
+#   bin/check --fixtures   fails on a missing golden fixture instead of
+#                          skipping it (APOLLO_TEST_REQUIRE_FIXTURES=1);
+#                          combines with --fast
+#   bin/check --help       prints this
 #
 # The SurrealDB tests need a running server, named by APOLLO_TEST_SURREAL_URL,
 # APOLLO_TEST_SURREAL_USER and APOLLO_TEST_SURREAL_PASS. Without a URL the full
 # run fails instead of skipping them. A throwaway server (the 4.x `surreal`
 # launcher; the plain server binary and the Docker image take `start`):
 #   surreal db start --bind 127.0.0.1:8012 --username root --password root memory
+#
+# The fixtures privacy check fails on home paths and IPv4, MAC and email
+# shapes in crates/engine/tests/fixtures/, except the exact placeholder
+# values in its allowlist.
+#
+# MACOSX_DEPLOYMENT_TARGET is unset, so builds keep the deployment target the
+# toolchain picks, as in the release builds.
 #
 # A failed check doesn't stop the others; the summary lists each one, and the
 # exit status is 1 if any failed.
@@ -21,14 +31,22 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
 fast=0
+fixtures=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h | --help) usage; exit 0 ;;
     --fast) fast=1; shift ;;
+    --fixtures) fixtures=1; shift ;;
     *) echo "bin/check: unknown argument $1; see bin/check --help" >&2; exit 1 ;;
   esac
 done
 cd "$root" || exit 1
+unset MACOSX_DEPLOYMENT_TARGET
+if [ "$fixtures" -eq 1 ]; then
+  export APOLLO_TEST_REQUIRE_FIXTURES=1
+else
+  unset APOLLO_TEST_REQUIRE_FIXTURES
+fi
 
 results=()
 failed=0
@@ -38,6 +56,37 @@ run() {
   if "$@"; then results+=("ok    $name"); else results+=("FAIL  $name"); failed=1; fi
 }
 
+# Exact placeholder values the fixtures may hold; never a whole file.
+fixtures_privacy_allowlist=(127.0.0.1 0.0.0.0 00:00:00:00:00:00)
+
+# Prints file:line: match for every home path, IPv4, MAC or email shape in the
+# fixtures that isn't allowlisted, and fails if there is one.
+fixtures_privacy() {
+  local dir=crates/engine/tests/fixtures
+  [ -d "$dir" ] || return 0
+  local found
+  found=$(FIXTURES_PRIVACY_ALLOWLIST="${fixtures_privacy_allowlist[*]}" \
+    find "$dir" -type f -exec perl -ne '
+    BEGIN { %allowed = map { $_ => 1 } split / /, $ENV{FIXTURES_PRIVACY_ALLOWLIST} }
+    while (m{
+      ( /(?:Users|home)/[^\s"'"'"',]*
+      | (?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])
+      | (?<![\w:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![\w:-])
+      | [\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}
+      )
+    }xg) {
+      print "$ARGV:$.: $1\n" unless $allowed{$1};
+    }
+    close ARGV if eof;
+  ' {} + 2>&1) || { echo "$found" >&2; return 1; }
+  if [ -n "$found" ]; then
+    echo "identifying data in the fixtures (nothing committed may identify a user or machine):" >&2
+    echo "$found" >&2
+    return 1
+  fi
+}
+
+run "fixtures privacy" fixtures_privacy
 run "format" cargo fmt --all -- --check
 run "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$fast" -eq 1 ]; then
