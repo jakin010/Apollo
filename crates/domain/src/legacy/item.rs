@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Input, ItemState, ModelResult, TaskError};
+use super::{ItemState, ModelResult};
+use crate::task::{Input, TaskError};
 
 /// One input within a task: its request spec (needed to run and to resume) plus
 /// per-model progress.

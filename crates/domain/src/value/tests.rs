@@ -1,6 +1,6 @@
 use crate::Aggregation;
 
-use super::{Classification, ModelOutput, Prediction, TextOutput};
+use super::{Classification, Prediction, TextOutput, Value};
 
 fn p(label: u32, score: f32) -> Prediction {
     Prediction::new(label, "", score)
@@ -10,7 +10,7 @@ fn p(label: u32, score: f32) -> Prediction {
 fn reads_results_stored_before_the_rename() {
     let old = r#"{"FrameScan":{"aggregated":{"predictions":[{"label":1,"score":0.9}]},
         "frames":[{"timestamp":2.5,"index":0,"classification":{"predictions":[]}}]}}"#;
-    let ModelOutput::Scan(scan) = serde_json::from_str::<ModelOutput>(old).unwrap() else {
+    let Value::Scan(scan) = serde_json::from_str::<Value>(old).unwrap() else {
         panic!("expected a scan");
     };
     assert_eq!(scan.aggregated.predictions[0].name, "");

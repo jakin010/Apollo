@@ -4,7 +4,7 @@ use super::{Classification, Scan, TextOutput};
 
 /// The output of a completed model run — the API `oneof`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ModelOutput {
+pub enum Value {
     /// Image input, or a whole-clip video-classifier.
     Classification(Classification),
     /// An image-classifier run over a video.
@@ -14,7 +14,7 @@ pub enum ModelOutput {
     Text(TextOutput),
 }
 
-impl ModelOutput {
+impl Value {
     /// Whether a model output trips a stop condition: any of `labels` scoring at or
     /// above `threshold` (checked on the aggregated result for a video scan).
     pub fn triggers(&self, labels: &[u32], threshold: f32) -> bool {

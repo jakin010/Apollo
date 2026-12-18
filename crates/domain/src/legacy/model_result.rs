@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ModelState, TaskError};
-use crate::result::ModelOutput;
+use super::ModelState;
+use crate::task::TaskError;
+use crate::value::Value;
 
 /// Result of running one model on one input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelResult {
     pub state: ModelState,
     /// Present only when `state == ModelState::Done`.
-    pub output: Option<ModelOutput>,
+    pub output: Option<Value>,
     /// Present only when `state == ModelState::Failed`.
     pub error: Option<TaskError>,
     /// The label ids the model's trigger fired on for this input, sorted and
@@ -33,7 +34,7 @@ pub struct ModelResult {
 }
 
 impl ModelResult {
-    fn of(state: ModelState, output: Option<ModelOutput>, error: Option<TaskError>) -> Self {
+    fn of(state: ModelState, output: Option<Value>, error: Option<TaskError>) -> Self {
         Self {
             state,
             output,
@@ -54,7 +55,7 @@ impl ModelResult {
 
     /// Done, with nothing triggered; the engine sets
     /// [`ModelResult::triggered_labels`] and [`ModelResult::low_quality`].
-    pub fn done(output: ModelOutput) -> Self {
+    pub fn done(output: Value) -> Self {
         Self::of(ModelState::Done, Some(output), None)
     }
 

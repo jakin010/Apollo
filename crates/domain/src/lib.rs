@@ -6,16 +6,18 @@
 //! - `blocklist` — PDQ lists: hashes, names, changes and headers
 //! - `ext`       — methods on standard-library types
 //! - `identity`  — names, instance ids and token revocations
+//! - `legacy`    — the item-era task model (temporary, removed in Step 7)
 //! - `model`     — model families, kinds of input and decoded pixels
-//! - `result`    — what models return: predictions, scans, text
-//! - `task`      — tasks, items, inputs and their states
+//! - `task`      — what tasks share: states, errors and inputs
+//! - `value`     — what models return: predictions, scans, text
 
 pub mod blocklist;
 pub mod ext;
 pub mod identity;
+pub mod legacy;
 pub mod model;
-pub mod result;
 pub mod task;
+pub mod value;
 
 pub use blocklist::{
     BlockedHash, BlocklistChange, BlocklistWrite, BlocklistWriteError, HashList, HashListEntry,
@@ -23,12 +25,13 @@ pub use blocklist::{
 };
 pub use ext::{IpAddrExt, SystemTimeExt};
 pub use identity::{NodeId, ParseNameError, Revocation};
+pub use legacy::{Item, ItemState, ModelResult, ModelState, Task};
 pub use model::{Architecture, DecodedImage, Modality, ModelInput, OutputKind};
-pub use result::{
-    Aggregation, Classification, Label, ListMatch, ModelOutput, PerceptualHash, Prediction, Sample,
-    Scan, Segment, TextOutput, TimedText,
-};
 pub use task::{
-    ErrorKind, Input, Item, ItemState, MAX_WAIT_SECONDS, MediaKind, ModelResult, ModelState,
-    ParseStateError, RedactedSource, Task, TaskError, TaskState, Url,
+    ErrorKind, Input, MAX_WAIT_SECONDS, MediaKind, ParseStateError, RedactedSource, TaskError,
+    TaskState, Url,
+};
+pub use value::{
+    Aggregation, Classification, Label, ListMatch, PerceptualHash, Prediction, Sample, Scan,
+    Segment, TextOutput, TimedText, Value as ModelOutput,
 };
