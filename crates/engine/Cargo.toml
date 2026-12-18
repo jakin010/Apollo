@@ -40,10 +40,26 @@ apollo-inference = { path = "../inference", features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # Paused time, for the load sampler's tests.
 tokio = { workspace = true, features = ["test-util"] }
+# `apollo_engine::testing`, for the golden fixture test (tests/golden.rs).
+apollo-engine = { path = ".", features = ["test-util"] }
+# The golden fixture files, and whether candle runs on Accelerate (their key).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+candle-core = "0.11"
+
+# The default Metal device's architecture and language version, for the
+# golden fixtures' key.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal = "0.3.2"
 
 [features]
 # Forward GPU backends to the inference crate.
 cuda = ["apollo-inference/cuda"]
+# Forward the CPU speed features, so the golden fixture test keys its
+# fixtures by them (`cargo test -p apollo-engine --features avx512`).
+accelerate = ["apollo-inference/accelerate"]
+avx512 = ["apollo-inference/avx512"]
+fast-gelu = ["apollo-inference/fast-gelu"]
 # `apollo_engine::testing`, for other crates' tests only.
 test-util = []
 

@@ -19,7 +19,6 @@ mod recorder;
 mod stalled;
 #[cfg(test)]
 mod task;
-#[cfg(test)]
 mod wait;
 
 #[cfg(test)]
@@ -41,5 +40,6 @@ pub(crate) use recorder::Recorder;
 pub use stalled::{StallGate, Stalled};
 #[cfg(test)]
 pub(crate) use task::{PLANTED, crashed_claim, task};
+pub use wait::wait_terminal;
 #[cfg(test)]
-pub(crate) use wait::{WAIT, wait_terminal, wait_within};
+pub(crate) use wait::{WAIT, wait_within};
