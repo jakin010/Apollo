@@ -22,6 +22,8 @@ pub enum LabelMapError {
     NotAnObject,
     #[error("`id2label` is not an object")]
     Id2LabelNotAnObject,
+    #[error("has no `id2label`")]
+    NoId2Label,
     #[error("has no labels")]
     Empty,
     #[error(
@@ -51,12 +53,30 @@ impl LabelMap {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|e| LabelMapError::NotJson(e.to_string()))?;
         let object = value.as_object().ok_or(LabelMapError::NotAnObject)?;
-        let map = match object.get("id2label") {
-            Some(id2label) => id2label
+        match object.get("id2label") {
+            Some(id2label) => Self::from_id2label(id2label),
+            None => Self::from_object(object),
+        }
+    }
+
+    /// From a Hugging Face `config.json`, which must have an `id2label`.
+    pub fn from_model_config(bytes: &[u8]) -> Result<Self, LabelMapError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| LabelMapError::NotJson(e.to_string()))?;
+        Self::from_id2label(value.get("id2label").ok_or(LabelMapError::NoId2Label)?)
+    }
+
+    fn from_id2label(id2label: &serde_json::Value) -> Result<Self, LabelMapError> {
+        Self::from_object(
+            id2label
                 .as_object()
                 .ok_or(LabelMapError::Id2LabelNotAnObject)?,
-            None => object,
-        };
+        )
+    }
+
+    fn from_object(
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, LabelMapError> {
         let entries = map
             .iter()
             .map(|(id, name)| match name.as_str() {
@@ -315,5 +335,29 @@ mod tests {
             LabelMap::from_json(br#"{"id2label": ["a"]}"#),
             Err(LabelMapError::Id2LabelNotAnObject)
         );
+    }
+
+    #[test]
+    fn a_model_config_gives_its_id2label_and_needs_one() {
+        let labels =
+            LabelMap::from_model_config(br#"{"hidden_size": 8, "id2label": {"1": "b", "0": "a"}}"#)
+                .unwrap();
+        assert_eq!(labels.names(), ["a", "b"]);
+        assert_eq!(
+            LabelMap::from_model_config(br#"{"0": "a", "1": "b"}"#),
+            Err(LabelMapError::NoId2Label)
+        );
+        assert_eq!(
+            LabelMap::from_model_config(br#"["a"]"#),
+            Err(LabelMapError::NoId2Label)
+        );
+        assert_eq!(
+            LabelMap::from_model_config(br#"{"id2label": "a"}"#),
+            Err(LabelMapError::Id2LabelNotAnObject)
+        );
+        assert!(matches!(
+            LabelMap::from_model_config(b"{"),
+            Err(LabelMapError::NotJson(_))
+        ));
     }
 }

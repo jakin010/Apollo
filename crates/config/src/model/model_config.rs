@@ -1,21 +1,35 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::label_map::{LabelMap, LabelMapError};
+use super::scan_config::ScanConfig;
 use super::trigger_config::TriggerConfig;
 use apollo_domain::Architecture;
+use apollo_domain::model::{DeviceSpec, ParseDeviceSpecError};
 
 /// `[models.<label>]` — a registered model.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     pub architecture: Architecture,
-    /// Hugging Face repo. Required for `vit` and `siglip`; `pdq` has none.
+    /// Hugging Face repo. Every architecture but `pdq` needs this or `path`.
     #[serde(default)]
     pub repo: String,
-    #[serde(default = "crate::config::defaults::revision")]
-    pub revision: String,
+    /// A local folder holding the model's files, used instead of `repo`.
+    /// Relative paths resolve from the config file's directory.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The `repo`'s branch, tag or commit; read with
+    /// [`ModelConfig::revision`]. Not for a `path` model.
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// The device the model runs on: `auto`, `cpu`, `metal`, `metal:N`,
+    /// `cuda` or `cuda:N`. Read with [`ModelConfig::device`]; kept as text so
+    /// that a bad value is an error naming the model. Not for `pdq`.
+    #[serde(default)]
+    pub device: Option<String>,
     #[serde(default = "crate::config::defaults::enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -49,6 +63,11 @@ pub struct ModelConfig {
     /// labels that mark the segments. Not for a model that reads text.
     #[serde(default)]
     pub trigger: Option<TriggerConfig>,
+    /// What a video scan acts on (early exit, `confirm`, `refine`), when it
+    /// differs from `trigger`. Read with [`ModelConfig::effective_scan`]. Not
+    /// for a model that reads text.
+    #[serde(default)]
+    pub scan: Option<ScanConfig>,
     /// `siglip`: the candidate labels. Each is embedded via the text tower
     /// and scored against the image. Only for `siglip`; `vit` and the text
     /// models name theirs with `id2label` or `labels_file`.
@@ -155,9 +174,43 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// The Hub revision of `repo`: the configured one, else `"main"`.
+    pub fn revision(&self) -> &str {
+        self.revision.as_deref().unwrap_or("main")
+    }
+
+    /// The labels and threshold a video scan acts on: `[models.x.scan]`'s,
+    /// each falling back to the `trigger`'s (the threshold then to the
+    /// trigger's default). `None` when neither names labels.
+    pub fn effective_scan(&self) -> Option<TriggerConfig> {
+        let scan = self.scan.as_ref();
+        let trigger = self.trigger.as_ref();
+        let labels = scan
+            .and_then(|s| s.labels.clone())
+            .or_else(|| trigger.map(|t| t.labels.clone()))?;
+        let threshold = scan
+            .and_then(|s| s.threshold)
+            .or_else(|| trigger.map(|t| t.threshold))
+            .unwrap_or_else(crate::config::defaults::trigger_threshold);
+        Some(TriggerConfig { labels, threshold })
+    }
+
+    /// The configured `device`, when it is set.
+    pub fn device(&self) -> Option<Result<DeviceSpec, ParseDeviceSpecError>> {
+        self.device.as_deref().map(str::parse)
+    }
+
     /// The labels of the inline `id2label`, when it is set.
     pub fn inline_labels(&self) -> Option<Result<LabelMap, LabelMapError>> {
         self.id2label.as_ref().map(LabelMap::try_from)
+    }
+
+    /// The `config.json` a `path` model takes its labels from: that of a vit
+    /// or text model that sets neither `id2label` nor `labels_file`.
+    pub fn folder_labels_file(&self) -> Option<PathBuf> {
+        let folder = self.path.as_deref()?;
+        (self.takes_label_map() && self.id2label.is_none() && self.labels_file.is_none())
+            .then(|| Path::new(folder).join("config.json"))
     }
 }
 

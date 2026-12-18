@@ -31,6 +31,21 @@ fn calibration_lifts_the_admission_limits() {
 }
 
 #[test]
+fn a_plan_naming_another_model_does_not_stop_calibration() {
+    let config = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n\
+    [models.ocr]\narchitecture = \"paddleocr_vl\"\nrepo = \"c/d\"\n\
+    [[plans.read.stages]]\nsteps = [{ model = \"ocr\" }]\n"
+        .parse::<Config>()
+        .unwrap();
+    config.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CalibrationConfig::new(&config, "nsfw", dir.path(), Vec::new())
+        .unwrap()
+        .0;
+    assert!(cfg.plans.is_empty());
+}
+
+#[test]
 fn a_model_matching_a_database_list_is_refused() {
     let config =
         "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\

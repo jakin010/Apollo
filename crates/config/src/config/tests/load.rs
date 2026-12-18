@@ -13,6 +13,13 @@ fn parses_and_validates_example() {
     assert_eq!(nsfw.video_strategy.as_deref(), Some("coverage_scan"));
     let ee = nsfw.trigger.as_ref().expect("nsfw trigger");
     assert_eq!(ee.labels, vec![1u32]);
+    let scan = nsfw.effective_scan().expect("nsfw scan");
+    assert_eq!(
+        (scan.labels, scan.threshold),
+        (ee.labels.clone(), ee.threshold)
+    );
+    assert_eq!(cfg.inference.cpu_threads, None);
+    assert_eq!(cfg.limits.request_bytes_limit(), Some(4 << 20));
 
     let coverage = cfg.strategies.get("coverage_scan").expect("strategy");
     assert!(coverage.early_exit);
@@ -60,7 +67,9 @@ fn defaults_apply_to_minimal_model() {
     .parse::<Config>()
     .unwrap();
     let m = cfg.models.get("m").unwrap();
-    assert_eq!(m.revision, "main");
+    assert_eq!(m.revision, None);
+    assert_eq!(m.revision(), "main");
+    assert_eq!(m.path, None);
     assert!(m.enabled);
     assert_eq!(m.max_concurrent, 8);
     assert_eq!(m.timeout, 30);
@@ -89,6 +98,38 @@ fn device_defaults_to_auto_and_parses_overrides() {
     let cfg = "[app]\ndevice = \"cpu\"\n".parse::<Config>().unwrap();
     assert_eq!(cfg.app.device, DevicePreference::Cpu);
     assert!("[app]\ndevice = \"tpu\"\n".parse::<Config>().is_err());
+}
+
+#[test]
+fn cpu_threads_is_unset_by_default_and_parses_a_count() {
+    assert_eq!("".parse::<Config>().unwrap().inference.cpu_threads, None);
+    assert_eq!(
+        "[inference]\n"
+            .parse::<Config>()
+            .unwrap()
+            .inference
+            .cpu_threads,
+        None
+    );
+    let cfg = "[inference]\ncpu_threads = 6\n".parse::<Config>().unwrap();
+    assert_eq!(cfg.inference.cpu_threads, Some(6));
+    for bad in ["cpu_threads = -1", "cpu_threads = \"4\"", "threads = 4"] {
+        assert!(
+            format!("[inference]\n{bad}\n").parse::<Config>().is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn max_request_bytes_defaults_to_4_mib() {
+    let cfg = "".parse::<Config>().unwrap();
+    assert_eq!(cfg.limits.max_request_bytes, "4mb");
+    assert_eq!(cfg.limits.request_bytes_limit(), Some(4_194_304));
+    let set = "[limits]\nmax_request_bytes = \"32mb\"\n"
+        .parse::<Config>()
+        .unwrap();
+    assert_eq!(set.limits.request_bytes_limit(), Some(32 << 20));
 }
 
 #[test]
@@ -374,4 +415,83 @@ fn a_relative_labels_file_resolves_from_the_config_dir() {
             .map(std::path::Path::new),
         Some(absolute.as_path())
     );
+}
+
+#[test]
+fn a_relative_model_path_resolves_from_the_config_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("models/nsfw")).unwrap();
+    let absolute = tempfile::tempdir().unwrap();
+    // Each folder gives the labels; a relative one is read from the config dir.
+    let labels = r#"{"id2label": {"0": "a", "1": "b"}}"#;
+    std::fs::write(dir.join("models/nsfw/config.json"), labels).unwrap();
+    std::fs::write(absolute.path().join("config.json"), labels).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[models.nsfw]\narchitecture = \"vit\"\npath = \"models/nsfw\"\n\
+             [models.toxic]\narchitecture = \"bert\"\npath = {:?}\n",
+            absolute.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    let folder = |model: &str| cfg.models[model].path.as_deref().map(std::path::Path::new);
+    assert_eq!(folder("nsfw"), Some(dir.join("models/nsfw").as_path()));
+    assert_eq!(folder("toxic"), Some(absolute.path()));
+}
+
+#[test]
+fn a_reload_of_a_config_with_a_bad_model_source_is_refused_naming_the_model() {
+    // A reload loads the file as `load_from` does and is refused when
+    // `validate` fails, keeping the running config.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("file.json"), "{}").unwrap();
+    std::fs::write(dir.join("list.txt"), "").unwrap();
+    let path = dir.join("config.toml");
+    let missing = dir.join("missing");
+    let file = dir.join("file.json");
+    for (model, needle) in [
+        (
+            "architecture = \"vit\"\nrepo = \"a/b\"\npath = \"folder\"\n".to_string(),
+            "set either `repo` or `path`, not both".to_string(),
+        ),
+        (
+            "architecture = \"siglip\"\nlabels = [\"a\"]\n".to_string(),
+            "`repo` or `path` is required".to_string(),
+        ),
+        (
+            "architecture = \"pdq\"\nhash_list = \"list.txt\"\ncategories = { 1 = \"a\" }\npath = \"folder\"\n"
+                .to_string(),
+            "`path` does not apply (architecture \"pdq\")".to_string(),
+        ),
+        (
+            "architecture = \"bert\"\npath = \"folder\"\nrevision = \"main\"\n".to_string(),
+            "`revision` only applies with `repo`, not with `path`".to_string(),
+        ),
+        (
+            "architecture = \"paddleocr_vl\"\npath = \"missing\"\n".to_string(),
+            format!("`path` '{}' does not exist", missing.display()),
+        ),
+        (
+            "architecture = \"vit\"\npath = \"file.json\"\n".to_string(),
+            format!("`path` '{}' is a file, not a folder", file.display()),
+        ),
+    ] {
+        std::fs::write(&path, format!("[models.k]\n{model}")).unwrap();
+        let err = Config::load_from(&path)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model 'k'") && err.contains(&needle),
+            "{model}: {err}"
+        );
+    }
 }

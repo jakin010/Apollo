@@ -37,6 +37,9 @@ pub struct LimitsConfig {
     pub max_pixels: u64,
     /// Max size of a text input (e.g. `100kb`; `0` = unlimited).
     pub max_text: String,
+    /// Max size of one gRPC request message as it arrives (e.g. `4mb`; `0`
+    /// = unlimited). Read at startup only.
+    pub max_request_bytes: String,
 }
 
 impl Default for LimitsConfig {
@@ -54,6 +57,7 @@ impl Default for LimitsConfig {
             local_roots: defaults::local_roots(),
             max_pixels: defaults::max_pixels(),
             max_text: defaults::max_text(),
+            max_request_bytes: defaults::max_request_bytes(),
         }
     }
 }
@@ -69,5 +73,12 @@ impl LimitsConfig {
     /// a value that doesn't parse; unvalidated, it gives the default cap.
     pub fn max_text_bytes(&self) -> Option<u64> {
         size_or_default(&self.max_text, defaults::max_text)
+    }
+
+    /// `max_request_bytes` parsed to bytes; `None` means unlimited.
+    /// `validate` rejects a value that doesn't parse; unvalidated, it gives
+    /// the default cap.
+    pub fn request_bytes_limit(&self) -> Option<u64> {
+        size_or_default(&self.max_request_bytes, defaults::max_request_bytes)
     }
 }

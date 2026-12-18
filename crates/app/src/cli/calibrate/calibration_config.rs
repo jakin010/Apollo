@@ -48,6 +48,7 @@ impl CalibrationConfig {
         }
         cfg.models = BTreeMap::from([(model.to_string(), m)]);
         cfg.pipelines.clear();
+        cfg.plans.clear();
         cfg.webhook = None;
         cfg.cache = None;
         cfg.metrics.enabled = false;

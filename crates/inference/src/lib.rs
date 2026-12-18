@@ -38,6 +38,6 @@ pub use device::{DeviceKind, open_device, select_device};
 pub use error::InferenceError;
 pub use ext::{DecodedImageExt, ModelConfigExt, PipelineConfigExt};
 pub use model::{
-    Hub, ImageClassifier, ImageToText, LabelDownloadError, LoadedModel, ModelFiles, OUTPUT_VERSION,
-    TextClassifier,
+    FileStamp, Hub, ImageClassifier, ImageToText, LabelDownloadError, LoadedModel, ModelFiles,
+    OUTPUT_VERSION, TextClassifier,
 };

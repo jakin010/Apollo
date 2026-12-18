@@ -21,9 +21,6 @@ pub(crate) fn idle_timeout() -> u32 {
 pub(crate) fn log_level() -> String {
     "info".to_string()
 }
-pub(crate) fn revision() -> String {
-    "main".to_string()
-}
 pub(crate) fn enabled() -> bool {
     true
 }
@@ -148,6 +145,11 @@ pub(crate) fn degraded_at() -> f64 {
 
 pub(crate) fn max_text() -> String {
     "100kb".to_string()
+}
+
+/// tonic's own decoding limit.
+pub(crate) fn max_request_bytes() -> String {
+    "4mb".to_string()
 }
 
 pub(crate) fn blocklist_poll_secs() -> u32 {

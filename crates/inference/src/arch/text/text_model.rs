@@ -11,7 +11,7 @@ use super::specials::Specials;
 use crate::TextClassifier;
 use crate::error::InferenceError;
 use crate::ext::MmapedSafetensorsExt;
-use crate::model::{Hub, labels_from_config};
+use crate::model::{ModelSource, labels_from_config};
 
 /// Tokens per window by default (at most the model's limit). Smaller
 /// windows find a short passage in a long text better, since a window's
@@ -49,9 +49,9 @@ impl TextModel {
     /// the `configured` ones when given, else the repo `config.json`'s
     /// `id2label`; either way their count must match the classifier head.
     pub(crate) fn load(
-        hub: &Hub, cfg: &ModelConfig, configured: Option<&LabelMap>, device: &Device,
+        source: &ModelSource, cfg: &ModelConfig, configured: Option<&LabelMap>, device: &Device,
     ) -> Result<Self, InferenceError> {
-        let config_bytes = std::fs::read(hub.file("config.json")?)?;
+        let config_bytes = std::fs::read(source.file("config.json")?)?;
         let config: serde_json::Value = serde_json::from_slice(&config_bytes)
             .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
         let names = match configured {
@@ -64,7 +64,7 @@ impl TextModel {
                 == Some("multi_label_classification")
         });
 
-        let weights = hub.weights()?;
+        let weights = source.weights()?;
         // SAFETY: mmap of a trusted, locally-cached safetensors file.
         let tensors = unsafe { MmapedSafetensors::multi(&[weights])? };
         tensors.check_head(Backbone::head(cfg.architecture), names.len(), cfg)?;
@@ -76,7 +76,7 @@ impl TextModel {
             .max_tokens
             .unwrap_or(DEFAULT_MAX_TOKENS)
             .min(model_max.max(16));
-        let mut tokenizer = Self::load_tokenizer(hub)?;
+        let mut tokenizer = Self::load_tokenizer(source)?;
         // Windows are cut here, from the whole text's tokens.
         tokenizer.with_padding(None);
         tokenizer

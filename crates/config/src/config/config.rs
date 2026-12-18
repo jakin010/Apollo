@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::ConfigError;
 use crate::model::ModelConfig;
 use crate::pipeline::PipelineConfig;
+use crate::plan::PlanConfig;
 use crate::sections::AppConfig;
 use crate::sections::AuthConfig;
 use crate::sections::BlocklistConfig;
 use crate::sections::CacheConfig;
 use crate::sections::DatabaseConfig;
 use crate::sections::HealthConfig;
+use crate::sections::InferenceConfig;
 use crate::sections::LimitsConfig;
 use crate::sections::MetricsConfig;
 use crate::sections::TlsConfig;
@@ -38,6 +40,8 @@ pub struct Config {
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
+    pub inference: InferenceConfig,
+    #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
     pub cache: Option<CacheConfig>,
@@ -51,6 +55,8 @@ pub struct Config {
     pub strategies: BTreeMap<String, StrategyConfig>,
     #[serde(default)]
     pub pipelines: BTreeMap<String, PipelineConfig>,
+    #[serde(default)]
+    pub plans: BTreeMap<String, PlanConfig>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelConfig>,
 }

@@ -19,7 +19,7 @@ impl MmapedSafetensorsExt for MmapedSafetensors {
     fn check_head(
         &self, weight: &str, labels: usize, cfg: &ModelConfig,
     ) -> Result<(), InferenceError> {
-        let repo = &cfg.repo;
+        let repo = cfg.path.as_deref().unwrap_or(&cfg.repo);
         let view = self.get(weight).map_err(|e| {
             InferenceError::Config(format!(
                 "the weights of '{repo}' have no classifier head `{weight}`: {e}"
@@ -36,6 +36,7 @@ impl MmapedSafetensorsExt for MmapedSafetensors {
         let source = match (&cfg.id2label, &cfg.labels_file) {
             (Some(_), _) => "`id2label`".to_string(),
             (None, Some(path)) => format!("`labels_file` '{path}'"),
+            (None, None) if cfg.path.is_some() => "the folder's config.json `id2label`".to_string(),
             (None, None) => "the repo's config.json `id2label`".to_string(),
         };
         let plural = |n: usize| if n == 1 { "" } else { "s" };

@@ -202,7 +202,10 @@ fn pdq_models_need_a_list_and_categories() {
             ),
             "`list` only applies with hash_source = \"database\"",
         ),
-        ("[models.k]\narchitecture = \"vit\"\n", "`repo` is required"),
+        (
+            "[models.k]\narchitecture = \"vit\"\n",
+            "`repo` or `path` is required",
+        ),
     ] {
         let err = toml
             .parse::<Config>()
@@ -324,7 +327,7 @@ fn ocr_models_take_max_pixels_and_max_tokens() {
         ),
         (
             "[models.k]\narchitecture = \"paddleocr_vl\"\n",
-            "`repo` is required",
+            "`repo` or `path` is required",
         ),
     ] {
         let err = toml
@@ -630,4 +633,556 @@ fn a_trigger_id_outside_the_configured_labels_is_an_error_naming_the_model_and_t
         let toml = model(arch, keys, trigger);
         validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
     }
+}
+
+/// The architectures that need a `repo` or a `path`, each with the settings
+/// it needs besides.
+const SOURCED: [(&str, &str); 8] = [
+    ("vit", ""),
+    ("siglip", "labels = [\"a\"]\n"),
+    ("bert", ""),
+    ("distilbert", ""),
+    ("xlm_roberta", ""),
+    ("modernbert", ""),
+    ("deberta_v2", ""),
+    ("paddleocr_vl", ""),
+];
+
+/// `[models.k]` of `architecture` with `extra` and `source`.
+fn sourced(architecture: &str, extra: &str, source: &str) -> String {
+    format!("[models.k]\narchitecture = \"{architecture}\"\n{extra}{source}")
+}
+
+/// `path = "<folder>"`.
+fn path_key(folder: &std::path::Path) -> String {
+    format!("path = {:?}\n", folder.display().to_string())
+}
+
+/// The validation error of `toml`, checked to name model `k` and `needle`.
+fn assert_model_error(toml: &str, needle: &str) {
+    let err = validation_errors(toml).expect_err(toml);
+    assert!(
+        err.contains("model 'k'") && err.contains(needle),
+        "{toml}: {err}"
+    );
+}
+
+#[test]
+fn a_repo_or_an_existing_path_folder_is_a_source_for_every_architecture_but_pdq() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), FOLDER_CONFIG).unwrap();
+    for (arch, extra) in SOURCED {
+        for source in [
+            "repo = \"a/b\"\n".to_string(),
+            "repo = \"a/b\"\nrevision = \"0123abc\"\n".to_string(),
+            path_key(dir.path()),
+        ] {
+            let toml = sourced(arch, extra, &source);
+            validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_model_without_repo_or_path_is_an_error_naming_the_model() {
+    for (arch, extra) in SOURCED {
+        for source in ["", "repo = \"\"\n", "revision = \"main\"\n"] {
+            assert_model_error(
+                &sourced(arch, extra, source),
+                "`repo` or `path` is required",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_model_with_both_repo_and_path_is_an_error_naming_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    for (arch, extra) in SOURCED {
+        let source = format!("repo = \"a/b\"\n{}", path_key(dir.path()));
+        assert_model_error(
+            &sourced(arch, extra, &source),
+            "set either `repo` or `path`, not both",
+        );
+    }
+}
+
+#[test]
+fn a_path_on_a_pdq_model_is_an_error_naming_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list.txt");
+    std::fs::write(&list, "").unwrap();
+    let pdq = format!(
+        "hash_list = {:?}\ncategories = {{ 1 = \"a\" }}\n",
+        list.display().to_string()
+    );
+    validation_errors(&sourced("pdq", &pdq, "")).unwrap();
+    assert_model_error(
+        &sourced("pdq", &pdq, &path_key(dir.path())),
+        "`path` does not apply (architecture \"pdq\")",
+    );
+}
+
+#[test]
+fn a_revision_with_a_path_is_an_error_naming_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    for (arch, extra) in SOURCED {
+        for revision in ["main", "0123abc"] {
+            let source = format!("{}revision = \"{revision}\"\n", path_key(dir.path()));
+            assert_model_error(
+                &sourced(arch, extra, &source),
+                "`revision` only applies with `repo`, not with `path`",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_path_folder_is_an_error_naming_the_model_and_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    for (arch, extra) in SOURCED {
+        assert_model_error(
+            &sourced(arch, extra, &path_key(&missing)),
+            &format!("`path` '{}' does not exist", missing.display()),
+        );
+    }
+}
+
+#[test]
+fn a_path_that_is_a_file_is_an_error_naming_the_model_and_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    std::fs::write(&file, "{}").unwrap();
+    for (arch, extra) in SOURCED {
+        assert_model_error(
+            &sourced(arch, extra, &path_key(&file)),
+            &format!("`path` '{}' is a file, not a folder", file.display()),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_folder_that_cannot_be_read_is_an_error_naming_the_model_and_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A user that reads it anyway (root) can't see the error.
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let results: Vec<_> = SOURCED
+        .iter()
+        .map(|(arch, extra)| validation_errors(&sourced(arch, extra, &path_key(&locked))))
+        .collect();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return;
+    }
+    let needle = format!("`path` '{}' cannot be read", locked.display());
+    for result in results {
+        let err = result.unwrap_err();
+        assert!(err.contains("model 'k'") && err.contains(&needle), "{err}");
+    }
+}
+
+/// A folder `config.json` with two labels.
+const FOLDER_CONFIG: &str =
+    r#"{"model_type": "vit", "id2label": {"1": "nsfw", "0": "normal"}, "label2id": {}}"#;
+
+/// The architectures that name their labels by id.
+const LABELLED: [&str; 6] = [
+    "vit", "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
+];
+
+/// A temp folder whose `config.json` holds `text`.
+fn folder_with_config(text: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), text).unwrap();
+    dir
+}
+
+/// The folder's `config.json`, as an error names it.
+fn folder_config(dir: &std::path::Path) -> String {
+    format!(
+        "the folder's `config.json` '{}'",
+        dir.join("config.json").display()
+    )
+}
+
+#[test]
+fn a_folder_model_without_configured_labels_takes_its_config_json_labels() {
+    let dir = folder_with_config(FOLDER_CONFIG);
+    for arch in LABELLED {
+        let toml = sourced(arch, "", &path_key(dir.path()));
+        let cfg: Config = toml.parse().unwrap();
+        let mut errs = Vec::new();
+        let labels = cfg.models["k"].validate("k", &mut errs).unwrap();
+        assert!(errs.is_empty(), "{arch}: {errs:?}");
+        assert_eq!(labels.names(), ["normal", "nsfw"], "{arch}");
+        assert_eq!(
+            cfg.models["k"].folder_labels_file(),
+            Some(dir.path().join("config.json"))
+        );
+    }
+}
+
+#[test]
+fn a_missing_folder_config_json_is_an_error_naming_the_model_and_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for arch in LABELLED {
+        assert_model_error(
+            &sourced(arch, "", &path_key(dir.path())),
+            &format!("{} cannot be read", folder_config(dir.path())),
+        );
+    }
+}
+
+#[test]
+fn a_folder_config_json_that_cannot_be_read_is_an_error_naming_the_model_and_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("config.json")).unwrap();
+    for arch in LABELLED {
+        assert_model_error(
+            &sourced(arch, "", &path_key(dir.path())),
+            &format!("{} cannot be read", folder_config(dir.path())),
+        );
+    }
+}
+
+#[test]
+fn a_folder_config_json_without_id2label_is_an_error_naming_the_model_and_the_file() {
+    // A bare id map is a valid `labels_file`, but a `config.json` needs the key.
+    for text in [r#"{"model_type": "vit"}"#, r#"{"0": "a", "1": "b"}"#] {
+        let dir = folder_with_config(text);
+        for arch in LABELLED {
+            assert_model_error(
+                &sourced(arch, "", &path_key(dir.path())),
+                &format!("{} has no `id2label`", folder_config(dir.path())),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_folder_config_json_breaking_the_label_rules_is_an_error_naming_the_model_and_the_file() {
+    for (text, problem) in [
+        ("{", "is not JSON"),
+        (r#"{"id2label": ["a"]}"#, "`id2label` is not an object"),
+        (r#"{"id2label": {}}"#, "has no labels"),
+        (
+            r#"{"id2label": {"0": "a", "2": "b"}}"#,
+            "id 1 is missing (ids run from 0 to 2)",
+        ),
+        (
+            r#"{"id2label": {"0": "a", "1": "a"}}"#,
+            "ids 0 and 1 have the same name 'a'",
+        ),
+        (r#"{"id2label": {"0": ""}}"#, "the name of id 0 is empty"),
+    ] {
+        let dir = folder_with_config(text);
+        for arch in LABELLED {
+            assert_model_error(
+                &sourced(arch, "", &path_key(dir.path())),
+                &format!("{} {problem}", folder_config(dir.path())),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_folder_is_not_also_reported_as_a_missing_config_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let err = validation_errors(&sourced("vit", "", &path_key(&missing))).unwrap_err();
+    assert!(err.contains("does not exist"), "{err}");
+    assert!(!err.contains("config.json"), "{err}");
+}
+
+#[test]
+fn models_that_do_not_name_labels_by_id_read_no_folder_config_json() {
+    let dir = tempfile::tempdir().unwrap();
+    for (arch, extra) in [("siglip", "labels = [\"a\"]\n"), ("paddleocr_vl", "")] {
+        let toml = sourced(arch, extra, &path_key(dir.path()));
+        validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+        let cfg: Config = toml.parse().unwrap();
+        assert_eq!(cfg.models["k"].folder_labels_file(), None, "{arch}");
+    }
+}
+
+#[test]
+fn trigger_and_scan_ids_of_a_folder_model_are_checked_against_the_folder_labels() {
+    let dir = folder_with_config(FOLDER_CONFIG);
+    for arch in LABELLED {
+        let path = path_key(dir.path());
+        validation_errors(&sourced(
+            arch,
+            "trigger = { labels = [1] }\nscan = { labels = [0, 1] }\n",
+            &path,
+        ))
+        .unwrap_or_else(|e| panic!("{arch}: {e}"));
+        for (extra, key) in [
+            ("trigger = { labels = [2] }\n", "trigger"),
+            ("scan = { labels = [0, 2] }\n", "scan"),
+        ] {
+            assert_model_error(
+                &sourced(arch, extra, &path),
+                &format!(
+                    "{key} label id 2 is not one of its labels (ids 0 to 1 in the folder's `config.json`)"
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn with_id2label_set_the_folder_config_json_is_not_read_for_labels() {
+    for text in [None, Some("not json"), Some(r#"{"model_type": "vit"}"#)] {
+        let dir = match text {
+            Some(text) => folder_with_config(text),
+            None => tempfile::tempdir().unwrap(),
+        };
+        let extra = "id2label = { 0 = \"a\", 1 = \"b\", 2 = \"c\" }\ntrigger = { labels = [2] }\n";
+        let toml = sourced("vit", extra, &path_key(dir.path()));
+        validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+        let cfg: Config = toml.parse().unwrap();
+        assert_eq!(cfg.models["k"].folder_labels_file(), None);
+    }
+    // The inline labels are the ones checked, not the folder's.
+    let dir = folder_with_config(FOLDER_CONFIG);
+    let extra = "id2label = { 0 = \"a\", 1 = \"b\", 2 = \"c\" }\ntrigger = { labels = [3] }\n";
+    assert_model_error(
+        &sourced("vit", extra, &path_key(dir.path())),
+        "trigger label id 3 is not one of its labels (ids 0 to 2 in `id2label`)",
+    );
+}
+
+#[test]
+fn with_a_labels_file_set_the_folder_config_json_is_not_read_for_labels() {
+    let files = tempfile::tempdir().unwrap();
+    let three = files.path().join("three.json");
+    std::fs::write(&three, r#"{"0": "a", "1": "b", "2": "c"}"#).unwrap();
+    let labels_file = format!("labels_file = {:?}\n", three.display().to_string());
+    for text in [None, Some("not json"), Some(r#"{"model_type": "vit"}"#)] {
+        let dir = match text {
+            Some(text) => folder_with_config(text),
+            None => tempfile::tempdir().unwrap(),
+        };
+        let extra = format!("{labels_file}trigger = {{ labels = [2] }}\n");
+        let toml = sourced("bert", &extra, &path_key(dir.path()));
+        validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+        let cfg: Config = toml.parse().unwrap();
+        assert_eq!(cfg.models["k"].folder_labels_file(), None);
+    }
+    let dir = folder_with_config(FOLDER_CONFIG);
+    let extra = format!("{labels_file}trigger = {{ labels = [3] }}\n");
+    assert_model_error(
+        &sourced("bert", &extra, &path_key(dir.path())),
+        "trigger label id 3 is not one of its labels (ids 0 to 2 in `labels_file`)",
+    );
+}
+
+#[test]
+fn every_device_form_is_accepted_on_every_architecture_but_pdq() {
+    use apollo_domain::model::DeviceSpec;
+    for (arch, extra) in SOURCED {
+        for (text, spec) in [
+            ("auto", DeviceSpec::Auto),
+            ("cpu", DeviceSpec::Cpu),
+            ("metal", DeviceSpec::Metal(0)),
+            ("metal:1", DeviceSpec::Metal(1)),
+            ("cuda", DeviceSpec::Cuda(0)),
+            ("cuda:2", DeviceSpec::Cuda(2)),
+        ] {
+            let toml = sourced(
+                arch,
+                extra,
+                &format!("repo = \"a/b\"\ndevice = \"{text}\"\n"),
+            );
+            validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+            let cfg = toml.parse::<Config>().unwrap();
+            assert_eq!(cfg.models["k"].device(), Some(Ok(spec)), "{toml}");
+        }
+        let cfg = sourced(arch, extra, "repo = \"a/b\"\n")
+            .parse::<Config>()
+            .unwrap();
+        assert_eq!(cfg.models["k"].device(), None);
+    }
+}
+
+#[test]
+fn a_bad_device_is_an_error_naming_the_model_and_the_value() {
+    for (arch, extra) in SOURCED {
+        for bad in ["gpu", "metal:", "metal:x", "cuda:-1", "cpu:1", ""] {
+            assert_model_error(
+                &sourced(
+                    arch,
+                    extra,
+                    &format!("repo = \"a/b\"\ndevice = \"{bad}\"\n"),
+                ),
+                &format!(
+                    "device `{bad}` is invalid: use auto, cpu, metal, metal:N, cuda or cuda:N"
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn any_device_on_a_pdq_model_is_an_error_naming_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("list.txt");
+    std::fs::write(&list, "").unwrap();
+    let pdq = format!(
+        "hash_list = {:?}\ncategories = {{ 1 = \"a\" }}\n",
+        list.display().to_string()
+    );
+    for device in ["auto", "cpu", "metal", "cuda:1", "gpu"] {
+        assert_model_error(
+            &sourced("pdq", &pdq, &format!("device = \"{device}\"\n")),
+            "`device` does not apply (architecture \"pdq\" runs on the CPU)",
+        );
+    }
+    // `[app].device` is every model's default, and pdq ignores it.
+    for device in ["auto", "cpu", "metal", "cuda"] {
+        let toml = format!("[app]\ndevice = \"{device}\"\n{}", sourced("pdq", &pdq, ""));
+        validation_errors(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+    }
+}
+
+fn scan_model(architecture: &str, extra: &str) -> Result<Config, crate::ConfigError> {
+    let cfg = format!("[models.m]\narchitecture = \"{architecture}\"\nrepo = \"a/b\"\n{extra}")
+        .parse::<Config>()?;
+    cfg.validate().map(|()| cfg)
+}
+
+#[test]
+fn a_scan_takes_each_unset_key_from_the_trigger() {
+    let trigger = "trigger = { labels = [1], threshold = 0.9 }\n";
+    for (scan, labels, threshold) in [
+        ("", vec![1], 0.9),
+        ("scan = {}\n", vec![1], 0.9),
+        ("scan = { labels = [0, 1] }\n", vec![0, 1], 0.9),
+        ("scan = { threshold = 0.4 }\n", vec![1], 0.4),
+        ("scan = { labels = [0], threshold = 0.3 }\n", vec![0], 0.3),
+    ] {
+        let cfg = scan_model("vit", &format!("{trigger}{scan}"))
+            .unwrap_or_else(|e| panic!("{scan}: {e}"));
+        let effective = cfg.models["m"].effective_scan().expect("labels");
+        assert_eq!(
+            (effective.labels, effective.threshold),
+            (labels, threshold),
+            "{scan}"
+        );
+    }
+}
+
+#[test]
+fn a_scan_without_a_trigger_takes_the_default_threshold() {
+    let cfg = scan_model("vit", "[models.m.scan]\nlabels = [1]\n").unwrap();
+    let effective = cfg.models["m"].effective_scan().unwrap();
+    assert_eq!((effective.labels, effective.threshold), (vec![1], 0.85));
+    assert_eq!(cfg.models["m"].trigger, None);
+}
+
+#[test]
+fn a_model_with_neither_scan_nor_trigger_has_no_effective_scan() {
+    let cfg = scan_model("vit", "").unwrap();
+    assert_eq!(cfg.models["m"].scan, None);
+    assert_eq!(cfg.models["m"].effective_scan(), None);
+}
+
+#[test]
+fn every_model_that_gives_scores_may_have_a_scan() {
+    for arch in ["vit", "siglip", "bert", "deberta_v2"] {
+        let labels = if arch == "siglip" {
+            "labels = [\"cat\"]\n"
+        } else {
+            ""
+        };
+        scan_model(arch, &format!("{labels}scan = {{ labels = [0] }}\n"))
+            .unwrap_or_else(|e| panic!("{arch}: {e}"));
+    }
+}
+
+#[test]
+fn a_scan_on_a_model_that_reads_text_is_an_error_naming_the_model() {
+    let err = scan_model("paddleocr_vl", "scan = { labels = [0] }\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("model 'm': `scan` needs labels; this model reads text"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_scan_with_no_labels_is_an_error_naming_the_model() {
+    for (extra, needle) in [
+        (
+            "scan = { labels = [] }\n",
+            "model 'm': scan must list at least one label",
+        ),
+        (
+            "trigger = { labels = [1] }\nscan = { labels = [] }\n",
+            "model 'm': scan must list at least one label",
+        ),
+        (
+            "scan = { threshold = 0.5 }\n",
+            "model 'm': scan needs `labels`, or a `trigger` to take them from",
+        ),
+    ] {
+        let err = scan_model("vit", extra).unwrap_err().to_string();
+        assert!(err.contains(needle), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn a_scan_threshold_outside_0_to_1_is_an_error_naming_the_model() {
+    for ok in ["0", "0.37", "1"] {
+        scan_model(
+            "vit",
+            &format!("scan = {{ labels = [1], threshold = {ok} }}\n"),
+        )
+        .unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in ["-0.1", "1.01", "nan", "inf"] {
+        let err = scan_model(
+            "vit",
+            &format!("scan = {{ labels = [1], threshold = {bad} }}\n"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("model 'm': scan threshold must be from 0 to 1"),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_scan_label_id_outside_the_configured_labels_is_an_error_naming_the_model() {
+    let labels = "id2label = { 0 = \"normal\", 1 = \"nsfw\" }\n";
+    scan_model("vit", &format!("{labels}scan = {{ labels = [0, 1] }}\n")).unwrap();
+    let err = scan_model("bert", &format!("{labels}scan = {{ labels = [1, 2] }}\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "model 'm': scan label id 2 is not one of its labels (ids 0 to 1 in `id2label`)"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("label id 1 "), "{err}");
+}
+
+#[test]
+fn an_unknown_scan_key_is_a_parse_error() {
+    let err = "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\nscan = { label = [1] }\n"
+        .parse::<Config>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `label`"), "{err}");
 }

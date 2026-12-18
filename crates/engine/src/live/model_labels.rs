@@ -111,7 +111,7 @@ impl ModelLabels {
                             source == LabelSource::Repo
                                 && old.source == LabelSource::Repo
                                 && old.repo == model.repo
-                                && old.revision == model.revision
+                                && old.revision == model.revision()
                         })
                         .map(|old| old.state.clone());
                     kept.unwrap_or_else(|| LabelState::NotKnown {
@@ -126,7 +126,7 @@ impl ModelLabels {
                 label.clone(),
                 ModelLabel {
                     repo: model.repo.clone(),
-                    revision: model.revision.clone(),
+                    revision: model.revision().to_string(),
                     source,
                     state,
                 },

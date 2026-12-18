@@ -30,14 +30,14 @@ fn a_repo_with_a_tokenizer_json_uses_it() {
         .save(&json, false)
         .unwrap();
     let fake = FakeHub::new(&[("tokenizer.json", &std::fs::read(&json).unwrap())], &[]);
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 5);
 }
 
 #[test]
 fn a_repo_with_only_vocab_txt_gets_a_lower_casing_wordpiece_tokenizer() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[]);
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 4);
 }
 
@@ -45,13 +45,13 @@ fn a_repo_with_only_vocab_txt_gets_a_lower_casing_wordpiece_tokenizer() {
 fn a_vocab_only_repo_loads_the_same_tokenizer_again_when_the_hub_is_down() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[]);
     assert_eq!(
-        word_id(&TextModel::load_tokenizer(fake.hub()).unwrap(), "Hello"),
+        word_id(&TextModel::load_tokenizer(fake.source()).unwrap(), "Hello"),
         4
     );
     fake.answer("tokenizer.json", 503);
     fake.answer("tokenizer_config.json", 503);
     assert_eq!(
-        word_id(&TextModel::load_tokenizer(fake.hub()).unwrap(), "Hello"),
+        word_id(&TextModel::load_tokenizer(fake.source()).unwrap(), "Hello"),
         4
     );
 }
@@ -63,7 +63,7 @@ fn a_tokenizer_config_without_lower_casing_keeps_case() {
         &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
         &[],
     );
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 5);
 }
 
@@ -74,14 +74,14 @@ fn a_tokenizer_config_without_do_lower_case_lower_cases() {
         &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
         &[],
     );
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 4);
 }
 
 #[test]
 fn a_failed_tokenizer_json_fetch_is_an_error_not_a_wordpiece_fallback() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[("tokenizer.json", 500)]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("tokenizer.json"), "{err}");
@@ -91,7 +91,7 @@ fn a_failed_tokenizer_json_fetch_is_an_error_not_a_wordpiece_fallback() {
 #[test]
 fn a_failed_tokenizer_config_fetch_is_an_error_not_lower_casing() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[("tokenizer_config.json", 429)]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("tokenizer_config.json"), "{err}");
@@ -104,7 +104,7 @@ fn a_tokenizer_config_that_is_not_json_is_an_error() {
         &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
         &[],
     );
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("tokenizer_config.json"), "{err}");
@@ -113,7 +113,7 @@ fn a_tokenizer_config_that_is_not_json_is_an_error() {
 #[test]
 fn a_repo_with_neither_tokenizer_json_nor_vocab_txt_names_both() {
     let fake = FakeHub::new(&[], &[]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("vocab.txt"), "{err}");
@@ -123,7 +123,7 @@ fn a_repo_with_neither_tokenizer_json_nor_vocab_txt_names_both() {
 #[test]
 fn a_failed_vocab_txt_fetch_is_reported_as_a_fetch_error() {
     let fake = FakeHub::new(&[], &[("vocab.txt", 503)]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("vocab.txt"), "{err}");
@@ -252,7 +252,7 @@ fn load_text(
         &[],
     );
     let configured = LoadedModel::configured_labels(cfg, &ModelFiles::read(cfg)).unwrap();
-    TextModel::load(fake.hub(), cfg, configured.as_ref(), &Device::Cpu)
+    TextModel::load(fake.source(), cfg, configured.as_ref(), &Device::Cpu)
 }
 
 fn label_names(model: &TextModel) -> Vec<&str> {

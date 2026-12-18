@@ -27,8 +27,9 @@ pub trait ModelConfigExt {
     /// The model's labels, read without loading or downloading anything, and
     /// never from a configured path: the model's `files` hold those. A vit or
     /// text model's come from the first source that is set, and only from it:
-    /// inline `id2label`, then `labels_file`, then the repo's `config.json` in
-    /// the cache. A siglip model's come from `labels` or `taxonomy_file`, a
+    /// inline `id2label`, then `labels_file`, then a `path` folder's
+    /// `config.json` (both read into `files`), then the repo's `config.json`
+    /// in the cache. A siglip model's come from `labels` or `taxonomy_file`, a
     /// `pdq` model's from `categories`. `None` when they are not known that
     /// way: the source that is set is broken, or the repo's `config.json` is
     /// not cached or has no valid `id2label`.
@@ -108,7 +109,7 @@ impl ModelConfigExt for ModelConfig {
                 if let Some(inline) = self.inline_labels() {
                     return inline.ok().map(|map| map.labels());
                 }
-                if self.labels_file.is_some() {
+                if self.labels_file.is_some() || self.folder_labels_file().is_some() {
                     return files.labels.as_ref().map(LabelMap::labels);
                 }
                 let path = Hub::cached_file(self, cache_dir, "config.json")?;
@@ -178,7 +179,12 @@ fn output_settings(
     let ModelConfig {
         architecture,
         repo,
-        revision,
+        // Read through `revision()`, for a Hub model only.
+        revision: _,
+        // The folder by its contents, not its path (Step 6 adds them).
+        path,
+        // Where it runs; the numerics it runs with describe the device.
+        device: _,
         enabled: _,
         keep_in_memory: _,
         max_concurrent,
@@ -187,6 +193,8 @@ fn output_settings(
         priority: _,
         video_strategy: _,
         trigger,
+        // Not hashed yet: nothing reads it (Step 6 hashes it into `sr1`).
+        scan: _,
         labels,
         // Read through `inline_labels`.
         id2label: _,
@@ -228,7 +236,8 @@ fn output_settings(
     let mut v = serde_json::json!({
         "architecture": architecture,
         "repo": repo,
-        "revision": revision,
+        // `"main"` when unset, as it always was; a folder has no revision.
+        "revision": path.is_none().then(|| cfg.revision()),
         // Still under its old name, `early_exit`: renaming the key would
         // change the fingerprint of every model with a trigger, and so drop
         // their cached results, for nothing.
@@ -305,6 +314,51 @@ mod tests {
     const TEXT_ARCHITECTURES: [&str; 6] = [
         "vit", "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
     ];
+
+    #[test]
+    fn a_device_changes_neither_the_fingerprint_nor_the_config_revision() {
+        for arch in TEXT_ARCHITECTURES {
+            let plain = classifier(arch, "");
+            let files = ModelFiles::read(&plain);
+            assert!(plain.config_revision(&files, None).is_some(), "{arch}");
+            for device in ["auto", "cpu", "metal:1", "cuda"] {
+                let placed = classifier(arch, &format!("device = \"{device}\"\n"));
+                assert_eq!(
+                    placed.output_fingerprint(&files, None, DeviceKind::Cpu),
+                    plain.output_fingerprint(&files, None, DeviceKind::Cpu),
+                    "{arch} {device}"
+                );
+                assert_eq!(
+                    placed.config_revision(&files, None),
+                    plain.config_revision(&files, None),
+                    "{arch} {device}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_changes_neither_the_fingerprint_nor_the_config_revision() {
+        for arch in TEXT_ARCHITECTURES {
+            let plain = classifier(arch, "trigger = { labels = [1] }\n");
+            let files = ModelFiles::read(&plain);
+            assert!(plain.config_revision(&files, None).is_some(), "{arch}");
+            let scanned = classifier(
+                arch,
+                "trigger = { labels = [1] }\nscan = { labels = [0, 1], threshold = 0.4 }\n",
+            );
+            assert_eq!(
+                scanned.output_fingerprint(&files, None, DeviceKind::Cpu),
+                plain.output_fingerprint(&files, None, DeviceKind::Cpu),
+                "{arch}"
+            );
+            assert_eq!(
+                scanned.config_revision(&files, None),
+                plain.config_revision(&files, None),
+                "{arch}"
+            );
+        }
+    }
 
     #[test]
     fn inline_id2label_gives_the_labels_with_an_empty_cache() {
@@ -473,5 +527,54 @@ mod tests {
         assert_eq!(names(cfg.labels(&files, None)), Some(expected));
         // Files that hold no taxonomy give none, though the path is set.
         assert_eq!(cfg.labels(&ModelFiles::default(), None), None);
+    }
+
+    #[test]
+    fn a_hub_model_hashes_the_same_with_revision_unset_and_set_to_main() {
+        let files = ModelFiles::default();
+        for arch in TEXT_ARCHITECTURES {
+            let unset = classifier(arch, "");
+            let main = classifier(arch, "revision = \"main\"\n");
+            let pinned = classifier(arch, "revision = \"0123abc\"\n");
+            assert_eq!(unset.revision(), "main");
+            assert_eq!(
+                output_settings(&unset, &files, None),
+                output_settings(&main, &files, None)
+            );
+            assert_eq!(
+                output_settings(&unset, &files, None).unwrap()["revision"],
+                "main"
+            );
+            for device in [DeviceKind::Cpu, DeviceKind::Metal] {
+                assert_eq!(
+                    unset.output_fingerprint(&files, None, device),
+                    main.output_fingerprint(&files, None, device),
+                    "{arch}"
+                );
+            }
+            assert_eq!(
+                unset.config_revision(&files, None),
+                main.config_revision(&files, None),
+                "{arch}"
+            );
+            assert_ne!(
+                unset.config_revision(&files, None),
+                pinned.config_revision(&files, None),
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_model_hashes_no_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        for arch in TEXT_ARCHITECTURES {
+            let cfg = model(&format!(
+                "architecture = \"{arch}\"\npath = {:?}\n",
+                dir.path().display().to_string()
+            ));
+            let settings = output_settings(&cfg, &ModelFiles::default(), None).unwrap();
+            assert!(!settings.contains_key("revision"), "{arch}: {settings:?}");
+        }
     }
 }

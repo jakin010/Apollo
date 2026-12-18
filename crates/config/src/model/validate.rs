@@ -19,8 +19,9 @@ pub(crate) fn is_score_threshold(t: f64) -> bool {
 }
 
 impl ModelConfig {
-    /// Collect the model's own problems. Gives the labels `id2label` or
-    /// `labels_file` names, when they are valid.
+    /// Collect the model's own problems. Gives the labels `id2label`,
+    /// `labels_file` or a `path` folder's `config.json` names, when they are
+    /// valid.
     pub(crate) fn validate(&self, label: &str, errs: &mut Vec<String>) -> Option<LabelMap> {
         // Any model that gives scores may have a trigger: its results say
         // whether it fired. (A model that reads text has none: refused in
@@ -48,22 +49,127 @@ impl ModelConfig {
                 "model '{label}': max_concurrent must be at least 1"
             ));
         }
+        self.check_source(label, errs);
+        self.check_device(label, errs);
         self.check_architecture(label, errs);
+        self.check_scan(label, errs);
         let labels = self.configured_labels(label, errs);
-        if let (Some(labels), Some(trigger)) = (&labels, &self.trigger) {
-            let source = if self.id2label.is_some() {
-                "`id2label`"
-            } else {
-                "`labels_file`"
+        if let Some(labels) = &labels {
+            let source = match (&self.id2label, &self.labels_file) {
+                (Some(_), _) => "`id2label`",
+                (None, Some(_)) => "`labels_file`",
+                (None, None) => "the folder's `config.json`",
             };
-            for &id in trigger.labels.iter().filter(|&&id| !labels.contains(id)) {
-                errs.push(format!(
-                    "model '{label}': trigger label id {id} is not one of its labels (ids 0 to {} in {source})",
-                    labels.len() - 1
-                ));
+            let ids = [
+                (
+                    "trigger",
+                    self.trigger.as_ref().map(|t| t.labels.as_slice()),
+                ),
+                ("scan", self.scan.as_ref().and_then(|s| s.labels.as_deref())),
+            ];
+            for (key, ids) in ids {
+                for &id in ids
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|&&id| !labels.contains(id))
+                {
+                    errs.push(format!(
+                        "model '{label}': {key} label id {id} is not one of its labels (ids 0 to {} in {source})",
+                        labels.len() - 1
+                    ));
+                }
             }
         }
         labels
+    }
+
+    /// A `scan` names at least one label, its own or the trigger's, and a
+    /// threshold from 0 to 1. (Its ids are checked with the trigger's.)
+    fn check_scan(&self, label: &str, errs: &mut Vec<String>) {
+        let Some(scan) = &self.scan else {
+            return;
+        };
+        match (&scan.labels, &self.trigger) {
+            (Some(ids), _) if ids.is_empty() => {
+                errs.push(format!(
+                    "model '{label}': scan must list at least one label"
+                ));
+            }
+            (None, None) => errs.push(format!(
+                "model '{label}': scan needs `labels`, or a `trigger` to take them from"
+            )),
+            _ => {}
+        }
+        if let Some(t) = scan.threshold
+            && !(0.0..=1.0).contains(&t)
+        {
+            errs.push(format!(
+                "model '{label}': scan threshold must be from 0 to 1 (got {t})"
+            ));
+        }
+    }
+
+    /// Where the model's files come from: a Hub `repo` (at an optional
+    /// `revision`) or a local `path` folder, one of them for every
+    /// architecture but `pdq`, which has no files.
+    fn check_source(&self, label: &str, errs: &mut Vec<String>) {
+        let has_repo = !self.repo.is_empty();
+        if self.architecture == Architecture::Pdq {
+            if self.path.is_some() {
+                errs.push(format!(
+                    "model '{label}': `path` does not apply (architecture \"pdq\")"
+                ));
+            }
+            return;
+        }
+        match &self.path {
+            None if !has_repo => {
+                errs.push(format!("model '{label}': `repo` or `path` is required"));
+            }
+            None => {}
+            Some(folder) => {
+                if has_repo {
+                    errs.push(format!(
+                        "model '{label}': set either `repo` or `path`, not both"
+                    ));
+                }
+                if self.revision.is_some() {
+                    errs.push(format!(
+                        "model '{label}': `revision` only applies with `repo`, not with `path`"
+                    ));
+                }
+                if let Err(problem) = Self::check_folder(Path::new(folder)) {
+                    errs.push(format!("model '{label}': `path` '{folder}' {problem}"));
+                }
+            }
+        }
+    }
+
+    /// Check that `folder` is a folder that can be listed (symlinks followed).
+    fn check_folder(folder: &Path) -> Result<(), String> {
+        match std::fs::metadata(folder) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("does not exist".into()),
+            Err(e) => Err(format!("cannot be read: {e}")),
+            Ok(meta) if !meta.is_dir() => Err("is a file, not a folder".into()),
+            Ok(_) => std::fs::read_dir(folder)
+                .map(drop)
+                .map_err(|e| format!("cannot be read: {e}")),
+        }
+    }
+
+    /// A `device` parses, and is not set on `pdq`, which hashes on the CPU
+    /// whatever it says.
+    fn check_device(&self, label: &str, errs: &mut Vec<String>) {
+        let Some(device) = self.device() else {
+            return;
+        };
+        if self.architecture == Architecture::Pdq {
+            errs.push(format!(
+                "model '{label}': `device` does not apply (architecture \"pdq\" runs on the CPU)"
+            ));
+        } else if let Err(e) = device {
+            errs.push(format!("model '{label}': {e}"));
+        }
     }
 
     /// A `siglip` model scores its `labels` or its taxonomy's prompts, so it
@@ -97,13 +203,14 @@ impl ModelConfig {
 
     /// `vit` and the text models name their labels by id; the others have
     /// labels of their own (`siglip`, `pdq`) or none (`paddleocr_vl`).
-    fn takes_label_map(&self) -> bool {
+    pub(super) fn takes_label_map(&self) -> bool {
         self.architecture == Architecture::Vit || self.architecture.input() == ModelInput::Text
     }
 
-    /// The labels of inline `id2label`, else of `labels_file`, which is then
-    /// not read. `None` when neither is set, the architecture takes neither,
-    /// or they are invalid (the error is in `errs`).
+    /// The labels of inline `id2label`, else of `labels_file`, else of the
+    /// `path` folder's `config.json`; the later ones are then not read. `None`
+    /// when none is set, the architecture takes none, the folder is missing
+    /// (`check_source` says so), or they are invalid (the error is in `errs`).
     fn configured_labels(&self, label: &str, errs: &mut Vec<String>) -> Option<LabelMap> {
         if !self.takes_label_map() {
             return None;
@@ -116,7 +223,19 @@ impl ModelConfig {
                 }
                 Err(e) => Err(format!("`labels_file` '{path}' cannot be read: {e}")),
             },
-            (None, None) => return None,
+            (None, None) => {
+                let file = self
+                    .folder_labels_file()
+                    .filter(|file| file.parent().is_some_and(Path::is_dir))?;
+                let shown = file.display();
+                match std::fs::read(&file) {
+                    Ok(bytes) => LabelMap::from_model_config(&bytes)
+                        .map_err(|e| format!("the folder's `config.json` '{shown}' {e}")),
+                    Err(e) => Err(format!(
+                        "the folder's `config.json` '{shown}' cannot be read: {e}"
+                    )),
+                }
+            }
         };
         match parsed {
             Ok(labels) => Some(labels),
@@ -200,9 +319,6 @@ impl ModelConfig {
         }
         match self.architecture {
             Architecture::Vit | Architecture::Siglip => {
-                if self.repo.is_empty() {
-                    errs.push(format!("model '{label}': `repo` is required"));
-                }
                 if let Some(t) = self.score_threshold
                     && !is_score_threshold(f64::from(t))
                 {
@@ -286,9 +402,6 @@ impl ModelConfig {
             | Architecture::XlmRoberta
             | Architecture::Modernbert
             | Architecture::DebertaV2 => {
-                if self.repo.is_empty() {
-                    errs.push(format!("model '{label}': `repo` is required"));
-                }
                 if self.max_tokens.is_some_and(|t| t < 16) {
                     errs.push(format!("model '{label}': max_tokens must be at least 16"));
                 }
@@ -302,9 +415,6 @@ impl ModelConfig {
                 );
             }
             Architecture::PaddleocrVl => {
-                if self.repo.is_empty() {
-                    errs.push(format!("model '{label}': `repo` is required"));
-                }
                 if self.max_tokens == Some(0) {
                     errs.push(format!("model '{label}': max_tokens must be at least 1"));
                 }
@@ -324,11 +434,16 @@ impl ModelConfig {
                 for (field, set) in siglip_fields {
                     not_for(field, set, "does not apply");
                 }
-                not_for(
-                    "trigger",
-                    self.trigger.is_some(),
-                    "needs labels; this model reads text (classify it with a pipeline step's `input`)",
-                );
+                for (field, set) in [
+                    ("trigger", self.trigger.is_some()),
+                    ("scan", self.scan.is_some()),
+                ] {
+                    not_for(
+                        field,
+                        set,
+                        "needs labels; this model reads text (classify it with a pipeline step's `input`)",
+                    );
+                }
             }
         }
         errs.extend(misplaced);

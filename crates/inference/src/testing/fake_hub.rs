@@ -11,7 +11,7 @@ use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};
 use sha2::{Digest, Sha256};
 
-use crate::model::Hub;
+use crate::model::{Hub, ModelSource};
 
 /// The repo of the fake Hub and of the models [`classifier`] builds.
 pub const REPO: &str = "test/model";
@@ -163,7 +163,7 @@ pub const DROP_CONNECTION: u16 = 0;
 /// so tests can see how loads and downloads react to a missing file, a failed
 /// fetch or no answer, and which files were fetched.
 pub struct FakeHub {
-    hub: Hub,
+    source: ModelSource,
     server: Arc<Mutex<Server>>,
     endpoint: String,
     cache: tempfile::TempDir,
@@ -205,7 +205,7 @@ impl FakeHub {
             .build()
             .unwrap();
         Self {
-            hub: Hub::new(&api, &hf_cache, repo.clone()),
+            source: ModelSource::Hub(Box::new(Hub::new(&api, &hf_cache, repo.clone()))),
             server,
             endpoint,
             cache,
@@ -214,7 +214,16 @@ impl FakeHub {
     }
 
     pub fn hub(&self) -> &Hub {
-        &self.hub
+        let ModelSource::Hub(hub) = &self.source else {
+            unreachable!("a FakeHub's source is its Hub");
+        };
+        hub
+    }
+
+    /// The fake repo as the source a loader takes.
+    #[cfg(test)]
+    pub(crate) fn source(&self) -> &ModelSource {
+        &self.source
     }
 
     /// The fake server's address, to pass where a Hub endpoint is taken.

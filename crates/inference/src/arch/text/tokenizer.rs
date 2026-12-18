@@ -4,20 +4,20 @@ use tokenizers::Tokenizer;
 
 use super::TextModel;
 use crate::error::InferenceError;
-use crate::model::Hub;
+use crate::model::ModelSource;
 
 impl TextModel {
     /// The repo's `tokenizer.json`, or a WordPiece tokenizer built from
     /// `vocab.txt` (lower-casing as `tokenizer_config.json` says, and by default
     /// when the repo has no such file) for repos that ship only that. Only a file
     /// the repo lacks falls back; a failed fetch or an unreadable file is an error.
-    pub(super) fn load_tokenizer(hub: &Hub) -> Result<Tokenizer, InferenceError> {
-        if let Some(path) = hub.optional_file("tokenizer.json")? {
+    pub(super) fn load_tokenizer(source: &ModelSource) -> Result<Tokenizer, InferenceError> {
+        if let Some(path) = source.optional_file("tokenizer.json")? {
             return Tokenizer::from_file(&path)
                 .map_err(|e| InferenceError::Config(format!("tokenizer.json: {e}")));
         }
-        let vocab = hub.required_file("vocab.txt", "nor a tokenizer.json")?;
-        let lowercase = match hub.optional_file("tokenizer_config.json")? {
+        let vocab = source.required_file("vocab.txt", "nor a tokenizer.json")?;
+        let lowercase = match source.optional_file("tokenizer_config.json")? {
             Some(path) => {
                 let bytes = std::fs::read(&path).map_err(|e| {
                     InferenceError::Config(format!("tokenizer_config.json could not be read: {e}"))

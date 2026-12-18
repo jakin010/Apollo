@@ -644,3 +644,414 @@ fn a_model_without_id2label_or_labels_file_has_no_configured_labels() {
     let configured = crate::LoadedModel::configured_labels(&cfg, &ModelFiles::read(&cfg)).unwrap();
     assert!(configured.is_none());
 }
+
+/// Models loaded from a `path` folder.
+mod folder {
+    use std::path::Path;
+
+    use candle_core::Device;
+
+    use apollo_config::ModelConfig;
+    use apollo_domain::DecodedImage;
+
+    use crate::arch::vit::VitClassifier;
+    use crate::model::ModelSource;
+    use crate::testing::{
+        FakeHub, TEXT_VOCAB, classifier, folder_classifier, model_folder, text_config,
+        text_weights, tiny_siglip_repo, tiny_vit_config, tiny_vit_weights,
+    };
+    use crate::{InferenceError, LoadedModel, ModelFiles};
+
+    const TWO_LABELS: &str = "id2label = { 0 = \"safe\", 1 = \"nsfw\" }";
+
+    fn load(cfg: &ModelConfig, cache: Option<&Path>) -> Result<LoadedModel, InferenceError> {
+        LoadedModel::load(cfg, &ModelFiles::read(cfg), &Device::Cpu, cache)
+    }
+
+    fn load_error(cfg: &ModelConfig) -> String {
+        load(cfg, None).err().unwrap().to_string()
+    }
+
+    fn vit_files() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("config.json", tiny_vit_config("")),
+            ("model.safetensors", tiny_vit_weights(2)),
+        ]
+    }
+
+    fn folder_of(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        model_folder(&files)
+    }
+
+    /// The scores of `model`, a vit, for one 4×4 image.
+    fn scores(model: &LoadedModel) -> Vec<(u32, f32)> {
+        let LoadedModel::Image(vit) = model else {
+            panic!("vit is an image classifier");
+        };
+        let image = DecodedImage {
+            width: 4,
+            height: 4,
+            data: (0..48u8).map(|i| i.wrapping_mul(37)).collect(),
+        };
+        let result = vit.classify(&[&image]).unwrap().remove(0);
+        let mut scores: Vec<(u32, f32)> = result
+            .predictions
+            .iter()
+            .map(|p| (p.label, p.score))
+            .collect();
+        scores.sort_by_key(|&(label, _)| label);
+        scores
+    }
+
+    /// The scores of the tiny vit loaded through a fake Hub.
+    fn hub_scores() -> Vec<(u32, f32)> {
+        let files = vit_files();
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        let fake = FakeHub::new(&files, &[]);
+        let cfg = classifier("vit", TWO_LABELS);
+        let configured = LoadedModel::configured_labels(&cfg, &ModelFiles::read(&cfg)).unwrap();
+        let vit =
+            VitClassifier::load(fake.source(), &cfg, configured.as_ref(), &Device::Cpu).unwrap();
+        scores(&LoadedModel::Image(Box::new(vit)))
+    }
+
+    #[test]
+    fn a_folder_model_loads_without_touching_the_hub_and_scores_as_from_the_hub() {
+        let folder = folder_of(&vit_files());
+        let cfg = folder_classifier("vit", folder.path(), TWO_LABELS);
+        let cache = tempfile::tempdir().unwrap();
+        let model = load(&cfg, Some(cache.path())).unwrap();
+        // No Hub was opened: the cache stays empty.
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+        assert_eq!(scores(&model), hub_scores());
+    }
+
+    #[test]
+    fn a_folder_source_reads_every_file_from_the_folder() {
+        let folder = folder_of(&vit_files());
+        let source = ModelSource::Folder(folder.path().to_path_buf());
+        let in_folder = |path: std::path::PathBuf| assert_eq!(path.parent(), Some(folder.path()));
+        in_folder(source.file("config.json").unwrap());
+        in_folder(source.weights().unwrap());
+        in_folder(source.required_file("config.json", "why").unwrap());
+        in_folder(source.optional_file("config.json").unwrap().unwrap());
+        assert!(source.optional_file("tokenizer.json").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_missing_required_file_names_the_folder_and_the_file() {
+        let folder = folder_of(&vit_files()[1..]);
+        let err = load_error(&folder_classifier("vit", folder.path(), TWO_LABELS));
+        let shown = folder.path().display().to_string();
+        assert!(
+            err.contains(&format!("the folder '{shown}' has no 'config.json'")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_required_file_with_a_reason_gives_the_reason() {
+        let repo: Vec<_> = tiny_siglip_repo()
+            .into_iter()
+            .filter(|(name, _)| *name != "tokenizer.json")
+            .collect();
+        let folder = folder_of(&repo);
+        let err = load_error(&folder_classifier(
+            "siglip",
+            folder.path(),
+            "labels = [\"a\", \"b\"]",
+        ));
+        let shown = folder.path().display().to_string();
+        assert!(
+            err.contains(&format!(
+                "the folder '{shown}' has no 'tokenizer.json' (siglip needs the fast tokenizer)"
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn missing_optional_files_are_absent() {
+        // A vit without `preprocessor_config.json` takes the centered default.
+        let folder = folder_of(&vit_files());
+        load(&folder_classifier("vit", folder.path(), TWO_LABELS), None).unwrap();
+        // A text model without `tokenizer.json` or `tokenizer_config.json`
+        // builds its tokenizer from `vocab.txt`.
+        let folder = folder_of(&[
+            ("config.json", text_config("")),
+            ("model.safetensors", text_weights("bert", 2)),
+            ("vocab.txt", TEXT_VOCAB.to_vec()),
+        ]);
+        let LoadedModel::Text(bert) =
+            load(&folder_classifier("bert", folder.path(), TWO_LABELS), None).unwrap()
+        else {
+            panic!("bert is a text classifier");
+        };
+        assert_eq!(bert.classify(&["hello"]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_optional_file_that_is_not_a_file_fails_the_load_naming_the_folder_and_file() {
+        let folder = folder_of(&vit_files());
+        std::fs::create_dir(folder.path().join("preprocessor_config.json")).unwrap();
+        let err = load_error(&folder_classifier("vit", folder.path(), TWO_LABELS));
+        let shown = folder.path().display().to_string();
+        assert!(
+            err.contains(&format!(
+                "'preprocessor_config.json' in the folder '{shown}' cannot be read: it is not a file"
+            )),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_optional_file_that_cannot_be_opened_fails_the_load_naming_the_folder_and_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = folder_of(&vit_files());
+        let path = folder.path().join("preprocessor_config.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            // Root opens any file; there is nothing to test.
+            return;
+        }
+        let err = load_error(&folder_classifier("vit", folder.path(), TWO_LABELS));
+        let shown = folder.path().display().to_string();
+        assert!(
+            err.contains(&format!(
+                "'preprocessor_config.json' in the folder '{shown}' cannot be read: "
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_folder_with_only_sharded_or_bin_weights_gives_the_hub_message() {
+        let config = tiny_vit_config("");
+        for weights in [
+            &[("pytorch_model.bin", b"\0".to_vec())][..],
+            &[
+                ("model-00001-of-00002.safetensors", tiny_vit_weights(2)),
+                ("model-00002-of-00002.safetensors", tiny_vit_weights(2)),
+                ("model.safetensors.index.json", b"{}".to_vec()),
+            ][..],
+        ] {
+            let mut files = vec![("config.json", config.clone())];
+            files.extend_from_slice(weights);
+            let folder = folder_of(&files);
+            let err = load_error(&folder_classifier("vit", folder.path(), TWO_LABELS));
+            let shown = folder.path().display().to_string();
+            assert!(
+                err.contains(&format!(
+                    "the folder '{shown}' has no 'model.safetensors' \
+                     (sharded or .bin weights are not supported in this build)"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_are_symlinks_are_followed() {
+        let targets = folder_of(&vit_files());
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["config.json", "model.safetensors"] {
+            std::os::unix::fs::symlink(targets.path().join(name), folder.path().join(name))
+                .unwrap();
+        }
+        let model = load(&folder_classifier("vit", folder.path(), TWO_LABELS), None).unwrap();
+        assert_eq!(scores(&model), hub_scores());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_optional_file_that_is_a_dangling_symlink_fails_the_load() {
+        let folder = folder_of(&vit_files());
+        std::os::unix::fs::symlink(
+            folder.path().join("missing"),
+            folder.path().join("preprocessor_config.json"),
+        )
+        .unwrap();
+        let err = load_error(&folder_classifier("vit", folder.path(), TWO_LABELS));
+        let shown = folder.path().display().to_string();
+        assert!(
+            err.contains(&format!(
+                "'preprocessor_config.json' in the folder '{shown}' cannot be read: \
+                 it is a symlink whose target is missing"
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_head_that_differs_from_the_folder_config_labels_names_the_folder() {
+        let folder = folder_of(&[
+            (
+                "config.json",
+                tiny_vit_config(r#", "id2label": {"0": "a", "1": "b", "2": "c"}"#),
+            ),
+            ("model.safetensors", tiny_vit_weights(2)),
+        ]);
+        let err = load_error(&folder_classifier("vit", folder.path(), ""));
+        let shown = folder.path().display().to_string();
+        assert!(
+            err.contains("the folder's config.json `id2label` has 3 labels"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("the classifier head of '{shown}'")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_head_that_differs_from_inline_labels_names_the_folder() {
+        let folder = folder_of(&vit_files());
+        let cfg = folder_classifier(
+            "vit",
+            folder.path(),
+            "id2label = { 0 = \"a\", 1 = \"b\", 2 = \"c\" }",
+        );
+        let err = load_error(&cfg);
+        let shown = folder.path().display().to_string();
+        assert!(err.contains("`id2label` has 3 labels"), "{err}");
+        assert!(
+            err.contains(&format!("the classifier head of '{shown}'")),
+            "{err}"
+        );
+    }
+
+    /// A vit folder whose `config.json` names `id2label`.
+    fn labelled_vit_folder(id2label: &str) -> tempfile::TempDir {
+        folder_of(&[
+            (
+                "config.json",
+                tiny_vit_config(&format!(r#", "id2label": {id2label}"#)),
+            ),
+            ("model.safetensors", tiny_vit_weights(2)),
+        ])
+    }
+
+    fn label_names(labels: &[apollo_domain::Label]) -> Vec<&str> {
+        labels.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_folder_config_json_labels_are_read_with_the_files_and_given_without_loading() {
+        use crate::ModelConfigExt;
+
+        let folder = labelled_vit_folder(r#"{"1": "nsfw", "0": "normal"}"#);
+        let cfg = folder_classifier("vit", folder.path(), "");
+        let files = ModelFiles::read(&cfg);
+        assert_eq!(files.labels.as_ref().unwrap().names(), ["normal", "nsfw"]);
+        let configured = LoadedModel::configured_labels(&cfg, &files).unwrap();
+        assert_eq!(configured.as_ref(), files.labels.as_ref());
+        let listed = cfg.labels(&files, None).unwrap();
+        assert_eq!(label_names(&listed), ["normal", "nsfw"]);
+        let model = load(&cfg, None).unwrap();
+        assert_eq!(model.labels(), listed.as_slice());
+    }
+
+    #[test]
+    fn a_folder_config_json_without_id2label_fails_the_load_naming_the_file() {
+        let folder = folder_of(&vit_files());
+        let cfg = folder_classifier("vit", folder.path(), "");
+        let files = ModelFiles::read(&cfg);
+        assert!(files.labels.is_none());
+        let err = LoadedModel::configured_labels(&cfg, &files)
+            .unwrap_err()
+            .to_string();
+        let file = folder.path().join("config.json").display().to_string();
+        assert!(
+            err.contains(&format!(
+                "the folder's `config.json` '{file}' could not be read: has no `id2label`"
+            )),
+            "{err}"
+        );
+        assert_eq!(load_error(&cfg), err);
+    }
+
+    #[test]
+    fn with_id2label_or_a_labels_file_set_the_folder_config_json_is_not_read_for_labels() {
+        use crate::ModelConfigExt;
+
+        let folder = labelled_vit_folder(r#"{"0": "x", "1": "y"}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let labels_file = dir.path().join("labels.json");
+        std::fs::write(&labels_file, r#"{"0": "ok", "1": "flagged"}"#).unwrap();
+        for (keys, names) in [
+            (TWO_LABELS.to_string(), ["safe", "nsfw"]),
+            (
+                format!("labels_file = {:?}", labels_file.display().to_string()),
+                ["ok", "flagged"],
+            ),
+        ] {
+            let cfg = folder_classifier("vit", folder.path(), &keys);
+            let files = ModelFiles::read(&cfg);
+            let listed = cfg.labels(&files, None).unwrap();
+            assert_eq!(label_names(&listed), names, "{keys}");
+            let model = load(&cfg, None).unwrap();
+            assert_eq!(label_names(model.labels()), names, "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_head_that_differs_from_the_folder_labels_fails_with_both_counts() {
+        let folder = labelled_vit_folder(r#"{"0": "a", "1": "b", "2": "c"}"#);
+        let cfg = folder_classifier("vit", folder.path(), "");
+        // The labels themselves are valid; only the head disagrees.
+        assert_eq!(ModelFiles::read(&cfg).labels.unwrap().len(), 3);
+        let err = load_error(&cfg);
+        assert!(
+            err.contains("the folder's config.json `id2label` has 3 labels")
+                && err.contains("has 2 outputs"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_files_record_each_folder_file_by_name_size_and_modified_time() {
+        let folder = folder_of(&vit_files());
+        std::fs::create_dir(folder.path().join("nested")).unwrap();
+        let cfg = folder_classifier("vit", folder.path(), TWO_LABELS);
+        let files = ModelFiles::read(&cfg);
+        let names: Vec<&str> = files.stamps.keys().map(String::as_str).collect();
+        assert_eq!(names, ["config.json", "model.safetensors"]);
+        for (name, stamp) in &files.stamps {
+            let meta = std::fs::metadata(folder.path().join(name)).unwrap();
+            assert_eq!(stamp.size, meta.len(), "{name}");
+            assert_eq!(stamp.modified, meta.modified().ok(), "{name}");
+        }
+        // A Hub model has no folder to stamp.
+        let hub = classifier("vit", TWO_LABELS);
+        assert!(ModelFiles::read(&hub).stamps.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_file_is_stamped_as_its_target() {
+        let targets = folder_of(&vit_files());
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["config.json", "model.safetensors"] {
+            std::os::unix::fs::symlink(targets.path().join(name), folder.path().join(name))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(
+            targets.path().join("missing"),
+            folder.path().join("dangling"),
+        )
+        .unwrap();
+        let cfg = folder_classifier("vit", folder.path(), TWO_LABELS);
+        let stamps = ModelFiles::read(&cfg).stamps;
+        let names: Vec<&str> = stamps.keys().map(String::as_str).collect();
+        assert_eq!(names, ["config.json", "model.safetensors"]);
+        let target = std::fs::metadata(targets.path().join("model.safetensors")).unwrap();
+        let stamp = stamps["model.safetensors"];
+        assert_eq!(stamp.size, target.len());
+        assert_eq!(stamp.modified, target.modified().ok());
+    }
+}

@@ -14,7 +14,7 @@ use super::line::Line;
 use super::sizing::{FACTOR, MAX_ASPECT, PATCH};
 use crate::ImageToText;
 use crate::error::InferenceError;
-use crate::model::Hub;
+use crate::model::ModelSource;
 
 /// The default `max_tokens`: a page of text. Reading stops at the end token
 /// long before this for most images.
@@ -56,13 +56,13 @@ struct Read {
 impl PaddleOcrVl {
     /// Load PaddleOCR-VL from its Hub repo.
     pub(crate) fn load(
-        hub: &Hub, cfg: &ModelConfig, device: &Device,
+        source: &ModelSource, cfg: &ModelConfig, device: &Device,
     ) -> Result<Self, InferenceError> {
-        let config: Config = serde_json::from_slice(&std::fs::read(hub.file("config.json")?)?)
+        let config: Config = serde_json::from_slice(&std::fs::read(source.file("config.json")?)?)
             .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
-        let tokenizer = Tokenizer::from_file(hub.file("tokenizer.json")?)
+        let tokenizer = Tokenizer::from_file(source.file("tokenizer.json")?)
             .map_err(|e| InferenceError::Config(format!("tokenizer.json: {e}")))?;
-        let weights = hub.file("model.safetensors")?;
+        let weights = source.file("model.safetensors")?;
         // The weights are bf16; they are read as f32, which every device runs
         // and which reads the same as the reference implementation.
         let dtype = DType::F32;

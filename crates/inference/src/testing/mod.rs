@@ -2,6 +2,7 @@
 //! `test-util` feature (enabled only by other crates' dev-dependencies).
 //!
 //! - `fake_hub` — a local Hub and cache, and model configs on its repo
+//! - `folder`   — model folders in temp dirs, and model configs on them
 //! - `weights`  — safetensors bytes, and weights that are the same everywhere
 //! - `vit`      — a tiny vit
 //! - `text`     — tiny text models of every text architecture
@@ -10,6 +11,7 @@
 //! - `tokenizer` — a word-level `tokenizer.json` for the tiny repos
 
 mod fake_hub;
+mod folder;
 mod paddleocr_vl;
 mod siglip;
 mod text;
@@ -20,6 +22,7 @@ mod weights;
 pub use fake_hub::{
     COMMIT, DROP_CONNECTION, FakeHub, REPO, add_to_cache, cache_with, classifier, model,
 };
+pub use folder::{folder_classifier, model_folder};
 pub use paddleocr_vl::{
     TINY_PADDLEOCR_VL_WORDS, tiny_paddleocr_vl_config, tiny_paddleocr_vl_repo,
     tiny_paddleocr_vl_tokenizer, tiny_paddleocr_vl_weights,

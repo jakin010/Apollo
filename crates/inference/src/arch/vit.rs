@@ -12,7 +12,7 @@ use crate::ImageClassifier;
 use crate::arch::Normalization;
 use crate::error::InferenceError;
 use crate::ext::MmapedSafetensorsExt;
-use crate::model::{Hub, labels_from_config};
+use crate::model::{ModelSource, labels_from_config};
 
 /// A loaded ViT image classifier: weights, labels, and the input normalization.
 pub(crate) struct VitClassifier {
@@ -31,9 +31,9 @@ impl VitClassifier {
     /// labels are the `configured` ones when given, else the `config.json`'s
     /// `id2label`; either way their count must match the classifier head.
     pub(crate) fn load(
-        hub: &Hub, cfg: &ModelConfig, configured: Option<&LabelMap>, device: &Device,
+        source: &ModelSource, cfg: &ModelConfig, configured: Option<&LabelMap>, device: &Device,
     ) -> Result<Self, InferenceError> {
-        let config_bytes = std::fs::read(hub.file("config.json")?)?;
+        let config_bytes = std::fs::read(source.file("config.json")?)?;
         let config: vit::Config = serde_json::from_slice(&config_bytes)
             .map_err(|e| InferenceError::Config(format!("vit config: {e}")))?;
         let names = match configured {
@@ -41,7 +41,7 @@ impl VitClassifier {
             None => labels_from_config(&config_bytes)?,
         };
 
-        let weights = hub.weights()?;
+        let weights = source.weights()?;
         // SAFETY: mmap of a trusted, locally-cached safetensors file.
         let tensors = unsafe { MmapedSafetensors::multi(&[weights])? };
         tensors.check_head(Self::HEAD, names.len(), cfg)?;
@@ -49,7 +49,7 @@ impl VitClassifier {
         let model = vit::Model::new(&config, names.len(), vb)?;
         let labels = Label::indexed(&names);
 
-        let norm = Normalization::from_hub(hub, config.image_size)?;
+        let norm = Normalization::from_hub(source, config.image_size)?;
         Ok(Self {
             model,
             labels,
@@ -125,7 +125,7 @@ mod tests {
             &[],
         );
         let configured = LoadedModel::configured_labels(cfg, &ModelFiles::read(cfg)).unwrap();
-        VitClassifier::load(fake.hub(), cfg, configured.as_ref(), &Device::Cpu)
+        VitClassifier::load(fake.source(), cfg, configured.as_ref(), &Device::Cpu)
     }
 
     fn names(labels: &[Label]) -> Vec<&str> {

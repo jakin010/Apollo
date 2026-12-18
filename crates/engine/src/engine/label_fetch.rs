@@ -89,11 +89,11 @@ impl Engine {
             {
                 continue;
             }
-            let key = (model.repo.clone(), model.revision.clone());
+            let key = (model.repo.clone(), model.revision().to_string());
             let changed = old.is_none_or(|old| {
                 LabelSource::of(old) != LabelSource::Repo
                     || old.repo != model.repo
-                    || old.revision != model.revision
+                    || old.revision() != model.revision()
             });
             if changed || fetches.contains_key(&key) {
                 needed.insert(key);
@@ -158,7 +158,7 @@ impl Engine {
         if LabelSource::of(model) != LabelSource::Repo {
             return;
         }
-        let key = (model.repo.clone(), model.revision.clone());
+        let key = (model.repo.clone(), model.revision().to_string());
         let (repo, revision) = &key;
         if self
             .current()
