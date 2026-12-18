@@ -1,0 +1,151 @@
+{
+  "numerics": "cpu-aarch64",
+  "family": "siglip",
+  "cases": [
+    {
+      "name": "high_image",
+      "models": [
+        {
+          "model": "siglip",
+          "triggered_labels": [],
+          "scores": [
+            {
+              "at": "label 0 (nsfw)",
+              "value": "0.9851855",
+              "bits": "3f7c351e"
+            },
+            {
+              "at": "label 2 (cat)",
+              "value": "0.9836124",
+              "bits": "3f7bce06"
+            },
+            {
+              "at": "label 1 (safe)",
+              "value": "0.9823315",
+              "bits": "3f7b7a14"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "low_image",
+      "models": [
+        {
+          "model": "siglip",
+          "triggered_labels": [],
+          "scores": [
+            {
+              "at": "label 2 (cat)",
+              "value": "0.0019332985",
+              "bits": "3afd66bc"
+            },
+            {
+              "at": "label 0 (nsfw)",
+              "value": "0.0019264229",
+              "bits": "3afc8007"
+            },
+            {
+              "at": "label 1 (safe)",
+              "value": "0.0017209337",
+              "bits": "3ae190f4"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mean_video",
+      "models": [
+        {
+          "model": "siglip",
+          "triggered_labels": [
+            0
+          ],
+          "scores": [
+            {
+              "at": "aggregated label 0 (nsfw)",
+              "value": "0.2477412",
+              "bits": "3e7dafde"
+            },
+            {
+              "at": "aggregated label 2 (cat)",
+              "value": "0.24735306",
+              "bits": "3e7d4a1f"
+            },
+            {
+              "at": "aggregated label 1 (safe)",
+              "value": "0.24687356",
+              "bits": "3e7ccc6c"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 2 (cat)",
+              "value": "0.0019332985",
+              "bits": "3afd66bc"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 0 (nsfw)",
+              "value": "0.0019264229",
+              "bits": "3afc8007"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 1 (safe)",
+              "value": "0.0017209337",
+              "bits": "3ae190f4"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 0 (nsfw)",
+              "value": "0.9851855",
+              "bits": "3f7c351e"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 2 (cat)",
+              "value": "0.9836124",
+              "bits": "3f7bce06"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 1 (safe)",
+              "value": "0.9823315",
+              "bits": "3f7b7a14"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 2 (cat)",
+              "value": "0.0019332985",
+              "bits": "3afd66bc"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 0 (nsfw)",
+              "value": "0.0019264229",
+              "bits": "3afc8007"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 1 (safe)",
+              "value": "0.0017209337",
+              "bits": "3ae190f4"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 2 (cat)",
+              "value": "0.0019332985",
+              "bits": "3afd66bc"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 0 (nsfw)",
+              "value": "0.0019264229",
+              "bits": "3afc8007"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 1 (safe)",
+              "value": "0.0017209337",
+              "bits": "3ae190f4"
+            },
+            {
+              "at": "segment 0 label 0 (nsfw) from 1.4625s to 1.4625s, 1 samples, peak at 1.4625s",
+              "value": "0.9851855",
+              "bits": "3f7c351e"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
