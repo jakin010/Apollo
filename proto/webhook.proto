@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package apollo.v1;
 
-import "common.proto";
+import "legacy/common.proto";
 import "google/protobuf/timestamp.proto";
 
 // =============================================================================
@@ -25,7 +25,7 @@ service Webhook {
 
 message TaskEvent {
   TaskEventType type = 1;
-  Task task = 2;
+  apollo.legacy.v1.Task task = 2;
   // Delivery attempt for this event, starting at 1.
   uint32 attempt = 3;
   google.protobuf.Timestamp sent_at = 4;

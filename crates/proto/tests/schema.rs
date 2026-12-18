@@ -1,4 +1,5 @@
-//! Schema-stability tests for the `apollo.v1` protobuf messages.
+//! Schema-stability tests for the `apollo.v1` and `apollo.legacy.v1` protobuf
+//! messages.
 //!
 //! Field numbers and wire types are the *contract*: a serialized `Task` in the
 //! database, or a client built against an older schema, decodes purely by field
@@ -18,6 +19,7 @@
 //!      serialize with those field numbers and wire types; plus a full
 //!      encode/decode round trip over a populated `Task`.
 
+use apollo_proto::legacy::*;
 use apollo_proto::*;
 use prost::Message;
 use prost_types::{
@@ -31,9 +33,10 @@ use std::collections::BTreeMap;
 // ---------------------------------------------------------------------------
 
 /// Decode every service descriptor set and index every top-level message by
-/// its simple name. `INFERENCE_DESCRIPTOR_SET` alone already folds in
-/// `common.proto` (via `--include_imports`), but merging them all is robust if
-/// the split changes.
+/// its full name (`apollo.v1.Error`, `apollo.legacy.v1.Task`).
+/// `INFERENCE_DESCRIPTOR_SET` alone already folds in both `common.proto` files
+/// (via `--include_imports`), but merging them all is robust if the split
+/// changes.
 fn all_messages() -> BTreeMap<String, DescriptorProto> {
     let mut out = BTreeMap::new();
     for bytes in [
@@ -42,8 +45,9 @@ fn all_messages() -> BTreeMap<String, DescriptorProto> {
         WEBHOOK_DESCRIPTOR_SET,
     ] {
         for file in files(bytes) {
+            let package = file.package().to_string();
             for msg in file.message_type {
-                let name = msg.name().to_string();
+                let name = format!("{package}.{}", msg.name());
                 out.entry(name).or_insert(msg);
             }
         }
@@ -62,12 +66,16 @@ fn files(bytes: &[u8]) -> Vec<prost_types::FileDescriptorProto> {
 /// stream.
 type Method = (String, String, bool, bool);
 
-/// The services a descriptor set describes, each with its methods by name.
+/// The services a descriptor set describes by full name, each with its
+/// methods by name.
 fn services(bytes: &[u8]) -> BTreeMap<String, BTreeMap<String, Method>> {
     files(bytes)
         .into_iter()
-        .flat_map(|f| f.service)
-        .map(|s| {
+        .flat_map(|f| {
+            let package = f.package().to_string();
+            f.service.into_iter().map(move |s| (package.clone(), s))
+        })
+        .map(|(package, s)| {
             let methods = s
                 .method
                 .iter()
@@ -83,7 +91,7 @@ fn services(bytes: &[u8]) -> BTreeMap<String, BTreeMap<String, Method>> {
                     )
                 })
                 .collect();
-            (s.name().to_string(), methods)
+            (format!("{package}.{}", s.name()), methods)
         })
         .collect()
 }
@@ -145,55 +153,60 @@ use Label::{Optional, Repeated};
 fn classify_requests() {
     let msgs = all_messages();
 
-    let m = fields_by_name(&msgs["Media"]);
+    let m = fields_by_name(&msgs["apollo.legacy.v1.Media"]);
     enumeration(&m["kind"], 1, ".apollo.v1.MediaKind", Optional);
     scalar(&m["url"], 2, Type::String, Optional);
     scalar(&m["data"], 3, Type::Bytes, Optional);
     scalar(&m["fallback_url"], 4, Type::String, Optional);
     assert_eq!(m.len(), 4);
 
-    let ml = fields_by_name(&msgs["ModelList"]);
+    let ml = fields_by_name(&msgs["apollo.v1.ModelList"]);
     scalar(&ml["names"], 1, Type::String, Repeated);
     assert_eq!(ml.len(), 1);
 
-    let cr = fields_by_name(&msgs["ClassifyRequest"]);
-    message(&cr["media"], 1, ".apollo.v1.Media", Optional);
+    let cr = fields_by_name(&msgs["apollo.legacy.v1.ClassifyRequest"]);
+    message(&cr["media"], 1, ".apollo.legacy.v1.Media", Optional);
     scalar(&cr["text"], 8, Type::String, Optional);
     message(&cr["models"], 2, ".apollo.v1.ModelList", Optional);
     scalar(&cr["pipeline"], 3, Type::String, Optional);
     message(
         &cr["metadata"],
         4,
-        ".apollo.v1.ClassifyRequest.MetadataEntry",
+        ".apollo.legacy.v1.ClassifyRequest.MetadataEntry",
         Repeated,
     );
     scalar(&cr["request_id"], 5, Type::String, Optional);
     scalar(&cr["wait_seconds"], 6, Type::Uint32, Optional);
-    enumeration(&cr["view"], 7, ".apollo.v1.ResultView", Optional);
+    enumeration(&cr["view"], 7, ".apollo.legacy.v1.ResultView", Optional);
     scalar(&cr["expected_blake3"], 9, Type::String, Optional);
     scalar(&cr["expected_size"], 10, Type::Uint64, Optional);
     assert_eq!(cr.len(), 10);
 
     // The stream's init mirrors ClassifyRequest, with `kind` for `media`.
-    let si = fields_by_name(&msgs["ClassifyStreamInit"]);
+    let si = fields_by_name(&msgs["apollo.legacy.v1.ClassifyStreamInit"]);
     enumeration(&si["kind"], 1, ".apollo.v1.MediaKind", Optional);
     message(&si["models"], 2, ".apollo.v1.ModelList", Optional);
     scalar(&si["pipeline"], 3, Type::String, Optional);
     message(
         &si["metadata"],
         4,
-        ".apollo.v1.ClassifyStreamInit.MetadataEntry",
+        ".apollo.legacy.v1.ClassifyStreamInit.MetadataEntry",
         Repeated,
     );
     scalar(&si["request_id"], 5, Type::String, Optional);
     scalar(&si["wait_seconds"], 6, Type::Uint32, Optional);
-    enumeration(&si["view"], 7, ".apollo.v1.ResultView", Optional);
+    enumeration(&si["view"], 7, ".apollo.legacy.v1.ResultView", Optional);
     scalar(&si["expected_blake3"], 8, Type::String, Optional);
     scalar(&si["expected_size"], 9, Type::Uint64, Optional);
     assert_eq!(si.len(), 9);
 
-    let cc = fields_by_name(&msgs["ClassifyChunk"]);
-    message(&cc["init"], 1, ".apollo.v1.ClassifyStreamInit", Optional);
+    let cc = fields_by_name(&msgs["apollo.legacy.v1.ClassifyChunk"]);
+    message(
+        &cc["init"],
+        1,
+        ".apollo.legacy.v1.ClassifyStreamInit",
+        Optional,
+    );
     scalar(&cc["data"], 2, Type::Bytes, Optional);
     assert_eq!(cc.len(), 2);
 }
@@ -202,19 +215,25 @@ fn classify_requests() {
 fn task_requests() {
     let msgs = all_messages();
 
-    for name in ["GetTaskRequest", "WatchTaskRequest"] {
+    for name in [
+        "apollo.legacy.v1.GetTaskRequest",
+        "apollo.legacy.v1.WatchTaskRequest",
+    ] {
         let f = fields_by_name(&msgs[name]);
         scalar(&f["task_id"], 1, Type::String, Optional);
-        enumeration(&f["view"], 2, ".apollo.v1.ResultView", Optional);
+        enumeration(&f["view"], 2, ".apollo.legacy.v1.ResultView", Optional);
         assert_eq!(f.len(), 2, "{name}");
     }
-    for name in ["CancelTaskRequest", "DeleteTaskRequest"] {
+    for name in [
+        "apollo.legacy.v1.CancelTaskRequest",
+        "apollo.legacy.v1.DeleteTaskRequest",
+    ] {
         let c = fields_by_name(&msgs[name]);
         scalar(&c["task_id"], 1, Type::String, Optional);
         assert_eq!(c.len(), 1, "{name}");
     }
 
-    let lt = fields_by_name(&msgs["ListTasksRequest"]);
+    let lt = fields_by_name(&msgs["apollo.legacy.v1.ListTasksRequest"]);
     enumeration(&lt["states"], 1, ".apollo.v1.TaskState", Repeated);
     message(
         &lt["created_after"],
@@ -232,63 +251,81 @@ fn task_requests() {
     scalar(&lt["page_token"], 5, Type::String, Optional);
     assert_eq!(lt.len(), 5);
 
-    let ltr = fields_by_name(&msgs["ListTasksResponse"]);
-    message(&ltr["tasks"], 1, ".apollo.v1.Task", Repeated);
+    let ltr = fields_by_name(&msgs["apollo.legacy.v1.ListTasksResponse"]);
+    message(&ltr["tasks"], 1, ".apollo.legacy.v1.Task", Repeated);
     scalar(&ltr["next_page_token"], 2, Type::String, Optional);
     assert_eq!(ltr.len(), 2);
 
-    assert!(msgs["ListModelsRequest"].field.is_empty());
-    assert!(msgs["Ack"].field.is_empty(), "Ack carries no fields");
+    assert!(msgs["apollo.legacy.v1.ListModelsRequest"].field.is_empty());
+    assert!(
+        msgs["apollo.v1.Ack"].field.is_empty(),
+        "Ack carries no fields"
+    );
 }
 
 #[test]
 fn model_discovery() {
     let msgs = all_messages();
 
-    let r = fields_by_name(&msgs["ListModelsResponse"]);
-    message(&r["models"], 1, ".apollo.v1.ModelInfo", Repeated);
-    message(&r["pipelines"], 2, ".apollo.v1.PipelineInfo", Repeated);
+    let r = fields_by_name(&msgs["apollo.legacy.v1.ListModelsResponse"]);
+    message(&r["models"], 1, ".apollo.legacy.v1.ModelInfo", Repeated);
+    message(
+        &r["pipelines"],
+        2,
+        ".apollo.legacy.v1.PipelineInfo",
+        Repeated,
+    );
     assert_eq!(r.len(), 2);
 
-    let mi = fields_by_name(&msgs["ModelInfo"]);
+    let mi = fields_by_name(&msgs["apollo.legacy.v1.ModelInfo"]);
     scalar(&mi["name"], 1, Type::String, Optional);
     scalar(&mi["architecture"], 2, Type::String, Optional);
     scalar(&mi["repo"], 3, Type::String, Optional);
     enumeration(&mi["accepts"], 4, ".apollo.v1.MediaKind", Repeated);
     scalar(&mi["enabled"], 5, Type::Bool, Optional);
     scalar(&mi["loaded"], 6, Type::Bool, Optional);
-    message(&mi["labels"], 7, ".apollo.v1.Label", Repeated);
-    message(&mi["trigger"], 8, ".apollo.v1.Trigger", Optional);
+    message(&mi["labels"], 7, ".apollo.legacy.v1.Label", Repeated);
+    message(&mi["trigger"], 8, ".apollo.legacy.v1.Trigger", Optional);
     scalar(&mi["video_strategy"], 9, Type::String, Optional);
-    enumeration(&mi["output"], 10, ".apollo.v1.ModelOutputKind", Optional);
+    enumeration(
+        &mi["output"],
+        10,
+        ".apollo.legacy.v1.ModelOutputKind",
+        Optional,
+    );
     scalar(&mi["config_revision"], 11, Type::String, Optional);
     assert_eq!(mi.len(), 11);
 
-    let l = fields_by_name(&msgs["Label"]);
+    let l = fields_by_name(&msgs["apollo.legacy.v1.Label"]);
     scalar(&l["id"], 1, Type::Uint32, Optional);
     scalar(&l["name"], 2, Type::String, Optional);
     assert_eq!(l.len(), 2);
 
-    let t = fields_by_name(&msgs["Trigger"]);
+    let t = fields_by_name(&msgs["apollo.legacy.v1.Trigger"]);
     scalar(&t["labels"], 1, Type::Uint32, Repeated);
     scalar(&t["threshold"], 2, Type::Float, Optional);
     assert_eq!(t.len(), 2);
 
-    let p = fields_by_name(&msgs["PipelineInfo"]);
+    let p = fields_by_name(&msgs["apollo.legacy.v1.PipelineInfo"]);
     scalar(&p["name"], 1, Type::String, Optional);
-    message(&p["steps"], 2, ".apollo.v1.PipelineStepInfo", Repeated);
+    message(
+        &p["steps"],
+        2,
+        ".apollo.legacy.v1.PipelineStepInfo",
+        Repeated,
+    );
     scalar(&p["revision"], 3, Type::String, Optional);
     assert_eq!(p.len(), 3);
 
-    let ps = fields_by_name(&msgs["PipelineStepInfo"]);
+    let ps = fields_by_name(&msgs["apollo.legacy.v1.PipelineStepInfo"]);
     scalar(&ps["models"], 1, Type::String, Repeated);
-    message(&ps["stop_if"], 2, ".apollo.v1.StopIf", Optional);
+    message(&ps["stop_if"], 2, ".apollo.legacy.v1.StopIf", Optional);
     scalar(&ps["input"], 3, Type::String, Optional);
     assert_eq!(ps.len(), 3);
 
-    let si = fields_by_name(&msgs["StopIf"]);
+    let si = fields_by_name(&msgs["apollo.legacy.v1.StopIf"]);
     scalar(&si["model"], 1, Type::String, Optional);
-    message(&si["trigger"], 2, ".apollo.v1.Trigger", Optional);
+    message(&si["trigger"], 2, ".apollo.legacy.v1.Trigger", Optional);
     assert_eq!(si.len(), 2);
 }
 
@@ -296,13 +333,18 @@ fn model_discovery() {
 fn task_and_results() {
     let msgs = all_messages();
 
-    let t = fields_by_name(&msgs["Task"]);
+    let t = fields_by_name(&msgs["apollo.legacy.v1.Task"]);
     scalar(&t["id"], 1, Type::String, Optional);
     enumeration(&t["state"], 2, ".apollo.v1.TaskState", Optional);
     message(&t["error"], 3, ".apollo.v1.Error", Optional);
-    message(&t["results"], 4, ".apollo.v1.ModelResult", Repeated);
+    message(&t["results"], 4, ".apollo.legacy.v1.ModelResult", Repeated);
     scalar(&t["pipeline"], 5, Type::String, Optional);
-    message(&t["metadata"], 6, ".apollo.v1.Task.MetadataEntry", Repeated);
+    message(
+        &t["metadata"],
+        6,
+        ".apollo.legacy.v1.Task.MetadataEntry",
+        Repeated,
+    );
     scalar(&t["request_id"], 7, Type::String, Optional);
     message(&t["created_at"], 8, ".google.protobuf.Timestamp", Optional);
     message(&t["updated_at"], 9, ".google.protobuf.Timestamp", Optional);
@@ -312,21 +354,21 @@ fn task_and_results() {
         ".google.protobuf.Timestamp",
         Optional,
     );
-    message(&t["progress"], 11, ".apollo.v1.Progress", Optional);
+    message(&t["progress"], 11, ".apollo.legacy.v1.Progress", Optional);
     scalar(&t["retries"], 12, Type::Uint32, Optional);
     scalar(&t["content_hash"], 13, Type::String, Optional);
     scalar(&t["stopped_by"], 14, Type::String, Optional);
     scalar(&t["pipeline_revision"], 15, Type::String, Optional);
     assert_eq!(t.len(), 15);
 
-    let p = fields_by_name(&msgs["Progress"]);
+    let p = fields_by_name(&msgs["apollo.legacy.v1.Progress"]);
     scalar(&p["models_total"], 1, Type::Uint32, Optional);
     scalar(&p["models_finished"], 2, Type::Uint32, Optional);
     assert_eq!(p.len(), 2);
 
-    let m = fields_by_name(&msgs["ModelResult"]);
+    let m = fields_by_name(&msgs["apollo.legacy.v1.ModelResult"]);
     scalar(&m["model"], 1, Type::String, Optional);
-    enumeration(&m["state"], 2, ".apollo.v1.ModelState", Optional);
+    enumeration(&m["state"], 2, ".apollo.legacy.v1.ModelState", Optional);
     message(&m["error"], 3, ".apollo.v1.Error", Optional);
     message(
         &m["classification"],
@@ -352,37 +394,37 @@ fn task_and_results() {
         assert_eq!(m[field].oneof_index, None, "{field}");
     }
 
-    let lm = fields_by_name(&msgs["ListMatch"]);
+    let lm = fields_by_name(&msgs["apollo.v1.ListMatch"]);
     scalar(&lm["hash"], 1, Type::String, Optional);
     scalar(&lm["category"], 2, Type::Uint32, Optional);
     scalar(&lm["distance"], 3, Type::Uint32, Optional);
     scalar(&lm["at"], 4, Type::Double, Optional);
     assert_eq!(lm.len(), 4);
 
-    let lv = fields_by_name(&msgs["ListVersions"]);
+    let lv = fields_by_name(&msgs["apollo.v1.ListVersions"]);
     scalar(&lv["min"], 1, Type::Uint64, Optional);
     scalar(&lv["max"], 2, Type::Uint64, Optional);
     assert_eq!(lv.len(), 2);
 
-    let ph = fields_by_name(&msgs["PerceptualHash"]);
+    let ph = fields_by_name(&msgs["apollo.v1.PerceptualHash"]);
     scalar(&ph["hash"], 1, Type::String, Optional);
     scalar(&ph["quality"], 2, Type::Uint32, Optional);
     scalar(&ph["at"], 3, Type::Double, Optional);
     assert_eq!(ph.len(), 3);
 
-    let to = fields_by_name(&msgs["TextOutput"]);
+    let to = fields_by_name(&msgs["apollo.v1.TextOutput"]);
     scalar(&to["text"], 1, Type::String, Optional);
     scalar(&to["language"], 2, Type::String, Optional);
     message(&to["parts"], 3, ".apollo.v1.TimedText", Repeated);
     assert_eq!(to.len(), 3);
 
-    let tt = fields_by_name(&msgs["TimedText"]);
+    let tt = fields_by_name(&msgs["apollo.v1.TimedText"]);
     scalar(&tt["start"], 1, Type::Double, Optional);
     scalar(&tt["end"], 2, Type::Double, Optional);
     scalar(&tt["text"], 3, Type::String, Optional);
     assert_eq!(tt.len(), 3);
 
-    let e = fields_by_name(&msgs["Error"]);
+    let e = fields_by_name(&msgs["apollo.v1.Error"]);
     enumeration(&e["kind"], 1, ".apollo.v1.ErrorType", Optional);
     scalar(&e["message"], 2, Type::String, Optional);
     assert_eq!(e.len(), 2);
@@ -392,24 +434,24 @@ fn task_and_results() {
 fn classification_and_scan() {
     let msgs = all_messages();
 
-    let c = fields_by_name(&msgs["Classification"]);
+    let c = fields_by_name(&msgs["apollo.v1.Classification"]);
     message(&c["predictions"], 1, ".apollo.v1.Prediction", Repeated);
     assert_eq!(c.len(), 1);
 
-    let p = fields_by_name(&msgs["Prediction"]);
+    let p = fields_by_name(&msgs["apollo.v1.Prediction"]);
     scalar(&p["label"], 1, Type::Uint32, Optional);
     scalar(&p["name"], 2, Type::String, Optional);
     scalar(&p["score"], 3, Type::Float, Optional);
     assert_eq!(p.len(), 3);
 
-    let s = fields_by_name(&msgs["Scan"]);
+    let s = fields_by_name(&msgs["apollo.v1.Scan"]);
     message(&s["aggregated"], 1, ".apollo.v1.Classification", Optional);
     message(&s["segments"], 2, ".apollo.v1.Segment", Repeated);
     message(&s["samples"], 3, ".apollo.v1.Sample", Repeated);
     scalar(&s["sample_count"], 4, Type::Uint32, Optional);
     assert_eq!(s.len(), 4);
 
-    let sa = fields_by_name(&msgs["Sample"]);
+    let sa = fields_by_name(&msgs["apollo.v1.Sample"]);
     scalar(&sa["index"], 1, Type::Uint32, Optional);
     scalar(&sa["start"], 2, Type::Double, Optional);
     scalar(&sa["end"], 3, Type::Double, Optional);
@@ -421,7 +463,7 @@ fn classification_and_scan() {
     );
     assert_eq!(sa.len(), 4);
 
-    let sg = fields_by_name(&msgs["Segment"]);
+    let sg = fields_by_name(&msgs["apollo.v1.Segment"]);
     scalar(&sg["label"], 1, Type::Uint32, Optional);
     scalar(&sg["name"], 2, Type::String, Optional);
     scalar(&sg["start"], 3, Type::Double, Optional);
@@ -438,39 +480,39 @@ fn classification_and_scan() {
 fn blocklist_messages() {
     let msgs = all_messages();
 
-    let b = fields_by_name(&msgs["BlockedHash"]);
+    let b = fields_by_name(&msgs["apollo.v1.BlockedHash"]);
     scalar(&b["hash"], 1, Type::String, Optional);
     scalar(&b["category"], 2, Type::Uint32, Optional);
     scalar(&b["reference"], 3, Type::String, Optional);
     assert_eq!(b.len(), 3);
 
-    for name in ["CreateListRequest", "GetVersionRequest"] {
+    for name in ["apollo.v1.CreateListRequest", "apollo.v1.GetVersionRequest"] {
         let r = fields_by_name(&msgs[name]);
         scalar(&r["list"], 1, Type::String, Optional);
         assert_eq!(r.len(), 1, "{name}");
     }
 
-    let g = fields_by_name(&msgs["GetHashRequest"]);
+    let g = fields_by_name(&msgs["apollo.v1.GetHashRequest"]);
     scalar(&g["list"], 1, Type::String, Optional);
     scalar(&g["hash"], 2, Type::String, Optional);
     assert_eq!(g.len(), 2);
 
-    let add = fields_by_name(&msgs["AddHashesRequest"]);
+    let add = fields_by_name(&msgs["apollo.v1.AddHashesRequest"]);
     scalar(&add["list"], 1, Type::String, Optional);
     message(&add["hashes"], 2, ".apollo.v1.BlockedHash", Repeated);
     assert_eq!(add.len(), 2);
 
-    let remove = fields_by_name(&msgs["RemoveHashesRequest"]);
+    let remove = fields_by_name(&msgs["apollo.v1.RemoveHashesRequest"]);
     scalar(&remove["list"], 1, Type::String, Optional);
     scalar(&remove["hashes"], 2, Type::String, Repeated);
     assert_eq!(remove.len(), 2);
 
-    let by_ref = fields_by_name(&msgs["RemoveByReferenceRequest"]);
+    let by_ref = fields_by_name(&msgs["apollo.v1.RemoveByReferenceRequest"]);
     scalar(&by_ref["list"], 1, Type::String, Optional);
     scalar(&by_ref["reference"], 2, Type::String, Optional);
     assert_eq!(by_ref.len(), 2);
 
-    let from_task = fields_by_name(&msgs["AddTaskHashesRequest"]);
+    let from_task = fields_by_name(&msgs["apollo.v1.AddTaskHashesRequest"]);
     scalar(&from_task["list"], 1, Type::String, Optional);
     scalar(&from_task["task_id"], 2, Type::String, Optional);
     scalar(&from_task["category"], 3, Type::Uint32, Optional);
@@ -482,7 +524,10 @@ fn blocklist_messages() {
     assert_eq!(from_task.len(), 8);
 
     // Field 3 of both writes is kept for an `expected_version`.
-    for name in ["AddHashesRequest", "RemoveHashesRequest"] {
+    for name in [
+        "apollo.v1.AddHashesRequest",
+        "apollo.v1.RemoveHashesRequest",
+    ] {
         let reserved: Vec<(i32, i32)> = msgs[name]
             .reserved_range
             .iter()
@@ -491,24 +536,24 @@ fn blocklist_messages() {
         assert_eq!(reserved, [(3, 4)], "{name}");
     }
 
-    let w = fields_by_name(&msgs["WriteHashesResponse"]);
+    let w = fields_by_name(&msgs["apollo.v1.WriteHashesResponse"]);
     scalar(&w["version"], 1, Type::Uint64, Optional);
     scalar(&w["changed"], 2, Type::Uint64, Optional);
     assert_eq!(w.len(), 2);
 
-    let lr = fields_by_name(&msgs["ListHashesRequest"]);
+    let lr = fields_by_name(&msgs["apollo.v1.ListHashesRequest"]);
     scalar(&lr["list"], 1, Type::String, Optional);
     scalar(&lr["page_size"], 2, Type::Uint32, Optional);
     scalar(&lr["page_token"], 3, Type::String, Optional);
     assert_eq!(lr.len(), 3);
 
-    let lp = fields_by_name(&msgs["ListHashesResponse"]);
+    let lp = fields_by_name(&msgs["apollo.v1.ListHashesResponse"]);
     message(&lp["hashes"], 1, ".apollo.v1.BlockedHash", Repeated);
     scalar(&lp["next_page_token"], 2, Type::String, Optional);
     scalar(&lp["version"], 3, Type::Uint64, Optional);
     assert_eq!(lp.len(), 3);
 
-    let i = fields_by_name(&msgs["BlocklistInfo"]);
+    let i = fields_by_name(&msgs["apollo.v1.BlocklistInfo"]);
     scalar(&i["version"], 1, Type::Uint64, Optional);
     scalar(&i["count"], 2, Type::Uint64, Optional);
     scalar(&i["epoch"], 3, Type::String, Optional);
@@ -528,11 +573,11 @@ fn services_and_methods() {
     let blocklist = services(BLOCKLIST_DESCRIPTOR_SET);
     assert_eq!(
         blocklist.keys().collect::<Vec<_>>(),
-        ["Blocklist"],
+        ["apollo.v1.Blocklist"],
         "the Blocklist set describes only its own service"
     );
     assert_eq!(
-        blocklist["Blocklist"],
+        blocklist["apollo.v1.Blocklist"],
         BTreeMap::from([
             (
                 "CreateList".to_string(),
@@ -570,43 +615,66 @@ fn services_and_methods() {
     );
 
     let inference = services(INFERENCE_DESCRIPTOR_SET);
-    assert_eq!(inference.keys().collect::<Vec<_>>(), ["Inference"]);
+    assert_eq!(
+        inference.keys().collect::<Vec<_>>(),
+        ["apollo.legacy.v1.Inference"]
+    );
+    let legacy_unary = |input: &str, output: &str| {
+        (
+            format!(".apollo.legacy.v1.{input}"),
+            format!(".apollo.legacy.v1.{output}"),
+            false,
+            false,
+        )
+    };
     let streaming = |input: &str, output: &str, client: bool, server: bool| {
         (
-            format!(".apollo.v1.{input}"),
-            format!(".apollo.v1.{output}"),
+            format!(".apollo.legacy.v1.{input}"),
+            format!(".apollo.legacy.v1.{output}"),
             client,
             server,
         )
     };
     assert_eq!(
-        inference["Inference"],
+        inference["apollo.legacy.v1.Inference"],
         BTreeMap::from([
-            ("Classify".to_string(), unary("ClassifyRequest", "Task")),
+            (
+                "Classify".to_string(),
+                legacy_unary("ClassifyRequest", "Task")
+            ),
             (
                 "ClassifyStream".to_string(),
                 streaming("ClassifyChunk", "Task", true, false)
             ),
-            ("GetTask".to_string(), unary("GetTaskRequest", "Task")),
+            (
+                "GetTask".to_string(),
+                legacy_unary("GetTaskRequest", "Task")
+            ),
             (
                 "WatchTask".to_string(),
                 streaming("WatchTaskRequest", "Task", false, true)
             ),
             (
                 "ListTasks".to_string(),
-                unary("ListTasksRequest", "ListTasksResponse")
+                legacy_unary("ListTasksRequest", "ListTasksResponse")
             ),
-            ("CancelTask".to_string(), unary("CancelTaskRequest", "Task")),
-            ("DeleteTask".to_string(), unary("DeleteTaskRequest", "Task")),
+            (
+                "CancelTask".to_string(),
+                legacy_unary("CancelTaskRequest", "Task")
+            ),
+            (
+                "DeleteTask".to_string(),
+                legacy_unary("DeleteTaskRequest", "Task")
+            ),
             (
                 "ListModels".to_string(),
-                unary("ListModelsRequest", "ListModelsResponse")
+                legacy_unary("ListModelsRequest", "ListModelsResponse")
             ),
         ])
     );
     assert_eq!(
         services(WEBHOOK_DESCRIPTOR_SET).keys().collect::<Vec<_>>(),
-        ["Webhook"]
+        ["apollo.v1.Webhook"]
     );
 
     // A webhook receiver's schema has the hashes, list versions and matches
@@ -628,11 +696,26 @@ fn services_and_methods() {
 }
 
 #[test]
+fn item_era_messages_are_only_in_the_legacy_package() {
+    let msgs = all_messages();
+    for name in [
+        "Task", "Progress", "ModelResult", "Media", "ClassifyRequest", "ClassifyStreamInit",
+        "ClassifyChunk", "ListTasksResponse", "ModelInfo",
+    ] {
+        assert!(
+            msgs.contains_key(&format!("apollo.legacy.v1.{name}")),
+            "{name}"
+        );
+        assert!(!msgs.contains_key(&format!("apollo.v1.{name}")), "{name}");
+    }
+}
+
+#[test]
 fn webhook_event() {
     let msgs = all_messages();
-    let e = fields_by_name(&msgs["TaskEvent"]);
+    let e = fields_by_name(&msgs["apollo.v1.TaskEvent"]);
     enumeration(&e["type"], 1, ".apollo.v1.TaskEventType", Optional);
-    message(&e["task"], 2, ".apollo.v1.Task", Optional);
+    message(&e["task"], 2, ".apollo.legacy.v1.Task", Optional);
     scalar(&e["attempt"], 3, Type::Uint32, Optional);
     message(&e["sent_at"], 4, ".google.protobuf.Timestamp", Optional);
     assert_eq!(e.len(), 4);

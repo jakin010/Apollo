@@ -82,14 +82,17 @@ pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
 /// The `ModelResult.output` oneof (`Classification`, `Scan`, `Text`).
-pub use apollo_proto::model_result::Output;
+pub use apollo_proto::legacy::model_result::Output;
+pub use apollo_proto::legacy::{
+    ClassifyRequest, Label, ListModelsResponse, ListTasksRequest, ListTasksResponse, Media,
+    ModelInfo, ModelOutputKind, ModelResult, ModelState, PipelineInfo, PipelineStepInfo, Progress,
+    ResultView, StopIf, Task, Trigger,
+};
 pub use apollo_proto::{
-    Ack, BlockedHash, BlocklistInfo, Classification, ClassifyRequest, Error, ErrorType, Label,
-    ListHashesRequest, ListHashesResponse, ListMatch, ListModelsResponse, ListTasksRequest,
-    ListTasksResponse, ListVersions, Media, MediaKind, ModelInfo, ModelOutputKind, ModelResult,
-    ModelState, PerceptualHash, PipelineInfo, PipelineStepInfo, Prediction, Progress, ResultView,
-    Sample, Scan, Segment, StopIf, Task, TaskEvent, TaskEventType, TaskState, TextOutput,
-    TimedText, Timestamp, Trigger, WriteHashesResponse,
+    Ack, BlockedHash, BlocklistInfo, Classification, Error, ErrorType, ListHashesRequest,
+    ListHashesResponse, ListMatch, ListVersions, MediaKind, PerceptualHash, Prediction, Sample,
+    Scan, Segment, TaskEvent, TaskEventType, TaskState, TextOutput, TimedText, Timestamp,
+    WriteHashesResponse,
 };
 
 /// The webhook signing scheme (header names, parsing them, the secret that signs

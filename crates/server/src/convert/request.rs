@@ -31,8 +31,8 @@ fn run_from_proto(models: Option<pb::ModelList>, pipeline: Option<String>) -> Re
     }
 }
 
-pub(crate) fn classify_run(run: Option<pb::classify_request::Run>) -> Result<Run, String> {
-    use pb::classify_request::Run as R;
+pub(crate) fn classify_run(run: Option<pb::legacy::classify_request::Run>) -> Result<Run, String> {
+    use pb::legacy::classify_request::Run as R;
     match run {
         Some(R::Models(m)) => run_from_proto(Some(m), None),
         Some(R::Pipeline(p)) => run_from_proto(None, Some(p)),
@@ -40,8 +40,10 @@ pub(crate) fn classify_run(run: Option<pb::classify_request::Run>) -> Result<Run
     }
 }
 
-pub(crate) fn stream_run(run: Option<pb::classify_stream_init::Run>) -> Result<Run, String> {
-    use pb::classify_stream_init::Run as R;
+pub(crate) fn stream_run(
+    run: Option<pb::legacy::classify_stream_init::Run>,
+) -> Result<Run, String> {
+    use pb::legacy::classify_stream_init::Run as R;
     match run {
         Some(R::Models(m)) => run_from_proto(Some(m), None),
         Some(R::Pipeline(p)) => run_from_proto(None, Some(p)),

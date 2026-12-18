@@ -1,5 +1,5 @@
-use apollo_proto::inference_server::Inference;
-use apollo_proto::{ListModelsRequest, WatchTaskRequest};
+use apollo_proto::legacy::inference_server::Inference;
+use apollo_proto::legacy::{ListModelsRequest, WatchTaskRequest};
 use tonic::Request;
 
 use crate::inference::inference_service::InferenceService;

@@ -1,7 +1,7 @@
-//! The compiled descriptor sets of the `apollo.v1` schema, one per service.
+//! The compiled descriptor sets of the apollo schema, one per service.
 
-/// Self-contained `FileDescriptorSet` covering the shared messages and the
-/// `Inference` service only. Register this with `tonic_reflection` on the apollo
+/// Self-contained `FileDescriptorSet` covering the shared and legacy messages
+/// and the `apollo.legacy.v1.Inference` service only. Register this with `tonic_reflection` on the apollo
 /// server so tools like `grpcurl` discover `Inference` — and not `Webhook`.
 pub const INFERENCE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/inference_descriptor.bin"));

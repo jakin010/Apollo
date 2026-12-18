@@ -18,9 +18,9 @@ pub(crate) enum Source {
 impl Source {
     /// A `ClassifyRequest`'s input: `media`, or inline `text`.
     pub(crate) fn from_classify_input(
-        input: Option<pb::classify_request::Input>,
+        input: Option<pb::legacy::classify_request::Input>,
     ) -> Result<Self, String> {
-        use pb::classify_request::Input;
+        use pb::legacy::classify_request::Input;
         match input {
             Some(Input::Media(m)) => Self::from_media(Some(m)),
             Some(Input::Text(t)) if t.is_empty() => Err("`text` is empty".into()),
@@ -30,15 +30,15 @@ impl Source {
     }
 
     /// A request's `Media`.
-    pub(super) fn from_media(media: Option<pb::Media>) -> Result<Self, String> {
+    pub(super) fn from_media(media: Option<pb::legacy::Media>) -> Result<Self, String> {
         let media = media.ok_or("request has no `media`")?;
         let kind = media_kind_from_proto(media.kind)?;
         match media.source {
-            Some(pb::media::Source::Url(_)) if kind == dom::MediaKind::Text => Err(
+            Some(pb::legacy::media::Source::Url(_)) if kind == dom::MediaKind::Text => Err(
                 "text cannot come from a `url`; send it as `text`, as `media.data`, or with ClassifyStream"
                     .into(),
             ),
-            Some(pb::media::Source::Url(url)) if !url.is_empty() => {
+            Some(pb::legacy::media::Source::Url(url)) if !url.is_empty() => {
                 let url = dom::Url {
                     main: url,
                     fallback: (!media.fallback_url.is_empty()).then_some(media.fallback_url),
@@ -50,7 +50,7 @@ impl Source {
                     dom::MediaKind::Text => unreachable!("rejected above"),
                 }))
             }
-            Some(pb::media::Source::Data(bytes)) if !bytes.is_empty() => {
+            Some(pb::legacy::media::Source::Data(bytes)) if !bytes.is_empty() => {
                 if !media.fallback_url.is_empty() {
                     return Err("`media.fallback_url` only applies to a `url`".into());
                 }

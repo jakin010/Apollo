@@ -5,7 +5,7 @@ use super::View;
 
 /// A task as returned by every RPC and webhook. A domain task carries one input
 /// (its first item); each of its models gets a result, in run order.
-pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
+pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::legacy::Task {
     let state = task_state_to_proto(t.state);
     let error = t.error().cloned().map(error_to_proto);
     let cancelled = t.state == dom::TaskState::Cancelled;
@@ -25,7 +25,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
             Some(item) => {
                 let total = item.models.len() as u32;
                 let mut stored = item.results;
-                let results: Vec<pb::ModelResult> = item
+                let results: Vec<pb::legacy::ModelResult> = item
                     .models
                     .iter()
                     .map(|model| {
@@ -39,14 +39,14 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
                     .iter()
                     .filter(|r| {
                         [
-                            pb::ModelState::Completed,
-                            pb::ModelState::Failed,
-                            pb::ModelState::Skipped,
+                            pb::legacy::ModelState::Completed,
+                            pb::legacy::ModelState::Failed,
+                            pb::legacy::ModelState::Skipped,
                         ]
                         .contains(&r.state())
                     })
                     .count() as u32;
-                let progress = pb::Progress {
+                let progress = pb::legacy::Progress {
                     models_total: total,
                     models_finished: finished,
                 };
@@ -70,7 +70,7 @@ pub(crate) fn task_to_proto(t: dom::Task, view: View) -> pb::Task {
                 String::new(),
             ),
         };
-    pb::Task {
+    pb::legacy::Task {
         id,
         state: state as i32,
         error,
@@ -111,17 +111,17 @@ fn task_state_to_proto(s: dom::TaskState) -> pb::TaskState {
 /// reported `CANCELLED`.
 fn model_to_proto(
     model: String, m: dom::ModelResult, task_cancelled: bool, view: View,
-) -> pb::ModelResult {
-    use pb::model_result::Output;
+) -> pb::legacy::ModelResult {
+    use pb::legacy::model_result::Output;
     let state = match m.state {
         dom::ModelState::Queued | dom::ModelState::Processing if task_cancelled => {
-            pb::ModelState::Cancelled
+            pb::legacy::ModelState::Cancelled
         }
-        dom::ModelState::Queued => pb::ModelState::Queued,
-        dom::ModelState::Processing => pb::ModelState::Processing,
-        dom::ModelState::Done => pb::ModelState::Completed,
-        dom::ModelState::Failed => pb::ModelState::Failed,
-        dom::ModelState::Skipped => pb::ModelState::Skipped,
+        dom::ModelState::Queued => pb::legacy::ModelState::Queued,
+        dom::ModelState::Processing => pb::legacy::ModelState::Processing,
+        dom::ModelState::Done => pb::legacy::ModelState::Completed,
+        dom::ModelState::Failed => pb::legacy::ModelState::Failed,
+        dom::ModelState::Skipped => pb::legacy::ModelState::Skipped,
     };
     // An image's hash, or a scan's (on its aggregated result), in every view.
     let hashes = match &m.output {
@@ -161,7 +161,7 @@ fn model_to_proto(
         dom::ModelOutput::Scan(s) => Output::Scan(scan_to_proto(s, view)),
         dom::ModelOutput::Text(t) => Output::Text(text_to_proto(t)),
     });
-    pb::ModelResult {
+    pb::legacy::ModelResult {
         model,
         state: state as i32,
         error: m.error.map(error_to_proto),

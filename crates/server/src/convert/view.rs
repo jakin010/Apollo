@@ -9,9 +9,11 @@ pub(crate) enum View {
 
 impl View {
     pub(crate) fn from_proto(view: i32) -> Result<Self, String> {
-        match pb::ResultView::try_from(view) {
-            Ok(pb::ResultView::Unspecified | pb::ResultView::Summary) => Ok(Self::Summary),
-            Ok(pb::ResultView::Full) => Ok(Self::Full),
+        match pb::legacy::ResultView::try_from(view) {
+            Ok(pb::legacy::ResultView::Unspecified | pb::legacy::ResultView::Summary) => {
+                Ok(Self::Summary)
+            }
+            Ok(pb::legacy::ResultView::Full) => Ok(Self::Full),
             Err(_) => Err(format!("unknown result view {view}")),
         }
     }

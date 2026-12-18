@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use apollo_proto::classify_stream_init::Run;
-use apollo_proto::{ClassifyStreamInit, MediaKind, ModelList, ResultView};
+use apollo_proto::legacy::classify_stream_init::Run;
+use apollo_proto::legacy::{ClassifyStreamInit, ResultView};
+use apollo_proto::{MediaKind, ModelList};
 
 /// Opening parameters for a [`Client::classify_stream`] /
 /// [`Client::classify_stream_bytes`] call: what the bytes are, what to run on

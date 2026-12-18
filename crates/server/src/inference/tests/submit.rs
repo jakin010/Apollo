@@ -5,9 +5,9 @@ use std::time::Duration;
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
 use apollo_domain::{Input, Url};
 use apollo_engine::{Run, Submission};
-use apollo_proto::Task;
-use apollo_proto::classify_chunk::Payload;
-use apollo_proto::inference_server::Inference;
+use apollo_proto::legacy::Task;
+use apollo_proto::legacy::classify_chunk::Payload;
+use apollo_proto::legacy::inference_server::Inference;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
@@ -98,8 +98,10 @@ async fn refusals_tell_a_proxy_whether_another_instance_may_take_them() {
         None,
     ));
     let mut client = loop {
-        match apollo_proto::inference_client::InferenceClient::connect(format!("http://{addr}"))
-            .await
+        match apollo_proto::legacy::inference_client::InferenceClient::connect(format!(
+            "http://{addr}"
+        ))
+        .await
         {
             Ok(c) => break c,
             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -211,8 +213,10 @@ async fn size_limits_tell_clients_not_to_retry_anywhere() {
         None,
     ));
     let mut client = loop {
-        match apollo_proto::inference_client::InferenceClient::connect(format!("http://{addr}"))
-            .await
+        match apollo_proto::legacy::inference_client::InferenceClient::connect(format!(
+            "http://{addr}"
+        ))
+        .await
         {
             Ok(c) => break c,
             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -237,15 +241,16 @@ async fn size_limits_tell_clients_not_to_retry_anywhere() {
     // Inline content within the cap, announced as over it: refused the
     // same way as a stream announced so.
     let mut inline = classify_data(&["nsfw"], "");
-    if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut inline.input {
-        m.source = Some(apollo_proto::media::Source::Data(vec![7]));
+    if let Some(apollo_proto::legacy::classify_request::Input::Media(m)) = &mut inline.input {
+        m.source = Some(apollo_proto::legacy::media::Source::Data(vec![7]));
     }
     inline.expected_size = 2;
     let status = client.classify(inline).await.unwrap_err();
     assert!(status.message().contains("expected_size 2"), "{status:?}");
     too_large(status);
     // A stream that passes its init check, then goes over the cap.
-    use apollo_proto::{ClassifyChunk, ClassifyStreamInit, ModelList, classify_stream_init};
+    use apollo_proto::ModelList;
+    use apollo_proto::legacy::{ClassifyChunk, ClassifyStreamInit, classify_stream_init};
     let chunks = vec![
         ClassifyChunk {
             payload: Some(Payload::Init(ClassifyStreamInit {
@@ -368,8 +373,8 @@ async fn a_repeated_request_id_with_other_content_is_refused() {
         "request_id 'upload-7' was already used for other content"
     );
     let mut inline = classify_data(&["nsfw"], "upload-7");
-    if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut inline.input {
-        m.source = Some(apollo_proto::media::Source::Data(vec![4, 5, 6]));
+    if let Some(apollo_proto::legacy::classify_request::Input::Media(m)) = &mut inline.input {
+        m.source = Some(apollo_proto::legacy::media::Source::Data(vec![4, 5, 6]));
     }
     inline.expected_blake3 = blake3_hex(&[4, 5, 6]);
     let status = client.classify(inline).await.unwrap_err();
@@ -387,8 +392,8 @@ async fn a_repeated_request_id_with_other_content_is_refused() {
         "{status:?}"
     );
     let mut inline = classify_data(&["nsfw"], "upload-7");
-    if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut inline.input {
-        m.source = Some(apollo_proto::media::Source::Data(vec![4, 5, 6]));
+    if let Some(apollo_proto::legacy::classify_request::Input::Media(m)) = &mut inline.input {
+        m.source = Some(apollo_proto::legacy::media::Source::Data(vec![4, 5, 6]));
     }
     inline.expected_blake3 = blake3_hex(&data);
     let status = client.classify(inline).await.unwrap_err();

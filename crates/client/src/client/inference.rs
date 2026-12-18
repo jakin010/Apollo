@@ -1,5 +1,5 @@
-use apollo_proto::classify_chunk::Payload;
-use apollo_proto::{
+use apollo_proto::legacy::classify_chunk::Payload;
+use apollo_proto::legacy::{
     CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteTaskRequest, GetTaskRequest,
     ListModelsRequest, ListModelsResponse, ListTasksRequest, ListTasksResponse, ResultView, Task,
     WatchTaskRequest,

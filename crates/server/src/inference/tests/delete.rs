@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use apollo_domain::{Input, TaskState};
 use apollo_engine::Run;
-use apollo_proto::inference_server::Inference;
-use apollo_proto::{
+use apollo_proto::legacy::inference_server::Inference;
+use apollo_proto::legacy::{
     CancelTaskRequest, DeleteTaskRequest, GetTaskRequest, ListTasksRequest, WatchTaskRequest,
 };
 

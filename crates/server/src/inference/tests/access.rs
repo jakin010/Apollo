@@ -1,6 +1,6 @@
 use apollo_domain::TaskState;
-use apollo_proto::inference_server::Inference;
-use apollo_proto::{CancelTaskRequest, ListTasksRequest, Task};
+use apollo_proto::legacy::inference_server::Inference;
+use apollo_proto::legacy::{CancelTaskRequest, ListTasksRequest, Task};
 use tonic::{Request, Response, Status};
 
 use crate::inference::inference_service::InferenceService;

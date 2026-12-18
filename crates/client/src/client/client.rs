@@ -4,7 +4,7 @@ use tonic::Request;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use apollo_proto::blocklist_client::BlocklistClient;
-use apollo_proto::inference_client::InferenceClient;
+use apollo_proto::legacy::inference_client::InferenceClient;
 
 use super::auth::Auth;
 use super::client_builder::ClientBuilder;

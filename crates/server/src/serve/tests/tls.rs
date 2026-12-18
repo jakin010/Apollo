@@ -2,7 +2,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
 use apollo_engine::Engine;
-use apollo_proto::Task;
+use apollo_proto::legacy::Task;
 use tokio::sync::oneshot;
 
 use crate::auth::AuthInterceptor;

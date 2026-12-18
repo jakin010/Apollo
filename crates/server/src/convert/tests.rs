@@ -12,8 +12,10 @@ use super::{
     removals_from_proto, request_id, task_query, task_to_proto, wait_seconds,
 };
 
-fn media(kind: pb::MediaKind, source: pb::media::Source, fallback: &str) -> Option<pb::Media> {
-    Some(pb::Media {
+fn media(
+    kind: pb::MediaKind, source: pb::legacy::media::Source, fallback: &str,
+) -> Option<pb::legacy::Media> {
+    Some(pb::legacy::Media {
         kind: kind as i32,
         source: Some(source),
         fallback_url: fallback.into(),
@@ -22,7 +24,7 @@ fn media(kind: pb::MediaKind, source: pb::media::Source, fallback: &str) -> Opti
 
 #[test]
 fn media_urls_map_to_inputs_by_kind() {
-    use pb::media::Source as S;
+    use pb::legacy::media::Source as S;
     let image = Source::from_media(media(
         pb::MediaKind::Image,
         S::Url("http://x/cat.jpg".into()),
@@ -53,8 +55,8 @@ fn media_urls_map_to_inputs_by_kind() {
 
 #[test]
 fn text_comes_inline_or_as_data_but_not_from_a_url() {
-    use pb::classify_request::Input;
-    use pb::media::Source as S;
+    use pb::legacy::classify_request::Input;
+    use pb::legacy::media::Source as S;
     assert_eq!(
         Source::from_classify_input(Some(Input::Text("hello".into()))),
         Ok(Source::Input(dom::Input::Text("hello".into())))
@@ -80,7 +82,7 @@ fn text_comes_inline_or_as_data_but_not_from_a_url() {
 
 #[test]
 fn incomplete_media_is_rejected() {
-    use pb::media::Source as S;
+    use pb::legacy::media::Source as S;
     assert!(Source::from_media(None).is_err());
     assert!(Source::from_media(media(pb::MediaKind::Unspecified, S::Url("u".into()), "")).is_err());
     assert!(Source::from_media(media(pb::MediaKind::Image, S::Url(String::new()), "")).is_err());
@@ -90,7 +92,7 @@ fn incomplete_media_is_rejected() {
 
 #[test]
 fn run_needs_models_or_a_pipeline() {
-    use pb::classify_request::Run as R;
+    use pb::legacy::classify_request::Run as R;
     assert_eq!(
         classify_run(Some(R::Models(pb::ModelList {
             names: vec!["a".into(), "b".into()]
@@ -145,7 +147,7 @@ fn page_tokens_round_trip() {
         id: "6d1c-..".into(),
     };
     let query = task_query(
-        &pb::ListTasksRequest {
+        &pb::legacy::ListTasksRequest {
             page_token: page_token(&cursor),
             page_size: 9999,
             states: vec![pb::TaskState::Failed as i32],
@@ -158,7 +160,7 @@ fn page_tokens_round_trip() {
     assert_eq!(query.limit, MAX_PAGE_SIZE);
     assert_eq!(query.states, [dom::TaskState::Failed]);
     assert_eq!(query.owner, Some(Some("alice".into())));
-    let bad = pb::ListTasksRequest {
+    let bad = pb::legacy::ListTasksRequest {
         page_token: "nope".into(),
         ..Default::default()
     };
@@ -228,7 +230,7 @@ fn results_come_in_run_order_with_explicit_states() {
     assert_eq!(pt.request_id, "r1");
     assert_eq!(pt.created_at.unwrap().seconds, 100);
     assert!(pt.finished_at.is_none());
-    let order: Vec<(&str, pb::ModelState)> = pt
+    let order: Vec<(&str, pb::legacy::ModelState)> = pt
         .results
         .iter()
         .map(|r| (r.model.as_str(), r.state()))
@@ -236,16 +238,16 @@ fn results_come_in_run_order_with_explicit_states() {
     assert_eq!(
         order,
         [
-            ("nsfw", pb::ModelState::Completed),
-            ("general", pb::ModelState::Processing),
-            ("extra", pb::ModelState::Queued),
+            ("nsfw", pb::legacy::ModelState::Completed),
+            ("general", pb::legacy::ModelState::Processing),
+            ("extra", pb::legacy::ModelState::Queued),
         ]
     );
     let progress = pt.progress.unwrap();
     assert_eq!((progress.models_total, progress.models_finished), (3, 1));
 
     // SUMMARY leaves the samples out but keeps their count and the segments.
-    let Some(pb::model_result::Output::Scan(s)) = &pt.results[0].output else {
+    let Some(pb::legacy::model_result::Output::Scan(s)) = &pt.results[0].output else {
         panic!("expected a scan");
     };
     assert!(s.samples.is_empty());
@@ -726,7 +728,7 @@ fn the_full_view_includes_samples() {
         vec![("nsfw", dom::ModelResult::done(scan()))],
     );
     let pt = task_to_proto(t, View::Full);
-    let Some(pb::model_result::Output::Scan(s)) = &pt.results[0].output else {
+    let Some(pb::legacy::model_result::Output::Scan(s)) = &pt.results[0].output else {
         panic!("expected a scan");
     };
     let times: Vec<(f64, f64)> = s.samples.iter().map(|x| (x.start, x.end)).collect();
@@ -759,7 +761,7 @@ fn a_tombstone_is_deleted_with_nothing_but_its_key_and_times() {
     let pt = task_to_proto(t, View::Full);
     assert_eq!(
         pt,
-        pb::Task {
+        pb::legacy::Task {
             id: "gone".into(),
             state: pb::TaskState::Deleted as i32,
             request_id: "order-1".into(),
@@ -776,7 +778,7 @@ fn a_tombstone_is_deleted_with_nothing_but_its_key_and_times() {
     );
     // ListTasks takes DELETED as a filter.
     let query = task_query(
-        &pb::ListTasksRequest {
+        &pb::legacy::ListTasksRequest {
             states: vec![pb::TaskState::Deleted as i32],
             ..Default::default()
         },
@@ -807,17 +809,17 @@ fn unfinished_models_of_a_cancelled_task_are_cancelled() {
             ("general", dom::ModelResult::processing()),
         ],
     );
-    let states: Vec<pb::ModelState> = task_to_proto(t, View::Summary)
+    let states: Vec<pb::legacy::ModelState> = task_to_proto(t, View::Summary)
         .results
         .iter()
-        .map(apollo_proto::ModelResult::state)
+        .map(apollo_proto::legacy::ModelResult::state)
         .collect();
     assert_eq!(
         states,
         [
-            pb::ModelState::Completed,
-            pb::ModelState::Cancelled,
-            pb::ModelState::Cancelled
+            pb::legacy::ModelState::Completed,
+            pb::legacy::ModelState::Cancelled,
+            pb::legacy::ModelState::Cancelled
         ]
     );
 }

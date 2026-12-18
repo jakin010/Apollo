@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use apollo_engine::Engine;
-use apollo_proto::ClassifyRequest;
+use apollo_proto::legacy::ClassifyRequest;
 use tokio::io::AsyncWriteExt;
 
 use crate::auth::AuthInterceptor;
@@ -192,7 +192,8 @@ async fn a_call_open_at_the_age_finishes_before_the_connection_closes() {
         wait_seconds: 1,
         ..classify_data(&["m"], "r")
     };
-    h2.call(1, "/apollo.v1.Inference/Classify", &request).await;
+    h2.call(1, "/apollo.legacy.v1.Inference/Classify", &request)
+        .await;
 
     let mut frames = Vec::new();
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
@@ -212,7 +213,8 @@ async fn a_call_open_at_the_age_finishes_before_the_connection_closes() {
         .find(|(_, f)| f.kind == DATA && f.stream == 1)
         .expect("an answer");
     assert!(answer.0 >= Duration::from_secs(1), "{:?}", answer.0);
-    let task = <apollo_proto::Task as prost::Message>::decode(&answer.1.payload[5..]).unwrap();
+    let task =
+        <apollo_proto::legacy::Task as prost::Message>::decode(&answer.1.payload[5..]).unwrap();
     assert_eq!(task.id, "earlier");
     let (_, last) = frames.iter().rfind(|(_, f)| f.stream == 1).unwrap();
     assert_eq!(

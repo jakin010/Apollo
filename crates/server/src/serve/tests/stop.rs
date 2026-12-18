@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use apollo_proto::ClassifyRequest;
+use apollo_proto::legacy::ClassifyRequest;
 use tonic_health::pb::health_check_response::ServingStatus as Wire;
 
 use crate::testing::{
@@ -141,7 +141,7 @@ async fn watch_task_ends_unavailable_at_stop() {
     let (url, _, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
     let client = apollo_client::Client::connect(url).await.unwrap();
     let mut watch = client
-        .watch_task("w", apollo_proto::ResultView::Summary)
+        .watch_task("w", apollo_proto::legacy::ResultView::Summary)
         .await
         .unwrap();
     let first = watch.next().await.unwrap().unwrap();
@@ -257,7 +257,7 @@ async fn a_stop_with_watches_open_exits_within_the_budget() {
     let (url, _, served) = serve_stoppable(&f.engine, timeout).await;
     let client = apollo_client::Client::connect(url.clone()).await.unwrap();
     let mut task_watch = client
-        .watch_task("w", apollo_proto::ResultView::Summary)
+        .watch_task("w", apollo_proto::legacy::ResultView::Summary)
         .await
         .unwrap();
     task_watch.next().await.unwrap().unwrap();

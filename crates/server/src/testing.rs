@@ -7,8 +7,8 @@ use std::time::Duration;
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
 use apollo_domain::{Input, Item, Url};
 use apollo_engine::Engine;
-use apollo_proto::classify_chunk::Payload;
-use apollo_proto::{ClassifyChunk, ClassifyRequest, GetTaskRequest, Task};
+use apollo_proto::legacy::classify_chunk::Payload;
+use apollo_proto::legacy::{ClassifyChunk, ClassifyRequest, GetTaskRequest, Task};
 use apollo_storage::Storage;
 use tokio::sync::oneshot;
 use tonic::Request;
@@ -85,7 +85,8 @@ pub(crate) fn as_caller_with<T>(
 }
 
 pub(crate) fn classify_data(models: &[&str], request_id: &str) -> ClassifyRequest {
-    use apollo_proto::{Media, ModelList, classify_request, media};
+    use apollo_proto::ModelList;
+    use apollo_proto::legacy::{Media, classify_request, media};
     ClassifyRequest {
         input: Some(classify_request::Input::Media(Media {
             kind: apollo_proto::MediaKind::Image as i32,
@@ -160,7 +161,7 @@ pub(crate) fn get_request(id: &str) -> GetTaskRequest {
 pub(crate) async fn served(
     engine: &Engine,
 ) -> (
-    apollo_proto::inference_client::InferenceClient<tonic::transport::Channel>,
+    apollo_proto::legacy::inference_client::InferenceClient<tonic::transport::Channel>,
     oneshot::Sender<()>,
 ) {
     let port = TcpListener::bind("127.0.0.1:0")
@@ -180,8 +181,10 @@ pub(crate) async fn served(
         None,
     ));
     let client = loop {
-        match apollo_proto::inference_client::InferenceClient::connect(format!("http://{addr}"))
-            .await
+        match apollo_proto::legacy::inference_client::InferenceClient::connect(format!(
+            "http://{addr}"
+        ))
+        .await
         {
             Ok(c) => break c,
             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -193,9 +196,10 @@ pub(crate) async fn served(
 /// A `ClassifyStream` of `data` (in 3-byte frames) for `nsfw`, with the
 /// init `edit` makes.
 pub(crate) fn stream_of(
-    data: &[u8], edit: impl FnOnce(&mut apollo_proto::ClassifyStreamInit),
+    data: &[u8], edit: impl FnOnce(&mut apollo_proto::legacy::ClassifyStreamInit),
 ) -> impl futures::Stream<Item = ClassifyChunk> + Send + 'static {
-    use apollo_proto::{ClassifyStreamInit, ModelList, classify_stream_init};
+    use apollo_proto::ModelList;
+    use apollo_proto::legacy::{ClassifyStreamInit, classify_stream_init};
     let mut init = ClassifyStreamInit {
         kind: apollo_proto::MediaKind::Image as i32,
         run: Some(classify_stream_init::Run::Models(ModelList {

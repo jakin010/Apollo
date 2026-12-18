@@ -3,7 +3,7 @@
 //!
 //! | Name | Starting | Serving | Draining, or drained by hand | Stopping |
 //! |---|---|---|---|---|
-//! | `""`, `apollo.v1.Inference`, `readiness` | NOT_SERVING | SERVING | NOT_SERVING | cleared |
+//! | `""`, `apollo.legacy.v1.Inference`, `readiness` | NOT_SERVING | SERVING | NOT_SERVING | cleared |
 //! | `readiness-strict` | NOT_SERVING | SERVING unless the database is stale | NOT_SERVING | cleared |
 //! | `liveness` | SERVING | SERVING | SERVING | cleared |
 //!
@@ -18,7 +18,7 @@ use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::{HealthReporter, HealthService};
 
 use apollo_engine::{Lifecycle, LoadSnapshot, Phase};
-use apollo_proto::inference_server::SERVICE_NAME as INFERENCE;
+use apollo_proto::legacy::inference_server::SERVICE_NAME as INFERENCE;
 
 /// What a name's status follows.
 #[derive(Clone, Copy)]

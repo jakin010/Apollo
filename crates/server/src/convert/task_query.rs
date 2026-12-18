@@ -9,7 +9,7 @@ pub(super) const MAX_PAGE_SIZE: usize = 500;
 /// A `ListTasks` request as a storage query. `owner` is the scope: `None` for
 /// every task (admins, or authentication disabled), else the caller's own.
 pub(crate) fn task_query(
-    req: &pb::ListTasksRequest, owner: Option<Option<String>>,
+    req: &pb::legacy::ListTasksRequest, owner: Option<Option<String>>,
 ) -> Result<TaskQuery, String> {
     let states = req
         .states

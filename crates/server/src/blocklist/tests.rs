@@ -819,7 +819,7 @@ async fn the_server_serves_it_and_reflection_lists_it() {
     let mut names: Vec<String> = list.service.into_iter().map(|s| s.name).collect();
     names.sort();
     assert!(
-        ["apollo.v1.Blocklist", "apollo.v1.Inference"]
+        ["apollo.v1.Blocklist", "apollo.legacy.v1.Inference"]
             .iter()
             .all(|n| names.iter().any(|m| m == n)),
         "{names:?}"

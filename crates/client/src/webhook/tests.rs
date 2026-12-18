@@ -25,7 +25,7 @@ impl WebhookHandler for Recorder {
 
 fn task(id: &str) -> TaskEvent {
     TaskEvent {
-        task: Some(apollo_proto::Task {
+        task: Some(apollo_proto::legacy::Task {
             id: id.into(),
             ..Default::default()
         }),

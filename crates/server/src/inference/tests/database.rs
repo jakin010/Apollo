@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use apollo_config::{Config, SqliteConfig};
 use apollo_domain::ErrorKind;
-use apollo_proto::inference_server::Inference;
-use apollo_proto::{
+use apollo_proto::legacy::inference_server::Inference;
+use apollo_proto::legacy::{
     CancelTaskRequest, ClassifyRequest, GetTaskRequest, ListTasksRequest, WatchTaskRequest,
 };
 use apollo_storage::Storage;
@@ -184,7 +184,8 @@ fn a_process_that_stops_while_a_task_is_stored_leaves_its_upload() {
 
 #[tokio::test]
 async fn a_classify_told_unavailable_still_runs_its_task_which_a_retry_gets() {
-    use apollo_proto::{Media, ModelList, classify_request, media};
+    use apollo_proto::ModelList;
+    use apollo_proto::legacy::{Media, classify_request, media};
     let dir = tempfile::tempdir().unwrap();
     let (config, storage) = one_second_db(&dir, NSFW).await;
     // The database is slow to store the task.

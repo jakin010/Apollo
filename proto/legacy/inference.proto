@@ -1,8 +1,9 @@
 syntax = "proto3";
 
-package apollo.v1;
+package apollo.legacy.v1;
 
 import "common.proto";
+import "legacy/common.proto";
 import "google/protobuf/timestamp.proto";
 
 // =============================================================================
@@ -75,7 +76,7 @@ message ClassifyRequest {
   }
   // What to run on it: a set of models (concurrently) or a named pipeline.
   oneof run {
-    ModelList models = 2;
+    apollo.v1.ModelList models = 2;
     string pipeline = 3;
   }
   // Echoed back unchanged on the task and in webhooks, e.g. your own record id.
@@ -105,9 +106,9 @@ message ClassifyRequest {
 // Opening message of ClassifyStream: everything a ClassifyRequest carries
 // except the content, which follows as `data` messages.
 message ClassifyStreamInit {
-  MediaKind kind = 1;
+  apollo.v1.MediaKind kind = 1;
   oneof run {
-    ModelList models = 2;
+    apollo.v1.ModelList models = 2;
     string pipeline = 3;
   }
   map<string, string> metadata = 4;
@@ -154,7 +155,7 @@ message DeleteTaskRequest {
 message ListTasksRequest {
   // Only tasks in these states (all but DELETED when empty: deleted tasks are
   // listed only when DELETED is named).
-  repeated TaskState states = 1;
+  repeated apollo.v1.TaskState states = 1;
   // Only tasks created at or after / before these times.
   google.protobuf.Timestamp created_after = 2;
   google.protobuf.Timestamp created_before = 3;
@@ -188,7 +189,7 @@ message ModelInfo {
   string repo = 3;
   // Input kinds the model accepts: IMAGE (and VIDEO, with a video
   // strategy), or TEXT.
-  repeated MediaKind accepts = 4;
+  repeated apollo.v1.MediaKind accepts = 4;
   // Disabled models are rejected at submit time.
   bool enabled = 5;
   // Weights currently in memory.

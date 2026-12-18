@@ -5,31 +5,16 @@ package apollo.v1;
 import "google/protobuf/timestamp.proto";
 
 // =============================================================================
-// Shared messages and enums for the apollo.v1 services.
+// Shared messages and enums for the apollo services.
 //
-// This file defines no services; it is imported by both `inference.proto` (the
-// `Inference` service the apollo server implements) and `webhook.proto` (the
-// `Webhook` service a receiver implements). Keeping the messages here lets each
-// service compile a self-contained FileDescriptorSet for reflection without the
-// two services leaking into each other's schema.
+// This file defines no services; the service files import it. Keeping the
+// messages here lets each service compile a self-contained FileDescriptorSet
+// for reflection without the services leaking into each other's schema. The
+// item-era messages of the Inference service (`Task`, `ModelResult`, ...) are
+// in `legacy/common.proto`, package `apollo.legacy.v1`.
 // =============================================================================
 
 // ---------------------------------- inputs -----------------------------------
-
-// A media input: what kind it is, and where its bytes come from. Text cannot
-// come from a `url`.
-message Media {
-  MediaKind kind = 1;
-  oneof source {
-    // Local path, `file://`, or `http(s)://`.
-    string url = 2;
-    // The content itself. Bounded by the gRPC message size (4 MiB by default);
-    // stream larger files with `ClassifyStream`.
-    bytes data = 3;
-  }
-  // Tried only if `url` cannot be fetched or decoded.
-  string fallback_url = 4;
-}
 
 enum MediaKind {
   MEDIA_KIND_UNSPECIFIED = 0;
@@ -46,60 +31,7 @@ message ModelList {
   repeated string names = 1;
 }
 
-// How much of a scan result to return.
-enum ResultView {
-  // Same as SUMMARY.
-  RESULT_VIEW_UNSPECIFIED = 0;
-  // The aggregated result and segments; per-sample results are left out.
-  RESULT_VIEW_SUMMARY = 1;
-  // Everything, including every classified sample.
-  RESULT_VIEW_FULL = 2;
-}
-
 // ---------------------------------- results ----------------------------------
-
-// One submitted input and everything known about it.
-message Task {
-  string id = 1;
-  TaskState state = 2;
-  // Why the task failed, when `state` is FAILED (e.g. the input could not be
-  // fetched). Individual model failures are reported on their result instead.
-  Error error = 3;
-  // One entry per model, in run order (pipeline order, or as requested), each
-  // with its own state; outputs appear as models complete.
-  repeated ModelResult results = 4;
-  // The pipeline the input runs through; empty for a plain set of models.
-  string pipeline = 5;
-  // The client's metadata from the request, unchanged.
-  map<string, string> metadata = 6;
-  // The client's idempotency key from the request, if any.
-  string request_id = 7;
-  google.protobuf.Timestamp created_at = 8;
-  google.protobuf.Timestamp updated_at = 9;
-  // Unset until the task is COMPLETED, FAILED or CANCELLED (and once it is
-  // DELETED).
-  google.protobuf.Timestamp finished_at = 10;
-  Progress progress = 11;
-  // Times the task was retried after a transient failure.
-  uint32 retries = 12;
-  // Lowercase-hex BLAKE3 of the input: the bytes fetched (from `url`, or
-  // `fallback_url` when that was used) or uploaded, or the UTF-8 text.
-  // Uploaded content (`media.data`, ClassifyStream) has it from the start;
-  // otherwise empty until the input has been read (and when it could not be).
-  string content_hash = 13;
-  // For a pipeline: the model whose `stop_if` gate fired, which made every
-  // model of the later steps SKIPPED. Empty when no gate fired (or before
-  // one did), and for a plain set of models.
-  string stopped_by = 14;
-  // For a pipeline: the revision of its definition the last run followed,
-  // "pl1:" and the SHA-256 (lowercase hex) of its steps in run order, each
-  // with its models, `input` and `stop_if` gate. It changes when the
-  // pipeline's steps do, not with the models' own settings (each result
-  // carries its model's `config_revision`). Compare it with
-  // `PipelineInfo.revision` from ListModels. Empty for a plain set of models,
-  // and until the pipeline starts.
-  string pipeline_revision = 15;
-}
 
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
@@ -115,83 +47,6 @@ enum TaskState {
   // Its data was removed with DeleteTask; only the id, request_id,
   // created_at and updated_at (when it was deleted) remain.
   TASK_STATE_DELETED = 6;
-}
-
-// How many of the task's models have finished (completed, failed or skipped).
-message Progress {
-  uint32 models_total = 1;
-  uint32 models_finished = 2;
-}
-
-// The outcome of one model on the task's input.
-message ModelResult {
-  // The model's name, as configured.
-  string model = 1;
-  ModelState state = 2;
-  // Why the model failed, when `state` is FAILED.
-  Error error = 3;
-  // Set when `state` is COMPLETED.
-  oneof output {
-    // An image (or other single input) classified once.
-    Classification classification = 4;
-    // An image classifier run over a video's sampled frames, or a text
-    // classifier over the parts of a video's text.
-    Scan scan = 5;
-    // The text a model read (OCR), from an image or a video's sampled frames.
-    TextOutput text = 6;
-  }
-  // The input's perceptual hashes, from a `pdq` model with `emit_hashes`: an
-  // image's hash, or the distinct hashes of a video's sampled frames. Set
-  // only then, when `state` is COMPLETED, in every view.
-  repeated PerceptualHash hashes = 7;
-  // From a `pdq` model with `hash_source = "database"`: the versions of its
-  // list the input was matched against. Set only then, when `state` is
-  // COMPLETED, in every view.
-  ListVersions list_versions = 8;
-  // Whether the model fired on this input: `triggered_labels` is not empty.
-  // Set only when `state` is COMPLETED, in every view.
-  bool triggered = 9;
-  // The label ids the model fired on, sorted, each once. Worked out when the
-  // model ran, with its config of then, so a later change of its trigger
-  // leaves the result as it was:
-  // - a classification: the model's trigger labels (`[models.<name>.trigger]`)
-  //   scoring at or above its threshold;
-  // - a scan (a video, or a video's text): the labels of its `segments`;
-  // - a `pdq` model: the categories it matched (on any sampled frame of a
-  //   video), with or without a trigger;
-  // - text a model read (OCR): none.
-  // A model without a trigger (other than `pdq`) never fires.
-  repeated uint32 triggered_labels = 10;
-  // From a `pdq` model, when `state` is COMPLETED: no usable hash could be
-  // made of the input (an image whose hash quality is below the model's
-  // `min_quality`, or a video none of whose sampled frames reached it), so
-  // it matched nothing because it could not be checked, not because it is
-  // clean.
-  bool low_quality = 11;
-  // The model's config revision in the config the result was given under:
-  // "cfg1:" and the SHA-256 (lowercase hex) of every setting that changes
-  // its output (architecture, repo and `revision`, the trigger, thresholds,
-  // labels, the video strategy's contents, the contents of its taxonomy or
-  // hash list, a database list's name, ...) and Apollo's own output
-  // version, but not the device or CPU it ran on: instances with the same
-  // config give the same revision. Compare it with `ModelInfo.config_revision`
-  // from ListModels to find results to check again after a change. A
-  // pipeline step that classifies text an earlier step read (`input`) also
-  // depends on that model: check it again when either revision differs. Set
-  // when `state` is COMPLETED, and when FAILED in the model's own run; empty
-  // otherwise, for a video scan resumed from frames an interrupted run saved
-  // (they may come from another config), and on results stored before it was
-  // recorded.
-  string config_revision = 12;
-  // From a `pdq` model, for each category it matched: the list entry that
-  // matched best (the fewest bits from the input; of those, the lowest hash).
-  // A video has each list entry any sampled frame matched, once, with the
-  // smallest distance a frame came to it and the time of the first frame that
-  // came that close. Ordered by category, then distance. Set only when
-  // `state` is COMPLETED, in every view; empty on results stored before it
-  // was recorded. The entry's reference is not given: look it up with
-  // Blocklist.GetHash.
-  repeated ListMatch matches = 13;
 }
 
 // A list entry a `pdq` model matched (from its `hash_list` file, or its list
@@ -220,18 +75,6 @@ message ListMatch {
 message ListVersions {
   uint64 min = 1;
   uint64 max = 2;
-}
-
-enum ModelState {
-  MODEL_STATE_UNSPECIFIED = 0;
-  MODEL_STATE_QUEUED = 1;
-  MODEL_STATE_PROCESSING = 2;
-  MODEL_STATE_COMPLETED = 3;
-  MODEL_STATE_FAILED = 4;
-  // Not run because an earlier pipeline step's gate fired.
-  MODEL_STATE_SKIPPED = 5;
-  // Not finished because the task was cancelled.
-  MODEL_STATE_CANCELLED = 6;
 }
 
 // A structured error. `kind` categorizes it for programmatic handling; `message`

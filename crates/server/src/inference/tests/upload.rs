@@ -1,5 +1,5 @@
-use apollo_proto::classify_chunk::Payload;
-use apollo_proto::{ClassifyChunk, Task};
+use apollo_proto::legacy::classify_chunk::Payload;
+use apollo_proto::legacy::{ClassifyChunk, Task};
 use tonic::Status;
 
 use crate::inference::inference_service::InferenceService;
@@ -138,7 +138,9 @@ async fn a_refused_stream_leaves_no_upload() {
     let svc = InferenceService::new(f.engine.clone());
     let init = || {
         Ok(ClassifyChunk {
-            payload: Some(Payload::Init(apollo_proto::ClassifyStreamInit::default())),
+            payload: Some(Payload::Init(
+                apollo_proto::legacy::ClassifyStreamInit::default(),
+            )),
         })
     };
     let cases: [(&str, Vec<_>, tonic::Code); 5] = [
@@ -232,8 +234,10 @@ async fn an_upload_is_checked_against_its_expected_hash_and_size() {
     refused(client.classify(inline).await);
     // A URL's content isn't in the request to check.
     let mut url = classify_data(&["nsfw"], "");
-    if let Some(apollo_proto::classify_request::Input::Media(m)) = &mut url.input {
-        m.source = Some(apollo_proto::media::Source::Url("https://x/a.png".into()));
+    if let Some(apollo_proto::legacy::classify_request::Input::Media(m)) = &mut url.input {
+        m.source = Some(apollo_proto::legacy::media::Source::Url(
+            "https://x/a.png".into(),
+        ));
     }
     url.expected_size = 3;
     let msg = refused(client.classify(url).await);

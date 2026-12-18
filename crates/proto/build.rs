@@ -1,8 +1,9 @@
-//! Compiles the `apollo.v1` protobuf schema into Rust (messages + gRPC
-//! server/client) via tonic-prost-build, and emits a SEPARATE, self-contained
-//! `FileDescriptorSet` per service so each side's gRPC reflection advertises only
-//! the service it serves:
-//!   * `inference_descriptor.bin` — shared messages + the `Inference` service.
+//! Compiles the `apollo.v1` and `apollo.legacy.v1` protobuf schema into Rust
+//! (messages + gRPC server/client) via tonic-prost-build, and emits a SEPARATE,
+//! self-contained `FileDescriptorSet` per service so each side's gRPC reflection
+//! advertises only the service it serves:
+//!   * `inference_descriptor.bin` — shared and legacy messages + the
+//!     `apollo.legacy.v1.Inference` service.
 //!   * `blocklist_descriptor.bin` — the `Blocklist` service and its messages.
 //!   * `webhook_descriptor.bin`   — shared messages + the `Webhook` service.
 //!
@@ -22,16 +23,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto_dir = manifest.join("..").join("..").join("proto");
 
     let common = proto_dir.join("common.proto");
-    let inference = proto_dir.join("inference.proto");
+    let legacy_common = proto_dir.join("legacy").join("common.proto");
+    let inference = proto_dir.join("legacy").join("inference.proto");
     let blocklist = proto_dir.join("blocklist.proto");
     let webhook = proto_dir.join("webhook.proto");
 
-    for p in [&common, &inference, &blocklist, &webhook] {
+    for p in [&common, &legacy_common, &inference, &blocklist, &webhook] {
         println!("cargo:rerun-if-changed={}", p.display());
     }
 
-    // Generate Rust once from all four files: the shared messages plus the
-    // three service stubs, all under the single `apollo.v1` module. Maps are BTreeMaps
+    // Generate Rust once from all five files: the shared messages, the legacy
+    // messages and the three service stubs, one file per package (`apollo.v1`,
+    // `apollo.legacy.v1`). Maps are BTreeMaps
     // so encoding is deterministic (entries sorted by key): webhook signatures
     // cover the encoded bytes, and a receiver can reproduce them by re-encoding.
     //
@@ -46,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(
             &[
                 common.clone(),
+                legacy_common.clone(),
                 inference.clone(),
                 blocklist.clone(),
                 webhook.clone(),
@@ -54,8 +58,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
 
     // Emit one self-contained descriptor set per service. `--include_imports`
-    // folds common.proto into the sets whose service imports it (blocklist.proto
-    // imports nothing), so no set references another service.
+    // folds the imported message files into each set (blocklist.proto imports
+    // nothing), so no set references another service.
     let protoc = env::var_os("PROTOC").unwrap_or_else(|| OsString::from("protoc"));
     descriptor_set(
         &protoc,

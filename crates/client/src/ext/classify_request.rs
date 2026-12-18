@@ -1,6 +1,7 @@
-use apollo_proto::classify_request::{Input, Run};
-use apollo_proto::media::Source;
-use apollo_proto::{ClassifyRequest, Media, MediaKind, ModelList, ResultView};
+use apollo_proto::legacy::classify_request::{Input, Run};
+use apollo_proto::legacy::media::Source;
+use apollo_proto::legacy::{ClassifyRequest, Media, ResultView};
+use apollo_proto::{MediaKind, ModelList};
 
 /// Constructors and chainable setters for [`ClassifyRequest`].
 ///

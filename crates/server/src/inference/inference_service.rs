@@ -20,9 +20,9 @@ use tonic::{Request, Response, Status};
 
 use apollo_domain::Input;
 use apollo_engine::{Engine, EngineError, Run, Submission, Submitted};
-use apollo_proto::classify_chunk::Payload;
-use apollo_proto::inference_server::{Inference, InferenceServer};
-use apollo_proto::{
+use apollo_proto::legacy::classify_chunk::Payload;
+use apollo_proto::legacy::inference_server::{Inference, InferenceServer};
+use apollo_proto::legacy::{
     CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteTaskRequest, GetTaskRequest,
     ListModelsRequest, ListModelsResponse, ListTasksRequest, ListTasksResponse, Task,
     WatchTaskRequest,

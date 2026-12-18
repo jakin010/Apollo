@@ -3,15 +3,15 @@ use apollo_engine::Catalog;
 use apollo_proto as pb;
 
 /// `ListModels`.
-pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
-    let trigger = |t: apollo_engine::Trigger| pb::Trigger {
+pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::legacy::ListModelsResponse {
+    let trigger = |t: apollo_engine::Trigger| pb::legacy::Trigger {
         labels: t.labels,
         threshold: t.threshold,
     };
     let models = catalog
         .models
         .into_iter()
-        .map(|m| pb::ModelInfo {
+        .map(|m| pb::legacy::ModelInfo {
             name: m.name,
             architecture: m.architecture.as_str().to_string(),
             repo: m.repo,
@@ -25,7 +25,7 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
             labels: m
                 .labels
                 .into_iter()
-                .map(|l| pb::Label {
+                .map(|l| pb::legacy::Label {
                     id: l.id,
                     name: l.name,
                 })
@@ -33,8 +33,8 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
             trigger: m.trigger.map(trigger),
             video_strategy: m.video_strategy.unwrap_or_default(),
             output: match m.output {
-                dom::OutputKind::Classification => pb::ModelOutputKind::Classification,
-                dom::OutputKind::Text => pb::ModelOutputKind::Text,
+                dom::OutputKind::Classification => pb::legacy::ModelOutputKind::Classification,
+                dom::OutputKind::Text => pb::legacy::ModelOutputKind::Text,
             } as i32,
             config_revision: m.config_revision.unwrap_or_default(),
         })
@@ -42,14 +42,14 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
     let pipelines = catalog
         .pipelines
         .into_iter()
-        .map(|p| pb::PipelineInfo {
+        .map(|p| pb::legacy::PipelineInfo {
             name: p.name,
             steps: p
                 .steps
                 .into_iter()
-                .map(|s| pb::PipelineStepInfo {
+                .map(|s| pb::legacy::PipelineStepInfo {
                     models: s.models,
-                    stop_if: s.stop_if.map(|g| pb::StopIf {
+                    stop_if: s.stop_if.map(|g| pb::legacy::StopIf {
                         model: g.model,
                         trigger: Some(trigger(g.trigger)),
                     }),
@@ -59,7 +59,7 @@ pub(crate) fn catalog_to_proto(catalog: Catalog) -> pb::ListModelsResponse {
             revision: p.revision,
         })
         .collect();
-    pb::ListModelsResponse { models, pipelines }
+    pb::legacy::ListModelsResponse { models, pipelines }
 }
 
 fn media_kind_to_proto(k: dom::MediaKind) -> pb::MediaKind {
