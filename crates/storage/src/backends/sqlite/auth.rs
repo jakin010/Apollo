@@ -1,13 +1,17 @@
 use std::time::SystemTime;
 
+use async_trait::async_trait;
+
 use apollo_domain::{Revocation, SystemTimeExt};
 
 use super::SqliteStorage;
 use crate::SharedKey;
 use crate::error::Result;
+use crate::store::AuthStore;
 
-impl SqliteStorage {
-    pub(super) async fn sqlite_auth_key(&self) -> Result<Option<SharedKey>> {
+#[async_trait]
+impl AuthStore for SqliteStorage {
+    async fn auth_key(&self) -> Result<Option<SharedKey>> {
         let row: Option<(String, Option<String>)> =
             sqlx::query_as("SELECT public_key, created_by FROM auth_key WHERE slot = 'current'")
                 .fetch_optional(&self.pool)
@@ -15,9 +19,7 @@ impl SqliteStorage {
         Ok(row.map(|(public_key, node)| SharedKey { public_key, node }))
     }
 
-    pub(super) async fn sqlite_publish_auth_key(
-        &self, public_key: &str, node: &str,
-    ) -> Result<SharedKey> {
+    async fn publish_auth_key(&self, public_key: &str, node: &str) -> Result<SharedKey> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO auth_key (slot, public_key, created_by, created_at)
@@ -36,7 +38,7 @@ impl SqliteStorage {
         Ok(SharedKey { public_key, node })
     }
 
-    pub(super) async fn sqlite_replace_auth_key(&self, public_key: &str, node: &str) -> Result<()> {
+    async fn replace_auth_key(&self, public_key: &str, node: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO auth_key (slot, public_key, created_by, created_at)
              VALUES ('current', ?, ?, ?)
@@ -51,7 +53,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub(super) async fn sqlite_add_revocation(&self, revocation: &Revocation) -> Result<()> {
+    async fn add_revocation(&self, revocation: &Revocation) -> Result<()> {
         sqlx::query(
             "INSERT INTO revocations (kind, value, revoked_at) VALUES (?, ?, ?)
              ON CONFLICT(kind, value) DO UPDATE SET revoked_at = excluded.revoked_at",
@@ -64,7 +66,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub(super) async fn sqlite_remove_revocation(&self, revocation: &Revocation) -> Result<bool> {
+    async fn remove_revocation(&self, revocation: &Revocation) -> Result<bool> {
         let res = sqlx::query("DELETE FROM revocations WHERE kind = ? AND value = ?")
             .bind(revocation.kind())
             .bind(revocation.value())
@@ -73,7 +75,7 @@ impl SqliteStorage {
         Ok(res.rows_affected() > 0)
     }
 
-    pub(super) async fn sqlite_revocations(&self) -> Result<Vec<Revocation>> {
+    async fn revocations(&self) -> Result<Vec<Revocation>> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT kind, value FROM revocations ORDER BY kind, value")
                 .fetch_all(&self.pool)

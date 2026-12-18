@@ -1,24 +1,24 @@
-//! SQLite backend (sqlx). Implements [`crate::Storage`].
+//! SQLite backend (sqlx): one file per concern of [`crate::store::Storage`].
 //!
-//! Schema: `tasks` 1—N `items` 1—N `model_results` 1—N `frames`, with
-//! `ON DELETE CASCADE` so retention is a single delete from `tasks`. The full set
-//! of requested models lives in `items.models_json`; `model_results` rows hold
-//! per-model progress and are overlaid onto a queued baseline when reconstructing
-//! a task, so a model that hasn't started yet still reads back as `Queued`.
+//! Schema: `tasks` 1—1 `task_inputs`, `tasks` 1—N `results`, `samples`, and
+//! 1—1 `outbox`, with `ON DELETE CASCADE` from `tasks`; `revisions`, `cache`,
+//! `url_cache`, blocklist and auth stand alone.
 
 mod auth;
 mod bind;
 mod blocklist;
 mod cache;
 mod clock;
-mod item;
 mod lease;
+mod outbox;
+mod result;
+mod revision;
 mod sample;
 mod schema;
 mod sqlite_storage;
 mod task;
+mod task_input;
 #[cfg(test)]
 mod tests;
-mod webhook;
 
 pub use sqlite_storage::SqliteStorage;

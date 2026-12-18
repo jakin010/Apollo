@@ -1,8 +1,8 @@
-use apollo_domain::Task;
+use apollo_domain::task::Task;
 
 use super::TaskCursor;
 
-/// One page of [`Storage::list_tasks`](crate::Storage::list_tasks).
+/// One page of [`TaskStore::list_tasks`](crate::store::TaskStore::list_tasks).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TaskPage {
     pub tasks: Vec<Task>,

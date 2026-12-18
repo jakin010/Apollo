@@ -18,6 +18,9 @@ surrealdb = { version = "4.0", default-features = false, features = ["protocol-w
 tokio = { workspace = true, features = ["time"] }
 # For `testing` (the `test-util` feature) only.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"], optional = true }
+tempfile = { version = "3", optional = true }
+# `catch_unwind`, so a scratch database is removed also after a failed test.
+futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # `net`, `io-util` and `sync` for the outage test's proxy.
@@ -28,9 +31,20 @@ tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [features]
-# `apollo_storage::testing` (a throwaway SurrealDB database), for other
-# crates' tests only.
-test-util = ["dep:rustls"]
+# `apollo_storage::testing` (throwaway SQLite and SurrealDB databases), for
+# tests only: other crates' and this crate's `backends` and `testing` tests.
+test-util = ["dep:futures", "dep:rustls", "dep:tempfile"]
+
+# The new store's contract: its databases come from `testing`.
+[[test]]
+name = "backends"
+path = "tests/backends/main.rs"
+required-features = ["test-util"]
+
+[[test]]
+name = "testing"
+path = "tests/testing.rs"
+required-features = ["test-util"]
 
 [lints]
 workspace = true

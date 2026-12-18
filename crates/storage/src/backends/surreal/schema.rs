@@ -1,6 +1,21 @@
-use super::SurrealStorage;
-use super::conflict::retry_conflicts;
-use crate::error::Result;
+//! The fresh schema. Tables are schemaless; their fields are the columns of
+//! the SQLite schema, with the same names. Flags are bools; times are unix
+//! seconds, except lease and claim expiries, which are datetimes on the
+//! database clock.
+//!
+//! The record id is the table's key, and its `id` field fixes the key's shape:
+//! `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`,
+//! `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`,
+//! `outbox:⟨task_id⟩`, `cache:[content_hash, model, sr1]` and
+//! `url_cache:[url_hash, model, sr1]`. The key's parts are stored as fields
+//! too, so queries select them back without parsing record ids.
+//!
+//! There are no foreign keys: a task's delete removes its `task_inputs`,
+//! `results`, `samples` and `outbox` records itself.
+
+/// Tables of the item-era store. A database that holds one was written by the
+/// legacy store, which this schema does not migrate.
+pub(super) const LEGACY_TABLES: &[&str] = &["item", "model_result", "frame"];
 
 /// The shared auth tables: the public key (one record, `auth_key:current`)
 /// and the token revocations (`revocation:[kind, value]`).
@@ -12,80 +27,61 @@ macro_rules! auth_schema {
     };
 }
 
-/// Idempotent schema: schemaless tables plus the indexes the queries rely on.
-/// `IF NOT EXISTS` makes re-running a no-op.
-const SCHEMA: &str = concat!(
+/// Only the shared auth tables, for the CLI, which runs no full migration.
+pub(super) const AUTH_SCHEMA: &str = auth_schema!();
+
+/// `IF NOT EXISTS` makes running it again a no-op.
+pub(super) const SCHEMA: &str = concat!(
     auth_schema!(),
     "
-    DEFINE TABLE IF NOT EXISTS task SCHEMALESS;
-    DEFINE TABLE IF NOT EXISTS item SCHEMALESS;
-    DEFINE TABLE IF NOT EXISTS model_result SCHEMALESS;
-    DEFINE TABLE IF NOT EXISTS frame SCHEMALESS;
+    DEFINE TABLE IF NOT EXISTS tasks SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE tasks TYPE string;
+    DEFINE INDEX IF NOT EXISTS tasks_owner_request ON TABLE tasks
+        FIELDS owner, request_id UNIQUE;
+    -- A unique index skips a record where any of its fields is NONE or NULL,
+    -- so tasks without an owner get a field and an index of their own.
+    DEFINE FIELD IF NOT EXISTS anonymous_request ON TABLE tasks
+        VALUE IF $this.owner = NONE OR $this.owner = NULL THEN $this.request_id ELSE NONE END;
+    DEFINE INDEX IF NOT EXISTS tasks_anonymous_request ON TABLE tasks
+        FIELDS anonymous_request UNIQUE;
+    DEFINE INDEX IF NOT EXISTS tasks_state ON TABLE tasks FIELDS state;
+    DEFINE INDEX IF NOT EXISTS tasks_created ON TABLE tasks FIELDS created_at;
+
+    DEFINE TABLE IF NOT EXISTS task_inputs SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE task_inputs TYPE string;
+
+    -- Shared by every task that runs the plan, so never removed with one.
+    DEFINE TABLE IF NOT EXISTS revisions SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE revisions TYPE string;
+
+    DEFINE TABLE IF NOT EXISTS results SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE results TYPE [string, string, string];
+    DEFINE INDEX IF NOT EXISTS results_task ON TABLE results FIELDS task_id;
+    DEFINE INDEX IF NOT EXISTS results_content ON TABLE results FIELDS content_hash;
+
+    DEFINE TABLE IF NOT EXISTS samples SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE samples TYPE [string, string, string, int];
+    DEFINE INDEX IF NOT EXISTS samples_slot ON TABLE samples FIELDS task_id, unit, step;
+
+    -- The task's one FINISHED event.
+    DEFINE TABLE IF NOT EXISTS outbox SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE outbox TYPE string;
+    DEFINE INDEX IF NOT EXISTS outbox_pending ON TABLE outbox FIELDS delivered, created_at;
+
     DEFINE TABLE IF NOT EXISTS cache SCHEMALESS;
-    DEFINE TABLE IF NOT EXISTS url_cache SCHEMALESS;
-    DEFINE INDEX IF NOT EXISTS task_state ON TABLE task FIELDS state;
-    DEFINE INDEX IF NOT EXISTS task_created ON TABLE task FIELDS created_at;
-    DEFINE INDEX IF NOT EXISTS task_request ON TABLE task FIELDS request_id;
-    DEFINE INDEX IF NOT EXISTS item_task ON TABLE item FIELDS task_id;
-    DEFINE INDEX IF NOT EXISTS item_state ON TABLE item FIELDS state;
-    DEFINE INDEX IF NOT EXISTS item_webhook ON TABLE item FIELDS webhook_delivered, state;
-    DEFINE INDEX IF NOT EXISTS mr_item ON TABLE model_result FIELDS task_id, item_idx;
-    DEFINE INDEX IF NOT EXISTS frame_key ON TABLE frame FIELDS task_id, item_idx, label;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE cache TYPE [string, string, string];
     DEFINE INDEX IF NOT EXISTS cache_content ON TABLE cache FIELDS content_hash;
+
+    -- URL hints by the content they point at (removed with a deleted task's
+    -- content).
+    DEFINE TABLE IF NOT EXISTS url_cache SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE url_cache TYPE [string, string, string];
     DEFINE INDEX IF NOT EXISTS url_cache_content ON TABLE url_cache FIELDS content_hash;
+
+    -- PDQ blocklists: `pdq_list:⟨list⟩` and `pdq_entry:[list, hash]`.
     DEFINE TABLE IF NOT EXISTS pdq_list SCHEMALESS;
     DEFINE TABLE IF NOT EXISTS pdq_entry SCHEMALESS;
     DEFINE INDEX IF NOT EXISTS pdq_entry_version ON TABLE pdq_entry FIELDS list, version, hash;
     DEFINE INDEX IF NOT EXISTS pdq_entry_reference ON TABLE pdq_entry FIELDS list, reference;
-    DEFINE TABLE IF NOT EXISTS migration SCHEMALESS;
 "
 );
-
-/// Clear the reference of tombstones written before removals dropped it,
-/// once: `migration:tombstone_references` records that it ran, so later
-/// starts don't read every `pdq_entry` record again. The update is
-/// idempotent, so stopping between it and the record only means it runs
-/// again on the next start.
-const CLEAR_TOMBSTONE_REFERENCES: &str = "
-    IF !(SELECT VALUE done FROM ONLY migration:tombstone_references) {
-        UPDATE pdq_entry SET reference = NONE WHERE removed = true AND reference != NONE
-            RETURN NONE;
-        UPSERT migration:tombstone_references SET done = true RETURN NONE;
-    };
-";
-
-impl SurrealStorage {
-    /// Define the shared auth tables only (for the CLI, which runs no full
-    /// migration).
-    pub(crate) async fn define_auth_tables(&self) -> Result<()> {
-        retry_conflicts(|| async {
-            self.db
-                .query(auth_schema!())
-                .await
-                .and_then(surrealdb::IndexedResults::check)
-        })
-        .await?;
-        Ok(())
-    }
-
-    pub(super) async fn surreal_migrate(&self) -> Result<()> {
-        // Instances starting together on a new database define the schema at
-        // the same moment, and SurrealDB refuses some of them with a write
-        // conflict: try again, a little later.
-        retry_conflicts(|| async {
-            self.db
-                .query(SCHEMA)
-                .await
-                .and_then(surrealdb::IndexedResults::check)
-        })
-        .await?;
-        retry_conflicts(|| async {
-            self.db
-                .query(CLEAR_TOMBSTONE_REFERENCES)
-                .await
-                .and_then(surrealdb::IndexedResults::check)
-        })
-        .await?;
-        Ok(())
-    }
-}

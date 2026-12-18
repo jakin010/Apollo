@@ -1,0 +1,23 @@
+use async_trait::async_trait;
+
+use super::SurrealStorage;
+use super::dto::TaskInputRow;
+use crate::dto::TaskInput;
+use crate::error::Result;
+use crate::store::TaskInputStore;
+
+#[async_trait]
+impl TaskInputStore for SurrealStorage {
+    async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>> {
+        let row: Option<TaskInputRow> = self
+            .db
+            .query(
+                "SELECT spec_json, passthrough_json
+                 FROM ONLY type::record('task_inputs', $id)",
+            )
+            .bind(("id", task_id.to_string()))
+            .await?
+            .take(0)?;
+        row.map(TaskInput::try_from).transpose()
+    }
+}

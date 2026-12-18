@@ -1,10 +1,13 @@
 use std::time::SystemTime;
 
+use async_trait::async_trait;
+
 use apollo_domain::{BlockedHash, BlocklistChange, BlocklistWrite, ListHeader, SystemTimeExt};
 
 use super::SqliteStorage;
 use crate::error::{Result, StorageError};
 use crate::ext::StoredIntExt;
+use crate::store::BlocklistStore;
 use crate::{ChangeCursor, ListVersion, PageCursor};
 
 /// A blocklist entry row of the stored shape (rows written by hand may not
@@ -15,8 +18,9 @@ const PDQ_ENTRY_VALID: &str = "typeof(hash) = 'text' AND length(hash) = 64
     AND typeof(version) = 'integer' AND removed IN (0, 1)
     AND (reference IS NULL OR typeof(reference) = 'text')";
 
-impl SqliteStorage {
-    pub(super) async fn sqlite_blocklist_create(&self, list: &str) -> Result<ListHeader> {
+#[async_trait]
+impl BlocklistStore for SqliteStorage {
+    async fn blocklist_create(&self, list: &str) -> Result<ListHeader> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO pdq_list (list, version, epoch, count, purged_version, created_at)
@@ -31,12 +35,12 @@ impl SqliteStorage {
         header.ok_or_else(|| StorageError::NoSuchList(list.to_string()))
     }
 
-    pub(super) async fn sqlite_blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
+    async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
         let mut conn = self.pool.acquire().await?;
         Self::list_header(&mut conn, list).await
     }
 
-    pub(super) async fn sqlite_blocklist_apply(
+    async fn blocklist_apply(
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
         let BlocklistWrite { adds, removes } = BlocklistWrite::new(adds, removes)?;
@@ -131,7 +135,7 @@ impl SqliteStorage {
         })
     }
 
-    pub(super) async fn sqlite_blocklist_remove_reference(
+    async fn blocklist_remove_reference(
         &self, list: &str, reference: &str, actor: &str,
     ) -> Result<(ListVersion, Vec<String>)> {
         if reference.is_empty() {
@@ -190,7 +194,7 @@ impl SqliteStorage {
         ))
     }
 
-    pub(super) async fn sqlite_blocklist_changes(
+    async fn blocklist_changes(
         &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
         let Some(cursor) = ChangeCursor::new(after, limit) else {
@@ -224,7 +228,7 @@ impl SqliteStorage {
             .collect()
     }
 
-    pub(super) async fn sqlite_blocklist_page(
+    async fn blocklist_page(
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
         let cursor = PageCursor::new(after_hash, limit);
@@ -250,9 +254,7 @@ impl SqliteStorage {
             .collect()
     }
 
-    pub(super) async fn sqlite_blocklist_get(
-        &self, list: &str, hash: &str,
-    ) -> Result<Option<BlockedHash>> {
+    async fn blocklist_get(&self, list: &str, hash: &str) -> Result<Option<BlockedHash>> {
         let row: Option<(String, i64, Option<String>)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT hash, category, reference FROM pdq_entry
@@ -271,7 +273,9 @@ impl SqliteStorage {
         })
         .transpose()
     }
+}
 
+impl SqliteStorage {
     /// The header of `list`, if it exists.
     async fn list_header(
         conn: &mut sqlx::SqliteConnection, list: &str,

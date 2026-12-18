@@ -301,6 +301,7 @@ dependencies = [
  "apollo-config",
  "apollo-domain",
  "async-trait",
+ "futures",
  "rustls",
  "serde_json",
  "sqlx",

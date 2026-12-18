@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use apollo_domain::{BlockedHash, BlocklistChange, BlocklistWrite, ListHeader};
 
 use super::SurrealStorage;
@@ -7,6 +9,7 @@ use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{AppliedRow, ChangeRow, EntryInsert, EntryRow, ListHeaderRow, RemovedRow};
 use crate::error::{Result, StorageError};
 use crate::ext::StoredIntExt;
+use crate::store::BlocklistStore;
 use crate::{ChangeCursor, ListVersion, PageCursor};
 
 /// Apply a blocklist write (`$adds`, `$removes`) to `$list` as `$actor`, in
@@ -94,8 +97,9 @@ const BLOCKLIST_REMOVE_REFERENCE: &str = concat!(
 "
 );
 
-impl SurrealStorage {
-    pub(super) async fn surreal_blocklist_create(&self, list: &str) -> Result<ListHeader> {
+#[async_trait]
+impl BlocklistStore for SurrealStorage {
+    async fn blocklist_create(&self, list: &str) -> Result<ListHeader> {
         // CREATE on the one record id is the create-if-absent.
         let mut tries = 0;
         loop {
@@ -114,7 +118,7 @@ impl SurrealStorage {
             // failed commit when the two overlapped); or ours went through
             // and its answer was lost: look.
             let err = created.err();
-            if let Some(header) = self.surreal_blocklist_header(list).await? {
+            if let Some(header) = self.blocklist_header(list).await? {
                 return Ok(header);
             }
             let Some(e) = err else {
@@ -128,7 +132,7 @@ impl SurrealStorage {
         }
     }
 
-    pub(super) async fn surreal_blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
+    async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>> {
         let mut resp = self
             .db
             .query(
@@ -141,7 +145,7 @@ impl SurrealStorage {
         row.map(ListHeader::try_from).transpose()
     }
 
-    pub(super) async fn surreal_blocklist_apply(
+    async fn blocklist_apply(
         &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
     ) -> Result<ListVersion> {
         let BlocklistWrite { adds, removes } = BlocklistWrite::new(adds, removes)?;
@@ -188,7 +192,7 @@ impl SurrealStorage {
         }
     }
 
-    pub(super) async fn surreal_blocklist_remove_reference(
+    async fn blocklist_remove_reference(
         &self, list: &str, reference: &str, actor: &str,
     ) -> Result<(ListVersion, Vec<String>)> {
         if reference.is_empty() {
@@ -230,7 +234,7 @@ impl SurrealStorage {
         }
     }
 
-    pub(super) async fn surreal_blocklist_changes(
+    async fn blocklist_changes(
         &self, list: &str, after: (u64, &str), limit: usize,
     ) -> Result<Vec<BlocklistChange>> {
         let Some(cursor) = ChangeCursor::new(after, limit) else {
@@ -275,7 +279,7 @@ impl SurrealStorage {
             .collect()
     }
 
-    pub(super) async fn surreal_blocklist_page(
+    async fn blocklist_page(
         &self, list: &str, after_hash: Option<&str>, limit: usize,
     ) -> Result<Vec<BlockedHash>> {
         let cursor = PageCursor::new(after_hash, limit);
@@ -308,9 +312,7 @@ impl SurrealStorage {
             .collect()
     }
 
-    pub(super) async fn surreal_blocklist_get(
-        &self, list: &str, hash: &str,
-    ) -> Result<Option<BlockedHash>> {
+    async fn blocklist_get(&self, list: &str, hash: &str) -> Result<Option<BlockedHash>> {
         // The one record by its id; a row whose fields don't match its id
         // (written by hand) reads as none, as in a page.
         let mut resp = self

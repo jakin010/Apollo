@@ -17,6 +17,11 @@ pub enum StorageError {
     #[error("task '{0}' already exists")]
     TaskExists(String),
 
+    /// [`crate::store::TaskStore::create_task`]: the owner already has a task
+    /// with this `request_id`.
+    #[error("request_id `{0}` is already taken by another task")]
+    RequestExists(String),
+
     /// The database didn't answer in time, so it may be unreachable:
     /// connecting at startup, or a client's call (the engine's), within
     /// `[database].timeout`; or a takeover's read, within a lease.
@@ -44,6 +49,26 @@ pub enum StorageError {
 
     #[error("unsupported backend '{0}' (not implemented in this version)")]
     UnsupportedBackend(String),
+}
+
+impl StorageError {
+    /// [`crate::store::TaskStore::set_task_state`] was asked for a terminal
+    /// state, which only finishing a task sets.
+    pub(crate) fn terminal_state(state: apollo_domain::TaskState) -> Self {
+        Self::Invalid(format!(
+            "task state `{}` is terminal; only finishing a task sets it",
+            state.as_str()
+        ))
+    }
+
+    /// [`crate::store::TaskStore::finish_task`] was asked for a state a task
+    /// doesn't finish in.
+    pub(crate) fn not_a_finish(state: apollo_domain::TaskState) -> Self {
+        Self::Invalid(format!(
+            "a task finishes as `completed`, `failed` or `cancelled`, not `{}`",
+            state.as_str()
+        ))
+    }
 }
 
 impl From<apollo_domain::BlocklistWriteError> for StorageError {

@@ -1,84 +1,629 @@
-use apollo_domain::{Classification, ModelOutput, ModelResult, ModelState, TaskError};
-use apollo_storage::{Fence, Storage};
+//! Step results and `write_batch`.
 
-use crate::{OPEN, sample_task};
+use std::time::Duration;
 
-/// What fired on a result, the config revision it was given under, and
-/// whose gate stopped a pipeline, through creation, updates and failure.
-pub(super) async fn exercise_results(store: &dyn Storage) {
-    // Results a task is created with keep what fired, and their revision.
-    let mut r1 = sample_task("R1");
-    let mut fired = ModelResult::done(ModelOutput::Classification(Classification::default()));
-    fired.triggered_labels = vec![2, 9];
-    fired.low_quality = true;
-    fired.config_revision = Some(format!("cfg1:{}", "b".repeat(64)));
-    r1.items[0].results.insert("general".into(), fired.clone());
-    store.create_task(&r1, None, None).await.unwrap();
-    let got = store.get_task("R1").await.unwrap().unwrap();
-    assert_eq!(got.items[0].results["general"], fired);
-    assert_eq!(got.items[0].results["nsfw"], ModelResult::queued());
-    assert_eq!(got.items[0].stopped_by, None);
-    assert_eq!(got.items[0].content_hash, None);
+use apollo_domain::TaskError;
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{Basis, Input, RunProfile, SkipReason, StepState, Task, TaskKind};
+use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
+use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::{ClaimMode, Fence, Lease};
 
-    // An item that arrives with its content hash (an upload hashed while it
-    // was staged) has it stored with the task.
-    let mut hashed = sample_task("R-hashed");
-    hashed.items[0].content_hash = Some("cd56".into());
-    store.create_task(&hashed, None, None).await.unwrap();
-    assert_eq!(
-        store.get_task("R-hashed").await.unwrap().unwrap().items[0]
-            .content_hash
-            .as_deref(),
-        Some("cd56")
-    );
+use super::{Backend, Raw, on_every_backend};
 
-    // Failing the item keeps the results it leaves alone; a model failed
-    // with it has nothing fired, whatever an earlier write of it said.
-    let mut half = ModelResult::done(ModelOutput::Classification(Classification::default()));
-    half.triggered_labels = vec![4];
-    half.config_revision = Some("cfg1:half".into());
-    store
-        .upsert_model_result("R1", 0, "nsfw", &half, Fence::Unchecked)
+pub(crate) const TOKEN: &str = "claim-1";
+
+pub(crate) fn lease(token: &str) -> Lease<'_> {
+    Lease {
+        token,
+        node: "node-a",
+        process: "p1",
+        ttl: Duration::from_secs(60),
+    }
+}
+
+/// Creates the task `id`, claimed as [`TOKEN`].
+pub(crate) async fn claimed_task(backend: &Backend, id: &str) {
+    let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    backend
+        .store
+        .create_task(
+            &task,
+            &TaskInput::new(Input::Text("t".into())),
+            Some(&lease(TOKEN)),
+            None,
+        )
         .await
         .unwrap();
-    store
-        .set_item_stopped_by("R1", 0, Some("general"), Fence::Unchecked)
-        .await
-        .unwrap();
-    let err = TaskError::custom("boom");
-    assert!(
-        store
-            .set_item_failed("R1", 0, &err, &["nsfw".to_string()], Fence::Unchecked, OPEN)
+}
+
+pub(crate) fn slot(part: u32, step: &str) -> Slot {
+    Slot::Unit {
+        unit: Unit::Part(part),
+        step: step.parse().unwrap(),
+    }
+}
+
+/// The task's change marker and `updated_at`.
+pub(crate) async fn changes(backend: &Backend, id: &str) -> (i64, i64) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query_as("SELECT changes, updated_at FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+        Raw::Surreal { client, .. } => {
+            let row: Vec<i64> = client
+                .query("RETURN [type::record('tasks', $id).changes, type::record('tasks', $id).updated_at]")
+                .bind(("id", id.to_string()))
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            (row[0], row[1])
+        }
+    }
+}
+
+/// Sets `updated_at` of the task `id`, so a write that advances it shows.
+async fn set_updated_at(backend: &Backend, id: &str, updated_at: i64) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
+                .bind(updated_at)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        Raw::Surreal { client, .. } => {
+            client
+                .query("UPDATE type::record('tasks', $id) SET updated_at = $ts")
+                .bind(("id", id.to_string()))
+                .bind(("ts", updated_at))
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+        }
+    }
+}
+
+/// Clears the claim on the task `id`, as a hand-back does.
+pub(crate) async fn clear_claim(backend: &Backend, id: &str) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query("UPDATE tasks SET claim = NULL WHERE id = ?")
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        Raw::Surreal { client, .. } => {
+            client
+                .query("UPDATE type::record('tasks', $id) SET claim = NONE")
+                .bind(("id", id.to_string()))
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+        }
+    }
+}
+
+/// Makes the database refuse a row of `table` whose `column` is `value`, so
+/// a write fails part-way through.
+pub(crate) async fn refuse(backend: &Backend, table: &str, column: &str, value: &str) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER refuse_{table} BEFORE INSERT ON {table}
+                 WHEN NEW.{column} = {value}
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            )))
+            .execute(pool)
             .await
-            .unwrap()
-    );
-    let got = store.get_task("R1").await.unwrap().unwrap();
-    assert_eq!(got.items[0].results["general"], fired);
-    let failed = &got.items[0].results["nsfw"];
-    assert_eq!(failed.state, ModelState::Failed);
-    assert!(failed.triggered_labels.is_empty() && !failed.low_quality);
-    assert_eq!(failed.config_revision, None);
-    assert_eq!(got.items[0].stopped_by.as_deref(), Some("general"));
+            .unwrap();
+        }
+        Raw::Surreal { client, .. } => {
+            client
+                .query(format!(
+                    "DEFINE FIELD {column} ON TABLE {table} ASSERT $value != {value}"
+                ))
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+        }
+    }
+}
 
-    // A failed result keeps the revision its run recorded.
-    let mut own = ModelResult::failed(TaskError::custom("model errored"));
-    own.config_revision = Some("cfg1:own".into());
-    store
-        .upsert_model_result("R1", 0, "general", &own, Fence::Unchecked)
-        .await
-        .unwrap();
-    let got = store.get_task("R1").await.unwrap().unwrap();
-    assert_eq!(got.items[0].results["general"], own);
+fn classification(score: f32) -> Value {
+    Value::Classification(Classification::new(vec![
+        Prediction::new(1, "nsfw", score),
+        Prediction::new(0, "safe", 1.0 - score),
+    ]))
+}
 
-    // A name stored can be cleared again.
-    assert!(
-        store
-            .set_item_stopped_by("R1", 0, None, Fence::Unchecked)
+fn update(state: StepState) -> Update {
+    Update {
+        model: "nsfw".parse().unwrap(),
+        from_model: None,
+        state,
+        value: None,
+        triggered: Vec::new(),
+        content_hash: None,
+        low_quality: false,
+        mr1: None,
+        complete: false,
+        basis: None,
+        error: None,
+        retries: 0,
+    }
+}
+
+fn done(score: f32) -> Update {
+    Update {
+        value: Some(classification(score)),
+        triggered: vec![1],
+        content_hash: Some("c".repeat(64)),
+        mr1: Some("mr1-a".into()),
+        complete: true,
+        ..update(StepState::Done)
+    }
+}
+
+fn failed(message: &str) -> Update {
+    Update {
+        error: Some(TaskError::custom(message)),
+        retries: 2,
+        ..update(StepState::Failed)
+    }
+}
+
+fn skipped(by: &str) -> Update {
+    update(StepState::Skipped(SkipReason::Gated {
+        by: by.parse().unwrap(),
+    }))
+}
+
+#[tokio::test]
+async fn a_batch_writes_every_slot_and_reads_back_in_slot_order() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let ocr = Update {
+            model: "ocr".parse().unwrap(),
+            value: Some(Value::Text(TextOutput::still("read"))),
+            low_quality: true,
+            basis: Some(Basis::Dataset),
+            ..done(0.5)
+        };
+        let tox = Update {
+            model: "toxicity".parse().unwrap(),
+            from_model: Some("ocr".parse().unwrap()),
+            ..done(0.1)
+        };
+        let batch = vec![
+            (slot(10, "nsfw"), done(0.9)),
+            (slot(2, "tox"), tox),
+            (slot(2, "ocr"), ocr),
+            (slot(0, "nsfw"), update(StepState::Running)),
+            (slot(1, "nsfw"), failed("the model failed")),
+            (slot(1, "tox"), skipped("nsfw")),
+            (slot(3, "nsfw"), update(StepState::Cancelled)),
+            (slot(4, "nsfw"), update(StepState::Queued)),
+        ];
+        let written = backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &batch)
             .await
-            .unwrap()
-    );
-    assert_eq!(
-        store.get_task("R1").await.unwrap().unwrap().items[0].stopped_by,
-        None
-    );
+            .unwrap();
+        assert!(written, "{}", backend.name);
+        let mut expected = batch.clone();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            backend.store.results("t1").await.unwrap(),
+            expected,
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_batch_advances_the_change_marker_once_whatever_its_size() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        set_updated_at(&backend, "t1", 0).await;
+        let batch: Vec<_> = (0..7)
+            .map(|part| (slot(part, "nsfw"), update(StepState::Running)))
+            .collect();
+        assert!(
+            backend
+                .store
+                .write_batch("t1", Fence::Claim(TOKEN), &batch)
+                .await
+                .unwrap()
+        );
+        let (count, updated_at) = changes(&backend, "t1").await;
+        assert_eq!(count, 1, "{}", backend.name);
+        assert!(updated_at > 0, "{}", backend.name);
+        let one = [(slot(0, "nsfw"), done(0.2))];
+        backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &one)
+            .await
+            .unwrap();
+        assert_eq!(changes(&backend, "t1").await.0, 2, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stale_cleared_or_missing_claim_writes_nothing_and_says_so() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let batch = [(slot(0, "nsfw"), done(0.9)), (slot(0, "ocr"), done(0.1))];
+        let store = &backend.store;
+        assert!(
+            !store
+                .write_batch("t1", Fence::Claim("other"), &batch)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .write_batch("none", Fence::Claim(TOKEN), &batch)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .write_batch("none", Fence::Unchecked, &batch)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store.results("t1").await.unwrap().is_empty(),
+            "{}",
+            backend.name
+        );
+        assert!(
+            store.results("none").await.unwrap().is_empty(),
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+
+        clear_claim(&backend, "t1").await;
+        assert!(
+            !store
+                .write_batch("t1", Fence::Claim(TOKEN), &batch)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store.results("t1").await.unwrap().is_empty(),
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+
+        // Unchecked writes whatever the claim.
+        assert!(
+            store
+                .write_batch("t1", Fence::Unchecked, &batch)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.results("t1").await.unwrap().len(),
+            2,
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_empty_batch_writes_nothing() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let written = backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &[])
+            .await
+            .unwrap();
+        assert!(!written, "{}", backend.name);
+        assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_slot_keeps_its_first_finish() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        let first = [
+            (slot(0, "a"), done(0.9)),
+            (slot(0, "b"), failed("first")),
+            (slot(0, "c"), skipped("a")),
+            (slot(0, "d"), update(StepState::Cancelled)),
+            (slot(0, "e"), update(StepState::Queued)),
+        ];
+        store.write_batch("t1", fence, &first).await.unwrap();
+        // Later writes to every slot, finished or not; and two writes to one
+        // slot in one batch, where the first finishes it.
+        let later = [
+            (slot(0, "a"), update(StepState::Running)),
+            (slot(0, "b"), done(0.1)),
+            (slot(0, "c"), failed("later")),
+            (slot(0, "d"), done(0.2)),
+            (slot(0, "e"), update(StepState::Running)),
+            (slot(0, "f"), done(0.3)),
+            (slot(0, "f"), failed("too late")),
+        ];
+        assert!(store.write_batch("t1", fence, &later).await.unwrap());
+        let mut expected = vec![
+            first[0].clone(),
+            first[1].clone(),
+            first[2].clone(),
+            first[3].clone(),
+            later[4].clone(),
+            later[5].clone(),
+        ];
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            expected,
+            "{}",
+            backend.name
+        );
+        // An unfinished slot moves on until it finishes.
+        let finish = [(slot(0, "e"), done(0.4))];
+        store.write_batch("t1", fence, &finish).await.unwrap();
+        expected[4] = finish[0].clone();
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            expected,
+            "{}",
+            backend.name
+        );
+        // Unchecked doesn't overwrite a finish either.
+        let unchecked = [(slot(0, "a"), failed("unchecked"))];
+        store
+            .write_batch("t1", Fence::Unchecked, &unchecked)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            expected,
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_batch_that_fails_part_way_writes_nothing() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        store
+            .write_batch(
+                "t1",
+                Fence::Claim(TOKEN),
+                &[(slot(0, "a"), update(StepState::Running))],
+            )
+            .await
+            .unwrap();
+        refuse(&backend, "results", "step", "'boom'").await;
+        let batch = [
+            (slot(0, "a"), done(0.9)),
+            (slot(1, "a"), done(0.8)),
+            (slot(0, "boom"), done(0.7)),
+            (slot(2, "a"), done(0.6)),
+        ];
+        let result = store.write_batch("t1", Fence::Claim(TOKEN), &batch).await;
+        assert!(result.is_err(), "{}: {result:?}", backend.name);
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            [(slot(0, "a"), update(StepState::Running))],
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn results_are_the_tasks_own() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        claimed_task(&backend, "t2").await;
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        store
+            .write_batch("t1", fence, &[(slot(0, "a"), done(0.1))])
+            .await
+            .unwrap();
+        store
+            .write_batch("t2", fence, &[(slot(0, "a"), done(0.2))])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            [(slot(0, "a"), done(0.1))],
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t2").await.0, 1, "{}", backend.name);
+        assert!(store.results("t3").await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_holder_reads_back_the_slots_finished_before_the_takeover() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let before = [
+            (slot(0, "nsfw"), done(0.9)),
+            (slot(0, "ocr"), done(0.1)),
+            (slot(0, "tox"), update(StepState::Running)),
+        ];
+        assert!(
+            store
+                .write_batch("t1", Fence::Claim(TOKEN), &before)
+                .await
+                .unwrap()
+        );
+
+        let taken = store
+            .claim_task("t1", &lease("claim-2"), ClaimMode::Force, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(taken.is_some(), "{}", backend.name);
+
+        // The first holder writes nothing any more.
+        let stale = [
+            (slot(0, "tox"), failed("stale")),
+            (slot(1, "nsfw"), done(0.5)),
+        ];
+        assert!(
+            !store
+                .write_batch("t1", Fence::Claim(TOKEN), &stale)
+                .await
+                .unwrap()
+        );
+
+        let read = store.results("t1").await.unwrap();
+        assert_eq!(read, before, "{}", backend.name);
+        let finished: Vec<_> = read
+            .iter()
+            .filter(|(_, update)| update.state.is_finished())
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        assert_eq!(
+            finished,
+            [slot(0, "nsfw"), slot(0, "ocr")],
+            "{}",
+            backend.name
+        );
+
+        // The new holder reruns only the unfinished slot.
+        let rerun = [(slot(0, "tox"), done(0.3))];
+        assert!(
+            store
+                .write_batch("t1", Fence::Claim("claim-2"), &rerun)
+                .await
+                .unwrap()
+        );
+        let mut expected = before.to_vec();
+        expected[2] = rerun[0].clone();
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            expected,
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_batches_each_land_and_bump_once() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let batches: Vec<Vec<(Slot, Update)>> = (0..8)
+            .map(|part| {
+                vec![
+                    (slot(part, "a"), done(0.1)),
+                    (slot(part, "b"), update(StepState::Running)),
+                ]
+            })
+            .collect();
+        let written = futures::future::join_all(
+            batches
+                .iter()
+                .map(|batch| store.write_batch("t1", Fence::Claim(TOKEN), batch)),
+        )
+        .await;
+        for written in written {
+            assert!(written.unwrap(), "{}", backend.name);
+        }
+        assert_eq!(
+            store.results("t1").await.unwrap().len(),
+            16,
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 8, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn racing_finishes_of_one_slot_leave_exactly_one() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let finishes: Vec<[(Slot, Update); 1]> = (0..6)
+            .map(|i| {
+                if i % 2 == 0 {
+                    [(slot(0, "a"), done(0.1 * i as f32))]
+                } else {
+                    [(slot(0, "a"), failed(&format!("writer {i}")))]
+                }
+            })
+            .collect();
+        futures::future::join_all(
+            finishes
+                .iter()
+                .map(|batch| store.write_batch("t1", Fence::Claim(TOKEN), batch)),
+        )
+        .await
+        .into_iter()
+        .for_each(|written| assert!(written.unwrap()));
+        let read = store.results("t1").await.unwrap();
+        assert_eq!(read.len(), 1, "{}", backend.name);
+        assert!(
+            finishes.iter().any(|batch| batch[0] == read[0]),
+            "{}: {read:?}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 6, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_takeover_racing_a_batch_leaves_it_all_or_nothing() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let batch: Vec<_> = (0..20).map(|part| (slot(part, "a"), done(0.5))).collect();
+        let other = lease("claim-2");
+        let (written, taken) = tokio::join!(
+            store.write_batch("t1", Fence::Claim(TOKEN), &batch),
+            store.claim_task("t1", &other, ClaimMode::Force, Duration::ZERO),
+        );
+        assert!(taken.unwrap().is_some(), "{}", backend.name);
+        let stored = store.results("t1").await.unwrap().len();
+        if written.unwrap() {
+            assert_eq!(stored, 20, "{}", backend.name);
+            assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
+        } else {
+            assert_eq!(stored, 0, "{}", backend.name);
+            assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+        }
+    })
+    .await;
 }

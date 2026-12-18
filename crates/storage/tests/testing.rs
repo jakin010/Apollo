@@ -1,0 +1,418 @@
+//! The new store's scratch databases in `apollo_storage::testing::store`.
+
+// Test-only crate: a failed unwrap is a failed test.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
+
+use apollo_domain::TaskState;
+use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
+use apollo_storage::dto::TaskInput;
+use apollo_storage::store::Storage;
+use apollo_storage::testing::NAMESPACE;
+use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+
+const TTL: Duration = Duration::from_secs(60);
+const AGO: Duration = Duration::from_secs(5);
+
+fn lease(node: &str) -> Lease<'_> {
+    Lease {
+        token: node,
+        node,
+        process: "p1",
+        ttl: TTL,
+    }
+}
+
+/// Creates the task `id`, claimed by node `n1`.
+async fn claimed_task(store: &dyn Storage, id: &str) {
+    let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    let input = TaskInput::new(Input::Text("t".into()));
+    store
+        .create_task(&task, &input, Some(&lease("n1")), None)
+        .await
+        .unwrap();
+}
+
+/// Node `n2`'s claim on `id`, in the mode that takes only lapsed leases.
+async fn take_over(store: &dyn Storage, id: &str) -> Option<u32> {
+    store
+        .claim_task(id, &lease("n2"), ClaimMode::Expired, Duration::ZERO)
+        .await
+        .unwrap()
+}
+
+/// Creates the task `id` and finishes it, its event claimed by `n1/p1`.
+async fn finished_task(store: &dyn Storage, id: &str) {
+    claimed_task(store, id).await;
+    let delivery = Delivery::Claim {
+        holder: "n1/p1",
+        target: "t://x",
+        ttl: TTL,
+    };
+    let finished = store
+        .finish_task(
+            id,
+            TaskState::Completed,
+            None,
+            Some(0),
+            Fence::Unchecked,
+            delivery,
+        )
+        .await
+        .unwrap();
+    assert!(finished);
+}
+
+/// The task ids `n2/p1` claims for delivery, taking only lapsed claims.
+async fn claim_events(store: &dyn Storage) -> Vec<String> {
+    store
+        .claim_pending_events("n2/p1", Some("t://x"), ClaimMode::Expired, TTL, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.task_id)
+        .collect()
+}
+
+async fn sqlite_tables(scratch: &SqliteScratch) -> BTreeSet<String> {
+    sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_all(scratch.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
+}
+
+async fn surreal_tables(client: &Surreal<Any>) -> BTreeSet<String> {
+    client
+        .query("RETURN object::keys((INFO FOR DB).tables)")
+        .await
+        .unwrap()
+        .take::<Vec<String>>(0)
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+async fn surreal_databases(client: &Surreal<Any>) -> Vec<String> {
+    client
+        .query("RETURN object::keys((INFO FOR NS).databases)")
+        .await
+        .unwrap()
+        .take::<Vec<String>>(0)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_sqlite_scratch_is_migrated_and_its_pool_sees_the_schema() {
+    let scratch = SqliteScratch::create().await;
+    let tables = sqlite_tables(&scratch).await;
+    assert!(tables.contains("tasks"), "{tables:?}");
+    scratch.store().migrate().await.unwrap();
+    assert_eq!(sqlite_tables(&scratch).await, tables);
+}
+
+#[tokio::test]
+async fn an_empty_sqlite_scratch_has_no_tables_until_its_store_migrates() {
+    let scratch = SqliteScratch::create_empty().await;
+    assert!(sqlite_tables(&scratch).await.is_empty());
+    scratch.store().migrate().await.unwrap();
+    assert!(sqlite_tables(&scratch).await.contains("tasks"));
+}
+
+#[tokio::test]
+async fn the_sqlite_pool_reads_back_the_rows_it_plants() {
+    let scratch = SqliteScratch::create().await;
+    sqlx::query(
+        "INSERT INTO tasks (id, kind, state, revision, profile, created_at, updated_at)
+         VALUES ('t1', 'classify', 'queued', 'r', 'normal', 0, 0)",
+    )
+    .execute(scratch.pool())
+    .await
+    .unwrap();
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks")
+        .fetch_all(scratch.pool())
+        .await
+        .unwrap();
+    assert_eq!(ids, ["t1"]);
+}
+
+#[tokio::test]
+async fn a_sqlite_scratch_sets_a_blocklist_header() {
+    let scratch = SqliteScratch::create().await;
+    sqlx::query(
+        "INSERT INTO pdq_list (list, version, epoch, count, created_at)
+         VALUES ('l', 1, 'e1', 0, 0)",
+    )
+    .execute(scratch.pool())
+    .await
+    .unwrap();
+    scratch.set_blocklist_header("l", 7, "e2").await;
+    let header: (i64, String) =
+        sqlx::query_as("SELECT version, epoch FROM pdq_list WHERE list = 'l'")
+            .fetch_one(scratch.pool())
+            .await
+            .unwrap();
+    assert_eq!(header, (7, "e2".to_string()));
+}
+
+#[tokio::test]
+async fn a_sqlite_scratch_config_names_its_file_and_drop_removes_it() {
+    let scratch = SqliteScratch::create().await;
+    let path = scratch.path().to_path_buf();
+    assert_eq!(scratch.config().path, path.to_string_lossy());
+    assert!(path.exists());
+    drop(scratch);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn sqlite_scratches_get_files_of_their_own() {
+    let first = SqliteScratch::create().await;
+    let second = SqliteScratch::create().await;
+    assert_ne!(first.path(), second.path());
+}
+
+#[tokio::test]
+async fn a_surreal_scratch_is_migrated_in_the_test_namespace() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let config = scratch.config();
+            assert_eq!(config.namespace, NAMESPACE);
+            let tables = surreal_tables(scratch.client()).await;
+            assert!(tables.contains("tasks"), "{tables:?}");
+            scratch.store().migrate().await.unwrap();
+            assert_eq!(surreal_tables(scratch.client()).await, tables);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_empty_surreal_scratch_has_no_tables_until_its_store_migrates() {
+    let Some(scratch) = SurrealScratch::create_empty().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            assert!(surreal_tables(scratch.client()).await.is_empty());
+            scratch.store().migrate().await.unwrap();
+            assert!(surreal_tables(scratch.client()).await.contains("tasks"));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_surreal_client_reads_back_the_rows_it_plants() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            scratch
+                .client()
+                .query("CREATE tasks:t1 SET kind = 'classify', state = 'queued'")
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+            let states: Vec<String> = scratch
+                .client()
+                .query("SELECT VALUE state FROM tasks")
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            assert_eq!(states, ["queued"]);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_surreal_scratch_sets_a_blocklist_header() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            scratch
+                .client()
+                .query("CREATE pdq_list:l SET list = 'l', version = 1, epoch = 'e1', count = 0")
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+            scratch.set_blocklist_header("l", 7, "e2").await;
+            let mut response = scratch
+                .client()
+                .query("RETURN pdq_list:l.version; RETURN pdq_list:l.epoch;")
+                .await
+                .unwrap();
+            let version: Option<i64> = response.take(0).unwrap();
+            let epoch: Option<String> = response.take(1).unwrap();
+            assert_eq!((version, epoch), (Some(7), Some("e2".to_string())));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn removing_a_surreal_scratch_drops_its_database() {
+    let (Some(scratch), Some(witness)) = (
+        SurrealScratch::create().await,
+        SurrealScratch::create_empty().await,
+    ) else {
+        return;
+    };
+    // Read from another database: the removed one can't be queried any more.
+    witness
+        .remove_after(async {
+            let database = scratch.config().database;
+            assert!(
+                surreal_databases(witness.client())
+                    .await
+                    .contains(&database)
+            );
+            scratch.remove().await;
+            assert!(
+                !surreal_databases(witness.client())
+                    .await
+                    .contains(&database)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_surreal_scratch_is_removed_also_when_its_test_panics() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    let database = scratch.config().database;
+    let run = tokio::spawn(async move {
+        scratch
+            .remove_after(async { panic!("the test failed") })
+            .await;
+    });
+    assert!(run.await.unwrap_err().is_panic());
+    let Some(other) = SurrealScratch::create_empty().await else {
+        return;
+    };
+    other
+        .remove_after(async {
+            assert!(!surreal_databases(other.client()).await.contains(&database));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn surreal_scratches_get_databases_of_their_own() {
+    let (Some(first), Some(second)) = (
+        SurrealScratch::create().await,
+        SurrealScratch::create().await,
+    ) else {
+        return;
+    };
+    first
+        .remove_after(second.remove_after(async {
+            assert_ne!(first.config().database, second.config().database);
+        }))
+        .await;
+}
+
+#[tokio::test]
+async fn an_expired_sqlite_lease_lets_another_claimer_take_the_task_over_and_counts_an_attempt() {
+    let scratch = SqliteScratch::create().await;
+    let store = scratch.store();
+    claimed_task(store.as_ref(), "t1").await;
+    assert_eq!(scratch.attempts("t1").await, 0);
+    assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), true));
+    assert_eq!(take_over(store.as_ref(), "t1").await, None);
+
+    scratch.expire_lease("t1", AGO).await;
+    assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), false));
+    assert_eq!(take_over(store.as_ref(), "t1").await, Some(1));
+    assert_eq!(scratch.attempts("t1").await, 1);
+    assert_eq!(scratch.lease("t1").await, (Some("n2/p1".into()), true));
+}
+
+#[tokio::test]
+async fn an_expired_sqlite_outbox_claim_lets_another_holder_claim_the_event() {
+    let scratch = SqliteScratch::create().await;
+    let store = scratch.store();
+    finished_task(store.as_ref(), "t1").await;
+    assert_eq!(
+        scratch.outbox_claim("t1").await,
+        (Some("n1/p1".into()), true)
+    );
+    assert!(claim_events(store.as_ref()).await.is_empty());
+
+    scratch.expire_outbox_claim("t1", AGO).await;
+    assert_eq!(
+        scratch.outbox_claim("t1").await,
+        (Some("n1/p1".into()), false)
+    );
+    assert_eq!(claim_events(store.as_ref()).await, ["t1"]);
+    assert_eq!(
+        scratch.outbox_claim("t1").await,
+        (Some("n2/p1".into()), true)
+    );
+}
+
+#[tokio::test]
+async fn an_expired_surreal_lease_lets_another_claimer_take_the_task_over_and_counts_an_attempt() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let store = scratch.store();
+            claimed_task(store.as_ref(), "t1").await;
+            assert_eq!(scratch.attempts("t1").await, 0);
+            assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), true));
+            assert_eq!(take_over(store.as_ref(), "t1").await, None);
+
+            scratch.expire_lease("t1", AGO).await;
+            assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), false));
+            assert_eq!(take_over(store.as_ref(), "t1").await, Some(1));
+            assert_eq!(scratch.attempts("t1").await, 1);
+            assert_eq!(scratch.lease("t1").await, (Some("n2/p1".into()), true));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_expired_surreal_outbox_claim_lets_another_holder_claim_the_event() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let store = scratch.store();
+            finished_task(store.as_ref(), "t1").await;
+            assert_eq!(
+                scratch.outbox_claim("t1").await,
+                (Some("n1/p1".into()), true)
+            );
+            assert!(claim_events(store.as_ref()).await.is_empty());
+
+            scratch.expire_outbox_claim("t1", AGO).await;
+            assert_eq!(
+                scratch.outbox_claim("t1").await,
+                (Some("n1/p1".into()), false)
+            );
+            assert_eq!(claim_events(store.as_ref()).await, ["t1"]);
+            assert_eq!(
+                scratch.outbox_claim("t1").await,
+                (Some("n2/p1".into()), true)
+            );
+        })
+        .await;
+}

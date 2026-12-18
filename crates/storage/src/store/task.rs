@@ -1,0 +1,98 @@
+use apollo_domain::task::Task;
+use apollo_domain::{TaskError, TaskState};
+use async_trait::async_trait;
+
+use crate::dto::{DeletedTask, RequestMatch, TaskInput, TaskPage, TaskQuery};
+use crate::error::Result;
+use crate::{Delivery, Fence, Lease};
+
+/// Tasks: create, read, list, state moves, finish and delete.
+// `async_trait` marks the boxed-future methods `#[must_use]`; clippy >= 1.99
+// reports that as `double_must_use`.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+pub trait TaskStore: Send + Sync {
+    /// Stores a new task and its input in one transaction, claimed by `lease`
+    /// when given and pinned to `pin` (the node its input is local to) when
+    /// given. The task's results are not stored here, and storage sets its
+    /// timestamps. Writes nothing and fails with
+    /// [`StorageError::TaskExists`](crate::StorageError::TaskExists) when a
+    /// task with its id is stored, or with
+    /// [`StorageError::RequestExists`](crate::StorageError::RequestExists)
+    /// when its owner already has a task with its `request_id`; a create that
+    /// fails leaves the `request_id` free.
+    async fn create_task(
+        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+    ) -> Result<()>;
+
+    /// The task without its results (`results` is empty).
+    async fn get_task(&self, id: &str) -> Result<Option<Task>>;
+
+    /// The task `owner` created with `request_id` (`owner` is `None` for
+    /// tasks submitted without authentication), with its `request_hash`.
+    async fn task_by_request(
+        &self, owner: Option<&str>, request_id: &str,
+    ) -> Result<Option<RequestMatch>>;
+
+    /// A page of tasks matching `query`, without their results, newest first
+    /// (by creation time, then id). Deleted tasks (tombstones) are listed only
+    /// when `query.states` names [`TaskState::Deleted`].
+    async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage>;
+
+    /// Number of tasks in each state; states with no tasks are left out.
+    async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>>;
+
+    /// Moves a task that is still `Queued` or `Processing` to `state`, which
+    /// must be one of those two, while it is claimed as `fence` says. A
+    /// finished task keeps its state. Returns whether the state was written;
+    /// a terminal `state` is refused with
+    /// [`StorageError::Invalid`](crate::StorageError::Invalid).
+    async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool>;
+
+    /// Marks a cancel requested on a task that is still `Queued` or
+    /// `Processing`, in one conditional write, so a task that has just
+    /// finished is never touched. Its run finishes it as cancelled. Returns
+    /// whether the task is unfinished with its cancel requested; asking
+    /// again is no error.
+    async fn request_cancel(&self, id: &str) -> Result<bool>;
+
+    /// Finishes a task that is still `Queued` or `Processing`, while it is
+    /// claimed as `fence` says: sets `state` (`Completed`, `Failed` or
+    /// `Cancelled`), `error`, `threshold_version` and `finished_at`, counts
+    /// one change for its watchers, and writes its one FINISHED outbox row as
+    /// `delivery` says, all in one transaction. With [`Delivery::Off`] the
+    /// row is stored as delivered, so nothing is pending. The first finish
+    /// wins: a task that has finished keeps its state and its row, so a later
+    /// finish (a stale runner, another instance, a cancel) writes nothing.
+    /// Returns whether it was written. Any other `state` is refused with
+    /// [`StorageError::Invalid`](crate::StorageError::Invalid). The claim
+    /// stays until its holder hands it back.
+    async fn finish_task(
+        &self, id: &str, state: TaskState, error: Option<&TaskError>,
+        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
+    ) -> Result<bool>;
+
+    /// Deletes a task: removes its input, results, samples and outbox row,
+    /// and the cache entries (content entries and URL hints) of its results'
+    /// content hashes. The task row stays as a tombstone: state
+    /// [`TaskState::Deleted`], keeping its id, owner, request id and
+    /// `created_at`; its metadata, claim, pin and `finished_at` cleared, and
+    /// `updated_at` now (when it was deleted, which retention goes by). With
+    /// its claim cleared, no runner's fenced write lands any more. `None`
+    /// when there is no such task. Idempotent: a tombstone is left as it is
+    /// (`deleted_now: false`).
+    ///
+    /// SQLite does it in one transaction. SurrealDB makes the tombstone
+    /// first, in a small write that a run's frequent writes can't keep
+    /// refusing, then removes the data in a second transaction. When the
+    /// second fails (with [`StorageError::Contended`](crate::StorageError::Contended)
+    /// when it kept conflicting), the task is a tombstone with data left:
+    /// deleting it again removes the rest.
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>>;
+
+    /// Removes finished tasks, and tombstones of deleted ones, last updated
+    /// before `cutoff_unix_secs`, with their input, results, samples and
+    /// outbox rows. Cache entries and plan revisions stay. Returns the number
+    /// of tasks removed.
+    async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64>;
+}
