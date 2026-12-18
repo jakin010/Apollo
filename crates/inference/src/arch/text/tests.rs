@@ -329,16 +329,9 @@ fn classify_batched(arch: &str) -> Result<Vec<apollo_domain::Classification>, In
 }
 
 #[test]
-fn every_text_architecture_but_deberta_v2_classifies_a_text_longer_than_one_window() {
-    for arch in TEXT_ARCHITECTURES.iter().filter(|a| **a != "deberta_v2") {
+fn every_text_architecture_classifies_a_text_longer_than_one_window() {
+    for arch in TEXT_ARCHITECTURES {
         let out = classify_batched(arch).unwrap_or_else(|e| panic!("{arch}: {e}"));
         assert_eq!(out.len(), 2, "{arch}");
     }
-}
-
-#[test]
-#[ignore = "needs the candle fork's apollo branch with the debertav2 broadcast fix pushed, and Cargo.lock moved to it"]
-fn deberta_v2_classifies_a_text_longer_than_one_window() {
-    let out = classify_batched("deberta_v2").unwrap();
-    assert_eq!(out.len(), 2);
 }

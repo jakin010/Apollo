@@ -39,11 +39,7 @@ fn cases() -> Vec<Case> {
     for (architecture, [short, long]) in TEXT_ARCHITECTURES.iter().zip(names) {
         assert!(short.starts_with(architecture), "{short}");
         cases.push(case(short, architecture, "Hello"));
-        // deberta_v2 fails on a text of several windows on `main` (a shape
-        // mismatch in its batch of windows), so it has no long case.
-        if *architecture != "deberta_v2" {
-            cases.push(case(long, architecture, LONG));
-        }
+        cases.push(case(long, architecture, LONG));
     }
     cases
 }

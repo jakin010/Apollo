@@ -56,10 +56,10 @@ pub fn select_device(preference: DevicePreference) -> (Device, DeviceKind) {
 /// affinity mask and container CPU quota. Left alone, rayon starts one thread
 /// per logical CPU (hyperthreads, efficiency cores) while candle splits each
 /// matmul into one part per core, so the parts land on slower or shared CPUs.
-/// `RAYON_NUM_THREADS` / `CANDLE_NUM_THREADS` override the count. A no-op if
-/// the pool already exists.
+/// `RAYON_NUM_THREADS` overrides the count. A no-op if the pool already
+/// exists.
 fn init_cpu_threads() {
-    candle_core::utils::init_global_threadpool();
+    candle_core::utils::init_global_threadpool(candle_core::utils::num_threads_from_env());
     tracing::info!(
         threads = candle_core::utils::get_num_threads(),
         "CPU threads for inference"

@@ -208,6 +208,29 @@
           ]
         }
       ]
+    },
+    {
+      "name": "deberta_v2_long",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.53338116",
+              "bits": "3f088bab"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.46662232",
+              "bits": "3eeee91f"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
