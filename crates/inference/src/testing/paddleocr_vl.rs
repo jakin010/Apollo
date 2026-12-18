@@ -27,17 +27,18 @@ pub const TINY_PADDLEOCR_VL_WORDS: [&str; 17] = [
 ];
 
 /// The `config.json` of the tiny paddleocr_vl: a vision encoder and a text
-/// decoder of one layer each.
+/// decoder of one layer each. Heads are 32 wide, the smallest size Metal's
+/// attention kernel takes.
 pub fn tiny_paddleocr_vl_config() -> Vec<u8> {
     let vocab_size = SPECIALS.len() + TINY_PADDLEOCR_VL_WORDS.len();
     format!(
-        r#"{{"vision_config": {{"hidden_size": 16, "intermediate_size": 32,
+        r#"{{"vision_config": {{"hidden_size": 64, "intermediate_size": 64,
         "num_hidden_layers": 1, "num_attention_heads": 2, "image_size": 28,
         "patch_size": 14, "spatial_merge_size": 2}},
-        "vocab_size": {vocab_size}, "hidden_size": 16, "intermediate_size": 32,
+        "vocab_size": {vocab_size}, "hidden_size": 64, "intermediate_size": 64,
         "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
-        "head_dim": 8, "max_position_embeddings": 1024, "rope_theta": 10000.0,
-        "rope_scaling": {{"mrope_section": [2, 1, 1], "rope_type": "default"}},
+        "head_dim": 32, "max_position_embeddings": 1024, "rope_theta": 10000.0,
+        "rope_scaling": {{"mrope_section": [8, 4, 4], "rope_type": "default"}},
         "image_token_id": 3, "vision_start_token_id": 4, "vision_end_token_id": 5,
         "video_token_id": 6}}"#
     )

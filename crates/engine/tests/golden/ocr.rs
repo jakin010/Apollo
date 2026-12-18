@@ -84,9 +84,10 @@ async fn the_ocr_cases_match_their_cpu_fixture() {
     }
 }
 
-/// Metal's SDPA kernel has no head size of 8, the tiny paddleocr_vl's, so
-/// its cases have no Metal fixture.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_ocr_cases_have_no_metal_fixture() {
-    crate::say("skipping ocr on Metal: its SDPA kernel has no head size of 8, the tiny model's");
+async fn the_ocr_cases_match_their_metal_fixture() {
+    let test = "ocr::the_ocr_cases_match_their_metal_fixture";
+    if let Some(cases) = cases() {
+        golden(Target::Metal, test, "ocr", &cases).await;
+    }
 }
