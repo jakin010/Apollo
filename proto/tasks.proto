@@ -1,0 +1,356 @@
+syntax = "proto3";
+
+package apollo.v1;
+
+import "common.proto";
+import "google/protobuf/timestamp.proto";
+
+// =============================================================================
+// Tasks service — implemented by the apollo server.
+//
+// A Classify task runs one plan over one input: a configured plan (by name),
+// or a list of models that run together as one stage. Each step of the plan
+// gives one StepResult. Requests the server can check at once (an unknown
+// plan or model, a model that cannot take the input's kind, bad metadata) are
+// refused with INVALID_ARGUMENT before anything is queued. Failures while the
+// task runs (an unfetchable URL, an inference error) are reported on the task
+// and its results instead.
+//
+// With authentication enabled, a task belongs to the token subject that
+// submitted it; other callers (except admins) get NOT_FOUND for it, exactly as
+// for an unknown id.
+// =============================================================================
+
+service Tasks {
+  // Submit one input. Returns the queued task at once, or, with
+  // `wait_seconds`, the finished task if it finishes within that time.
+  rpc Classify (ClassifyRequest) returns (Task);
+
+  // Submit one input as a stream of raw bytes. The first message MUST be
+  // `init`; every following one carries `data` in order. Returns like
+  // Classify.
+  rpc ClassifyStream (stream ClassifyChunk) returns (Task);
+
+  // A task's state and results.
+  rpc Get (GetTaskRequest) returns (Task);
+
+  // The task's progress each time it changes, then the task itself once it
+  // is COMPLETED, FAILED, CANCELLED or DELETED, which ends the stream.
+  rpc Watch (WatchTaskRequest) returns (stream WatchEvent);
+
+  // Your tasks, newest first, a page at a time.
+  rpc List (ListTasksRequest) returns (ListTasksReply);
+
+  // Request cooperative cancellation. Returns the task's state afterwards
+  // (CANCELLED unless it had already finished).
+  rpc Cancel (CancelTaskRequest) returns (Task);
+
+  // Remove a task's data now instead of at retention. What remains is a
+  // tombstone (state DELETED, no results) keeping the task id and
+  // request_id. Deleting a deleted task returns the tombstone again.
+  rpc Delete (DeleteTaskRequest) returns (Task);
+}
+
+// ---------------------------------- enums ------------------------------------
+
+// How a Classify task runs its plan.
+enum RunProfile {
+  // Same as NORMAL.
+  RUN_PROFILE_UNSPECIFIED = 0;
+  RUN_PROFILE_NORMAL = 1;
+  // For fitting thresholds: no early exit, no result cache, and every score
+  // kept (no score threshold, result limit or taxonomy child thresholds).
+  // Needs the `calibrator` scope.
+  RUN_PROFILE_CALIBRATION = 2;
+}
+
+enum TaskKind {
+  TASK_KIND_UNSPECIFIED = 0;
+  // One plan over one input.
+  TASK_KIND_CLASSIFY = 1;
+}
+
+// How much of a task Get and Watch return.
+enum TaskView {
+  // Same as DEFAULT.
+  TASK_VIEW_UNSPECIFIED = 0;
+  // Every result, a scan's per-sample results left out.
+  TASK_VIEW_DEFAULT = 1;
+  // Everything, including every classified sample.
+  TASK_VIEW_FULL = 2;
+  // As DEFAULT, with `triggered` and `segments` worked out again against the
+  // thresholds in force now instead of those the task finished under.
+  TASK_VIEW_CURRENT_THRESHOLDS = 3;
+}
+
+enum StepState {
+  STEP_STATE_UNSPECIFIED = 0;
+  STEP_STATE_QUEUED = 1;
+  STEP_STATE_RUNNING = 2;
+  // Finished with a value.
+  STEP_STATE_DONE = 3;
+  // See `StepResult.error`.
+  STEP_STATE_FAILED = 4;
+  // Not run because an earlier step's `stop_if` gate fired; the gating step
+  // is `StepResult.gated_by`.
+  STEP_STATE_SKIPPED = 5;
+  // Not finished because the task was cancelled.
+  STEP_STATE_CANCELLED = 6;
+}
+
+// --------------------------------- requests ----------------------------------
+
+message ClassifyRequest {
+  // What to run: a configured plan, or models that run together as one
+  // stage.
+  oneof plan {
+    string plan_name = 1;
+    ModelList models = 2;
+  }
+  // What to classify.
+  Source source = 3;
+  RunProfile profile = 4;
+  // Idempotency key: submitting again with the same request_id (as the same
+  // caller) and the same request returns the existing task instead of
+  // creating a new one. A repeat with other content is refused with
+  // FAILED_PRECONDITION, and so is a repeat whose task was deleted, until
+  // retention removes the tombstone.
+  string request_id = 5;
+  // Wait up to this many seconds (at most 300) for the task to finish before
+  // returning. 0 returns the queued task at once.
+  uint32 wait_seconds = 6;
+  // Echoed back unchanged on the task and in webhooks, e.g. your own record
+  // id. At most 16 entries; keys up to 64 bytes, values up to 512.
+  map<string, string> metadata = 7;
+}
+
+// One input: what kind it is, and where its content comes from. Text cannot
+// come from a `url`.
+message Source {
+  MediaKind kind = 1;
+  oneof content {
+    // Local path, `file://`, or `http(s)://`.
+    string url = 2;
+    // The content itself, up to the server's request size limit; stream
+    // larger files with ClassifyStream.
+    bytes data = 3;
+    // UTF-8 text, up to the server's [limits].max_text.
+    string text = 4;
+  }
+  // Tried only if `url` cannot be fetched or decoded.
+  string fallback_url = 5;
+  // The BLAKE3 hash of the content (32 bytes), checked before the task is
+  // created: content that hashes differently is refused with
+  // INVALID_ARGUMENT. Empty = not checked.
+  bytes expected_blake3 = 6;
+  // The content's size in bytes, checked the same way; above the server's
+  // upload cap the request is refused with RESOURCE_EXHAUSTED. 0 = not
+  // checked.
+  uint64 expected_size = 7;
+}
+
+// Opening message of ClassifyStream: everything a ClassifyRequest carries
+// except the content, which follows as `data` messages.
+message ClassifyStreamInit {
+  oneof plan {
+    string plan_name = 1;
+    ModelList models = 2;
+  }
+  MediaKind kind = 3;
+  RunProfile profile = 4;
+  string request_id = 5;
+  uint32 wait_seconds = 6;
+  map<string, string> metadata = 7;
+  // The BLAKE3 hash of the streamed content (32 bytes). The server hashes
+  // the bytes as they arrive and refuses the upload with INVALID_ARGUMENT
+  // when the hash differs. Empty = not checked.
+  bytes expected_blake3 = 8;
+  // The streamed content's size in bytes. Above the server's upload cap the
+  // stream is refused before any content is read; more bytes than this, or
+  // fewer once the stream ends, refuse it with INVALID_ARGUMENT. 0 = not
+  // checked.
+  uint64 expected_size = 9;
+}
+
+// One message of a ClassifyStream: `init` first, then `data` chunks in order.
+message ClassifyChunk {
+  oneof payload {
+    ClassifyStreamInit init = 1;
+    bytes data = 2;
+  }
+}
+
+message GetTaskRequest {
+  string task_id = 1;
+  TaskView view = 2;
+}
+
+message WatchTaskRequest {
+  string task_id = 1;
+  // The view of the task the stream ends with.
+  TaskView view = 2;
+}
+
+message ListTasksRequest {
+  // Only tasks in these states (all but DELETED when empty: deleted tasks are
+  // listed only when DELETED is named).
+  repeated TaskState states = 1;
+  // Only tasks created at or after / before these times.
+  google.protobuf.Timestamp created_after = 2;
+  google.protobuf.Timestamp created_before = 3;
+  // Tasks per page: default 50, at most 500.
+  uint32 page_size = 4;
+  // `next_page_token` from the previous page; empty for the first page.
+  string page_token = 5;
+}
+
+message CancelTaskRequest {
+  string task_id = 1;
+}
+
+message DeleteTaskRequest {
+  string task_id = 1;
+}
+
+// --------------------------------- replies -----------------------------------
+
+message ListTasksReply {
+  // Newest first, in the DEFAULT view.
+  repeated Task tasks = 1;
+  // Pass as `page_token` for the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// One message of a Watch stream.
+message WatchEvent {
+  oneof event {
+    Progress progress = 1;
+    // The finished task; the last message of the stream.
+    Task task = 2;
+  }
+}
+
+// ---------------------------------- tasks ------------------------------------
+
+// One submitted request and everything known about it.
+message Task {
+  // The `judgement` of a Judge task, which comes with subject judgement.
+  reserved 6;
+  reserved "judgement";
+
+  string id = 1;
+  TaskKind kind = 2;
+  TaskState state = 3;
+  // The revision of the plan the task runs: the hash of its compiled steps.
+  string revision = 4;
+  // One entry per step and unit, in plan order; values appear as steps
+  // finish.
+  repeated StepResult results = 5;
+  // The step whose `stop_if` gate fired, which made the later steps SKIPPED.
+  // Empty when no gate fired (or before one did).
+  string stopped_by = 7;
+  // The version of the thresholds `triggered` and `segments` were worked out
+  // with; 0 for the config's triggers.
+  uint64 threshold_version = 8;
+  // The client's metadata from the request, unchanged.
+  map<string, string> metadata = 9;
+  // The client's idempotency key from the request, if any.
+  string request_id = 10;
+  // Why the task failed, when `state` is FAILED (e.g. the input could not be
+  // fetched). A step's own failure is reported on its result instead.
+  Error error = 11;
+  // Times an instance took the task over after another lost its lease.
+  uint32 attempts = 12;
+  google.protobuf.Timestamp created_at = 13;
+  google.protobuf.Timestamp updated_at = 14;
+  // Unset until the task is COMPLETED, FAILED or CANCELLED (and once it is
+  // DELETED).
+  google.protobuf.Timestamp finished_at = 15;
+  Progress progress = 16;
+}
+
+// How far a task has come.
+message Progress {
+  TaskState state = 1;
+  // Steps finished: done, failed, skipped or cancelled.
+  uint32 steps_done = 2;
+  uint32 steps_total = 3;
+  // Tasks ahead of this one in the queue; 0 once it runs.
+  uint32 queue_position = 4;
+}
+
+// The part of a request a step ran over.
+message Unit {
+  // A named field of a Judge request, which comes with subject judgement.
+  reserved 2;
+  reserved "field";
+
+  oneof kind {
+    // The index of a media or text part; a Classify task has part 0.
+    uint32 part = 1;
+  }
+}
+
+// The outcome of one step on one unit.
+message StepResult {
+  Unit unit = 1;
+  // The step's name in the plan (for a list of models, the model's name).
+  string step = 2;
+  // The model the step ran, as configured.
+  string model = 3;
+  // The earlier step whose value the step classified (e.g. the text an OCR
+  // step read); empty when it classified the task's input.
+  string from = 4;
+  StepState state = 5;
+  // Set when `state` is DONE.
+  Value value = 6;
+  // The label ids the model fired on, sorted, each once:
+  // - a classification: the trigger labels scoring at or above the
+  //   threshold;
+  // - a scan (a video, or a video's text): the labels of its `segments`;
+  // - a `pdq` model: the categories it matched;
+  // - text a model read (OCR): none.
+  // Set only when `state` is DONE.
+  repeated uint32 triggered = 7;
+  // For a scan: the stretches where a trigger label reached its threshold
+  // on consecutive samples.
+  repeated Segment segments = 8;
+  // The model revision the value was made under: the hash of every setting
+  // that changes the model's scores, not the device it ran on. Set when
+  // `state` is DONE.
+  string mr1 = 9;
+  // Why the step failed, when `state` is FAILED.
+  Error error = 10;
+  // From a `pdq` model, when `state` is DONE: no usable hash could be made
+  // of the input (its quality was below the model's `min_quality`), so it
+  // matched nothing because it could not be checked, not because it is
+  // clean.
+  bool low_quality = 11;
+  // The step whose `stop_if` gate fired, when `state` is SKIPPED.
+  string gated_by = 12;
+}
+
+// What a step gave.
+message Value {
+  oneof output {
+    // An image (or other single input) classified once.
+    Classification classification = 1;
+    // An image classifier run over a video's sampled frames, or a text
+    // classifier over the parts of a video's text.
+    Scan scan = 2;
+    // The text a model read (OCR), from an image or a video's sampled
+    // frames.
+    TextOutput text = 3;
+  }
+  // From a `pdq` model with `emit_hashes`: an image's hash, or the distinct
+  // hashes of a video's sampled frames. In every view.
+  repeated PerceptualHash hashes = 4;
+  // From a `pdq` model with `hash_source = "database"`: the versions of its
+  // list the input was matched against. In every view.
+  ListVersions list_versions = 5;
+  // From a `pdq` model, for each category it matched: the list entry that
+  // matched best (the fewest bits from the input; of those, the lowest
+  // hash). A video has each list entry any sampled frame matched, once.
+  // Ordered by category, then distance. In every view.
+  repeated ListMatch matches = 6;
+}

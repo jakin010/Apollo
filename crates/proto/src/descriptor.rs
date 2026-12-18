@@ -6,6 +6,16 @@
 pub const INFERENCE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/inference_descriptor.bin"));
 
+/// Self-contained `FileDescriptorSet` covering the shared messages and the
+/// `apollo.v1.Tasks` service only.
+pub const TASKS_DESCRIPTOR_SET: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tasks_descriptor.bin"));
+
+/// Self-contained `FileDescriptorSet` covering the shared messages and the
+/// `apollo.v1.Catalog` service only.
+pub const CATALOG_DESCRIPTOR_SET: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/catalog_descriptor.bin"));
+
 /// Self-contained `FileDescriptorSet` covering the `Blocklist` service and its
 /// messages only (it uses none of the shared ones). The apollo server registers it next to
 /// [`INFERENCE_DESCRIPTOR_SET`].

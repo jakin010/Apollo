@@ -1,9 +1,10 @@
 //! Re-exports the gRPC types generated from the `apollo.v1` and
 //! `apollo.legacy.v1` protobuf packages.
 //!
-//! The schema is split across five files: `common.proto` (shared messages and
-//! enums), `blocklist.proto` (the `Blocklist` service) and `webhook.proto` (the
-//! `Webhook` service) in package `apollo.v1`, and `legacy/common.proto` (the
+//! The schema is split across seven files: `common.proto` (shared messages and
+//! enums), `tasks.proto` (the `Tasks` service), `catalog.proto` (the `Catalog`
+//! service), `blocklist.proto` (the `Blocklist` service) and `webhook.proto`
+//! (the `Webhook` service) in package `apollo.v1`, and `legacy/common.proto` (the
 //! item-era `Task`, `ModelResult`, ...) and `legacy/inference.proto` (the
 //! `Inference` service) in package `apollo.legacy.v1`. The `apollo.v1` types
 //! sit at the crate root; the `apollo.legacy.v1` types, `inference_server` and
