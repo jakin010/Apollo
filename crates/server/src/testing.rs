@@ -236,3 +236,173 @@ pub(crate) fn held_upload(
         client.classify_stream(init, chunks).await
     })
 }
+
+/// The new engine handle on a throwaway SQLite database, its uploads and
+/// Hub cache in a temp folder; label downloads never leave the machine.
+pub(crate) struct TasksFixture {
+    pub(crate) engine: apollo_engine::lifecycle::Engine,
+    pub(crate) store: Arc<dyn apollo_storage::store::Storage>,
+    _dir: tempfile::TempDir,
+}
+
+/// A [`TasksFixture`] whose config also has the TOML given (models are
+/// never loaded: a task that runs one fails).
+pub(crate) async fn tasks_fixture(toml: &str) -> TasksFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tasks_config(toml, dir.path());
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    tasks_fixture_on(config, store, dir)
+}
+
+/// The config of `toml`, its SQLite database, uploads and Hub cache in
+/// `dir`.
+pub(crate) fn tasks_config(toml: &str, dir: &std::path::Path) -> Config {
+    let mut config: Config = toml.parse::<Config>().unwrap();
+    config.validate().unwrap();
+    config.database = DatabaseConfig {
+        sqlite: Some(SqliteConfig {
+            path: dir.join("t.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    config.app.cache_dir = Some(dir.to_string_lossy().into_owned());
+    config
+}
+
+/// A [`TasksFixture`] over `config` and `store`, keeping `dir` until it is
+/// dropped.
+pub(crate) fn tasks_fixture_on(
+    config: Config, store: Arc<dyn apollo_storage::store::Storage>, dir: tempfile::TempDir,
+) -> TasksFixture {
+    let engine = apollo_engine::testing::offline_engine::offline_engine(
+        Arc::new(config),
+        Arc::clone(&store),
+        None,
+    )
+    .unwrap();
+    TasksFixture {
+        engine,
+        store,
+        _dir: dir,
+    }
+}
+
+impl TasksFixture {
+    /// Waits for every run to end, then stops the engine's background work:
+    /// a test calls it before its database goes.
+    pub(crate) async fn idle(self) {
+        assert!(
+            self.engine.drain(Some(Duration::from_secs(60))).await,
+            "the runs end"
+        );
+        self.engine.shutdown().await;
+    }
+
+    /// Files in the upload folder.
+    pub(crate) fn uploads(&self) -> usize {
+        std::fs::read_dir(self.engine.upload_dir()).map_or(0, Iterator::count)
+    }
+
+    /// Waits (5 s at most) until `n` uploads are staged.
+    pub(crate) async fn staged(&self, n: usize) {
+        for _ in 0..500 {
+            if self.uploads() == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.uploads(), n, "staged uploads");
+    }
+
+    /// Every task stored, of any owner.
+    pub(crate) async fn tasks(&self) -> Vec<apollo_domain::task::Task> {
+        let all = apollo_storage::TaskQuery {
+            owner: None,
+            states: vec![],
+            created_after: None,
+            created_before: None,
+            limit: 100,
+            after: None,
+        };
+        self.store.list_tasks(&all).await.unwrap().tasks
+    }
+
+    /// Serves the `Tasks` service on a free local port, unauthenticated: a
+    /// client for it, and the sender that stops it.
+    pub(crate) async fn served(
+        &self,
+    ) -> (
+        apollo_proto::tasks_client::TasksClient<tonic::transport::Channel>,
+        oneshot::Sender<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let service = crate::tasks_service(self.engine.clone(), AuthInterceptor::disabled());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming_shutdown(
+                    tonic::transport::server::TcpIncoming::from(listener),
+                    async {
+                        let _ = stopped.await;
+                    },
+                ),
+        );
+        let client = apollo_proto::tasks_client::TasksClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        (client, stop)
+    }
+}
+
+/// A `Classify` of `data` as an image, for `models`, under `request_id`.
+pub(crate) fn classify_bytes(
+    models: &[&str], request_id: &str, data: &[u8],
+) -> apollo_proto::ClassifyRequest {
+    use apollo_proto::{ModelList, Source, classify_request, source};
+    apollo_proto::ClassifyRequest {
+        plan: Some(classify_request::Plan::Models(ModelList {
+            names: models.iter().map(ToString::to_string).collect(),
+        })),
+        source: Some(Source {
+            kind: apollo_proto::MediaKind::Image as i32,
+            content: Some(source::Content::Data(data.to_vec())),
+            ..Default::default()
+        }),
+        request_id: request_id.into(),
+        ..Default::default()
+    }
+}
+
+/// A `ClassifyStream` of `data` (in 3-byte frames) for `nsfw`, with the init
+/// `edit` makes.
+pub(crate) fn tasks_stream_of(
+    data: &[u8], edit: impl FnOnce(&mut apollo_proto::ClassifyStreamInit),
+) -> Vec<Result<apollo_proto::ClassifyChunk, tonic::Status>> {
+    use apollo_proto::classify_chunk::Payload;
+    use apollo_proto::{ClassifyChunk, ClassifyStreamInit, ModelList, classify_stream_init};
+    let mut init = ClassifyStreamInit {
+        kind: apollo_proto::MediaKind::Image as i32,
+        plan: Some(classify_stream_init::Plan::Models(ModelList {
+            names: vec!["nsfw".into()],
+        })),
+        ..Default::default()
+    };
+    edit(&mut init);
+    let mut chunks = vec![Ok(ClassifyChunk {
+        payload: Some(Payload::Init(init)),
+    })];
+    chunks.extend(data.chunks(3).map(|c| {
+        Ok(ClassifyChunk {
+            payload: Some(Payload::Data(c.to_vec())),
+        })
+    }));
+    chunks
+}
+
+/// The BLAKE3 of `data`, as `expected_blake3` takes it.
+pub(crate) fn blake3_bytes(data: &[u8]) -> Vec<u8> {
+    blake3::hash(data).as_bytes().to_vec()
+}

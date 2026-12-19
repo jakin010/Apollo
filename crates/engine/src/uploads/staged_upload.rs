@@ -8,7 +8,7 @@ use crate::error::EngineError;
 /// removed when it is dropped, unless a task took it over
 /// ([`StagedUpload::keep`]).
 #[derive(Debug)]
-pub(crate) struct StagedUpload {
+pub struct StagedUpload {
     path: PathBuf,
     kind: MediaKind,
     blake3: blake3::Hash,
@@ -27,10 +27,11 @@ impl StagedUpload {
         }
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read it"))]
     pub(crate) fn kind(&self) -> MediaKind {
         self.kind
     }
@@ -39,7 +40,7 @@ impl StagedUpload {
         self.blake3.as_bytes()
     }
 
-    pub(crate) fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         self.size
     }
 

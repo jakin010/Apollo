@@ -13,7 +13,7 @@ use apollo_storage::{Delivery, Fence};
 use super::fixture::{TOKEN, configured, planted, ppm, run, stored, upload, uploads};
 use crate::admission::Admission;
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd};
+use crate::runner::{PlanRun, RunEnd, RunServices};
 use crate::testing::fail_finish::FailFinish;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
@@ -54,9 +54,17 @@ async fn finish(
 ) -> Result<Option<TaskState>, EngineError> {
     let cancel = CancelToken::new();
     let uploads = uploads(tiny);
-    PlanRun::new(store, &tiny.live, task, fence, &cancel, &uploads)
-        .finish(end, admission, delivery)
-        .await
+    PlanRun::new(
+        store,
+        &tiny.live,
+        task,
+        fence,
+        &cancel,
+        &uploads,
+        &RunServices::default(),
+    )
+    .finish(end, admission, delivery)
+    .await
 }
 
 fn done() -> RunEnd {

@@ -1,18 +1,24 @@
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use apollo_config::Config;
-use apollo_domain::Label;
-use apollo_engine::Lifecycle;
-use apollo_engine::testing::engine_with_load_hook;
+use apollo_domain::model::ModelName;
+use apollo_domain::plan::PlanChoice;
+use apollo_domain::task::RunProfile;
+use apollo_domain::{Input, Label, Url};
+use apollo_engine::lifecycle::{Engine, Lifecycle};
+use apollo_engine::submit::{ClassifySubmission, Content};
+use apollo_engine::testing::held_load::engine_with_load_hook;
+use apollo_engine::testing::offline_engine::offline_engine;
 use apollo_inference::testing::{
     REPO, add_to_cache, cache_with, tiny_vit_config, tiny_vit_weights,
 };
 
-use super::calibration_config::without_thresholds;
 use super::dto::{LabelReport, Point};
 use super::write::toml_threshold;
-use super::{CalibrationConfig, Curve, Dataset, Kind, Labels, Report, Search};
+use super::{CalibrationConfig, Curve, Dataset, Example, Kind, Labels, Report, Search};
 
 #[test]
 fn calibration_lifts_the_admission_limits() {
@@ -28,6 +34,45 @@ fn calibration_lifts_the_admission_limits() {
     assert_eq!(cfg.app.max_pending, 0);
     assert_eq!(cfg.models["ocr"].max_pending, 0);
     assert_eq!(cfg.app.max_memory_bytes(), None, "no memory cap");
+}
+
+#[test]
+fn calibration_leaves_the_profiles_settings_to_the_engine() {
+    // No early exit, every label, no taxonomy child thresholds and no cache
+    // are the calibration profile's; the config keeps them as written.
+    let dir = tempfile::tempdir().unwrap();
+    let taxonomy = dir.path().join("taxonomy.toml");
+    std::fs::write(
+        &taxonomy,
+        "[p]\nid = 1\n[p.c]\nid = 10\nprompts = [\"x\"]\nthreshold = 0.4\n",
+    )
+    .unwrap();
+    let config = format!(
+        "[cache]\n[strategies.scan]\naggregation = \"max\"\nearly_exit = true\n\
+         [[strategies.scan.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 4\n\
+         [webhook]\nurl = \"https://hooks.example.com:443\"\n\
+         [models.category]\narchitecture = \"siglip\"\nrepo = \"a/b\"\n\
+         taxonomy_file = {:?}\nscore_threshold = 0.2\nmax_results = 5\n\
+         [models.nsfw]\narchitecture = \"vit\"\nrepo = \"c/d\"\nvideo_strategy = \"scan\"\n",
+        taxonomy.display().to_string()
+    )
+    .parse::<Config>()
+    .unwrap();
+    config.validate().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let category = CalibrationConfig::new(&config, "category", scratch.path(), Vec::new())
+        .unwrap()
+        .0;
+    let m = &category.models["category"];
+    assert_eq!(m.score_threshold, Some(0.2));
+    assert_eq!(m.max_results, Some(5));
+    assert_eq!(m.taxonomy_file, config.models["category"].taxonomy_file);
+    assert!(category.cache.as_ref().is_some_and(|c| c.enabled));
+    assert!(category.strategies["scan"].early_exit);
+    // What the CLI's own run turns off.
+    assert!(category.webhook.is_none());
+    assert!(!category.metrics.enabled);
+    assert_eq!(category.models.len(), 1, "only the calibrated model");
 }
 
 #[test]
@@ -190,7 +235,7 @@ async fn label_names_resolve_after_a_load_on_an_empty_cache() {
     let cfg = CalibrationConfig::new(&config, "m", dir.path(), Vec::new())
         .unwrap()
         .0;
-    let storage = apollo_storage::open(&cfg.database).await.unwrap();
+    let storage = apollo_storage::store::open(&cfg.database).await.unwrap();
     let files = (
         tiny_vit_config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#),
         tiny_vit_weights(2),
@@ -339,16 +384,117 @@ fn thresholds_are_written_keeping_the_files_formatting() {
     );
 }
 
-#[test]
-fn taxonomy_thresholds_are_stripped_for_scoring() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("t.toml");
-    std::fs::write(
-        &file,
-        "[p]\nid = 1\n[p.c]\nid = 10\nprompts = [\"x\"]\nthreshold = 0.4\n",
+/// A tiny ViT `m` from the repo cache in `cache` with labels `normal` and
+/// `nsfw`, and the content cache on.
+fn tiny_vit_with_cache(cache: &Path) -> Config {
+    add_to_cache(
+        cache,
+        &[
+            (
+                "config.json",
+                &tiny_vit_config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#),
+            ),
+            ("model.safetensors", &tiny_vit_weights(2)),
+            ("preprocessor_config.json", b"{}"),
+        ],
+    );
+    format!(
+        "[app]\ncache_dir = {:?}\n[cache]\n[models.m]\narchitecture = \"vit\"\nrepo = \"{REPO}\"\n",
+        cache.display().to_string()
     )
-    .unwrap();
-    let text = without_thresholds(&file).unwrap();
-    assert!(!text.contains("threshold"), "{text}");
-    assert!(text.contains("prompts = [\"x\"]"), "{text}");
+    .parse()
+    .unwrap()
+}
+
+/// An 8×8 binary PPM image.
+fn ppm() -> Vec<u8> {
+    let mut bytes = b"P6\n8 8\n255\n".to_vec();
+    for n in 0..64u8 {
+        bytes.extend([n * 4, 255 - n * 4, n]);
+    }
+    bytes
+}
+
+/// Classifies `path` with `m` under `profile`, as a client would, and waits
+/// for it to finish.
+async fn classify(engine: &Engine, path: &Path, profile: RunProfile) {
+    let submission = ClassifySubmission {
+        plan: PlanChoice::Models(vec!["m".parse::<ModelName>().unwrap()]),
+        content: Content::Input(Input::Image(Url {
+            main: path.to_string_lossy().into_owned(),
+            fallback: None,
+        })),
+        profile,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
+    };
+    let id = engine.classify(submission, None).await.unwrap().id;
+    let task = engine
+        .wait_for(&id, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(task.state.is_terminal(), "{:?}", task.state);
+}
+
+#[tokio::test]
+async fn a_calibration_run_reads_no_cache_entry_even_when_one_exists() {
+    // The runner logs each cache hit on this thread.
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let hits = || {
+        String::from_utf8_lossy(&logs.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains("cache hit"))
+            .count()
+    };
+
+    let cache = cache_with(&[]);
+    let config = tiny_vit_with_cache(cache.path());
+    let data = tempfile::tempdir().unwrap();
+    let image = data.path().join("a.ppm");
+    std::fs::write(&image, ppm()).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let roots = vec![data.path().to_string_lossy().into_owned()];
+    let cfg = CalibrationConfig::new(&config, "m", scratch.path(), roots)
+        .unwrap()
+        .0;
+    let storage = apollo_storage::store::open(&cfg.database).await.unwrap();
+    let engine = offline_engine(Arc::new(cfg), storage, None).unwrap();
+
+    // A normal run stores the image's value, and the next one reads it.
+    classify(&engine, &image, RunProfile::Normal).await;
+    assert_eq!(hits(), 0);
+    classify(&engine, &image, RunProfile::Normal).await;
+    assert_eq!(hits(), 1, "a normal run reads the entry");
+
+    let dataset = Dataset {
+        examples: vec![
+            Example {
+                path: image.clone(),
+                kind: Kind::Image,
+                labels: vec!["nsfw".into()],
+            },
+            Example {
+                path: data.path().join("gone.ppm"),
+                kind: Kind::Image,
+                labels: Vec::new(),
+            },
+        ],
+        skipped: 0,
+    };
+    let scores = dataset.score(&engine, "m").await.unwrap();
+    assert_eq!(hits(), 1, "the calibration run read the cache");
+    let first = scores[0].as_ref().unwrap();
+    assert_eq!(first.keys().copied().collect::<Vec<_>>(), [0, 1]);
+    let why = scores[1].as_ref().unwrap_err();
+    assert!(!why.is_empty(), "a missing file fails with why");
 }

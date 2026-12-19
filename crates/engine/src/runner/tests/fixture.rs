@@ -18,7 +18,7 @@ use apollo_storage::store::Storage;
 use apollo_storage::{Fence, Lease};
 
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd};
+use crate::runner::{PlanRun, RunEnd, RunServices};
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
 
@@ -101,9 +101,16 @@ pub(super) async fn planted_as(
 pub(super) async fn run(
     store: &dyn Storage, tiny: &TinyLive, task: &Task, fence: Fence<'_>,
 ) -> Result<RunEnd, EngineError> {
+    run_with(store, tiny, task, fence, &RunServices::default()).await
+}
+
+/// [`run`] with `services`.
+pub(super) async fn run_with(
+    store: &dyn Storage, tiny: &TinyLive, task: &Task, fence: Fence<'_>, services: &RunServices,
+) -> Result<RunEnd, EngineError> {
     let cancel = CancelToken::new();
     let uploads = uploads(tiny);
-    PlanRun::new(store, &tiny.live, task, fence, &cancel, &uploads)
+    PlanRun::new(store, &tiny.live, task, fence, &cancel, &uploads, services)
         .run()
         .await
 }

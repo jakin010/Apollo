@@ -1,219 +1,393 @@
+//! What the handle admits: the plans and models a submission names, the
+//! input each step takes, the places in flight overall and per model, and a
+//! submission whose task is being stored when its caller goes away.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use apollo_config::Config;
+use apollo_domain::plan::PlanChoice;
+use apollo_domain::task::RunProfile;
 use apollo_domain::{Input, MediaKind, TaskState};
-use apollo_storage::TaskQuery;
+use apollo_storage::dto::TaskQuery;
 
-use crate::testing::{Fixture, LIMITED, PIPELINE, image};
-use crate::{EngineError, Run, Submission};
+use crate::error::{EngineError, Overload};
+use crate::lifecycle::{Engine, Lifecycle};
+use crate::submit::{ClassifySubmission, Content};
+use crate::testing::HeldLoad;
+use crate::testing::config::{CLASSIFY, config_in};
+use crate::testing::held_create::HeldCreate;
+use crate::testing::held_load::engine_with_load_hook;
+use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::ppm;
+use crate::testing::store::Scratch;
 
-#[tokio::test]
-async fn submissions_are_checked_against_models_and_pipelines() {
-    let f = Fixture::with_config(PIPELINE).await;
-    let check = |run: Run| f.engine.check_submission(&image(), &run);
+const WAIT: Duration = Duration::from_secs(60);
 
-    check(Run::Pipeline("moderation".into())).unwrap();
-    check(Run::Models(vec!["nsfw".into(), "category".into()])).unwrap();
-    assert!(matches!(
-        check(Run::Pipeline("nope".into())),
-        Err(EngineError::Invalid(_))
-    ));
-    assert!(matches!(
-        check(Run::Models(vec!["nsfw".into(), "nsfw".into()])),
-        Err(EngineError::Incompatible(_))
-    ));
-    assert!(matches!(
-        check(Run::Models(vec!["general".into()])),
-        Err(EngineError::Incompatible(_))
-    ));
+fn folders() -> TinyFolders {
+    TinyLive::new("").into_shared().1
 }
 
-#[tokio::test]
-async fn text_and_image_models_only_take_their_own_input() {
-    let f = Fixture::with_config(
-        r#"
-        [limits]
-        max_text = "10b"
-        [models.toxicity]
-        architecture = "bert"
-        repo = "test/toxic-bert"
-        [models.nsfw]
-        architecture = "vit"
-        repo = "test/nsfw"
-        "#,
+/// `toml` over the tiny models, on `scratch`'s database.
+fn config(folders: &TinyFolders, scratch: &Scratch, toml: &str) -> Config {
+    let mut config = config_in(folders.dir(), folders.models(), toml);
+    config.database = scratch.database();
+    config
+}
+
+fn models(names: &[&str]) -> PlanChoice {
+    PlanChoice::Models(names.iter().map(|name| name.parse().unwrap()).collect())
+}
+
+fn submission(plan: PlanChoice, content: Content) -> ClassifySubmission {
+    ClassifySubmission {
+        plan,
+        content,
+        profile: RunProfile::Normal,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
+    }
+}
+
+/// `plan` over a tiny image staged as a unary request's `data`.
+async fn image(engine: &Engine, plan: PlanChoice) -> ClassifySubmission {
+    let upload = engine
+        .uploads()
+        .stage(MediaKind::Image, ppm(8, 8, 1))
+        .await
+        .unwrap();
+    submission(plan, Content::Data(upload))
+}
+
+fn query() -> TaskQuery {
+    TaskQuery {
+        owner: None,
+        states: Vec::new(),
+        created_after: None,
+        created_before: None,
+        limit: 10,
+        after: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_is_checked_against_the_plans_and_models_it_names() {
+    let toml = format!(
+        "{CLASSIFY}
+        [models.off]
+        architecture = \"vit\"
+        path = \"{{models}}/vit\"
+        id2label = {{ 0 = \"normal\", 1 = \"nsfw\" }}
+        enabled = false
+        "
+    );
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let engine = Engine::new(
+        Arc::new(config(&folders, &scratch, &toml)),
+        scratch.store(),
+        None,
     )
-    .await;
-    let text = Input::Text("hello".into());
-    let check = |input: &Input, model: &str| {
-        f.engine
-            .check_submission(input, &Run::Models(vec![model.into()]))
+    .unwrap();
+
+    let mut ids = Vec::new();
+    for plan in [PlanChoice::Named("classify".into()), models(&["vit"])] {
+        let submitted = engine.classify(image(&engine, plan).await, None).await;
+        ids.push(submitted.unwrap().id);
+    }
+    for id in &ids {
+        let task = engine.wait_for(id, WAIT).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Completed, "{task:?}");
+    }
+
+    let refused = async |plan: PlanChoice| {
+        engine
+            .classify(image(&engine, plan).await, None)
+            .await
+            .unwrap_err()
     };
-    check(&text, "toxicity").unwrap();
-    for (input, model, needle) in [
+    let unknown = refused(PlanChoice::Named("nope".into())).await;
+    assert!(matches!(unknown, EngineError::UnknownPlan(_)), "{unknown}");
+    assert_eq!(unknown.to_string(), "plan `nope` is not configured");
+    let twice = refused(models(&["vit", "vit"])).await;
+    assert!(matches!(twice, EngineError::Incompatible(_)), "{twice}");
+    assert!(twice.to_string().contains("listed twice"), "{twice}");
+    let unknown = refused(models(&["nope"])).await;
+    assert!(matches!(unknown, EngineError::UnknownModel(_)), "{unknown}");
+    assert!(unknown.to_string().contains("'nope'"), "{unknown}");
+    let disabled = refused(models(&["off"])).await;
+    assert!(
+        matches!(disabled, EngineError::Incompatible(_)),
+        "{disabled}"
+    );
+    assert!(
+        disabled.to_string().contains("model 'off' is disabled"),
+        "{disabled}"
+    );
+
+    // A video needs a video_strategy on the image model that scans it.
+    let video = engine
+        .uploads()
+        .stage(MediaKind::Video, b"not read".to_vec())
+        .await
+        .unwrap();
+    let error = engine
+        .classify(submission(models(&["vit"]), Content::Data(video)), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Incompatible(_)), "{error}");
+    assert!(
+        error.to_string().contains("needs a video_strategy"),
+        "{error}"
+    );
+
+    // Only the two tasks above were stored.
+    assert_eq!(engine.list_tasks(&query()).await.unwrap().tasks.len(), 2);
+    let inspect = engine.inspect();
+    inspect.idle().await;
+    inspect.in_flight_drops_to_zero().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_and_image_models_only_take_their_own_input() {
+    let toml = format!(
+        "[limits]
+        max_text = \"10b\"
+        {CLASSIFY}
+        [models.toxicity]
+        architecture = \"bert\"
+        path = \"{{models}}/bert\"
+        id2label = {{ 0 = \"ok\", 1 = \"toxic\" }}
+        "
+    );
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let engine = Engine::new(
+        Arc::new(config(&folders, &scratch, &toml)),
+        scratch.store(),
+        None,
+    )
+    .unwrap();
+    let text = |text: &str| Content::Input(Input::Text(text.into()));
+
+    let id = engine
+        .classify(submission(models(&["toxicity"]), text("hello")), None)
+        .await
+        .unwrap()
+        .id;
+    let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+
+    for (content, model, needle) in [
         (
-            &text,
-            "nsfw",
-            "is an image model and does not take text input",
+            text("hello"),
+            "vit",
+            "model 'vit' is an image model and does not take text input",
         ),
         (
-            &image(),
+            image(&engine, models(&["toxicity"])).await.content,
             "toxicity",
-            "is a text model and does not take image input",
+            "model 'toxicity' is a text model and does not take image input",
         ),
         (
-            &Input::Text("a much longer text".into()),
+            text("a much longer text"),
             "toxicity",
             "over the 10-byte limit",
         ),
     ] {
-        let err = check(input, model).unwrap_err().to_string();
-        assert!(err.contains(needle), "{err}");
+        let error = engine
+            .classify(submission(models(&[model]), content), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EngineError::Incompatible(_)), "{error}");
+        assert!(error.to_string().contains(needle), "{error}");
     }
 
-    let catalog = f.engine.catalog().await.unwrap();
-    let toxicity = catalog
-        .models
-        .iter()
-        .find(|m| m.name == "toxicity")
-        .unwrap();
-    assert_eq!(toxicity.accepts, [MediaKind::Text]);
+    let catalog = engine.catalog();
+    let toxicity = catalog.iter().find(|m| m.name == "toxicity").unwrap();
+    assert_eq!(toxicity.modality, MediaKind::Text);
+    engine.inspect().idle().await;
+    engine.shutdown().await;
 }
 
-#[tokio::test]
+/// `limited` (at most 2 tasks) and `vit`, under `[app].max_pending = 4`.
+const LIMITED: &str = r#"
+    [app]
+    max_pending = 4
+
+    [models.limited]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    max_pending = 2
+    [models.vit]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_model_limit_refuses_only_that_models_work() {
-    let f = Fixture::with_config(LIMITED).await;
-    let labels = |names: &[&str]| {
-        names
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect::<Vec<_>>()
-    };
-    let reason = |r: Result<crate::Reservation, EngineError>| match r {
-        Err(EngineError::Overloaded { reason, .. }) => Some(reason),
-        Err(e) => panic!("unexpected error {e}"),
-        Ok(_) => None,
-    };
-    let ocr = Run::Models(labels(&["ocr"]));
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let config = Arc::new(config(&folders, scratch, LIMITED));
+        let store = apollo_storage::store::open(&config.database).await.unwrap();
+        // Both models' loads wait, so every task stays in flight.
+        let (limited, vit) = (HeldLoad::new("limited"), HeldLoad::new("vit"));
+        let hook = {
+            let (limited, vit) = (limited.hook(), vit.hook());
+            move |label: &str| {
+                limited(label);
+                vit(label);
+            }
+        };
+        let lifecycle = Lifecycle::new();
+        lifecycle.serving();
+        let engine = engine_with_load_hook(config, store, None, "node".into(), lifecycle, hook);
+        let classify = async |names: &[&str]| {
+            let submitted = engine.classify(image(&engine, models(names)).await, None);
+            submitted.await.map(|submitted| submitted.id)
+        };
+        let reason = |result: Result<String, EngineError>| match result {
+            Err(EngineError::Overloaded { reason, message }) => (reason, message),
+            other => panic!("{name}: not refused for load: {other:?}"),
+        };
 
-    // Two OCR inputs fill its limit; the third is refused, nsfw still fits.
-    let first = f.engine.reserve(&labels(&["ocr"])).unwrap();
-    let _second = f.engine.reserve(&labels(&["ocr"])).unwrap();
-    assert_eq!(
-        reason(f.engine.reserve(&labels(&["ocr"]))),
-        Some(crate::Overload::Model)
-    );
-    assert!(matches!(
-        f.engine.check_submission(&image(), &ocr),
-        Err(EngineError::Overloaded {
-            reason: crate::Overload::Model,
-            ..
-        })
-    ));
-    let nsfw = f.engine.reserve(&labels(&["nsfw"])).unwrap();
-    // An input running both models counts toward both.
-    assert_eq!(
-        reason(f.engine.reserve(&labels(&["nsfw", "ocr"]))),
-        Some(crate::Overload::Model)
-    );
+        // Two tasks fill `limited`'s places; the third is refused, `vit`
+        // still fits.
+        let first = classify(&["limited"]).await.unwrap();
+        let second = classify(&["limited"]).await.unwrap();
+        let (overload, message) = reason(classify(&["limited"]).await);
+        assert_eq!(overload, Overload::Model, "{name}");
+        assert!(message.contains("limited"), "{name}: {message}");
+        let third = classify(&["vit"]).await.unwrap();
+        // A task running both models counts toward both.
+        let (overload, _) = reason(classify(&["vit", "limited"]).await);
+        assert_eq!(overload, Overload::Model, "{name}");
 
-    let status = f.engine.status().await;
-    let admitted = |label: &str| {
-        status
-            .models
-            .iter()
-            .find(|m| m.label == label)
-            .unwrap()
-            .admitted
-    };
-    assert_eq!(
-        (status.items_in_flight, admitted("ocr"), admitted("nsfw")),
-        (3, 2, 1)
-    );
+        let status = engine.status();
+        let admitted = |label: &str| {
+            let model = status.models.iter().find(|m| m.label == label).unwrap();
+            model.admitted
+        };
+        assert_eq!(
+            (status.in_flight, admitted("limited"), admitted("vit")),
+            (3, 2, 1),
+            "{name}"
+        );
+        let text = engine.metrics_text().await;
+        for line in [
+            "apollo_model_items_admitted{model=\"limited\"} 2\n",
+            "apollo_submissions_overloaded_total{reason=\"model\"} 2\n",
+            "apollo_submissions_total{outcome=\"overloaded\"} 2\n",
+            "apollo_submissions_total{outcome=\"accepted\"} 3\n",
+        ] {
+            assert!(text.contains(line), "{name}: {line:?} in {text}");
+        }
 
-    // A finished input gives its place back.
-    drop(first);
-    f.engine.check_submission(&image(), &ocr).unwrap();
-    let _third = f.engine.reserve(&labels(&["ocr"])).unwrap();
+        // A cancelled task gives its places back at once.
+        engine.cancel(&first).await.unwrap();
+        assert_eq!(engine.inspect().in_flight(), 2, "{name}");
+        let fourth = classify(&["limited"]).await.unwrap();
 
-    // [app].max_pending (4) still caps the total, whatever the model.
-    let _fourth = f.engine.reserve(&labels(&["nsfw"])).unwrap();
-    assert_eq!(
-        reason(f.engine.reserve(&labels(&["nsfw"]))),
-        Some(crate::Overload::Queue)
-    );
+        // `[app].max_pending` (4) caps the total, whatever the model.
+        let fifth = classify(&["vit"]).await.unwrap();
+        let (overload, _) = reason(classify(&["vit"]).await);
+        assert_eq!(overload, Overload::Queue, "{name}");
+        let text = engine.metrics_text().await;
+        assert!(
+            text.contains("apollo_submissions_overloaded_total{reason=\"queue\"} 1\n"),
+            "{name}: {text}"
+        );
 
-    drop(nsfw);
-    let text = f.engine.metrics_text().await;
-    assert!(
-        text.contains("apollo_submissions_overloaded_total{reason=\"model\"} 1"),
-        "{text}"
-    );
-    assert!(
-        text.contains("apollo_model_items_admitted{model=\"ocr\"} 2"),
-        "{text}"
-    );
+        limited.release();
+        vit.release();
+        let cancelled = engine.wait_for(&first, WAIT).await.unwrap().unwrap();
+        assert_eq!(cancelled.state, TaskState::Cancelled, "{name}");
+        for id in [second, third, fourth, fifth] {
+            let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Completed, "{name}");
+        }
+        let inspect = engine.inspect();
+        inspect.idle().await;
+        inspect.in_flight_drops_to_zero().await;
+        engine.shutdown().await;
+    })
+    .await;
 }
 
-#[tokio::test]
-async fn a_submission_dropped_while_storing_still_runs_its_task() {
-    let (f, release) = Fixture::held(false).await;
-    let (engine, storage) = (f.engine, f.storage);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_dropped_while_its_task_is_stored_still_runs_the_task() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let config = Arc::new(config(&folders, scratch, CLASSIFY));
+        let (held, release) = HeldCreate::new(scratch.store(), false);
+        let engine = Engine::new(config, Arc::new(held), None).unwrap();
 
-    // The client gives up while the task is being written.
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(100),
-        engine.submit(Submission::local_file(), None),
-    )
-    .await;
-    assert!(
-        gave_up.is_err(),
-        "the write is held, so the submit can't finish"
-    );
-    assert_eq!(engine.status().await.items_in_flight, 1);
+        // The client gives up while the task is being created.
+        let submitted = image(&engine, PlanChoice::Named("classify".into())).await;
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(100), engine.classify(submitted, None))
+                .await;
+        assert!(gave_up.is_err(), "{name}: the create is held");
+        assert_eq!(engine.inspect().in_flight(), 1, "{name}");
 
-    // The write then finishes, the task runs to its end, and the reservation
-    // comes back.
-    release.add_permits(1);
-    engine.in_flight_drops_to_zero().await;
-    let tasks = storage.load_incomplete_tasks().await.unwrap();
-    assert!(tasks.is_empty(), "nothing is left unrun: {tasks:?}");
-    let all = storage
-        .list_tasks(&TaskQuery {
-            owner: None,
-            states: Vec::new(),
-            created_after: None,
-            created_before: None,
-            limit: 10,
-            after: None,
+        // The create then lands, the task runs to its end, and its place
+        // comes back.
+        release.add_permits(1);
+        let id = tokio::time::timeout(WAIT, async {
+            loop {
+                let page = engine.list_tasks(&query()).await.unwrap();
+                if let Some(task) = page.tasks.first() {
+                    return task.id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         })
         .await
-        .unwrap();
-    assert_eq!(all.tasks.len(), 1);
-    assert_eq!(
-        all.tasks[0].state,
-        TaskState::Failed,
-        "local files are refused"
-    );
+        .expect("the task is stored");
+        let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Completed, "{name}");
+        let inspect = engine.inspect();
+        inspect.idle().await;
+        inspect.in_flight_drops_to_zero().await;
+        assert_eq!(engine.list_tasks(&query()).await.unwrap().tasks.len(), 1);
+        engine.shutdown().await;
+    })
+    .await;
 }
 
-#[tokio::test]
-async fn a_task_that_cant_be_stored_gives_its_reservation_back() {
-    let (f, release) = Fixture::held(true).await;
-    let engine = f.engine;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_cant_be_stored_gives_its_place_back() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let config = Arc::new(config(&folders, &scratch, CLASSIFY));
+    let (failing, release) = HeldCreate::new(scratch.store(), true);
+    let engine = Engine::new(config, Arc::new(failing), None).unwrap();
+    let plan = || PlanChoice::Named("classify".into());
+
     release.add_permits(1);
-    let err = engine
-        .submit(Submission::local_file(), None)
+    let error = engine
+        .classify(image(&engine, plan()).await, None)
         .await
         .unwrap_err();
-    assert!(matches!(err, EngineError::Storage(_)), "{err}");
-    assert_eq!(engine.status().await.items_in_flight, 0);
+    assert!(matches!(error, EngineError::Storage(_)), "{error}");
+    assert_eq!(engine.inspect().in_flight(), 0);
 
-    // Also when the caller went away before the write failed.
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(100),
-        engine.submit(Submission::local_file(), None),
-    )
-    .await;
+    // Also when the caller went away before the create failed.
+    let submitted = image(&engine, plan()).await;
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(100), engine.classify(submitted, None)).await;
     assert!(gave_up.is_err());
+    assert_eq!(engine.inspect().in_flight(), 1);
     release.add_permits(1);
-    engine.in_flight_drops_to_zero().await;
+    engine.inspect().in_flight_drops_to_zero().await;
+    assert!(engine.list_tasks(&query()).await.unwrap().tasks.is_empty());
+    engine.shutdown().await;
 }

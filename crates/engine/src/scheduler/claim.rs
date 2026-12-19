@@ -170,6 +170,7 @@ impl Scheduler {
             Fence::Unchecked,
             &cancel,
             &shared.uploads,
+            &self.services,
         );
         // A plan that can't be read takes a place for the task alone, and
         // its run fails the task.
@@ -346,6 +347,7 @@ impl Scheduler {
             lease.fence(),
             &lease.cancel,
             &shared.uploads,
+            &self.services,
         );
         // A task cancelled before its run is finished as cancelled without
         // reading its plan or input.
@@ -391,6 +393,7 @@ impl Scheduler {
             lease.fence(),
             &lease.cancel,
             &shared.uploads,
+            &self.services,
         );
         let delivery = self.delivery(live);
         let finished = run.finish(end, &shared.admission, delivery).await?;

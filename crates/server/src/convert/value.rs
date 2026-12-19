@@ -4,10 +4,6 @@ use apollo_domain::value::{
 use apollo_proto as pb;
 
 /// A finished step's value, its pdq output included.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Tasks service uses it from Step 7")
-)]
 pub(super) fn value_to_proto(value: Value, with_samples: bool) -> pb::Value {
     use pb::value::Output;
     let hashes = value_hashes_to_proto(&value);

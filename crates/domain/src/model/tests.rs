@@ -149,3 +149,19 @@ mod device_spec {
         assert!(err.to_string().contains("device `gpu` is invalid"), "{err}");
     }
 }
+
+#[test]
+fn labels_of_a_name_the_catalog_lacks_are_pending() {
+    let mut catalog = ModelCatalog::default();
+    catalog.insert(
+        name("nsfw"),
+        Architecture::Vit,
+        ModelLabels::Known(labels(&["normal", "nsfw"])),
+    );
+    assert_eq!(
+        catalog.labels_of("nsfw"),
+        ModelLabels::Known(labels(&["normal", "nsfw"]))
+    );
+    assert_eq!(catalog.labels_of("other"), ModelLabels::LabelsPending);
+    assert_eq!(catalog.labels_of("not a name!"), ModelLabels::LabelsPending);
+}

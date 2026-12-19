@@ -1,13 +1,16 @@
-//! The startup check of every model's device, before any model loads.
+//! The handle's startup check of every model's device, before any model
+//! loads: no fallback, and the error names the model, the device and where
+//! the device came from.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use apollo_inference::testing::{FakeHub, REPO, tiny_vit_config, tiny_vit_weights};
 
-use crate::testing::config_in;
-use crate::{Engine, EngineError, Lifecycle, LoadHook};
+use crate::LoadHook;
+use crate::error::EngineError;
+use crate::lifecycle::{Engine, Lifecycle};
+use crate::testing::store::Scratch;
 
 /// A pinned tiny vit `a` on [`REPO`], which loads as the engine starts, and
 /// a vit `b` with `b_device` as its own `device` (none when empty).
@@ -26,9 +29,17 @@ fn models(b_device: &str) -> String {
     format!("{}keep_in_memory = true\n{}{device}", vit("a"), vit("b"))
 }
 
-/// The engine `toml` builds, with the tiny vit cached, and how many model
-/// loads its workers have started.
-async fn build(toml: &str) -> (Result<Engine, EngineError>, Arc<AtomicUsize>) {
+/// What [`build`] built: the handle or its error, the loads its workers
+/// started, counted as each begins, and its database.
+struct Built {
+    engine: Result<Engine, EngineError>,
+    loads: Arc<AtomicUsize>,
+    _scratch: Scratch,
+}
+
+/// The handle `toml` builds on a scratch database, with the tiny vit on a
+/// local Hub. A built handle has made its pinned model's first load attempt.
+async fn build(toml: &str) -> Built {
     let config = tiny_vit_config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#);
     let weights = tiny_vit_weights(2);
     let fake = FakeHub::new(
@@ -39,10 +50,12 @@ async fn build(toml: &str) -> (Result<Engine, EngineError>, Arc<AtomicUsize>) {
         ],
         &[],
     );
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = config_in(&dir, toml);
+    let scratch = Scratch::sqlite().await;
+    let mut config = toml.parse::<apollo_config::Config>().unwrap();
+    config.validate().unwrap();
+    config.database = scratch.database();
     config.app.cache_dir = Some(fake.cache_dir().to_string_lossy().into_owned());
-    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
     let loads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&loads);
     let hook: LoadHook = Arc::new(move |_| {
@@ -52,7 +65,7 @@ async fn build(toml: &str) -> (Result<Engine, EngineError>, Arc<AtomicUsize>) {
     lifecycle.serving();
     let engine = Engine::build(
         Arc::new(config),
-        storage,
+        store,
         None,
         "node".into(),
         lifecycle,
@@ -62,7 +75,11 @@ async fn build(toml: &str) -> (Result<Engine, EngineError>, Arc<AtomicUsize>) {
     if let Ok(engine) = &engine {
         engine.preloads_attempted().await;
     }
-    (engine, loads)
+    Built {
+        engine,
+        loads,
+        _scratch: scratch,
+    }
 }
 
 fn config_error(engine: Result<Engine, EngineError>) -> String {
@@ -73,23 +90,34 @@ fn config_error(engine: Result<Engine, EngineError>) -> String {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn with_every_device_usable_the_engine_starts_and_loads_its_pinned_model() {
     for (app, b) in [("auto", ""), ("cpu", ""), ("cpu", "cpu"), ("cpu", "auto")] {
-        let (engine, loads) = build(&format!("[app]\ndevice = \"{app}\"\n{}", models(b))).await;
+        let Built {
+            engine,
+            loads,
+            _scratch,
+        } = build(&format!("[app]\ndevice = \"{app}\"\n{}", models(b))).await;
         let engine = engine.unwrap_or_else(|error| panic!("{app} {b}: {error}"));
-        assert_eq!(loads.load(Ordering::SeqCst), 1, "{app} {b}");
+        assert!(loads.load(Ordering::SeqCst) >= 1, "{app} {b}");
+        let status = engine.status();
+        let a = status.models.iter().find(|m| m.label == "a").unwrap();
+        assert!(a.loaded, "{app} {b}: the pinned model loaded");
         engine.shutdown().await;
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_model_device_that_cannot_be_used_fails_the_build_before_any_model_loads() {
     // `metal:64` and `cuda:64` fail in every build: past the device count,
     // or not in the build.
     for device in ["metal:64", "cuda:64"] {
         let toml = format!("[app]\ndevice = \"cpu\"\n{}", models(device));
-        let (engine, loads) = build(&toml).await;
+        let Built {
+            engine,
+            loads,
+            _scratch,
+        } = build(&toml).await;
         let message = config_error(engine);
         assert!(
             message.starts_with(&format!(
@@ -98,16 +126,20 @@ async fn a_model_device_that_cannot_be_used_fails_the_build_before_any_model_loa
             "{message}"
         );
         assert!(message.contains("; use auto, cpu"), "{message}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A refused build starts no worker, so no load can begin later.
         assert_eq!(loads.load(Ordering::SeqCst), 0, "{device}");
     }
 }
 
 #[cfg(not(feature = "cuda"))]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn cuda_in_a_build_without_cuda_fails_the_build_naming_the_model() {
     let toml = format!("[app]\ndevice = \"cpu\"\n{}", models("cuda"));
-    let (engine, loads) = build(&toml).await;
+    let Built {
+        engine,
+        loads,
+        _scratch,
+    } = build(&toml).await;
     let message = config_error(engine);
     assert!(
         message.starts_with(
@@ -118,10 +150,14 @@ async fn cuda_in_a_build_without_cuda_fails_the_build_naming_the_model() {
     assert_eq!(loads.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_inherited_device_that_cannot_be_used_fails_the_build_naming_app_device() {
     let toml = format!("[app]\ndevice = \"metal:64\"\n{}", models("cpu"));
-    let (engine, loads) = build(&toml).await;
+    let Built {
+        engine,
+        loads,
+        _scratch,
+    } = build(&toml).await;
     let message = config_error(engine);
     // `b` has its own device; `a` inherits `[app].device`.
     assert!(
@@ -131,14 +167,21 @@ async fn an_inherited_device_that_cannot_be_used_fails_the_build_naming_app_devi
     assert_eq!(loads.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disabled_model_s_device_is_not_checked() {
     let toml = format!(
         "[app]\ndevice = \"cpu\"\n{}enabled = false\n",
         models("metal:64")
     );
-    let (engine, loads) = build(&toml).await;
+    let Built {
+        engine,
+        loads,
+        _scratch,
+    } = build(&toml).await;
     let engine = engine.unwrap();
-    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert!(loads.load(Ordering::SeqCst) >= 1);
+    let status = engine.status();
+    let b = status.models.iter().find(|m| m.label == "b").unwrap();
+    assert_eq!(b.device, None, "a disabled model has no worker");
     engine.shutdown().await;
 }

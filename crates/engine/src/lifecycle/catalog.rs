@@ -20,11 +20,7 @@ impl Engine {
             .models
             .iter()
             .map(|(name, cfg)| {
-                let labels = name
-                    .parse()
-                    .ok()
-                    .and_then(|name| known.get(&name))
-                    .map_or(ModelLabels::LabelsPending, |model| model.labels.clone());
+                let labels = known.labels_of(name);
                 let revision = if cfg.repo.is_empty() {
                     String::new()
                 } else {
@@ -47,5 +43,16 @@ impl Engine {
                 }
             })
             .collect()
+    }
+
+    /// `model`'s labels as the catalog holds them now (pending until its
+    /// repo's labels arrive or a load reads them); `None` for a model that
+    /// isn't configured.
+    pub fn model_labels(&self, model: &str) -> Option<ModelLabels> {
+        let live = self.live();
+        live.config
+            .models
+            .contains_key(model)
+            .then(|| live.catalog.models().labels_of(model))
     }
 }

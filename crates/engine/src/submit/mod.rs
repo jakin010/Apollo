@@ -22,6 +22,6 @@ mod submit;
 mod tests;
 
 pub(crate) use classified::{Claim, Classified};
-pub(crate) use classify_submission::{ClassifySubmission, Content};
+pub use classify_submission::{ClassifySubmission, Content};
 pub(crate) use runs_submitted::RunsSubmitted;
 pub(crate) use submit::Submit;

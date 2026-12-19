@@ -19,6 +19,10 @@ use crate::uploads::Uploads;
 #[derive(Clone)]
 pub(crate) struct Submit {
     pub(super) store: Arc<dyn Storage>,
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(dead_code, reason = "only the test fixture stages through it")
+    )]
     pub(super) uploads: Uploads,
     pub(super) admission: Admission,
     pub(super) node: String,
@@ -43,6 +47,10 @@ impl Submit {
         }
     }
 
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(dead_code, reason = "only the test fixture stages through it")
+    )]
     pub(crate) fn uploads(&self) -> &Uploads {
         &self.uploads
     }

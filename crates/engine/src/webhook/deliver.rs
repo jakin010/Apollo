@@ -85,7 +85,7 @@ impl OutboxDelivery {
     /// stops once another instance has taken the claim over.
     async fn attempts(&self, delivering: &Delivering) {
         let task_id = delivering.event.task_id.as_str();
-        for (attempt, delay) in (1..).zip(self.inner.backoff.clone()) {
+        for (attempt, delay) in (1..).zip(self.backoff.iter().copied()) {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -125,7 +125,9 @@ impl OutboxDelivery {
             task,
             attempt,
         };
-        match self.inner.sink.deliver(&event).await {
+        let delivered = self.inner.sink.deliver(&event).await;
+        self.inner.metrics.webhook("finished", delivered.is_ok());
+        match delivered {
             Ok(()) => Sent::Done,
             Err(e) => {
                 tracing::warn!(task = %task_id, attempt, error = %e, "webhook delivery failed");

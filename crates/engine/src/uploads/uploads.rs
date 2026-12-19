@@ -12,7 +12,7 @@ use crate::ext::ConfigExt;
 /// temp folder, where another local user could plant or read files. Owner-only
 /// (`0700`) on Unix, made when the first upload is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Uploads {
+pub struct Uploads {
     dir: PathBuf,
 }
 
@@ -38,8 +38,24 @@ impl Uploads {
             && matches!(path.components().next_back(), Some(Component::Normal(_)))
     }
 
+    /// Removes task `task_id`'s upload at `path` when it is staged in this
+    /// folder (see [`Uploads::is_staged`]); a file anywhere else is left
+    /// alone, and one already gone is fine.
+    pub(crate) fn remove(&self, task_id: &str, path: &Path) {
+        if !self.is_staged(path) {
+            return;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(task = %task_id, error = %e, "failed to remove a task's upload");
+            }
+        }
+    }
+
     /// A new, empty owner-only (`0600`) upload file of `kind`.
-    pub(crate) async fn create(&self, kind: MediaKind) -> Result<Upload, EngineError> {
+    pub async fn create(&self, kind: MediaKind) -> Result<Upload, EngineError> {
         let dir = self.dir.clone();
         // One blocking task opens the file and makes its guard, so a call
         // dropped meanwhile still removes the file: the guard goes with the
@@ -50,7 +66,7 @@ impl Uploads {
     }
 
     /// `bytes`, sent inline in a request, staged as an upload of `kind`.
-    pub(crate) async fn stage(
+    pub async fn stage(
         &self, kind: MediaKind, bytes: Vec<u8>,
     ) -> Result<StagedUpload, EngineError> {
         let mut upload = self.create(kind).await?;

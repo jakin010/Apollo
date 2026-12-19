@@ -1,6 +1,6 @@
 /// How much of a task [`Tasks::get`](super::Tasks::get) reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TaskView {
+pub enum TaskView {
     /// The task and its results, without its input.
     Default,
     /// The task, its results and its input.

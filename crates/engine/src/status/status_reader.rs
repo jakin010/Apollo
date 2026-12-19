@@ -1,10 +1,16 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
 use crate::admission::Admission;
+use crate::blocklist::Blocklists;
+use crate::dto::BlocklistStatus;
 use crate::dto::budget_status::BudgetStatus;
 use crate::dto::engine_status::EngineStatus;
 use crate::dto::model_status::ModelStatus;
+use crate::ext::ConfigExt;
 use crate::limits::memory;
 use crate::live::Live;
-use crate::metrics::Writer;
+use crate::metrics::{Metrics, Writer};
 use crate::models::MemoryBudget;
 
 /// A memory budget gauge: its name, its help and the figure it shows.
@@ -33,16 +39,35 @@ const BUDGET_GAUGES: [BudgetGauge; 4] = [
     ),
 ];
 
-/// Reads the new path's [`EngineStatus`] from one snapshot and the places
-/// its tasks hold.
+/// Reads the new path's [`EngineStatus`] from one snapshot, the places its
+/// tasks hold, and the blocklists' copies and counters, with the lists'
+/// versions in the database when given.
 pub(crate) struct StatusReader<'a> {
     live: &'a Live,
     admission: &'a Admission,
+    blocklists: &'a Blocklists,
+    counters: &'a Metrics,
+    stored_versions: BTreeMap<String, u64>,
 }
 
 impl<'a> StatusReader<'a> {
-    pub(crate) fn new(live: &'a Live, admission: &'a Admission) -> Self {
-        Self { live, admission }
+    pub(crate) fn new(
+        live: &'a Live, admission: &'a Admission, blocklists: &'a Blocklists, counters: &'a Metrics,
+    ) -> Self {
+        Self {
+            live,
+            admission,
+            blocklists,
+            counters,
+            stored_versions: BTreeMap::new(),
+        }
+    }
+
+    /// Reads `stored_versions` as the lists' versions in the database, by
+    /// name; a list left out has none to show.
+    pub(crate) fn with_stored_versions(mut self, stored_versions: BTreeMap<String, u64>) -> Self {
+        self.stored_versions = stored_versions;
+        self
     }
 
     pub(crate) fn read(&self) -> EngineStatus {
@@ -82,6 +107,7 @@ impl<'a> StatusReader<'a> {
             max_memory_bytes: live.max_memory_bytes,
             models,
             budgets: self.budgets(),
+            blocklists: self.blocklists(),
             disabled_plans: live
                 .catalog
                 .disabled()
@@ -90,6 +116,30 @@ impl<'a> StatusReader<'a> {
                 .collect(),
             restart_required: live.restart_required.clone(),
         }
+    }
+
+    /// Each configured list's copy, its version in the database and its
+    /// failed syncs.
+    fn blocklists(&self) -> Vec<BlocklistStatus> {
+        self.live
+            .config
+            .configured_lists()
+            .into_keys()
+            .map(|name| {
+                let copy = self.blocklists.handle(&name).copy();
+                BlocklistStatus {
+                    version: copy.as_ref().map(|c| c.version()),
+                    entries: copy.as_ref().map_or(0, |c| c.len()),
+                    stored_version: self.stored_versions.get(&name).copied(),
+                    sync_failures: self
+                        .counters
+                        .blocklist(&name)
+                        .sync_failures
+                        .load(Ordering::Relaxed),
+                    list: name,
+                }
+            })
+            .collect()
     }
 
     /// The memory budgets, each with the models whose worker has a device

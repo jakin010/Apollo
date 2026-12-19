@@ -22,7 +22,9 @@
 //! - `load`     — the load sampler behind `/load` and the probes
 //! - `reload`   — applying a new config
 //! - `shutdown` — recovery, the drain, and handing the tasks back
+//! - `blocklist` — loading, syncing, reading and writing the blocklists
 
+mod blocklist;
 mod build;
 mod catalog;
 mod engine;

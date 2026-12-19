@@ -45,19 +45,20 @@ const BUDGET_GAUGES: [BudgetGauge; 4] = [
 /// start before the engine.
 pub(crate) struct EngineMetrics {
     lifecycle: Lifecycle,
-    counters: Metrics,
+    counters: Arc<Metrics>,
 }
 
 impl EngineMetrics {
     pub(crate) fn new(lifecycle: Lifecycle) -> Self {
         Self {
             lifecycle,
-            counters: Metrics::new(),
+            counters: Arc::new(Metrics::new()),
         }
     }
 
-    /// What the engine counts as work happens.
-    pub(crate) fn counters(&self) -> &Metrics {
+    /// What the engine counts as work happens, shared with the parts that
+    /// count into it.
+    pub(crate) fn counters(&self) -> &Arc<Metrics> {
         &self.counters
     }
 

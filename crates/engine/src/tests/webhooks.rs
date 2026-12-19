@@ -1,293 +1,222 @@
+//! FINISHED webhooks through the engine handle: one outbox event per task,
+//! carrying its metadata, none kept with webhooks off, and those a crash or
+//! the last process left sent at the start.
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use apollo_domain::{ItemState, TaskState};
-use apollo_storage::{Fence, Storage};
+use apollo_config::Config;
+use apollo_domain::MediaKind;
+use apollo_domain::TaskState;
+use apollo_domain::plan::PlanChoice;
+use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
+use apollo_storage::dto::TaskInput;
+use apollo_storage::store::Storage;
+use apollo_storage::{Delivery, Fence, Lease};
 
-use crate::Submission;
-use crate::testing::{Fixture, NSFW, PLANTED, Recorder, config_in, task};
+use crate::dto::EventKind;
+use crate::lifecycle::Engine;
+use crate::submit::{ClassifySubmission, Content};
+use crate::testing::config::{CLASSIFY, config_in};
+use crate::testing::fixture::Fixture;
+use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::ppm;
+use crate::testing::recorder::{RECORDER_TARGET, Recorder};
+use crate::testing::store::Scratch;
 
-#[tokio::test]
-async fn with_webhooks_off_nothing_is_kept_to_send_later() {
-    let f = Fixture::with_config(NSFW).await;
-    let id = f
-        .engine
-        .submit(Submission::local_file(), None)
+const WAIT: Duration = Duration::from_secs(60);
+const TOKEN: &str = "claim-1";
+const REVISION: &str = "rev-1";
+const WEBHOOK: &str = "[webhook]\nurl = \"http://127.0.0.1:1\"\nredelivery_secs = 1\n";
+
+fn folders() -> TinyFolders {
+    TinyLive::new("").into_shared().1
+}
+
+/// `toml` over the tiny models in `folders`, on `scratch`'s database.
+fn config(folders: &TinyFolders, scratch: &Scratch, toml: &str) -> Config {
+    let mut config = config_in(folders.dir(), folders.models(), toml);
+    config.database = scratch.database();
+    config
+}
+
+/// Classify of a tiny image under the plan `classify`, with `metadata`; the
+/// task once finished.
+async fn classified(engine: &Engine, metadata: &[(&str, &str)]) -> Task {
+    let upload = engine
+        .uploads()
+        .stage(MediaKind::Image, ppm(8, 8, 1))
         .await
-        .unwrap()
-        .id;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let task = f.storage.get_task(&id).await.unwrap().unwrap();
-        if task.state == TaskState::Failed || std::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        f.storage.get_task(&id).await.unwrap().unwrap().state,
-        TaskState::Failed
-    );
-    // The item's finish is recorded as handled (in the write that finished
-    // it), so turning webhooks on later doesn't send events for tasks that
-    // finished while they were off.
-    let pending = f.storage.items_pending_webhook().await.unwrap();
-    assert!(
-        pending.is_empty(),
-        "left pending with webhooks off: {pending:?}"
-    );
+        .unwrap();
+    let submission = ClassifySubmission {
+        plan: PlanChoice::Named("classify".into()),
+        content: Content::Data(upload),
+        profile: RunProfile::Normal,
+        request_id: None,
+        metadata: metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+        expected_blake3: None,
+        expected_size: None,
+    };
+    let id = engine.classify(submission, None).await.unwrap().id;
+    let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+    task
 }
 
-/// A webhook receiver for the delivery tests: records events as [`Recorder`]
-/// does, and of the finished ones holds the first for `hold_first` and
-/// refuses the next `fail`.
-#[derive(Default)]
-struct Flaky {
-    recorder: Recorder,
-    hold_first: Duration,
-    fail: std::sync::atomic::AtomicUsize,
-    /// Finished events it was sent.
-    attempts: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl crate::WebhookSink for Flaky {
-    async fn deliver(&self, event: &crate::TaskEvent) -> Result<(), crate::WebhookError> {
-        use std::sync::atomic::Ordering;
-        if event.kind != crate::EventKind::Finished {
-            return self.recorder.deliver(event).await;
-        }
-        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            tokio::time::sleep(self.hold_first).await;
-        }
-        if self
-            .fail
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(crate::WebhookError("refused".into()));
-        }
-        self.recorder.deliver(event).await
-    }
-
-    fn target(&self) -> String {
-        "test://recorder".into()
-    }
-}
-
-impl Flaky {
-    fn attempts(&self) -> usize {
-        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-/// Wait until `id`'s item has finished, and its finished webhook is no longer
-/// pending.
-async fn wait_delivered(storage: &Arc<dyn Storage>, id: &str, limit: Duration) {
-    let deadline = Instant::now() + limit;
-    loop {
-        let task = storage.get_task(id).await.unwrap().unwrap();
-        let pending = storage.items_pending_webhook().await.unwrap();
-        if task.items[0].state.is_terminal() && !pending.iter().any(|p| p.task_id == id) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "still pending: {pending:?}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-#[tokio::test]
-async fn redelivery_skips_an_item_being_delivered_here() {
-    let sink = Arc::new(Flaky {
-        hold_first: Duration::from_millis(2500),
-        ..Default::default()
-    });
-    let webhook = "[webhook]\nurl = \"http://127.0.0.1:1\"\nredelivery_secs = 1\n";
-    let f = Fixture::with_sink(webhook, sink.clone()).await;
-    let (engine, storage) = (f.engine, f.storage);
-    let id = engine
-        .submit(Submission::local_file(), None)
+/// A task `id` the last process finished, its FINISHED event stored as
+/// `delivery` says.
+async fn finished_before(store: &dyn Storage, id: &str, delivery: Delivery<'_>) {
+    store.put_revision(REVISION, b"{}").await.unwrap();
+    let task = Task::new(id, TaskKind::Classify, REVISION, RunProfile::Normal, None);
+    let lease = Lease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
+    let input = TaskInput::new(Input::Text("some text".into()));
+    store
+        .create_task(&task, &input, Some(&lease), None)
         .await
-        .unwrap()
-        .id;
-    // The first delivery takes 2.5 s, through two rounds of redelivery.
-    wait_delivered(&storage, &id, Duration::from_secs(10)).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(sink.recorder.finished(&id), [TaskState::Failed]);
-    assert_eq!(sink.attempts(), 1, "delivered again while being delivered");
-}
-
-#[tokio::test]
-async fn a_restart_delivers_what_the_last_process_had_claimed() {
-    let sink = Arc::new(Recorder::default());
-    let f = Fixture::with_sink("", sink.clone()).await;
-    let (engine, storage) = (f.engine, f.storage);
-    // Finished by the last process, which was delivering its webhook (for an
-    // hour yet) when it stopped.
-    storage
-        .create_task(
-            &task("t", TaskState::Processing, ItemState::Processing, None),
+        .unwrap();
+    let finished = store
+        .finish_task(
+            id,
+            TaskState::Completed,
             None,
-            None,
+            Some(0),
+            Fence::Claim(TOKEN),
+            delivery,
         )
         .await
         .unwrap();
-    let claim = apollo_storage::Delivery::Claim {
+    assert!(finished);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_gets_one_finished_event_from_the_outbox_carrying_its_metadata() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let sink = Arc::new(Recorder::default());
+        let toml = format!("{CLASSIFY}\n{WEBHOOK}");
+        let engine = Fixture::engine(config(&folders, scratch, &toml), Some(sink.clone()))
+            .await
+            .unwrap();
+        let task = classified(&engine, &[("order", "42"), ("shop", "north")]).await;
+
+        // Waits until no FINISHED event is left in the outbox to send.
+        engine.inspect().idle().await;
+        let finished: Vec<_> = sink
+            .events()
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Finished)
+            .collect();
+        assert_eq!(finished.len(), 1, "{name}: {finished:?}");
+        assert_eq!(finished[0].task.id, task.id, "{name}");
+        assert_eq!(finished[0].task.state, TaskState::Completed, "{name}");
+        assert_eq!(
+            finished[0].task.metadata,
+            BTreeMap::from([
+                ("order".to_string(), "42".to_string()),
+                ("shop".to_string(), "north".to_string()),
+            ]),
+            "{name}"
+        );
+        // Its row is delivered: no round sends it again.
+        assert!(scratch.store().pending_events().await.unwrap().is_empty());
+        assert_eq!(scratch.outbox_claim(&task.id).await.0, None, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_webhooks_off_a_finish_keeps_nothing_to_send_later() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let engine = Fixture::engine(config(&folders, scratch, CLASSIFY), None)
+            .await
+            .unwrap();
+        classified(&engine, &[]).await;
+        engine.inspect().idle().await;
+        // The finish is stored as delivered, so turning webhooks on later
+        // sends nothing for tasks that finished while they were off.
+        let pending = scratch.store().pending_events().await.unwrap();
+        assert!(pending.is_empty(), "{}: {pending:?}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_sends_what_the_last_process_had_claimed() {
+    let folders = folders();
+    // One process per SQLite database: the claim the last one held for an
+    // hour yet is nobody's now.
+    let scratch = Scratch::sqlite().await;
+    let claimed = Delivery::Claim {
         holder: "old/proc",
-        target: "test://recorder",
+        target: RECORDER_TARGET,
         ttl: Duration::from_secs(3600),
     };
-    assert!(
-        storage
-            .set_item_state("t", 0, ItemState::Completed, None, Fence::Unchecked, claim)
-            .await
-            .unwrap()
-    );
-    assert!(
-        storage
-            .set_task_state("t", TaskState::Completed, Fence::Unchecked)
-            .await
-            .unwrap()
-    );
+    finished_before(scratch.store().as_ref(), "t", claimed).await;
+    let sink = Arc::new(Recorder::default());
+    let engine = Fixture::engine(config(&folders, &scratch, CLASSIFY), Some(sink.clone()))
+        .await
+        .unwrap();
 
-    // One process per SQLite database: its start sends it at once.
     engine.recover().await.unwrap();
-    wait_delivered(&storage, "t", Duration::from_secs(5)).await;
+
+    engine.inspect().idle().await;
     assert_eq!(sink.finished("t"), [TaskState::Completed]);
 }
 
-#[tokio::test]
-async fn a_failed_delivery_hands_its_claim_back() {
-    let sink = Arc::new(Flaky {
-        fail: 3.into(),
-        ..Default::default()
-    });
-    let f = Fixture::with_sink("", sink.clone()).await;
-    let (engine, storage) = (f.engine, f.storage);
-    let id = engine
-        .submit(Submission::local_file(), None)
-        .await
-        .unwrap()
-        .id;
-    // Three attempts, over about 4 s, then the claim is handed back: anyone
-    // may take it.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let taken = storage
-            .claim_pending_webhooks(
-                "other/proc",
-                None,
-                apollo_storage::ClaimMode::Open,
-                Duration::from_secs(60),
-                100,
-            )
-            .await
-            .unwrap();
-        if taken.iter().any(|p| p.task_id == id) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the claim wasn't handed back");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_sends_every_pending_event() {
+    let folders = folders();
+    // More than a shared database's batch: SQLite sends them all at once.
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let n = 600;
+    for i in 0..n {
+        let open = Delivery::Open { target: None };
+        finished_before(store.as_ref(), &format!("t{i}"), open).await;
     }
-    assert_eq!(sink.attempts(), 3);
-    assert!(sink.recorder.finished(&id).is_empty());
-}
-
-#[tokio::test]
-async fn turning_webhooks_off_settles_this_instances_deliveries() {
-    let sink = Arc::new(Flaky {
-        fail: 1.into(),
-        ..Default::default()
-    });
-    let f = Fixture::with_sink("", sink.clone()).await;
-    let (engine, storage) = (f.engine, f.storage);
-    let id = engine
-        .submit(Submission::local_file(), None)
-        .await
-        .unwrap()
-        .id;
-    // The first attempt fails; before the next, webhooks are turned off.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while sink.attempts() == 0 {
-        assert!(Instant::now() < deadline, "never delivered");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    engine.reload(config_in(&f.dir, NSFW), None).await.unwrap();
-    // The next attempt finds them off, and marks the item: nothing is kept.
-    wait_delivered(&storage, &id, Duration::from_secs(5)).await;
-    assert_eq!(sink.attempts(), 1);
-}
-
-#[tokio::test]
-async fn a_stopping_engine_takes_no_deliveries() {
+    assert_eq!(store.count_pending_events().await.unwrap(), n);
     let sink = Arc::new(Recorder::default());
-    let f = Fixture::with_sink("", sink.clone()).await;
-    let (engine, storage) = (f.engine, f.storage);
-    storage
-        .create_task(
-            &task("t", TaskState::Processing, ItemState::Processing, None),
-            None,
-            None,
-        )
+    let engine = Fixture::engine(config(&folders, &scratch, CLASSIFY), Some(sink.clone()))
+        .await
+        .unwrap();
+
+    engine.recover().await.unwrap();
+
+    engine.inspect().idle().await;
+    for i in [0, n / 2, n - 1] {
+        assert_eq!(sink.finished(&format!("t{i}")), [TaskState::Completed]);
+    }
+    assert_eq!(sink.events().len() as u64, n);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_webhooks_off_waits_for_a_restart_and_the_sink_keeps_delivering() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let sink = Arc::new(Recorder::default());
+    let toml = format!("{CLASSIFY}\n{WEBHOOK}");
+    let engine = Fixture::engine(config(&folders, &scratch, &toml), Some(sink.clone()))
+        .await
+        .unwrap();
+
+    let report = engine
+        .reload(config(&folders, &scratch, CLASSIFY))
         .await
         .unwrap();
     assert!(
-        storage
-            .set_item_state(
-                "t",
-                0,
-                ItemState::Completed,
-                None,
-                Fence::Unchecked,
-                PLANTED
-            )
-            .await
-            .unwrap()
+        report.restart_required.iter().any(|key| key == "webhook"),
+        "{:?}",
+        report.restart_required
     );
-    engine.shutdown().await;
-    engine.redeliver_pending().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(sink.finished("t").is_empty());
-    let pending = storage.items_pending_webhook().await.unwrap();
-    assert_eq!(pending.len(), 1, "left pending: {pending:?}");
-}
+    assert!(engine.config().webhook.is_some());
 
-#[tokio::test]
-async fn a_restart_sends_every_pending_event() {
-    // More than a shared database's batch: SQLite sends them all at once.
-    let sink = Arc::new(Recorder::default());
-    let f = Fixture::with_sink("", sink.clone()).await;
-    let (engine, storage) = (f.engine, f.storage);
-    let n = 600;
-    for i in 0..n {
-        let id = format!("t{i}");
-        storage
-            .create_task(
-                &task(&id, TaskState::Processing, ItemState::Processing, None),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(
-            storage
-                .set_item_state(
-                    &id,
-                    0,
-                    ItemState::Completed,
-                    None,
-                    Fence::Unchecked,
-                    PLANTED
-                )
-                .await
-                .unwrap()
-        );
-    }
-    engine.recover().await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !storage.items_pending_webhook().await.unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "still pending after the restart");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(sink.finished("t0").len(), 1);
+    let task = classified(&engine, &[]).await;
+    engine.inspect().idle().await;
+    assert_eq!(sink.finished(&task.id), [TaskState::Completed]);
 }

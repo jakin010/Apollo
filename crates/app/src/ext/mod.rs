@@ -12,6 +12,7 @@ mod metrics_config;
 mod phase;
 mod runtime_builder;
 mod shared_key;
+mod task;
 mod tls_config;
 
 pub(crate) use allowlist::AllowlistExt;
@@ -28,4 +29,5 @@ pub(crate) use metrics_config::MetricsConfigExt;
 pub(crate) use phase::PhaseExt;
 pub(crate) use runtime_builder::RuntimeBuilderExt;
 pub(crate) use shared_key::SharedKeyExt;
+pub(crate) use task::TaskExt;
 pub(crate) use tls_config::TlsConfigExt;

@@ -158,6 +158,7 @@ impl Fixture {
                     lease_ttl,
                     lifecycle.clone(),
                     scheduler.contact(),
+                    Arc::new(Metrics::new()),
                 );
                 // Without a `[webhook]` table only the claims are renewed.
                 let every = config.webhook.as_ref().map_or(Duration::ZERO, |webhook| {
@@ -283,6 +284,7 @@ impl Fixture {
                 Arc::clone(&webhooks.sink),
                 id,
                 watch,
+                Arc::new(Metrics::new()),
             );
             self.background().push(push.spawn());
         }

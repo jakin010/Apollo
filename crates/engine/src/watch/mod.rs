@@ -12,7 +12,7 @@
 
 mod bumping;
 mod notifying;
-pub(crate) mod progress_watch;
+pub mod progress_watch;
 mod task_watch;
 
 #[cfg(test)]

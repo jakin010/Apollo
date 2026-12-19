@@ -15,6 +15,7 @@ use apollo_storage::{Fence, StorageError};
 
 use super::cache::{CacheWrite, ContentCache};
 use super::part_run::{Fetched, PartRun, blake3_hex};
+use super::run_services::RunServices;
 use super::scan::{ScanCheckpoint, SegmentScan};
 use super::step::{ClassifyStep, ReadStep};
 use super::stop_if::StopIfGate;
@@ -39,7 +40,8 @@ pub(crate) struct PlanRun<'a> {
     pub(super) fence: Fence<'a>,
     cancel: &'a CancelToken,
     /// Where the server stages uploads.
-    uploads: &'a Path,
+    pub(super) uploads: &'a Path,
+    pub(super) services: &'a RunServices,
 }
 
 /// How a [`PlanRun`] ended. The task itself is not finished here:
@@ -62,7 +64,7 @@ pub(crate) enum RunEnd {
 impl<'a> PlanRun<'a> {
     pub(crate) fn new(
         store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
-        cancel: &'a CancelToken, uploads: &'a Path,
+        cancel: &'a CancelToken, uploads: &'a Path, services: &'a RunServices,
     ) -> Self {
         Self {
             store,
@@ -71,6 +73,7 @@ impl<'a> PlanRun<'a> {
             fence,
             cancel,
             uploads,
+            services,
         }
     }
 
@@ -88,6 +91,10 @@ impl<'a> PlanRun<'a> {
     /// every unfinished step resolves through the part's URL (the URL fast
     /// path, for plans without `stop_if`), their results are written in one
     /// batch and nothing is downloaded.
+    ///
+    /// A step whose store failed under it (a frame scan's checkpoint that
+    /// can't be read) ends the run with that error, its stage's results
+    /// unwritten, so the scheduler tries the run again.
     pub(crate) async fn run(&self) -> Result<RunEnd, EngineError> {
         let plan = self.plan().await?;
         let task_id = self.task.id.as_str();
@@ -101,6 +108,7 @@ impl<'a> PlanRun<'a> {
             self.live,
             self.uploads,
             self.cancel,
+            self.services,
         );
         part.resume(&plan, self.store.results(task_id).await?);
         let cache =
@@ -131,6 +139,8 @@ impl<'a> PlanRun<'a> {
                             .map(|step| self.run_step(&part, step, cache.as_ref())),
                     )
                     .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>, EngineError>>()?
                     .into_iter()
                     .unzip();
                 if !self.write(&plan, &results).await? {
@@ -200,6 +210,7 @@ impl<'a> PlanRun<'a> {
         if !self.write(plan, &results).await? {
             return Ok(Some(RunEnd::Lost));
         }
+        self.services.cache_hits(results.len() as u64);
         tracing::debug!(task = %self.task.id, steps = results.len(), "url cache hit");
         Ok(Some(RunEnd::Done { stopped_by: None }))
     }
@@ -268,10 +279,11 @@ impl<'a> PlanRun<'a> {
     }
 
     /// `step`'s finished result: done with its value, failed with the error,
-    /// or cancelled; and what the content cache keeps of it.
+    /// or cancelled; and what the content cache keeps of it. An error when
+    /// the store failed under the step: the step isn't finished.
     async fn run_step(
         &self, part: &PartRun<'_>, step: &Step, cache: Option<&ContentCache<'_>>,
-    ) -> (StepResult, CacheWrite) {
+    ) -> Result<(StepResult, CacheWrite), EngineError> {
         let label = step.model.as_str();
         let mut result = part.queued(step);
         result.mr1 = self.live.workers.mr1(label).as_deref().map(str::to_string);
@@ -283,15 +295,18 @@ impl<'a> PlanRun<'a> {
                 write,
             }) => {
                 self.done(&mut result, value, content_hash, complete);
-                return (result, write);
+                return Ok((result, write));
             }
             Err(error) if error.is_cancel() => result.state = StepState::Cancelled,
+            Err(StepError::Engine(error)) if StepError::is_store_failure(&error) => {
+                return Err(error);
+            }
             Err(error) => {
                 result.state = StepState::Failed;
                 result.error = Some(error.into_task_error());
             }
         }
-        (result, CacheWrite::Nothing)
+        Ok((result, CacheWrite::Nothing))
     }
 
     /// Sets `result` done with `value`: what fired, the model revision, the
@@ -326,10 +341,15 @@ impl<'a> PlanRun<'a> {
                 if let (Some(cache), Some(hash)) = (cache, content_hash.as_deref())
                     && let Some(value) = cache.lookup(label, true, hash).await
                 {
+                    self.services.cache_hits(1);
                     return Ok(StepOutput::cached(value, content_hash));
                 }
                 let (handle, shape, model) = self.loaded(label).await?;
                 let reads_text = model.architecture.output() == OutputKind::Text;
+                // One copy of a database list for the whole step (every frame
+                // of a scan), taken once the worker loaded with the config
+                // that says whether its hashes are left for it.
+                let list = self.services.run_list(model, label)?;
                 let value = match fetched {
                     Fetched::Image { still, .. } if reads_text => {
                         ReadStep::new(label, model, &handle, self.cancel)
@@ -339,6 +359,7 @@ impl<'a> PlanRun<'a> {
                     Fetched::Image { still, .. } => {
                         ClassifyStep::new(label, model, &handle, shape, self.cancel)
                             .keeping_every_score(self.task.profile.keeps_every_score())
+                            .matching(list.as_ref())
                             .image(still)
                             .await?
                     }
@@ -363,6 +384,7 @@ impl<'a> PlanRun<'a> {
                         let strategy = self.strategy(label, model)?;
                         let end = ClassifyStep::new(label, model, &handle, shape, self.cancel)
                             .keeping_every_score(self.task.profile.keeps_every_score())
+                            .matching(list.as_ref())
                             .video(
                                 video,
                                 strategy,
@@ -417,7 +439,8 @@ impl<'a> PlanRun<'a> {
                         .into());
                     };
                     // The model loads only for a segment the cache misses.
-                    let mut scan = SegmentScan::new(label, model, &handle, video, self.cancel);
+                    let mut scan = SegmentScan::new(label, model, &handle, video, self.cancel)
+                        .with_services(self.services);
                     if let Some(cache) = cache {
                         scan = scan.with_cache(cache);
                     }
@@ -434,6 +457,7 @@ impl<'a> PlanRun<'a> {
                 if let Some(cache) = cache
                     && let Some(value) = cache.lookup(label, false, &text_hash).await
                 {
+                    self.services.cache_hits(1);
                     return Ok(StepOutput::cached(value, Some(text_hash)));
                 }
                 let (handle, shape, model) = self.loaded(label).await?;
@@ -475,15 +499,20 @@ impl<'a> PlanRun<'a> {
             .ok_or_else(|| EngineError::Config(format!("unknown strategy '{name}'")))
     }
 
-    /// `label`'s worker once its weights are loaded, its input shape, and its
-    /// config in this run's snapshot. A cold model may load for up to
-    /// [`MODEL_LOAD_TIMEOUT`] before its own `timeout` starts.
+    /// `label`'s worker once its weights are loaded (and the repo labels the
+    /// load read are published, see [`RunServices::loaded`]), its input
+    /// shape, and its config in this run's snapshot. A cold model may load
+    /// for up to [`MODEL_LOAD_TIMEOUT`] before its own `timeout` starts.
     async fn loaded(
         &self, label: &str,
     ) -> Result<(Arc<ModelHandle>, InputShape, &'a ModelConfig), EngineError> {
         let (handle, model) = self.worker(label)?;
         match tokio::time::timeout(MODEL_LOAD_TIMEOUT, handle.ensure_loaded(self.cancel)).await {
-            Ok(shape) => Ok((handle, shape?, model)),
+            Ok(shape) => {
+                let shape = shape?;
+                self.services.loaded(model, &handle).await;
+                Ok((handle, shape, model))
+            }
             Err(_) => Err(EngineError::load_timed_out(label, MODEL_LOAD_TIMEOUT)),
         }
     }
@@ -548,6 +577,19 @@ impl StepError {
             Self::Fetch(error) => error.kind == ErrorKind::Cancelled,
             Self::Engine(error) => matches!(error, EngineError::Cancelled),
         }
+    }
+
+    /// Whether `error` is the store failing under a step, which a later try
+    /// of the run may not meet: not a corrupt record, which reads the same
+    /// on every try.
+    fn is_store_failure(error: &EngineError) -> bool {
+        matches!(
+            error,
+            EngineError::Storage(error) if !matches!(
+                error,
+                StorageError::Corrupt(_) | StorageError::NoSuchList(_) | StorageError::Invalid(_)
+            )
+        )
     }
 
     fn into_task_error(self) -> TaskError {

@@ -82,15 +82,10 @@ mod scheduler;
 // tests read the rest.
 #[cfg_attr(not(test), expect(dead_code))]
 mod status;
-// The new server path submits through it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code))]
-mod submit;
-// The engine handle serves it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code))]
-mod tasks;
-#[cfg_attr(not(test), expect(dead_code))]
-mod uploads;
-mod watch;
+pub mod submit;
+pub mod tasks;
+pub mod uploads;
+pub mod watch;
 pub mod webhook;
 mod worker;
 // Built by `Live` beside the legacy workers; the new runner and status read them.

@@ -4,6 +4,10 @@
 //!   WatchTask, ListTasks, CancelTask, ListModels), backed by an
 //!   [`apollo_engine::Engine`]; its uploads wait as files for their task, removed
 //!   when no task takes them over.
+//! - `tasks` — the `Tasks` service (Classify, ClassifyStream, Get, Watch, List,
+//!   Cancel, Delete) on the new engine handle
+//!   ([`apollo_engine::lifecycle::Engine`]); its uploads are staged by the
+//!   engine and removed when no task takes them.
 //! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
 //!   RemoveHashes, RemoveByReference, AddTaskHashes, ListHashes, GetVersion,
 //!   GetHash) on the PDQ blocklists in the database, for the
@@ -36,6 +40,7 @@ mod convert;
 mod ext;
 mod inference;
 mod serve;
+mod tasks;
 #[cfg(test)]
 mod testing;
 mod webhook;
@@ -49,4 +54,5 @@ pub use serve::{
     Health, ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,
     serve_with_shutdown,
 };
+pub use tasks::{TasksService, tasks_service};
 pub use webhook::GrpcWebhookSink;

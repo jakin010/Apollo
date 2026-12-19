@@ -13,6 +13,7 @@ use super::fixture::{
     tiny_with_webhooks, until,
 };
 use crate::lifecycle::{HAND_BACK_LIMIT, Lifecycle, Phase};
+use crate::metrics::Metrics;
 use crate::testing::recorder::{RECORDER_TARGET, Recorder};
 use crate::testing::store::Scratch;
 use crate::webhook::OutboxDelivery;
@@ -202,6 +203,7 @@ async fn recovery_sends_the_finished_events_a_crash_stranded() {
             LONG,
             Lifecycle::new(),
             scheduler.contact(),
+            Arc::new(Metrics::new()),
         );
         let scheduler = scheduler.with_outbox(outbox);
 

@@ -5,8 +5,9 @@ use apollo_config::{ModelConfig, StrategyConfig};
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::value::Value;
 
+use crate::blocklist::RunList;
 use crate::error::EngineError;
-use crate::ext::{ClassificationExt, ModelConfigExt};
+use crate::ext::ClassificationExt;
 use crate::runner::scan::{FrameScan, FrameScanEnd, ScanCheckpoint, Video};
 use crate::runner::still_image::StillImage;
 use crate::workers::{InputShape, ModelHandle};
@@ -23,6 +24,9 @@ pub(in crate::runner) struct ClassifyStep<'a> {
     cancel: &'a CancelToken,
     /// Images keep every label's score (a calibration run).
     keeps_every_score: bool,
+    /// The copy of the database list the model's hashes are matched
+    /// against; without one, a hash left unmatched fails the step.
+    list: Option<&'a RunList>,
 }
 
 impl<'a> ClassifyStep<'a> {
@@ -37,6 +41,7 @@ impl<'a> ClassifyStep<'a> {
             shape,
             cancel,
             keeps_every_score: false,
+            list: None,
         }
     }
 
@@ -48,9 +53,15 @@ impl<'a> ClassifyStep<'a> {
         self
     }
 
+    /// The step, matching the hashes its model leaves for a database list
+    /// against `list`, the copy taken for this step (see
+    /// [`RunList::match_hashes`]).
+    pub(in crate::runner) fn matching(mut self, list: Option<&'a RunList>) -> Self {
+        self.list = list;
+        self
+    }
+
     pub(in crate::runner) async fn image(&self, still: &StillImage) -> Result<Value, EngineError> {
-        let label = self.label;
-        self.refuse_database_list()?;
         let image = still.input_for(self.shape).await?;
         let classification = self
             .bounded(
@@ -59,7 +70,22 @@ impl<'a> ClassifyStep<'a> {
                 "classifying image",
             )
             .await?;
-        classification.refuse_unmatched(label)?;
+        let classification = match self.list {
+            Some(list) => list
+                .match_hashes(vec![classification])
+                .await?
+                .pop()
+                .ok_or_else(|| {
+                    EngineError::Inference(format!(
+                        "model '{}': matching its hash against the blocklist gave nothing",
+                        self.label
+                    ))
+                })?,
+            None => {
+                classification.refuse_unmatched(self.label)?;
+                classification
+            }
+        };
         Ok(Value::Classification(classification))
     }
 
@@ -70,7 +96,6 @@ impl<'a> ClassifyStep<'a> {
         &self, video: &Video, strategy: &StrategyConfig, checkpoint: Option<ScanCheckpoint<'_>>,
         early_exit: bool,
     ) -> Result<FrameScanEnd, EngineError> {
-        self.refuse_database_list()?;
         let mut scan = FrameScan::new(
             self.label, self.model, strategy, self.handle, video, self.shape.size, self.cancel,
         );
@@ -82,6 +107,9 @@ impl<'a> ClassifyStep<'a> {
         }
         if let Some(checkpoint) = checkpoint {
             scan = scan.with_checkpoint(checkpoint);
+        }
+        if let Some(list) = self.list {
+            scan = scan.matching(list);
         }
         scan.run().await
     }
@@ -95,17 +123,6 @@ impl<'a> ClassifyStep<'a> {
             )
             .await?;
         Ok(Value::Classification(classification))
-    }
-
-    fn refuse_database_list(&self) -> Result<(), EngineError> {
-        match self.model.database_list() {
-            Some(list) => Err(EngineError::Incompatible(format!(
-                "model '{}' matches the database blocklist '{list}', which the plan runner \
-                 doesn't read yet",
-                self.label
-            ))),
-            None => Ok(()),
-        }
     }
 
     async fn bounded<T>(

@@ -18,6 +18,7 @@ use super::fixture::{
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
 use crate::live::Live;
+use crate::metrics::Metrics;
 use crate::scheduler::Scheduler;
 use crate::submit::{ClassifySubmission, Content, Submit};
 use crate::testing::recorder::Recorder;
@@ -240,6 +241,7 @@ async fn this_node_delivers_the_finished_event_its_finish_claimed() {
             LONG,
             Lifecycle::new(),
             scheduler.contact(),
+            Arc::new(Metrics::new()),
         );
         let scheduler = scheduler.with_outbox(outbox);
 

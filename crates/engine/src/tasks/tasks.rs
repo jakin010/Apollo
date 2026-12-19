@@ -7,6 +7,7 @@ use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 
 use crate::error::EngineError;
+use crate::ext::JoinHandleExt;
 use crate::scheduler::Scheduler;
 use crate::uploads::Uploads;
 
@@ -36,11 +37,7 @@ impl Tasks {
     pub(super) async fn spawned<T: Send + 'static>(
         config: &Config, work: impl Future<Output = Result<T, EngineError>> + Send + 'static,
     ) -> Result<T, EngineError> {
-        let joined = async {
-            tokio::spawn(work)
-                .await
-                .unwrap_or_else(|e| Err(EngineError::Join(e.to_string())))
-        };
+        let joined = tokio::spawn(work).joined();
         match config.database.timeout {
             0 => joined.await,
             secs => {

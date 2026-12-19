@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 
 use super::WebhookSink;
 use crate::lifecycle::Lifecycle;
+use crate::metrics::Metrics;
 use crate::scheduler::Contact;
 
 /// The most events one instance delivers at once from its rounds: their
@@ -34,11 +35,13 @@ const BACKOFF: [Duration; 3] = [
 /// claim while it runs ([`OutboxDelivery::renew`]), stops once another
 /// instance has taken the claim over, marks the event delivered when the
 /// receiver took it, and hands the claim back after its last failed attempt,
-/// leaving the event to the next round. Cheap to clone; clones share
-/// everything.
+/// leaving the event to the next round. Each send counts in its
+/// [`Metrics`]. Cheap to clone; clones share everything.
 #[derive(Clone)]
 pub(crate) struct OutboxDelivery {
     pub(super) inner: Arc<Shared>,
+    /// The waits before each attempt of one delivery.
+    pub(super) backoff: Arc<[Duration]>,
 }
 
 pub(super) struct Shared {
@@ -48,7 +51,7 @@ pub(super) struct Shared {
     pub(super) holder: String,
     pub(super) ttl: Duration,
     pub(super) lifecycle: Lifecycle,
-    pub(super) backoff: Vec<Duration>,
+    pub(super) metrics: Arc<Metrics>,
     /// The events being delivered here, by task id, each with its event and
     /// whether another instance has taken its claim over.
     pub(super) delivering: Mutex<HashMap<String, (PendingEvent, Arc<AtomicBool>)>>,
@@ -64,24 +67,7 @@ impl OutboxDelivery {
     /// scheduler's ([`Scheduler::contact`](crate::scheduler::Scheduler::contact)).
     pub(crate) fn new(
         store: Arc<dyn Storage>, sink: Arc<dyn WebhookSink>, holder: impl Into<String>,
-        ttl: Duration, lifecycle: Lifecycle, contact: Arc<Contact>,
-    ) -> Self {
-        Self::with_backoff(
-            store,
-            sink,
-            holder,
-            ttl,
-            lifecycle,
-            contact,
-            BACKOFF.to_vec(),
-        )
-    }
-
-    /// [`OutboxDelivery::new`] with `backoff` as the waits before each
-    /// attempt of one delivery.
-    pub(crate) fn with_backoff(
-        store: Arc<dyn Storage>, sink: Arc<dyn WebhookSink>, holder: impl Into<String>,
-        ttl: Duration, lifecycle: Lifecycle, contact: Arc<Contact>, backoff: Vec<Duration>,
+        ttl: Duration, lifecycle: Lifecycle, contact: Arc<Contact>, metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             inner: Arc::new(Shared {
@@ -91,12 +77,21 @@ impl OutboxDelivery {
                 holder: holder.into(),
                 ttl,
                 lifecycle,
-                backoff,
+                metrics,
                 delivering: Mutex::default(),
                 turns: Arc::new(Semaphore::new(MAX_DELIVERING)),
                 contact,
             }),
+            backoff: BACKOFF.into(),
         }
+    }
+
+    /// This delivery with `backoff` as the waits before each attempt of one
+    /// delivery.
+    #[cfg(test)]
+    pub(crate) fn with_backoff(mut self, backoff: Vec<Duration>) -> Self {
+        self.backoff = backoff.into();
+        self
     }
 
     /// Runs a round every `every` and renews the claims of the deliveries

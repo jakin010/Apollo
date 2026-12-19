@@ -70,7 +70,7 @@ enum Change {
 /// slots keep the step counts, so a bump reads the task row alone. The results
 /// are read again only when bumps were missed, or the row changed without a
 /// bump (another instance runs the task).
-pub(crate) struct ProgressWatch {
+pub struct ProgressWatch {
     store: Arc<dyn Storage>,
     id: String,
     bumps: broadcast::Receiver<WatchBump>,
@@ -106,7 +106,7 @@ impl ProgressWatch {
     }
 
     /// The task's next progress; `Ok(None)` when the watch is over.
-    pub(crate) async fn next(&mut self) -> Result<Option<Progress>, EngineError> {
+    pub async fn next(&mut self) -> Result<Option<Progress>, EngineError> {
         if self.done {
             return Ok(None);
         }

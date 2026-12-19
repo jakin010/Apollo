@@ -22,5 +22,3 @@ mod takeover;
 pub(crate) use run_ctl::RunCtl;
 pub(crate) use running::Running;
 pub(crate) use takeover::{MAX_RESUME_ATTEMPTS, Scope, Takeover};
-#[cfg(test)]
-pub(crate) use takeover::{PAGE, PASS_PAGES};

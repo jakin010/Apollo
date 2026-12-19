@@ -1,9 +1,10 @@
-use apollo_domain::TaskState;
+use apollo_domain::{Input, TaskState};
 use apollo_storage::Delivery;
 
 use super::plan_run::{PlanRun, RunEnd};
 use crate::admission::Admission;
 use crate::error::EngineError;
+use crate::uploads::Uploads;
 
 /// The version of the thresholds a run works `triggered` and segments out
 /// with. In M1 the ThresholdSet is the config's `trigger`s, at version 0;
@@ -27,12 +28,37 @@ impl PlanRun<'_> {
     /// lost, the task had finished already (another run, or a cancel), or
     /// the claim is no longer the run's. The first finish wins, so a task
     /// gets one FINISHED event however often it is finished.
+    ///
+    /// Once the finish is written, whatever the state, the task's upload is
+    /// removed when it is staged in this node's upload folder: the run has
+    /// stopped reading it, and nothing reads it again. One left behind (a
+    /// finish not written here, or a removal that failed) goes with the
+    /// hourly sweep.
     pub(crate) async fn finish(
         &self, end: RunEnd, admission: &Admission, delivery: Delivery<'_>,
     ) -> Result<Option<TaskState>, EngineError> {
         let finished = self.finish_task(end, delivery).await;
         admission.release(&self.task.id);
+        if let Ok(Some(_)) = finished {
+            self.remove_upload().await;
+        }
         finished
+    }
+
+    /// Removes the finished task's upload, if it has one staged here.
+    async fn remove_upload(&self) {
+        let task_id = self.task.id.as_str();
+        match self.store.task_input(task_id).await {
+            Ok(Some(stored)) => {
+                if let Input::Bytes { path, .. } = &stored.input {
+                    Uploads::new(self.uploads.to_path_buf()).remove(task_id, path);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(task = %task_id, %error, "could not read a finished task's input to remove its upload");
+            }
+        }
     }
 
     async fn finish_task(

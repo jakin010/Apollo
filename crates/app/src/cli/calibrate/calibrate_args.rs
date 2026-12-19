@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail};
 use apollo_config::Config;
 use apollo_domain::OutputKind;
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
 use clap::Args;
 
 use super::dto::LabelReport;
@@ -86,7 +86,7 @@ impl CalibrateArgs {
             roots.into_iter().collect(),
         )?;
 
-        let storage = apollo_storage::open(&cfg.0.database)
+        let storage = apollo_storage::store::open(&cfg.0.database)
             .await
             .context("opening the calibration database")?;
         let engine = Engine::new(Arc::new(cfg.0), storage, None)?;

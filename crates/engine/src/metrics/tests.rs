@@ -136,6 +136,7 @@ mod engine_metrics {
                 metal_limit_bytes: None,
                 models: vec!["vit".to_string(), "hash".to_string()],
             }],
+            blocklists: Vec::new(),
             disabled_plans: BTreeMap::new(),
             restart_required: Vec::new(),
         }

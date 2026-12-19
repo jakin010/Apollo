@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use apollo_domain::task::{Task, TaskState};
 
 use super::Tasks;
@@ -11,7 +9,8 @@ impl Tasks {
     /// owner and request id until retention, and returns the tombstone. The
     /// store removes its results, samples and the result-cache entries made
     /// from its content; its upload is removed when it is staged on this
-    /// node. A run of it here stops at once and writes nothing more: no
+    /// node (a task's input path is read from the database, which other
+    /// instances share, so a file anywhere else is left alone). A run of it here stops at once and writes nothing more: no
     /// cancelled state, no FINISHED event. A run elsewhere stops when its
     /// next renewal finds the claim gone. Idempotent: deleting a deleted task
     /// returns its tombstone again, and repeating a delete that failed
@@ -37,7 +36,7 @@ impl Tasks {
         };
         self.stop_run(id);
         for path in &deleted.uploads {
-            self.remove_upload(path);
+            self.uploads.remove(id, path);
         }
         if deleted.deleted_now {
             tracing::info!(task = %id, cache_entries = deleted.cache_entries, "task deleted");
@@ -65,20 +64,6 @@ impl Tasks {
                 tracing::warn!(task = %id, error = %e, "could not check whether the task was deleted");
                 false
             }
-        }
-    }
-
-    /// Removes `path` when it is staged in this node's upload folder: a
-    /// task's input path is read from the database, which other instances
-    /// share, so a file anywhere else is left alone.
-    fn remove_upload(&self, path: &Path) {
-        if !self.uploads.is_staged(path) {
-            return;
-        }
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(error = %e, "failed to remove a deleted task's upload"),
         }
     }
 }

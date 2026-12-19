@@ -27,4 +27,15 @@ impl Caller {
     pub(crate) fn may_access(&self, task: &apollo_domain::Task) -> bool {
         self.scopes.admin || task.owner.as_deref() == Some(self.subject.as_str())
     }
+
+    /// [`Caller::may_access`] for a task of the new engine.
+    pub(crate) fn may_access_task(&self, task: &apollo_domain::task::Task) -> bool {
+        self.scopes.admin || task.owner.as_deref() == Some(self.subject.as_str())
+    }
+
+    /// Whether this caller may submit a Classify run under `profile`: the
+    /// calibration profile needs the `calibrator` scope.
+    pub(crate) fn may_run(&self, profile: apollo_domain::task::RunProfile) -> bool {
+        profile != apollo_domain::task::RunProfile::Calibration || self.scopes.calibrator
+    }
 }

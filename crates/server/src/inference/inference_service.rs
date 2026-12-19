@@ -28,12 +28,11 @@ use apollo_proto::legacy::{
     WatchTaskRequest,
 };
 
-use super::idle::Idle;
-use super::staged_upload::StagedUpload;
 use crate::auth::AuthInterceptor;
 use crate::convert;
 use crate::convert::legacy::{self, Source, View, task_to_proto};
 use crate::ext::{EngineErrorExt, EngineExt, RequestExt, StatusExt};
+use crate::tasks::{Idle, StagedUpload};
 
 /// The `Inference` service implementation, wrapping the engine.
 #[derive(Clone)]

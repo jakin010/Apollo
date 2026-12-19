@@ -12,7 +12,7 @@ use crate::watch::progress_watch::ProgressWatch;
 impl Engine {
     /// Follows task `id`'s progress (see [`ProgressWatch`]). Subscribed
     /// before its first read, so no change between the two is missed.
-    pub(crate) fn watch(&self, id: &str) -> ProgressWatch {
+    pub fn watch(&self, id: &str) -> ProgressWatch {
         ProgressWatch::new(
             Arc::clone(&self.inner.store),
             id,

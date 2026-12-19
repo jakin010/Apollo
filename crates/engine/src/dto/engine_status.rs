@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use apollo_domain::model::DeviceSpec;
 
+use super::BlocklistStatus;
 use super::budget_status::BudgetStatus;
 use super::model_status::ModelStatus;
 
@@ -23,6 +24,8 @@ pub(crate) struct EngineStatus {
     pub(crate) models: Vec<ModelStatus>,
     /// One per memory pool.
     pub(crate) budgets: Vec<BudgetStatus>,
+    /// One per list the models match against, in name order.
+    pub(crate) blocklists: Vec<BlocklistStatus>,
     /// The plans a failed `stop_if` check disabled, by name, each with the
     /// reason.
     pub(crate) disabled_plans: BTreeMap<String, String>,

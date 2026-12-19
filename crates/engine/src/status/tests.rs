@@ -8,9 +8,10 @@ use apollo_domain::model::DeviceSpec;
 
 use super::StatusReader;
 use crate::admission::Admission;
+use crate::blocklist::Blocklists;
 use crate::error::{EngineError, Overload};
 use crate::ext::ConfigExt;
-use crate::metrics::Writer;
+use crate::metrics::{Metrics, Writer};
 use crate::models::Platform;
 use crate::testing::live::TinyLive;
 
@@ -70,7 +71,13 @@ const PENDING: &str = r#"
 "#;
 
 fn status(tiny: &TinyLive, admission: &Admission) -> crate::dto::engine_status::EngineStatus {
-    StatusReader::new(&tiny.live, admission).read()
+    StatusReader::new(
+        &tiny.live,
+        admission,
+        &Blocklists::default(),
+        &Metrics::new(),
+    )
+    .read()
 }
 
 #[test]
@@ -207,10 +214,7 @@ fn status_counts_the_tasks_admitted_overall_and_per_model() {
     assert_eq!(ocr.admitted, 0);
 
     admission.release("t1");
-    assert_eq!(
-        StatusReader::new(&tiny.live, &admission).read().in_flight,
-        0
-    );
+    assert_eq!(self::status(&tiny, &admission).in_flight, 0);
 }
 
 #[test]
@@ -256,7 +260,8 @@ fn status_reports_the_restart_only_keys_a_reload_kept() {
 fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
-    let reader = StatusReader::new(&tiny.live, &admission);
+    let (blocklists, counters) = (Blocklists::default(), Metrics::new());
+    let reader = StatusReader::new(&tiny.live, &admission, &blocklists, &counters);
     let status = reader.read();
     let mut out = Writer::default();
     reader.write_metrics(&status, &mut out);
@@ -306,7 +311,8 @@ fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
 fn the_footprint_gauge_help_names_what_each_platform_measures() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
-    let reader = StatusReader::new(&tiny.live, &admission);
+    let (blocklists, counters) = (Blocklists::default(), Metrics::new());
+    let reader = StatusReader::new(&tiny.live, &admission, &blocklists, &counters);
     let mut out = Writer::default();
     reader.write_metrics(&reader.read(), &mut out);
     let help = out

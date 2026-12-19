@@ -228,9 +228,18 @@ impl FrameScan<'_> {
             }
         }
         // A frame saved unmatched would read as one that matched nothing, so
-        // none of the batch is kept.
-        if let Err(e) = done.refuse_unmatched(label) {
-            return (Vec::new(), Some(e));
+        // none of the batch is kept (a retry classifies it again).
+        match self.list {
+            Some(list) if !done.is_empty() => match list.match_hashes(done).await {
+                Ok(matched) => done = matched,
+                Err(e) => return (Vec::new(), Some(e)),
+            },
+            Some(_) => {}
+            None => {
+                if let Err(e) = done.refuse_unmatched(label) {
+                    return (Vec::new(), Some(e));
+                }
+            }
         }
         let out = refs
             .iter()

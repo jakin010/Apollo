@@ -13,6 +13,7 @@ use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
 use crate::runner::part_run::blake3_hex;
 use crate::runner::plan_run::MODEL_LOAD_TIMEOUT;
+use crate::runner::run_services::RunServices;
 use crate::workers::ModelHandle;
 
 /// A text classifier over the text an earlier step read off a video part:
@@ -26,6 +27,9 @@ pub(in crate::runner) struct SegmentScan<'a> {
     /// Where each segment's classification is looked up and kept, by the
     /// BLAKE3 of its text; none keeps nothing.
     cache: Option<&'a ContentCache<'a>>,
+    /// Where the load publishes the repo labels it read; none publishes
+    /// nothing.
+    services: Option<&'a RunServices>,
     /// How the one load of the model's weights ended, set by the first
     /// segment the cache doesn't hold. A failure is kept too: the segments
     /// after it fail with it at once instead of loading again.
@@ -44,6 +48,7 @@ impl<'a> SegmentScan<'a> {
             video,
             cancel,
             cache: None,
+            services: None,
             loaded: OnceCell::new(),
         }
     }
@@ -52,6 +57,13 @@ impl<'a> SegmentScan<'a> {
     /// holds one for the segment's text, and keeping the ones it makes there.
     pub(in crate::runner) fn with_cache(mut self, cache: &'a ContentCache<'a>) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// The scan, its model's load publishing the repo labels it read
+    /// through `services` (see [`RunServices::loaded`]).
+    pub(in crate::runner) fn with_services(mut self, services: &'a RunServices) -> Self {
+        self.services = Some(services);
         self
     }
 
@@ -134,7 +146,13 @@ impl<'a> SegmentScan<'a> {
                 )
                 .await
                 {
-                    Ok(shape) => shape.map(|_| ()),
+                    Ok(Ok(_)) => {
+                        if let Some(services) = self.services {
+                            services.loaded(self.model, self.handle).await;
+                        }
+                        Ok(())
+                    }
+                    Ok(Err(error)) => Err(error),
                     Err(_) => Err(EngineError::load_timed_out(self.label, MODEL_LOAD_TIMEOUT)),
                 };
                 loaded.map_err(|error| LoadFailure::from(&error))

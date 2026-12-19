@@ -8,19 +8,19 @@ use crate::uploads::StagedUpload;
 
 /// A checked Classify request: `Classify`, or a `ClassifyStream` whose bytes
 /// are staged. Not `Debug`: its metadata and text are the client's data.
-pub(crate) struct ClassifySubmission {
-    pub(crate) plan: PlanChoice,
-    pub(crate) content: Content,
-    pub(crate) profile: RunProfile,
+pub struct ClassifySubmission {
+    pub plan: PlanChoice,
+    pub content: Content,
+    pub profile: RunProfile,
     /// The client's idempotency key.
-    pub(crate) request_id: Option<String>,
-    pub(crate) metadata: BTreeMap<String, String>,
-    pub(crate) expected_blake3: Option<[u8; 32]>,
-    pub(crate) expected_size: Option<u64>,
+    pub request_id: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub expected_blake3: Option<[u8; 32]>,
+    pub expected_size: Option<u64>,
 }
 
 /// Where a submission's content is.
-pub(crate) enum Content {
+pub enum Content {
     /// A URL to fetch, or inline text.
     Input(Input),
     /// `data` sent inline in a `Classify`, staged.

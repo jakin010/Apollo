@@ -1,5 +1,7 @@
 //! The URL fast path: a run whose every step is cached for its URL.
 
+use std::sync::atomic::Ordering;
+
 use apollo_domain::Input;
 use apollo_domain::task::StepState;
 use apollo_domain::value::{TextOutput, Value};
@@ -7,9 +9,9 @@ use apollo_storage::Fence;
 
 use super::fixture::{
     TOKEN, TWO_VITS, blake3_hex, cached, configured, models_plan, planted, planted_value, ppm,
-    prime_url, run, sr1, stored, unreachable_image,
+    prime_url, run, run_with, sr1, stored, unreachable_image,
 };
-use crate::runner::RunEnd;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::{CLASSIFY, GATED, OCR};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
@@ -224,4 +226,32 @@ async fn content_from_the_fallback_records_no_hint_for_the_main_url() {
     let second = planted(store.as_ref(), "t-main", &plan, Input::Image(main_only)).await;
     let end = run(store.as_ref(), &tiny, &second, Fence::Claim(TOKEN)).await;
     assert!(matches!(end, Ok(RunEnd::Failed(_))), "{end:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_url_fast_path_counts_a_cache_hit_per_step_it_resolves() {
+    let tiny = TinyLive::new(&cached(TWO_VITS));
+    let plan = models_plan(&tiny, &["a", "b"]);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let (input, url_hash) = unreachable_image("counted.ppm");
+    for label in ["a", "b"] {
+        prime_url(
+            store.as_ref(),
+            &tiny,
+            label,
+            &url_hash,
+            "c0ffee",
+            &planted_value(),
+        )
+        .await;
+    }
+    let task = planted(store.as_ref(), "t-counted", &plan, input).await;
+    let services = RunServices::default();
+
+    let end = run_with(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN), &services).await;
+
+    assert_eq!(end.unwrap(), RunEnd::Done { stopped_by: None });
+    assert_eq!(services.metrics().cache_hits.load(Ordering::Relaxed), 2);
+    assert!(services.metrics().fetch_failures.snapshot().is_empty());
 }

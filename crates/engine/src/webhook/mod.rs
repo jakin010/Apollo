@@ -13,7 +13,6 @@ mod deliver;
 mod delivering;
 pub mod dto;
 mod outbox_delivery;
-#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod progress_push;
 #[cfg_attr(not(test), expect(dead_code))]
 mod redeliver;

@@ -6,30 +6,34 @@ use tokio::task::JoinHandle;
 use super::WebhookSink;
 use super::dto::TaskEvent;
 use crate::dto::EventKind;
+use crate::metrics::Metrics;
 use crate::watch::progress_watch::ProgressWatch;
 
 /// Pushes one task's PROGRESS events to the sink as its [`ProgressWatch`]
 /// sees it move on, best-effort: an event the receiver refuses is not sent
 /// again, and nothing is written to the outbox. The progress the watch
 /// starts with is not pushed (nothing moved yet), nor is the end: the
-/// FINISHED event goes out from the outbox.
+/// FINISHED event goes out from the outbox. Each send counts in `metrics`.
 pub(crate) struct ProgressPush {
     store: Arc<dyn Storage>,
     sink: Arc<dyn WebhookSink>,
     task_id: String,
     watch: ProgressWatch,
+    metrics: Arc<Metrics>,
 }
 
 impl ProgressPush {
     /// The push of task `task_id`, which `watch` follows.
     pub(crate) fn new(
         store: Arc<dyn Storage>, sink: Arc<dyn WebhookSink>, task_id: &str, watch: ProgressWatch,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             store,
             sink,
             task_id: task_id.to_string(),
             watch,
+            metrics,
         }
     }
 
@@ -76,7 +80,9 @@ impl ProgressPush {
             task,
             attempt: 1,
         };
-        if let Err(e) = self.sink.deliver(&event).await {
+        let delivered = self.sink.deliver(&event).await;
+        self.metrics.webhook("progress", delivered.is_ok());
+        if let Err(e) = delivered {
             tracing::warn!(task = %task_id, error = %e, "webhook progress delivery failed");
         }
     }

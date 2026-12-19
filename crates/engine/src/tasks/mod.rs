@@ -29,6 +29,6 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use task_read::TaskRead;
-pub(crate) use task_view::TaskView;
+pub use task_read::TaskRead;
+pub use task_view::TaskView;
 pub(crate) use tasks::Tasks;

@@ -14,6 +14,7 @@ use super::{Registered, RunLease};
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
 use crate::live::Live;
+use crate::runner::RunServices;
 use crate::submit::{Claim, RunsSubmitted};
 use crate::webhook::OutboxDelivery;
 
@@ -35,6 +36,8 @@ pub(crate) struct Scheduler {
     /// Whether this node takes work over: not while it drains or stops, and
     /// only its own pinned tasks while it is drained by hand.
     pub(super) lifecycle: Lifecycle,
+    /// What its runs share besides their snapshot.
+    pub(super) services: RunServices,
 }
 
 pub(super) struct Shared {
@@ -102,6 +105,7 @@ impl Scheduler {
             }),
             outbox: None,
             lifecycle: Lifecycle::new(),
+            services: RunServices::default(),
         }
     }
 
@@ -119,6 +123,14 @@ impl Scheduler {
     /// length as its claim's.
     pub(crate) fn with_outbox(mut self, outbox: OutboxDelivery) -> Self {
         self.outbox = Some(outbox);
+        self
+    }
+
+    /// Runs with `services`: the handle's blocklist copies, label downloads
+    /// and counters. Without them a run has no list loaded, publishes no
+    /// labels, and counts on its own. Set it before handing out clones.
+    pub(crate) fn with_services(mut self, services: RunServices) -> Self {
+        self.services = services;
         self
     }
 

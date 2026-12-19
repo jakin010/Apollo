@@ -12,6 +12,6 @@ mod uploads;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use staged_upload::StagedUpload;
-pub(crate) use upload::Upload;
-pub(crate) use uploads::Uploads;
+pub use staged_upload::StagedUpload;
+pub use upload::Upload;
+pub use uploads::Uploads;

@@ -20,6 +20,7 @@ use crate::live::{Live, WorkerEnv};
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::EngineMetrics;
 use crate::models::LabelFetch;
+use crate::runner::RunServices;
 use crate::scheduler::Scheduler;
 use crate::submit::Submit;
 use crate::tasks::Tasks;
@@ -47,7 +48,9 @@ impl Engine {
     /// from the outbox to `webhook` when given, and the hourly maintenance;
     /// pinned models start loading, the labels of models whose labels come
     /// from their repo start downloading, and the load sampler publishes a
-    /// sample into the lifecycle now and every second. Its node id is new each time (see
+    /// sample into the lifecycle now and every second; the blocklists'
+    /// copies sync every `[blocklist].poll_secs` (load them with
+    /// [`Engine::load_blocklists`]). Its node id is new each time (see
     /// [`Engine::with_node`]); call [`Engine::recover`] once before serving.
     ///
     /// Must be called within a Tokio runtime. Fails when the config's
@@ -133,6 +136,20 @@ impl Engine {
             lease_ttl,
         )
         .with_lifecycle(lifecycle.clone());
+        let reloading = Arc::new(tokio::sync::Mutex::new(()));
+        let label_fetch = LabelFetch::new(
+            scheduler.live_cell(),
+            Arc::clone(&reloading),
+            cache_dir.clone(),
+            hub_endpoint,
+            Arc::clone(&preloaded),
+        );
+        let blocklists = Arc::new(Blocklists::default());
+        scheduler = scheduler.with_services(RunServices::new(
+            Arc::clone(&blocklists),
+            label_fetch.clone(),
+            Arc::clone(metrics.counters()),
+        ));
         let mut background = Vec::new();
         if let Some(sink) = &webhook {
             let outbox = OutboxDelivery::new(
@@ -142,6 +159,7 @@ impl Engine {
                 lease_ttl,
                 lifecycle.clone(),
                 scheduler.contact(),
+                Arc::clone(metrics.counters()),
             );
             // Without a `[webhook]` table only the claims are renewed.
             let every = config.webhook.as_ref().map_or(Duration::ZERO, |webhook| {
@@ -168,14 +186,6 @@ impl Engine {
             lease_ttl,
             Arc::new(scheduler.clone()),
         );
-        let reloading = Arc::new(tokio::sync::Mutex::new(()));
-        let label_fetch = LabelFetch::new(
-            scheduler.live_cell(),
-            Arc::clone(&reloading),
-            cache_dir.clone(),
-            hub_endpoint,
-            Arc::clone(&preloaded),
-        );
         let preloads = Preloads::default();
         preloads.start(&live, &label_fetch);
         let engine = Engine {
@@ -193,7 +203,7 @@ impl Engine {
                 reloading,
                 load_hook,
                 admission,
-                blocklists: Blocklists::default(),
+                blocklists,
                 label_fetch,
                 uploads,
                 scheduler,
@@ -205,6 +215,7 @@ impl Engine {
             }),
         };
         engine.spawn_load();
+        engine.spawn_blocklist_sync();
         engine.inner.label_fetch.refresh(None);
         Ok(engine)
     }

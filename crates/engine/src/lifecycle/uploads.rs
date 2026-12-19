@@ -15,11 +15,7 @@ impl Engine {
     }
 
     /// The folder to stage a request's content in.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Tasks service stages uploads in it")
-    )]
-    pub(crate) fn uploads(&self) -> &Uploads {
+    pub fn uploads(&self) -> &Uploads {
         &self.inner.uploads
     }
 

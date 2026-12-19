@@ -1,3 +1,4 @@
+use apollo_engine::tasks::TaskView;
 use apollo_proto as pb;
 
 /// How much of a task `Get` and `Watch` return.
@@ -19,6 +20,16 @@ impl View {
             Ok(pb::TaskView::Full) => Ok(Self::Full),
             Ok(pb::TaskView::CurrentThresholds) => Ok(Self::CurrentThresholds),
             Err(_) => Err(format!("`view` {view} is unknown")),
+        }
+    }
+}
+
+impl From<View> for TaskView {
+    fn from(view: View) -> Self {
+        match view {
+            View::Default => Self::Default,
+            View::Full => Self::Full,
+            View::CurrentThresholds => Self::CurrentThresholds,
         }
     }
 }

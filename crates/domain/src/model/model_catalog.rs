@@ -43,6 +43,15 @@ impl ModelCatalog {
         self.models.get(name)
     }
 
+    /// The labels of the model named `name`; pending for a name the catalog
+    /// doesn't hold (yet), or that isn't a model name.
+    pub fn labels_of(&self, name: &str) -> ModelLabels {
+        name.parse()
+            .ok()
+            .and_then(|name| self.get(&name))
+            .map_or(ModelLabels::LabelsPending, |model| model.labels.clone())
+    }
+
     /// Records the labels of `name` once they are known. Returns `false`, and
     /// changes nothing, when the catalog has no such model.
     pub fn set_labels(&mut self, name: &ModelName, labels: Vec<Label>) -> bool {

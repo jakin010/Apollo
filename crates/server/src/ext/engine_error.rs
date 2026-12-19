@@ -20,7 +20,13 @@ impl EngineErrorExt for EngineError {
             _ if self.is_storage_timeout() => Status::unavailable(self.to_string()),
             EngineError::UnknownModel(_)
             | EngineError::Incompatible(_)
-            | EngineError::Config(_) => Status::invalid_argument(self.to_string()),
+            | EngineError::Config(_)
+            | EngineError::UnknownPlan(_)
+            | EngineError::PlanDisabled(_)
+            | EngineError::UploadMismatch(_) => Status::invalid_argument(self.to_string()),
+            // A `request_id` whose task was made from another request: it
+            // stays so, wherever it is sent.
+            EngineError::RequestConflict(_) => Status::failed_precondition(self.to_string()),
             EngineError::UnknownTask(_) => Status::not_found(self.to_string()),
             // Blocklists: a list no model here matches against, one not created
             // yet, a write refused before anything was written, and one that kept

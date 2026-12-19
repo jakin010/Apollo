@@ -9,7 +9,7 @@ use crate::error::EngineError;
 
 /// An upload being written: its BLAKE3 and size are taken as the bytes
 /// arrive. Dropped before [`Upload::finish`], its file is removed.
-pub(crate) struct Upload {
+pub struct Upload {
     path: PathBuf,
     kind: MediaKind,
     /// `None` while a write holds it, and after a write that failed.
@@ -54,12 +54,12 @@ impl Upload {
     }
 
     /// Bytes written so far.
-    pub(crate) fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         self.size
     }
 
     /// Appends `bytes`.
-    pub(crate) async fn write(&mut self, bytes: Vec<u8>) -> Result<(), EngineError> {
+    pub async fn write(&mut self, bytes: Vec<u8>) -> Result<(), EngineError> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -79,7 +79,7 @@ impl Upload {
     }
 
     /// The written upload. An empty one is refused and removed.
-    pub(crate) fn finish(mut self) -> Result<StagedUpload, EngineError> {
+    pub fn finish(mut self) -> Result<StagedUpload, EngineError> {
         if self.file.take().is_none() {
             return Err(EngineError::Upload(
                 "writing the file: an earlier write failed".into(),

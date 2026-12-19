@@ -42,7 +42,6 @@ pub use legacy::{
 };
 #[cfg(test)]
 pub(crate) use legacy::{
-    Fixture, LIMITED, NSFW, PIPELINE, PLANTED, REDELIVERY, Recorder, WAIT, config_in,
-    crashed_claim, gated_pipeline, image, pdq_config, pdq_db_config, pdq_distance, pdq_hex, ppm,
-    task, wait_within,
+    Fixture, NSFW, REDELIVERY, WAIT, config_in, crashed_claim, pdq_config, pdq_db_config,
+    pdq_distance, pdq_hex, ppm, wait_within,
 };

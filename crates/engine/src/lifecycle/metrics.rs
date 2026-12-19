@@ -22,11 +22,16 @@ impl Engine {
     /// without them, `apollo_tasks` and `apollo_webhooks_pending` are left
     /// out.
     pub async fn metrics_text(&self) -> String {
-        let limit = match self.config().database.timeout {
+        self.metrics_within(self.database_limit()).await
+    }
+
+    /// How long the metrics and the status wait for the database:
+    /// `[database].timeout` up to 5 s, and 5 s when it is 0 (no limit).
+    pub(super) fn database_limit(&self) -> Duration {
+        match self.config().database.timeout {
             0 => DATABASE_LIMIT,
             secs => DATABASE_LIMIT.min(Duration::from_secs(secs.into())),
-        };
-        self.metrics_within(limit).await
+        }
     }
 
     /// [`Engine::metrics_text`], waiting at most `limit` for the database.
@@ -34,7 +39,8 @@ impl Engine {
         let inner = &self.inner;
         // One snapshot for the status and the text, so they agree.
         let live = self.live();
-        let status = StatusReader::new(&live, &inner.admission).read();
+        let counters = inner.metrics.counters();
+        let status = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters).read();
         inner
             .metrics
             .text_within(&live, &status, &*inner.store, &inner.blocklists, limit)

@@ -1,19 +1,20 @@
 //! The content cache, keyed by `(content_hash, model, sr1)`.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use apollo_domain::MediaKind;
 use apollo_domain::task::StepState;
 use apollo_domain::value::Value;
+use apollo_domain::{ErrorKind, MediaKind};
 use apollo_storage::Fence;
 use apollo_storage::store::Storage;
 
 use super::fixture::{
     TOKEN, TWO_VITS, blake3_hex, cached, clip, configured, models_plan, ocr_on_video, planted,
-    planted_value, ppm, run, scan, sr1, stored, upload, vit_scan,
+    planted_value, ppm, run, run_with, scan, sr1, stored, upload, vit_scan,
 };
 use crate::error::EngineError;
-use crate::runner::RunEnd;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::{CLASSIFY, OCR};
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::Stalled;
@@ -117,7 +118,7 @@ async fn a_value_whose_result_was_not_stored_is_not_cached() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pdq_model_whose_list_is_in_the_database_has_no_sr1_fails_on_the_runner_and_caches_nothing()
+async fn a_pdq_model_whose_list_is_in_the_database_has_no_sr1_and_is_unavailable_until_the_list_loads()
  {
     let toml = "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
                 list = \"known\"\ncategories = { 1 = \"known\" }\n[cache]\n";
@@ -132,14 +133,16 @@ async fn a_pdq_model_whose_list_is_in_the_database_has_no_sr1_fails_on_the_runne
     let end = run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN))
         .await
         .unwrap();
-    // The runner doesn't match the database blocklist yet (T-64).
+    // No copy of the list here: matching against nothing would read as no
+    // match.
     let RunEnd::Failed(error) = &end else {
         panic!("the run didn't fail: {end:?}");
     };
+    assert_eq!(error.kind, ErrorKind::ModelUnavailable, "{error:?}");
     assert!(
-        error.message.contains(
-            "matches the database blocklist 'known', which the plan runner doesn't read yet"
-        ),
+        error
+            .message
+            .contains("its blocklist 'known' hasn't loaded from the database yet"),
         "{error:?}"
     );
     let hash = &stored(store.as_ref(), "t-listed").await["hash"];
@@ -147,6 +150,30 @@ async fn a_pdq_model_whose_list_is_in_the_database_has_no_sr1_fails_on_the_runne
     assert_eq!(hash.value, None);
     assert_eq!(hash.error.as_ref(), Some(error));
     assert_eq!(store.purge_cache_before(i64::MAX).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_taken_from_the_cache_counts_a_cache_hit_and_a_value_made_counts_none() {
+    let tiny = TinyLive::new(&cached(CLASSIFY));
+    let plan = configured(&tiny, "classify");
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let services = RunServices::default();
+    let hits = || services.metrics().cache_hits.load(Ordering::Relaxed);
+    let image = ppm(8, 8, 6);
+
+    let input = upload(&tiny, "made.ppm", &image, MediaKind::Image);
+    let task = planted(store.as_ref(), "t-made", &plan, input).await;
+    run_with(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN), &services)
+        .await
+        .unwrap();
+    assert_eq!(hits(), 0);
+
+    let input = upload(&tiny, "hit.ppm", &image, MediaKind::Image);
+    let task = planted(store.as_ref(), "t-hit", &plan, input).await;
+    let end = run_with(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN), &services).await;
+    assert_eq!(end.unwrap(), RunEnd::Done { stopped_by: None });
+    assert_eq!(hits(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

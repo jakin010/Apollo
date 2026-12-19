@@ -188,20 +188,3 @@ impl Engine {
         );
     }
 }
-
-#[cfg(test)]
-impl Engine {
-    /// Sync `list` from `storage` now, as a poll would (counted and logged
-    /// like one).
-    pub(crate) async fn sync_blocklist_from(&self, storage: &dyn Storage, list: &str) {
-        let categories = self
-            .config()
-            .configured_lists()
-            .remove(list)
-            .expect("a configured list");
-        let handle = self.list_handle(list);
-        let _sync = handle.sync.lock().await;
-        let result = self.sync_list(storage, &handle, &categories).await;
-        self.note_sync(&handle, result);
-    }
-}

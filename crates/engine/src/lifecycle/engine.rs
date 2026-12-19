@@ -65,24 +65,16 @@ pub(super) struct Inner {
     pub(super) load_hook: Option<LoadHook>,
     pub(super) admission: Admission,
     /// The blocklists' copies, which the metrics report.
-    pub(super) blocklists: Blocklists,
+    pub(super) blocklists: Arc<Blocklists>,
     /// The downloads of the labels of models whose labels come from their
     /// repo.
     pub(super) label_fetch: LabelFetch,
     pub(super) uploads: Uploads,
     /// Runs this node's tasks, and holds the snapshot in force.
     pub(super) scheduler: Scheduler,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Tasks service submits through it")
-    )]
     pub(super) submit: Submit,
     pub(super) tasks: Tasks,
     /// Where PROGRESS events go; FINISHED ones go through the outbox.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Tasks service's submissions push through it")
-    )]
     pub(super) sink: Option<Arc<dyn WebhookSink>>,
     pub(super) preloads: Preloads,
     /// The renewal, outbox and maintenance loops, aborted at a stop or when

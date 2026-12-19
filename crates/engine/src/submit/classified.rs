@@ -10,6 +10,7 @@ pub(crate) struct Classified {
     /// The task was stored before, by an earlier submission of the request.
     pub(crate) existing: bool,
     /// `None` for an existing task.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read it"))]
     pub(crate) claim: Option<Claim>,
 }
 

@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 use super::{OutboxDelivery, ProgressPush};
 use crate::dto::EventKind;
 use crate::lifecycle::Lifecycle;
+use crate::metrics::Metrics;
 use crate::scheduler::Contact;
 use crate::testing::recorder::{RECORDER_TARGET, Recorder};
 use crate::testing::stalled::Stalled;
@@ -98,15 +99,16 @@ fn delivery_in_touch(
     store: &Arc<dyn Storage>, sink: &Arc<Recorder>, holder: &str, lifecycle: Lifecycle,
     backoff: Vec<Duration>, contact: Arc<Contact>,
 ) -> OutboxDelivery {
-    OutboxDelivery::with_backoff(
+    OutboxDelivery::new(
         store.clone(),
         sink.clone(),
         holder,
         TTL,
         lifecycle,
         contact,
-        backoff,
+        Arc::new(Metrics::new()),
     )
+    .with_backoff(backoff)
 }
 
 async fn pending(store: &dyn Storage) -> Vec<String> {
@@ -147,6 +149,7 @@ async fn an_event_this_instance_finished_is_sent_once_and_marked_delivered() {
             TTL,
             Lifecycle::new(),
             Arc::default(),
+            Arc::new(Metrics::new()),
         );
 
         a.deliver(event("t1")).unwrap().await.unwrap();
@@ -486,9 +489,16 @@ async fn a_deleted_task_gets_no_finished_event() {
 fn pushing(
     store: &Arc<dyn Storage>, sink: &Arc<Recorder>, id: &str,
 ) -> (broadcast::Sender<WatchBump>, tokio::task::JoinHandle<()>) {
+    pushing_into(store, sink, id, Arc::new(Metrics::new()))
+}
+
+/// [`pushing`], counting its sends in `metrics`.
+fn pushing_into(
+    store: &Arc<dyn Storage>, sink: &Arc<Recorder>, id: &str, metrics: Arc<Metrics>,
+) -> (broadcast::Sender<WatchBump>, tokio::task::JoinHandle<()>) {
     let (bumps, watching) = broadcast::channel(16);
     let watch = ProgressWatch::new(store.clone(), id, watching, Arc::new(|_| 0));
-    let push = ProgressPush::new(store.clone(), sink.clone(), id, watch).spawn();
+    let push = ProgressPush::new(store.clone(), sink.clone(), id, watch, metrics).spawn();
     (bumps, push)
 }
 
@@ -554,6 +564,63 @@ async fn a_refused_progress_event_is_not_sent_again_and_the_push_goes_on() {
         assert_eq!(sink.progress("t1"), [TaskState::Processing]);
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         push.abort();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_send_counts_as_a_delivery_by_its_event_and_outcome() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let store = scratch.store();
+        let metrics = Arc::new(Metrics::new());
+        let deliveries = || metrics.webhook_deliveries.snapshot();
+
+        // A FINISHED event the receiver refuses once, then takes.
+        planted(&*store, "t1").await;
+        finish(&*store, "t1", claimed_by("a", TTL)).await;
+        let finishing = Arc::new(Recorder::failing(1));
+        let a = OutboxDelivery::new(
+            store.clone(),
+            finishing.clone(),
+            "a",
+            TTL,
+            Lifecycle::new(),
+            Arc::default(),
+            Arc::clone(&metrics),
+        )
+        .with_backoff(vec![Duration::ZERO; 3]);
+        a.deliver(event("t1")).unwrap().await.unwrap();
+        assert_eq!(
+            deliveries(),
+            [(vec!["finished", "error"], 1), (vec!["finished", "ok"], 1)],
+            "{name}"
+        );
+
+        // A PROGRESS event refused, then one taken.
+        planted(&*store, "t2").await;
+        let progressing = Arc::new(Recorder::failing(1));
+        let (bumps, push) = pushing_into(&store, &progressing, "t2", Arc::clone(&metrics));
+        store
+            .set_task_state("t2", TaskState::Processing, Fence::Claim(TOKEN))
+            .await
+            .unwrap();
+        bumps.send(WatchBump::task("t2")).unwrap();
+        within("the refused send", || progressing.attempts() == 1).await;
+        bumps.send(WatchBump::task("t2")).unwrap();
+        // Counted once the send returns, just after the receiver saw it.
+        within("both pushes counted", || deliveries().len() == 4).await;
+        push.abort();
+        assert_eq!(
+            deliveries(),
+            [
+                (vec!["finished", "error"], 1),
+                (vec!["finished", "ok"], 1),
+                (vec!["progress", "error"], 1),
+                (vec!["progress", "ok"], 1)
+            ],
+            "{name}"
+        );
     })
     .await;
 }

@@ -13,6 +13,7 @@ use apollo_storage::dto::Update;
 use tokio::sync::OnceCell;
 
 use super::plan_run::RunEnd;
+use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
 use crate::error::EngineError;
@@ -30,6 +31,8 @@ pub(super) struct PartRun<'a> {
     /// Where the server stages uploads: an upload anywhere else is refused.
     uploads: &'a Path,
     cancel: &'a CancelToken,
+    /// Counts a fetch that failed.
+    services: &'a RunServices,
     /// Places the `random` frames of every scan of this part.
     seed: u64,
     fetched: OnceCell<Result<Fetched, TaskError>>,
@@ -79,7 +82,7 @@ impl<'a> PartRun<'a> {
     /// Part `unit` of task `task_id`'s `input`.
     pub(super) fn new(
         task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a Path,
-        cancel: &'a CancelToken,
+        cancel: &'a CancelToken, services: &'a RunServices,
     ) -> Self {
         let Unit::Part(part) = unit;
         Self {
@@ -88,6 +91,7 @@ impl<'a> PartRun<'a> {
             live,
             uploads,
             cancel,
+            services,
             seed: scan_seed(task_id, part),
             fetched: OnceCell::new(),
             slots: BTreeMap::new(),
@@ -180,10 +184,18 @@ impl<'a> PartRun<'a> {
     }
 
     /// The part's content, fetched on the first call. Every step that reads
-    /// it shares the one fetch, and its failure.
+    /// it shares the one fetch, and its failure, counted once unless a
+    /// cancel stopped it.
     pub(super) async fn fetched(&self) -> Result<&Fetched, TaskError> {
         self.fetched
-            .get_or_init(|| async { self.fetch().await.map_err(|e| e.to_fetch_error()) })
+            .get_or_init(|| async {
+                self.fetch().await.map_err(|e| {
+                    if !matches!(e, EngineError::Cancelled) {
+                        self.services.fetch_failed(e.is_transient());
+                    }
+                    e.to_fetch_error()
+                })
+            })
             .await
             .as_ref()
             .map_err(Clone::clone)

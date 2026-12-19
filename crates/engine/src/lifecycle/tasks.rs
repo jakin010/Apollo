@@ -10,10 +10,7 @@ use crate::tasks::{TaskRead, TaskView};
 impl Engine {
     /// The task `id` with its results in `view`; `None` when there is no
     /// such task.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Tasks service calls it"))]
-    pub(crate) async fn get(
-        &self, id: &str, view: TaskView,
-    ) -> Result<Option<TaskRead>, EngineError> {
+    pub async fn get(&self, id: &str, view: TaskView) -> Result<Option<TaskRead>, EngineError> {
         self.inner.tasks.get(&self.live(), id, view).await
     }
 

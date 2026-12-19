@@ -14,10 +14,10 @@ use apollo_storage::store::Storage;
 
 use super::fixture::{
     TOKEN, TWO_VITS, classification, configured, lease, models_plan, name, planted, ppm, run,
-    stored, upload, uploads,
+    run_with, stored, unreachable_image, upload, uploads,
 };
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd};
+use crate::runner::{PlanRun, RunEnd, RunServices};
 use crate::testing::config::{GATED, OCR};
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::Stalled;
@@ -278,6 +278,7 @@ async fn a_cancelled_run_runs_and_writes_nothing() {
         Fence::Claim(TOKEN),
         &cancel,
         &uploads,
+        &RunServices::default(),
     )
     .run()
     .await;
@@ -322,4 +323,33 @@ async fn a_step_reading_blank_text_off_a_still_gives_no_predictions_and_never_lo
     assert_eq!(tox.content_hash, None);
     let toxicity = tiny.live.workers.get("toxicity").unwrap();
     assert_eq!(toxicity.snapshot().loads, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_cant_be_fetched_counts_one_fetch_failure_for_all_its_steps() {
+    let tiny = TinyLive::new(TWO_VITS);
+    let plan = models_plan(&tiny, &["a", "b"]);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let services = RunServices::default();
+
+    // Not an image: the decode fails for good.
+    let input = upload(&tiny, "garbage.ppm", b"not an image", MediaKind::Image);
+    let task = planted(store.as_ref(), "t-garbage", &plan, input).await;
+    let end = run_with(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN), &services).await;
+    assert!(matches!(end, Ok(RunEnd::Failed(_))), "{end:?}");
+    assert_eq!(
+        services.metrics().fetch_failures.snapshot(),
+        [(vec!["permanent"], 1)]
+    );
+
+    // A loopback URL, which the fetch limits refuse.
+    let (input, _) = unreachable_image("refused.ppm");
+    let task = planted(store.as_ref(), "t-refused", &plan, input).await;
+    let end = run_with(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN), &services).await;
+    assert!(matches!(end, Ok(RunEnd::Failed(_))), "{end:?}");
+    assert_eq!(
+        services.metrics().fetch_failures.snapshot(),
+        [(vec!["permanent"], 2)]
+    );
 }

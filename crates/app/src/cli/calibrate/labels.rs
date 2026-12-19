@@ -1,6 +1,7 @@
 use anyhow::{Context, anyhow};
 use apollo_domain::Label;
-use apollo_engine::Engine;
+use apollo_domain::model::ModelLabels;
+use apollo_engine::lifecycle::Engine;
 
 /// A model's labels; empty when it has no fixed set.
 pub(super) struct Labels(pub(super) Vec<Label>);
@@ -8,20 +9,16 @@ pub(super) struct Labels(pub(super) Vec<Label>);
 impl Labels {
     /// Load `model` in `engine`, then read its labels: the load gives the
     /// labels of a model that takes them from its repo, even on an empty
-    /// cache.
+    /// cache. Labels still pending after the load count as none.
     pub(super) async fn load(engine: &Engine, model: &str) -> anyhow::Result<Self> {
         engine
             .load_model(model)
             .await
             .with_context(|| format!("loading model '{model}'"))?;
-        let labels = engine
-            .catalog()
-            .await?
-            .models
-            .into_iter()
-            .find(|m| m.name == model)
-            .map(|m| m.labels)
-            .unwrap_or_default();
+        let labels = match engine.model_labels(model) {
+            Some(ModelLabels::Known(labels)) => labels,
+            Some(ModelLabels::LabelsPending) | None => Vec::new(),
+        };
         Ok(Self(labels))
     }
 
