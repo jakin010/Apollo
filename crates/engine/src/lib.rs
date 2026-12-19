@@ -58,7 +58,7 @@
 mod admission;
 mod blocklist;
 mod catalog;
-mod dto;
+pub mod dto;
 mod engine;
 mod error;
 mod ext;

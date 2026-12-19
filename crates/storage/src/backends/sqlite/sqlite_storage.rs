@@ -7,6 +7,11 @@ use apollo_config::SqliteConfig;
 
 use super::schema::{LEGACY_TABLES, SCHEMA};
 use crate::error::{Result, StorageError};
+use crate::ext::SqlxErrorExt;
+
+/// How long an open that found the new file locked waits before it tries
+/// again.
+const BUSY_RETRY: Duration = Duration::from_millis(10);
 
 /// SQLite-backed [`Storage`](crate::store::Storage).
 pub struct SqliteStorage {
@@ -26,25 +31,43 @@ impl SqliteStorage {
         } else {
             (SqliteJournalMode::Delete, SqliteSynchronous::Full)
         };
+        let busy_timeout = Duration::from_millis(cfg.busy_timeout as u64);
         let opts = SqliteConnectOptions::new()
             .filename(&cfg.path)
             .create_if_missing(true)
             .journal_mode(journal)
             .synchronous(synchronous)
-            .busy_timeout(Duration::from_millis(cfg.busy_timeout as u64))
+            .busy_timeout(busy_timeout)
             .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(cfg.max_connections.max(1))
-            .connect_with(opts)
-            .await?;
-        Ok(Self { pool })
+        // Turning a new file to WAL takes an exclusive lock that SQLite's busy
+        // timeout doesn't wait for: an open racing another open of the same
+        // new file fails at once with "database is locked". It tries again
+        // until `busy_timeout` has passed.
+        let started = std::time::Instant::now();
+        loop {
+            match SqlitePoolOptions::new()
+                .max_connections(cfg.max_connections.max(1))
+                .connect_with(opts.clone())
+                .await
+            {
+                Ok(pool) => return Ok(Self { pool }),
+                Err(error) if error.is_busy() && started.elapsed() < busy_timeout => {
+                    tokio::time::sleep(BUSY_RETRY).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Create the schema where it is missing, in one transaction. Idempotent.
     /// Fails with [`StorageError::Corrupt`], creating nothing, on a database
     /// the item-era store wrote: there is no migration from it.
     pub async fn migrate(&self) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // `BEGIN IMMEDIATE`: a deferred transaction that reads first and then
+        // writes fails at once with "database is locked" when another process
+        // migrates the same new file; the write lock from the start waits out
+        // `busy_timeout` instead.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for table in LEGACY_TABLES {
             let legacy: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",

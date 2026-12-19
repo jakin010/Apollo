@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 use apollo_domain::TaskState;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::{Progress, Task};
+use apollo_storage::StorageError;
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 
@@ -76,6 +77,8 @@ pub struct ProgressWatch {
     bumps: broadcast::Receiver<WatchBump>,
     queue_position: QueuePosition,
     reread: Duration,
+    /// How long one store read may take (`None`: no limit).
+    read_limit: Option<Duration>,
     /// Every slot written so far, and whether it has finished; `None` until
     /// the first `next`.
     slots: Option<BTreeMap<Slot, bool>>,
@@ -98,11 +101,19 @@ impl ProgressWatch {
             id: id.to_string(),
             bumps,
             queue_position,
+            read_limit: None,
             slots: None,
             last: None,
             done: false,
             closed: false,
         }
+    }
+
+    /// This watch, its every store read failing with a storage timeout once
+    /// `limit` passes, so a stalled database ends it instead of silencing it.
+    pub(crate) fn with_read_limit(mut self, limit: Option<Duration>) -> Self {
+        self.read_limit = limit;
+        self
     }
 
     /// The task's next progress; `Ok(None)` when the watch is over.
@@ -111,7 +122,7 @@ impl ProgressWatch {
             return Ok(None);
         }
         if self.slots.is_none() {
-            let Some(task) = self.store.get_task(&self.id).await? else {
+            let Some(task) = self.read_task().await? else {
                 return Ok(self.gone());
             };
             self.read_results().await?;
@@ -126,7 +137,7 @@ impl ProgressWatch {
                     *known.entry(slot.clone()).or_default() |= *finished;
                 }
             }
-            let Some(task) = self.store.get_task(&self.id).await? else {
+            let Some(task) = self.read_task().await? else {
                 return Ok(self.gone());
             };
             match change {
@@ -148,8 +159,12 @@ impl ProgressWatch {
         }
     }
 
+    async fn read_task(&self) -> Result<Option<Task>, EngineError> {
+        Self::bounded(self.read_limit, self.store.get_task(&self.id)).await
+    }
+
     async fn read_results(&mut self) -> Result<(), EngineError> {
-        let results = self.store.results(&self.id).await?;
+        let results = Self::bounded(self.read_limit, self.store.results(&self.id)).await?;
         self.slots = Some(
             results
                 .into_iter()
@@ -157,6 +172,18 @@ impl ProgressWatch {
                 .collect(),
         );
         Ok(())
+    }
+
+    async fn bounded<T>(
+        limit: Option<Duration>, read: impl Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, EngineError> {
+        let answer = match limit {
+            None => read.await,
+            Some(limit) => tokio::time::timeout(limit, read)
+                .await
+                .unwrap_or(Err(StorageError::Timeout(limit))),
+        };
+        Ok(answer?)
     }
 
     fn gone(&mut self) -> Option<Progress> {

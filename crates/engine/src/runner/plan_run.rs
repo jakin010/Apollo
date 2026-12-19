@@ -301,6 +301,9 @@ impl<'a> PlanRun<'a> {
             Err(StepError::Engine(error)) if StepError::is_store_failure(&error) => {
                 return Err(error);
             }
+            // A cancel that came before the failure wins: a load that failed
+            // after it still ends the step cancelled.
+            Err(_) if self.cancel.is_cancelled() => result.state = StepState::Cancelled,
             Err(error) => {
                 result.state = StepState::Failed;
                 result.error = Some(error.into_task_error());

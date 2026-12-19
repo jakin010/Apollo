@@ -11,8 +11,7 @@ impl Engine {
     /// its labels or that they are pending (never read from disk or
     /// downloaded here), its repo and revision (empty for a `path` model),
     /// and the device its worker opened.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Catalog service calls it"))]
-    pub(crate) fn catalog(&self) -> Vec<CatalogEntry> {
+    pub fn catalog(&self) -> Vec<CatalogEntry> {
         // One snapshot, for the catalog, the config and the workers alike.
         let live = self.live();
         let known = live.catalog.models();

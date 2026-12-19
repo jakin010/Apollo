@@ -1,15 +1,19 @@
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
-use apollo_config::DatabaseConfig;
+use apollo_config::{Config, DatabaseConfig};
 use apollo_domain::task::Task;
 use apollo_storage::dto::TaskQuery;
 use apollo_storage::store::Storage;
 
 use super::{Holds, Instance, Log, NodeConfig, Probe, Sink, SinkKind, wait_until};
+use crate::lifecycle::Engine;
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::offline_engine::offline_engine;
 use crate::testing::store::Scratch;
+use crate::webhook::WebhookSink;
 
 /// The shared database, the tiny models every instance loads, a log of what
 /// every instance did, and a connection of the test's own for reading rows.
@@ -41,14 +45,14 @@ impl Fleet {
     /// [`Instance::recover`] when the instance should take unfinished tasks
     /// (on SQLite, every one).
     pub(super) async fn start(&self, who: &'static str, toml: &str) -> Instance {
-        self.launch(who, toml, None, SinkKind::Fleet).await
+        self.launch_fixture(who, toml, None, SinkKind::Fleet).await
     }
 
     /// [`Fleet::start`], with the webhooks `sink` names.
     pub(super) async fn start_with(
         &self, who: &'static str, toml: &str, sink: SinkKind,
     ) -> Instance {
-        self.launch(who, toml, None, sink).await
+        self.launch_fixture(who, toml, None, sink).await
     }
 
     /// [`Fleet::start`] with the cache directory `cache_dir`, which other
@@ -56,13 +60,41 @@ impl Fleet {
     pub(super) async fn start_in(
         &self, who: &'static str, toml: &str, cache_dir: &Path,
     ) -> Instance {
-        self.launch(who, toml, Some(cache_dir), SinkKind::Fleet)
+        self.launch_fixture(who, toml, Some(cache_dir), SinkKind::Fleet)
             .await
     }
 
-    async fn launch(
+    /// An instance named `who` running `toml` on the engine handle a server
+    /// runs, with its load sampler and blocklist poll, and webhooks to the
+    /// fleet's receiver. As with [`Fleet::start`], the test calls
+    /// [`Instance::recover`] (the handle's) when the instance should take
+    /// unfinished tasks, and loads the blocklists itself.
+    pub(super) async fn start_handle(&self, who: &'static str, toml: &str) -> Instance<Engine> {
+        self.launch(who, toml, None, SinkKind::Fleet, |config, store, sink| async move {
+            offline_engine(Arc::new(config), store, sink).unwrap()
+        })
+        .await
+    }
+
+    async fn launch_fixture(
         &self, who: &'static str, toml: &str, cache_dir: Option<&Path>, sink: SinkKind,
     ) -> Instance {
+        self.launch(who, toml, cache_dir, sink, |config, store, sink| async move {
+            Fixture::on_store(config, store, sink).await.unwrap()
+        })
+        .await
+    }
+
+    /// An instance named `who` running `toml`, on what `build` makes of its
+    /// config, its store and its webhook sink.
+    async fn launch<N, B, Fut>(
+        &self, who: &'static str, toml: &str, cache_dir: Option<&Path>, sink: SinkKind, build: B,
+    ) -> Instance<N>
+    where
+        N: Send + Sync + 'static,
+        B: FnOnce(Config, Arc<dyn Storage>, Option<Arc<dyn WebhookSink>>) -> Fut + Send + 'static,
+        Fut: Future<Output = N> + Send,
+    {
         let node = NodeConfig::new(toml, self.models.models(), &self.database, cache_dir);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -85,9 +117,7 @@ impl Fleet {
                     holds,
                 });
                 let sink = sink.map(|sink| Arc::new(sink) as _);
-                let fixture = Fixture::on_store(config, Arc::clone(&probe) as _, sink)
-                    .await
-                    .unwrap();
+                let fixture = build(config, Arc::clone(&probe) as _, sink).await;
                 (Arc::new(fixture), probe)
             })
             .await
@@ -163,6 +193,14 @@ pub(super) async fn shared_fleet_test(test: impl AsyncFn(&Fleet)) {
 pub(super) async fn fleet_test(test: impl AsyncFn(&Fleet)) {
     assert_multi_thread();
     Scratch::on_every_backend(async |scratch: &Scratch| test(&Fleet::new(scratch)).await).await;
+}
+
+/// [`fleet_test`], `test` also given the scratch database, for writes
+/// behind the instances' backs.
+pub(super) async fn scratch_fleet_test(test: impl AsyncFn(&Fleet, &Scratch)) {
+    assert_multi_thread();
+    Scratch::on_every_backend(async |scratch: &Scratch| test(&Fleet::new(scratch), scratch).await)
+        .await;
 }
 
 /// An instance's drop waits for its runtime to stop, which needs a worker

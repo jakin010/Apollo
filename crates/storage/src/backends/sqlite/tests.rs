@@ -90,6 +90,34 @@ fn done(score: f32) -> Update {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stores_opened_together_on_a_new_file_all_open_and_migrate() {
+    // A race, so it takes a few rounds to show.
+    for _ in 0..10 {
+        let (_dir, config) = temp_config();
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let config = config.clone();
+                tokio::spawn(async move {
+                    let store = SqliteStorage::connect(&config).await?;
+                    store.migrate().await
+                })
+            })
+            .collect();
+        let mut failed = Vec::new();
+        for open in opens {
+            if let Err(e) = open.await.unwrap() {
+                failed.push(e.to_string());
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} of 8 opens failed: {failed:?}",
+            failed.len()
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
     let (_dir, config) = temp_config();

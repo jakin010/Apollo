@@ -7,11 +7,14 @@
 //! `legacy`). Domain -> proto powers every task response and webhook
 //! delivery; proto -> domain turns a request into the parts of an engine
 //! [`Submission`](apollo_engine::Submission), or a `Blocklist` request into
-//! the entries it writes.
+//! the entries it writes. Engine -> proto also answers `Catalog.Get`.
 
 mod blocklist;
+mod catalog_model;
+mod catalog_reply;
 mod classify_request;
 mod classify_stream_init;
+mod label;
 pub(crate) mod legacy;
 mod list_request;
 mod progress;
@@ -30,6 +33,7 @@ pub(crate) use blocklist::{
     blocked_hash_to_proto, hash_page, hash_page_to_proto, hashes_from_proto, list_info_to_proto,
     list_name, list_version_to_proto, lookup_hash, removal_reference, removals_from_proto,
 };
+pub(crate) use catalog_reply::catalog_reply_to_proto;
 pub(crate) use classify_request::{check_metadata, request_id, wait_seconds};
 pub(crate) use list_request::{ListRequest, page_token};
 pub(crate) use source::media_kind_from_proto;

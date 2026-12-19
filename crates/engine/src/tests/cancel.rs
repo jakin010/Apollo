@@ -126,6 +126,37 @@ async fn cancel_ends_a_running_task_and_never_overwrites_a_finished_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_task_cancelled_while_its_model_load_waits_ends_cancelled_when_the_load_then_fails() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let held = HeldLoad::new("vit");
+        let engine = held_engine(&folders, scratch, CLASSIFY, &held).await;
+        let weights = folders.models().join("vit").join("model.safetensors");
+        let kept = std::fs::read(&weights).unwrap();
+        let waiting = classify(&engine).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while held.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run waits at the load");
+
+        // The cancel comes first; the load fails after it.
+        engine.cancel(&waiting).await.unwrap();
+        std::fs::remove_file(&weights).unwrap();
+        held.release();
+        let task = engine.wait_for(&waiting, WAIT).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Cancelled, "{name}");
+        engine.inspect().idle().await;
+        engine.shutdown().await;
+        std::fs::write(&weights, kept).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_task_waiting_for_its_model_gives_back_its_place_at_once() {
     let folders = folders();
     Scratch::on_every_backend(async |scratch: &Scratch| {

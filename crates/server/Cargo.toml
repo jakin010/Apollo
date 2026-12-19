@@ -34,7 +34,9 @@ apollo-client = { path = "../client" }
 # task writes (`apollo_engine::testing`).
 apollo-engine  = { path = "../engine", features = ["test-util"] }
 apollo-config  = { path = "../config" }
-apollo-storage = { path = "../storage" }
+# The Tasks tests run on a throwaway SQLite and SurrealDB database each
+# (`apollo_storage::testing`).
+apollo-storage = { path = "../storage", features = ["test-util"] }
 tempfile = "3"
 # Throwaway certificates for the TLS / mutual-TLS tests.
 rcgen = "0.14"

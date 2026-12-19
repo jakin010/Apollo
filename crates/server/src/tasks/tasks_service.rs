@@ -15,15 +15,14 @@ use tonic::{Request, Response, Status};
 
 use apollo_engine::EngineError;
 use apollo_engine::lifecycle::Engine;
-use apollo_engine::tasks::TaskRead;
 use apollo_proto::tasks_server::{Tasks, TasksServer};
 use apollo_proto::{
     CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteTaskRequest, GetTaskRequest,
-    ListTasksReply, ListTasksRequest, Task, WatchEvent, WatchTaskRequest, watch_event,
+    ListTasksReply, ListTasksRequest, Task, WatchEvent, WatchTaskRequest,
 };
 
-use crate::auth::{AuthInterceptor, Caller};
-use crate::convert::{self, ListRequest, View, progress_to_proto, task_to_proto};
+use crate::auth::AuthInterceptor;
+use crate::convert::{ListRequest, View, task_to_proto};
 use crate::ext::{EngineErrorExt, RequestExt};
 
 /// How long `Cancel` waits for the task to finish before answering with it
@@ -41,23 +40,6 @@ type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchEvent, Status>> + Send 
 impl TasksService {
     pub fn new(engine: Engine) -> Self {
         Self { engine }
-    }
-
-    /// Task `id` in `view`, if `caller` may see it (anyone with
-    /// authentication disabled). A task that exists but belongs to someone
-    /// else is `NOT_FOUND`, as a missing one.
-    pub(super) async fn visible(
-        &self, id: &str, caller: Option<&Caller>, view: View,
-    ) -> Result<TaskRead, Status> {
-        match self
-            .engine
-            .get(id, view.into())
-            .await
-            .map_err(EngineError::into_status)?
-        {
-            Some(read) if caller.is_none_or(|c| c.may_access_task(&read.task)) => Ok(read),
-            _ => Err(Status::not_found(format!("task `{id}` not found"))),
-        }
     }
 }
 
@@ -100,68 +82,17 @@ impl Tasks for TasksService {
         tracing::debug!(task = %id, "Watch");
         // Authorize first; the watch reads the task again.
         self.visible(&id, caller.as_ref(), View::Default).await?;
-        let watch = self.engine.watch(&id);
-        let service = self.clone();
-        let events = futures::stream::unfold(Some(watch), move |watch| {
-            let service = service.clone();
-            let id = id.clone();
-            async move {
-                let mut watch = watch?;
-                match watch.next().await {
-                    Ok(Some(progress)) if progress.state.is_terminal() => {
-                        let event = service
-                            .visible(&id, None, view)
-                            .await
-                            .map(|read| WatchEvent {
-                                event: Some(watch_event::Event::Task(task_to_proto(
-                                    read.task, view, 0,
-                                ))),
-                            });
-                        Some((event, None))
-                    }
-                    Ok(Some(progress)) => {
-                        let event = WatchEvent {
-                            event: Some(watch_event::Event::Progress(progress_to_proto(progress))),
-                        };
-                        Some((Ok(event), Some(watch)))
-                    }
-                    Ok(None) => None,
-                    Err(e) => Some((Err(e.into_status()), None)),
-                }
-            }
-        });
+        let events = self.watch_events(id, view);
         Ok(Response::new(Box::pin(events)))
     }
 
     async fn list(
         &self, request: Request<ListTasksRequest>,
     ) -> Result<Response<ListTasksReply>, Status> {
-        // Admins (and an auth-disabled server) see every task; anyone else
-        // their own.
-        let scope = match request.caller() {
-            Some(c) if !c.scopes.admin => Some(Some(c.subject)),
-            _ => None,
-        };
         let query = ListRequest::try_from(request.get_ref())
             .map_err(Status::invalid_argument)?
-            .task_query(scope);
-        let page = self
-            .engine
-            .list_tasks(&query)
-            .await
-            .map_err(EngineError::into_status)?;
-        Ok(Response::new(ListTasksReply {
-            tasks: page
-                .tasks
-                .into_iter()
-                .map(|task| task_to_proto(task, View::Default, 0))
-                .collect(),
-            next_page_token: page
-                .next
-                .as_ref()
-                .map(convert::page_token)
-                .unwrap_or_default(),
-        }))
+            .task_query(request.listed_owner());
+        Ok(Response::new(self.list_page(&query).await?))
     }
 
     async fn cancel(&self, request: Request<CancelTaskRequest>) -> Result<Response<Task>, Status> {

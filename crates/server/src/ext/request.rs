@@ -10,6 +10,11 @@ pub(crate) trait RequestExt {
     /// the `[auth.scopes]` `blocklist` scope. `PERMISSION_DENIED` for anyone else, and when
     /// authentication is disabled (no caller).
     fn blocklist_writer(&self) -> Result<String, Status>;
+
+    /// The owner whose tasks `List` shows this caller: `None` for every
+    /// task (an `admin`-scope caller, or authentication disabled), else the
+    /// caller's own.
+    fn listed_owner(&self) -> Option<Option<String>>;
 }
 
 impl<T> RequestExt for Request<T> {
@@ -26,6 +31,13 @@ impl<T> RequestExt for Request<T> {
             None => Err(Status::permission_denied(
                 "the Blocklist service needs authentication, which is disabled on this server",
             )),
+        }
+    }
+
+    fn listed_owner(&self) -> Option<Option<String>> {
+        match self.extensions().get::<Caller>() {
+            Some(c) if !c.scopes.admin => Some(Some(c.subject.clone())),
+            _ => None,
         }
     }
 }

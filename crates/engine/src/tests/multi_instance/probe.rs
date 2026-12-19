@@ -311,6 +311,7 @@ impl BlocklistStore for Probe {
         self.inner.blocklist_create(list).await
     }
     async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>, StorageError> {
+        self.holds.pass(&Call::BlocklistHeader(list.into())).await;
         self.inner.blocklist_header(list).await
     }
     async fn blocklist_apply(

@@ -1,7 +1,8 @@
 //! Several instances on one database. Each new-path instance is a
-//! [`Fixture`](crate::testing::fixture::Fixture) node with its own runtime,
-//! database connection and cache directory, as separate servers have; only
-//! the database is shared. Work is held at exact points (a download that
+//! [`Fixture`](crate::testing::fixture::Fixture) node or the engine handle a
+//! server runs (with its load sampler and blocklist poll), with its own
+//! runtime, database connection and cache directory, as separate servers
+//! have; only the database is shared. Work is held at exact points (a download that
 //! stalls until answered, a held store call), so no test sleeps to make
 //! something happen, and no model weights are needed: the instances run the
 //! tiny test models.
@@ -18,10 +19,12 @@
 //!
 //! `legacy` holds the same suite on the legacy engine until Step 7.
 
+mod blocklist;
 mod cache;
 mod call;
 mod cancel;
 mod config;
+mod contact;
 mod data;
 mod drain;
 mod fleet;
@@ -33,6 +36,7 @@ mod origin;
 mod probe;
 mod recovery;
 mod sink;
+mod startup;
 mod takeover;
 mod uploads;
 mod wait;
@@ -40,7 +44,7 @@ mod webhooks;
 
 use call::Call;
 use config::{LEASE, NodeConfig, SHORT_LEASE};
-use fleet::{Fleet, fleet_test, shared_fleet_test};
+use fleet::{Fleet, fleet_test, scratch_fleet_test, shared_fleet_test};
 use hold::{Hold, Holds};
 use instance::Instance;
 use log::Log;

@@ -1,14 +1,21 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::{MediaKind, TaskState};
+use apollo_domain::task::{RunProfile, Task};
+use apollo_domain::value::Value;
+use apollo_domain::{BlockedHash, MediaKind, TaskState};
 
 use super::{Call, Hold, Probe, WAIT};
-use crate::Submitted;
-use crate::dto::EventKind;
+use crate::dto::{Database, EventKind};
+use crate::error::EngineError;
+use crate::lifecycle::Engine;
+use crate::submit::{ClassifySubmission, Content};
+use crate::tasks::TaskView;
 use crate::testing::fixture::Fixture;
+use crate::{ListVersion, Submitted};
 
 /// The plan every instance runs: `classify` of [`crate::testing::config::CLASSIFY`].
 const PLAN: &str = "classify";
@@ -23,18 +30,20 @@ const STOP_WAIT: Duration = WAIT
     .saturating_add(crate::HAND_BACK_LIMIT)
     .saturating_add(Duration::from_secs(30));
 
-/// One Apollo instance: a [`Fixture`] node on a runtime of its own, with its
-/// own connection and cache directory. Dropping it stops it as a crash
-/// would: everything it was doing stops where it is.
-pub(super) struct Instance {
+/// One Apollo instance on a runtime of its own, with its own connection and
+/// cache directory: a [`Fixture`] node, or the engine handle a server runs
+/// (an [`Engine`], with its load sampler and blocklist poll). Dropping it
+/// stops it as a crash would: everything it was doing stops where it is.
+pub(super) struct Instance<N = Fixture> {
     pub(super) who: &'static str,
     pub(super) rt: Option<tokio::runtime::Runtime>,
-    pub(super) fixture: Arc<Fixture>,
+    /// What the instance runs: the fixture node or the handle.
+    pub(super) fixture: Arc<N>,
     pub(super) probe: Arc<Probe>,
     pub(super) _cache_dir: Option<tempfile::TempDir>,
 }
 
-impl Instance {
+impl<N: Send + Sync + 'static> Instance<N> {
     fn rt(&self) -> &tokio::runtime::Runtime {
         self.rt.as_ref().expect("a running instance")
     }
@@ -42,7 +51,7 @@ impl Instance {
     /// Start `f` on this instance, as a request to this server would run.
     pub(super) fn spawn<F, Fut, T>(&self, f: F) -> tokio::task::JoinHandle<T>
     where
-        F: FnOnce(Arc<Fixture>) -> Fut,
+        F: FnOnce(Arc<N>) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
@@ -52,7 +61,7 @@ impl Instance {
     /// Run `f` on this instance to its end, [`WAIT`] at most.
     pub(super) async fn on<F, Fut, T>(&self, f: F) -> T
     where
-        F: FnOnce(Arc<Fixture>) -> Fut,
+        F: FnOnce(Arc<N>) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
@@ -63,18 +72,39 @@ impl Instance {
     /// with limits of its own, a longer one than theirs.
     async fn on_within<F, Fut, T>(&self, limit: Duration, f: F) -> T
     where
-        F: FnOnce(Arc<Fixture>) -> Fut,
+        F: FnOnce(Arc<N>) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.join_within(limit, self.spawn(f)).await
+    }
+
+    /// The end of the call `running` on this instance, `limit` at most.
+    async fn join_within<T>(&self, limit: Duration, running: tokio::task::JoinHandle<T>) -> T {
         let who = self.who;
-        match tokio::time::timeout(limit, self.spawn(f)).await {
+        match tokio::time::timeout(limit, running).await {
             Ok(Ok(value)) => value,
             Ok(Err(e)) => std::panic::resume_unwind(e.into_panic()),
             Err(_) => panic!("{who} didn't finish a call within {limit:?}"),
         }
     }
 
+    /// Stops this instance as a crash would: everything it was doing stops
+    /// where it is, its claims left to lapse.
+    pub(super) fn crash(self) {
+        drop(self);
+    }
+
+    /// Hold this instance's next `times` store calls or webhook sends that
+    /// `matches` picks, before they run.
+    pub(super) fn hold_storage(
+        &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
+    ) -> Hold {
+        self.probe.holds.add(times, matches)
+    }
+}
+
+impl Instance {
     /// The startup step that resumes unfinished tasks (and on a shared
     /// database starts the takeover loop); how many it resumed.
     pub(super) async fn recover(&self) -> usize {
@@ -164,20 +194,6 @@ impl Instance {
         .await;
     }
 
-    /// Stops this instance as a crash would: everything it was doing stops
-    /// where it is, its claims left to lapse.
-    pub(super) fn crash(self) {
-        drop(self);
-    }
-
-    /// Hold this instance's next `times` store calls or webhook sends that
-    /// `matches` picks, before they run.
-    pub(super) fn hold_storage(
-        &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
-    ) -> Hold {
-        self.probe.holds.add(times, matches)
-    }
-
     /// Hold this instance's next FINISHED webhook send, before it reaches
     /// the receiver.
     pub(super) fn hold_finished_webhook(&self) -> Hold {
@@ -193,7 +209,167 @@ impl Instance {
     }
 }
 
-impl Drop for Instance {
+impl Instance<Engine> {
+    /// The handle this instance runs.
+    pub(super) fn engine(&self) -> &Engine {
+        &self.fixture
+    }
+
+    /// The startup step that resumes unfinished tasks (and on a shared
+    /// database starts the takeover loop); how many it resumed.
+    pub(super) async fn recover(&self) -> usize {
+        self.on(|e| async move { e.recover().await.unwrap() }).await
+    }
+
+    /// Submits Classify of the image `bytes` under `plan`, as an upload.
+    pub(super) async fn classify(&self, plan: PlanChoice, bytes: Vec<u8>) -> String {
+        self.join_within(WAIT, self.spawn_classify(plan, bytes))
+            .await
+    }
+
+    /// Starts submitting Classify of the image `bytes` under `plan`, as an
+    /// upload; its task's id.
+    pub(super) fn spawn_classify(
+        &self, plan: PlanChoice, bytes: Vec<u8>,
+    ) -> tokio::task::JoinHandle<String> {
+        self.spawn(|e| async move {
+            let upload = e.uploads().stage(MediaKind::Image, bytes).await.unwrap();
+            let submission = ClassifySubmission {
+                plan,
+                content: Content::Data(upload),
+                profile: RunProfile::Normal,
+                request_id: None,
+                metadata: BTreeMap::new(),
+                expected_blake3: None,
+                expected_size: None,
+            };
+            e.classify(submission, None).await.unwrap().id
+        })
+    }
+
+    /// The task `id` once it has finished, with its results, after this
+    /// instance has gone idle.
+    pub(super) async fn finished(&self, id: &str) -> Task {
+        let id = id.to_string();
+        let task = self
+            .on(|e| async move {
+                let task = e.wait_for(&id, WAIT).await.unwrap().expect("the task");
+                assert!(task.state.is_terminal(), "{task:?}");
+                // `wait_for` reads the task without its results.
+                e.get(&id, TaskView::Default)
+                    .await
+                    .unwrap()
+                    .expect("the task")
+                    .task
+            })
+            .await;
+        self.idle().await;
+        task
+    }
+
+    /// Wait until this instance runs nothing and no FINISHED event is left
+    /// undelivered; a test calls it before it ends, so nothing lands after
+    /// the database is removed.
+    pub(super) async fn idle(&self) {
+        self.on_within(IDLE_WAIT, |e| async move { e.inspect().idle().await })
+            .await;
+    }
+
+    /// How many runs this instance has going on.
+    pub(super) fn runs(&self) -> usize {
+        self.engine().inspect().runs()
+    }
+
+    /// The database contact this instance's `/load` reports now.
+    pub(super) fn database(&self) -> Database {
+        self.engine().lifecycle().load().database
+    }
+
+    pub(super) async fn load_blocklists(&self) -> Result<(), EngineError> {
+        self.on(|e| async move { e.load_blocklists().await }).await
+    }
+
+    /// One sync pass over this instance's lists, now.
+    pub(super) async fn poll(&self) {
+        self.on(|e| async move { e.sync_blocklists().await }).await;
+    }
+
+    /// Adds `hash` to list `known` as category 1, through this instance.
+    pub(super) async fn block(&self, hash: &str) -> ListVersion {
+        let adds = vec![entry(hash)];
+        self.on(move |e| async move { e.blocklist_add("known", adds, "admin").await.unwrap() })
+            .await
+    }
+
+    /// Removes `hash` from list `known`, through this instance.
+    pub(super) async fn unblock(&self, hash: &str) -> ListVersion {
+        let removes = vec![hash.to_string()];
+        self.on(
+            move |e| async move { e.blocklist_remove("known", removes, "admin").await.unwrap() },
+        )
+        .await
+    }
+
+    /// The version of this instance's copy of `list`; `None` until it loaded.
+    pub(super) fn copy_version_of(&self, list: &str) -> Option<u64> {
+        self.engine().blocklist_copy_version(list)
+    }
+
+    /// [`Instance::copy_version_of`] list `known`.
+    pub(super) fn copy_version(&self) -> Option<u64> {
+        self.copy_version_of("known")
+    }
+
+    /// Whether this instance's copy of list `known` holds `hash`.
+    pub(super) fn copy_has(&self, hash: &str) -> bool {
+        self.engine().blocklist_copy_has("known", hash)
+    }
+
+    /// How many syncs of `list` failed here, as the metrics count them.
+    pub(super) async fn sync_failures_of(&self, list: &str) -> u64 {
+        let prefix = format!("apollo_blocklist_sync_failures_total{{list=\"{list}\"}} ");
+        let text = self.on(|e| async move { e.metrics_text().await }).await;
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .map_or(0, |n| n.parse().unwrap())
+    }
+
+    /// [`Instance::sync_failures_of`] list `known`.
+    pub(super) async fn sync_failures(&self) -> u64 {
+        self.sync_failures_of("known").await
+    }
+
+    /// This instance's finished task for an upload of the image `bytes`
+    /// through the pdq model `hash` alone.
+    pub(super) async fn hash_task(&self, bytes: Vec<u8>) -> Task {
+        let plan = PlanChoice::Models(vec!["hash".parse().unwrap()]);
+        let id = self.classify(plan, bytes).await;
+        self.finished(&id).await
+    }
+
+    /// The category names this instance answers for an upload of `bytes`.
+    pub(super) async fn hash_names(&self, bytes: &[u8]) -> Vec<String> {
+        let task = self.hash_task(bytes.to_vec()).await;
+        let names = task.results.iter().find_map(|r| match &r.value {
+            Some(Value::Classification(c)) if r.model.as_str() == "hash" => {
+                Some(c.predictions.iter().map(|p| p.name.clone()).collect())
+            }
+            _ => None,
+        });
+        names.unwrap_or_else(|| panic!("no classification of hash in {task:?}"))
+    }
+}
+
+/// A list entry of `hash` in category 1.
+pub(super) fn entry(hash: &str) -> BlockedHash {
+    BlockedHash {
+        hash: hash.to_string(),
+        category: 1,
+        reference: None,
+    }
+}
+
+impl<N> Drop for Instance<N> {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
             // Waits until every task of the instance is gone, so nothing it was

@@ -36,7 +36,7 @@ pub(crate) struct RunLease {
 }
 
 /// A run's registration with its scheduler; dropping it (however the run
-/// ends) unregisters it.
+/// ends) unregisters it and gives back its places in the admission.
 pub(crate) struct Registered {
     pub(super) shared: Arc<Shared>,
     pub(crate) lease: Arc<RunLease>,
@@ -127,13 +127,18 @@ impl RunLease {
 impl Drop for Registered {
     fn drop(&mut self) {
         let mut runs = self.shared.runs();
-        if runs
+        let current = runs
             .get(&self.lease.task_id)
-            .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease))
-        {
+            .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease));
+        if current {
             runs.remove(&self.lease.task_id);
         }
         drop(runs);
+        // A run dropped mid-way (its runtime shut down) never reached the
+        // end that gives its places back; every other end gave them already.
+        if current {
+            self.shared.admission.release(&self.lease.task_id);
+        }
         self.shared.ended.notify_waiters();
     }
 }

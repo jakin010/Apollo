@@ -5,7 +5,7 @@
 mod blocklist_status;
 pub(crate) mod budget_status;
 mod catalog;
-pub(crate) mod catalog_entry;
+pub mod catalog_entry;
 mod database;
 pub(crate) mod engine_status;
 mod event_kind;

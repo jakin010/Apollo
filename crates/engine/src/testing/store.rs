@@ -115,6 +115,15 @@ impl Scratch {
         }
     }
 
+    /// Sets `list`'s stored version and epoch, as a restored database or a
+    /// list made again under its name would have them.
+    pub(crate) async fn set_blocklist_header(&self, list: &str, version: u64, epoch: &str) {
+        match self {
+            Self::Sqlite(scratch) => scratch.set_blocklist_header(list, version, epoch).await,
+            Self::Surreal(scratch) => scratch.set_blocklist_header(list, version, epoch).await,
+        }
+    }
+
     /// Ends the claim on the task's outbox row `ago` before the database's
     /// now.
     pub(crate) async fn expire_outbox_claim(&self, task_id: &str, ago: Duration) {

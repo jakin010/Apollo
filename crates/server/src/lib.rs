@@ -8,6 +8,8 @@
 //!   Cancel, Delete) on the new engine handle
 //!   ([`apollo_engine::lifecycle::Engine`]); its uploads are staged by the
 //!   engine and removed when no task takes them.
+//! - `catalog` — the `Catalog` service (Get): the configured models, as the
+//!   new engine handle lists them; any caller may read it.
 //! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
 //!   RemoveHashes, RemoveByReference, AddTaskHashes, ListHashes, GetVersion,
 //!   GetHash) on the PDQ blocklists in the database, for the
@@ -36,6 +38,7 @@
 
 mod auth;
 mod blocklist;
+mod catalog;
 mod convert;
 mod ext;
 mod inference;
@@ -49,6 +52,7 @@ pub use auth::{
     AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource, ScopeSubjects, Scopes,
 };
 pub use blocklist::{BlocklistService, blocklist_service};
+pub use catalog::{CatalogService, catalog_service};
 pub use inference::{InferenceService, inference_service};
 pub use serve::{
     Health, ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,

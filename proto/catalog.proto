@@ -41,7 +41,8 @@ message CatalogModel {
   // The repo revision the weights come from; empty for a `path` model.
   string revision = 7;
   // The device the model runs on, as resolved at load: e.g. "cpu",
-  // "metal:0", "cuda:0".
+  // "metal", "cuda:1" (ordinal 0 has no suffix); empty for a disabled
+  // model.
   string device = 8;
 }
 
