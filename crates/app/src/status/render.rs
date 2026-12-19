@@ -2,6 +2,7 @@ use std::time::SystemTime;
 
 use apollo_domain::SystemTimeExt;
 
+use super::dto::Budget;
 use super::{Rates, StatusReport};
 
 impl StatusReport {
@@ -39,7 +40,7 @@ impl StatusReport {
             if self.mutual_tls { " (mutual)" } else { "" },
             on(self.auth)
         ));
-        line(format!("  device     {}", self.device));
+        line(format!("  device     {} (default)", self.device));
         let generation = match (self.config_generation, self.config_loaded_at) {
             (Some(g), Some(at)) if g > 1 => format!(
                 " (generation {g}, reloaded {} ago)",
@@ -70,6 +71,9 @@ impl StatusReport {
                 .limit_bytes
                 .map_or(String::new(), |l| format!(" (limit {})", bytes(l)))
         ));
+        for b in &self.memory.budgets {
+            line(format!("  budget     {}", budget_line(b)));
+        }
 
         line(String::new());
         let q = &self.queue;
@@ -78,12 +82,18 @@ impl StatusReport {
         } else {
             format!("limit {}", thousands(q.max_pending as u64))
         };
+        // Servers that run tasks as they are claimed have no slots.
+        let slots = if q.slots_total == 0 {
+            String::new()
+        } else {
+            format!(
+                "; {} of {} slots busy, {} waiting",
+                q.slots_busy, q.slots_total, q.slots_waiting
+            )
+        };
         line(format!(
-            "queue      {} items in flight ({limit}); {} of {} slots busy, {} waiting",
+            "queue      {} items in flight ({limit}){slots}",
             thousands(q.items_in_flight as u64),
-            q.slots_busy,
-            q.slots_total,
-            q.slots_waiting
         ));
         if let Some(l) = &self.load {
             let degraded = if l.degraded.is_empty() {
@@ -135,6 +145,9 @@ impl StatusReport {
             };
             line(format!("blocklist  {} — {copy}{stored}{failures}", b.list));
         }
+        for p in &self.disabled_plans {
+            line(format!("plan       {} — disabled: {}", p.name, p.reason));
+        }
         if let Some(rates) = rates {
             let total: f64 = rates.values().sum();
             line(format!("throughput {} images/s", rate(total)));
@@ -142,6 +155,7 @@ impl StatusReport {
 
         line(String::new());
         line(format!("models ({})", self.models.len()));
+        let devices = self.models.iter().any(|m| m.device.is_some());
         let rows: Vec<Vec<String>> = self
             .models
             .iter()
@@ -160,12 +174,17 @@ impl StatusReport {
                 let mut row = vec![
                     m.label.clone(),
                     m.architecture.clone(),
-                    m.repo.clone(),
+                    m.path.clone().unwrap_or_else(|| m.repo.clone()),
                     state,
+                ];
+                if devices {
+                    row.push(m.device.clone().unwrap_or_else(|| "-".into()));
+                }
+                row.extend([
                     m.input_size.map_or("-".into(), |s| format!("{s}px")),
                     format!("{}/{}", m.queued_jobs, m.batch),
                     thousands(m.classified),
-                ];
+                ]);
                 if let Some(rates) = rates {
                     row.push(
                         rates
@@ -179,9 +198,11 @@ impl StatusReport {
                 row
             })
             .collect();
-        let mut header = vec![
-            "LABEL", "ARCH", "REPO", "STATE", "INPUT", "QUEUE/BATCH", "CLASSIFIED",
-        ];
+        let mut header = vec!["LABEL", "ARCH", "SOURCE", "STATE"];
+        if devices {
+            header.push("DEVICE");
+        }
+        header.extend(["INPUT", "QUEUE/BATCH", "CLASSIFIED"]);
         if rates.is_some() {
             header.push("RATE");
         }
@@ -207,6 +228,33 @@ impl StatusReport {
             line(fmt_row(row.iter().map(String::as_str).collect()));
         }
         out
+    }
+}
+
+/// `unified 1.5 GiB of 32.0 GiB; metal 1.0 GiB of 21.3 GiB — general, ocr`.
+pub(super) fn budget_line(budget: &Budget) -> String {
+    let mut out = format!(
+        "{} {}",
+        budget.name,
+        used_of(budget.footprint_bytes, budget.limit_bytes)
+    );
+    if budget.metal_bytes.is_some() || budget.metal_limit_bytes.is_some() {
+        out.push_str("; metal ");
+        out.push_str(&used_of(budget.metal_bytes, budget.metal_limit_bytes));
+    }
+    if !budget.models.is_empty() {
+        out.push_str(" — ");
+        out.push_str(&budget.models.join(", "));
+    }
+    out
+}
+
+/// `1.5 GiB of 32.0 GiB`, with `unknown` for what can't be read.
+fn used_of(used: Option<u64>, limit: Option<u64>) -> String {
+    let used = used.map_or("unknown".into(), bytes);
+    match limit {
+        Some(limit) => format!("{used} of {}", bytes(limit)),
+        None => format!("{used} (limit unknown)"),
     }
 }
 

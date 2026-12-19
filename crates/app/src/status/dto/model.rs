@@ -5,9 +5,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Model {
     pub label: String,
+    /// Empty for a `path` model.
     pub repo: String,
+    /// A `path` model's folder, as configured.
+    #[serde(default)]
+    pub path: Option<String>,
     pub architecture: String,
     pub enabled: bool,
+    /// The device the model's worker opened; `None` without a worker, and
+    /// from older servers.
+    #[serde(default)]
+    pub device: Option<String>,
     pub loaded: bool,
     pub keep_in_memory: bool,
     pub batch: usize,
@@ -24,8 +32,10 @@ impl From<ModelStatus> for Model {
         Self {
             label: status.label,
             repo: status.repo,
+            path: status.path,
             architecture: status.architecture,
             enabled: status.enabled,
+            device: status.device.map(|d| d.to_string()),
             loaded: status.loaded,
             keep_in_memory: status.keep_in_memory,
             batch: status.batch,

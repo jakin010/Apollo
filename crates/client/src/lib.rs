@@ -2,12 +2,13 @@
 //!
 //! Two halves, matching the services the apollo server calls and serves:
 //!
-//! * [`Client`] — call the `Inference` service: [`Client::classify`],
-//!   [`Client::classify_stream`], [`Client::get_task`], [`Client::watch_task`],
-//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`],
-//!   [`Client::list_models`];
-//!   and, as a subject in the server's `[auth].blocklist_subjects`, the
-//!   `Blocklist` service: [`Client::create_blocklist`],
+//! * [`Client`] — call the `Tasks` service: [`Client::classify`],
+//!   [`Client::classify_stream`], [`Client::classify_stream_bytes`],
+//!   [`Client::get_task`], [`Client::get_task_view`], [`Client::watch_task`],
+//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`];
+//!   the `Catalog` service: [`Client::catalog`];
+//!   and, as a subject in the `blocklist` scope of the server's
+//!   `[auth.scopes]`, the `Blocklist` service: [`Client::create_blocklist`],
 //!   [`Client::add_blocked_hashes`], [`Client::remove_blocked_hashes`],
 //!   [`Client::remove_blocked_reference`], [`Client::add_task_hashes`],
 //!   [`Client::list_blocked_hashes`], [`Client::blocklist_version`],
@@ -43,7 +44,7 @@
 //!     .await?;
 //! if task.state() == TaskState::Completed {
 //!     for result in &task.results {
-//!         println!("{}: {:?}", result.model, result.output);
+//!         println!("{}: {:?} fired on {:?}", result.step, result.value, result.triggered);
 //!     }
 //! }
 //! # Ok(()) }
@@ -81,19 +82,17 @@ pub use ext::ClassifyRequestExt;
 pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_with_shutdown};
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
-/// The `ModelResult.output` oneof (`Classification`, `Scan`, `Text`).
-pub use apollo_proto::legacy::model_result::Output;
-pub use apollo_proto::legacy::{
-    ClassifyRequest, Label, ListModelsResponse, ListTasksRequest, ListTasksResponse, Media,
-    ModelInfo, ModelOutputKind, ModelResult, ModelState, PipelineInfo, PipelineStepInfo, Progress,
-    ResultView, StopIf, Task, Trigger,
-};
 pub use apollo_proto::{
-    Ack, BlockedHash, BlocklistInfo, Classification, Error, ErrorType, ListHashesRequest,
-    ListHashesResponse, ListMatch, ListVersions, MediaKind, PerceptualHash, Prediction, Sample,
-    Scan, Segment, TaskEvent, TaskEventType, TaskState, TextOutput, TimedText, Timestamp,
-    WriteHashesResponse,
+    Ack, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CatalogModel, CatalogReply,
+    Classification, ClassifyRequest, Error, ErrorType, Label, ListHashesRequest,
+    ListHashesResponse, ListMatch, ListTasksReply, ListTasksRequest, ListVersions, MediaKind,
+    ModelList, PerceptualHash, Prediction, Progress, RunProfile, Sample, Scan, Segment, Source,
+    StepResult, StepState, Task, TaskEvent, TaskEventType, TaskKind, TaskState, TaskView,
+    TextOutput, TimedText, Timestamp, Unit, Value, WatchEvent, WriteHashesResponse,
 };
+// The oneofs of the wire messages: a request's `Plan`, a source's `Content`,
+// a unit's `Kind`, a value's `Output`, a watch event's `Event`.
+pub use apollo_proto::{classify_request, source, unit, value, watch_event};
 
 /// The webhook signing scheme (header names, parsing them, the secret that signs
 /// and verifies), for verifying

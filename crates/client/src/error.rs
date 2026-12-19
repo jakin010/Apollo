@@ -9,4 +9,6 @@ pub enum ClientError {
     Auth(String),
     #[error("invalid client configuration: {0}")]
     Config(String),
+    #[error("`expected_size` is {expected} bytes, but the data is {actual} bytes")]
+    ExpectedSize { expected: u64, actual: u64 },
 }

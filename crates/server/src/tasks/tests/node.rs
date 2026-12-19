@@ -182,6 +182,11 @@ impl Node {
         panic!("the run of task {id} never reached the model's load");
     }
 
+    /// The number of uploads staged in the node's upload folder.
+    pub(super) fn uploads(&self) -> usize {
+        std::fs::read_dir(self.engine.upload_dir()).map_or(0, Iterator::count)
+    }
+
     /// Lets the held loads go on: a run waiting there goes on (and ends
     /// cancelled when it was cancelled meanwhile).
     pub(super) fn release(&self) {

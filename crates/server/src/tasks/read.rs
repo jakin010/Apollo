@@ -13,24 +13,15 @@ use apollo_proto::{WatchEvent, watch_event};
 use super::TasksService;
 use crate::auth::Caller;
 use crate::convert::{self, View, progress_to_proto, task_to_proto};
-use crate::ext::EngineErrorExt;
+use crate::ext::{EngineErrorExt, EngineExt};
 
 impl TasksService {
-    /// Task `id` in `view`, if `caller` may see it (anyone with
-    /// authentication disabled). A task that exists but belongs to someone
-    /// else is `NOT_FOUND`, as a missing one.
+    /// Task `id` in `view`, if `caller` may see it, as
+    /// [`EngineExt::visible`] says.
     pub(super) async fn visible(
         &self, id: &str, caller: Option<&Caller>, view: View,
     ) -> Result<TaskRead, Status> {
-        match self
-            .engine
-            .get(id, view.into())
-            .await
-            .map_err(EngineError::into_status)?
-        {
-            Some(read) if caller.is_none_or(|c| c.may_access_task(&read.task)) => Ok(read),
-            _ => Err(Status::not_found(format!("task `{id}` not found"))),
-        }
+        self.engine.visible(id, caller, view.into()).await
     }
 
     /// The events of a watch of task `id`, which the caller may see: a

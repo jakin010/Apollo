@@ -1,6 +1,7 @@
 //! The PDQ blocklists in the server's database, which its `pdq` models
 //! with `hash_source = "database"` match against. Only subjects in the
-//! server's `[auth].blocklist_subjects` may call these, reads included.
+//! `blocklist` scope of the server's `[auth.scopes]` may call these, reads
+//! included.
 
 use apollo_proto::{
     AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CreateListRequest,

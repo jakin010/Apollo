@@ -4,15 +4,16 @@ use tonic::Request;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use apollo_proto::blocklist_client::BlocklistClient;
-use apollo_proto::legacy::inference_client::InferenceClient;
+use apollo_proto::catalog_client::CatalogClient;
+use apollo_proto::tasks_client::TasksClient;
 
 use super::auth::Auth;
 use super::client_builder::ClientBuilder;
 use crate::error::ClientError;
 use crate::ext::EndpointExt;
 
-/// A connection to an apollo server: its `Inference` service, and its
-/// `Blocklist` service for the subjects allowed to use it.
+/// A connection to an apollo server: its `Tasks` and `Catalog` services, and
+/// its `Blocklist` service for the subjects in the server's `blocklist` scope.
 ///
 /// Cheap to clone (clones share one HTTP/2 channel) and safe to share across
 /// tasks — the call methods take `&self`. Use [`Client::builder`] for full
@@ -20,7 +21,8 @@ use crate::ext::EndpointExt;
 /// unauthenticated case.
 #[derive(Clone)]
 pub struct Client {
-    pub(super) inner: InferenceClient<Channel>,
+    pub(super) tasks: TasksClient<Channel>,
+    pub(super) catalog: CatalogClient<Channel>,
     pub(super) blocklist: BlocklistClient<Channel>,
     auth: Option<Arc<Auth>>,
 }
@@ -53,10 +55,11 @@ impl Client {
         Self::on(channel, None)
     }
 
-    /// A client on `channel` for both services, authenticating with `auth`.
+    /// A client on `channel` for every service, authenticating with `auth`.
     pub(super) fn on(channel: Channel, auth: Option<Arc<Auth>>) -> Self {
         Self {
-            inner: InferenceClient::new(channel.clone()),
+            tasks: TasksClient::new(channel.clone()),
+            catalog: CatalogClient::new(channel.clone()),
             blocklist: BlocklistClient::new(channel),
             auth,
         }

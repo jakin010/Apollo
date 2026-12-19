@@ -1,11 +1,12 @@
-//! PASETO v4 (public / asymmetric) authentication for the `Inference` and
-//! `Blocklist` services.
+//! PASETO v4 (public / asymmetric) authentication for the `Tasks`, `Catalog`
+//! and `Blocklist` services.
 //!
 //! Tokens are minted out-of-band by the `apollo token` CLI, which signs a set of
 //! claims with an Ed25519 **secret** key. The server holds only the matching
-//! **public** key and verifies the token on every `Inference` and `Blocklist`
-//! RPC via a tonic interceptor. Health and reflection are deliberately left
-//! unauthenticated so load balancers and tooling can probe them.
+//! **public** key and verifies the token on every `Tasks`, `Catalog` and
+//! `Blocklist` RPC via a tonic interceptor. Health and reflection are
+//! deliberately left unauthenticated so load balancers and tooling can probe
+//! them.
 //!
 //! Clients present the token in the `authorization` metadata, with or without a
 //! `Bearer ` prefix. A verified token must carry a subject (`sub`); the

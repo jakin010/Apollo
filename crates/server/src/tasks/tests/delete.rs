@@ -5,14 +5,15 @@ use std::collections::BTreeMap;
 
 use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{
-    CancelTaskRequest, DeleteTaskRequest, GetTaskRequest, ListTasksRequest, TaskState,
-    WatchTaskRequest, watch_event,
+    CancelTaskRequest, DeleteTaskRequest, GetTaskRequest, ListTasksRequest, ModelList, TaskState,
+    WatchTaskRequest, classify_stream_init, watch_event,
 };
 use futures::StreamExt;
 use tonic::{Code, Request};
 
 use super::node::{CONFIG, Database, MODEL};
-use crate::testing::{as_caller, classify_bytes, ppm};
+use crate::ext::RequestExt;
+use crate::testing::{as_caller, classify_bytes, ppm, tasks_stream_of};
 
 fn alice<T>(msg: T) -> Request<T> {
     as_caller(msg, Some("alice"), false)
@@ -103,14 +104,37 @@ async fn a_deleted_task_stays_as_a_tombstone_whose_request_id_is_refused() {
         assert!(list(Vec::new()).await.is_empty(), "{}", db.name);
         assert_eq!(list(vec![TaskState::Deleted as i32]).await, [tomb]);
 
-        // Its request id is refused, before any content is staged; another
-        // subject's same request id is a task of its own.
+        // Its request id is refused: the content is staged, then removed.
         let status = svc.classify(alice(request())).await.unwrap_err();
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
         assert_eq!(
             status.message(),
             format!("task `{id}` was deleted; use a new request_id")
         );
+        assert_eq!(node.uploads(), 0, "{}: an inline upload is left", db.name);
+
+        // So is a streamed task's, once deleted.
+        let stream = async || {
+            let chunks = tasks_stream_of(&ppm(), |init| {
+                init.request_id = "order-2".into();
+                init.plan = Some(classify_stream_init::Plan::Models(ModelList {
+                    names: vec![MODEL.into()],
+                }));
+            });
+            let req = alice(futures::stream::iter(chunks));
+            svc.classify_chunks(req.caller(), req.into_inner()).await
+        };
+        let streamed = stream().await.unwrap().id;
+        svc.delete(alice(delete(&streamed))).await.unwrap();
+        let status = stream().await.unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        assert_eq!(
+            status.message(),
+            format!("task `{streamed}` was deleted; use a new request_id")
+        );
+        assert_eq!(node.uploads(), 0, "{}: a streamed upload is left", db.name);
+
+        // Another subject's same request id is a task of its own.
         let bobs = svc.classify(bob(request())).await.unwrap().into_inner();
         assert_ne!(bobs.id, id, "{}", db.name);
         node.idle().await;

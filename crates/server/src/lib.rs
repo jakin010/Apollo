@@ -1,8 +1,5 @@
 //! `apollo-server` — the gRPC surface.
 //!
-//! - `inference` — the legacy `Inference` service (Classify, ClassifyStream,
-//!   GetTask, WatchTask, ListTasks, CancelTask, ListModels) on the legacy
-//!   [`apollo_engine::Engine`]; no longer served, kept until it is deleted.
 //! - `tasks` — the `Tasks` service (Classify, ClassifyStream, Get, Watch, List,
 //!   Cancel, Delete) on the new engine handle
 //!   ([`apollo_engine::lifecycle::Engine`]); its uploads are staged by the
@@ -32,16 +29,15 @@
 //!
 //! Model validation is intentionally *not* duplicated here: the engine's
 //! submit rejects unknown/disabled models and modality mismatches
-//! synchronously, and `ext` maps that error to gRPC `InvalidArgument`. Only the wire-level
-//! checks (a set `media` and `run`, metadata and `wait_seconds` limits) live in
-//! `convert`.
+//! synchronously, and `ext` maps that error to gRPC `InvalidArgument`. Only
+//! the wire-level checks (a set `source` and `plan`, metadata and
+//! `wait_seconds` limits) live in `convert`.
 
 mod auth;
 mod blocklist;
 mod catalog;
 mod convert;
 mod ext;
-mod inference;
 mod serve;
 mod tasks;
 #[cfg(test)]
@@ -53,7 +49,6 @@ pub use auth::{
 };
 pub use blocklist::{BlocklistService, blocklist_service};
 pub use catalog::{CatalogService, catalog_service};
-pub use inference::{InferenceService, inference_service};
 pub use serve::{
     Health, ServeError, TlsSettings, install_crypto_provider, serve, serve_on, serve_until_stopped,
     serve_with_shutdown,

@@ -559,8 +559,9 @@ async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
     }
     svc.create_list(writer(create("known"))).await.unwrap();
 
-    // Another's task, or none: missing, as GetTask says, whatever else
+    // Another's task, or none: missing, in GetTask's words, whatever else
     // the request asks.
+    let tasks = crate::tasks::TasksService::new(f.engine.clone());
     for req in [
         from_task("alices", 1, ""),
         from_task("nope", 1, ""),
@@ -570,9 +571,14 @@ async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
         },
         from_task("alices", 9, ""),
     ] {
+        let get = apollo_proto::GetTaskRequest {
+            task_id: req.task_id.clone(),
+            view: 0,
+        };
         let err = svc.add_task_hashes(writer(req)).await.unwrap_err();
         assert_eq!(err.code(), Code::NotFound, "{err:?}");
-        assert!(err.message().ends_with("not found"), "{err:?}");
+        let got = apollo_proto::tasks_server::Tasks::get(&tasks, writer(get)).await;
+        assert_eq!(err.message(), got.unwrap_err().message());
     }
     // Not finished, whatever else the request asks, or with no hashes.
     for category in [1, 9] {

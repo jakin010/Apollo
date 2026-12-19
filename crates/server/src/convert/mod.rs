@@ -3,11 +3,12 @@
 //! Both sides are foreign to this crate, so the orphan rule rules out `From`
 //! impls: conversions are free functions, except the constructors of this
 //! module's own types (`ClassifyRequest`, `ClassifyStreamInit`, `Source`,
-//! `View`, `ListRequest`, `TaskHashesWrite`, and the `Source` and `View` of
-//! `legacy`). Domain -> proto powers every task response and webhook
-//! delivery; proto -> domain turns a request into the parts of an engine
-//! [`Submission`](apollo_engine::Submission), or a `Blocklist` request into
-//! the entries it writes. Engine -> proto also answers `Catalog.Get`.
+//! `View`, `ListRequest`, `TaskHashesWrite`). Domain -> proto powers every
+//! task response and webhook delivery; proto -> domain turns a request into
+//! the parts of a
+//! [`ClassifySubmission`](apollo_engine::submit::ClassifySubmission), or a
+//! `Blocklist` request into the entries it writes. Engine -> proto also
+//! answers `Catalog.Get`.
 
 mod blocklist;
 mod catalog_model;
@@ -15,7 +16,6 @@ mod catalog_reply;
 mod classify_request;
 mod classify_stream_init;
 mod label;
-pub(crate) mod legacy;
 mod list_request;
 mod progress;
 mod run_profile;
@@ -35,9 +35,7 @@ pub(crate) use blocklist::{
     list_name, list_version_to_proto, lookup_hash, removal_reference, removals_from_proto,
 };
 pub(crate) use catalog_reply::catalog_reply_to_proto;
-pub(crate) use classify_request::{check_metadata, request_id, wait_seconds};
 pub(crate) use list_request::{ListRequest, page_token};
-pub(crate) use source::media_kind_from_proto;
 pub(crate) use task_hashes_write::TaskHashesWrite;
 pub(crate) use {
     classify_request::ClassifyRequest, classify_stream_init::ClassifyStreamInit,
@@ -49,8 +47,9 @@ pub(crate) use {
     expect(unused_imports, reason = "only the tests use them outside the module")
 )]
 pub(crate) use {
+    classify_request::{check_metadata, request_id, wait_seconds},
     run_profile::run_profile_from_proto,
-    source::{Source, expected_blake3, expected_size},
+    source::{Source, expected_blake3, expected_size, media_kind_from_proto},
     step_result::step_result_to_proto,
     unit::unit_to_proto,
 };

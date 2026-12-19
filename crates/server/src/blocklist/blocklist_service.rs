@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 use apollo_domain::PdqHex;
 use apollo_engine::EngineError;
 use apollo_engine::lifecycle::Engine;
+use apollo_engine::tasks::TaskView;
 use apollo_proto::blocklist_server::{Blocklist, BlocklistServer};
 use apollo_proto::{
     AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CreateListRequest,
@@ -115,8 +116,9 @@ impl Blocklist for BlocklistService {
         // read is missing. Its hashes come from its results.
         let task = self
             .engine
-            .visible_task(&write.task_id, caller.as_ref())
-            .await?;
+            .visible(&write.task_id, caller.as_ref(), TaskView::Default)
+            .await?
+            .task;
         let written = self
             .engine
             .blocklist_add_task(

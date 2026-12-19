@@ -5,13 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
-use apollo_domain::{Input, Item, Url};
 use apollo_engine::lifecycle::{Engine, Lifecycle};
 use apollo_engine::testing::HeldLoad;
-use apollo_proto::legacy::classify_chunk::Payload;
-use apollo_proto::legacy::{ClassifyChunk, ClassifyRequest, GetTaskRequest};
 use apollo_proto::tasks_client::TasksClient;
-use apollo_storage::Storage;
 use tokio::sync::oneshot;
 use tonic::Request;
 use tonic::transport::Channel;
@@ -20,57 +16,7 @@ use crate::auth::{AuthInterceptor, Caller, Scopes};
 use crate::serve::Health;
 use crate::serve::serve_on;
 
-/// The legacy engine, which only the `Inference` tests run.
-type LegacyEngine = apollo_engine::Engine;
-
-/// The legacy engine on a throwaway SQLite database, for the `Inference`
-/// tests.
-pub(crate) struct Fixture {
-    pub(crate) engine: LegacyEngine,
-    pub(crate) storage: Arc<dyn Storage>,
-    _dir: tempfile::TempDir,
-}
-
-pub(crate) async fn fixture() -> Fixture {
-    fixture_with("").await
-}
-
-/// A fixture whose config also has the TOML given (models are never loaded).
-pub(crate) async fn fixture_with(toml: &str) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config: Config = toml.parse::<Config>().unwrap();
-    config.validate().unwrap();
-    config.database = DatabaseConfig {
-        sqlite: Some(SqliteConfig {
-            path: dir.path().join("t.db").to_string_lossy().into_owned(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine =
-        apollo_engine::testing::offline_engine(Arc::new(config), storage.clone(), None).unwrap();
-    Fixture {
-        engine,
-        storage,
-        _dir: dir,
-    }
-}
-
 pub(crate) const NSFW: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n";
-
-pub(crate) fn stored_task(id: &str, owner: Option<&str>) -> apollo_domain::Task {
-    let input = Input::Image(Url {
-        main: "https://example.com/a.png".into(),
-        fallback: None,
-    });
-    apollo_domain::Task::new(
-        id,
-        vec![Item::new(input, vec!["m".into()], None)],
-        owner.map(str::to_string),
-    )
-}
 
 /// `msg` from `subject` (none with authentication disabled), an admin or
 /// holding no scope.
@@ -93,38 +39,6 @@ pub(crate) fn as_caller_with<T>(msg: T, subject: Option<&str>, scopes: Scopes) -
         });
     }
     req
-}
-
-pub(crate) fn classify_data(models: &[&str], request_id: &str) -> ClassifyRequest {
-    use apollo_proto::ModelList;
-    use apollo_proto::legacy::{Media, classify_request, media};
-    ClassifyRequest {
-        input: Some(classify_request::Input::Media(Media {
-            kind: apollo_proto::MediaKind::Image as i32,
-            source: Some(media::Source::Data(vec![1, 2, 3])),
-            fallback_url: String::new(),
-        })),
-        run: Some(classify_request::Run::Models(ModelList {
-            names: models.iter().map(ToString::to_string).collect(),
-        })),
-        request_id: request_id.into(),
-        ..Default::default()
-    }
-}
-
-pub(crate) fn uploads(engine: &LegacyEngine) -> usize {
-    std::fs::read_dir(engine.upload_dir()).map_or(0, Iterator::count)
-}
-
-/// Wait (5 s at most) until `engine` has `n` uploads staged.
-pub(crate) async fn staged(engine: &LegacyEngine, n: usize) {
-    for _ in 0..500 {
-        if uploads(engine) == n {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(uploads(engine), n, "staged uploads");
 }
 
 pub(crate) type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
@@ -158,70 +72,6 @@ pub(crate) async fn ends_within(served: Served, limit: Duration) {
         .expect("the server stops in time")
         .unwrap()
         .unwrap();
-}
-
-pub(crate) fn get_request(id: &str) -> GetTaskRequest {
-    GetTaskRequest {
-        task_id: id.into(),
-        view: 0,
-    }
-}
-
-/// Serve the `Inference` service of `engine` on a free local port,
-/// unauthenticated: a client for it, and the sender that stops it.
-pub(crate) async fn served(
-    engine: &LegacyEngine,
-) -> (
-    apollo_proto::legacy::inference_client::InferenceClient<Channel>,
-    oneshot::Sender<()>,
-) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let service = crate::inference_service(engine.clone(), AuthInterceptor::disabled());
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(service)
-            .serve_with_incoming_shutdown(
-                tonic::transport::server::TcpIncoming::from(listener),
-                async {
-                    let _ = stopped.await;
-                },
-            ),
-    );
-    let client =
-        apollo_proto::legacy::inference_client::InferenceClient::connect(format!("http://{addr}"))
-            .await
-            .unwrap();
-    (client, stop)
-}
-
-/// A `ClassifyStream` of `data` (in 3-byte frames) for `nsfw`, with the
-/// init `edit` makes.
-pub(crate) fn stream_of(
-    data: &[u8], edit: impl FnOnce(&mut apollo_proto::legacy::ClassifyStreamInit),
-) -> impl futures::Stream<Item = ClassifyChunk> + Send + 'static {
-    use apollo_proto::ModelList;
-    use apollo_proto::legacy::{ClassifyStreamInit, classify_stream_init};
-    let mut init = ClassifyStreamInit {
-        kind: apollo_proto::MediaKind::Image as i32,
-        run: Some(classify_stream_init::Run::Models(ModelList {
-            names: vec!["nsfw".into()],
-        })),
-        ..Default::default()
-    };
-    edit(&mut init);
-    let mut chunks = vec![ClassifyChunk {
-        payload: Some(Payload::Init(init)),
-    }];
-    chunks.extend(data.chunks(3).map(|c| ClassifyChunk {
-        payload: Some(Payload::Data(c.to_vec())),
-    }));
-    futures::stream::iter(chunks)
-}
-
-pub(crate) fn blake3_hex(data: &[u8]) -> String {
-    blake3::hash(data).to_hex().to_string()
 }
 
 /// A `ClassifyStream` for `nsfw` that sends a few bytes and then waits

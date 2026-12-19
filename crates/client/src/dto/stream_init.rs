@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
-use apollo_proto::legacy::classify_stream_init::Run;
-use apollo_proto::legacy::{ClassifyStreamInit, ResultView};
-use apollo_proto::{MediaKind, ModelList};
+use apollo_proto::classify_stream_init::Plan;
+use apollo_proto::{ClassifyStreamInit, MediaKind, ModelList, RunProfile};
 
 /// Opening parameters for a [`Client::classify_stream`] /
 /// [`Client::classify_stream_bytes`] call: what the bytes are, what to run on
@@ -11,8 +10,8 @@ use apollo_proto::{MediaKind, ModelList};
 /// ```
 /// # use apollo_client::{MediaKind, StreamInit};
 /// let init = StreamInit::models(MediaKind::Video, ["nsfw"]);
-/// let mut pipe = StreamInit::pipeline(MediaKind::Image, "moderation");
-/// pipe.wait_seconds = 30;
+/// let mut moderation = StreamInit::plan(MediaKind::Image, "moderation");
+/// moderation.wait_seconds = 30;
 /// ```
 ///
 /// [`Client::classify_stream`]: crate::Client::classify_stream
@@ -20,25 +19,27 @@ use apollo_proto::{MediaKind, ModelList};
 #[derive(Clone, Debug)]
 pub struct StreamInit {
     pub kind: MediaKind,
-    /// Models to run concurrently. Set this or `pipeline`.
+    /// Models that run together as one stage. Set this or `plan`.
     pub models: Vec<String>,
-    /// A named pipeline to run instead of `models`, which are then ignored.
-    pub pipeline: Option<String>,
+    /// A configured plan to run instead of `models`, which are then ignored.
+    pub plan: Option<String>,
+    /// `Calibration` needs the `calibrator` scope of the server's
+    /// `[auth.scopes]`.
+    pub profile: RunProfile,
     /// Echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
     /// Idempotency key: resubmitting with it returns the existing task. A
-    /// repeat whose task was deleted is refused (`FAILED_PRECONDITION`) until
-    /// retention removes the tombstone.
+    /// repeat with other content, or whose task was deleted, is refused
+    /// (`FAILED_PRECONDITION`).
     pub request_id: Option<String>,
     /// Wait up to this many seconds (at most 300) for the task to finish.
     pub wait_seconds: u32,
-    pub view: ResultView,
-    /// BLAKE3 of the content (64 hex digits): the server refuses an upload
-    /// that hashes differently, and a repeat of `request_id` whose task holds
-    /// other content. [`Client::classify_stream_bytes`] fills it in.
+    /// BLAKE3 of the content: the server refuses an upload that hashes
+    /// differently, and a repeat of `request_id` whose task holds other
+    /// content. [`Client::classify_stream_bytes`] fills it in.
     ///
     /// [`Client::classify_stream_bytes`]: crate::Client::classify_stream_bytes
-    pub expected_blake3: Option<String>,
+    pub expected_blake3: Option<[u8; 32]>,
     /// Size of the content in bytes: the server refuses an upload of another
     /// size, and one over its upload cap before any of it is sent.
     /// [`Client::classify_stream_bytes`] fills it in.
@@ -53,46 +54,52 @@ impl StreamInit {
         Self {
             kind,
             models: models.into_iter().map(Into::into).collect(),
-            pipeline: None,
+            plan: None,
+            profile: RunProfile::Normal,
             metadata: BTreeMap::new(),
             request_id: None,
             wait_seconds: 0,
-            view: ResultView::Summary,
             expected_blake3: None,
             expected_size: None,
+        }
+    }
+
+    /// Run the configured plan `plan` on streamed content of `kind`.
+    pub fn plan(kind: MediaKind, plan: impl Into<String>) -> Self {
+        Self {
+            plan: Some(plan.into()),
+            ..Self::models(kind, Vec::<String>::new())
         }
     }
 
     /// Expect exactly `data`: set [`expected_blake3`](Self::expected_blake3)
     /// and [`expected_size`](Self::expected_size) from it.
     pub fn expect_content(&mut self, data: &[u8]) {
-        self.expected_blake3 = Some(blake3::hash(data).to_hex().to_string());
-        self.expected_size = Some(data.len() as u64);
+        self.expect_blake3(*blake3::hash(data).as_bytes(), data.len() as u64);
     }
 
-    /// Run the named pipeline on streamed content of `kind`.
-    pub fn pipeline(kind: MediaKind, pipeline: impl Into<String>) -> Self {
-        Self {
-            pipeline: Some(pipeline.into()),
-            ..Self::models(kind, Vec::<String>::new())
-        }
+    /// Expect content with this BLAKE3 and size, hashed beforehand (say,
+    /// while writing the file that is streamed).
+    pub fn expect_blake3(&mut self, blake3: [u8; 32], size: u64) {
+        self.expected_blake3 = Some(blake3);
+        self.expected_size = Some(size);
     }
 }
 
 impl From<StreamInit> for ClassifyStreamInit {
     fn from(init: StreamInit) -> Self {
-        let run = match init.pipeline {
-            Some(p) => Run::Pipeline(p),
-            None => Run::Models(ModelList { names: init.models }),
+        let plan = match init.plan {
+            Some(name) => Plan::PlanName(name),
+            None => Plan::Models(ModelList { names: init.models }),
         };
         Self {
+            plan: Some(plan),
             kind: init.kind as i32,
-            run: Some(run),
-            metadata: init.metadata,
+            profile: init.profile as i32,
             request_id: init.request_id.unwrap_or_default(),
             wait_seconds: init.wait_seconds,
-            view: init.view as i32,
-            expected_blake3: init.expected_blake3.unwrap_or_default(),
+            metadata: init.metadata,
+            expected_blake3: init.expected_blake3.map(Vec::from).unwrap_or_default(),
             expected_size: init.expected_size.unwrap_or_default(),
         }
     }
@@ -103,18 +110,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stream_init_carries_the_expected_content() {
-        let mut init = StreamInit::models(MediaKind::Image, ["nsfw"]);
-        let unchecked = ClassifyStreamInit::from(init.clone());
-        assert_eq!(unchecked.expected_blake3, "");
-        assert_eq!(unchecked.expected_size, 0);
+    fn stream_init_without_expectations_leaves_them_unchecked() {
+        let proto = ClassifyStreamInit::from(StreamInit::models(MediaKind::Image, ["nsfw"]));
+        assert!(proto.expected_blake3.is_empty());
+        assert_eq!(proto.expected_size, 0);
+        assert_eq!(
+            proto.plan,
+            Some(Plan::Models(ModelList {
+                names: vec!["nsfw".into()]
+            }))
+        );
+        assert_eq!(proto.profile(), RunProfile::Normal);
+    }
 
+    #[test]
+    fn stream_init_carries_the_raw_blake3_and_size_of_the_expected_content() {
+        let mut init = StreamInit::models(MediaKind::Image, ["nsfw"]);
         init.expect_content(b"hello");
         let proto = ClassifyStreamInit::from(init);
+        assert_eq!(proto.expected_blake3.len(), 32);
         assert_eq!(
-            proto.expected_blake3,
+            blake3::Hash::from_slice(&proto.expected_blake3)
+                .unwrap()
+                .to_hex()
+                .as_str(),
             "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
         );
         assert_eq!(proto.expected_size, 5);
+    }
+
+    #[test]
+    fn stream_init_names_a_plan_and_carries_the_optional_fields() {
+        let mut init = StreamInit::plan(MediaKind::Video, "moderation");
+        init.models = vec!["ignored".into()];
+        init.profile = RunProfile::Calibration;
+        init.request_id = Some("r".into());
+        init.wait_seconds = 30;
+        init.metadata.insert("ref".into(), "42".into());
+        let proto = ClassifyStreamInit::from(init);
+        assert_eq!(proto.plan, Some(Plan::PlanName("moderation".into())));
+        assert_eq!(proto.kind(), MediaKind::Video);
+        assert_eq!(proto.profile(), RunProfile::Calibration);
+        assert_eq!(proto.request_id, "r");
+        assert_eq!(proto.wait_seconds, 30);
+        assert_eq!(proto.metadata.get("ref").map(String::as_str), Some("42"));
     }
 }

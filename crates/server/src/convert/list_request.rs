@@ -18,7 +18,6 @@ pub(crate) struct ListRequest {
 }
 
 impl ListRequest {
-    /// The request's fields, shared by the legacy and the new message.
     pub(crate) fn new(
         states: &[i32], created_after: Option<i64>, created_before: Option<i64>, page_size: u32,
         page_token: &str,
