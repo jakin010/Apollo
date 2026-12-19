@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use apollo_config::AuthConfig;
 use apollo_domain::Revocation;
-use apollo_storage::{SharedKey, Storage};
+use apollo_storage::SharedKey;
+use apollo_storage::store::{AuthStore, Storage};
 use pasetors::claims::Claims;
 
 use super::{DbRevocations, KeyChoice, Keypair, LocalKey, RevocationFile, SecretKey};
@@ -197,7 +198,7 @@ fn accepts(auth: &mut apollo_server::AuthInterceptor, token: &str) -> bool {
 /// apply each other's revocations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instances_sharing_a_database_accept_the_same_tokens() {
-    let Some(scratch) = apollo_storage::testing::SurrealScratch::create().await else {
+    let Some(scratch) = apollo_storage::testing::store::SurrealScratch::create().await else {
         return;
     };
     let config = scratch.config();
@@ -210,7 +211,7 @@ async fn instances_sharing_a_database_accept_the_same_tokens() {
         keys.0.load_or_create().unwrap();
         keys.1.load_or_create().unwrap();
         let connect = || async {
-            let store = apollo_storage::SurrealStorage::connect(&config)
+            let store = apollo_storage::backends::SurrealStorage::connect(&config)
                 .await
                 .unwrap();
             Arc::new(store) as Arc<dyn Storage>

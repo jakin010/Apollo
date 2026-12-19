@@ -7,6 +7,7 @@ use super::WebhookSink;
 use super::dto::TaskEvent;
 use crate::dto::EventKind;
 use crate::metrics::Metrics;
+use crate::tasks::ResultReader;
 use crate::watch::progress_watch::ProgressWatch;
 
 /// Pushes one task's PROGRESS events to the sink as its [`ProgressWatch`]
@@ -63,11 +64,13 @@ impl ProgressPush {
         }
     }
 
-    /// Sends the task as it is stored now as a PROGRESS event, unless it has
-    /// finished meanwhile (its FINISHED event follows from the outbox).
+    /// Sends the task as it is stored now, as `Tasks.Get` returns it in the
+    /// DEFAULT view, as a PROGRESS event, unless it has finished meanwhile
+    /// (its FINISHED event follows from the outbox).
     async fn push(&self) {
         let task_id = self.task_id.as_str();
-        let task = match self.store.get_task(task_id).await {
+        let store = self.store.as_ref();
+        let mut task = match store.get_task(task_id).await {
             Ok(Some(task)) if !task.state.is_terminal() => task,
             Ok(_) => return,
             Err(e) => {
@@ -75,6 +78,10 @@ impl ProgressPush {
                 return;
             }
         };
+        if let Err(e) = ResultReader::new(store).fill(&mut task).await {
+            tracing::warn!(task = %task_id, error = %e, "webhook: could not read the task's results");
+            return;
+        }
         let event = TaskEvent {
             kind: EventKind::Progress,
             task,

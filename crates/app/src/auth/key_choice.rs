@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
 use apollo_config::AuthConfig;
-use apollo_storage::Storage;
+use apollo_storage::store::Storage;
 
 use super::{LocalKey, PublicKey};
 use crate::ext::SharedKeyExt;

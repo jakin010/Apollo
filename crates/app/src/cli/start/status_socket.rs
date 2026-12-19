@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 use anyhow::{Context, anyhow};
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
 
 use super::Reloader;
 #[cfg(unix)]

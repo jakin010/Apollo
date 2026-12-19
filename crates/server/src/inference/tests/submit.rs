@@ -1,4 +1,3 @@
-use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,13 +7,10 @@ use apollo_engine::{Run, Submission};
 use apollo_proto::legacy::Task;
 use apollo_proto::legacy::classify_chunk::Payload;
 use apollo_proto::legacy::inference_server::Inference;
-use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
-use crate::auth::AuthInterceptor;
 use crate::ext::{OVERLOADED_HEADER, StatusExt};
 use crate::inference::inference_service::InferenceService;
-use crate::serve::serve_with_shutdown;
 use crate::testing::{
     NSFW, as_caller, blake3_hex, classify_data, fixture, fixture_with, served, stored_task,
     stream_of, uploads,
@@ -81,32 +77,7 @@ async fn an_overloaded_instance_refuses_inline_content_before_staging_it() {
 #[tokio::test]
 async fn refusals_tell_a_proxy_whether_another_instance_may_take_them() {
     let f = fixture_with(OVER_MEMORY).await;
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(serve_with_shutdown(
-        f.engine.clone(),
-        addr,
-        async {
-            let _ = stopped.await;
-        },
-        AuthInterceptor::disabled(),
-        None,
-    ));
-    let mut client = loop {
-        match apollo_proto::legacy::inference_client::InferenceClient::connect(format!(
-            "http://{addr}"
-        ))
-        .await
-        {
-            Ok(c) => break c,
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    };
+    let (mut client, stop) = served(&f.engine).await;
 
     // Overloaded: tagged with the reason, so it may go to another instance.
     let status = client
@@ -196,32 +167,7 @@ async fn size_limits_tell_clients_not_to_retry_anywhere() {
         "#,
     )
     .await;
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(serve_with_shutdown(
-        f.engine.clone(),
-        addr,
-        async {
-            let _ = stopped.await;
-        },
-        AuthInterceptor::disabled(),
-        None,
-    ));
-    let mut client = loop {
-        match apollo_proto::legacy::inference_client::InferenceClient::connect(format!(
-            "http://{addr}"
-        ))
-        .await
-        {
-            Ok(c) => break c,
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    };
+    let (mut client, stop) = served(&f.engine).await;
     let too_large = |status: Status| {
         assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
         assert_eq!(

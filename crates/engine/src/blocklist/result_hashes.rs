@@ -9,17 +9,17 @@ use crate::error::EngineError;
 /// Which of a finished task's PDQ hashes `Blocklist.AddTaskHashes` adds,
 /// read from the task's step results; the default selects all of them.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ResultHashes {
+pub struct ResultHashes {
     /// Only the hashes of this model's results (by model name); `None` for
     /// every result's.
-    pub(crate) model: Option<String>,
+    pub model: Option<String>,
     /// Only these of the selected hashes, in this order (either case, each
     /// once); empty for all of them.
-    pub(crate) hashes: Vec<String>,
+    pub hashes: Vec<String>,
     /// Only a video's frame hashes taken from `.0` to `.1` seconds into it
     /// (both included), leaving out an image's hash; `None` for no time
     /// filter.
-    pub(crate) between: Option<(f64, f64)>,
+    pub between: Option<(f64, f64)>,
 }
 
 impl ResultHashes {
@@ -37,7 +37,7 @@ impl ResultHashes {
     /// isn't among those selected by the model and time range;
     /// [`EngineError::Precondition`] when the results selected have no hashes,
     /// or none in the time range.
-    pub(crate) fn of(&self, task: &Task) -> Result<Vec<String>, EngineError> {
+    pub fn of(&self, task: &Task) -> Result<Vec<String>, EngineError> {
         let id = &task.id;
         let mut ran = false;
         // Each hash with whether it is a video frame's.

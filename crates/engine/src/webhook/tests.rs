@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_domain::TaskState;
-use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
-use apollo_storage::dto::{PendingEvent, TaskInput};
+use apollo_domain::slot::Unit;
+use apollo_domain::task::{Input, RunProfile, StepResult, StepState, Task, TaskKind};
+use apollo_storage::dto::{PendingEvent, TaskInput, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::{Delivery, Fence, Lease};
 use tokio::sync::broadcast;
@@ -16,6 +17,8 @@ use crate::dto::EventKind;
 use crate::lifecycle::Lifecycle;
 use crate::metrics::Metrics;
 use crate::scheduler::Contact;
+use crate::testing::config::ORDERED;
+use crate::testing::live::TinyLive;
 use crate::testing::recorder::{RECORDER_TARGET, Recorder};
 use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
@@ -484,6 +487,69 @@ async fn a_deleted_task_gets_no_finished_event() {
     .await;
 }
 
+/// A task `id` claimed as [`TOKEN`] under the plan `ordered` (`zeta`, then
+/// `alpha`), both of its steps done: stored in slot order, `alpha` first.
+async fn planted_with_results(store: &dyn Storage, id: &str) {
+    let tiny = TinyLive::new(ORDERED);
+    let plan = tiny.live.catalog.plan("ordered").unwrap().unwrap();
+    let compiled = serde_json::to_vec(&plan).unwrap();
+    let revision = blake3::hash(&compiled).to_hex().to_string();
+    store.put_revision(&revision, &compiled).await.unwrap();
+    let task = Task::new(id, TaskKind::Classify, &revision, RunProfile::Normal, None);
+    let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
+    let input = TaskInput::new(Input::Text("some text".into()));
+    store
+        .create_task(&task, &input, Some(&lease), None)
+        .await
+        .unwrap();
+    let updates: Vec<_> = plan
+        .steps()
+        .map(|step| {
+            let mut result = StepResult::queued(
+                Unit::Part(0),
+                step.name.clone(),
+                step.model.clone(),
+                step.from.clone(),
+            );
+            result.state = StepState::Done;
+            (result.slot(), Update::new(&result, None))
+        })
+        .collect();
+    let written = store
+        .write_batch(id, Fence::Claim(TOKEN), &updates)
+        .await
+        .unwrap();
+    assert!(written);
+}
+
+/// The steps of `task`'s results, in order.
+fn steps(task: &Task) -> Vec<&str> {
+    task.results.iter().map(|r| r.step.as_str()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_event_carries_the_stored_results_in_plan_order() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        planted_with_results(&*store, "t1").await;
+        finish(&*store, "t1", claimed_by("a", TTL)).await;
+        let sink = Arc::new(Recorder::default());
+        let a = delivery(&store, &sink, "a");
+
+        a.deliver(event("t1")).unwrap().await.unwrap();
+
+        let events = sink.events();
+        assert_eq!(events.len(), 1, "{}", scratch.name());
+        assert_eq!(
+            steps(&events[0].task),
+            ["zeta", "alpha"],
+            "{}",
+            scratch.name()
+        );
+    })
+    .await;
+}
+
 /// The push of `id`'s progress through `sink`, and the channel its bumps
 /// come on.
 fn pushing(
@@ -540,6 +606,33 @@ async fn progress_events_go_to_the_sink_and_never_to_the_outbox() {
             "the end goes out from the outbox, not as a push"
         );
         assert_eq!(pending(&*store).await, ["t1"], "only the finish's own row");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_progress_event_carries_the_stored_results_in_plan_order() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        planted_with_results(&*store, "t1").await;
+        let sink = Arc::new(Recorder::default());
+        let (bumps, push) = pushing(&store, &sink, "t1");
+        store
+            .set_task_state("t1", TaskState::Processing, Fence::Claim(TOKEN))
+            .await
+            .unwrap();
+
+        bumps.send(WatchBump::task("t1")).unwrap();
+        within("a progress event", || sink.attempts() == 1).await;
+
+        let events = sink.events();
+        assert_eq!(
+            steps(&events[0].task),
+            ["zeta", "alpha"],
+            "{}",
+            scratch.name()
+        );
+        push.abort();
     })
     .await;
 }

@@ -12,6 +12,8 @@
 //!   the upload staged here removed
 //! - `task_view`  — [`TaskView`]: how much of a task a read returns
 //! - `task_read`  — [`TaskRead`]: a task as a read returns it
+//! - `result_reader` — [`ResultReader`]: a task's results as the DEFAULT
+//!   view reads them
 //! - `stored_results` — a task's stored slots put in its plan's order
 //! - `current_thresholds` — results worked out again against the live
 //!   ThresholdSet
@@ -21,6 +23,7 @@ mod current_thresholds;
 mod delete;
 mod get;
 mod list;
+mod result_reader;
 mod stored_results;
 mod task_read;
 mod task_view;
@@ -29,6 +32,7 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use result_reader::ResultReader;
 pub use task_read::TaskRead;
 pub use task_view::TaskView;
 pub(crate) use tasks::Tasks;

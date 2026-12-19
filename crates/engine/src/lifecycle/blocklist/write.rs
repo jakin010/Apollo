@@ -106,14 +106,7 @@ impl Engine {
     /// selection [`ResultHashes::of`] refuses, and a selection of more than
     /// [`BLOCKLIST_WRITE_MAX`] hashes ([`EngineError::Invalid`]). Whether the
     /// caller may read `task` is for the caller to check.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Blocklist service's AddTaskHashes calls it once it runs on the handle"
-        )
-    )]
-    pub(crate) async fn blocklist_add_task(
+    pub async fn blocklist_add_task(
         &self, list: &str, task: &Task, pick: &ResultHashes, category: u32,
         reference: Option<String>, actor: &str,
     ) -> Result<ListVersion, EngineError> {

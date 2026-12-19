@@ -21,6 +21,26 @@ pub(crate) const CLASSIFY: &str = r#"
     steps = [{ model = "vit" }]
 "#;
 
+/// The tiny vits `zeta` and `alpha` in the plan `ordered`, `zeta` first:
+/// the plan's order is not its steps' names' order. `zeta` fires on both
+/// labels at any score.
+pub(crate) const ORDERED: &str = r#"
+    [models.zeta]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    trigger = { labels = [0, 1], threshold = 0.0 }
+    [models.alpha]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.ordered.stages]]
+    steps = [{ model = "zeta" }]
+    [[plans.ordered.stages]]
+    steps = [{ model = "alpha" }]
+"#;
+
 /// The plan `gated`: the tiny vit `first`, whose label 1 at 0.01 or more
 /// skips the second stage, the tiny vit `second`.
 pub(crate) const GATED: &str = r#"

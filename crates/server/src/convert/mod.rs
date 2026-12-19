@@ -22,6 +22,7 @@ mod run_profile;
 mod source;
 mod step_result;
 mod task;
+mod task_event;
 mod task_hashes_write;
 #[cfg(test)]
 mod tests;
@@ -40,7 +41,8 @@ pub(crate) use source::media_kind_from_proto;
 pub(crate) use task_hashes_write::TaskHashesWrite;
 pub(crate) use {
     classify_request::ClassifyRequest, classify_stream_init::ClassifyStreamInit,
-    progress::progress_to_proto, source::SourceContent, task::task_to_proto, view::View,
+    progress::progress_to_proto, source::SourceContent, task::task_to_proto,
+    task_event::task_event_to_proto, view::View,
 };
 #[cfg_attr(
     not(test),

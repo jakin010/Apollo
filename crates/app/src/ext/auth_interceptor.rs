@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow};
 use apollo_config::Config;
 use apollo_server::{AuthInterceptor, AuthSettings, RevocationSource, ScopeSubjects};
-use apollo_storage::Storage;
+use apollo_storage::store::Storage;
 
 use super::DatabaseConfigExt;
 use crate::auth::{DbRevocations, KeyChoice, LocalKey, RevocationFile};

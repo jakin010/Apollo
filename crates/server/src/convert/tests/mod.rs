@@ -10,6 +10,7 @@ mod run_profile;
 mod source;
 mod step_result;
 mod task;
+mod task_event;
 mod task_hashes_write;
 mod value;
 mod view;

@@ -3,17 +3,17 @@
 // 7 swaps the root exports.
 
 mod blocklist_status;
-pub(crate) mod budget_status;
+pub mod budget_status;
 mod catalog;
 pub mod catalog_entry;
 mod database;
-pub(crate) mod engine_status;
+pub mod engine_status;
 mod event_kind;
 mod gate;
 mod legacy;
 mod model_info;
 mod model_load;
-pub(crate) mod model_status;
+pub mod model_status;
 mod pipeline_info;
 mod pipeline_step_info;
 mod preload;

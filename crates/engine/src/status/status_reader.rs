@@ -115,6 +115,7 @@ impl<'a> StatusReader<'a> {
                 .map(|(name, reason)| (name, reason.to_string()))
                 .collect(),
             restart_required: live.restart_required.clone(),
+            stored: None,
         }
     }
 

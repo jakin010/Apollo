@@ -11,8 +11,8 @@ use apollo_proto::{
 use futures::StreamExt;
 use tonic::{Code, Request};
 
-use super::node::{CONFIG, Database, MODEL, ppm};
-use crate::testing::{as_caller, classify_bytes};
+use super::node::{CONFIG, Database, MODEL};
+use crate::testing::{as_caller, classify_bytes, ppm};
 
 fn alice<T>(msg: T) -> Request<T> {
     as_caller(msg, Some("alice"), false)

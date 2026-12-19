@@ -1,5 +1,5 @@
 use apollo_config::Config;
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
 use apollo_server::ScopeSubjects;
 use tokio::sync::watch;
 
@@ -39,10 +39,12 @@ impl Reloader {
             _ => Vec::new(),
         };
         let next_start = self.check_health_allow(&config);
-        let webhook = config.webhook_sink()?;
+        // `[webhook]` is restart-only: the running sink keeps delivering, and
+        // one the next start can't build is said now.
+        let next_webhook = self.check_webhook(&config);
         let level = config.app.log_level.clone();
         let scopes = config.auth.scopes.clone();
-        let report = self.engine.reload(config, webhook).await?;
+        let report = self.engine.reload(config).await?;
         // `[auth.scopes]` is reloadable, so the subjects read are the ones
         // applied, unless a newer reload applied its own already.
         if self.scopes.replace(
@@ -85,7 +87,21 @@ impl Reloader {
             }
             None => {}
         }
+        if let Some(e) = next_webhook {
+            let problem = format!("the next start will fail: {e:#}");
+            tracing::warn!("{problem}");
+            problems.push(problem);
+        }
         Ok(ReloadOutcome::new(report, problems))
+    }
+
+    /// Why the next start can't build the webhook sink of `config`, when its
+    /// `[webhook]` differs from the running one.
+    fn check_webhook(&self, config: &Config) -> Option<anyhow::Error> {
+        if config.webhook == self.engine.config().webhook {
+            return None;
+        }
+        config.webhook_sink().err()
     }
 
     /// A changed `[health].allow` in `config`, which applies at the next

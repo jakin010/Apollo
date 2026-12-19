@@ -139,6 +139,7 @@ mod engine_metrics {
             blocklists: Vec::new(),
             disabled_plans: BTreeMap::new(),
             restart_required: Vec::new(),
+            stored: None,
         }
     }
 

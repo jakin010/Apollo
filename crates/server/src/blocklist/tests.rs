@@ -10,7 +10,7 @@ use tonic::{Code, Request, Response, Status};
 use super::BlocklistService;
 use crate::auth::{AuthInterceptor, AuthSettings, ScopeSubjects, Scopes};
 use crate::testing::{
-    Fixture, as_caller_with, ends_within, fixture_with, serve_stoppable, serve_stoppable_with,
+    TasksFixture, as_caller_with, ends_within, serve_stoppable, serve_stoppable_with, tasks_fixture,
 };
 
 /// A `pdq` model matching against the list `known` in the database.
@@ -18,8 +18,8 @@ const CONFIG: &str = "[blocklist]\npoll_secs = 3600\n\
     [models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
     categories = { 1 = \"known\", 2 = \"other\" }\n";
 
-async fn service() -> (Fixture, BlocklistService) {
-    let f = fixture_with(CONFIG).await;
+async fn service() -> (TasksFixture, BlocklistService) {
+    let f = tasks_fixture(CONFIG).await;
     let svc = BlocklistService::new(f.engine.clone());
     (f, svc)
 }
@@ -426,23 +426,22 @@ fn from_task(task_id: &str, category: u32, reference: &str) -> AddTaskHashesRequ
 /// Store the task `id` of `owner`, in `state`, whose `hash` result
 /// returned `hashes` (as a `pdq` model with `emit_hashes` does).
 async fn plant_task(
-    f: &Fixture, id: &str, owner: Option<&str>, state: apollo_domain::TaskState, hashes: &[String],
+    f: &TasksFixture, id: &str, owner: Option<&str>, state: apollo_domain::task::TaskState,
+    hashes: &[String],
 ) {
-    use apollo_domain::{
-        Classification, Input, Item, ItemState, ModelOutput, ModelResult, PerceptualHash, Url,
-    };
-    let input = Input::Image(Url {
-        main: "https://example.com/a.png".into(),
-        fallback: None,
-    });
-    let mut task = apollo_domain::Task::new(
-        id,
-        vec![Item::new(input, vec!["hash".into()], None)],
-        owner.map(str::to_string),
+    use apollo_domain::PerceptualHash;
+    use apollo_domain::plan::ValueRef;
+    use apollo_domain::slot::Unit;
+    use apollo_domain::task::{StepResult, StepState};
+    use apollo_domain::value::{Classification, Value};
+    let mut result = StepResult::queued(
+        Unit::Part(0),
+        "hash".parse().unwrap(),
+        "hash".parse().unwrap(),
+        ValueRef::Input,
     );
-    task.state = state;
-    task.items[0].state = ItemState::Completed;
-    let output = Classification {
+    result.state = StepState::Done;
+    result.value = Some(Value::Classification(Classification {
         hashes: hashes
             .iter()
             .map(|h| PerceptualHash {
@@ -452,12 +451,8 @@ async fn plant_task(
             })
             .collect(),
         ..Classification::default()
-    };
-    task.items[0].results.insert(
-        "hash".into(),
-        ModelResult::done(ModelOutput::Classification(output)),
-    );
-    f.storage.create_task(&task, None, None).await.unwrap();
+    }));
+    f.plant(id, owner, state, &["hash"], vec![result]).await;
 }
 
 #[tokio::test]
@@ -536,7 +531,7 @@ async fn removal_by_reference_removes_every_hash_with_it() {
 
 #[tokio::test]
 async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
-    use apollo_domain::TaskState;
+    use apollo_domain::task::TaskState;
 
     let (f, svc) = service().await;
     let mine = [hash(1), hash(2)];
@@ -692,11 +687,12 @@ async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
         .unwrap()
         .into_inner();
     assert_eq!((removed.version, removed.changed), (4, 2));
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn an_add_past_max_entries_is_refused_for_good() {
-    let f = fixture_with(&CONFIG.replace("poll_secs = 3600", "poll_secs = 3600\nmax_entries = 1"))
+    let f = tasks_fixture(&CONFIG.replace("poll_secs = 3600", "poll_secs = 3600\nmax_entries = 1"))
         .await;
     let svc = BlocklistService::new(f.engine.clone());
     svc.create_list(writer(create("known"))).await.unwrap();
@@ -743,7 +739,7 @@ async fn with_auth_only_a_blocklist_scope_token_gets_in() {
         shared_revocations: None,
     })
     .unwrap();
-    let f = fixture_with(CONFIG).await;
+    let f = tasks_fixture(CONFIG).await;
     let (url, _addr, served) = serve_stoppable_with(&f.engine, Duration::from_secs(5), auth).await;
     let client = |subject: &str| {
         apollo_client::Client::builder(url.clone())
@@ -817,7 +813,7 @@ async fn the_server_serves_it_and_reflection_lists_it() {
     use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
     use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
 
-    let f = fixture_with(CONFIG).await;
+    let f = tasks_fixture(CONFIG).await;
     let (url, _addr, served) = serve_stoppable(&f.engine, Duration::from_secs(5)).await;
 
     let channel = tonic::transport::Channel::from_shared(url.clone())
@@ -841,12 +837,14 @@ async fn the_server_serves_it_and_reflection_lists_it() {
     };
     let mut names: Vec<String> = list.service.into_iter().map(|s| s.name).collect();
     names.sort();
-    assert!(
-        ["apollo.v1.Blocklist", "apollo.legacy.v1.Inference"]
-            .iter()
-            .all(|n| names.iter().any(|m| m == n)),
-        "{names:?}"
-    );
+    for name in [
+        "apollo.v1.Tasks",
+        "apollo.v1.Catalog",
+        "apollo.v1.Blocklist",
+    ] {
+        assert!(names.iter().any(|m| m == name), "{name}: {names:?}");
+    }
+    assert!(!names.iter().any(|m| m.contains("Inference")), "{names:?}");
     drop(answers);
 
     // Served, with the auth this server has: none, so it is refused.

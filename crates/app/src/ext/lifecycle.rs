@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use apollo_engine::{Engine, Lifecycle, Phase};
+use apollo_engine::lifecycle::{Engine, Lifecycle, Phase};
 use tokio::sync::mpsc;
 
 #[cfg(unix)]

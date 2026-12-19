@@ -1,9 +1,8 @@
 //! `apollo-server` — the gRPC surface.
 //!
-//! - `inference` — the `Inference` service (Classify, ClassifyStream, GetTask,
-//!   WatchTask, ListTasks, CancelTask, ListModels), backed by an
-//!   [`apollo_engine::Engine`]; its uploads wait as files for their task, removed
-//!   when no task takes them over.
+//! - `inference` — the legacy `Inference` service (Classify, ClassifyStream,
+//!   GetTask, WatchTask, ListTasks, CancelTask, ListModels) on the legacy
+//!   [`apollo_engine::Engine`]; no longer served, kept until it is deleted.
 //! - `tasks` — the `Tasks` service (Classify, ClassifyStream, Get, Watch, List,
 //!   Cancel, Delete) on the new engine handle
 //!   ([`apollo_engine::lifecycle::Engine`]); its uploads are staged by the
@@ -19,20 +18,21 @@
 //! - `ext` — engine errors and size limits as gRPC statuses, who calls, and
 //!   which tasks they may see.
 //! - `webhook` — [`GrpcWebhookSink`], the concrete outbound `TaskEvent` client
-//!   injected into the engine.
+//!   injected into the engine handle.
 //! - `auth` — PASETO v4 (asymmetric) token verification with per-token
-//!   revocation, applied to the `Inference` and `Blocklist` services as a tonic
-//!   interceptor (health/reflection stay open); identifies the [`Caller`] that
-//!   owns tasks or may use the `Blocklist` service.
-//! - `serve` — serving the services on a port, optionally over TLS; [`Health`],
-//!   the gRPC health names, following the engine's lifecycle; closing
-//!   the port as the lifecycle stops, with [`serve_until_stopped`] cutting what
-//!   is left at the drain deadline; and telling connections to reconnect at
+//!   revocation, applied to the `Tasks`, `Catalog` and `Blocklist` services as
+//!   a tonic interceptor (health/reflection stay open); identifies the
+//!   [`Caller`] that owns tasks or may use the `Blocklist` service.
+//! - `serve` — serving `Tasks`, `Catalog` and `Blocklist` on the engine
+//!   handle on a port, optionally over TLS; [`Health`], the gRPC health
+//!   names, following the engine's lifecycle; closing the port as the
+//!   lifecycle stops, with [`serve_until_stopped`] cutting what is left at
+//!   the drain deadline; and telling connections to reconnect at
 //!   `[app].max_connection_age_secs`.
 //!
-//! Model validation is intentionally *not* duplicated here: `Engine::submit`
-//! rejects unknown/disabled models and modality mismatches synchronously, and
-//! `ext` maps that error to gRPC `InvalidArgument`. Only the wire-level
+//! Model validation is intentionally *not* duplicated here: the engine's
+//! submit rejects unknown/disabled models and modality mismatches
+//! synchronously, and `ext` maps that error to gRPC `InvalidArgument`. Only the wire-level
 //! checks (a set `media` and `run`, metadata and `wait_seconds` limits) live in
 //! `convert`.
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow};
 use apollo_config::Config;
 use apollo_domain::IpAddrExt;
-use apollo_engine::WebhookSink;
+use apollo_engine::webhook::WebhookSink;
 
 pub(crate) trait ConfigExt: Sized {
     /// The config at `path`, or at the standard path if there is a file there;

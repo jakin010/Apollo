@@ -1,8 +1,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use apollo_engine::Engine;
-use apollo_proto::legacy::ClassifyRequest;
+use apollo_engine::lifecycle::Engine;
 use tokio::io::AsyncWriteExt;
 
 use crate::auth::AuthInterceptor;
@@ -10,8 +9,8 @@ use crate::serve::Health;
 use crate::serve::aging::Aging;
 use crate::serve::serve::serve_aging;
 use crate::testing::{
-    NSFW, Served, classify_data, ends_within, fixture, fixture_with, held_upload, serve_stoppable,
-    staged, stored_task,
+    HELD, NSFW, Served, classify_bytes, ends_within, get_task, held_fixture, held_upload, ppm,
+    serve_stoppable, tasks_client, tasks_fixture,
 };
 
 /// [`serve_stoppable`] with no drain timeout and connections aging as
@@ -139,7 +138,7 @@ fn goaway_code(frame: &Frame) -> u32 {
 
 #[tokio::test]
 async fn a_connection_older_than_the_age_gets_goaway() {
-    let f = fixture_with("[app]\nmax_connection_age_secs = 1\n").await;
+    let f = tasks_fixture(&format!("[app]\nmax_connection_age_secs = 1\n{NSFW}")).await;
     let (url, addr, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
     let opened = std::time::Instant::now();
     let mut h2 = H2::open(addr).await;
@@ -160,26 +159,21 @@ async fn a_connection_older_than_the_age_gets_goaway() {
     end.await.expect("closed after the GOAWAY");
 
     // A client reconnects by itself, and the server keeps serving.
-    f.storage
-        .create_task(&stored_task("t", None), None, None)
-        .await
-        .unwrap();
-    let client = apollo_client::Client::connect(url).await.unwrap();
-    assert_eq!(client.get_task("t").await.unwrap().id, "t");
+    let id = f.classify(&["nsfw"], &[1, 2, 3]).await.id;
+    let mut client = tasks_client(&url).await;
+    assert_eq!(get_task(&mut client, &id).await.unwrap().id, id);
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(client.get_task("t").await.unwrap().id, "t");
+    assert_eq!(get_task(&mut client, &id).await.unwrap().id, id);
     assert!(!served.is_finished());
     f.engine.lifecycle().drain();
     f.engine.lifecycle().stopping();
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn a_call_open_at_the_age_finishes_before_the_connection_closes() {
-    let f = fixture().await;
-    let mut earlier = stored_task("earlier", None);
-    earlier.request_id = Some("r".into());
-    f.storage.create_task(&earlier, None, None).await.unwrap();
+    let f = held_fixture("").await;
     let aging = Aging {
         age: Duration::from_millis(300),
         grace: Duration::from_secs(5),
@@ -187,13 +181,13 @@ async fn a_call_open_at_the_age_finishes_before_the_connection_closes() {
     let (_, addr, served) = serve_aged(&f.engine, aging).await;
     let mut h2 = H2::open(addr).await;
     let started = std::time::Instant::now();
-    // Waits 1 s for a task that doesn't finish, then returns it.
-    let request = ClassifyRequest {
+    // Its run waits at the load, so the call waits 1 s for a task that
+    // doesn't finish, then returns it.
+    let request = apollo_proto::ClassifyRequest {
         wait_seconds: 1,
-        ..classify_data(&["m"], "r")
+        ..classify_bytes(&[HELD], "r", &ppm())
     };
-    h2.call(1, "/apollo.legacy.v1.Inference/Classify", &request)
-        .await;
+    h2.call(1, "/apollo.v1.Tasks/Classify", &request).await;
 
     let mut frames = Vec::new();
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
@@ -213,9 +207,9 @@ async fn a_call_open_at_the_age_finishes_before_the_connection_closes() {
         .find(|(_, f)| f.kind == DATA && f.stream == 1)
         .expect("an answer");
     assert!(answer.0 >= Duration::from_secs(1), "{:?}", answer.0);
-    let task =
-        <apollo_proto::legacy::Task as prost::Message>::decode(&answer.1.payload[5..]).unwrap();
-    assert_eq!(task.id, "earlier");
+    let task = <apollo_proto::Task as prost::Message>::decode(&answer.1.payload[5..]).unwrap();
+    assert_eq!(task.request_id, "r");
+    assert_eq!(task.state(), apollo_proto::TaskState::Processing);
     let (_, last) = frames.iter().rfind(|(_, f)| f.stream == 1).unwrap();
     assert_eq!(
         (last.kind, last.flags & END_STREAM),
@@ -226,23 +220,21 @@ async fn a_call_open_at_the_age_finishes_before_the_connection_closes() {
     f.engine.lifecycle().drain();
     f.engine.lifecycle().stopping();
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn a_call_still_open_after_the_grace_is_cut() {
-    let f = fixture_with(NSFW).await;
-    f.storage
-        .create_task(&stored_task("t", None), None, None)
-        .await
-        .unwrap();
+    let f = tasks_fixture(NSFW).await;
+    let id = f.classify(&["nsfw"], &[1, 2, 3]).await.id;
     let aging = Aging {
         age: Duration::from_millis(300),
         grace: Duration::from_millis(500),
     };
     let (url, _, served) = serve_aged(&f.engine, aging).await;
     let started = std::time::Instant::now();
-    let upload = held_upload(apollo_client::Client::connect(url.clone()).await.unwrap());
-    staged(&f.engine, 1).await;
+    let upload = held_upload(tasks_client(&url).await);
+    f.staged(1).await;
 
     let cut = tokio::time::timeout(Duration::from_secs(2), upload)
         .await
@@ -256,28 +248,29 @@ async fn a_call_still_open_after_the_grace_is_cut() {
         started.elapsed()
     );
     // Its handler ended too, and removed what it staged.
-    staged(&f.engine, 0).await;
+    f.staged(0).await;
     // The server goes on serving.
     assert!(!served.is_finished());
-    let fresh = apollo_client::Client::connect(url).await.unwrap();
-    assert_eq!(fresh.get_task("t").await.unwrap().id, "t");
+    let mut fresh = tasks_client(&url).await;
+    assert_eq!(get_task(&mut fresh, &id).await.unwrap().id, id);
 
     f.engine.lifecycle().drain();
     f.engine.lifecycle().stopping();
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn with_connection_age_a_stop_still_closes_the_port_and_waits() {
-    let f = fixture_with(NSFW).await;
+    let f = tasks_fixture(NSFW).await;
     let aging = Aging {
         age: Duration::from_secs(60),
         grace: Duration::from_secs(300),
     };
     let (url, addr, served) = serve_aged(&f.engine, aging).await;
     let idle = H2::open(addr).await;
-    let upload = held_upload(apollo_client::Client::connect(url).await.unwrap());
-    staged(&f.engine, 1).await;
+    let upload = held_upload(tasks_client(&url).await);
+    f.staged(1).await;
 
     let lc = f.engine.lifecycle();
     lc.drain();
@@ -312,4 +305,5 @@ async fn with_connection_age_a_stop_still_closes_the_port_and_waits() {
         .expect("the upload is cut")
         .unwrap();
     assert!(cut.is_err(), "{cut:?}");
+    f.idle().await;
 }

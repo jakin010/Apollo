@@ -1,5 +1,5 @@
 use apollo_domain as dom;
-use apollo_engine::TaskHashes;
+use apollo_engine::blocklist::result_hashes::ResultHashes;
 use apollo_proto as pb;
 
 use super::blocklist::MAX_REFERENCE;
@@ -12,7 +12,7 @@ pub(crate) struct TaskHashesWrite {
     pub task_id: String,
     pub category: u32,
     pub reference: Option<String>,
-    pub pick: TaskHashes,
+    pub pick: ResultHashes,
 }
 
 impl TryFrom<pb::AddTaskHashesRequest> for TaskHashesWrite {
@@ -50,7 +50,7 @@ impl TryFrom<pb::AddTaskHashesRequest> for TaskHashesWrite {
             task_id: req.task_id,
             category: req.category,
             reference: (!req.reference.is_empty()).then_some(req.reference),
-            pick: TaskHashes {
+            pick: ResultHashes {
                 model: (!req.model.is_empty()).then_some(req.model),
                 hashes,
                 between,

@@ -15,7 +15,8 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status};
 
 use apollo_domain::PdqHex;
-use apollo_engine::{Engine, EngineError};
+use apollo_engine::EngineError;
+use apollo_engine::lifecycle::Engine;
 use apollo_proto::blocklist_server::{Blocklist, BlocklistServer};
 use apollo_proto::{
     AddHashesRequest, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CreateListRequest,
@@ -27,7 +28,7 @@ use crate::auth::AuthInterceptor;
 use crate::convert::{self, TaskHashesWrite};
 use crate::ext::{EngineErrorExt, EngineExt, RequestExt};
 
-/// The `Blocklist` service implementation, wrapping the engine.
+/// The `Blocklist` service, on the new engine handle.
 #[derive(Clone)]
 pub struct BlocklistService {
     engine: Engine,
@@ -111,7 +112,7 @@ impl Blocklist for BlocklistService {
         let write =
             TaskHashesWrite::try_from(request.into_inner()).map_err(Status::invalid_argument)?;
         // Before anything is said about the task: one the caller may not
-        // read is missing.
+        // read is missing. Its hashes come from its results.
         let task = self
             .engine
             .visible_task(&write.task_id, caller.as_ref())

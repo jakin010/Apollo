@@ -12,7 +12,8 @@
 //! - `workers`   — the new engine's per-model workers: each on its own
 //!   opened device, with cancellable jobs
 //! - `ext`       — methods on other crates' types: scan assembly, what fired
-//! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
+//! - `blocklist` — copies of the PDQ blocklists in the database, kept in step,
+//!   and which of a task's hashes `AddTaskHashes` adds (`result_hashes`)
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
 //! - `catalog`   — the models' catalog and the compiled plans, disabled by
 //!   a `stop_if` that the labels arriving later fail
@@ -56,7 +57,7 @@
 // The new submit admits through it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod admission;
-mod blocklist;
+pub mod blocklist;
 mod catalog;
 pub mod dto;
 mod engine;

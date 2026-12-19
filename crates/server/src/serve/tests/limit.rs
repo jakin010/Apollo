@@ -7,12 +7,13 @@ use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 
-use crate::testing::{Fixture, ends_within, fixture_with, serve_stoppable};
+use crate::testing::{TasksFixture, ends_within, serve_stoppable, tasks_fixture};
 
 const MIB: usize = 1 << 20;
 
 /// A request whose field 1 (`GetTaskRequest.task_id`,
-/// `GetHashRequest.list`, `HealthCheckRequest.service`) is short, padded
+/// `GetHashRequest.list`, `HealthCheckRequest.service`; `CatalogRequest`
+/// has none and skips it) is short, padded
 /// with an unknown field the server skips, so the size is any we like and
 /// no error repeats the padding.
 #[derive(Clone, PartialEq, Message)]
@@ -80,15 +81,18 @@ impl Decoder for Raw {
     }
 }
 
-/// The status code `path` answers a request of `size` encoded bytes with.
+/// The status code `path` answers a request of `size` encoded bytes with
+/// (`OK` for an answer).
 async fn code(channel: &Channel, path: &'static str, size: usize) -> Code {
     let mut grpc = tonic::client::Grpc::new(channel.clone());
     grpc.ready().await.unwrap();
     let request = tonic::Request::new(Padded::sized(size));
-    let status = grpc
+    let Err(status) = grpc
         .unary(request, PathAndQuery::from_static(path), Raw)
         .await
-        .unwrap_err();
+    else {
+        return Code::Ok;
+    };
     if status.code() == Code::OutOfRange {
         assert!(
             status.message().contains("message length too large"),
@@ -98,24 +102,28 @@ async fn code(channel: &Channel, path: &'static str, size: usize) -> Code {
     status.code()
 }
 
-/// Serve the real API for `f` and send `GetTask` and `GetHash` a request of
-/// `size` encoded bytes each; returns their status codes.
-async fn codes(f: &Fixture, size: usize) -> (Code, Code) {
+/// Serve the real API for `f` and send `Tasks.Get`, `Catalog.Get` and
+/// `Blocklist.GetHash` a request of `size` encoded bytes each; returns their
+/// status codes. Ends `f`.
+async fn codes(f: TasksFixture, size: usize) -> (Code, Code, Code) {
     let (url, _addr, served) = serve_stoppable(&f.engine, Duration::from_secs(5)).await;
     let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
-    let task = code(&channel, "/apollo.legacy.v1.Inference/GetTask", size).await;
+    let task = code(&channel, "/apollo.v1.Tasks/Get", size).await;
+    let catalog = code(&channel, "/apollo.v1.Catalog/Get", size).await;
     let hash = code(&channel, "/apollo.v1.Blocklist/GetHash", size).await;
     drop(channel);
     f.engine.lifecycle().stopping();
     ends_within(served, Duration::from_secs(10)).await;
-    (task, hash)
+    f.idle().await;
+    (task, catalog, hash)
 }
 
-/// What each service answers a request it takes: the task is unknown, and
-/// the blocklist needs authentication, which these servers leave off.
-const SERVED: (Code, Code) = (Code::NotFound, Code::PermissionDenied);
+/// What each service answers a request it takes: the task is unknown, the
+/// catalog answers, and the blocklist needs authentication, which these
+/// servers leave off.
+const SERVED: (Code, Code, Code) = (Code::NotFound, Code::Ok, Code::PermissionDenied);
 /// tonic's refusal of a request larger than the limit.
-const REFUSED: (Code, Code) = (Code::OutOfRange, Code::OutOfRange);
+const REFUSED: (Code, Code, Code) = (Code::OutOfRange, Code::OutOfRange, Code::OutOfRange);
 
 #[test]
 fn a_padded_request_has_the_size_asked() {
@@ -126,50 +134,50 @@ fn a_padded_request_has_the_size_asked() {
 
 #[tokio::test]
 async fn a_request_at_the_limit_is_served() {
-    let f = fixture_with("[limits]\nmax_request_bytes = \"1kb\"\n").await;
-    assert_eq!(codes(&f, 1024).await, SERVED);
+    let f = tasks_fixture("[limits]\nmax_request_bytes = \"1kb\"\n").await;
+    assert_eq!(codes(f, 1024).await, SERVED);
 }
 
 #[tokio::test]
 async fn a_request_over_the_limit_is_refused() {
-    let f = fixture_with("[limits]\nmax_request_bytes = \"1kb\"\n").await;
-    assert_eq!(codes(&f, 1025).await, REFUSED);
+    let f = tasks_fixture("[limits]\nmax_request_bytes = \"1kb\"\n").await;
+    assert_eq!(codes(f, 1025).await, REFUSED);
 }
 
 #[tokio::test]
 async fn without_the_key_a_request_of_4_mib_is_served() {
-    let f = fixture_with("").await;
-    assert_eq!(codes(&f, 4 * MIB).await, SERVED);
+    let f = tasks_fixture("").await;
+    assert_eq!(codes(f, 4 * MIB).await, SERVED);
 }
 
 #[tokio::test]
 async fn without_the_key_a_request_over_4_mib_is_refused() {
-    let f = fixture_with("").await;
-    assert_eq!(codes(&f, 4 * MIB + 1).await, REFUSED);
+    let f = tasks_fixture("").await;
+    assert_eq!(codes(f, 4 * MIB + 1).await, REFUSED);
 }
 
 #[tokio::test]
 async fn a_limit_of_zero_serves_a_request_over_4_mib() {
-    let f = fixture_with("[limits]\nmax_request_bytes = \"0\"\n").await;
-    assert_eq!(codes(&f, 4 * MIB + 1).await, SERVED);
+    let f = tasks_fixture("[limits]\nmax_request_bytes = \"0\"\n").await;
+    assert_eq!(codes(f, 4 * MIB + 1).await, SERVED);
 }
 
 #[tokio::test]
 async fn a_limit_above_4_mib_serves_a_request_over_4_mib() {
     let config = "[limits]\nmax_request_bytes = \"5mb\"\n";
     assert_eq!(
-        codes(&fixture_with(config).await, 4 * MIB + 1).await,
+        codes(tasks_fixture(config).await, 4 * MIB + 1).await,
         SERVED
     );
     assert_eq!(
-        codes(&fixture_with(config).await, 5 * MIB + 1).await,
+        codes(tasks_fixture(config).await, 5 * MIB + 1).await,
         REFUSED
     );
 }
 
 #[tokio::test]
 async fn the_health_service_refuses_a_request_over_the_limit_too() {
-    let f = fixture_with("[limits]\nmax_request_bytes = \"1kb\"\n").await;
+    let f = tasks_fixture("[limits]\nmax_request_bytes = \"1kb\"\n").await;
     let (url, _addr, served) = serve_stoppable(&f.engine, Duration::from_secs(5)).await;
     let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
     let check = "/grpc.health.v1.Health/Check";
@@ -179,4 +187,26 @@ async fn the_health_service_refuses_a_request_over_the_limit_too() {
     drop(channel);
     f.engine.lifecycle().stopping();
     ends_within(served, Duration::from_secs(10)).await;
+    f.idle().await;
+}
+
+#[tokio::test]
+async fn the_inference_service_is_not_served() {
+    let f = tasks_fixture("").await;
+    let (url, _addr, served) = serve_stoppable(&f.engine, Duration::from_secs(5)).await;
+    let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
+    for path in [
+        "/apollo.legacy.v1.Inference/GetTask",
+        "/apollo.legacy.v1.Inference/ListModels",
+    ] {
+        assert_eq!(
+            code(&channel, path, 64).await,
+            Code::Unimplemented,
+            "{path}"
+        );
+    }
+    drop(channel);
+    f.engine.lifecycle().stopping();
+    ends_within(served, Duration::from_secs(10)).await;
+    f.idle().await;
 }

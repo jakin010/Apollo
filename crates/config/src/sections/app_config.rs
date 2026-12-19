@@ -62,8 +62,10 @@ pub struct AppConfig {
     /// see the instance unready and stop sending it work (at most 3600).
     #[serde(default)]
     pub drain_delay_secs: u32,
-    /// Seconds a stop then waits for the calls still open before it cuts
-    /// them (at most 3600; `0` = no limit).
+    /// Seconds a stop then waits for the calls still open and the tasks
+    /// running here before it cuts the calls and hands the tasks back (at
+    /// most 3600; `0` = no limit: a stop waits as long as the calls and the
+    /// tasks take, unless a second signal forces it).
     #[serde(default = "crate::config::defaults::drain_timeout_secs")]
     pub drain_timeout_secs: u32,
     /// Seconds a gRPC connection stays open before it is told to finish

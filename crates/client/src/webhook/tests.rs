@@ -25,7 +25,7 @@ impl WebhookHandler for Recorder {
 
 fn task(id: &str) -> TaskEvent {
     TaskEvent {
-        task: Some(apollo_proto::legacy::Task {
+        task: Some(apollo_proto::Task {
             id: id.into(),
             ..Default::default()
         }),
@@ -119,6 +119,58 @@ async fn without_a_secret_everything_is_accepted() {
     let (mut client, mut seen, stop) = start(None).await;
     client.notify(task("plain")).await.unwrap();
     assert_eq!(seen.recv().await.unwrap(), "plain");
+    let _ = stop.send(());
+}
+
+/// Records every event it accepts, whole.
+struct Events(mpsc::UnboundedSender<TaskEvent>);
+
+#[tonic::async_trait]
+impl WebhookHandler for Events {
+    async fn on_event(&self, event: TaskEvent) -> Result<Response<Ack>, Status> {
+        let _ = self.0.send(event);
+        Ok(Response::new(Ack {}))
+    }
+}
+
+#[tokio::test]
+async fn a_signed_event_reaches_the_handler_with_the_task_its_metadata_and_results() {
+    use apollo_proto::{StepResult, StepState, TaskEventType, TaskState};
+    let listener = TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let receiver = WebhookReceiver::new(Events(tx)).secret(WebhookSecret::new(SECRET).unwrap());
+    tokio::spawn(receiver.serve_on(listener, async {
+        let _ = stopped.await;
+    }));
+    let mut client = WebhookClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    let event = TaskEvent {
+        r#type: TaskEventType::Finished as i32,
+        task: Some(apollo_proto::Task {
+            id: "t".into(),
+            state: TaskState::Completed as i32,
+            revision: "r1".into(),
+            metadata: [("ref".to_string(), "42".to_string())].into(),
+            results: vec![StepResult {
+                step: "nsfw".into(),
+                model: "nsfw".into(),
+                state: StepState::Done as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        attempt: 2,
+        sent_at: None,
+    };
+    client
+        .notify(request(&event, &event, unix_now()))
+        .await
+        .unwrap();
+    assert_eq!(seen.recv().await.unwrap(), event);
     let _ = stop.send(());
 }
 

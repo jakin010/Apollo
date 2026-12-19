@@ -1,4 +1,4 @@
-//! Serving the `Inference` and `Blocklist` services with gRPC server
+//! Serving the `Tasks`, `Catalog` and `Blocklist` services with gRPC server
 //! reflection and health, optionally over TLS.
 
 use std::future::Future;
@@ -8,20 +8,22 @@ use tokio::sync::{oneshot, watch};
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Server;
 
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
 use apollo_proto::blocklist_server::BlocklistServer;
-use apollo_proto::legacy::inference_server::InferenceServer;
+use apollo_proto::catalog_server::CatalogServer;
+use apollo_proto::tasks_server::TasksServer;
 
 use super::Health;
 use crate::auth::AuthInterceptor;
 use crate::blocklist::BlocklistService;
-use crate::inference::InferenceService;
+use crate::catalog::CatalogService;
+use crate::tasks::TasksService;
 
 use super::aging::Aging;
 use super::stop;
 use super::tls::{TlsSettings, install_crypto_provider};
 
-/// Build the gRPC reflection service advertising the `Inference` and
+/// Build the gRPC reflection service advertising the `Tasks`, `Catalog` and
 /// `Blocklist` services (and the shared messages) plus the standard health
 /// service, so tools like grpcurl can call them without local `.proto` files.
 /// Panics only if a compiled-in descriptor is malformed.
@@ -29,7 +31,8 @@ fn reflection_service() -> tonic_reflection::server::v1::ServerReflectionServer<
     impl tonic_reflection::server::v1::ServerReflection,
 > {
     tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(apollo_proto::INFERENCE_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(apollo_proto::TASKS_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(apollo_proto::CATALOG_DESCRIPTOR_SET)
         .register_encoded_file_descriptor_set(apollo_proto::BLOCKLIST_DESCRIPTOR_SET)
         .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
         .build_v1()
@@ -48,8 +51,9 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// Serve the `Inference` and `Blocklist` APIs (plus reflection and health) on
-/// `addr` until the engine's lifecycle stops, over TLS when `tls` is given.
+/// Serve the `Tasks`, `Catalog` and `Blocklist` APIs (plus reflection and
+/// health) on `addr` until the engine's lifecycle stops, over TLS when `tls`
+/// is given.
 pub async fn serve(
     engine: Engine, addr: SocketAddr, auth: AuthInterceptor, tls: Option<TlsSettings>,
 ) -> Result<(), ServeError> {
@@ -147,7 +151,7 @@ fn router(
         %addr,
         tls = tls.is_some(),
         mutual_tls = tls.is_some_and(|t| t.client_ca_pem.is_some()),
-        "serving Inference and Blocklist gRPC (reflection + health enabled)"
+        "serving Tasks, Catalog and Blocklist gRPC (reflection + health enabled)"
     );
     let max_request_bytes = engine
         .config()
@@ -156,13 +160,16 @@ fn router(
         .map_or(usize::MAX, |bytes| {
             usize::try_from(bytes).unwrap_or(usize::MAX)
         });
-    let blocklist = BlocklistServer::new(BlocklistService::new(engine.clone()))
+    let tasks = TasksServer::new(TasksService::new(engine.clone()))
         .max_decoding_message_size(max_request_bytes);
-    let inference = InferenceServer::new(InferenceService::new(engine))
+    let catalog = CatalogServer::new(CatalogService::new(engine.clone()))
+        .max_decoding_message_size(max_request_bytes);
+    let blocklist = BlocklistServer::new(BlocklistService::new(engine))
         .max_decoding_message_size(max_request_bytes);
     Ok(builder
-        .add_service(InterceptedService::new(blocklist, auth.clone()))
-        .add_service(InterceptedService::new(inference, auth))
+        .add_service(InterceptedService::new(tasks, auth.clone()))
+        .add_service(InterceptedService::new(catalog, auth.clone()))
+        .add_service(InterceptedService::new(blocklist, auth))
         .add_service(reflection_service().max_decoding_message_size(max_request_bytes))
         .add_service(
             health

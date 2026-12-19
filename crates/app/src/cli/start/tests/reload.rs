@@ -99,6 +99,50 @@ async fn a_reload_warns_of_a_health_allow_the_next_start_refuses() {
     assert_eq!(outcome.warnings, Vec::<String>::new());
 }
 
+#[tokio::test]
+async fn a_reload_keeps_the_running_webhook_and_warns_of_one_the_next_start_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("apollo.toml");
+    let model = model_in(&dir);
+    let toml = |url: &str| {
+        config_in(
+            &dir,
+            "port = 1\n",
+            &format!("[webhook]\nurl = \"{url}\"\n{model}"),
+        )
+    };
+    let reloader = reloader_in(&dir, &toml("http://127.0.0.1:1"), None).await;
+    let running = || {
+        reloader
+            .engine
+            .config()
+            .webhook
+            .as_ref()
+            .map(|webhook| webhook.url.clone())
+    };
+
+    // `[webhook]` waits for a restart; a URL the next start can't use is
+    // said now.
+    std::fs::write(&file, toml("not a url")).unwrap();
+    let outcome = reloader.reload().await.unwrap();
+    assert_eq!(outcome.restart_required, ["webhook"]);
+    assert!(
+        outcome.warnings.len() == 1
+            && outcome.warnings[0]
+                .starts_with("the next start will fail: configuring webhook client"),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(running().as_deref(), Some("http://127.0.0.1:1"));
+
+    // One it can use: nothing to say.
+    std::fs::write(&file, toml("http://127.0.0.1:2")).unwrap();
+    let outcome = reloader.reload().await.unwrap();
+    assert_eq!(outcome.restart_required, ["webhook"]);
+    assert_eq!(outcome.warnings, Vec::<String>::new());
+    assert_eq!(running().as_deref(), Some("http://127.0.0.1:1"));
+}
+
 /// `CreateList` of the list `known`, authorized by `token`.
 async fn create_list(
     client: &mut BlocklistClient<tonic::transport::Channel>, token: &str,

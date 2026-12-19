@@ -22,7 +22,7 @@ use apollo_storage::{Delivery, Fence, Lease};
 use tonic::{Request, Response, Status};
 
 use crate::tasks::TasksService;
-use crate::testing::{as_caller, classify_bytes, tasks_config};
+use crate::testing::{as_caller, classify_bytes, ppm, tasks_config};
 
 /// The model a Classify runs: it needs no weights, and its loads wait until
 /// [`Node::release`].
@@ -285,11 +285,4 @@ pub(super) fn done(value: apollo_domain::value::Value) -> StepResult {
     result.state = apollo_domain::task::StepState::Done;
     result.value = Some(value);
     result
-}
-
-/// A binary PPM image.
-pub(super) fn ppm() -> Vec<u8> {
-    let mut bytes = b"P6\n8 8\n255\n".to_vec();
-    bytes.extend((0..8 * 8 * 3).map(|i: u32| (i * 37 + 101) as u8));
-    bytes
 }

@@ -12,7 +12,7 @@ max_retries    = 3                              # times a failed item is retried
 device         = "auto"                         # auto (CUDA → Metal → CPU), or pin one: cpu / metal / cuda
 # node_id      = "apollo-1"                     # this instance's name when several share one database (default: kept in the state dir)
 drain_delay_secs   = 5                          # a stop keeps serving this long while load balancers see it unready (default 0)
-drain_timeout_secs = 15                         # then waits this long for open calls before cutting them (0 = no limit)
+drain_timeout_secs = 15                         # then waits this long for open calls and running tasks before cutting them (0 = no limit)
 # Several instances behind an L4 or DNS balancer: tell each gRPC connection to
 # reconnect after this long (give or take 10%), so new instances get a share.
 # max_connection_age_secs       = 300           # 0 = off (the default)

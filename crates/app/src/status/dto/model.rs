@@ -1,5 +1,5 @@
 use apollo_domain::SystemTimeExt;
-use apollo_engine::ModelStatus;
+use apollo_engine::dto::model_status::ModelStatus;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

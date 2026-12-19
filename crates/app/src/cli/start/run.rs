@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use apollo_config::{Config, TlsConfig};
-use apollo_engine::{Engine, Lifecycle, Step};
+use apollo_engine::lifecycle::{Engine, Lifecycle, Step};
 use apollo_server::{AuthInterceptor, ScopeSubjects};
 use tokio::sync::watch;
 
@@ -79,7 +79,7 @@ impl Run {
 
         // open() runs migrations internally.
         let Some(storage) = lc
-            .unless_stopped(apollo_storage::open(&config.database))
+            .unless_stopped(apollo_storage::store::open(&config.database))
             .await
         else {
             return lc.stopped_starting(None).await;
@@ -210,6 +210,7 @@ impl Run {
         let _status_socket = self.status_socket.start(&engine, &info, &reloader);
 
         engine.stop_after_drain_delay();
+        let runs = engine.drain_runs_at_stop();
         lc.starting(Step::LoadingModels);
         engine.ready_after_preloads();
         let health = apollo_server::Health::new(&lc).await;
@@ -228,6 +229,8 @@ impl Run {
         .await;
         // Also when serving failed: probes say so while the tasks go back.
         lc.stopping();
+        // The runs had the drain timeout to end, beside the open calls.
+        let _ = runs.await;
 
         // Hand unfinished tasks back, also when serving failed: a clean stop must
         // not count toward the poison-task cap for whatever was still in flight,

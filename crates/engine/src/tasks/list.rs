@@ -3,7 +3,7 @@ use futures::{StreamExt, TryStreamExt};
 use apollo_storage::dto::{TaskPage, TaskQuery};
 
 use super::Tasks;
-use super::get::Plans;
+use super::result_reader::{Plans, ResultReader};
 use super::stored_results::StoredResults;
 use crate::error::EngineError;
 use crate::live::Live;
@@ -33,10 +33,11 @@ impl Tasks {
             .buffered(RESULT_READS)
             .try_collect()
             .await?;
+        let reader = ResultReader::new(self.store.as_ref());
         let mut plans = Plans::new();
         let mut tasks = Vec::with_capacity(read.len());
         for (mut task, stored) in read {
-            self.place(&mut task, stored, &mut plans).await?;
+            reader.place(&mut task, stored, &mut plans).await?;
             tasks.push(task);
         }
         Ok(TaskPage { tasks, next })

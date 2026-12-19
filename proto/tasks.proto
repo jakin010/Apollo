@@ -64,12 +64,6 @@ enum RunProfile {
   RUN_PROFILE_CALIBRATION = 2;
 }
 
-enum TaskKind {
-  TASK_KIND_UNSPECIFIED = 0;
-  // One plan over one input.
-  TASK_KIND_CLASSIFY = 1;
-}
-
 // How much of a task Get and Watch return.
 enum TaskView {
   // Same as DEFAULT.
@@ -81,21 +75,6 @@ enum TaskView {
   // As DEFAULT, with `triggered` and `segments` worked out again against the
   // thresholds in force now instead of those the task finished under.
   TASK_VIEW_CURRENT_THRESHOLDS = 3;
-}
-
-enum StepState {
-  STEP_STATE_UNSPECIFIED = 0;
-  STEP_STATE_QUEUED = 1;
-  STEP_STATE_RUNNING = 2;
-  // Finished with a value.
-  STEP_STATE_DONE = 3;
-  // See `StepResult.error`.
-  STEP_STATE_FAILED = 4;
-  // Not run because an earlier step's `stop_if` gate fired; the gating step
-  // is `StepResult.gated_by`.
-  STEP_STATE_SKIPPED = 5;
-  // Not finished because the task was cancelled.
-  STEP_STATE_CANCELLED = 6;
 }
 
 // --------------------------------- requests ----------------------------------
@@ -228,129 +207,4 @@ message WatchEvent {
     // The finished task; the last message of the stream.
     Task task = 2;
   }
-}
-
-// ---------------------------------- tasks ------------------------------------
-
-// One submitted request and everything known about it.
-message Task {
-  // The `judgement` of a Judge task, which comes with subject judgement.
-  reserved 6;
-  reserved "judgement";
-
-  string id = 1;
-  TaskKind kind = 2;
-  TaskState state = 3;
-  // The revision of the plan the task runs: the hash of its compiled steps.
-  string revision = 4;
-  // One entry per step and unit, in plan order; values appear as steps
-  // finish.
-  repeated StepResult results = 5;
-  // The step whose `stop_if` gate fired, which made the later steps SKIPPED.
-  // Empty when no gate fired (or before one did).
-  string stopped_by = 7;
-  // The version of the thresholds `triggered` and `segments` were worked out
-  // with; 0 for the config's triggers.
-  uint64 threshold_version = 8;
-  // The client's metadata from the request, unchanged.
-  map<string, string> metadata = 9;
-  // The client's idempotency key from the request, if any.
-  string request_id = 10;
-  // Why the task failed, when `state` is FAILED (e.g. the input could not be
-  // fetched). A step's own failure is reported on its result instead.
-  Error error = 11;
-  // Times an instance took the task over after another lost its lease.
-  uint32 attempts = 12;
-  google.protobuf.Timestamp created_at = 13;
-  google.protobuf.Timestamp updated_at = 14;
-  // Unset until the task is COMPLETED, FAILED or CANCELLED (and once it is
-  // DELETED).
-  google.protobuf.Timestamp finished_at = 15;
-  Progress progress = 16;
-}
-
-// How far a task has come.
-message Progress {
-  TaskState state = 1;
-  // Steps finished: done, failed, skipped or cancelled.
-  uint32 steps_done = 2;
-  uint32 steps_total = 3;
-  // Tasks ahead of this one in the queue; 0 once it runs.
-  uint32 queue_position = 4;
-}
-
-// The part of a request a step ran over.
-message Unit {
-  // A named field of a Judge request, which comes with subject judgement.
-  reserved 2;
-  reserved "field";
-
-  oneof kind {
-    // The index of a media or text part; a Classify task has part 0.
-    uint32 part = 1;
-  }
-}
-
-// The outcome of one step on one unit.
-message StepResult {
-  Unit unit = 1;
-  // The step's name in the plan (for a list of models, the model's name).
-  string step = 2;
-  // The model the step ran, as configured.
-  string model = 3;
-  // The earlier step whose value the step classified (e.g. the text an OCR
-  // step read); empty when it classified the task's input.
-  string from = 4;
-  StepState state = 5;
-  // Set when `state` is DONE.
-  Value value = 6;
-  // The label ids the model fired on, sorted, each once:
-  // - a classification: the trigger labels scoring at or above the
-  //   threshold;
-  // - a scan (a video, or a video's text): the labels of its `segments`;
-  // - a `pdq` model: the categories it matched;
-  // - text a model read (OCR): none.
-  // Set only when `state` is DONE.
-  repeated uint32 triggered = 7;
-  // For a scan: the stretches where a trigger label reached its threshold
-  // on consecutive samples.
-  repeated Segment segments = 8;
-  // The model revision the value was made under: the hash of every setting
-  // that changes the model's scores, not the device it ran on. Set when
-  // `state` is DONE.
-  string mr1 = 9;
-  // Why the step failed, when `state` is FAILED.
-  Error error = 10;
-  // From a `pdq` model, when `state` is DONE: no usable hash could be made
-  // of the input (its quality was below the model's `min_quality`), so it
-  // matched nothing because it could not be checked, not because it is
-  // clean.
-  bool low_quality = 11;
-  // The step whose `stop_if` gate fired, when `state` is SKIPPED.
-  string gated_by = 12;
-}
-
-// What a step gave.
-message Value {
-  oneof output {
-    // An image (or other single input) classified once.
-    Classification classification = 1;
-    // An image classifier run over a video's sampled frames, or a text
-    // classifier over the parts of a video's text.
-    Scan scan = 2;
-    // The text a model read (OCR), from an image or a video's sampled
-    // frames.
-    TextOutput text = 3;
-  }
-  // From a `pdq` model with `emit_hashes`: an image's hash, or the distinct
-  // hashes of a video's sampled frames. In every view.
-  repeated PerceptualHash hashes = 4;
-  // From a `pdq` model with `hash_source = "database"`: the versions of its
-  // list the input was matched against. In every view.
-  ListVersions list_versions = 5;
-  // From a `pdq` model, for each category it matched: the list entry that
-  // matched best (the fewest bits from the input; of those, the lowest
-  // hash). A video has each list entry any sampled frame matched, once.
-  // Ordered by category, then distance. In every view.
-  repeated ListMatch matches = 6;
 }

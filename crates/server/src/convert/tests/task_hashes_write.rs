@@ -1,4 +1,4 @@
-use apollo_engine::TaskHashes;
+use apollo_engine::blocklist::result_hashes::ResultHashes;
 use apollo_proto as pb;
 
 use crate::convert::blocklist::{MAX_HASH_BATCH, MAX_REFERENCE};
@@ -36,7 +36,7 @@ fn blocklist_writes_by_reference_and_from_a_task_are_checked() {
             task_id: "t".into(),
             category: 2,
             reference: None,
-            pick: TaskHashes::default(),
+            pick: ResultHashes::default(),
         }
     );
     let full = req(&|r| {
@@ -50,7 +50,7 @@ fn blocklist_writes_by_reference_and_from_a_task_are_checked() {
     assert_eq!(full.reference.as_deref(), Some("case 7"));
     assert_eq!(
         full.pick,
-        TaskHashes {
+        ResultHashes {
             model: Some("hash".into()),
             hashes: vec![hash.clone()],
             between: Some((1.5, 1.5)),

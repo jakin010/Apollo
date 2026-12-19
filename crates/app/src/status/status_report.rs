@@ -3,7 +3,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use apollo_domain::SystemTimeExt;
 #[cfg(unix)]
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::{Engine, Phase};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -60,7 +60,7 @@ impl StatusReport {
     /// Combine the static server facts with the engine's live state.
     #[cfg(unix)]
     pub(crate) async fn from_engine(engine: &Engine, info: &ServerInfo) -> Self {
-        let s = engine.status().await;
+        let s = engine.status_with_stored().await;
         let config = engine.config();
         let (generation, loaded_at) = engine.config_generation();
         let lc = engine.lifecycle();
@@ -72,7 +72,7 @@ impl StatusReport {
             started_at: info.started_at.unix_secs() as u64,
             phase: Some(phase.name().to_string()),
             step: match phase {
-                apollo_engine::Phase::Starting(step) => Some(step.name().to_string()),
+                Phase::Starting(step) => Some(step.name().to_string()),
                 _ => None,
             },
             drained: Some(lc.drained()),
@@ -85,17 +85,18 @@ impl StatusReport {
             config_loaded_at: Some(loaded_at.unix_secs() as u64),
             database: info.database.clone(),
             log_file: info.log_file.clone(),
-            device: s.device,
+            device: s.device.to_string(),
             memory: Memory {
                 used_bytes: s.memory_bytes,
                 limit_bytes: s.max_memory_bytes,
             },
+            // The engine has no slots: tasks run as they are claimed.
             queue: Queue {
-                items_in_flight: s.items_in_flight,
+                items_in_flight: s.in_flight,
                 max_pending: s.max_pending,
-                slots_total: s.slots_total,
-                slots_busy: s.slots_busy,
-                slots_waiting: s.slots_waiting,
+                slots_total: 0,
+                slots_busy: 0,
+                slots_waiting: 0,
             },
             load: Some(Load {
                 utilization: load.utilization,

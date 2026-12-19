@@ -42,11 +42,7 @@
 
 mod blocklists;
 mod list_handle;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Step 7 switches AddTaskHashes to it")
-)]
-pub(crate) mod result_hashes;
+pub mod result_hashes;
 mod run_list;
 mod task_hashes;
 

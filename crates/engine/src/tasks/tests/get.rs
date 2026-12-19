@@ -11,29 +11,9 @@ use apollo_domain::value::Value;
 use super::fixture::{NODE, finished, idle, node, plant, plant_task, ppm};
 use crate::live::Live;
 use crate::tasks::{TaskRead, TaskView, Tasks};
-use crate::testing::config::GATED;
+use crate::testing::config::{GATED, ORDERED};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
-
-/// The tiny vits `zeta` and `alpha` in the plan `ordered`, `zeta` first:
-/// the plan's order is not its steps' names' order. `zeta` fires on both
-/// labels at any score.
-const ORDERED: &str = r#"
-    [models.zeta]
-    architecture = "vit"
-    path = "{models}/vit"
-    id2label = { 0 = "normal", 1 = "nsfw" }
-    trigger = { labels = [0, 1], threshold = 0.0 }
-    [models.alpha]
-    architecture = "vit"
-    path = "{models}/vit"
-    id2label = { 0 = "normal", 1 = "nsfw" }
-
-    [[plans.ordered.stages]]
-    steps = [{ model = "zeta" }]
-    [[plans.ordered.stages]]
-    steps = [{ model = "alpha" }]
-"#;
 
 /// The tiny vit `vit` scanning a video's six frames, all of them, firing on
 /// label 1 at `threshold`; the plan `scan` runs it.

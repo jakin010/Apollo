@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_engine::Lifecycle;
-use apollo_engine::testing::Stalled;
+use apollo_engine::testing::stalled::Stalled;
 
 use super::setup::{fetch, probe, spawn};
 use crate::monitoring::health::Limits;
@@ -15,7 +15,7 @@ async fn probes_answer_while_storage_is_stalled() {
     let lc = Lifecycle::new();
     let (engine, _gate) = engine_in(&dir, &lc, true).await;
     // The engine waits on the store...
-    let status = tokio::spawn(async move { engine.status().await });
+    let status = tokio::spawn(async move { engine.status_with_stored().await });
     lc.serving();
     let addr = spawn(&lc, Limits::default()).await;
     // ...and the probes don't.
@@ -41,6 +41,18 @@ async fn probes_never_touch_storage() {
     let lc = Lifecycle::new();
     let (engine, gate) = engine_in(&dir, &lc, false).await;
     lc.serving();
+    // Building the engine starts a maintenance pass, whose upload sweep
+    // reads the store: wait until it has called and its calls have stopped.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = 0;
+    let mut steady = 0;
+    while seen == 0 || steady < 2 {
+        assert!(Instant::now() < deadline, "the store calls never settled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let calls = gate.calls();
+        steady = if calls == seen { steady + 1 } else { 0 };
+        seen = calls;
+    }
     let addr = spawn(&lc, Limits::default()).await;
     let first = lc.load().sampled_at;
     let before = gate.calls();
@@ -63,7 +75,7 @@ async fn probes_never_touch_storage() {
     assert_ne!(lc.load().sampled_at, first);
     assert_eq!(gate.calls(), before);
     // The store does count calls.
-    engine.status().await;
+    engine.status_with_stored().await;
     assert!(gate.calls() > before);
 }
 
@@ -79,11 +91,11 @@ async fn a_database_out_for_every_instance_keeps_readyz_and_fails_strict_everywh
             dir.path().join("apollo.db").display()
         );
         let config = toml.parse::<Config>().unwrap();
-        let storage = apollo_storage::open(&config.database).await.unwrap();
+        let storage = apollo_storage::store::open(&config.database).await.unwrap();
         // As if shared: the engine keeps in touch, and reports it.
         let (stalled, gate) = Stalled::new_shared(storage);
         let lc = Lifecycle::new();
-        let engine = apollo_engine::testing::offline_engine_with_lifecycle(
+        let engine = apollo_engine::testing::offline_engine::offline_engine_with_lifecycle(
             Arc::new(config),
             Arc::new(stalled),
             None,

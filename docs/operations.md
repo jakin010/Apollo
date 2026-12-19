@@ -95,7 +95,7 @@ Turn on the health port in the config:
 ```toml
 [app]
 drain_delay_secs   = 5    # a stop keeps serving this long, unready (default 0)
-drain_timeout_secs = 15   # then waits this long for open calls (default; 0 = no limit)
+drain_timeout_secs = 15   # then waits this long for open calls and running tasks (default; 0 = no limit)
 
 [health]
 enabled = true
@@ -242,7 +242,7 @@ Only local tools get them. `?verbose` is honoured when the peer is exactly `127.
 The first `SIGTERM` or Ctrl-C (`apollo stop` sends `SIGTERM`) starts the stop:
 
 1. **Draining**, for `[app].drain_delay_secs`: `/readyz` answers 503 and gRPC readiness `NOT_SERVING`, so load balancers stop sending work here. Every call is still served, new ones included. The server takes no tasks or webhook deliveries over from other instances.
-2. **Stopping**, for at most `[app].drain_timeout_secs`: the gRPC port closes, so new connections are refused at once, and open connections are told to finish. An open `WatchTask` ends with `UNAVAILABLE`, and a `Classify` waiting in `wait_seconds` returns the task as it is. The stop waits for the calls still running (an upload, say) and cuts them when the timeout passes; `0` waits as long as they take.
+2. **Stopping**, for at most `[app].drain_timeout_secs`: the gRPC port closes, so new connections are refused at once, and open connections are told to finish. An open `WatchTask` ends with `UNAVAILABLE`, and a `Classify` waiting in `wait_seconds` returns the task as it is. The stop waits for the calls still running (an upload, say) and the tasks running on this instance, and when the timeout passes cuts the calls and hands the tasks still running back (step 3); `0` waits as long as they take, a long video's task included, until a second signal.
 3. **Handing back**, for at most 5 s: unfinished tasks are handed back, so another instance (or the next start) takes them at once, with no resume attempt counted. If the database doesn't answer in time, Apollo logs a warning and exits. Those claims then lapse after `[database].lease_secs`, and each counts a resume attempt.
 
 A second signal stops at once: it skips the rest of the drain delay and cuts the open calls, then hands the tasks back (up to 5 s). A signal before the gRPC port serves (while the database opens, auth is set up or tasks are recovered) ends the start instead: that step is dropped (recovery stops at its next step, once a claim already sent is answered), the tasks recovery took are handed back (up to 5 s), and the process exits with status 0. A second one then exits without handing them back. The health port answers all along, until the process exits.
@@ -252,7 +252,7 @@ A second signal stops at once: it skips the rest of the drain delay and cuts the
 Both drain settings apply on reload. The delay in force when the signal arrives counts, and the timeout in force when stopping begins. At startup Apollo logs the longest a stop can take:
 
 ```text
-a stop takes at most 25s (drain delay 5s + drain timeout 15s + 5s to hand tasks back): give it that long, e.g. terminationGracePeriodSeconds >= 25
+a stop takes at most 25s (drain delay 5s + drain timeout 15s for the open calls and running tasks + 5s to hand tasks back): give it that long, e.g. terminationGracePeriodSeconds >= 25
 ```
 
 **Choosing the values:**

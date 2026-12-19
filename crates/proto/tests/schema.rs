@@ -837,7 +837,7 @@ fn webhook_event() {
     let msgs = all_messages();
     let e = fields_by_name(&msgs["apollo.v1.TaskEvent"]);
     enumeration(&e["type"], 1, ".apollo.v1.TaskEventType", Optional);
-    message(&e["task"], 2, ".apollo.legacy.v1.Task", Optional);
+    message(&e["task"], 2, ".apollo.v1.Task", Optional);
     scalar(&e["attempt"], 3, Type::Uint32, Optional);
     message(&e["sent_at"], 4, ".google.protobuf.Timestamp", Optional);
     assert_eq!(e.len(), 4);
@@ -1432,7 +1432,7 @@ fn encoding_is_deterministic() {
     // bytes regardless of insertion order — webhook signatures rely on this.
     let event = |pairs: &[(&str, &str)]| TaskEvent {
         r#type: TaskEventType::Finished as i32,
-        task: Some(Task {
+        task: Some(v1::Task {
             id: "t".into(),
             metadata: pairs
                 .iter()

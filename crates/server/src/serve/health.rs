@@ -3,7 +3,7 @@
 //!
 //! | Name | Starting | Serving | Draining, or drained by hand | Stopping |
 //! |---|---|---|---|---|
-//! | `""`, `apollo.legacy.v1.Inference`, `readiness` | NOT_SERVING | SERVING | NOT_SERVING | cleared |
+//! | `""`, `apollo.v1.Tasks`, `readiness` | NOT_SERVING | SERVING | NOT_SERVING | cleared |
 //! | `readiness-strict` | NOT_SERVING | SERVING unless the database is stale | NOT_SERVING | cleared |
 //! | `liveness` | SERVING | SERVING | SERVING | cleared |
 //!
@@ -18,7 +18,7 @@ use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::{HealthReporter, HealthService};
 
 use apollo_engine::{Lifecycle, LoadSnapshot, Phase};
-use apollo_proto::legacy::inference_server::SERVICE_NAME as INFERENCE;
+use apollo_proto::tasks_server::SERVICE_NAME as TASKS;
 
 /// What a name's status follows.
 #[derive(Clone, Copy)]
@@ -34,7 +34,7 @@ enum Follows {
 /// Every name, and what it follows.
 const NAMES: [(&str, Follows); 5] = [
     ("", Follows::Readiness),
-    (INFERENCE, Follows::Readiness),
+    (TASKS, Follows::Readiness),
     ("readiness", Follows::Readiness),
     ("readiness-strict", Follows::StrictReadiness),
     ("liveness", Follows::Liveness),
@@ -135,7 +135,7 @@ mod tests {
 
     use super::*;
 
-    const READINESS: [&str; 4] = ["", INFERENCE, "readiness", "readiness-strict"];
+    const READINESS: [&str; 4] = ["", TASKS, "readiness", "readiness-strict"];
 
     fn request(name: &str) -> Request<HealthCheckRequest> {
         Request::new(HealthCheckRequest {
@@ -194,10 +194,10 @@ mod tests {
         assert_eq!(next(&mut live).await, Some(Wire::Serving));
         let mut ready = watch(&svc, "").await;
         assert_eq!(next(&mut ready).await, Some(Wire::NotServing));
-        assert_eq!(
-            check(&svc, "apollo.v1.Webhook").await,
-            Err(tonic::Code::NotFound)
-        );
+        // Names of services not served here are unknown.
+        for name in ["apollo.v1.Webhook", "apollo.legacy.v1.Inference"] {
+            assert_eq!(check(&svc, name).await, Err(tonic::Code::NotFound));
+        }
 
         for step in [
             Step::ConfiguringAuth,

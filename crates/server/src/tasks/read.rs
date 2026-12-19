@@ -6,7 +6,7 @@ use futures::Stream;
 use tonic::Status;
 
 use apollo_engine::tasks::TaskRead;
-use apollo_engine::{EngineError, TaskQuery};
+use apollo_engine::{EngineError, Phase, TaskQuery};
 use apollo_proto as pb;
 use apollo_proto::{WatchEvent, watch_event};
 
@@ -35,7 +35,9 @@ impl TasksService {
 
     /// The events of a watch of task `id`, which the caller may see: a
     /// `Progress` per change, then the finished task in `view`, read again
-    /// with its results. The stream ends there, or when the task is gone.
+    /// with its results. The stream ends there, when the task is gone, or
+    /// with `UNAVAILABLE` once the server stops (another instance can take
+    /// the watch up), so an open watch never holds a stop.
     pub(super) fn watch_events(
         &self, id: String, view: View,
     ) -> impl Stream<Item = Result<WatchEvent, Status>> + Send + 'static {
@@ -46,7 +48,12 @@ impl TasksService {
             let id = id.clone();
             async move {
                 let mut watch = watch?;
-                match watch.next().await {
+                let lifecycle = service.engine.lifecycle().clone();
+                let next = tokio::select! {
+                    next = watch.next() => next,
+                    () = lifecycle.reached(Phase::Stopping) => Err(EngineError::ShuttingDown),
+                };
+                match next {
                     Ok(Some(progress)) if progress.state.is_terminal() => {
                         let event = service
                             .visible(&id, None, view)

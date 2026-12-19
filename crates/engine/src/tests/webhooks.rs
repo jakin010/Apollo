@@ -18,7 +18,8 @@ use apollo_storage::{Delivery, Fence, Lease};
 use crate::dto::EventKind;
 use crate::lifecycle::Engine;
 use crate::submit::{ClassifySubmission, Content};
-use crate::testing::config::{CLASSIFY, config_in};
+use crate::tasks::TaskView;
+use crate::testing::config::{CLASSIFY, ORDERED, config_in};
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::ppm;
@@ -44,13 +45,18 @@ fn config(folders: &TinyFolders, scratch: &Scratch, toml: &str) -> Config {
 /// Classify of a tiny image under the plan `classify`, with `metadata`; the
 /// task once finished.
 async fn classified(engine: &Engine, metadata: &[(&str, &str)]) -> Task {
+    classified_under(engine, "classify", metadata).await
+}
+
+/// [`classified`] under the plan `plan`.
+async fn classified_under(engine: &Engine, plan: &str, metadata: &[(&str, &str)]) -> Task {
     let upload = engine
         .uploads()
         .stage(MediaKind::Image, ppm(8, 8, 1))
         .await
         .unwrap();
     let submission = ClassifySubmission {
-        plan: PlanChoice::Named("classify".into()),
+        plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
         request_id: None,
@@ -125,6 +131,34 @@ async fn a_task_gets_one_finished_event_from_the_outbox_carrying_its_metadata() 
         // Its row is delivered: no round sends it again.
         assert!(scratch.store().pending_events().await.unwrap().is_empty());
         assert_eq!(scratch.outbox_claim(&task.id).await.0, None, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_event_carries_the_results_in_plan_order_as_get_reads_them() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let sink = Arc::new(Recorder::default());
+        let toml = format!("{ORDERED}\n{WEBHOOK}");
+        let engine = Fixture::engine(config(&folders, scratch, &toml), Some(sink.clone()))
+            .await
+            .unwrap();
+        let task = classified_under(&engine, "ordered", &[]).await;
+
+        engine.inspect().idle().await;
+        let finished: Vec<_> = sink
+            .events()
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Finished)
+            .collect();
+        assert_eq!(finished.len(), 1, "{name}: {finished:?}");
+        let sent = &finished[0].task;
+        let steps: Vec<&str> = sent.results.iter().map(|r| r.step.as_str()).collect();
+        assert_eq!(steps, ["zeta", "alpha"], "{name}: the plan's order");
+        let read = engine.get(&task.id, TaskView::Default).await.unwrap();
+        assert_eq!(*sent, read.unwrap().task, "{name}");
     })
     .await;
 }

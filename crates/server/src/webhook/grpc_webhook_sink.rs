@@ -17,12 +17,13 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use apollo_domain::SystemTimeExt;
-use apollo_engine::{EventKind, TaskEvent, WebhookError, WebhookSink};
+use apollo_engine::webhook::dto::TaskEvent;
+use apollo_engine::webhook::{WebhookError, WebhookSink};
 use apollo_proto::WebhookSecret;
 use apollo_proto::webhook_client::WebhookClient;
 use apollo_proto::webhook_signature::{SIGNATURE_HEADER, TIMESTAMP_HEADER};
 
-use crate::convert::legacy::{View, task_to_proto};
+use crate::convert::task_event_to_proto;
 
 /// Deadline for establishing a connection to the receiver.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,25 +71,13 @@ impl GrpcWebhookSink {
         format!("{scheme}://{host}:{port}")
     }
 
-    /// Build the `TaskEvent` request (the task in its summary view), signed
+    /// Build the `TaskEvent` request (the task in its `DEFAULT` view), signed
     /// when a secret is set.
     fn build_request(
         &self, event: &TaskEvent,
     ) -> Result<tonic::Request<apollo_proto::TaskEvent>, WebhookError> {
         let timestamp = SystemTime::now().unix_secs();
-        let kind = match event.kind {
-            EventKind::Progress => apollo_proto::TaskEventType::Progress,
-            EventKind::Finished => apollo_proto::TaskEventType::Finished,
-        };
-        let mut request = tonic::Request::new(apollo_proto::TaskEvent {
-            r#type: kind as i32,
-            task: Some(task_to_proto(event.task.clone(), View::Summary)),
-            attempt: event.attempt,
-            sent_at: Some(apollo_proto::Timestamp {
-                seconds: timestamp,
-                nanos: 0,
-            }),
-        });
+        let mut request = tonic::Request::new(task_event_to_proto(event, timestamp));
         if let Some(secret) = &self.secret {
             // Sign the exact bytes tonic will send: encoding is deterministic
             // (map entries sorted by key), so encoding this message again on the
@@ -129,7 +118,8 @@ impl WebhookSink for GrpcWebhookSink {
 mod tests {
     use super::*;
     use apollo_client::{Ack, WebhookHandler, WebhookReceiver};
-    use apollo_domain::{Task, TaskState};
+    use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
+    use apollo_engine::EventKind;
     use apollo_proto::webhook_signature::{DEFAULT_TOLERANCE, SignedHeaders};
     use tokio::sync::{mpsc, oneshot};
     use tonic::transport::server::TcpIncoming;
@@ -160,7 +150,7 @@ mod tests {
     }
 
     fn task(id: &str) -> TaskEvent {
-        let mut task = Task::new(id, vec![], None);
+        let mut task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
         task.state = TaskState::Completed;
         task.metadata = [("ref".to_string(), "42".to_string())].into();
         TaskEvent {

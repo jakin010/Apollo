@@ -13,6 +13,7 @@ use super::OutboxDelivery;
 use super::delivering::Delivering;
 use super::dto::TaskEvent;
 use crate::dto::EventKind;
+use crate::tasks::ResultReader;
 
 /// What became of one attempt to send an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +110,12 @@ impl OutboxDelivery {
         tracing::warn!(task = %task_id, "webhook undelivered after retries; left pending for the next round");
     }
 
-    /// Sends the task as it is stored now as its FINISHED event. A deleted
-    /// task gets none: its data is gone, and the client asked for it to be.
+    /// Sends the task as it is stored now, as `Tasks.Get` returns it in the
+    /// DEFAULT view, as its FINISHED event. A deleted task gets none: its
+    /// data is gone, and the client asked for it to be.
     async fn attempt(&self, task_id: &str, attempt: u32) -> Sent {
-        let task = match self.inner.store.get_task(task_id).await {
+        let store = self.inner.store.as_ref();
+        let mut task = match store.get_task(task_id).await {
             Ok(Some(task)) if task.state != TaskState::Deleted => task,
             Ok(_) => return Sent::Done,
             Err(e) => {
@@ -120,6 +123,10 @@ impl OutboxDelivery {
                 return Sent::Failed;
             }
         };
+        if let Err(e) = ResultReader::new(store).fill(&mut task).await {
+            tracing::warn!(task = %task_id, error = %e, "webhook: could not read the task's results");
+            return Sent::Failed;
+        }
         let event = TaskEvent {
             kind: EventKind::Finished,
             task,
