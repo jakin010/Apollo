@@ -67,6 +67,11 @@ impl LoadKey {
             if let Some(hook) = &hook {
                 hook(&name);
             }
+            // A `path` model loads only the files its `sr1` and `mr1` were
+            // hashed from.
+            files
+                .check_unchanged(&name, &config)
+                .map_err(|e| e.to_string())?;
             LoadedModel::load(&config, &files, device, cache_dir.as_deref())
                 .map_err(|e| e.to_string())
         });

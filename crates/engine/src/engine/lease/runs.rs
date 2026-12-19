@@ -13,12 +13,9 @@ use crate::Engine;
 impl Engine {
     /// The lease for a claim with `token`.
     pub(crate) fn lease<'a>(&'a self, token: &'a str) -> Lease<'a> {
-        Lease {
-            token,
-            node: &self.inner.node,
-            process: &self.inner.process,
-            ttl: self.inner.lease_ttl,
-        }
+        Lease::new(
+            token, &self.inner.node, &self.inner.process, self.inner.lease_ttl,
+        )
     }
 
     /// This instance's node id.

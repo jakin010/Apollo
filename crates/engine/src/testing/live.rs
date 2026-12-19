@@ -11,6 +11,7 @@ use apollo_inference::testing::{
 use tempfile::TempDir;
 
 use super::config::config_in;
+use crate::LoadHook;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::live::{Live, WorkerEnv};
@@ -31,10 +32,16 @@ pub(crate) struct TinyLive {
 impl TinyLive {
     /// Panics when the engine refuses the config.
     pub(crate) fn new(toml: &str) -> Self {
-        Self::build(toml).unwrap_or_else(|e| panic!("building the snapshot: {e}"))
+        Self::build(toml, None).unwrap_or_else(|e| panic!("building the snapshot: {e}"))
     }
 
-    fn build(toml: &str) -> Result<Self, EngineError> {
+    /// [`TinyLive::new`], its workers calling `hook` with their label as
+    /// each load starts.
+    pub(crate) fn with_load_hook(toml: &str, hook: &LoadHook) -> Self {
+        Self::build(toml, Some(hook)).unwrap_or_else(|e| panic!("building the snapshot: {e}"))
+    }
+
+    fn build(toml: &str, load_hook: Option<&LoadHook>) -> Result<Self, EngineError> {
         let models = tempfile::tempdir().unwrap();
         write_models(models.path());
         let dir = tempfile::tempdir().unwrap();
@@ -48,7 +55,7 @@ impl TinyLive {
             idle_ms: &Arc::new(AtomicU64::new(config.idle_ms())),
             metrics: &Metrics::new(),
             preloaded: &Arc::default(),
-            load_hook: None,
+            load_hook,
         };
         let (live, _) = Live::build(Arc::clone(&config), &env, None, None, 1)?;
         Ok(Self {

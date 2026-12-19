@@ -1,0 +1,206 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::broadcast;
+
+use apollo_domain::TaskState;
+use apollo_domain::slot::Slot;
+use apollo_domain::task::{Progress, Task};
+use apollo_storage::dto::Update;
+use apollo_storage::store::Storage;
+
+use crate::error::EngineError;
+
+/// How long a watch waits for a bump before reading the task row again.
+const REREAD: Duration = Duration::from_secs(2);
+
+/// The same where no other instance shares the database: for a write that
+/// landed but reported an error, which nobody announced.
+const REREAD_ALONE: Duration = Duration::from_secs(5);
+
+/// Tasks ahead of a queued task.
+pub(crate) type QueuePosition = Arc<dyn Fn(&Task) -> u32 + Send + Sync>;
+
+/// A stored change to a task, announced to its watchers once per write: the
+/// slots one `write_batch` wrote, each with whether it has finished, or none
+/// for a change to the task row alone (a state move, a cancel, a finish).
+#[derive(Debug, Clone)]
+pub(crate) struct WatchBump {
+    pub(crate) task_id: Arc<str>,
+    pub(crate) slots: Arc<[(Slot, bool)]>,
+}
+
+impl WatchBump {
+    /// The bump of a `write_batch` of `updates` that wrote.
+    pub(crate) fn batch(task_id: &str, updates: &[(Slot, Update)]) -> Self {
+        Self {
+            task_id: Arc::from(task_id),
+            slots: updates
+                .iter()
+                .map(|(slot, update)| (slot.clone(), update.state.is_finished()))
+                .collect(),
+        }
+    }
+
+    /// The bump of a write to the task row alone.
+    pub(crate) fn task(task_id: &str) -> Self {
+        Self {
+            task_id: Arc::from(task_id),
+            slots: Arc::from([]),
+        }
+    }
+}
+
+/// Why a watch looks at its task again.
+enum Change {
+    Bumped(Arc<[(Slot, bool)]>),
+    /// No bump came in time, or the bumps ended: another instance may have
+    /// written the task.
+    Unannounced,
+    /// Bumps were dropped before this watch read them.
+    Missed,
+}
+
+/// Follows one task: [`ProgressWatch::next`] yields its [`Progress`] now, then
+/// once per [`WatchBump`] of the task, and `None` once it has yielded the task
+/// finished (or the task is gone).
+///
+/// The results are read once, when the watch starts; after that each bump's
+/// slots keep the step counts, so a bump reads the task row alone. The results
+/// are read again only when bumps were missed, or the row changed without a
+/// bump (another instance runs the task).
+pub(crate) struct ProgressWatch {
+    store: Arc<dyn Storage>,
+    id: String,
+    bumps: broadcast::Receiver<WatchBump>,
+    queue_position: QueuePosition,
+    reread: Duration,
+    /// Every slot written so far, and whether it has finished; `None` until
+    /// the first `next`.
+    slots: Option<BTreeMap<Slot, bool>>,
+    /// The task row last yielded.
+    last: Option<Task>,
+    done: bool,
+    closed: bool,
+}
+
+impl ProgressWatch {
+    /// A watch of the task `id`. `bumps` is subscribed before the watch reads
+    /// anything, so no write after it is missed.
+    pub(crate) fn new(
+        store: Arc<dyn Storage>, id: &str, bumps: broadcast::Receiver<WatchBump>,
+        queue_position: QueuePosition,
+    ) -> Self {
+        Self {
+            reread: if store.shared() { REREAD } else { REREAD_ALONE },
+            store,
+            id: id.to_string(),
+            bumps,
+            queue_position,
+            slots: None,
+            last: None,
+            done: false,
+            closed: false,
+        }
+    }
+
+    /// The task's next progress; `Ok(None)` when the watch is over.
+    pub(crate) async fn next(&mut self) -> Result<Option<Progress>, EngineError> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.slots.is_none() {
+            let Some(task) = self.store.get_task(&self.id).await? else {
+                return Ok(self.gone());
+            };
+            self.read_results().await?;
+            return Ok(Some(self.yielded(task)));
+        }
+        loop {
+            let change = self.changed().await;
+            if let Change::Bumped(slots) = &change {
+                let known = self.slots.get_or_insert_default();
+                for (slot, finished) in slots.iter() {
+                    // A finished slot keeps its result, as in the store.
+                    *known.entry(slot.clone()).or_default() |= *finished;
+                }
+            }
+            let Some(task) = self.store.get_task(&self.id).await? else {
+                return Ok(self.gone());
+            };
+            match change {
+                Change::Bumped(_) => return Ok(Some(self.yielded(task))),
+                Change::Missed => {
+                    self.read_results().await?;
+                    return Ok(Some(self.yielded(task)));
+                }
+                Change::Unannounced if self.last.as_ref() != Some(&task) => {
+                    self.read_results().await?;
+                    return Ok(Some(self.yielded(task)));
+                }
+                Change::Unannounced if self.closed => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Change::Unannounced => {}
+            }
+        }
+    }
+
+    async fn read_results(&mut self) -> Result<(), EngineError> {
+        let results = self.store.results(&self.id).await?;
+        self.slots = Some(
+            results
+                .into_iter()
+                .map(|(slot, update)| (slot, update.state.is_finished()))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    fn gone(&mut self) -> Option<Progress> {
+        self.done = true;
+        None
+    }
+
+    fn yielded(&mut self, task: Task) -> Progress {
+        let slots = self.slots.get_or_insert_default();
+        let done = slots.values().filter(|finished| **finished).count();
+        let progress = Progress {
+            state: task.state,
+            steps_done: u32::try_from(done).unwrap_or(u32::MAX),
+            steps_total: u32::try_from(slots.len()).unwrap_or(u32::MAX),
+            queue_position: if task.state == TaskState::Queued {
+                (self.queue_position)(&task)
+            } else {
+                0
+            },
+        };
+        self.done = task.state.is_terminal();
+        self.last = Some(task);
+        progress
+    }
+
+    /// Wait for a bump of this task, until `reread` has passed (another
+    /// instance sharing the database writes without bumping here).
+    async fn changed(&mut self) -> Change {
+        if self.closed {
+            return Change::Unannounced;
+        }
+        let deadline = tokio::time::Instant::now() + self.reread;
+        loop {
+            match tokio::time::timeout_at(deadline, self.bumps.recv()).await {
+                Err(_) => return Change::Unannounced,
+                Ok(Ok(bump)) if *bump.task_id == *self.id => return Change::Bumped(bump.slots),
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => return Change::Missed,
+                // No more bumps: read the task once more, then end.
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    self.closed = true;
+                    return Change::Unannounced;
+                }
+            }
+        }
+    }
+}

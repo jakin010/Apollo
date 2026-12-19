@@ -51,7 +51,8 @@ impl Engine {
         };
         let generation = current.generation + 1;
         let (mut live, models) =
-            Live::build(Arc::new(config), &env, Some(&current), webhook, generation)?;
+            Live::build_off_runtime(Arc::new(config), &env, Some(&current), webhook, generation)
+                .await?;
         live.restart_required = restart_required.clone();
         *self
             .inner

@@ -18,6 +18,14 @@
 //!   a `stop_if` that the labels arriving later fail
 //! - `live`      — the reloadable part of the engine: the snapshot, the model
 //!   registry and submission validation
+//! - `runner`    — runs a task's compiled plan over part 0 on the new workers,
+//!   stage by stage, writing each result under the run's fence
+//! - `admission` — the new path's admission: the places a task takes under
+//!   `max_pending`, overall and per model, until it finishes
+//! - `submit`    — the new path's submissions: the plan resolved and stored
+//!   as a revision, the `request_id` checked, the task stored with its input
+//! - `uploads`   — the new path's uploads: staged to a private folder, hashed
+//!   and checked against what the request expected
 //! - `limits`    — memory use and the priority admission gate
 //! - `dto`       — data types: submissions, status, catalog, load, events
 //! - `lifecycle` — starting, serving, draining and stopping
@@ -32,6 +40,9 @@
 //! [`live::Live`] snapshot that a reload swaps out; each task runs on the
 //! snapshot it started with.
 
+// The new submit admits through it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod admission;
 mod blocklist;
 mod catalog;
 mod dto;
@@ -43,6 +54,14 @@ mod limits;
 mod live;
 mod load;
 mod metrics;
+// The new scheduler runs it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code, unused_imports))]
+mod runner;
+// The new server path submits through it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod submit;
+#[cfg_attr(not(test), expect(dead_code))]
+mod uploads;
 mod watch;
 mod worker;
 // Built by `Live` beside the legacy workers; the new runner and status read them.

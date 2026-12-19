@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use apollo_config::{Config, ModelConfig};
 use apollo_domain::model::DeviceSpec;
@@ -24,6 +25,10 @@ pub(crate) trait ConfigExt: Sized {
     /// that can't open is a config error. With no enabled model a named
     /// device stays unchecked until a worker opens it.
     fn app_device(&self) -> Result<(DeviceSpec, DeviceKind), EngineError>;
+
+    /// The base folder of the upload dir and the path hash cache, from
+    /// `[app].cache_dir` (see [`cache_base`]).
+    fn cache_base(&self) -> PathBuf;
 
     /// `self` with every restart-only setting set back to its value in `running`,
     /// and the names of those that differed.
@@ -86,6 +91,10 @@ impl ConfigExt for Config {
         Ok((resolved, kind))
     }
 
+    fn cache_base(&self) -> PathBuf {
+        cache_base(self.app.cache_dir.as_deref().map(Path::new))
+    }
+
     fn keep_restart_only(mut self, running: &Self) -> (Self, Vec<String>) {
         let mut changed = Vec::new();
         macro_rules! keep {
@@ -129,9 +138,35 @@ impl ConfigExt for Config {
     }
 }
 
+/// The base folder of the engine's local files (the upload dir and the path
+/// hash cache): `cache_dir` (`[app].cache_dir`) when set, else the per-user
+/// cache folder, or the temp folder when there is none, joined with `apollo`.
+pub(crate) fn cache_base(cache_dir: Option<&Path>) -> PathBuf {
+    match cache_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("apollo"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_base_is_the_cache_dir_when_set_and_the_user_cache_folder_otherwise() {
+        let set: Config = "[app]\ncache_dir = \"/srv/apollo-cache\"\n"
+            .parse::<Config>()
+            .unwrap();
+        assert_eq!(set.cache_base(), PathBuf::from("/srv/apollo-cache"));
+        let unset: Config = "".parse::<Config>().unwrap();
+        let platform = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("apollo");
+        assert_eq!(unset.cache_base(), platform);
+        assert_eq!(cache_base(None), platform);
+    }
 
     #[test]
     fn restart_only_settings_keep_their_running_values() {

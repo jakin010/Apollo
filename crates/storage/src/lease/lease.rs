@@ -16,7 +16,17 @@ pub struct Lease<'a> {
     pub ttl: Duration,
 }
 
-impl Lease<'_> {
+impl<'a> Lease<'a> {
+    /// The claim `token`, held by `node`'s `process` for `ttl`.
+    pub fn new(token: &'a str, node: &'a str, process: &'a str, ttl: Duration) -> Self {
+        Self {
+            token,
+            node,
+            process,
+            ttl,
+        }
+    }
+
     /// Who holds the claim, for operators: `<node>/<process>`.
     pub(crate) fn holder(&self) -> String {
         format!("{}/{}", self.node, self.process)

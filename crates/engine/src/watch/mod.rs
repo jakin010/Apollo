@@ -7,7 +7,13 @@
 //! until it finishes.
 
 mod notifying;
+// The new engine's watch; until the engine handle serves it, only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) mod progress_watch;
 mod task_watch;
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) use notifying::{CHANGE_BUFFER, Notifying};
 pub use task_watch::TaskWatch;

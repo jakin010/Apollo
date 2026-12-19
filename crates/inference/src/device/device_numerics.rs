@@ -31,6 +31,21 @@ impl DeviceNumerics {
         &self.0
     }
 
+    /// The Metal language version the fork compiles its kernels with, such
+    /// as `4.0`; `None` for a device other than Metal.
+    pub fn metal_language_version(&self) -> Option<&str> {
+        let rest = self.0.strip_prefix("metal-")?;
+        let (_, language) = rest.split_once("-msl")?;
+        Some(language.split('-').next().unwrap_or(language))
+    }
+
+    /// macOS's build in the string, such as `25A354`: on Metal, and on the
+    /// CPU when candle runs on Accelerate; `None` otherwise.
+    pub fn macos_build(&self) -> Option<&str> {
+        let (_, build) = self.0.rsplit_once("-macos")?;
+        Some(build.split('-').next().unwrap_or(build))
+    }
+
     /// `cpu-<arch>` and the speed features in use: those compiled in, where
     /// they apply at run time. The output fingerprint's CPU string.
     pub(crate) fn cpu_flags() -> String {
@@ -283,6 +298,33 @@ mod tests {
         let exact = DeviceNumerics::from_metal_parts("applegpu_g14d", "26A1", (3 << 16) | 2, false);
         assert_eq!(exact.as_str(), "metal-applegpu_g14d-macos26A1-msl3.2");
         assert!(names_a_folder(&fast) && names_a_folder(&exact));
+    }
+
+    #[test]
+    fn the_language_version_and_build_read_back_from_their_strings() {
+        let fast = DeviceNumerics::from_metal_parts("applegpu_g13s", "25A354", 4 << 16, true);
+        assert_eq!(fast.metal_language_version(), Some("4.0"));
+        assert_eq!(fast.macos_build(), Some("25A354"));
+        let exact = DeviceNumerics::from_metal_parts("applegpu_g14d", "26A1", (3 << 16) | 2, false);
+        assert_eq!(exact.metal_language_version(), Some("3.2"));
+        assert_eq!(exact.macos_build(), Some("26A1"));
+        let unknown = DeviceNumerics::from_metal_parts("applegpu_g13s", UNKNOWN, 4 << 16, false);
+        assert_eq!(unknown.macos_build(), Some(UNKNOWN));
+
+        let accelerate =
+            DeviceNumerics::from_cpu_parts("cpu-aarch64+accelerate".into(), None, Some("25A354"));
+        assert_eq!(accelerate.macos_build(), Some("25A354"));
+        assert_eq!(accelerate.metal_language_version(), None);
+        let plain = DeviceNumerics::from_cpu_parts("cpu-x86_64+avx512".into(), Some(4), None);
+        assert_eq!(
+            (plain.macos_build(), plain.metal_language_version()),
+            (None, None)
+        );
+        let cuda = DeviceNumerics::from_cuda_parts((8, 9), "NVIDIA GeForce RTX 4090", 12);
+        assert_eq!(
+            (cuda.macos_build(), cuda.metal_language_version()),
+            (None, None)
+        );
     }
 
     #[test]

@@ -1,0 +1,43 @@
+use std::time::Instant;
+
+use crate::Submitted;
+
+/// What a Classify submission gave: its task, and the claim this node took
+/// on it when this call stored it.
+#[derive(Debug)]
+pub(crate) struct Classified {
+    pub(crate) id: String,
+    /// The task was stored before, by an earlier submission of the request.
+    pub(crate) existing: bool,
+    /// `None` for an existing task.
+    pub(crate) claim: Option<Claim>,
+}
+
+/// The lease a node took on the task it stored: the scheduler runs the task
+/// under its `token`, renewing it from `claimed_at`.
+#[derive(Debug)]
+pub(crate) struct Claim {
+    pub(crate) token: String,
+    /// Taken before the create, so the lease is never thought to last longer
+    /// than it does.
+    pub(crate) claimed_at: Instant,
+}
+
+impl Classified {
+    pub(crate) fn existing(id: String) -> Self {
+        Self {
+            id,
+            existing: true,
+            claim: None,
+        }
+    }
+}
+
+impl From<Classified> for Submitted {
+    fn from(classified: Classified) -> Self {
+        Self {
+            id: classified.id,
+            existing: classified.existing,
+        }
+    }
+}

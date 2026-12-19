@@ -15,11 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use apollo_config::Config;
-use apollo_inference::ModelFiles;
+use apollo_inference::{FileHashCache, InferenceError, ModelFiles};
 use apollo_media::FetchLimits;
 
 use crate::catalog::PlanCatalog;
 use crate::dto::RegistryChanges;
+use crate::ext::ConfigExt;
 use crate::live::{ModelLabels, Registry, WorkerEnv};
 use crate::workers;
 use crate::{EngineError, Overload, WebhookSink};
@@ -63,19 +64,37 @@ impl Live {
     /// over those of `previous` whose load key is unchanged; a new worker
     /// whose device fails refuses the config) and its models' labels, all
     /// from one read of each model's files, and its compiled plans. A plan
-    /// that doesn't compile refuses the config before any worker is built.
+    /// that doesn't compile, or an enabled `path` model whose folder or
+    /// files can't be read, refuses the config before any worker is built.
     pub(crate) fn build(
         config: Arc<Config>, env: &WorkerEnv<'_>, previous: Option<&Live>,
         webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
     ) -> Result<(Self, RegistryChanges), EngineError> {
-        let files: HashMap<String, ModelFiles> = config
-            .models
-            .iter()
-            .map(|(label, model)| (label.clone(), ModelFiles::read(model)))
-            .collect();
+        let files = Self::read_files(&config)?;
+        Self::build_from(config, &files, env, previous, webhook, generation)
+    }
+
+    /// [`Live::build`] with the model files hashed on a blocking thread, off
+    /// the async runtime.
+    pub(crate) async fn build_off_runtime(
+        config: Arc<Config>, env: &WorkerEnv<'_>, previous: Option<&Live>,
+        webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
+    ) -> Result<(Self, RegistryChanges), EngineError> {
+        let read = Arc::clone(&config);
+        let files = tokio::task::spawn_blocking(move || Self::read_files(&read))
+            .await
+            .map_err(|e| EngineError::Join(format!("hashing the model files: {e}")))??;
+        Self::build_from(config, &files, env, previous, webhook, generation)
+    }
+
+    /// [`Live::build`] from the model `files` already read.
+    fn build_from(
+        config: Arc<Config>, files: &HashMap<String, ModelFiles>, env: &WorkerEnv<'_>,
+        previous: Option<&Live>, webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
+    ) -> Result<(Self, RegistryChanges), EngineError> {
         let labels = ModelLabels::build(
             &config,
-            &files,
+            files,
             env.cache_dir.map(PathBuf::as_path),
             previous.map(|p| &p.labels),
         );
@@ -84,15 +103,40 @@ impl Live {
         // The reload reports the legacy registry's changes until the new
         // engine replaces it.
         let (workers, _) =
-            workers::Registry::build(&config, &files, env, previous.map(|p| &p.workers))?;
+            workers::Registry::build(&config, files, env, previous.map(|p| &p.workers))?;
         let (registry, changes) =
-            Registry::build(&config, &files, env, previous.map(|p| &p.registry))?;
+            Registry::build(&config, files, env, previous.map(|p| &p.registry))?;
         Ok((
             Self::new(
                 config, registry, workers, labels, catalog, webhook, generation,
             ),
             changes,
         ))
+    }
+
+    /// Each model's files, an enabled `path` model's hashed through the
+    /// cache in [`ConfigExt::cache_base`]: the hashes give its `sr1` and
+    /// `mr1`, and every load checks the stamps they were taken at.
+    fn read_files(config: &Config) -> Result<HashMap<String, ModelFiles>, EngineError> {
+        let mut cache = FileHashCache::open(&config.cache_base());
+        let files = config
+            .models
+            .iter()
+            .map(|(label, model)| {
+                let files = if model.enabled {
+                    ModelFiles::read_hashed(label, model, &mut cache).map_err(|e| match e {
+                        InferenceError::Config(message) => EngineError::Config(message),
+                        other => EngineError::Config(other.to_string()),
+                    })?
+                } else {
+                    ModelFiles::read(model)
+                };
+                Ok((label.clone(), files))
+            })
+            .collect();
+        // What was hashed before a failure is kept for the next apply.
+        cache.save();
+        files
     }
 
     fn new(

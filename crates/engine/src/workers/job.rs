@@ -28,6 +28,10 @@ pub(super) enum Job {
     /// with other pending inputs into a single batch.
     Run {
         input: Payload,
+        /// Keep every label's score of an image (a calibration run): no
+        /// threshold, no `max_results`, no taxonomy child thresholds. Only
+        /// a model with such a selection (siglip) reads it.
+        keeps_every_score: bool,
         cancel: CancelToken,
         reply: RunReply,
     },

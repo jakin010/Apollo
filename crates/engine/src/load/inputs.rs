@@ -1,4 +1,5 @@
 use super::Contact;
+use crate::admission::Admission;
 use crate::dto::ModelLoad;
 
 /// What a sample reads from the engine.
@@ -18,6 +19,22 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
+    /// These inputs with the new path's tasks in flight added, overall and
+    /// to each model's count, so the figures cover both paths while they
+    /// run side by side.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the new engine's sampler reads it")
+    )]
+    pub(crate) fn with_admission(mut self, admission: &Admission) -> Self {
+        self.in_flight += admission.in_flight();
+        let admitted = admission.admitted();
+        for model in &mut self.models {
+            model.admitted += admitted.get(&model.label).copied().unwrap_or(0);
+        }
+        self
+    }
+
     /// Utilization as it is now, before smoothing.
     pub(super) fn raw(&self) -> f64 {
         let work = if self.max_pending > 0 {

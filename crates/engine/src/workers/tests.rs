@@ -10,14 +10,17 @@ use apollo_domain::cancel::CancelToken;
 use apollo_domain::model::{Architecture, DeviceSpec};
 use apollo_domain::{Classification, DecodedImage, Label, Prediction};
 use apollo_inference::testing::{
-    TEXT_VOCAB, folder_classifier, model_folder, text_config, text_weights, tiny_paddleocr_vl_repo,
+    TEXT_VOCAB, TestDevice, folder_classifier, model_folder, text_config, text_weights,
+    tiny_paddleocr_vl_repo, tiny_siglip_repo, tiny_vit_config, tiny_vit_weights,
 };
 use apollo_inference::{
     DeviceKind, DeviceNumerics, DeviceOrigin, ImageClassifier, ImageToText, InferenceError,
     LoadedModel, ModelConfigExt, ModelFiles, TextClassifier,
 };
 
-use super::{Loader, ModelHandle, Registry, ResolvedDevice, WorkerSpec};
+use super::job::{Job, Payload};
+use super::worker::{Worker, WorkerStats};
+use super::{InputShape, Loader, ModelHandle, Registry, ResolvedDevice, WorkerSpec};
 use crate::dto::RegistryChanges;
 use crate::error::EngineError;
 use crate::live::WorkerEnv;
@@ -1075,4 +1078,457 @@ fn a_rebuild_whose_device_fails_is_refused_and_the_previous_workers_stay() {
     }
     assert!(Arc::ptr_eq(&previous.get("own").unwrap(), &own));
     assert_eq!(previous.device("own"), Some(cpu()));
+}
+
+// A `path` model's files checked at every load.
+
+/// A registry of the tiny vit `local`, from a folder it returns, whose
+/// worker unloads after 20 ms idle.
+fn tiny_vit_registry(env: &Env) -> (Registry, tempfile::TempDir) {
+    let weights = tiny_vit_weights(2);
+    let config = tiny_vit_config("");
+    let folder = model_folder(&[
+        ("config.json", &config),
+        ("model.safetensors", &weights),
+        ("preprocessor_config.json", b"{}"),
+    ]);
+    let path = folder.path().to_str().unwrap().replace('\\', "/");
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(
+        &dir,
+        &format!(
+            "[app]\ndevice = \"cpu\"\n[models.local]\narchitecture = \"vit\"\npath = \"{path}\"\n\
+             id2label = {{ 0 = \"normal\", 1 = \"nsfw\" }}\n"
+        ),
+    );
+    env.idle_ms.store(20, Ordering::SeqCst);
+    (env.build(&config, None).unwrap(), folder)
+}
+
+#[tokio::test]
+async fn an_idle_reload_after_a_file_changed_fails_naming_the_model_and_the_file() {
+    let env = Env::new();
+    let (registry, folder) = tiny_vit_registry(&env);
+    let handle = registry.get("local").unwrap();
+    handle.classify_image(img(32), &go()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!handle.snapshot().loaded, "the model did not unload");
+
+    let weights = folder.path().join("model.safetensors");
+    let mut changed = std::fs::read(&weights).unwrap();
+    changed.push(0);
+    std::fs::write(&weights, changed).unwrap();
+    let message = handle
+        .classify_image(img(32), &go())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("model `local`"), "{message}");
+    assert!(
+        message.contains(&weights.display().to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains("changed since the config was applied"),
+        "{message}"
+    );
+    assert!(message.contains("reload the config"), "{message}");
+    assert_eq!(env.loads.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_became_unreadable_fails_the_load_naming_the_model_the_folder_and_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let (registry, folder) = tiny_vit_registry(&env);
+    let weights = folder.path().join("model.safetensors");
+    std::fs::set_permissions(&weights, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&weights).is_ok() {
+        // Running as root: permissions don't stop a read.
+        return;
+    }
+    let result = registry.get("local").unwrap().ensure_loaded(&go()).await;
+    std::fs::set_permissions(&weights, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("model 'local'"), "{message}");
+    assert!(message.contains("'model.safetensors'"), "{message}");
+    assert!(
+        message.contains(&format!("'{}'", folder.path().display())),
+        "{message}"
+    );
+}
+
+/// Fails its warm-up's 1×1 image, or panics on it; classifies every other
+/// image as [`Fake`] does.
+struct FailsWarmUp {
+    panics: bool,
+}
+
+impl ImageClassifier for FailsWarmUp {
+    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError> {
+        if images.iter().any(|img| img.width == 1 && img.height == 1) {
+            assert!(!self.panics, "the kernel does not compile");
+            return Err(InferenceError::Unsupported(
+                "the kernel does not compile".into(),
+            ));
+        }
+        Fake.classify(images)
+    }
+    fn labels(&self) -> &[Label] {
+        &[]
+    }
+    fn input_size(&self) -> u32 {
+        224
+    }
+}
+
+/// A loader whose first model fails its warm-up (or panics in it) and whose
+/// later ones are [`Fake`]; it keeps every device it was handed.
+fn first_warm_up_fails(panics: bool, devices: Arc<Mutex<Vec<Device>>>) -> Loader {
+    Box::new(move |device: &Device| {
+        let mut devices = devices.lock().unwrap();
+        devices.push(device.clone());
+        Ok(if devices.len() == 1 {
+            LoadedModel::Image(Box::new(FailsWarmUp { panics }))
+        } else {
+            LoadedModel::Image(Box::new(Fake))
+        })
+    })
+}
+
+fn on_metal(mut spec: WorkerSpec) -> WorkerSpec {
+    spec.device.spec = DeviceSpec::Metal(0);
+    spec
+}
+
+/// A worker driven over its channel, so a test reads its counters.
+fn drive(
+    spec: WorkerSpec, loader: Loader,
+) -> (
+    crossbeam_channel::Sender<Job>,
+    Arc<WorkerStats>,
+    std::thread::JoinHandle<()>,
+) {
+    let device = spec.device.open(&spec.name, spec.architecture).unwrap();
+    let stats = Arc::new(WorkerStats::default());
+    let worker_stats = Arc::clone(&stats);
+    let (tx, rx) = crossbeam_channel::unbounded::<Job>();
+    let thread =
+        std::thread::spawn(move || Worker::new(spec, device, loader, worker_stats).run(&rx));
+    (tx, stats, thread)
+}
+
+async fn load_on(tx: &crossbeam_channel::Sender<Job>) -> Result<InputShape, EngineError> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    tx.send(Job::Load {
+        cancel: go(),
+        reply,
+    })
+    .unwrap();
+    answer.await.unwrap()
+}
+
+/// Waits until the worker has dropped its model.
+async fn wait_unloaded(stats: &WorkerStats) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stats.loaded.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the idle model was never unloaded");
+}
+
+/// The synchronizes of a worker whose model loads, idles out, loads again
+/// and is dropped as the worker stops.
+async fn synchronizes_over_two_drops(spec: WorkerSpec) -> u64 {
+    spec.idle_ms.store(20, Ordering::Relaxed);
+    let (tx, stats, thread) = drive(
+        spec,
+        Box::new(|_: &Device| Ok(LoadedModel::Image(Box::new(Fake)))),
+    );
+    load_on(&tx).await.unwrap();
+    wait_unloaded(&stats).await;
+    let after_idle = stats.synchronizes.load(Ordering::Relaxed);
+    load_on(&tx).await.unwrap();
+    // A reload drops the old worker's handles: the worker stops.
+    drop(tx);
+    thread.join().unwrap();
+    let after_stop = stats.synchronizes.load(Ordering::Relaxed);
+    assert_eq!(stats.loads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        after_stop,
+        2 * after_idle,
+        "an idle unload and a stop differ"
+    );
+    after_stop
+}
+
+#[tokio::test]
+async fn on_metal_every_model_drop_synchronizes_the_device() {
+    let Some(_metal) = TestDevice::Metal.open("a worker synchronizing after a drop") else {
+        return;
+    };
+    let synchronizes = synchronizes_over_two_drops(on_metal(spec("drops", 4, false))).await;
+    assert_eq!(synchronizes, 2);
+}
+
+#[tokio::test]
+async fn on_the_cpu_a_model_drop_does_not_synchronize() {
+    assert_eq!(
+        synchronizes_over_two_drops(spec("drops", 4, false)).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn on_metal_a_failed_warm_up_fails_the_load_naming_the_language_and_the_build() {
+    let Some(metal) = TestDevice::Metal.open("a failed warm-up on Metal") else {
+        return;
+    };
+    let numerics = DeviceNumerics::from(&metal);
+    let language = numerics.metal_language_version().unwrap();
+    let build = numerics.macos_build().unwrap();
+    for (panics, what) in [
+        (
+            false,
+            "failed its warm-up: unsupported: the kernel does not compile",
+        ),
+        (
+            true,
+            "panicked during its warm-up: the kernel does not compile",
+        ),
+    ] {
+        let devices = Arc::new(Mutex::new(Vec::new()));
+        let h = ModelHandle::spawn(
+            on_metal(spec("warm", 4, false)),
+            first_warm_up_fails(panics, Arc::clone(&devices)),
+        )
+        .unwrap();
+        let err = h.ensure_loaded(&go()).await.unwrap_err();
+        assert!(matches!(err, EngineError::ModelUnavailable(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("model 'warm'"), "{message}");
+        assert!(message.contains(what), "{message}");
+        assert!(
+            message.contains(&format!("Metal language {language}, macOS build {build}")),
+            "{message}"
+        );
+        let after = h.snapshot();
+        assert!(!after.loaded && after.loads == 0, "{panics}");
+        // The next job loads again, and the model serves.
+        assert_eq!(
+            h.classify_image(img(3), &go()).await.unwrap().predictions[0].label,
+            3
+        );
+        let devices = devices.lock().unwrap();
+        assert_eq!(devices.len(), 2);
+        // Only a panic replaces the device.
+        assert_eq!(!devices[0].same_device(&devices[1]), panics, "{panics}");
+    }
+}
+
+#[tokio::test]
+async fn on_the_cpu_a_failed_warm_up_only_warns_and_a_panic_fails_the_load() {
+    let devices = Arc::new(Mutex::new(Vec::new()));
+    let fails =
+        ModelHandle::spawn(spec("warm", 4, false), first_warm_up_fails(false, devices)).unwrap();
+    fails.ensure_loaded(&go()).await.unwrap();
+    assert_eq!(fails.snapshot().loads, 1);
+
+    let devices = Arc::new(Mutex::new(Vec::new()));
+    let panics = ModelHandle::spawn(
+        spec("warm", 4, false),
+        first_warm_up_fails(true, Arc::clone(&devices)),
+    )
+    .unwrap();
+    let message = panics.ensure_loaded(&go()).await.unwrap_err().to_string();
+    assert!(
+        message.contains("model panicked during warm-up"),
+        "{message}"
+    );
+    assert!(!message.contains("Metal"), "{message}");
+    panics.ensure_loaded(&go()).await.unwrap();
+    assert!(devices.lock().unwrap().iter().all(Device::is_cpu));
+}
+
+#[tokio::test]
+async fn on_metal_a_panic_opens_a_new_device_and_the_reloaded_model_serves() {
+    let Some(_metal) = TestDevice::Metal.open("a new Metal device after a panic") else {
+        return;
+    };
+    let devices = Arc::new(Mutex::new(Vec::<Device>::new()));
+    let seen = Arc::clone(&devices);
+    let h = ModelHandle::spawn(
+        on_metal(spec("panics", 4, false)),
+        Box::new(move |device: &Device| {
+            seen.lock().unwrap().push(device.clone());
+            Ok(LoadedModel::Image(Box::new(Fake)))
+        }),
+    )
+    .unwrap();
+    h.classify_image(img(3), &go()).await.unwrap();
+    let err = h.classify_image(img(0), &go()).await.unwrap_err();
+    assert!(err.to_string().contains("model panicked: boom"), "{err}");
+    assert_eq!(
+        h.classify_image(img(4), &go()).await.unwrap().predictions[0].label,
+        4
+    );
+    let devices = devices.lock().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().all(Device::is_metal));
+    assert!(!devices[0].same_device(&devices[1]), "the device was kept");
+    assert_eq!(h.snapshot().loads, 2);
+}
+
+#[tokio::test]
+async fn on_metal_a_tiny_vit_reloads_and_classifies_after_a_panic() {
+    let Some(_metal) = TestDevice::Metal.open("a tiny vit after a panic on Metal") else {
+        return;
+    };
+    let folder = model_folder(&[
+        ("config.json", &tiny_vit_config("")),
+        ("model.safetensors", &tiny_vit_weights(2)),
+    ]);
+    let cfg = folder_classifier(
+        "vit",
+        folder.path(),
+        "id2label = { 0 = \"normal\", 1 = \"nsfw\" }",
+    );
+    let loads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&loads);
+    let h = ModelHandle::spawn(
+        on_metal(spec("vit", 4, false)),
+        Box::new(move |device: &Device| {
+            // The first model panics in its first run after the warm-up.
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            let model = LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None)
+                .map_err(|e| e.to_string())?;
+            Ok(match model {
+                LoadedModel::Image(model) if first => {
+                    LoadedModel::Image(Box::new(PanicsAfterWarmUp { model }))
+                }
+                model => model,
+            })
+        }),
+    )
+    .unwrap();
+    let err = h.classify_image(page(), &go()).await.unwrap_err();
+    assert!(err.to_string().contains("model panicked"), "{err}");
+    let classification = h.classify_image(page(), &go()).await.unwrap();
+    assert!(!classification.predictions.is_empty());
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+}
+
+/// Runs its warm-up, then panics on every other image.
+struct PanicsAfterWarmUp {
+    model: Box<dyn ImageClassifier>,
+}
+
+impl ImageClassifier for PanicsAfterWarmUp {
+    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError> {
+        let result = self.model.classify(images);
+        assert!(
+            images.iter().all(|img| img.width == 1),
+            "a Metal call failed"
+        );
+        result
+    }
+    fn labels(&self) -> &[Label] {
+        self.model.labels()
+    }
+    fn input_size(&self) -> u32 {
+        self.model.input_size()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_model_worker_thread_runs_at_user_interactive_qos() {
+    let (sender, receiver) = mpsc::channel::<u32>();
+    let h = ModelHandle::spawn(
+        spec("qos", 4, false),
+        Box::new(move |_: &Device| {
+            let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED as u32;
+            let mut priority = 0;
+            // SAFETY: both pointers are to live locals; `class` is read as a
+            // u32 so a value outside `qos_class_t` can't make an invalid enum.
+            let result = unsafe {
+                libc::pthread_get_qos_class_np(
+                    libc::pthread_self(),
+                    (&raw mut class).cast::<libc::qos_class_t>(),
+                    &raw mut priority,
+                )
+            };
+            assert_eq!(result, 0, "pthread_get_qos_class_np failed");
+            sender.send(class).unwrap();
+            Ok(LoadedModel::Image(Box::new(Fake)))
+        }),
+    )
+    .unwrap();
+    h.ensure_loaded(&go()).await.unwrap();
+    assert_eq!(
+        receiver.recv().unwrap(),
+        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+    );
+}
+
+#[tokio::test]
+async fn in_a_merged_batch_only_the_job_that_keeps_every_score_gets_every_label() {
+    let repo = tiny_siglip_repo();
+    let files: Vec<(&str, &[u8])> = repo.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let folder = model_folder(&files);
+    let cfg = folder_classifier(
+        "siglip",
+        folder.path(),
+        "labels = [\"safe\", \"nsfw\", \"cat\"]\nscore_threshold = 0.5\nmax_results = 1",
+    );
+    let loader: Loader = Box::new(move |device: &Device| {
+        LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None).map_err(|e| e.to_string())
+    });
+    let image = Arc::new(DecodedImage {
+        width: 8,
+        height: 8,
+        data: (0..192u32).map(|i| (i * 37) as u8).collect(),
+    });
+    // Both jobs are queued before the worker starts, so it merges them into
+    // one batch.
+    let (tx, rx) = crossbeam_channel::unbounded::<Job>();
+    let queue = |keeps_every_score: bool| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tx.send(Job::Run {
+            input: Payload::Image(Arc::clone(&image)),
+            keeps_every_score,
+            cancel: go(),
+            reply,
+        })
+        .unwrap();
+        answer
+    };
+    let (flagged, unflagged) = (queue(true), queue(false));
+    let mut spec = spec("siglip", 4, false);
+    spec.architecture = Architecture::Siglip;
+    let stats = Arc::new(WorkerStats::default());
+    let thread = std::thread::spawn(move || Worker::new(spec, Device::Cpu, loader, stats).run(&rx));
+
+    let flagged = flagged
+        .await
+        .unwrap()
+        .unwrap()
+        .into_classification()
+        .unwrap();
+    let unflagged = unflagged
+        .await
+        .unwrap()
+        .unwrap()
+        .into_classification()
+        .unwrap();
+    drop(tx);
+    thread.join().unwrap();
+    let mut labels: Vec<u32> = flagged.predictions.iter().map(|p| p.label).collect();
+    labels.sort_unstable();
+    assert_eq!(labels, [0, 1, 2]);
+    assert_eq!(unflagged.predictions.len(), 1);
+    assert_eq!(unflagged.predictions[0], flagged.predictions[0]);
 }

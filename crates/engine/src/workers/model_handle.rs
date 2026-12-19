@@ -99,7 +99,16 @@ impl ModelHandle {
     pub(crate) async fn classify_image(
         &self, image: Arc<DecodedImage>, cancel: &CancelToken,
     ) -> Result<Classification, EngineError> {
-        self.run(Payload::Image(image), cancel)
+        self.classify_image_with(image, false, cancel).await
+    }
+
+    /// [`classify_image`](Self::classify_image), keeping every label's score
+    /// when `keeps_every_score`: no threshold, no `max_results`, no taxonomy
+    /// child thresholds (siglip; other models select as usual).
+    pub(crate) async fn classify_image_with(
+        &self, image: Arc<DecodedImage>, keeps_every_score: bool, cancel: &CancelToken,
+    ) -> Result<Classification, EngineError> {
+        self.run(Payload::Image(image), keeps_every_score, cancel)
             .await?
             .into_classification()
     }
@@ -107,7 +116,7 @@ impl ModelHandle {
     pub(crate) async fn classify_text(
         &self, text: Arc<str>, cancel: &CancelToken,
     ) -> Result<Classification, EngineError> {
-        self.run(Payload::Text(text), cancel)
+        self.run(Payload::Text(text), false, cancel)
             .await?
             .into_classification()
     }
@@ -116,7 +125,7 @@ impl ModelHandle {
     pub(crate) async fn read_image(
         &self, image: Arc<DecodedImage>, cancel: &CancelToken,
     ) -> Result<String, EngineError> {
-        match self.run(Payload::Image(image), cancel).await? {
+        match self.run(Payload::Image(image), false, cancel).await? {
             Output::Text(text) => Ok(text),
             Output::Classification(_) => Err(EngineError::Incompatible(
                 "the model classifies images; it does not read text".into(),
@@ -124,11 +133,14 @@ impl ModelHandle {
         }
     }
 
-    async fn run(&self, input: Payload, cancel: &CancelToken) -> Result<Output, EngineError> {
+    async fn run(
+        &self, input: Payload, keeps_every_score: bool, cancel: &CancelToken,
+    ) -> Result<Output, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Job::Run {
                 input,
+                keeps_every_score,
                 cancel: cancel.clone(),
                 reply,
             })

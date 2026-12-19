@@ -4,14 +4,17 @@
 use apollo_domain::Label;
 use apollo_domain::model::{ModelLabels as CatalogLabels, ModelName};
 
+use std::path::Path;
 use std::sync::Arc;
 
-use apollo_inference::DeviceOrigin;
-use apollo_inference::testing::{FakeHub, REPO};
+use apollo_domain::cancel::CancelToken;
+use apollo_inference::testing::{FakeHub, REPO, tiny_vit_config, tiny_vit_weights};
+use apollo_inference::{DeviceOrigin, FileHashCache, ModelConfigExt, ModelFiles};
 
 use apollo_domain::model::DeviceSpec;
 
 use super::{LabelSource, LabelState, Live, WorkerEnv};
+use crate::ext::ConfigExt;
 use crate::testing::{Fixture, WAIT, config_in, pdq_config, wait_within};
 use crate::workers::ResolvedDevice;
 use crate::{Engine, EngineError, Lifecycle};
@@ -429,16 +432,7 @@ async fn a_snapshot_with_a_device_the_table_refuses_is_refused_and_the_running_o
     // Config validation refuses any device on pdq before a reload gets here;
     // the device table refuses it too.
     refused.models.get_mut("hash").unwrap().device = Some("metal".into());
-    let inner = &f.engine.inner;
-    let env = WorkerEnv {
-        device: inner.device,
-        device_kind: inner.device_kind,
-        cache_dir: inner.cache_dir.as_ref(),
-        idle_ms: &inner.idle_ms,
-        metrics: &inner.metrics,
-        preloaded: &inner.preloaded,
-        load_hook: inner.load_hook.as_ref(),
-    };
+    let env = worker_env(&f.engine);
     let err = match Live::build(Arc::new(refused), &env, Some(&before), None, 2) {
         Ok(_) => panic!("a pdq model on Metal was built"),
         Err(err) => err,
@@ -479,4 +473,189 @@ async fn a_reload_keeps_the_cpu_threads_and_the_request_size_and_reports_them() 
     );
     // The rest applies at once.
     assert!(live.catalog.plan("renamed").unwrap().is_ok());
+}
+
+// A `path` model's files, hashed at apply.
+
+/// A folder holding the tiny vit (two outputs).
+fn tiny_vit_folder() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("config.json", tiny_vit_config("")),
+        ("model.safetensors", tiny_vit_weights(2)),
+        ("preprocessor_config.json", b"{}".to_vec()),
+    ] {
+        std::fs::write(folder.path().join(name), bytes).unwrap();
+    }
+    folder
+}
+
+/// Model `local`, the tiny vit in `folder`, and plan `p` running it.
+fn local_model(folder: &Path) -> String {
+    let path = folder.to_str().unwrap().replace('\\', "/");
+    format!(
+        r#"
+        [models.local]
+        architecture = "vit"
+        path = "{path}"
+        id2label = {{ 0 = "normal", 1 = "nsfw" }}
+        [[plans.p.stages]]
+        steps = [{{ model = "local" }}]
+        "#
+    )
+}
+
+/// What `local`'s new worker's load gives.
+async fn load_local(live: &Live) -> Result<(), String> {
+    let handle = live.workers.get("local").unwrap();
+    handle
+        .ensure_loaded(&CancelToken::new())
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The environment the running engine builds its snapshots in.
+fn worker_env(engine: &Engine) -> WorkerEnv<'_> {
+    let inner = &engine.inner;
+    WorkerEnv {
+        device: inner.device,
+        device_kind: inner.device_kind,
+        cache_dir: inner.cache_dir.as_ref(),
+        idle_ms: &inner.idle_ms,
+        metrics: &inner.metrics,
+        preloaded: &inner.preloaded,
+        load_hook: inner.load_hook.as_ref(),
+    }
+}
+
+#[tokio::test]
+async fn the_upload_dir_and_the_hash_cache_share_one_cache_base() {
+    let f = Fixture::new().await;
+    let base = f.engine.live().config.cache_base();
+    assert_eq!(base, f.dir.path());
+    assert_eq!(f.engine.upload_dir(), base.join("uploads"));
+    assert_eq!(f.engine.upload_dir(), f.dir.path().join("uploads"));
+}
+
+#[tokio::test]
+async fn a_path_model_s_files_are_hashed_at_apply_into_its_sr1_mr1_and_the_cache() {
+    let folder = tiny_vit_folder();
+    let f = Fixture::with_config(&local_model(folder.path())).await;
+    let live = f.engine.live();
+    let model = &live.config.models["local"];
+    let scratch = tempfile::tempdir().unwrap();
+    let hashed =
+        ModelFiles::read_hashed("local", model, &mut FileHashCache::open(scratch.path())).unwrap();
+    assert!(hashed.hashes.is_some());
+    let mr1 = live.workers.mr1("local");
+    assert!(mr1.is_some());
+    assert_eq!(mr1.as_deref(), model.mr1(&hashed, None).as_deref());
+    let numerics = live.workers.get("local").unwrap().numerics().clone();
+    assert_eq!(
+        live.workers.sr1("local").as_deref(),
+        model.sr1(&hashed, None, &numerics).as_deref()
+    );
+    assert!(
+        f.dir.path().join(FileHashCache::FILE_NAME).is_file(),
+        "the hash cache was not written to the cache base"
+    );
+    load_local(&live).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_file_changed_before_a_load_fails_it_and_a_reload_hashes_again_with_a_new_mr1() {
+    let folder = tiny_vit_folder();
+    let toml = local_model(folder.path());
+    let f = Fixture::with_config(&toml).await;
+    let before = f.engine.live();
+    let preprocessor = folder.path().join("preprocessor_config.json");
+    std::fs::write(&preprocessor, b"{ }").unwrap();
+
+    let message = load_local(&before).await.unwrap_err();
+    assert!(message.contains("model `local`"), "{message}");
+    assert!(
+        message.contains(&preprocessor.display().to_string()),
+        "{message}"
+    );
+    assert!(message.contains("reload the config"), "{message}");
+
+    let report = f
+        .engine
+        .reload(config_in(&f.dir, &toml), None)
+        .await
+        .unwrap();
+    assert_eq!(report.models.reloaded, ["local"]);
+    let after = f.engine.live();
+    assert!(after.workers.mr1("local").is_some());
+    assert_ne!(after.workers.mr1("local"), before.workers.mr1("local"));
+    load_local(&after).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_folder_or_file_at_reload_is_a_config_error_and_the_running_config_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tiny_vit_folder();
+    let toml = local_model(folder.path());
+    let f = Fixture::with_config(&toml).await;
+    let before = f.engine.live();
+    let config = Arc::new(config_in(&f.dir, &toml));
+    let weights = folder.path().join("model.safetensors");
+    for (unreadable, mode) in [(&weights, 0o644), (&folder.path().to_path_buf(), 0o755)] {
+        std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&weights).is_ok() && std::fs::read_dir(folder.path()).is_ok() {
+            // Running as root: permissions don't stop a read.
+            std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(mode)).unwrap();
+            return;
+        }
+        // Validation lists the folder too; the snapshot is built directly so
+        // its own check is the one that refuses.
+        let built = Live::build(
+            Arc::clone(&config),
+            &worker_env(&f.engine),
+            Some(&before),
+            None,
+            2,
+        )
+        .map(|_| ());
+        let reloaded = f.engine.reload((*config).clone(), None).await.map(|_| ());
+        std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(mode)).unwrap();
+        for result in [built, reloaded] {
+            let err = result.unwrap_err();
+            let EngineError::Config(message) = &err else {
+                panic!("not a config error: {err:?}");
+            };
+            assert!(
+                message.contains("model `local`") || message.contains("model 'local'"),
+                "{message}"
+            );
+            assert!(
+                message.contains(&unreadable.display().to_string()),
+                "{message}"
+            );
+        }
+        assert!(Arc::ptr_eq(&f.engine.live(), &before));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unwritable_hash_cache_warns_and_the_model_still_loads() {
+    let folder = tiny_vit_folder();
+    let toml = local_model(folder.path());
+    let f = Fixture::with_config(&toml).await;
+    let blocker = f.dir.path().join("blocker");
+    std::fs::write(&blocker, b"a file, not a folder").unwrap();
+    let mut config = config_in(&f.dir, &toml);
+    config.app.cache_dir = Some(blocker.join("base").to_string_lossy().into_owned());
+    let env = worker_env(&f.engine);
+    let previous = f.engine.live();
+    let live = match Live::build(Arc::new(config), &env, Some(&previous), None, 2) {
+        Ok((live, _)) => live,
+        Err(err) => panic!("an unwritable cache refused the config: {err}"),
+    };
+    assert!(!blocker.join("base").exists());
+    assert_eq!(live.workers.mr1("local"), previous.workers.mr1("local"));
+    load_local(&live).await.unwrap();
 }

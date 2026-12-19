@@ -151,15 +151,8 @@ impl SiglipClassifier {
         })
     }
 
-    /// L2-normalize each row (last dim) of a 2-D embedding tensor.
-    pub(super) fn l2_normalize(t: &Tensor) -> Result<Tensor, InferenceError> {
-        let norm = t.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
-        Ok(t.broadcast_div(&norm)?)
-    }
-}
-
-impl ImageClassifier for SiglipClassifier {
-    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError> {
+    /// Each image's raw probability per prompt, from one forward pass.
+    fn scores(&self, images: &[&DecodedImage]) -> Result<Vec<Vec<f32>>, InferenceError> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
@@ -176,11 +169,47 @@ impl ImageClassifier for SiglipClassifier {
             .broadcast_mul(&scale)?
             .broadcast_add(&self.logit_bias)?;
         let probs = logits.neg()?.exp()?.affine(1.0, 1.0)?.recip()?;
-        let rows: Vec<Vec<f32>> = probs.to_vec2()?;
+        Ok(probs.to_vec2()?)
+    }
 
-        let out = rows
+    /// L2-normalize each row (last dim) of a 2-D embedding tensor.
+    pub(super) fn l2_normalize(t: &Tensor) -> Result<Tensor, InferenceError> {
+        let norm = t.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
+        Ok(t.broadcast_div(&norm)?)
+    }
+}
+
+impl ImageClassifier for SiglipClassifier {
+    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError> {
+        let out = self
+            .scores(images)?
             .into_iter()
             .map(|row| self.mode.classification(&row, &self.labels))
+            .collect();
+        Ok(out)
+    }
+
+    fn classify_keeping_every_score(
+        &self, images: &[&DecodedImage], keeps_every_score: &[bool],
+    ) -> Result<Vec<Classification>, InferenceError> {
+        if keeps_every_score.len() != images.len() {
+            return Err(InferenceError::Preprocess(format!(
+                "{} images came with {} keep-every-score flags",
+                images.len(),
+                keeps_every_score.len()
+            )));
+        }
+        let out = self
+            .scores(images)?
+            .into_iter()
+            .zip(keeps_every_score)
+            .map(|(row, &keeps)| {
+                if keeps {
+                    self.mode.every_score(&row, &self.labels)
+                } else {
+                    self.mode.classification(&row, &self.labels)
+                }
+            })
             .collect();
         Ok(out)
     }

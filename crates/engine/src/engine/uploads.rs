@@ -21,13 +21,7 @@ impl Engine {
     /// pre-create the directory and read or plant uploads. Not created here; see
     /// [`Engine::ensure_upload_dir`].
     pub fn upload_dir(&self) -> PathBuf {
-        let base = match &self.inner.cache_dir {
-            Some(dir) => dir.clone(),
-            None => dirs::cache_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("apollo"),
-        };
-        base.join("uploads")
+        crate::ext::cache_base(self.inner.cache_dir.as_deref()).join("uploads")
     }
 
     /// Whether `path` is a file directly in [`Engine::upload_dir`], where the

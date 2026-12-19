@@ -12,7 +12,7 @@ mod task;
 
 pub(crate) use any::AnyExt;
 pub(crate) use classification::ClassificationExt;
-pub(crate) use config::ConfigExt;
+pub(crate) use config::{ConfigExt, cache_base};
 pub(crate) use input::InputExt;
 pub(crate) use item::ItemExt;
 pub(crate) use metadata::MetadataExt;

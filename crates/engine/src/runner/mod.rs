@@ -1,0 +1,25 @@
+//! Running a task's compiled plan.
+//!
+//! - `plan_run`    — [`PlanRun`]: the stages of the task's stored plan over
+//!   part 0, each result written under the run's fence
+//! - `part_run`    — one media part: its fetch, once, and its slots
+//! - `cache`       — the content cache by `(content_hash, model, sr1)`, and
+//!   the URL fast path
+//! - `still_image` — a decoded still and its copies at the models' sizes
+//! - `stop_if`     — a fired `stop_if`, which skips the unit's later stages
+//! - `step`        — what a step does: classify or read
+//! - `scan`        — scanning a video part: frames, their text, and its
+//!   segments
+
+mod cache;
+mod part_run;
+mod plan_run;
+mod scan;
+mod step;
+mod still_image;
+mod stop_if;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use plan_run::{PlanRun, RunEnd};
