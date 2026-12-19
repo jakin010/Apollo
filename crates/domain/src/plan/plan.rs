@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Stage, Step, StepName};
+use crate::model::ModelName;
 
 /// The stages a task runs over each unit, in order. Built and type-checked by
 /// the config; a plan only holds the result.
@@ -15,6 +16,17 @@ impl Plan {
     /// Every step, stage by stage.
     pub fn steps(&self) -> impl Iterator<Item = &Step> {
         self.stages.iter().flat_map(|stage| &stage.steps)
+    }
+
+    /// The models the steps run, each once, in step order.
+    pub fn models(&self) -> Vec<&ModelName> {
+        let mut models: Vec<&ModelName> = Vec::new();
+        for step in self.steps() {
+            if !models.contains(&&step.model) {
+                models.push(&step.model);
+            }
+        }
+        models
     }
 
     pub fn step(&self, name: &StepName) -> Option<&Step> {

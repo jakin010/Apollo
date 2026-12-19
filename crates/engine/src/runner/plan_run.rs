@@ -5,7 +5,7 @@ use std::time::Duration;
 use apollo_config::{ModelConfig, StrategyConfig};
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::{Plan, Step, StepName, ValueRef};
-use apollo_domain::slot::Unit;
+use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepResult, StepState, Task};
 use apollo_domain::value::{Classification, Value};
 use apollo_domain::{ErrorKind, OutputKind, TaskError};
@@ -33,16 +33,17 @@ pub(super) const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// steps of a stage at the same time. Every result is written under `fence`;
 /// once a write finds the claim gone, the run stops without writing more.
 pub(crate) struct PlanRun<'a> {
-    store: &'a dyn Storage,
+    pub(super) store: &'a dyn Storage,
     live: &'a Live,
-    task: &'a Task,
-    fence: Fence<'a>,
+    pub(super) task: &'a Task,
+    pub(super) fence: Fence<'a>,
     cancel: &'a CancelToken,
     /// Where the server stages uploads.
     uploads: &'a Path,
 }
 
-/// How a [`PlanRun`] ended. The task itself is not finished here.
+/// How a [`PlanRun`] ended. The task itself is not finished here:
+/// [`PlanRun::finish`] does that.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RunEnd {
     /// Every stage ran, or the `stop_if` of step `stopped_by` skipped the
@@ -204,7 +205,7 @@ impl<'a> PlanRun<'a> {
     }
 
     /// The compiled plan stored under the task's revision.
-    async fn plan(&self) -> Result<Plan, EngineError> {
+    pub(crate) async fn plan(&self) -> Result<Plan, EngineError> {
         let revision = self.task.revision.as_str();
         let bytes = self.store.revision(revision).await?.ok_or_else(|| {
             EngineError::Precondition(format!(
@@ -217,6 +218,34 @@ impl<'a> PlanRun<'a> {
                 "the plan revision `{revision}`: {e}"
             )))
         })
+    }
+
+    /// A model that a step of `plan` not finished yet needs and this run's
+    /// snapshot lacks: the run would fail that step here, though an instance
+    /// configured with it could run it. `None` when every such model is
+    /// here. The stored results are read only when a model is missing.
+    pub(crate) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
+        let missing: Vec<&Step> = plan
+            .steps()
+            .filter(|step| self.worker(step.model.as_str()).is_err())
+            .collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let stored = self.store.results(&self.task.id).await?;
+        let finished = |step: &Step| {
+            stored.iter().any(|(slot, update)| {
+                let Slot::Unit { unit, step: name } = slot;
+                *unit == Unit::Part(0)
+                    && name == &step.name
+                    && update.state.is_finished()
+                    && update.model == step.model
+            })
+        };
+        Ok(missing
+            .into_iter()
+            .find(|step| !finished(step))
+            .map(|step| step.model.to_string()))
     }
 
     /// Writes `results` in one batch under the run's fence; whether the

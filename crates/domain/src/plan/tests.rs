@@ -190,6 +190,16 @@ fn a_plan_finds_a_step_by_name() {
 }
 
 #[test]
+fn a_plan_names_each_of_its_models_once_in_step_order() {
+    let mut plan = plan();
+    plan.stages.push(Stage {
+        steps: vec![step("again", "toxicity", "input")],
+    });
+    let models: Vec<&str> = plan.models().into_iter().map(ModelName::as_str).collect();
+    assert_eq!(models, ["ocr", "toxicity", "nsfw", "general"]);
+}
+
+#[test]
 fn a_plan_gives_the_stage_of_each_step() {
     let plan = plan();
     for (step, stage) in [("ocr", 0), ("tox", 1), ("nsfw", 1), ("general", 2)] {

@@ -69,6 +69,29 @@ impl TinyLive {
     pub(crate) fn dir(&self) -> &Path {
         self.dir.path()
     }
+
+    /// The snapshot, shared as an engine holds it, and the folders it reads
+    /// from, which go when the [`TinyFolders`] are dropped.
+    pub(crate) fn into_shared(self) -> (Arc<Live>, TinyFolders) {
+        let folders = TinyFolders {
+            dir: self.dir,
+            _models: self._models,
+        };
+        (Arc::new(self.live), folders)
+    }
+}
+
+/// The folders of a [`TinyLive`] whose snapshot is shared: its database and
+/// cache directory, and its models.
+pub(crate) struct TinyFolders {
+    dir: TempDir,
+    _models: TempDir,
+}
+
+impl TinyFolders {
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
 }
 
 /// A model folder's files, by name.

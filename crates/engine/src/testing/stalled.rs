@@ -36,9 +36,9 @@ struct Gate {
     /// Shut the gate once this call has run, holding its answer or not (see
     /// [`StallGate::shut_after`]).
     shut_after: std::sync::Mutex<Option<(&'static str, bool)>>,
-    /// Calls of this name wait, whether the gate is open or not (see
+    /// Calls of these names wait, whether the gate is open or not (see
     /// [`StallGate::hold_call`]).
-    held_call: tokio::sync::watch::Sender<Option<&'static str>>,
+    held_calls: tokio::sync::watch::Sender<Vec<&'static str>>,
     /// Calls of this name (for this model, if one is named) that go through,
     /// then calls that fail (see [`StallGate::fail_call`]).
     failing: std::sync::Mutex<Option<Failing>>,
@@ -80,12 +80,28 @@ impl StallGate {
         *self.0.shut_after.lock().unwrap() = Some((call, hold_answer));
     }
     /// Hold every `call` (a [`Storage`] method, by name) until
-    /// [`StallGate::release_call`], while other calls go through.
+    /// [`StallGate::release_call`], while other calls go through. A call
+    /// held before goes through now.
     pub fn hold_call(&self, call: &'static str) {
-        self.0.held_call.send_replace(Some(call));
+        self.0.held_calls.send_replace(vec![call]);
     }
+    /// [`StallGate::hold_call`], keeping the calls held before held.
+    pub fn hold_also(&self, call: &'static str) {
+        self.0.held_calls.send_modify(|held| {
+            if !held.contains(&call) {
+                held.push(call);
+            }
+        });
+    }
+    /// Lets every held call through.
     pub fn release_call(&self) {
-        self.0.held_call.send_replace(None);
+        self.0.held_calls.send_replace(Vec::new());
+    }
+    /// Lets the held `call` through; other held calls still wait.
+    pub fn release_only(&self, call: &'static str) {
+        self.0
+            .held_calls
+            .send_modify(|held| held.retain(|h| *h != call));
     }
     /// Let the next `pass` calls of `call` (`write_batch` or `load_samples`)
     /// through, then fail the `fail` after them, as when the database drops
@@ -114,7 +130,7 @@ impl Drop for StallGate {
     /// A dropped gate leaves the store as it was: calls go through.
     fn drop(&mut self) {
         self.0.shut_after.lock().unwrap().take();
-        self.0.held_call.send_replace(None);
+        self.0.held_calls.send_replace(Vec::new());
         self.0.open.send_replace(true);
     }
 }
@@ -126,7 +142,7 @@ impl Stalled {
             open,
             calls: AtomicUsize::new(0),
             shut_after: std::sync::Mutex::new(None),
-            held_call: tokio::sync::watch::channel(None).0,
+            held_calls: tokio::sync::watch::channel(Vec::new()).0,
             failing: std::sync::Mutex::new(None),
         });
         let stalled = Self {
@@ -156,8 +172,8 @@ impl Stalled {
     /// `call`, the method `name`, once the gate is open.
     async fn call<T>(&self, name: &'static str, call: impl std::future::Future<Output = T>) -> T {
         self.gate.calls.fetch_add(1, Ordering::SeqCst);
-        let mut held = self.gate.held_call.subscribe();
-        let _ = held.wait_for(|held| *held != Some(name)).await;
+        let mut held = self.gate.held_calls.subscribe();
+        let _ = held.wait_for(|held| !held.contains(&name)).await;
         self.until_open().await;
         let answer = call.await;
         let hook = {

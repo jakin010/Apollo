@@ -29,8 +29,8 @@ struct Stored {
 impl Submit {
     /// Stores a Classify task owned by `owner` (the submitting token's
     /// subject; `None` with authentication disabled), with its plan from
-    /// `live` stored as a revision, claimed by this node, which runs it (see
-    /// [`Classified::claim`]). A staged upload is checked against what the
+    /// `live` stored as a revision, claimed by this node and handed to its
+    /// [`RunsSubmitted`](super::RunsSubmitted) once stored (see [`Classified::claim`]). A staged upload is checked against what the
     /// submission expected, and left for the task to read; it is removed when
     /// no task takes it, but kept after a database timeout while the task was
     /// being created, when the task may have been stored.
@@ -47,7 +47,7 @@ impl Submit {
     ///
     /// Once the task is being stored, dropping this future doesn't stop the
     /// store: it finishes in a task of its own, which keeps the upload and the
-    /// place for a task that lands.
+    /// place for a task that lands, and hands the task over to be run.
     pub(crate) async fn classify(
         &self, live: &Live, submission: ClassifySubmission, owner: Option<String>,
     ) -> Result<Classified, EngineError> {
@@ -90,7 +90,8 @@ impl Submit {
         Self::check_input(config, &plan, &input)?;
         let encoded = serde_json::to_vec(&plan).map_err(StorageError::from)?;
         let revision = blake3::hash(&encoded).to_hex().to_string();
-        let reservation = self.admission.admit(live, &Self::models(&plan))?;
+        let models: Vec<String> = plan.models().into_iter().map(ToString::to_string).collect();
+        let reservation = self.admission.admit(live, &models)?;
 
         let mut task = Task::new(
             uuid::Uuid::new_v4().to_string(),
@@ -151,10 +152,12 @@ impl Submit {
                 }
                 self.admission.hold(&task.id, reservation);
                 tracing::info!(task = %task.id, revision = %task.revision, "task submitted");
+                let claim = Claim { token, claimed_at };
+                self.runs.run_submitted(&task.id, claim.clone());
                 Ok(Classified {
                     id: task.id,
                     existing: false,
-                    claim: Some(Claim { token, claimed_at }),
+                    claim: Some(claim),
                 })
             }
             Ok(Err(StorageError::RequestExists(request_id))) => {
@@ -212,18 +215,6 @@ impl Submit {
             )));
         }
         Ok(Some(found.task_id))
-    }
-
-    /// The models `plan` runs, each once, in step order.
-    fn models(plan: &Plan) -> Vec<String> {
-        let mut models: Vec<String> = Vec::new();
-        for step in plan.steps() {
-            let label = step.model.as_str();
-            if !models.iter().any(|m| m == label) {
-                models.push(label.to_string());
-            }
-        }
-        models
     }
 
     /// The plan `choice` names: a configured plan that is enabled, or one

@@ -6,6 +6,7 @@ use apollo_config::Config;
 use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 
+use super::RunsSubmitted;
 use crate::admission::Admission;
 use crate::error::EngineError;
 use crate::uploads::Uploads;
@@ -14,7 +15,7 @@ use crate::uploads::Uploads;
 /// their uploads are staged in, the admission their tasks take a place in,
 /// and the node and process that claim the tasks they store, for
 /// `lease_ttl` (a task whose input is local to the node is also pinned to
-/// it).
+/// it). The tasks it stores go to `runs` to be run.
 #[derive(Clone)]
 pub(crate) struct Submit {
     pub(super) store: Arc<dyn Storage>,
@@ -23,12 +24,13 @@ pub(crate) struct Submit {
     pub(super) node: String,
     pub(super) process: String,
     pub(super) lease_ttl: Duration,
+    pub(super) runs: Arc<dyn RunsSubmitted>,
 }
 
 impl Submit {
     pub(crate) fn new(
         store: Arc<dyn Storage>, uploads: Uploads, admission: Admission, node: impl Into<String>,
-        process: impl Into<String>, lease_ttl: Duration,
+        process: impl Into<String>, lease_ttl: Duration, runs: Arc<dyn RunsSubmitted>,
     ) -> Self {
         Self {
             store,
@@ -37,6 +39,7 @@ impl Submit {
             node: node.into(),
             process: process.into(),
             lease_ttl,
+            runs,
         }
     }
 

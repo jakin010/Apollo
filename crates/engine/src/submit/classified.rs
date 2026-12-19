@@ -3,7 +3,7 @@ use std::time::Instant;
 use crate::Submitted;
 
 /// What a Classify submission gave: its task, and the claim this node took
-/// on it when this call stored it.
+/// on it when this call stored it (the task runs under it already).
 #[derive(Debug)]
 pub(crate) struct Classified {
     pub(crate) id: String,
@@ -15,7 +15,7 @@ pub(crate) struct Classified {
 
 /// The lease a node took on the task it stored: the scheduler runs the task
 /// under its `token`, renewing it from `claimed_at`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Claim {
     pub(crate) token: String,
     /// Taken before the create, so the lease is never thought to last longer

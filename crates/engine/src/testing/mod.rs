@@ -8,6 +8,7 @@
 //!   database
 //! - `live`        — a `Live` snapshot with the new workers over the tiny models
 //! - `fail_finish` — the new store failing finishes, hash writes and deletes
+//! - `recorder`    — a webhook receiver of the new sink that records events
 //! - `held_create` — the new store holding task creates
 //! - `stalled`     — the new store waiting while the database is unreachable
 
@@ -18,6 +19,7 @@ pub mod held_create;
 mod legacy;
 #[cfg(test)]
 pub(crate) mod live;
+pub mod recorder;
 pub mod stalled;
 #[cfg(test)]
 pub(crate) mod store;

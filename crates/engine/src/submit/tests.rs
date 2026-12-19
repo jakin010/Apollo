@@ -9,7 +9,7 @@ use apollo_domain::{Architecture, Input, Label, MediaKind, Url};
 use apollo_storage::Fence;
 use apollo_storage::store::Storage;
 
-use super::{Classified, ClassifySubmission, Content, Submit};
+use super::{Claim, Classified, ClassifySubmission, Content, RunsSubmitted, Submit};
 use crate::StorageError;
 use crate::admission::Admission;
 use crate::catalog::PlanCatalog;
@@ -47,6 +47,14 @@ const MODELS: &str = r#"
 const NODE: &str = "node-a";
 const PROCESS: &str = "process-1";
 
+/// Leaves the tasks submitted unrun: these tests look at the submission
+/// alone.
+struct Unrun;
+
+impl RunsSubmitted for Unrun {
+    fn run_submitted(&self, _task_id: &str, _claim: Claim) {}
+}
+
 fn submit_to(store: Arc<dyn Storage>, tiny: &TinyLive) -> Submit {
     Submit::new(
         store,
@@ -55,6 +63,7 @@ fn submit_to(store: Arc<dyn Storage>, tiny: &TinyLive) -> Submit {
         NODE,
         PROCESS,
         Duration::from_secs(30),
+        Arc::new(Unrun),
     )
 }
 

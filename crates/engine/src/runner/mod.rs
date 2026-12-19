@@ -3,6 +3,8 @@
 //! - `plan_run`    — [`PlanRun`]: the stages of the task's stored plan over
 //!   part 0, each result written under the run's fence
 //! - `part_run`    — one media part: its fetch, once, and its slots
+//! - `finish`      — finishing the task as its run ended, with its
+//!   `threshold_version` and its one FINISHED event
 //! - `cache`       — the content cache by `(content_hash, model, sr1)`, and
 //!   the URL fast path
 //! - `still_image` — a decoded still and its copies at the models' sizes
@@ -12,6 +14,7 @@
 //!   segments
 
 mod cache;
+mod finish;
 mod part_run;
 mod plan_run;
 mod scan;

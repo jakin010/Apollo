@@ -24,8 +24,12 @@
 //!   `max_pending`, overall and per model, until it finishes
 //! - `submit`    — the new path's submissions: the plan resolved and stored
 //!   as a revision, the `request_id` checked, the task stored with its input
+//! - `scheduler` — the new path's scheduler: which tasks this node runs, each
+//!   under its claim, renewed while it runs and fenced once it is lost
 //! - `uploads`   — the new path's uploads: staged to a private folder, hashed
 //!   and checked against what the request expected
+//! - `webhook`   — the new path's webhooks: the sink, its `TaskEvent`, FINISHED
+//!   events delivered from the outbox and PROGRESS pushed best-effort
 //! - `limits`    — memory use and the priority admission gate
 //! - `dto`       — data types: submissions, status, catalog, load, events
 //! - `lifecycle` — starting, serving, draining and stopping
@@ -54,15 +58,20 @@ mod limits;
 mod live;
 mod load;
 mod metrics;
-// The new scheduler runs it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code, unused_imports))]
+// The scheduler runs it, and the engine handle the scheduler; until then
+// only their tests do.
+#[cfg_attr(not(test), expect(dead_code))]
 mod runner;
+// The engine handle runs it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod scheduler;
 // The new server path submits through it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod submit;
 #[cfg_attr(not(test), expect(dead_code))]
 mod uploads;
 mod watch;
+pub mod webhook;
 mod worker;
 // Built by `Live` beside the legacy workers; the new runner and status read them.
 #[cfg_attr(not(test), expect(dead_code))]

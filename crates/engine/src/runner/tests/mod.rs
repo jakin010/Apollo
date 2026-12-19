@@ -1,6 +1,7 @@
 mod bit_identical;
 mod cache;
 mod fence;
+mod finish;
 mod fixture;
 mod plan;
 mod profile;
