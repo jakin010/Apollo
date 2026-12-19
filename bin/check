@@ -8,7 +8,15 @@
 #   bin/check --fixtures   fails on a missing golden fixture instead of
 #                          skipping it (APOLLO_TEST_REQUIRE_FIXTURES=1);
 #                          combines with --fast
+#   bin/check --metal      fails on a skipped Metal test or a missing Metal
+#                          golden fixture instead of skipping it
+#                          (APOLLO_TEST_REQUIRE_METAL=1, APOLLO_TEST_METAL
+#                          unset); combines with --fast and --fixtures
 #   bin/check --help       prints this
+#
+# Without --metal, APOLLO_TEST_METAL=0 in the environment skips the Metal
+# tests and makes test configs resolve `auto` to the CPU, and
+# APOLLO_TEST_REQUIRE_CUDA=1 fails on a skipped CUDA test.
 #
 # The SurrealDB tests need a running server, named by APOLLO_TEST_SURREAL_URL,
 # APOLLO_TEST_SURREAL_USER and APOLLO_TEST_SURREAL_PASS. Without a URL the full
@@ -19,6 +27,12 @@
 # The fixtures privacy check fails on home paths and IPv4, MAC and email
 # shapes in crates/engine/tests/fixtures/, except the exact placeholder
 # values in its allowlist.
+#
+# The release features check fails when a release build of `apollo` (default
+# features, and `--features cuda`) turns on a `test-util` feature through its
+# normal dependencies. `cargo test` and `--all-targets` builds still unify the
+# dev-dependencies' `test-util` into the binary they make; release builds
+# never do.
 #
 # MACOSX_DEPLOYMENT_TARGET is unset, so builds keep the deployment target the
 # toolchain picks, as in the release builds.
@@ -32,11 +46,13 @@ usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' 
 
 fast=0
 fixtures=0
+metal=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h | --help) usage; exit 0 ;;
     --fast) fast=1; shift ;;
     --fixtures) fixtures=1; shift ;;
+    --metal) metal=1; shift ;;
     *) echo "bin/check: unknown argument $1; see bin/check --help" >&2; exit 1 ;;
   esac
 done
@@ -46,6 +62,12 @@ if [ "$fixtures" -eq 1 ]; then
   export APOLLO_TEST_REQUIRE_FIXTURES=1
 else
   unset APOLLO_TEST_REQUIRE_FIXTURES
+fi
+if [ "$metal" -eq 1 ]; then
+  export APOLLO_TEST_REQUIRE_METAL=1
+  unset APOLLO_TEST_METAL
+else
+  unset APOLLO_TEST_REQUIRE_METAL
 fi
 
 results=()
@@ -86,7 +108,27 @@ fixtures_privacy() {
   fi
 }
 
+# Prints each package a release build of apollo turns `test-util` on in, and
+# fails if there is one or cargo tree fails. `{f}` lists every feature a
+# package gets, also those set on the command line.
+release_features() {
+  local features tree found
+  local status=0
+  for features in "" cuda; do
+    tree=$(cargo tree --locked -p apollo --target all -e normal --prefix none \
+      -f '{p} [{f}]' ${features:+--features "$features"}) || return 1
+    found=$(grep -E '[[,]test-util[],]' <<<"$tree" | sed -E 's/ [([].*//' | sort -u)
+    if [ -n "$found" ]; then
+      echo "the release build of apollo${features:+ with --features $features} turns on test-util in:" >&2
+      echo "$found" >&2
+      status=1
+    fi
+  done
+  return "$status"
+}
+
 run "fixtures privacy" fixtures_privacy
+run "release features" release_features
 run "format" cargo fmt --all -- --check
 run "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$fast" -eq 1 ]; then

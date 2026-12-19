@@ -62,7 +62,9 @@ impl LoadKey {
 
 /// What a worker is built with besides the model's config.
 pub(crate) struct WorkerEnv<'a> {
-    pub(crate) kind: apollo_inference::DeviceKind,
+    /// The resolved `[app].device`, which each worker opens its own handle of.
+    pub(crate) device: apollo_domain::model::DeviceSpec,
+    pub(crate) device_kind: apollo_inference::DeviceKind,
     pub(crate) cache_dir: Option<&'a PathBuf>,
     /// Idle-unload timeout in milliseconds, shared so a reload changes it for
     /// every worker.
@@ -74,8 +76,8 @@ pub(crate) struct WorkerEnv<'a> {
 }
 
 impl Registry {
-    /// A worker per enabled model, each with its own `kind` device (never a
-    /// shared one — see [`apollo_inference::open_device`]), loading from the
+    /// A worker per enabled model, each with its own handle of `device` (never
+    /// a shared one — see [`apollo_inference::open_device`]), loading from the
     /// model's `files` (read once, see [`Live::build`](crate::live::Live::build)).
     /// With `previous`, workers whose [`LoadKey`] is unchanged are carried over.
     pub(crate) fn build(
@@ -98,7 +100,7 @@ impl Registry {
                 .as_deref()
                 .and_then(|s| config.strategies.get(s));
             let fingerprint: Option<Arc<str>> = model
-                .output_fingerprint(&key.files, strategy, env.kind)
+                .output_fingerprint(&key.files, strategy, env.device_kind)
                 .map(Arc::from);
             let config_revision: Option<Arc<str>> =
                 model.config_revision(&key.files, strategy).map(Arc::from);
@@ -246,7 +248,8 @@ fn spawn(
 ) -> Result<ModelHandle, EngineError> {
     let cfg = model.clone();
     let files = files.clone();
-    let dev = apollo_inference::open_device(env.kind);
+    let dev = apollo_inference::open_device(label, env.device)
+        .map_err(|error| EngineError::Config(error.to_string()))?;
     let dir = env.cache_dir.cloned();
     let hook = env.load_hook.cloned();
     let name = label.to_string();

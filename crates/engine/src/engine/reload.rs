@@ -41,7 +41,8 @@ impl Engine {
             .idle_ms
             .store(config.idle_ms(), Ordering::Relaxed);
         let env = WorkerEnv {
-            kind: self.inner.device,
+            device: self.inner.device,
+            device_kind: self.inner.device_kind,
             cache_dir: self.inner.cache_dir.as_ref(),
             idle_ms: &self.inner.idle_ms,
             metrics: &self.inner.metrics,

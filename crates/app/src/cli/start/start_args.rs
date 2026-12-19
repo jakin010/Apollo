@@ -6,7 +6,7 @@ use apollo_config::Config;
 use clap::Args;
 
 use super::{ConfigSource, Run};
-use crate::ext::ConfigExt;
+use crate::ext::{ConfigExt, InferenceConfigExt, RuntimeBuilderExt};
 
 /// Set by `start --daemon` for the detached child: the log file it writes to.
 pub(super) const DAEMON_LOG_ENV: &str = "APOLLO_DAEMON_LOG";
@@ -50,8 +50,10 @@ impl StartArgs {
         }
 
         // Foreground: own the runtime so daemonization (above) happens before any
-        // runtime threads exist.
+        // runtime threads exist, and so does the rayon pool.
+        config.inference.init_cpu_threads();
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .user_interactive_qos()
             .enable_all()
             .build()
             .context("building the Tokio runtime")?;

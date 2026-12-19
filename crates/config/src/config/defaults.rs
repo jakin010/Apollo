@@ -5,6 +5,7 @@
 //! section resolve to the same value.
 
 use apollo_domain::Aggregation;
+use apollo_domain::model::DeviceSpec;
 
 pub(crate) fn endpoint() -> String {
     "0.0.0.0".to_string()
@@ -20,6 +21,9 @@ pub(crate) fn idle_timeout() -> u32 {
 }
 pub(crate) fn log_level() -> String {
     "info".to_string()
+}
+pub(crate) fn device() -> DeviceSpec {
+    DeviceSpec::Auto
 }
 pub(crate) fn enabled() -> bool {
     true

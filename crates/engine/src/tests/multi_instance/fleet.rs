@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use apollo_config::{Backend, DevicePreference};
+use apollo_config::Backend;
+use apollo_domain::model::DeviceSpec;
 use apollo_domain::{Item, Task};
 use apollo_storage::testing::SurrealScratch;
 use apollo_storage::{Storage, SurrealStorage, TaskQuery};
@@ -52,7 +53,7 @@ impl Fleet {
         &self, who: &'static str, toml: &str, cache_dir: &Path, kind: SinkKind,
     ) -> Instance {
         let mut config = toml.parse::<apollo_config::Config>().unwrap();
-        config.app.device = DevicePreference::Cpu;
+        config.app.device = DeviceSpec::Cpu;
         // The tests share one process, whose memory isn't any instance's.
         config.app.max_memory = "0".into();
         config.app.max_retries = 0;

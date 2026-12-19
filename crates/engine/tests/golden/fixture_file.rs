@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use apollo_domain::{Classification, Item, ModelOutput, ModelState};
+use apollo_inference::testing::{DeviceTestRules, TestDevice};
 use serde::{Deserialize, Serialize};
 
 use crate::key::Numerics;
@@ -79,6 +80,8 @@ pub(crate) struct Rules {
     pub(crate) require: bool,
     /// `CI`: a missing CPU fixture skips with a GitHub warning.
     pub(crate) ci: bool,
+    /// `APOLLO_TEST_REQUIRE_METAL`: a missing Metal fixture fails.
+    pub(crate) require_metal: bool,
 }
 
 impl Rules {
@@ -99,13 +102,18 @@ impl Rules {
             record: on("APOLLO_RECORD_FIXTURES"),
             require: on("APOLLO_TEST_REQUIRE_FIXTURES"),
             ci: on("CI"),
+            require_metal: DeviceTestRules::from_vars(TestDevice::Metal, &var).required(),
         }
     }
 
     /// What a run does without a fixture file for `numerics` at `shown`.
     fn missing(&self, numerics: &Numerics, shown: &str) -> Outcome {
         if !numerics.is_cpu() {
-            // Required only by `APOLLO_TEST_REQUIRE_METAL` (F-004/R-36).
+            if self.require_metal {
+                return Outcome::Failed(format!(
+                    "no Metal fixture for `{numerics}` ({shown}), and APOLLO_TEST_REQUIRE_METAL is set"
+                ));
+            }
             return Outcome::Skipped(format!(
                 "skipping: no Metal fixture for `{numerics}` ({shown})"
             ));
@@ -570,6 +578,7 @@ mod tests {
             record,
             require,
             ci,
+            require_metal: false,
         }
     }
 
@@ -592,10 +601,18 @@ mod tests {
             rules(true, true, true)
         );
         assert_eq!(
+            vars(&[("APOLLO_TEST_REQUIRE_METAL", "1")]),
+            Rules {
+                require_metal: true,
+                ..Rules::default()
+            }
+        );
+        assert_eq!(
             vars(&[
                 ("APOLLO_RECORD_FIXTURES", "0"),
                 ("APOLLO_TEST_REQUIRE_FIXTURES", ""),
-                ("CI", "false")
+                ("CI", "false"),
+                ("APOLLO_TEST_REQUIRE_METAL", "0")
             ]),
             Rules::default()
         );
@@ -894,7 +911,35 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_metal_fixture_skips_even_when_required() {
+    fn a_missing_metal_fixture_fails_when_metal_is_required() {
+        let root = tempfile::tempdir().unwrap();
+        for ci in [false, true] {
+            let rules = Rules {
+                ci,
+                require_metal: true,
+                ..Rules::default()
+            };
+            let outcome = file(&metal(), 0.5, vec![]).settle(root.path(), rules, &privacy());
+            let Outcome::Failed(message) = outcome else {
+                panic!("didn't fail under {rules:?}: {outcome:?}");
+            };
+            assert!(
+                message.contains("no Metal fixture for `metal-gpu-macos1A1-msl3.2-fastmath`"),
+                "{message}"
+            );
+            assert!(message.contains("APOLLO_TEST_REQUIRE_METAL"), "{message}");
+        }
+        // A missing CPU fixture still follows the CPU rules.
+        let rules = Rules {
+            require_metal: true,
+            ..Rules::default()
+        };
+        let outcome = file(&cpu(), 0.5, vec![]).settle(root.path(), rules, &privacy());
+        assert!(matches!(outcome, Outcome::Skipped(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_missing_metal_fixture_skips_when_only_cpu_fixtures_are_required() {
         let root = tempfile::tempdir().unwrap();
         for rules in [
             Rules::default(),

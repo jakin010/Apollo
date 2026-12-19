@@ -91,6 +91,14 @@ comes back in review after the tests have passed.
   Never let such a feature change what a public constructor does; give tests
   their own helper in the crate's `testing` module, and use `cfg(test)` only
   for the crate's own tests.
+- Leave `MACOSX_DEPLOYMENT_TARGET` unset on macOS: builds keep Rust's
+  per-target default (11.0 on aarch64, 10.12 on x86_64), as `main` has it.
+  A target of 27 or later makes the OS pick a newer Metal language version,
+  which breaks candle's gemm and sdpa shaders (upstream candle #4218), and
+  any other target can change Metal numerics and the golden fixture keys.
+  `.cargo/config.toml` can't set an env var per target, so `bin/check` and
+  the CI and release workflows unset it, and CI checks each macOS binary's
+  minimum OS with `vtool -show-build`.
 
 ## SurrealDB
 

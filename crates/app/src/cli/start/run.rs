@@ -8,11 +8,13 @@ use apollo_engine::{Engine, Lifecycle, Step};
 use apollo_server::AuthInterceptor;
 use tokio::sync::watch;
 
+#[cfg(target_os = "macos")]
+use super::PowerSource;
 use super::start_args::DAEMON_LOG_ENV;
 use super::{ConfigSource, LogFilter, Reloader, StatusSocket};
 use crate::ext::{
-    AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, LifecycleExt,
-    MetricsConfigExt, TlsConfigExt,
+    AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, InferenceConfigExt,
+    LifecycleExt, MetricsConfigExt, TlsConfigExt,
 };
 use crate::monitoring::allow::{Bound, Published};
 use crate::monitoring::metrics;
@@ -44,6 +46,9 @@ impl Run {
         config: Config, config_file: Option<PathBuf>, source: ConfigSource,
     ) -> anyhow::Result<()> {
         let log_filter = LogFilter::init(&config.app.log_level);
+        config.inference.log_cpu_threads();
+        #[cfg(target_os = "macos")]
+        PowerSource::read().warn_on_battery();
         let lc = Lifecycle::new();
         lc.stop_on_signals();
         // First, so probes answer while the steps below run.

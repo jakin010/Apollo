@@ -11,6 +11,7 @@ mod cleanup;
 mod config_revision;
 mod content_hash;
 mod delete;
+mod device;
 mod downloads;
 mod drain;
 mod drain_webhooks;

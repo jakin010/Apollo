@@ -1,6 +1,8 @@
 //! Helpers for tests, compiled for this crate's tests and with the
 //! `test-util` feature (enabled only by other crates' dev-dependencies).
 //!
+//! - `device`   — whether a Metal or CUDA test runs, skips or fails, and the
+//!   override that resolves `auto` to the CPU
 //! - `fake_hub` — a local Hub and cache, and model configs on its repo
 //! - `folder`   — model folders in temp dirs, and model configs on them
 //! - `weights`  — safetensors bytes, and weights that are the same everywhere
@@ -10,6 +12,7 @@
 //! - `paddleocr_vl` — a tiny paddleocr_vl repo
 //! - `tokenizer` — a word-level `tokenizer.json` for the tiny repos
 
+mod device;
 mod fake_hub;
 mod folder;
 mod paddleocr_vl;
@@ -19,6 +22,7 @@ mod tokenizer;
 mod vit;
 mod weights;
 
+pub use device::{AutoOnCpu, DeviceTestRules, DeviceVerdict, TestDevice};
 pub use fake_hub::{
     COMMIT, DROP_CONNECTION, FakeHub, REPO, add_to_cache, cache_with, classifier, model,
 };

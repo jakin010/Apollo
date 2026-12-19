@@ -12,6 +12,8 @@ pub fn engine_with_load_hook(
     webhook: Option<Arc<dyn crate::WebhookSink>>, node: String, lifecycle: crate::Lifecycle,
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> crate::Engine {
+    // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
+    apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
     crate::Engine::build(
         config,
         storage,

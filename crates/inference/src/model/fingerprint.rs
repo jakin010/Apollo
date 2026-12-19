@@ -15,13 +15,11 @@
 //! [`ModelConfigExt::config_revision`]: crate::ModelConfigExt::config_revision
 //! [`PipelineConfigExt::revision`]: crate::PipelineConfigExt::revision
 
-use std::fmt::Write as _;
-
 use sha2::{Digest, Sha256};
 
 use apollo_domain::Architecture;
 
-use crate::DeviceKind;
+use crate::{DeviceKind, DeviceNumerics};
 
 /// The version of Apollo's own output, part of every fingerprint. Bump it when
 /// a code change alters what a successful run outputs for the same bytes and
@@ -58,8 +56,8 @@ pub(crate) fn digest(v: serde_json::Map<String, serde_json::Value>) -> String {
 }
 
 /// What computes the numbers: the device, and on the CPU its architecture
-/// and the speed features in use (they move scores in the last digits): those
-/// compiled in, where they apply at run time. `None` for `pdq`, plain integer
+/// and the speed features in use (they move scores in the last digits), as
+/// [`DeviceNumerics::cpu_flags`] gives them. `None` for `pdq`, plain integer
 /// code whatever it runs on.
 pub(crate) fn numerics(architecture: Architecture, device: DeviceKind) -> Option<String> {
     if architecture == Architecture::Pdq {
@@ -68,51 +66,7 @@ pub(crate) fn numerics(architecture: Architecture, device: DeviceKind) -> Option
     let DeviceKind::Cpu = device else {
         return Some(device.to_string());
     };
-    let mut cpu = format!("cpu-{}", std::env::consts::ARCH);
-    let avx512 = cfg!(feature = "avx512") && x86_has("avx512f");
-    for (on, name) in [
-        // The matmul kernels without FMA are other code (old x86 CPUs).
-        (cfg!(target_arch = "x86_64") && !x86_has("fma"), "no-fma"),
-        (cfg!(feature = "accelerate"), "accelerate"),
-        // Its kernels are picked only on CPUs that have AVX-512.
-        (avx512, "avx512"),
-        // `CANDLE_FAST_GELU=0` (or `false`) turns it off, as candle reads it.
-        (
-            cfg!(feature = "fast-gelu")
-                && !std::env::var("CANDLE_FAST_GELU")
-                    .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")),
-            "fast-gelu",
-        ),
-    ] {
-        if on {
-            cpu.push('+');
-            cpu.push_str(name);
-        }
-    }
-    // Which matmuls the AVX-512 kernels take (the fork's switch).
-    if avx512 && let Ok(factor) = std::env::var("GEMM_X86_V4_FACTOR") {
-        // Writing to a String cannot fail.
-        let _ = write!(cpu, "+v4-factor={}", factor.trim());
-    }
-    Some(cpu)
-}
-
-/// Whether this x86-64 CPU has `feature` (as the matmul kernels check):
-/// `avx512f` or `fma`. False elsewhere.
-fn x86_has(feature: &str) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        match feature {
-            "avx512f" => std::arch::is_x86_feature_detected!("avx512f"),
-            "fma" => std::arch::is_x86_feature_detected!("fma"),
-            _ => false,
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = feature;
-        false
-    }
+    Some(DeviceNumerics::cpu_flags())
 }
 
 /// Drop object members that are null, or empty arrays or objects, at any

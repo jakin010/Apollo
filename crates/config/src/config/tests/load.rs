@@ -88,16 +88,45 @@ fn defaults_apply_to_minimal_model() {
 }
 
 #[test]
-fn device_defaults_to_auto_and_parses_overrides() {
-    use crate::DevicePreference;
+fn app_device_defaults_to_auto() {
+    use apollo_domain::model::DeviceSpec;
 
+    assert_eq!("".parse::<Config>().unwrap().app.device, DeviceSpec::Auto);
     assert_eq!(
-        "".parse::<Config>().unwrap().app.device,
-        DevicePreference::Auto
+        "[app]\n".parse::<Config>().unwrap().app.device,
+        DeviceSpec::Auto
     );
-    let cfg = "[app]\ndevice = \"cpu\"\n".parse::<Config>().unwrap();
-    assert_eq!(cfg.app.device, DevicePreference::Cpu);
-    assert!("[app]\ndevice = \"tpu\"\n".parse::<Config>().is_err());
+}
+
+#[test]
+fn app_device_parses_every_form() {
+    use apollo_domain::model::DeviceSpec;
+
+    for (text, device) in [
+        ("auto", DeviceSpec::Auto),
+        ("cpu", DeviceSpec::Cpu),
+        ("metal", DeviceSpec::Metal(0)),
+        ("metal:1", DeviceSpec::Metal(1)),
+        ("cuda", DeviceSpec::Cuda(0)),
+        ("cuda:0", DeviceSpec::Cuda(0)),
+    ] {
+        let config = format!("[app]\ndevice = \"{text}\"\n")
+            .parse::<Config>()
+            .unwrap();
+        assert_eq!(config.app.device, device, "{text}");
+    }
+}
+
+#[test]
+fn an_unknown_app_device_is_an_error_naming_the_key_and_the_value() {
+    for text in ["tpu", "metal:", "cpu:0", "Metal"] {
+        let error = format!("[app]\ndevice = \"{text}\"\n")
+            .parse::<Config>()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`[app].device`"), "{text}: {error}");
+        assert!(error.contains(&format!("`{text}`")), "{text}: {error}");
+    }
 }
 
 #[test]

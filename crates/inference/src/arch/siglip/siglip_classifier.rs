@@ -12,8 +12,7 @@ use super::mode::Mode;
 use crate::arch::Normalization;
 use crate::error::InferenceError;
 use crate::model::ModelSource;
-use crate::model::fingerprint::numerics;
-use crate::{ImageClassifier, ModelFiles};
+use crate::{DeviceNumerics, ImageClassifier, ModelFiles};
 
 /// Per-label keep threshold for flat mode when the config doesn't set one.
 const DEFAULT_THRESHOLD: f32 = 0.5;
@@ -108,8 +107,14 @@ impl SiglipClassifier {
             source.required_file("tokenizer.json", "siglip needs the fast tokenizer")?;
         let max_len = config.text_config.max_position_embeddings;
         let cache = {
-            let numerics = numerics(cfg.architecture, device.into()).unwrap_or_default();
-            EmbedCache::new(&weights, &tokenizer_path, max_len, &text_inputs, &numerics)
+            let numerics = DeviceNumerics::from(device);
+            EmbedCache::new(
+                &weights,
+                &tokenizer_path,
+                max_len,
+                &text_inputs,
+                numerics.as_str(),
+            )
         };
         let text_embeds = match cache
             .as_ref()

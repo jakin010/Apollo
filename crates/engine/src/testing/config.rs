@@ -51,6 +51,8 @@ pub(crate) const LIMITED: &str = r#"
 
 /// `toml` with the database and cache directory in `dir`.
 pub(crate) fn config_in(dir: &tempfile::TempDir, toml: &str) -> Config {
+    // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
+    apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
     let mut config = toml.parse::<Config>().unwrap();
     config.validate().unwrap();
     config.database = DatabaseConfig {

@@ -91,6 +91,8 @@ impl Fixture {
         dir: tempfile::TempDir, config: Config, sink: Option<Arc<dyn WebhookSink>>,
         double: impl FnOnce(Arc<dyn Storage>) -> (Arc<dyn Storage>, T),
     ) -> (Self, T) {
+        // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
+        apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
         let storage = apollo_storage::open(&config.database).await.unwrap();
         let (store, control) = double(storage.clone());
         let engine = Engine::new(Arc::new(config), store, sink).unwrap();

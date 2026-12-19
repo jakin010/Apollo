@@ -48,6 +48,22 @@ jobs:
           unset MACOSX_DEPLOYMENT_TARGET
           cargo build --release --locked -p apollo --target aarch64-apple-darwin
 
+      # The binary keeps main's minimum OS, Rust's default for the target
+      # (11.0). A target of 27 or later makes the OS pick a Metal language
+      # version that breaks candle's gemm and sdpa shaders.
+      - name: Check the minimum macOS
+        run: |
+          minos=$(vtool -show-build target/aarch64-apple-darwin/release/apollo | awk '
+            $1 == "cmd" { cmd = $2 }
+            cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+            cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }
+          ' | sort -u)
+          echo "apollo's minimum macOS: $minos"
+          if [ "$minos" != "11.0" ]; then
+            echo "::error::apollo's minimum macOS is '$minos', not 11.0"
+            exit 1
+          fi
+
       - name: Package
         run: |
           bash .github/scripts/package.sh aarch64-apple-darwin "${{ github.ref_name }}"
@@ -87,6 +103,22 @@ jobs:
         run: |
           unset MACOSX_DEPLOYMENT_TARGET
           cargo build --release --locked -p apollo --target x86_64-apple-darwin
+
+      # The binary keeps main's minimum OS, Rust's default for the target
+      # (10.12). A target of 27 or later makes the OS pick a Metal language
+      # version that breaks candle's gemm and sdpa shaders.
+      - name: Check the minimum macOS
+        run: |
+          minos=$(vtool -show-build target/x86_64-apple-darwin/release/apollo | awk '
+            $1 == "cmd" { cmd = $2 }
+            cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+            cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }
+          ' | sort -u)
+          echo "apollo's minimum macOS: $minos"
+          if [ "$minos" != "10.12" ]; then
+            echo "::error::apollo's minimum macOS is '$minos', not 10.12"
+            exit 1
+          fi
 
       - name: Package
         run: |

@@ -34,8 +34,11 @@ pub struct Engine {
 
 pub(crate) struct Inner {
     pub(crate) storage: Arc<dyn Storage>,
-    /// Compute backend the workers run on.
-    pub(crate) device: apollo_inference::DeviceKind,
+    /// `[app].device` resolved at build: every worker opens its own handle of
+    /// it (restart-only).
+    pub(crate) device: apollo_domain::model::DeviceSpec,
+    /// The backend of `device`.
+    pub(crate) device_kind: apollo_inference::DeviceKind,
     /// Where model weights are cached (`[app].cache_dir`; restart-only).
     pub(crate) cache_dir: Option<PathBuf>,
     /// Idle-unload timeout in milliseconds, shared with every worker.
@@ -193,15 +196,35 @@ impl Engine {
         node: String, lifecycle: Lifecycle, load_hook: Option<LoadHook>,
         hub_endpoint: Option<String>,
     ) -> Result<Engine, EngineError> {
-        let (_probe, kind) = apollo_inference::select_device(config.app.device);
-        tracing::info!(device = %kind, "selected compute device");
+        // Every enabled model's device is checked before any worker spawns,
+        // so a device that can't be used stops startup before a model loads.
+        for (label, model) in config.models.iter().filter(|(_, model)| model.enabled) {
+            let own = model
+                .device()
+                .transpose()
+                .map_err(|error| EngineError::Config(format!("model '{label}': {error}")))?;
+            apollo_inference::DeviceRule::for_architecture(model.architecture)
+                .check(label, own, config.app.device)
+                .map_err(|error| EngineError::Config(error.to_string()))?;
+            if let Some(own) = own {
+                tracing::info!(
+                    model = %label,
+                    device = %own,
+                    "checked the model's own device; its worker runs on `[app].device` until \
+                     workers open their model's device"
+                );
+            }
+        }
+        let (device, device_kind) = config.app_device()?;
+        tracing::info!(%device, "selected compute device");
 
         let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
         let idle_ms = Arc::new(AtomicU64::new(config.idle_ms()));
         let metrics = metrics::Metrics::new();
         let preloaded = Arc::new(tokio::sync::Notify::new());
         let env = WorkerEnv {
-            kind,
+            device,
+            device_kind,
             cache_dir: cache_dir.as_ref(),
             idle_ms: &idle_ms,
             metrics: &metrics,
@@ -224,7 +247,8 @@ impl Engine {
         let engine = Engine {
             inner: Arc::new(Inner {
                 storage,
-                device: kind,
+                device,
+                device_kind,
                 cache_dir,
                 idle_ms,
                 live: RwLock::new(Arc::new(live)),

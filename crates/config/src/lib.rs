@@ -37,9 +37,9 @@ pub use model::{
 pub use pipeline::{PipelineConfig, PipelineStep, StepModels, StopIf};
 pub use plan::{CompiledPlan, PlanConfig, PlanError, PlanProblem, PlanStage, PlanStep};
 pub use sections::{
-    AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, DatabaseConfig, DevicePreference,
-    HealthConfig, InferenceConfig, LimitsConfig, MetricsConfig, PostgresConfig, SqliteConfig,
-    SurrealdbConfig, TlsConfig, WebhookConfig,
+    AppConfig, AuthConfig, Backend, BlocklistConfig, CacheConfig, DatabaseConfig, HealthConfig,
+    InferenceConfig, LimitsConfig, MetricsConfig, PostgresConfig, SqliteConfig, SurrealdbConfig,
+    TlsConfig, WebhookConfig,
 };
 pub use strategy::{SamplingKind, SamplingStep, StrategyConfig};
 pub use values::{Allowlist, Duration, DurationError, Secret};

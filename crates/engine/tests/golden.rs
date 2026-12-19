@@ -1,15 +1,15 @@
 //! Golden fixtures (F-004/R-34, R-35): cases run through the engine on the
 //! tiny test models, their scores and `triggered_labels` compared bit for bit
 //! with `tests/fixtures/<numerics>/<family>.json`, the file for the device
-//! the case ran on. `<numerics>` is the F-004/R-26 string, built in
-//! `golden/key.rs`.
+//! the case ran on. `<numerics>` is the F-004/R-26 string, the
+//! `DeviceNumerics` of the opened device (`golden/key.rs`).
 //!
 //! Each family runs on the CPU, and on Metal when a Metal device opens. On
 //! the CPU it runs in two child runs of this binary, at 1 thread and at more
 //! (`golden/threads.rs`), and a line says whether the thread count changes
-//! its scores; only when it does, the key carries `+threads=<n>`. On Metal a
-//! line says which language version the OS picks and whether bf16 kernels
-//! run on it (`golden/metal.rs`).
+//! its scores. The key carries no thread count (F-004 spec §12), so two runs
+//! that differ fail. On Metal a line says whether bf16 kernels run at the
+//! key's language version (`golden/metal.rs`).
 //!
 //! - `APOLLO_RECORD_FIXTURES=1` writes the files of this machine's keys
 //!   instead of comparing with them, each after the privacy check in
@@ -21,7 +21,11 @@
 //! - Without a file for its key a family skips, naming the key.
 //!   `APOLLO_TEST_REQUIRE_FIXTURES=1` (`bin/check --fixtures`) makes a missing
 //!   CPU file fail; with `CI` set a missing CPU file skips with a GitHub
-//!   `::warning::` line. A missing Metal file always skips here.
+//!   `::warning::` line. A missing Metal file fails only under
+//!   `APOLLO_TEST_REQUIRE_METAL=1` (`bin/check --metal`).
+//! - A family skips Metal when no Metal device opens, or under
+//!   `APOLLO_TEST_METAL=0`; `APOLLO_TEST_REQUIRE_METAL=1` fails instead
+//!   (`apollo_inference::testing::TestDevice`).
 //! - `CANDLE_FAST_GELU`, `GEMM_X86_V4_FACTOR` and
 //!   `CANDLE_METAL_ENABLE_FAST_MATH` change the key, as they change scores.
 //!   So do the engine's `avx512` and `fast-gelu` features
@@ -57,11 +61,13 @@ use apollo_config::{Config, DatabaseConfig, SqliteConfig};
 use apollo_domain::{Input, MediaKind};
 use apollo_engine::testing::{offline_engine, wait_terminal};
 use apollo_engine::{Run, Submission};
-use apollo_inference::testing::{COMMIT, TEXT_VOCAB, text_config, text_weights};
-use apollo_inference::{DeviceKind, open_device};
+use apollo_inference::testing::{
+    AutoOnCpu, COMMIT, DeviceTestRules, TEXT_VOCAB, TestDevice, text_config, text_weights,
+};
+use candle_core::Device;
 
 use fixture_file::{CaseResult, FixtureFile, Outcome, Rules};
-use key::{CpuProbe, MetalProbe, Numerics};
+use key::Numerics;
 use metal::Bf16Probe;
 use privacy::Privacy;
 use threads::{ChildRun, ThreadFinding};
@@ -74,17 +80,14 @@ enum Target {
 }
 
 impl Target {
-    /// The key of this device, or `None` when it can't run here.
-    fn numerics(self) -> Option<Numerics> {
+    /// The key of this device for `family`, or `None` when the family
+    /// skips it, as [`TestDevice::open`] says.
+    fn numerics(self, family: &str) -> Option<Numerics> {
         match self {
-            Self::Cpu => Some(Numerics::cpu(&CpuProbe::current())),
-            Self::Metal => {
-                let opened = DeviceKind::from(&open_device(DeviceKind::Metal));
-                if opened != DeviceKind::Metal {
-                    return None;
-                }
-                MetalProbe::current().map(|probe| Numerics::metal(&probe))
-            }
+            Self::Cpu => Some(Numerics::of(&Device::Cpu)),
+            Self::Metal => TestDevice::Metal
+                .open(&format!("golden {family} on Metal"))
+                .map(|device| Numerics::of(&device)),
         }
     }
 
@@ -202,8 +205,7 @@ fn text_repo(architecture: &str) -> Files {
 /// files. `test` is the name of the calling test, which a CPU run starts
 /// again in its child runs.
 async fn golden(target: Target, test: &str, family: &str, cases: &[Case]) {
-    let Some(numerics) = target.numerics() else {
-        say(&format!("skipping {family} on {target:?}: no device opens"));
+    let Some(numerics) = target.numerics(family) else {
         return;
     };
     if let Some(output) = ChildRun::output_from_env() {
@@ -247,7 +249,7 @@ async fn run_all(target: Target, cases: &[Case]) -> Vec<CaseResult> {
 }
 
 /// The CPU runs of `test` at 1 thread and at candle's own count (at least
-/// 2), keyed as their [`ThreadFinding`] says.
+/// 2), as their [`ThreadFinding`] settles them.
 fn thread_runs(test: &str, family: &str) -> Vec<FixtureFile> {
     let dir = tempfile::tempdir().unwrap();
     let exe = std::env::current_exe().unwrap();
@@ -257,9 +259,11 @@ fn thread_runs(test: &str, family: &str) -> Vec<FixtureFile> {
     };
     let runs = [(one.threads, ran(&one)), (many.threads, ran(&many))];
     let finding = ThreadFinding::new(&runs[0].1, &runs[1].1);
-    let probe = CpuProbe::current();
-    say(&finding.summary(family, &probe, [one.threads, many.threads]));
-    finding.files(&probe, family, runs)
+    let key = Numerics::of(&Device::Cpu);
+    say(&finding.summary(family, &key, [one.threads, many.threads]));
+    finding
+        .files(family, runs)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// A line on standard output that the test harness doesn't capture, so a
@@ -335,12 +339,31 @@ fn scores_at(result: &CaseResult, model: &str, at: &str) -> Vec<(String, f32)> {
 
 #[test]
 fn metal_reports_its_language_version_and_whether_bf16_kernels_run() {
-    let device = open_device(DeviceKind::Metal);
-    let probe = MetalProbe::current();
-    match probe {
-        Some(probe) if DeviceKind::from(&device) == DeviceKind::Metal => {
-            say(&Bf16Probe::run(&device).summary(&probe));
-        }
-        _ => say("skipping the Metal bf16 probe: no Metal device opens"),
+    if let Some(device) = TestDevice::Metal.open("the Metal bf16 probe") {
+        say(&Bf16Probe::run(&device).summary(&Numerics::of(&device)));
+    }
+}
+
+/// F-004/R-36: under `APOLLO_TEST_METAL=0` an engine from the test
+/// constructors resolves `auto` to the CPU; without it nothing in this binary
+/// turns the override on.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_resolves_to_the_cpu_exactly_when_metal_tests_are_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: Config = "[app]\ndevice = \"auto\"\n".parse().unwrap();
+    config.validate().unwrap();
+    config.database = DatabaseConfig {
+        sqlite: Some(SqliteConfig {
+            path: dir.path().join("apollo.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let engine = offline_engine(Arc::new(config), storage, None).unwrap();
+    let off = DeviceTestRules::from_env(TestDevice::Metal).off();
+    assert_eq!(AutoOnCpu::is_on(), off);
+    if off {
+        assert_eq!(engine.status().await.device, "cpu");
     }
 }

@@ -27,6 +27,8 @@ pub fn offline_engine_with_lifecycle(
     config: Arc<apollo_config::Config>, storage: Arc<dyn Storage>,
     webhook: Option<Arc<dyn crate::WebhookSink>>, node: String, lifecycle: crate::Lifecycle,
 ) -> Result<crate::Engine, crate::EngineError> {
+    // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
+    apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
     crate::Engine::build(
         config,
         storage,

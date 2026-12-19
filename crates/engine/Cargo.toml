@@ -61,7 +61,7 @@ accelerate = ["apollo-inference/accelerate"]
 avx512 = ["apollo-inference/avx512"]
 fast-gelu = ["apollo-inference/fast-gelu"]
 # `apollo_engine::testing`, for other crates' tests only.
-test-util = []
+test-util = ["apollo-inference/test-util"]
 
 [lints]
 workspace = true

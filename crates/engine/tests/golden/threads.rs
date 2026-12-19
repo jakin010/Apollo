@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::fixture_file::FixtureFile;
-use crate::key::{CpuProbe, Numerics};
+use crate::key::Numerics;
 
 /// Set only in a child run: the file it writes its results to.
 pub(crate) const CHILD_OUTPUT: &str = "APOLLO_GOLDEN_CHILD_OUTPUT";
@@ -113,43 +113,39 @@ impl ThreadFinding {
         }
     }
 
-    /// The fixture files to settle, from the `runs` of `family`: the first
-    /// run's under the key without a thread count when the two match, each
-    /// run's under its own `+threads=<n>` key when they differ.
+    /// The fixture files to settle, from the `runs` of `family`, each keyed
+    /// by its child run's `numerics`. Under one key (the key carries no
+    /// thread count, F-004 spec §12) the runs must match, and then the first
+    /// is settled; runs under two keys are each settled under their own.
     pub(crate) fn files(
-        &self, probe: &CpuProbe, family: &str, runs: [(usize, FixtureFile); 2],
-    ) -> Vec<FixtureFile> {
-        let keyed = |threads: Option<usize>, file: FixtureFile| {
-            let probe = CpuProbe {
-                threads,
-                ..probe.clone()
-            };
-            FixtureFile::new(&Numerics::cpu(&probe), family, file.cases)
-        };
+        &self, family: &str, runs: [(usize, FixtureFile); 2],
+    ) -> Result<Vec<FixtureFile>, String> {
+        let [(one_threads, one), (many_threads, many)] = runs;
+        if one.numerics != many.numerics {
+            return Ok(vec![one, many]);
+        }
         match self {
-            Self::Same => {
-                let [(_, one), _] = runs;
-                vec![keyed(None, one)]
-            }
-            Self::Differ(_) => runs
-                .into_iter()
-                .map(|(threads, file)| keyed(Some(threads), file))
-                .collect(),
+            Self::Same => Ok(vec![one]),
+            Self::Differ(_) => Err(format!(
+                "`{family}` on `{}` gives other scores at {many_threads} threads than at {one_threads}, \
+                 but its numerics carry no thread count: T0 found the thread count doesn't change scores \
+                 (F-004 spec §12)",
+                one.numerics
+            )),
         }
     }
 
     /// The run's answer to whether the thread count changes scores, and the
     /// differences when it does.
-    pub(crate) fn summary(&self, family: &str, probe: &CpuProbe, counts: [usize; 2]) -> String {
+    pub(crate) fn summary(&self, family: &str, key: &Numerics, counts: [usize; 2]) -> String {
         let [one, many] = counts;
-        let key = Numerics::cpu(probe);
         match self {
             Self::Same => format!(
                 "thread count: no, `{family}` on `{key}` gives the same scores at {one} and {many} threads"
             ),
             Self::Differ(differences) => {
                 let mut summary = format!(
-                    "thread count: yes, `{family}` on `{key}` gives other scores at {many} threads (here) than at {one} (in the fixture), so the key gets `+threads=<n>`:"
+                    "thread count: yes, `{family}` on `{key}` gives other scores at {many} threads (here) than at {one} (in the fixture):"
                 );
                 for difference in differences {
                     summary.push_str("\n  ");
@@ -168,22 +164,21 @@ mod tests {
     use super::*;
     use crate::fixture_file::{CaseResult, ModelScores};
 
-    fn probe() -> CpuProbe {
-        CpuProbe {
-            arch: "aarch64".into(),
-            accelerate: true,
-            os_build: Some("25A354".into()),
-            ..CpuProbe::default()
-        }
+    fn key() -> Numerics {
+        Numerics::Cpu("cpu-aarch64+accelerate-macos25A354".into())
     }
 
     fn file(score: f32) -> FixtureFile {
+        keyed(&key(), score)
+    }
+
+    fn keyed(key: &Numerics, score: f32) -> FixtureFile {
         let output = ModelOutput::Classification(Classification {
             predictions: vec![Prediction::new(1, "nsfw", score)],
             ..Classification::default()
         });
         FixtureFile::new(
-            &Numerics::cpu(&probe()),
+            key,
             "vit",
             vec![CaseResult {
                 name: "image".into(),
@@ -287,11 +282,11 @@ mod tests {
     fn matching_runs_settle_one_file_under_the_key_without_threads() {
         let finding = ThreadFinding::new(&file(0.5), &file(0.5));
         assert_eq!(finding, ThreadFinding::Same);
-        let files = finding.files(&probe(), "vit", [(1, file(0.5)), (8, file(0.5))]);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].numerics, "cpu-aarch64+accelerate-macos25A354");
-        assert_eq!(files[0], file(0.5));
-        let summary = finding.summary("vit", &probe(), [1, 8]);
+        let files = finding
+            .files("vit", [(1, file(0.5)), (8, file(0.5))])
+            .unwrap();
+        assert_eq!(files, [file(0.5)]);
+        let summary = finding.summary("vit", &key(), [1, 8]);
         assert_eq!(
             summary,
             "thread count: no, `vit` on `cpu-aarch64+accelerate-macos25A354` gives the same scores at 1 and 8 threads"
@@ -299,31 +294,41 @@ mod tests {
     }
 
     #[test]
-    fn differing_runs_settle_each_under_its_own_thread_key_and_name_the_case() {
+    fn differing_runs_under_one_key_fail_naming_the_family_and_counts() {
         let finding = ThreadFinding::new(&file(0.5), &file(0.25));
         let ThreadFinding::Differ(differences) = &finding else {
             panic!("{finding:?}");
         };
         assert_eq!(differences.len(), 1, "{differences:?}");
-        let files = finding.files(&probe(), "vit", [(1, file(0.5)), (8, file(0.25))]);
-        let keys: Vec<&str> = files.iter().map(|f| f.numerics.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "cpu-aarch64+accelerate+threads=1-macos25A354",
-                "cpu-aarch64+accelerate+threads=8-macos25A354"
-            ]
+        let error = finding
+            .files("vit", [(1, file(0.5)), (8, file(0.25))])
+            .unwrap_err();
+        assert!(
+            error.starts_with(
+                "`vit` on `cpu-aarch64+accelerate-macos25A354` gives other scores at 8 threads than at 1"
+            ),
+            "{error}"
         );
-        assert_eq!(files[0].cases, file(0.5).cases);
-        assert_eq!(files[1].cases, file(0.25).cases);
-        assert!(files.iter().all(|f| f.family == "vit"));
-        let summary = finding.summary("vit", &probe(), [1, 8]);
+        assert!(error.contains("numerics carry no thread count"), "{error}");
+        let summary = finding.summary("vit", &key(), [1, 8]);
         assert!(summary.starts_with("thread count: yes, `vit`"), "{summary}");
         assert!(summary.contains("at 8 threads"), "{summary}");
         assert!(
             summary.contains("\n  case `image`, model `vit`"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn runs_under_their_own_thread_keys_settle_each_under_its_key() {
+        let one = keyed(&Numerics::Cpu("cpu-aarch64+threads=1".into()), 0.5);
+        let many = keyed(&Numerics::Cpu("cpu-aarch64+threads=8".into()), 0.25);
+        for finding in [ThreadFinding::new(&one, &many), ThreadFinding::Same] {
+            let files = finding
+                .files("vit", [(1, one.clone()), (8, many.clone())])
+                .unwrap();
+            assert_eq!(files, [one.clone(), many.clone()]);
+        }
     }
 
     #[test]

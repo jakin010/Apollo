@@ -1,12 +1,12 @@
 //! Whether bf16 kernels run on a device (F-004/R-34, for M3): Metal has
 //! them only from language version 3.1, and candle compiles its kernels at
-//! the version the OS picks. A missing kernel is a finding, not a failure.
+//! the fork's pinned version (the key's `msl` part). A missing kernel is a finding, not a failure.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use candle_core::{DType, Device, Tensor};
 
-use crate::key::MetalProbe;
+use crate::key::Numerics;
 
 /// What a small bf16 cast and matmul through candle did on a device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,15 +54,13 @@ impl Bf16Probe {
         }
     }
 
-    pub(crate) fn summary(&self, metal: &MetalProbe) -> String {
+    pub(crate) fn summary(&self, metal: &Numerics) -> String {
         let shown = |result: &Result<(), String>| match result {
             Ok(()) => "runs".to_string(),
             Err(e) => format!("doesn't run ({})", e.lines().next().unwrap_or_default()),
         };
         format!(
-            "metal on {}: the OS picks the language version {}; a bf16 cast {}, a bf16 matmul {}",
-            metal.architecture,
-            metal.language(),
+            "metal on `{metal}`: a bf16 cast {}, a bf16 matmul {}",
             shown(&self.cast),
             shown(&self.matmul)
         )
@@ -73,13 +71,8 @@ impl Bf16Probe {
 mod tests {
     use super::*;
 
-    fn metal() -> MetalProbe {
-        MetalProbe {
-            architecture: "applegpu_g13s".into(),
-            os_build: "25A354".into(),
-            language_version: (3 << 16) | 1,
-            fast_math_env: None,
-        }
+    fn metal() -> Numerics {
+        Numerics::Metal("metal-applegpu_g13s-macos25A354-msl3.1-fastmath".into())
     }
 
     #[test]
@@ -89,7 +82,7 @@ mod tests {
         assert_eq!(probe.matmul, Ok(()));
         assert_eq!(
             probe.summary(&metal()),
-            "metal on applegpu_g13s: the OS picks the language version msl3.1; a bf16 cast runs, a bf16 matmul runs"
+            "metal on `metal-applegpu_g13s-macos25A354-msl3.1-fastmath`: a bf16 cast runs, a bf16 matmul runs"
         );
     }
 
@@ -101,7 +94,7 @@ mod tests {
         };
         assert_eq!(
             probe.summary(&metal()),
-            "metal on applegpu_g13s: the OS picks the language version msl3.1; a bf16 cast runs, a bf16 matmul doesn't run (no function bgemm)"
+            "metal on `metal-applegpu_g13s-macos25A354-msl3.1-fastmath`: a bf16 cast runs, a bf16 matmul doesn't run (no function bgemm)"
         );
     }
 }

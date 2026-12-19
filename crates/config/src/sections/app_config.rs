@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use apollo_domain::model::DeviceSpec;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::defaults;
 use crate::values::size_or_default;
@@ -43,9 +44,14 @@ pub struct AppConfig {
     /// retries.
     #[serde(default = "crate::config::defaults::max_retries")]
     pub max_retries: u32,
-    /// Compute backend for the model workers. `auto` picks CUDA → Metal → CPU.
-    #[serde(default)]
-    pub device: DevicePreference,
+    /// The device models without `[models.x].device` run on: `auto`, `cpu`,
+    /// `metal`, `metal:N`, `cuda` or `cuda:N`. `auto` picks CUDA, then Metal,
+    /// then the CPU; any other device opens as named or fails.
+    #[serde(
+        default = "crate::config::defaults::device",
+        deserialize_with = "app_device"
+    )]
+    pub device: DeviceSpec,
     /// This instance's name among instances sharing one database (letters,
     /// digits, `.`, `_`, `-`; at most 64). Its node-local inputs (uploads,
     /// local files) stay with this name. Defaults to an id kept in the state
@@ -92,7 +98,7 @@ impl Default for AppConfig {
             max_memory: defaults::max_memory(),
             max_pending: defaults::max_pending(),
             max_retries: defaults::max_retries(),
-            device: DevicePreference::Auto,
+            device: defaults::device(),
             node_id: None,
             drain_delay_secs: 0,
             drain_timeout_secs: defaults::drain_timeout_secs(),
@@ -102,17 +108,9 @@ impl Default for AppConfig {
     }
 }
 
-/// Which compute backend to run models on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DevicePreference {
-    /// The best backend that initializes: CUDA, then Metal, then CPU.
-    #[default]
-    Auto,
-    /// Always the CPU, even when a GPU is available.
-    Cpu,
-    /// Metal (macOS); falls back to CPU if it cannot be initialized.
-    Metal,
-    /// CUDA (`cuda` builds); falls back to CPU if it cannot be initialized.
-    Cuda,
+/// Reads `[app].device`, with an error that names the key.
+fn app_device<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceSpec, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    text.parse()
+        .map_err(|error| serde::de::Error::custom(format!("`[app].device`: {error}")))
 }

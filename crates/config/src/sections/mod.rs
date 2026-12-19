@@ -13,7 +13,7 @@ mod metrics_config;
 mod tls_config;
 mod webhook_config;
 
-pub use app_config::{AppConfig, DevicePreference};
+pub use app_config::AppConfig;
 pub use auth_config::AuthConfig;
 pub use blocklist_config::BlocklistConfig;
 pub use cache_config::CacheConfig;
