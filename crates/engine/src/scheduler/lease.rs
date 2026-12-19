@@ -12,6 +12,9 @@ pub(crate) struct RunLease {
     pub(crate) task_id: String,
     /// The claim: fences the run's writes.
     pub(crate) token: String,
+    /// The task's input is an upload staged on this node: no other instance
+    /// can run it, so a drain keeps the run instead of handing it back.
+    pub(crate) pinned_here: bool,
     /// Stops the run's steps at their next check: a cancel, or the claim
     /// found lost.
     pub(crate) cancel: CancelToken,
@@ -23,6 +26,9 @@ pub(crate) struct RunLease {
     /// it writes no cancelled results; its writes stop landing once the claim
     /// is handed back or taken over.
     lapsed: AtomicBool,
+    /// The run has begun its task: it moved it to processing, or finishes it
+    /// as cancelled. A drain hands back the claims of runs that haven't.
+    started: AtomicBool,
     /// When the last renewal known to have held the claim (or the claim's
     /// own write) was sent: on the database's clock the lease lasts at least
     /// the lease's length from then.
@@ -37,14 +43,19 @@ pub(crate) struct Registered {
 }
 
 impl RunLease {
-    /// The claim `token` on `task_id`, whose write was sent at `claimed_at`.
-    pub(super) fn new(task_id: &str, token: String, claimed_at: Instant) -> Self {
+    /// The claim `token` on `task_id`, whose write was sent at `claimed_at`;
+    /// `pinned_here` when the task's input is staged on this node.
+    pub(super) fn new(
+        task_id: &str, token: String, claimed_at: Instant, pinned_here: bool,
+    ) -> Self {
         Self {
             task_id: task_id.to_string(),
             token,
+            pinned_here,
             cancel: CancelToken::new(),
             lost: AtomicBool::new(false),
             lapsed: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             confirmed: Mutex::new(claimed_at),
         }
     }
@@ -59,6 +70,15 @@ impl RunLease {
 
     pub(crate) fn lapsed(&self) -> bool {
         self.lapsed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    /// The run has begun its task.
+    pub(super) fn start(&self) {
+        self.started.store(true, Ordering::SeqCst);
     }
 
     /// Whether the claim is still renewed: neither lost nor lapsed.
@@ -113,5 +133,7 @@ impl Drop for Registered {
         {
             runs.remove(&self.lease.task_id);
         }
+        drop(runs);
+        self.shared.ended.notify_waiters();
     }
 }

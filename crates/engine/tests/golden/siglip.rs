@@ -1,11 +1,10 @@
 //! The siglip family: the tiny siglip on images and on a Mean video scan.
 
 use apollo_domain::MediaKind;
-use apollo_engine::Run;
 use apollo_inference::testing::{REPO, tiny_siglip_repo};
 
 use crate::fixture_file::CaseResult;
-use crate::{Case, Target, golden, have_ffmpeg, pattern, ppm, scores_at, video};
+use crate::{Case, Target, golden, have_ffmpeg, models, pattern, ppm, scores_at, video};
 
 /// The trigger's threshold: one frame of the video scores above it, the
 /// video's mean below it.
@@ -30,7 +29,7 @@ fn image(name: &'static str, seed: u32) -> Case {
         repos: vec![(REPO, tiny_siglip_repo())],
         upload: ppm(8, 8, &pattern(8, 8, seed)),
         kind: MediaKind::Image,
-        run: Run::Models(vec!["siglip".into()]),
+        plan: models(&["siglip"]),
         shape: None,
     }
 }
@@ -51,7 +50,7 @@ fn mean_video() -> Case {
         repos: vec![(REPO, tiny_siglip_repo())],
         upload: video(8, 8, &scenes),
         kind: MediaKind::Video,
-        run: Run::Models(vec!["siglip".into()]),
+        plan: models(&["siglip"]),
         shape: Some(one_frame_above_the_trigger_and_the_mean_below),
     }
 }

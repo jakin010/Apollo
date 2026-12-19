@@ -11,6 +11,7 @@ mod counter_vec;
 mod histogram;
 mod list_metrics;
 mod metrics;
+mod model_device;
 mod model_metrics;
 mod writer;
 
@@ -21,5 +22,6 @@ pub(crate) use counter_vec::CounterVec;
 pub(crate) use histogram::Histogram;
 pub(crate) use list_metrics::ListMetrics;
 pub(crate) use metrics::Metrics;
+pub(crate) use model_device::ModelDevice;
 pub(crate) use model_metrics::ModelMetrics;
 pub(crate) use writer::Writer;

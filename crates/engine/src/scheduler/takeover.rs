@@ -46,6 +46,34 @@ impl Takeover {
 }
 
 impl Scheduler {
+    /// Runs a claim pass every [`Scheduler::renew_every`], taking over the
+    /// tasks of instances that stopped (a shared database): every one this
+    /// node may take while it takes work over, its own pinned ones while it
+    /// is drained by hand. While it drains or stops it takes nothing, but
+    /// keeps reading, so its contact with the database stays current. Ends
+    /// once the scheduler stops (see [`Scheduler::hand_back_within`]).
+    pub(crate) fn spawn_takeover(&self) -> tokio::task::JoinHandle<()> {
+        let scheduler = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(scheduler.renew_every());
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if scheduler.closing() {
+                    return;
+                }
+                if scheduler.scope().is_none() {
+                    scheduler.keep_in_touch().await;
+                    continue;
+                }
+                if let Err(e) = scheduler.claim_pass().await {
+                    tracing::warn!(error = %e, "could not look for tasks to take over");
+                }
+            }
+        })
+    }
+
     /// The claims a pass may take: every unfinished task on a database only
     /// this process uses; on a shared one those nobody holds, and also those
     /// whose lease lapsed once this node has been in touch with the database

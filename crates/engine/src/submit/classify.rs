@@ -136,7 +136,8 @@ impl Submit {
         let token = uuid::Uuid::new_v4().to_string();
         let lease = Lease::new(&token, &self.node, &self.process, self.lease_ttl);
         // An upload is on this node's disk: only this node can run the task.
-        let pin = upload.as_ref().map(|_| self.node.as_str());
+        let pinned_here = upload.is_some();
+        let pin = pinned_here.then_some(self.node.as_str());
         let claimed_at = Instant::now();
         let created = Submit::within(config, async {
             Ok(self
@@ -152,7 +153,11 @@ impl Submit {
                 }
                 self.admission.hold(&task.id, reservation);
                 tracing::info!(task = %task.id, revision = %task.revision, "task submitted");
-                let claim = Claim { token, claimed_at };
+                let claim = Claim {
+                    token,
+                    claimed_at,
+                    pinned_here,
+                };
                 self.runs.run_submitted(&task.id, claim.clone());
                 Ok(Classified {
                     id: task.id,

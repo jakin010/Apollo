@@ -7,6 +7,8 @@
 //! - `store`       — the new store on a throwaway SQLite file or SurrealDB
 //!   database
 //! - `live`        — a `Live` snapshot with the new workers over the tiny models
+//! - `fixture`     — the new path composed: store, `Live`, submit, scheduler,
+//!   runner and webhooks
 //! - `fail_finish` — the new store failing finishes, hash writes and deletes
 //! - `recorder`    — a webhook receiver of the new sink that records events
 //! - `held_create` — the new store holding task creates
@@ -15,6 +17,7 @@
 #[cfg(test)]
 pub(crate) mod config;
 pub mod fail_finish;
+pub mod fixture;
 pub mod held_create;
 mod legacy;
 #[cfg(test)]

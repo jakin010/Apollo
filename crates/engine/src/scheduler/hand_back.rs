@@ -1,6 +1,8 @@
 //! Handing claims back, so another instance may take their tasks at once,
 //! and its claim counts no attempt.
 
+use std::sync::Arc;
+
 use apollo_storage::dto::Held;
 
 use super::{RunLease, Scheduler};
@@ -67,9 +69,15 @@ impl Scheduler {
     /// the next hand-back, as when their renewals go unconfirmed.
     pub(crate) async fn hand_back_all(&self) -> u64 {
         let _pass = self.shared.takeover.pass.lock().await;
-        let runs = self.runs();
+        self.hand_back_runs(&self.runs()).await
+    }
+
+    /// Stops `runs` and hands their claims back, with those waiting for it,
+    /// as [`Scheduler::hand_back_all`] does for every run. The caller holds
+    /// the pass lock.
+    pub(super) async fn hand_back_runs(&self, runs: &[Arc<RunLease>]) -> u64 {
         let mut held: Vec<Held> = Vec::with_capacity(runs.len());
-        for run in &runs {
+        for run in runs {
             self.shared.admission.release(&run.task_id);
             held.push(run.held());
         }
@@ -88,7 +96,7 @@ impl Scheduler {
                     .hand_back()
                     .retain(|waiting| !held.contains(waiting));
                 // Nothing a run writes lands any more: no need to wait for it.
-                for run in &runs {
+                for run in runs {
                     run.lose();
                 }
                 if released > 0 {
@@ -100,7 +108,7 @@ impl Scheduler {
                 self.connected(false);
                 tracing::warn!(error = %e, "could not hand tasks back; handing them back once the database answers");
                 let mut waiting = self.shared.hand_back();
-                for run in &runs {
+                for run in runs {
                     run.lapse();
                     let claim = run.held();
                     if !waiting.contains(&claim) {

@@ -15,6 +15,7 @@ use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, WorkerSpec};
 use crate::dto::WorkerSnapshot;
 use crate::error::EngineError;
+use crate::metrics::ModelDevice;
 
 /// Async-side handle to a model worker.
 pub(crate) struct ModelHandle {
@@ -33,6 +34,7 @@ impl ModelHandle {
         let numerics = DeviceNumerics::from(&device);
         let (tx, rx) = crossbeam_channel::unbounded::<Job>();
         let stats = Arc::new(WorkerStats::default());
+        stats.device.set(spec.device.spec, &device);
         stats
             .preload_attempted
             .store(!spec.preloads(), Ordering::SeqCst);
@@ -54,6 +56,11 @@ impl ModelHandle {
     /// What computes the model's numbers on the device the worker opened.
     pub(crate) fn numerics(&self) -> &DeviceNumerics {
         &self.numerics
+    }
+
+    /// The device the worker has open.
+    pub(crate) fn device(&self) -> &ModelDevice {
+        &self.stats.device
     }
 
     pub(crate) fn snapshot(&self) -> WorkerSnapshot {

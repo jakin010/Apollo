@@ -29,7 +29,7 @@ async fn renewal_extends_held_leases() {
         )
         .await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, ttl);
-        let run = scheduler.register("renewed", "held".into(), Instant::now());
+        let run = scheduler.register("renewed", "held".into(), Instant::now(), false);
         let renewal = scheduler.spawn_renewal();
 
         // Two and a half leases on, the lease still runs.
@@ -151,20 +151,20 @@ async fn deadlines_come_five_sixths_into_the_lease() {
         assert_eq!(scheduler.next_deadline(), period);
 
         // The earliest deadline among the runs renewed.
-        let fresh = scheduler.register("1", "t".into(), Instant::now());
+        let fresh = scheduler.register("1", "t".into(), Instant::now(), false);
         let left = scheduler.next_deadline();
         assert!(
             left <= limit && left > limit * 9 / 10,
             "{left:?} of {ttl:?}"
         );
-        let late = scheduler.register("2", "t".into(), Instant::now() - ttl * 17 / 30);
+        let late = scheduler.register("2", "t".into(), Instant::now() - ttl * 17 / 30, false);
         let left = scheduler.next_deadline();
         assert!(
             left <= ttl * 8 / 30 && left > ttl * 7 / 30,
             "{left:?} of {ttl:?}"
         );
         // Past it: due now.
-        let lapsed = scheduler.register("3", "t".into(), Instant::now() - ttl * 4 / 3);
+        let lapsed = scheduler.register("3", "t".into(), Instant::now() - ttl * 4 / 3, false);
         assert_eq!(scheduler.next_deadline(), Duration::ZERO);
         // A confirmation moves a deadline on, never back.
         lapsed.lease.confirm(Instant::now());
@@ -198,7 +198,7 @@ async fn a_run_without_confirmed_renewals_lapses_within_its_lease_and_is_handed_
     )
     .await;
     let scheduler = scheduler(store, &live, &folders, NODE, ttl);
-    let run = scheduler.register("outage", "held".into(), Instant::now());
+    let run = scheduler.register("outage", "held".into(), Instant::now(), false);
     let renewal = scheduler.spawn_renewal();
     // Renewals that answer keep it renewed past its first lease.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -263,6 +263,7 @@ async fn a_run_claimed_late_lapses_at_its_deadline() {
         "slow",
         "t".into(),
         Instant::now() - Duration::from_millis(700),
+        false,
     );
     let start = Instant::now();
     assert!(until(Duration::from_millis(400), || run.lease.lapsed()).await);
@@ -286,7 +287,7 @@ async fn sqlite_runs_have_no_renewal_deadline() {
     let (live, folders) = tiny("");
     let (store, gate) = stalled(scratch.store(), false);
     let scheduler = scheduler(store, &live, &folders, NODE, Duration::from_secs(1));
-    let run = scheduler.register("local", "t".into(), Instant::now());
+    let run = scheduler.register("local", "t".into(), Instant::now(), false);
     let renewal = scheduler.spawn_renewal();
     // Nothing takes a claim over on SQLite, so an outage stops nothing.
     gate.shut();

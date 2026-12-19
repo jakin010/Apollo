@@ -1,12 +1,17 @@
+// `budget_status`, `engine_status` and `model_status` hold the new path's
+// status, reached by module path until Step 7 swaps the root exports.
+
 mod blocklist_status;
+pub(crate) mod budget_status;
 mod catalog;
 mod database;
-mod engine_status;
+pub(crate) mod engine_status;
 mod event_kind;
 mod gate;
+mod legacy;
 mod model_info;
 mod model_load;
-mod model_status;
+pub(crate) mod model_status;
 mod pipeline_info;
 mod pipeline_step_info;
 mod preload;
@@ -24,12 +29,11 @@ mod worker_snapshot;
 pub use blocklist_status::BlocklistStatus;
 pub use catalog::Catalog;
 pub use database::Database;
-pub use engine_status::EngineStatus;
 pub use event_kind::EventKind;
 pub use gate::Gate;
+pub use legacy::{EngineStatus, ModelStatus};
 pub use model_info::ModelInfo;
 pub use model_load::ModelLoad;
-pub use model_status::ModelStatus;
 pub use pipeline_info::PipelineInfo;
 pub use pipeline_step_info::PipelineStepInfo;
 pub use preload::Preload;

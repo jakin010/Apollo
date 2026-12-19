@@ -37,7 +37,7 @@ pub(crate) struct Live {
     /// The models' catalog and the compiled plans, which `labels` tells of
     /// labels from the repo as they arrive.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-util")),
         expect(dead_code, reason = "the new submit and status paths read it")
     )]
     pub(crate) catalog: Arc<PlanCatalog>,

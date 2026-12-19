@@ -4,18 +4,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use apollo_domain::DecodedImage;
-use apollo_domain::TaskState;
 use apollo_domain::cancel::CancelToken;
+use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind};
+use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::{TaskInput, Update};
 use apollo_storage::store::{LeaseStore, ResultStore, SampleStore, Storage, TaskStore};
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
 use super::config::{CLASSIFY, GATED, OCR, PDQ};
 use super::fail_finish::FailFinish;
+use super::fixture::Fixture;
 use super::held_create::HeldCreate;
 use super::live::TinyLive;
+use super::ppm;
+use super::recorder::Recorder;
 use super::stalled::Stalled;
 use super::store::Scratch;
 
@@ -431,4 +435,107 @@ async fn a_shared_stalled_store_reports_itself_shared() {
     assert!(!stalled.shared());
     let (shared, _gate) = Stalled::new_shared(scratch.store());
     assert!(shared.shared());
+}
+
+/// A [`Fixture`] over the tiny vit's plan `classify` on `scratch`'s
+/// database, with `sink` when given; the [`TinyLive`] holds the models.
+async fn fixture(scratch: &Scratch, sink: Option<Arc<Recorder>>) -> (Fixture, TinyLive) {
+    let tiny = TinyLive::new(CLASSIFY);
+    let mut config = (*tiny.live.config).clone();
+    config.database = scratch.database();
+    let fixture = match sink {
+        Some(sink) => Fixture::with_webhooks(config, sink).await,
+        None => Fixture::new(config).await,
+    };
+    (fixture.unwrap(), tiny)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fixture_runs_a_named_plan_and_a_model_list_to_their_results() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (fixture, _tiny) = fixture(scratch, None).await;
+        let named = fixture
+            .classify(
+                PlanChoice::Named("classify".into()),
+                MediaKind::Image,
+                ppm(8, 8, 1),
+            )
+            .await
+            .unwrap();
+        let listed = fixture
+            .classify_models(&["vit"], MediaKind::Image, ppm(8, 8, 1))
+            .await
+            .unwrap();
+        for id in [&named, &listed] {
+            let task = fixture.finished(id).await;
+            assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+            let results = fixture.results(id).await;
+            assert_eq!(results.len(), 1, "{}", scratch.name());
+            let (Slot::Unit { unit, step }, update) = &results[0];
+            assert_eq!((*unit, step.as_str()), (Unit::Part(0), "vit"));
+            assert_eq!(update.state, StepState::Done);
+            assert!(update.value.is_some());
+        }
+        // A model list compiles to the same plan as `classify`.
+        let revision = |task: Task| task.revision;
+        assert_eq!(
+            revision(fixture.finished(&named).await),
+            revision(fixture.finished(&listed).await)
+        );
+        let unknown = fixture
+            .classify_models(&["nope"], MediaKind::Image, ppm(8, 8, 1))
+            .await;
+        assert!(unknown.is_err(), "{}", scratch.name());
+        fixture.idle().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fixture_with_a_sink_delivers_the_finished_event() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let recorder = Arc::new(Recorder::default());
+        let (fixture, _tiny) = fixture(scratch, Some(Arc::clone(&recorder))).await;
+        let id = fixture
+            .classify_models(&["vit"], MediaKind::Image, ppm(8, 8, 2))
+            .await
+            .unwrap();
+        assert_eq!(fixture.finished(&id).await.state, TaskState::Completed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while recorder.finished(&id).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: no FINISHED event",
+                scratch.name()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(recorder.finished(&id), [TaskState::Completed]);
+        fixture.idle().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_idle_the_fixture_runs_nothing_and_every_event_is_delivered() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let recorder = Arc::new(Recorder::slow(Duration::from_millis(300)));
+        let (fixture, _tiny) = fixture(scratch, Some(Arc::clone(&recorder))).await;
+        let id = fixture
+            .classify_models(&["vit"], MediaKind::Image, ppm(8, 8, 3))
+            .await
+            .unwrap();
+        assert_eq!(fixture.finished(&id).await.state, TaskState::Completed);
+        fixture.idle().await.unwrap();
+        let store = fixture.store();
+        assert_eq!(
+            store.count_pending_events().await.unwrap(),
+            0,
+            "{}",
+            scratch.name()
+        );
+        assert_eq!(fixture.runs(), 0, "{}", scratch.name());
+        assert_eq!(recorder.finished(&id), [TaskState::Completed]);
+    })
+    .await;
 }

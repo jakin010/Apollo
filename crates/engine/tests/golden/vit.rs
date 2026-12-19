@@ -1,11 +1,10 @@
 //! The vit family: the tiny vit on an image and on a video.
 
 use apollo_domain::MediaKind;
-use apollo_engine::Run;
 use apollo_inference::testing::{REPO, tiny_vit_config, tiny_vit_weights};
 
 use crate::fixture_file::CaseResult;
-use crate::{Case, Target, golden, have_ffmpeg, ppm, scores_at, video};
+use crate::{Case, Target, golden, have_ffmpeg, models, ppm, scores_at, video};
 
 /// The video vit's outputs: more than the 5 a result keeps.
 const VIDEO_OUTPUTS: usize = 8;
@@ -40,7 +39,7 @@ fn image() -> Case {
         repos: vec![(REPO, repo(2))],
         upload: ppm(16, 16, &pixels),
         kind: MediaKind::Image,
-        run: Run::Models(vec!["vit".into()]),
+        plan: models(&["vit"]),
         shape: None,
     }
 }
@@ -66,7 +65,7 @@ fn video_case() -> Case {
         repos: vec![(REPO, repo(VIDEO_OUTPUTS))],
         upload: video(4, 4, &scenes),
         kind: MediaKind::Video,
-        run: Run::Models(vec!["vit".into()]),
+        plan: models(&["vit"]),
         shape: Some(trigger_label_outside_the_top_5),
     }
 }

@@ -8,16 +8,17 @@ use apollo_storage::dto::{Claimable, PendingEvent, TaskCursor};
 use apollo_storage::{ClaimMode, Delivery, Fence, StorageError};
 use tokio::task::JoinHandle;
 
+use super::drain::Scope;
 use super::{Registered, Scheduler};
 use crate::error::{EngineError, Overload};
 use crate::runner::{PlanRun, RunEnd};
 
 /// Candidates read per page of a claim pass.
-const PAGE: usize = 64;
+pub(super) const PAGE: usize = 64;
 
 /// Pages a claim pass reads at most on a shared database (a forced one reads
 /// them all).
-const PASS_PAGES: usize = 4;
+pub(super) const PASS_PAGES: usize = 4;
 
 /// How often a run whose store failed is tried, its claim kept, before its
 /// task fails.
@@ -59,22 +60,39 @@ impl Scheduler {
     /// needs; a task this node lacks a model for is otherwise left out of
     /// its passes for a while, for an instance that has it.
     ///
+    /// A node that drains or stops takes nothing, and one drained by hand
+    /// only its own pinned tasks, reading every page for them: nobody else
+    /// can run them. A drain (or `apollo drain`, or a stop's hand-back) ends
+    /// a pass going on at its next step: a read is dropped, and a candidate
+    /// not claimed yet is left. A claim already sent lands, and its task runs
+    /// or is handed back with the rest.
+    ///
     /// [`MAX_RESUME_ATTEMPTS`]: super::takeover::MAX_RESUME_ATTEMPTS
     pub(crate) async fn claim_pass(&self) -> Result<Vec<String>, EngineError> {
         let _pass = self.shared.takeover.pass.lock().await;
-        let mode = self.claim_mode();
         let mut taken = Vec::new();
+        let Some(scope) = self.scope() else {
+            return Ok(taken);
+        };
+        let mode = self.claim_mode();
         let mut after: Option<TaskCursor> = None;
         let mut looked_again = false;
         let mut pages = 0;
+        // A pinned pass leaves out what it won't take, so it reads to the
+        // end: its own tasks may sit behind more than a pass's pages.
+        let all_pages = mode == ClaimMode::Force || scope == Scope::Pinned;
         loop {
-            if mode != ClaimMode::Force && pages == PASS_PAGES {
+            if (!all_pages && pages == PASS_PAGES) || !self.taking(scope) {
                 break;
             }
             let mut skip = self.unrunnable_tasks();
             skip.extend(self.runs().iter().map(|r| r.task_id.clone()));
             let sent = Instant::now();
-            let page = self.candidates(mode, &skip, after.as_ref(), PAGE).await?;
+            // Only a read, so a drain may drop it.
+            let page = tokio::select! {
+                page = self.candidates(mode, &skip, after.as_ref(), PAGE) => page?,
+                () = self.until_not_taking(scope) => return Ok(taken),
+            };
             // A read that took this long may have waited out an outage, and a
             // lease it found lapsed may have lapsed for want of the database:
             // its holder hands it back once the database answers. Look again
@@ -83,8 +101,10 @@ impl Scheduler {
             if mode == ClaimMode::Expired && !looked_again && sent.elapsed() > self.renew_every() {
                 tracing::warn!(took = ?sent.elapsed(), "looking for tasks to take over was slow; looking again in half a lease");
                 looked_again = true;
-                tokio::time::sleep(self.look_again_after()).await;
-                continue;
+                tokio::select! {
+                    () = tokio::time::sleep(self.look_again_after()) => continue,
+                    () = self.until_not_taking(scope) => return Ok(taken),
+                }
             }
             pages += 1;
             let Some(last) = page.last() else { break };
@@ -94,7 +114,13 @@ impl Scheduler {
             });
             let last_page = page.len() < PAGE;
             for candidate in page {
-                match self.claim(&candidate, mode).await {
+                if !self.taking(scope) {
+                    return Ok(taken);
+                }
+                if scope == Scope::Pinned && !candidate.pinned_here {
+                    continue;
+                }
+                match self.claim(&candidate, mode, scope).await {
                     Taken::Yes => taken.push(candidate.id),
                     Taken::No => {}
                     Taken::Full => return Ok(taken),
@@ -108,8 +134,9 @@ impl Scheduler {
     }
 
     /// Claims and starts one candidate, if this node may, or fails it if a
-    /// takeover can only fail it.
-    async fn claim(&self, candidate: &Claimable, mode: ClaimMode) -> Taken {
+    /// takeover can only fail it. A drain (see [`Scheduler::claim_pass`])
+    /// ends it with [`Taken::Full`].
+    async fn claim(&self, candidate: &Claimable, mode: ClaimMode, scope: Scope) -> Taken {
         let shared = &self.shared;
         let force = mode == ClaimMode::Force;
         // A cancelled task only needs finishing, as cancelled: no plan, input
@@ -120,7 +147,12 @@ impl Scheduler {
             .abandoned_pin
             .as_deref()
             .filter(|_| !force && !finishing);
-        let task = match shared.store.get_task(&candidate.id).await {
+        // Only a read, so a drain may drop it.
+        let read = tokio::select! {
+            read = shared.store.get_task(&candidate.id) => read,
+            () = self.until_not_taking(scope) => return Taken::Full,
+        };
+        let task = match read {
             Ok(Some(task)) => task,
             Ok(None) => return Taken::No,
             Err(e) => {
@@ -189,6 +221,10 @@ impl Scheduler {
                 Err(_) => return Taken::Full,
             }
         };
+        // Not once a drain has begun meanwhile.
+        if !self.taking(scope) {
+            return Taken::Full;
+        }
         let token = uuid::Uuid::new_v4().to_string();
         let sent = Instant::now();
         let attempts = match shared
@@ -205,13 +241,19 @@ impl Scheduler {
             }
         };
         shared.admission.hold(&task.id, reservation);
-        let registered = self.register(&task.id, token, sent);
+        let registered = self.register(&task.id, token, sent, candidate.pinned_here);
         if finishing {
             registered.lease.cancel.cancel();
         } else if let Some(error) = self
             .takeover_failure(&task, abandoned, unrunnable.as_deref(), attempts)
             .await
         {
+            if !self.taking(scope) {
+                // Failing it takes a few writes: once draining, it is handed
+                // back instead, for the next taker to fail.
+                self.hand_back_later(&registered.lease);
+                return Taken::Full;
+            }
             self.fail_taken(&registered, &task, error).await;
             return Taken::No;
         }
@@ -291,6 +333,7 @@ impl Scheduler {
             self.give_up(registered);
             return Ok(());
         }
+        lease.start();
         let run = PlanRun::new(
             shared.store.as_ref(),
             &shared.live,

@@ -90,7 +90,7 @@ impl PlanCatalog {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-util")),
         expect(dead_code, reason = "the new submit and status paths read it")
     )]
     pub(crate) fn models(&self) -> ModelCatalog {
@@ -99,7 +99,10 @@ impl PlanCatalog {
 
     /// The plan `name`: `None` when there is no such plan, the reason when it
     /// is disabled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the new submit path reads it"))]
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(dead_code, reason = "the new submit path reads it")
+    )]
     pub(crate) fn plan(&self, name: &str) -> Option<Result<Plan, PlanError>> {
         let state = self.read();
         let plan = state.plans.get(name)?;

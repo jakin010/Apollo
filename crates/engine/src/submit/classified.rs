@@ -21,6 +21,9 @@ pub(crate) struct Claim {
     /// Taken before the create, so the lease is never thought to last longer
     /// than it does.
     pub(crate) claimed_at: Instant,
+    /// The submission staged its input on this node: the task is pinned
+    /// here.
+    pub(crate) pinned_here: bool,
 }
 
 impl Classified {

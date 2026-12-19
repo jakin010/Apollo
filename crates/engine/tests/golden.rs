@@ -1,4 +1,5 @@
-//! Golden fixtures (F-004/R-34, R-35): cases run through the engine on the
+//! Golden fixtures (F-004/R-34, R-35): cases submitted as Classify through
+//! the new engine's path (submit, scheduler and runner, F-004/R-11) on the
 //! tiny test models, their scores and `triggered_labels` compared bit for bit
 //! with `tests/fixtures/<numerics>/<family>.json`, the file for the device
 //! the case ran on. `<numerics>` is the F-004/R-26 string, the
@@ -58,9 +59,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
-use apollo_domain::{Input, MediaKind};
-use apollo_engine::testing::{offline_engine, wait_terminal};
-use apollo_engine::{Run, Submission};
+use apollo_domain::MediaKind;
+use apollo_domain::plan::PlanChoice;
+use apollo_engine::testing::fixture::Fixture;
+use apollo_engine::testing::offline_engine;
 use apollo_inference::testing::{
     AutoOnCpu, COMMIT, DeviceTestRules, TEXT_VOCAB, TestDevice, text_config, text_weights,
 };
@@ -112,14 +114,16 @@ struct Case {
     repos: Vec<(&'static str, Files)>,
     upload: Vec<u8>,
     kind: MediaKind,
-    run: Run,
+    plan: PlanChoice,
     /// What the case's results must show before they are compared or
     /// recorded, such as a trigger label outside the top 5; panics if not.
     shape: Option<fn(&CaseResult)>,
 }
 
 impl Case {
-    /// The case's results on `target`.
+    /// The case's results on `target`: submitted as Classify through the new
+    /// path's submit, run by its scheduler and runner, and read back from
+    /// the store.
     async fn run(&self, target: Target) -> CaseResult {
         let dir = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -137,30 +141,26 @@ impl Case {
             ..Default::default()
         };
         config.app.cache_dir = Some(cache.path().to_string_lossy().into_owned());
-        let storage = apollo_storage::open(&config.database).await.unwrap();
-        let engine = offline_engine(Arc::new(config), storage.clone(), None).unwrap();
-
-        let path = engine.ensure_upload_dir().unwrap().join(self.name);
-        std::fs::write(&path, &self.upload).unwrap();
-        let submission = Submission {
-            input: Input::Bytes {
-                path,
-                kind: self.kind,
-            },
-            run: self.run.clone(),
-            metadata: Default::default(),
-            request_id: None,
-            content_hash: None,
-        };
-        let id = engine.submit(submission, None).await.unwrap().id;
-        let task = wait_terminal(&storage, &id).await;
+        let fixture = Fixture::new(config).await.unwrap();
+        let id = fixture
+            .classify(self.plan.clone(), self.kind, self.upload.clone())
+            .await
+            .unwrap();
+        let task = fixture.finished(&id).await;
+        let results = fixture.results(&id).await;
+        fixture.idle().await.unwrap();
         let result =
-            CaseResult::from_item(self.name, &task.items[0]).unwrap_or_else(|e| panic!("{e}"));
+            CaseResult::from_results(self.name, &task, &results).unwrap_or_else(|e| panic!("{e}"));
         if let Some(shape) = self.shape {
             shape(&result);
         }
         result
     }
+}
+
+/// The plan compiled from the configured models `names`, in order.
+fn models(names: &[&str]) -> PlanChoice {
+    PlanChoice::Models(names.iter().map(|name| name.parse().unwrap()).collect())
 }
 
 /// The files a model loads only when its repo has them.

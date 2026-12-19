@@ -87,7 +87,16 @@ impl LoadKey {
             preloaded: Arc::clone(env.preloaded),
         };
         let handle = ModelHandle::spawn(spec, loader)?;
-        tracing::debug!(model = %label, device = %self.device.spec, "new-engine model worker started");
+        match &model.path {
+            Some(path) => tracing::debug!(
+                model = %label, device = %self.device.spec, path = %path,
+                "new-engine model worker started"
+            ),
+            None => tracing::debug!(
+                model = %label, device = %self.device.spec,
+                "new-engine model worker started"
+            ),
+        }
         Ok(handle)
     }
 }

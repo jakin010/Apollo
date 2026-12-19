@@ -2,10 +2,9 @@
 //! and on one longer than its window.
 
 use apollo_domain::MediaKind;
-use apollo_engine::Run;
 use apollo_inference::testing::{REPO, TEXT_ARCHITECTURES};
 
-use crate::{Case, Target, golden, text_repo};
+use crate::{Case, Target, golden, models, text_repo};
 
 /// A text of 24 words, over the 16-token window, so it is read in windows.
 const LONG: &str = "hello world hello hello you hello Hello hello stop hello hello the \
@@ -22,7 +21,7 @@ fn case(name: &'static str, architecture: &str, text: &str) -> Case {
         repos: vec![(REPO, text_repo(architecture))],
         upload: text.as_bytes().to_vec(),
         kind: MediaKind::Text,
-        run: Run::Models(vec!["text".into()]),
+        plan: models(&["text"]),
         shape: None,
     }
 }

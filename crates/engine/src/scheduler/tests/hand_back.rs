@@ -121,7 +121,7 @@ async fn a_lapsed_run_gives_back_its_places_and_stops_once_its_claim_is_handed_b
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         let admission = scheduler.admission().clone();
         admission.hold("lapsed", admission.admit_resumed(&["vit".to_string()]));
-        let run = scheduler.register("lapsed", "held".into(), Instant::now());
+        let run = scheduler.register("lapsed", "held".into(), Instant::now(), false);
 
         // Its renewals went unconfirmed for too long.
         assert!(run.lease.lapse());
@@ -148,7 +148,7 @@ async fn a_hand_back_leaves_a_claim_taken_over_meanwhile() {
         let held = Lease::new("held", NODE, PROCESS, LONG);
         plant(store.as_ref(), &live, &folders, "moved", Some(&held), None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
-        let run = scheduler.register("moved", "held".into(), Instant::now());
+        let run = scheduler.register("moved", "held".into(), Instant::now(), false);
         scheduler.hand_back_later(&run.lease);
         let other = Lease::new("other", OTHER_NODE, PROCESS, LONG);
         store

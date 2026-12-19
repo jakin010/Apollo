@@ -14,9 +14,9 @@ mod delivering;
 #[cfg_attr(not(test), expect(dead_code))]
 mod deliver;
 pub mod dto;
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod outbox_delivery;
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod progress_push;
 #[cfg_attr(not(test), expect(dead_code))]
 mod redeliver;
@@ -26,6 +26,6 @@ mod webhook_sink;
 mod tests;
 
 pub(crate) use outbox_delivery::OutboxDelivery;
-#[cfg_attr(not(test), expect(unused_imports))]
+#[cfg_attr(not(any(test, feature = "test-util")), expect(unused_imports))]
 pub(crate) use progress_push::ProgressPush;
 pub use webhook_sink::{WebhookError, WebhookSink};

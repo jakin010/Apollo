@@ -1,13 +1,13 @@
-//! The OCR family: the tiny paddleocr_vl on an image, and a pipeline that
-//! reads a video with it and classifies the text with a tiny text model
-//! (`input = "ocr"`), whose trigger marks the toxicity segments.
+//! The OCR family: the tiny paddleocr_vl on an image, and a plan that reads
+//! a video with it and classifies the text with a tiny text model
+//! (`from = "ocr"`), whose trigger marks the toxicity segments.
 
 use apollo_domain::MediaKind;
-use apollo_engine::Run;
+use apollo_domain::plan::PlanChoice;
 use apollo_inference::testing::tiny_paddleocr_vl_repo;
 
 use crate::fixture_file::CaseResult;
-use crate::{Case, Target, golden, have_ffmpeg, pattern, ppm, scores_at, text_repo, video};
+use crate::{Case, Target, golden, have_ffmpeg, models, pattern, ppm, scores_at, text_repo, video};
 
 const OCR_REPO: &str = "test/ocr";
 const TOXICITY_REPO: &str = "test/toxicity";
@@ -28,7 +28,7 @@ fn image() -> Case {
         repos: vec![(OCR_REPO, tiny_paddleocr_vl_repo())],
         upload: ppm(56, 28, &pattern(56, 28, 0)),
         kind: MediaKind::Image,
-        run: Run::Models(vec!["ocr".into()]),
+        plan: models(&["ocr"]),
         shape: None,
     }
 }
@@ -42,9 +42,8 @@ fn video_to_toxicity() -> Case {
          id2label = {{ 0 = \"ok\", 1 = \"toxic\" }}\n\
          trigger = {{ labels = [1], threshold = 0.01 }}\n\
          [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 3\n\
-         [pipelines.read_and_check]\nsteps = [\n\
-         {{ model = \"ocr\", order = 1 }},\n\
-         {{ model = \"toxicity\", order = 2, input = \"ocr\" }},\n]\n",
+         [[plans.read_and_check.stages]]\nsteps = [{{ model = \"ocr\" }}]\n\
+         [[plans.read_and_check.stages]]\nsteps = [{{ model = \"toxicity\", from = \"ocr\" }}]\n",
         ocr_model("video_strategy = \"s\"\n")
     );
     Case {
@@ -56,7 +55,7 @@ fn video_to_toxicity() -> Case {
         ],
         upload: video(56, 28, &scenes),
         kind: MediaKind::Video,
-        run: Run::Pipeline("read_and_check".into()),
+        plan: PlanChoice::Named("read_and_check".into()),
         shape: Some(the_toxicity_scan_has_segments),
     }
 }

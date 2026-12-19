@@ -8,8 +8,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use apollo_domain::{Classification, Item, ModelOutput, ModelState};
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{StepState, Task};
+use apollo_domain::{Classification, ModelOutput, TaskState};
 use apollo_inference::testing::{DeviceTestRules, TestDevice};
+use apollo_storage::dto::Update;
 use serde::{Deserialize, Serialize};
 
 use crate::key::Numerics;
@@ -268,28 +271,48 @@ impl FixtureFile {
 }
 
 impl CaseResult {
-    /// The results of a finished task's one `item`, every model done.
-    pub(crate) fn from_item(name: &str, item: &Item) -> Result<Self, String> {
-        let models = item
-            .results
+    /// The stored `results` of a task that completed without an error,
+    /// every step done over its one part, by the model each step ran.
+    pub(crate) fn from_results(
+        name: &str, task: &Task, results: &[(Slot, Update)],
+    ) -> Result<Self, String> {
+        if task.state != TaskState::Completed || task.error.is_some() {
+            return Err(format!(
+                "case `{name}` didn't complete: task {:?}, error {:?}",
+                task.state, task.error
+            ));
+        }
+        let models = results
             .iter()
-            .map(|(model, result)| {
-                let output = match (&result.state, &result.output) {
-                    (ModelState::Done, Some(output)) => output,
+            .map(|(slot, update)| {
+                let output = match (slot, &update.state, &update.value) {
+                    (
+                        Slot::Unit {
+                            unit: Unit::Part(0),
+                            ..
+                        },
+                        StepState::Done,
+                        Some(output),
+                    ) => output,
                     _ => {
                         return Err(format!(
-                            "case `{name}`, model `{model}` didn't finish: {:?} {:?} (item error {:?})",
-                            result.state, result.error, item.error
+                            "case `{name}`, step {slot:?} of model `{}` didn't finish: {:?} {:?} \
+                             (task {:?}, error {:?})",
+                            update.model, update.state, update.error, task.state, task.error
                         ));
                     }
                 };
-                Ok(ModelScores::new(model, result.triggered_labels.clone(), output))
+                Ok(ModelScores::new(
+                    update.model.as_str(),
+                    update.triggered.clone(),
+                    output,
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if models.is_empty() {
             return Err(format!(
-                "case `{name}` has no results: item error {:?}",
-                item.error
+                "case `{name}` has no results: task {:?}, error {:?}",
+                task.state, task.error
             ));
         }
         Ok(Self {
@@ -528,9 +551,8 @@ impl Score {
 
 #[cfg(test)]
 mod tests {
-    use apollo_domain::{
-        Input, ItemState, ModelResult, Prediction, Sample, Scan, Segment, TaskError,
-    };
+    use apollo_domain::task::{RunProfile, TaskKind};
+    use apollo_domain::{Prediction, Sample, Scan, Segment, TaskError};
 
     use super::*;
 
@@ -808,36 +830,77 @@ mod tests {
         );
     }
 
-    fn item(results: &[(&str, ModelResult)]) -> Item {
-        let mut item = Item::new(Input::Text("x".into()), vec![], None);
-        item.state = ItemState::Completed;
-        item.results = results
-            .iter()
-            .map(|(m, r)| ((*m).to_string(), r.clone()))
-            .collect();
-        item
+    /// A stored result of `model`'s step over part `part`, done with
+    /// `value` or failed without one.
+    fn stored(model: &str, part: u32, value: Option<ModelOutput>) -> (Slot, Update) {
+        let slot = Slot::Unit {
+            unit: Unit::Part(part),
+            step: model.parse().unwrap(),
+        };
+        let (state, error) = match value {
+            Some(_) => (StepState::Done, None),
+            None => (StepState::Failed, Some(TaskError::internal("boom"))),
+        };
+        let update = Update {
+            model: model.parse().unwrap(),
+            from_model: None,
+            state,
+            value,
+            triggered: vec![0],
+            content_hash: None,
+            low_quality: false,
+            mr1: None,
+            complete: true,
+            basis: None,
+            error,
+            retries: 0,
+        };
+        (slot, update)
     }
 
     #[test]
-    fn a_case_takes_every_done_model_and_refuses_one_that_isn_t() {
-        let mut done = ModelResult::done(ModelOutput::Classification(classification(&[(
-            0, "a", 0.5,
-        )])));
-        done.triggered_labels = vec![0];
-        let case = CaseResult::from_item("image", &item(&[("vit", done.clone())])).unwrap();
+    fn a_case_takes_every_done_step_and_refuses_one_that_isn_t() {
+        let mut task = Task::new("t", TaskKind::Classify, "rev", RunProfile::Normal, None);
+        task.state = TaskState::Completed;
+        let done = || {
+            Some(ModelOutput::Classification(classification(&[(
+                0, "a", 0.5,
+            )])))
+        };
+        let case = CaseResult::from_results("image", &task, &[stored("vit", 0, done())]).unwrap();
         assert_eq!(case.models[0].model, "vit");
         assert_eq!(case.models[0].triggered_labels, [0]);
 
-        let failed = ModelResult::failed(TaskError::internal("boom"));
-        let error =
-            CaseResult::from_item("image", &item(&[("vit", done), ("ocr", failed)])).unwrap_err();
-        assert!(
-            error.contains("case `image`, model `ocr` didn't finish"),
-            "{error}"
-        );
+        let failed = [stored("vit", 0, done()), stored("ocr", 0, None)];
+        let error = CaseResult::from_results("image", &task, &failed).unwrap_err();
+        assert!(error.contains("of model `ocr` didn't finish"), "{error}");
 
-        let error = CaseResult::from_item("image", &item(&[])).unwrap_err();
+        let second_part = [stored("vit", 1, done())];
+        let error = CaseResult::from_results("image", &task, &second_part).unwrap_err();
+        assert!(error.contains("of model `vit` didn't finish"), "{error}");
+
+        let error = CaseResult::from_results("image", &task, &[]).unwrap_err();
         assert!(error.contains("has no results"), "{error}");
+    }
+
+    #[test]
+    fn a_case_whose_task_failed_is_refused_although_its_steps_are_done() {
+        let mut task = Task::new("t", TaskKind::Classify, "rev", RunProfile::Normal, None);
+        task.state = TaskState::Failed;
+        task.error = Some(TaskError::internal("the finish failed"));
+        let done = Some(ModelOutput::Classification(classification(&[(
+            0, "a", 0.5,
+        )])));
+        let error = CaseResult::from_results("image", &task, &[stored("vit", 0, done.clone())])
+            .unwrap_err();
+        assert!(error.contains("case `image` didn't complete"), "{error}");
+        assert!(error.contains("Failed"), "{error}");
+        assert!(error.contains("the finish failed"), "{error}");
+
+        task.state = TaskState::Completed;
+        let error =
+            CaseResult::from_results("image", &task, &[stored("vit", 0, done)]).unwrap_err();
+        assert!(error.contains("didn't complete"), "{error}");
     }
 
     #[test]

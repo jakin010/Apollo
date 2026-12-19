@@ -26,6 +26,14 @@
 //!   as a revision, the `request_id` checked, the task stored with its input
 //! - `scheduler` — the new path's scheduler: which tasks this node runs, each
 //!   under its claim, renewed while it runs and fenced once it is lost
+//! - `tasks`     — the new path's requests on stored tasks: cancel, and
+//!   delete leaving a tombstone
+//! - `models`    — what the new engine knows of its models beyond their
+//!   workers: the memory budgets they share
+//! - `status`    — the new path's status: each model's resolved device, the
+//!   memory budgets, the disabled plans and the restart-only settings kept
+//! - `maintenance` — the new path's hourly work: retention and cache purges,
+//!   and the sweep of uploads no unfinished task reads
 //! - `uploads`   — the new path's uploads: staged to a private folder, hashed
 //!   and checked against what the request expected
 //! - `webhook`   — the new path's webhooks: the sink, its `TaskEvent`, FINISHED
@@ -57,7 +65,13 @@ mod lifecycle;
 mod limits;
 mod live;
 mod load;
+// The engine handle runs it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod maintenance;
 mod metrics;
+// The new status reads it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code, unused_imports))]
+mod models;
 // The scheduler runs it, and the engine handle the scheduler; until then
 // only their tests do.
 #[cfg_attr(not(test), expect(dead_code))]
@@ -65,9 +79,15 @@ mod runner;
 // The engine handle runs it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod scheduler;
+// The engine handle serves it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code, unused_imports))]
+mod status;
 // The new server path submits through it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod submit;
+// The engine handle serves it; until then only its tests do.
+#[cfg_attr(not(test), expect(dead_code))]
+mod tasks;
 #[cfg_attr(not(test), expect(dead_code))]
 mod uploads;
 mod watch;

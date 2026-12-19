@@ -6,24 +6,31 @@
 //! run, and a run with no renewal confirmed for 5/6 of the lease hands its
 //! claim back once the database answers. A lease that lapsed is taken over
 //! by a claim pass, and its task reruns under its stored revision, keeping
-//! the steps an earlier run finished.
+//! the steps an earlier run finished. A node that drains takes no work over;
+//! a stop hands its claims back, and a start resumes what a crash left.
 //!
 //! - `scheduler` — [`Scheduler`]: what it runs on, and the runs it holds
 //! - `claim`     — the claim pass, and running a claimed task as a
 //!   `PlanRun` under its stored revision and claim
 //! - `contact`   — [`Contact`]: whether this node is in touch with the
 //!   database, shared with the outbox delivery
-//! - `takeover`  — which claims a pass takes, whether this node is in touch
-//!   with the database, and the tasks a takeover fails
+//! - `takeover`  — the takeover loop, which claims a pass takes, whether
+//!   this node is in touch with the database, and the tasks a takeover fails
 //! - `hand_back` — handing claims back for another instance
+//! - `drain`     — draining for a stop: what a pass still takes, the claims
+//!   handed back at once, waiting for the runs, and the stop's hand-back
+//! - `recover`   — startup recovery: the tasks and FINISHED events a stop or
+//!   crash left
 //! - `lease`     — [`RunLease`]: one run's claim, and whether it still holds
 //! - `renewal`   — renewing the claims, and the deadlines of runs whose
 //!   renewals aren't confirmed
 
 mod claim;
 mod contact;
+mod drain;
 mod hand_back;
 mod lease;
+mod recover;
 mod renewal;
 mod scheduler;
 mod takeover;

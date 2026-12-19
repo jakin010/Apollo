@@ -15,6 +15,7 @@ use super::output::Output;
 use super::{InputShape, Loader, WorkerSpec};
 use crate::error::EngineError;
 use crate::ext::AnyExt;
+use crate::metrics::ModelDevice;
 
 /// Live counters a worker keeps for `apollo status`.
 #[derive(Default)]
@@ -36,6 +37,8 @@ pub(super) struct WorkerStats {
     pub(super) labels: OnceLock<Vec<Label>>,
     /// Times the worker synchronized its Metal device after dropping a model.
     pub(super) synchronizes: AtomicU64,
+    /// The device the worker has open.
+    pub(super) device: ModelDevice,
 }
 
 /// A caller waiting for its input's result.
@@ -139,6 +142,7 @@ impl Worker {
             .open(&self.spec.name, self.spec.architecture)
         {
             Ok(device) => {
+                self.stats.device.set(self.spec.device.spec, &device);
                 self.device = device;
                 tracing::warn!(model = %self.spec.name, "opened a new Metal device after a panic");
             }

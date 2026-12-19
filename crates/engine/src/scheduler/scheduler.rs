@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use tokio::sync::Notify;
 use super::takeover::Takeover;
 use super::{Registered, RunLease};
 use crate::admission::Admission;
+use crate::lifecycle::Lifecycle;
 use crate::live::Live;
 use crate::submit::{Claim, RunsSubmitted};
 use crate::webhook::OutboxDelivery;
@@ -29,6 +31,9 @@ pub(crate) struct Scheduler {
     /// Sends the FINISHED events of the tasks this node finishes; without it
     /// they are left to whichever instance delivers the outbox.
     pub(super) outbox: Option<OutboxDelivery>,
+    /// Whether this node takes work over: not while it drains or stops, and
+    /// only its own pinned tasks while it is drained by hand.
+    pub(super) lifecycle: Lifecycle,
 }
 
 pub(super) struct Shared {
@@ -51,6 +56,13 @@ pub(super) struct Shared {
     /// Claims to hand back once the database answers.
     hand_back: Mutex<Vec<Held>>,
     pub(super) takeover: Takeover,
+    /// Stopping: no claim pass runs any more, and a task submitted from now
+    /// on is handed back at once (see [`Scheduler::hand_back_within`]).
+    pub(super) closing: AtomicBool,
+    /// Woken as `closing` is set, so a claim pass going on ends.
+    pub(super) closed: Notify,
+    /// Woken as a run ends (its registration is dropped).
+    pub(super) ended: Notify,
 }
 
 impl Scheduler {
@@ -77,9 +89,22 @@ impl Scheduler {
                 registered: Notify::new(),
                 hand_back: Mutex::default(),
                 takeover: Takeover::default(),
+                closing: AtomicBool::new(false),
+                closed: Notify::new(),
+                ended: Notify::new(),
             }),
             outbox: None,
+            lifecycle: Lifecycle::new(),
         }
+    }
+
+    /// Takes work over as `lifecycle` says: nothing once it drains or
+    /// stops, and only this node's own pinned tasks while it is drained by
+    /// hand. Without it the scheduler takes work over until it stops. Set it
+    /// before handing out clones.
+    pub(crate) fn with_lifecycle(mut self, lifecycle: Lifecycle) -> Self {
+        self.lifecycle = lifecycle;
+        self
     }
 
     /// Sends the FINISHED events of the tasks this node finishes through
@@ -130,13 +155,39 @@ impl Scheduler {
     }
 
     /// Registers a run of `task_id` under the claim `token`, whose write was
-    /// sent at `claimed_at`.
-    pub(crate) fn register(&self, task_id: &str, token: String, claimed_at: Instant) -> Registered {
-        let lease = Arc::new(RunLease::new(task_id, token, claimed_at));
+    /// sent at `claimed_at`; `pinned_here` when its input is staged on this
+    /// node.
+    pub(crate) fn register(
+        &self, task_id: &str, token: String, claimed_at: Instant, pinned_here: bool,
+    ) -> Registered {
+        let lease = Arc::new(RunLease::new(task_id, token, claimed_at, pinned_here));
         let earlier = self
             .shared
             .runs()
             .insert(task_id.to_string(), Arc::clone(&lease));
+        self.registered(lease, earlier)
+    }
+
+    /// [`Scheduler::register`], unless the scheduler is stopping: `None`
+    /// then. Checked under the lock a hand-back of every run reads the runs
+    /// under, so a run is either among those it hands back, or refused.
+    pub(super) fn register_unless_closing(
+        &self, task_id: &str, claim: Claim,
+    ) -> Option<Registered> {
+        let lease = Arc::new(RunLease::new(
+            task_id, claim.token, claim.claimed_at, claim.pinned_here,
+        ));
+        let earlier = {
+            let mut runs = self.shared.runs();
+            if self.closing() {
+                return None;
+            }
+            runs.insert(task_id.to_string(), Arc::clone(&lease))
+        };
+        Some(self.registered(lease, earlier))
+    }
+
+    fn registered(&self, lease: Arc<RunLease>, earlier: Option<Arc<RunLease>>) -> Registered {
         self.shared.registered.notify_one();
         // A claim leaves out the tasks this node runs, so there is no earlier
         // run; were there one, its claim is gone: it stops.
@@ -158,12 +209,28 @@ impl Scheduler {
     pub(crate) fn run_of(&self, task_id: &str) -> Option<Arc<RunLease>> {
         self.shared.runs().get(task_id).cloned()
     }
+
+    /// The claim on `task_id` is gone (its task was deleted): its run here,
+    /// if any, stops at its next check and nothing it writes lands. Whether
+    /// a run was stopped. Its places in the admission are the caller's to
+    /// give back.
+    pub(crate) fn lose_run(&self, task_id: &str) -> bool {
+        self.run_of(task_id).is_some_and(|run| run.lose())
+    }
 }
 
 impl RunsSubmitted for Scheduler {
+    /// Runs the task, or hands its claim back at once when the scheduler is
+    /// stopping (the stop's hand-back has read the runs already).
     fn run_submitted(&self, task_id: &str, claim: Claim) {
-        let registered = self.register(task_id, claim.token, claim.claimed_at);
-        drop(self.spawn_run(registered));
+        let held = Held {
+            task_id: task_id.to_string(),
+            token: claim.token.clone(),
+        };
+        match self.register_unless_closing(task_id, claim) {
+            Some(registered) => drop(self.spawn_run(registered)),
+            None => drop(self.hand_back_now(held)),
+        }
     }
 }
 

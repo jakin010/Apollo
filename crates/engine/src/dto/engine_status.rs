@@ -1,29 +1,32 @@
-use super::{BlocklistStatus, ModelStatus, StoredCounts};
+use std::collections::BTreeMap;
 
-/// Live engine state.
+use apollo_domain::model::DeviceSpec;
+
+use super::budget_status::BudgetStatus;
+use super::model_status::ModelStatus;
+
+/// The new path's engine state.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EngineStatus {
-    /// Compute backend the model workers use (`cuda`, `metal`, `cpu`).
-    pub device: String,
-    /// Items accepted and not yet finished (queued, fetching, or running).
-    pub items_in_flight: usize,
-    /// Backpressure limit on `items_in_flight` (`0` = unlimited).
-    pub max_pending: usize,
-    /// Concurrency slots (`[app].max_concurrent`).
-    pub slots_total: usize,
-    /// Slots held by items being processed.
-    pub slots_busy: usize,
-    /// Items waiting for a slot.
-    pub slots_waiting: usize,
-    /// Memory the process is using (`phys_footprint` on macOS, which includes
-    /// Metal buffers; resident set size elsewhere), when the platform reports it.
-    pub memory_bytes: Option<u64>,
-    /// Soft memory cap (`[app].max_memory`), when set.
-    pub max_memory_bytes: Option<u64>,
-    pub models: Vec<ModelStatus>,
-    /// The blocklists in the database the models match against.
-    pub blocklists: Vec<BlocklistStatus>,
-    /// What was read from the database; `None` when it failed or did not
-    /// answer in time.
-    pub stored: Option<StoredCounts>,
+pub(crate) struct EngineStatus {
+    /// The configured `[app].device`: the default of models without their
+    /// own (each model's resolved device is in [`ModelStatus::device`]).
+    pub(crate) device: DeviceSpec,
+    /// Tasks admitted and not finished.
+    pub(crate) in_flight: usize,
+    /// Backpressure limit on `in_flight` (`0` = unlimited).
+    pub(crate) max_pending: usize,
+    /// Memory the process is using (`phys_footprint` on macOS, the resident
+    /// set size elsewhere), when the platform reports it.
+    pub(crate) memory_bytes: Option<u64>,
+    /// Soft memory cap (`[app].max_memory`), when set: the runtime gate.
+    pub(crate) max_memory_bytes: Option<u64>,
+    pub(crate) models: Vec<ModelStatus>,
+    /// One per memory pool.
+    pub(crate) budgets: Vec<BudgetStatus>,
+    /// The plans a failed `stop_if` check disabled, by name, each with the
+    /// reason.
+    pub(crate) disabled_plans: BTreeMap<String, String>,
+    /// Settings the last reload kept at their running values until a
+    /// restart.
+    pub(crate) restart_required: Vec<String>,
 }
