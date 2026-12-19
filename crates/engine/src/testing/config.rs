@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use apollo_config::{Config, DatabaseConfig, SqliteConfig};
+use apollo_config::{Backend, Config, DatabaseConfig, SqliteConfig};
 
 /// Where a config names the tiny models' folder.
 pub(crate) const MODELS: &str = "{models}";
@@ -75,7 +75,7 @@ pub(crate) const PDQ: &str = r#"
 "#;
 
 /// `toml` with [`MODELS`] as `models`, and the database and cache directory
-/// in `dir`.
+/// in `dir`. The toml's other `[database]` settings (its lease, say) stay.
 pub(crate) fn config_in(dir: &Path, models: &Path, toml: &str) -> Config {
     // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
     apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
@@ -83,11 +83,14 @@ pub(crate) fn config_in(dir: &Path, models: &Path, toml: &str) -> Config {
     let mut config = toml.parse::<Config>().unwrap();
     config.validate().unwrap();
     config.database = DatabaseConfig {
+        backend: Backend::Sqlite,
         sqlite: Some(SqliteConfig {
             path: dir.join("apollo.db").to_string_lossy().into_owned(),
             ..Default::default()
         }),
-        ..Default::default()
+        postgres: None,
+        surrealdb: None,
+        ..config.database
     };
     config.app.cache_dir = Some(dir.to_string_lossy().into_owned());
     config

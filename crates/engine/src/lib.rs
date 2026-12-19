@@ -86,7 +86,7 @@ mod status;
 #[cfg_attr(not(test), expect(dead_code))]
 mod submit;
 // The engine handle serves it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod tasks;
 #[cfg_attr(not(test), expect(dead_code))]
 mod uploads;

@@ -92,6 +92,12 @@ impl TinyFolders {
     pub(crate) fn dir(&self) -> &Path {
         self.dir.path()
     }
+
+    /// The tiny models' folder, which a config names as
+    /// [`MODELS`](super::config::MODELS).
+    pub(crate) fn models(&self) -> &Path {
+        self._models.path()
+    }
 }
 
 /// A model folder's files, by name.

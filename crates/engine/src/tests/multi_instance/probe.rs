@@ -1,0 +1,367 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use apollo_domain::slot::Slot;
+use apollo_domain::task::Task;
+use apollo_domain::value::{Sample, Value};
+use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskError, TaskState};
+use apollo_storage::dto::{
+    Claimable, DeletedTask, Held, ListVersion, PendingEvent, Renewal, RequestMatch, SharedKey,
+    TaskCursor, TaskInput, TaskPage, TaskQuery, Update,
+};
+use apollo_storage::store::{
+    AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
+    SampleStore, Storage, TaskInputStore, TaskStore,
+};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
+
+use super::{Call, Holds, Log};
+
+/// An instance's store: the new store, logging the calls [`Call`] lists in
+/// the fleet's log once they have answered without an error, and holding
+/// the ones a test picks before they run.
+pub(super) struct Probe {
+    pub(super) who: &'static str,
+    pub(super) inner: Arc<dyn Storage>,
+    pub(super) log: Arc<Log>,
+    /// Shared with the instance's [`Sink`](super::Sink), whose sends it
+    /// holds too.
+    pub(super) holds: Arc<Holds>,
+}
+
+impl Probe {
+    fn done(&self, call: Call) {
+        self.log.push(self.who, call);
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskStore for Probe {
+    async fn create_task(
+        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let call = Call::CreateTask(task.id.clone());
+        self.holds.pass(&call).await;
+        let r = self.inner.create_task(task, input, lease, pin).await;
+        if r.is_ok() {
+            self.done(call);
+        }
+        r
+    }
+    async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {
+        self.inner.get_task(id).await
+    }
+    async fn task_by_request(
+        &self, owner: Option<&str>, request_id: &str,
+    ) -> Result<Option<RequestMatch>, StorageError> {
+        self.inner.task_by_request(owner, request_id).await
+    }
+    async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage, StorageError> {
+        self.inner.list_tasks(query).await
+    }
+    async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>, StorageError> {
+        self.inner.count_tasks_by_state().await
+    }
+    async fn set_task_state(
+        &self, id: &str, state: TaskState, fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let call = |written| Call::SetTaskState(id.into(), state, written);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.set_task_state(id, state, fence).await;
+        if let Ok(written) = r {
+            self.done(call(written));
+        }
+        r
+    }
+    async fn request_cancel(&self, id: &str) -> Result<bool, StorageError> {
+        let call = |requested| Call::RequestCancel(id.into(), requested);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.request_cancel(id).await;
+        if let Ok(requested) = r {
+            self.done(call(requested));
+        }
+        r
+    }
+    async fn finish_task(
+        &self, id: &str, state: TaskState, error: Option<&TaskError>,
+        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
+    ) -> Result<bool, StorageError> {
+        let call = |written| Call::FinishTask(id.into(), state, written);
+        self.holds.pass(&call(false)).await;
+        let r = self
+            .inner
+            .finish_task(id, state, error, threshold_version, fence, delivery)
+            .await;
+        if let Ok(written) = r {
+            self.done(call(written));
+        }
+        r
+    }
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
+        let call = |deleted| Call::DeleteTask(id.into(), deleted);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.delete_task(id).await;
+        if let Ok(deleted) = &r {
+            self.done(call(deleted.as_ref().is_some_and(|d| d.deleted_now)));
+        }
+        r
+    }
+    async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64, StorageError> {
+        self.inner.purge_finished_before(cutoff_unix_secs).await
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskInputStore for Probe {
+    async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>, StorageError> {
+        self.inner.task_input(task_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RevisionStore for Probe {
+    async fn put_revision(&self, hash: &str, plan: &[u8]) -> Result<(), StorageError> {
+        self.inner.put_revision(hash, plan).await
+    }
+    async fn revision(&self, hash: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.revision(hash).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ResultStore for Probe {
+    async fn write_batch(
+        &self, task_id: &str, fence: Fence<'_>, updates: &[(Slot, Update)],
+    ) -> Result<bool, StorageError> {
+        let call = |written| Call::WriteBatch(task_id.into(), written);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.write_batch(task_id, fence, updates).await;
+        if let Ok(written) = r {
+            self.done(call(written));
+        }
+        r
+    }
+    async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>, StorageError> {
+        self.inner.results(task_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SampleStore for Probe {
+    async fn append_samples(
+        &self, task_id: &str, slot: &Slot, mr1: &str, samples: &[Sample], fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .append_samples(task_id, slot, mr1, samples, fence)
+            .await
+    }
+    async fn load_samples(
+        &self, task_id: &str, slot: &Slot,
+    ) -> Result<Vec<(Sample, Option<String>)>, StorageError> {
+        self.inner.load_samples(task_id, slot).await
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseStore for Probe {
+    fn shared(&self) -> bool {
+        self.inner.shared()
+    }
+    async fn claimable_tasks(
+        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
+        after: Option<&TaskCursor>, limit: usize,
+    ) -> Result<Vec<Claimable>, StorageError> {
+        self.holds.pass(&Call::Claimable).await;
+        self.inner
+            .claimable_tasks(mode, node, skip, grace, after, limit)
+            .await
+    }
+    async fn claim_task(
+        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
+    ) -> Result<Option<u32>, StorageError> {
+        let call = |attempts| Call::Claim(id.into(), attempts);
+        self.holds.pass(&call(None)).await;
+        let r = self.inner.claim_task(id, lease, mode, grace).await;
+        if let Ok(attempts) = r {
+            self.done(call(attempts));
+        }
+        r
+    }
+    async fn renew_claims(
+        &self, held: &[Held], ttl: Duration,
+    ) -> Result<Vec<Renewal>, StorageError> {
+        self.holds.pass(&Call::Renew(held.len())).await;
+        self.inner.renew_claims(held, ttl).await
+    }
+    async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
+        self.holds.pass(&Call::Release(0)).await;
+        let r = self.inner.release_claims(held).await;
+        if let Ok(released) = r {
+            self.done(Call::Release(released));
+        }
+        r
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboxStore for Probe {
+    async fn pending_events(&self) -> Result<Vec<PendingEvent>, StorageError> {
+        self.inner.pending_events().await
+    }
+    async fn count_pending_events(&self) -> Result<u64, StorageError> {
+        self.inner.count_pending_events().await
+    }
+    async fn claim_pending_events(
+        &self, holder: &str, target: Option<&str>, mode: ClaimMode, ttl: Duration, limit: usize,
+    ) -> Result<Vec<PendingEvent>, StorageError> {
+        self.holds.pass(&Call::ClaimEvents(Vec::new())).await;
+        let r = self
+            .inner
+            .claim_pending_events(holder, target, mode, ttl, limit)
+            .await;
+        if let Ok(events) = &r
+            && !events.is_empty()
+        {
+            let ids = events.iter().map(|e| e.task_id.clone()).collect();
+            self.done(Call::ClaimEvents(ids));
+        }
+        r
+    }
+    async fn renew_event_claims(
+        &self, holder: &str, events: &[PendingEvent], ttl: Duration,
+    ) -> Result<Vec<bool>, StorageError> {
+        self.inner.renew_event_claims(holder, events, ttl).await
+    }
+    async fn release_event_claim(&self, task_id: &str, holder: &str) -> Result<bool, StorageError> {
+        let call = |held| Call::ReleaseEvent(task_id.into(), held);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.release_event_claim(task_id, holder).await;
+        if let Ok(held) = r {
+            self.done(call(held));
+        }
+        r
+    }
+    async fn mark_event_delivered(
+        &self, task_id: &str, holder: &str,
+    ) -> Result<bool, StorageError> {
+        let call = |held| Call::MarkDelivered(task_id.into(), held);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.mark_event_delivered(task_id, holder).await;
+        if let Ok(held) = r {
+            self.done(call(held));
+        }
+        r
+    }
+}
+
+#[async_trait::async_trait]
+impl CacheStore for Probe {
+    async fn cache_lookup(
+        &self, content_hash: &str, model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<Option<Value>, StorageError> {
+        let call = |hit| Call::CacheLookup(content_hash.into(), hit);
+        self.holds.pass(&call(false)).await;
+        let r = self
+            .inner
+            .cache_lookup(content_hash, model, sr1, fresh_after)
+            .await;
+        if let Ok(value) = &r {
+            self.done(call(value.is_some()));
+        }
+        r
+    }
+    async fn cache_store(
+        &self, task_id: &str, content_hash: &str, model: &str, sr1: &str, output: &Value,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        let call = |written| Call::CacheStore(task_id.into(), written);
+        self.holds.pass(&call(false)).await;
+        let r = self
+            .inner
+            .cache_store(task_id, content_hash, model, sr1, output, fence)
+            .await;
+        if let Ok(written) = r {
+            self.done(call(written));
+        }
+        r
+    }
+    async fn url_cache_lookup(
+        &self, url_hash: &str, model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<Option<String>, StorageError> {
+        self.inner
+            .url_cache_lookup(url_hash, model, sr1, fresh_after)
+            .await
+    }
+    async fn url_cache_store(
+        &self, task_id: &str, url_hash: &str, model: &str, sr1: &str, content_hash: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .url_cache_store(task_id, url_hash, model, sr1, content_hash, fence)
+            .await
+    }
+    async fn purge_cache_before(&self, cutoff: i64) -> Result<u64, StorageError> {
+        self.inner.purge_cache_before(cutoff).await
+    }
+}
+
+#[async_trait::async_trait]
+impl BlocklistStore for Probe {
+    async fn blocklist_create(&self, list: &str) -> Result<ListHeader, StorageError> {
+        self.inner.blocklist_create(list).await
+    }
+    async fn blocklist_header(&self, list: &str) -> Result<Option<ListHeader>, StorageError> {
+        self.inner.blocklist_header(list).await
+    }
+    async fn blocklist_apply(
+        &self, list: &str, adds: &[BlockedHash], removes: &[String], actor: &str,
+    ) -> Result<ListVersion, StorageError> {
+        self.inner.blocklist_apply(list, adds, removes, actor).await
+    }
+    async fn blocklist_remove_reference(
+        &self, list: &str, reference: &str, actor: &str,
+    ) -> Result<(ListVersion, Vec<String>), StorageError> {
+        self.inner
+            .blocklist_remove_reference(list, reference, actor)
+            .await
+    }
+    async fn blocklist_changes(
+        &self, list: &str, after: (u64, &str), limit: usize,
+    ) -> Result<Vec<BlocklistChange>, StorageError> {
+        self.inner.blocklist_changes(list, after, limit).await
+    }
+    async fn blocklist_page(
+        &self, list: &str, after_hash: Option<&str>, limit: usize,
+    ) -> Result<Vec<BlockedHash>, StorageError> {
+        self.inner.blocklist_page(list, after_hash, limit).await
+    }
+    async fn blocklist_get(
+        &self, list: &str, hash: &str,
+    ) -> Result<Option<BlockedHash>, StorageError> {
+        self.inner.blocklist_get(list, hash).await
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthStore for Probe {
+    async fn auth_key(&self) -> Result<Option<SharedKey>, StorageError> {
+        self.inner.auth_key().await
+    }
+    async fn publish_auth_key(
+        &self, public_key: &str, node: &str,
+    ) -> Result<SharedKey, StorageError> {
+        self.inner.publish_auth_key(public_key, node).await
+    }
+    async fn replace_auth_key(&self, public_key: &str, node: &str) -> Result<(), StorageError> {
+        self.inner.replace_auth_key(public_key, node).await
+    }
+    async fn add_revocation(&self, revocation: &Revocation) -> Result<(), StorageError> {
+        self.inner.add_revocation(revocation).await
+    }
+    async fn remove_revocation(&self, revocation: &Revocation) -> Result<bool, StorageError> {
+        self.inner.remove_revocation(revocation).await
+    }
+    async fn revocations(&self) -> Result<Vec<Revocation>, StorageError> {
+        self.inner.revocations().await
+    }
+}

@@ -1,0 +1,93 @@
+use apollo_domain::TaskState;
+
+use crate::dto::EventKind;
+
+/// What instances did, in order across all of them: the new store's calls
+/// that write a task, its claims, its event's delivery or the content
+/// cache, and the webhooks the sinks took. A call is held (see [`Holds`](super::Holds)) before it
+/// runs, with default results, and logged once it has answered without an
+/// error.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Call {
+    CreateTask(String),
+    /// With whether it was written.
+    SetTaskState(String, TaskState, bool),
+    /// With whether the task is unfinished with its cancel requested.
+    RequestCancel(String, bool),
+    /// A batch of step results, with whether it was written.
+    WriteBatch(String, bool),
+    /// With whether it was written.
+    FinishTask(String, TaskState, bool),
+    /// With whether this call deleted it.
+    DeleteTask(String, bool),
+    /// A claim of the task, with its attempts if it won.
+    Claim(String, Option<u32>),
+    /// Claims handed back, with how many were still held.
+    Release(u64),
+    /// A renewal of this many claims (holdable; not logged).
+    Renew(usize),
+    /// A claim pass's read of candidates (holdable; not logged).
+    Claimable,
+    /// FINISHED events claimed for delivery (logged when any were).
+    ClaimEvents(Vec<String>),
+    /// A FINISHED event marked delivered, with whether its holder held it.
+    MarkDelivered(String, bool),
+    /// A delivery claim handed back (the send failed), with whether its
+    /// holder held it.
+    ReleaseEvent(String, bool),
+    /// A webhook event a sink took (holdable before the send).
+    Webhook(String, EventKind, TaskState),
+    /// A content-cache lookup of this content hash, with whether it hit.
+    CacheLookup(String, bool),
+    /// A value of the task stored in the content cache, with whether it was
+    /// written.
+    CacheStore(String, bool),
+}
+
+impl Call {
+    /// The task the call is about, if it is about one.
+    pub(super) fn task(&self) -> Option<&str> {
+        match self {
+            Call::CreateTask(id)
+            | Call::SetTaskState(id, ..)
+            | Call::RequestCancel(id, _)
+            | Call::WriteBatch(id, _)
+            | Call::FinishTask(id, ..)
+            | Call::DeleteTask(id, _)
+            | Call::Claim(id, _)
+            | Call::MarkDelivered(id, _)
+            | Call::ReleaseEvent(id, _)
+            | Call::Webhook(id, ..)
+            | Call::CacheStore(id, _) => Some(id),
+            Call::Release(_)
+            | Call::Renew(_)
+            | Call::Claimable
+            | Call::ClaimEvents(_)
+            | Call::CacheLookup(..) => None,
+        }
+    }
+
+    /// Whether `task` was written, claimed or delivered by this call: a
+    /// create, or a write, claim or delivery that landed.
+    pub(super) fn changed(&self, task: &str) -> bool {
+        let landed = match self {
+            Call::CreateTask(_) => true,
+            Call::SetTaskState(_, _, written)
+            | Call::RequestCancel(_, written)
+            | Call::WriteBatch(_, written)
+            | Call::FinishTask(_, _, written)
+            | Call::DeleteTask(_, written)
+            | Call::MarkDelivered(_, written)
+            | Call::CacheStore(_, written) => *written,
+            Call::Claim(_, attempts) => attempts.is_some(),
+            Call::ClaimEvents(ids) => return ids.iter().any(|id| id == task),
+            Call::Release(_)
+            | Call::Renew(_)
+            | Call::Claimable
+            | Call::ReleaseEvent(..)
+            | Call::Webhook(..)
+            | Call::CacheLookup(..) => false,
+        };
+        landed && self.task() == Some(task)
+    }
+}

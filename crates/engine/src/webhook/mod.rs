@@ -11,7 +11,7 @@
 
 mod delivering;
 // The engine handle runs them; until then only their tests do.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod deliver;
 pub mod dto;
 #[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]

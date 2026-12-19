@@ -1,0 +1,176 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use apollo_config::DatabaseConfig;
+use apollo_domain::task::Task;
+use apollo_storage::dto::TaskQuery;
+use apollo_storage::store::Storage;
+
+use super::{Holds, Instance, Log, NodeConfig, Probe, Sink, SinkKind, wait_until};
+use crate::testing::fixture::Fixture;
+use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::store::Scratch;
+
+/// The shared database, the tiny models every instance loads, a log of what
+/// every instance did, and a connection of the test's own for reading rows.
+pub(super) struct Fleet {
+    /// `sqlite` or `surrealdb`, for assertion messages.
+    pub(super) backend: &'static str,
+    database: DatabaseConfig,
+    /// Written once per fleet: writing them takes seconds.
+    models: TinyFolders,
+    pub(super) log: Arc<Log>,
+    pub(super) store: Arc<dyn Storage>,
+}
+
+impl Fleet {
+    fn new(scratch: &Scratch) -> Self {
+        let (_, models) = TinyLive::new("").into_shared();
+        Self {
+            backend: scratch.name(),
+            database: scratch.database(),
+            models,
+            log: Arc::default(),
+            store: scratch.store(),
+        }
+    }
+
+    /// An instance named `who` running `toml`'s plans, with a connection and
+    /// a cache directory of its own and webhooks to the fleet's receiver.
+    /// Like a server's startup, except that the test calls
+    /// [`Instance::recover`] when the instance should take unfinished tasks
+    /// (on SQLite, every one).
+    pub(super) async fn start(&self, who: &'static str, toml: &str) -> Instance {
+        self.launch(who, toml, None, SinkKind::Fleet).await
+    }
+
+    /// [`Fleet::start`], with the webhooks `sink` names.
+    pub(super) async fn start_with(
+        &self, who: &'static str, toml: &str, sink: SinkKind,
+    ) -> Instance {
+        self.launch(who, toml, None, sink).await
+    }
+
+    /// [`Fleet::start`] with the cache directory `cache_dir`, which other
+    /// instances may share (as servers may share storage for model weights).
+    pub(super) async fn start_in(
+        &self, who: &'static str, toml: &str, cache_dir: &Path,
+    ) -> Instance {
+        self.launch(who, toml, Some(cache_dir), SinkKind::Fleet)
+            .await
+    }
+
+    async fn launch(
+        &self, who: &'static str, toml: &str, cache_dir: Option<&Path>, sink: SinkKind,
+    ) -> Instance {
+        let node = NodeConfig::new(toml, self.models.models(), &self.database, cache_dir);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name(format!("instance-{who}"))
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, database, log) = (node.config, self.database.clone(), Arc::clone(&self.log));
+        // Opened on the instance's runtime, so its connection lives and dies
+        // with the instance.
+        let (fixture, probe) = rt
+            .spawn(async move {
+                let inner = apollo_storage::store::open(&database).await.unwrap();
+                let holds = Arc::new(Holds::default());
+                let sink = Sink::new(who, Arc::clone(&log), Arc::clone(&holds), sink);
+                let probe = Arc::new(Probe {
+                    who,
+                    inner,
+                    log,
+                    holds,
+                });
+                let sink = sink.map(|sink| Arc::new(sink) as _);
+                let fixture = Fixture::on_store(config, Arc::clone(&probe) as _, sink)
+                    .await
+                    .unwrap();
+                (Arc::new(fixture), probe)
+            })
+            .await
+            .unwrap();
+        Instance {
+            who,
+            rt: Some(rt),
+            fixture,
+            probe,
+            _cache_dir: node.cache_dir,
+        }
+    }
+
+    /// The task as stored now.
+    pub(super) async fn task(&self, id: &str) -> Task {
+        self.store.get_task(id).await.unwrap().expect("the task")
+    }
+
+    /// The task once it has finished.
+    pub(super) async fn finished(&self, id: &str) -> Task {
+        let what = format!("task {id} finishes on {}", self.backend);
+        wait_until(what, async || self.task(id).await.state.is_terminal()).await;
+        self.task(id).await
+    }
+
+    /// Waits until `who` has marked `id`'s event delivered.
+    pub(super) async fn delivered(&self, who: &str, id: &str) {
+        let what = format!("{who} delivers the FINISHED webhook of {id}");
+        wait_until(what, async || self.log.deliveries(who, id) > 0).await;
+    }
+
+    /// Waits until `who` has handed `id`'s delivery claim back.
+    pub(super) async fn handed_back(&self, who: &str, id: &str) {
+        let what = format!("{who} hands the delivery of {id} back");
+        wait_until(what, async || self.log.hand_backs(who, id) > 0).await;
+    }
+
+    /// The tasks `owner` created with `request_id`.
+    pub(super) async fn requested(&self, owner: Option<&str>, request_id: &str) -> Vec<Task> {
+        let query = TaskQuery {
+            owner: Some(owner.map(str::to_string)),
+            states: Vec::new(),
+            created_after: None,
+            created_before: None,
+            limit: 100,
+            after: None,
+        };
+        let page = self.store.list_tasks(&query).await.unwrap();
+        page.tasks
+            .into_iter()
+            .filter(|task| task.request_id.as_deref() == Some(request_id))
+            .collect()
+    }
+}
+
+/// Runs `test` on a fleet over a fresh SurrealDB database only (skipped
+/// without a server), for what happens only on a database several
+/// processes share: on SQLite one process owns the file, and a start takes
+/// every unfinished task.
+pub(super) async fn shared_fleet_test(test: impl AsyncFn(&Fleet)) {
+    assert_multi_thread();
+    if let Some(surreal) = Scratch::surreal().await {
+        surreal
+            .remove_after(async { test(&Fleet::new(&surreal)).await })
+            .await;
+    }
+}
+
+/// Runs `test` on a fleet over a fresh SQLite file, then over a fresh
+/// SurrealDB database (skipped without a server, see
+/// [`Scratch::on_every_backend`]), removing each database after its run,
+/// also when the test panics.
+pub(super) async fn fleet_test(test: impl AsyncFn(&Fleet)) {
+    assert_multi_thread();
+    Scratch::on_every_backend(async |scratch: &Scratch| test(&Fleet::new(scratch)).await).await;
+}
+
+/// An instance's drop waits for its runtime to stop, which needs a worker
+/// thread that may block.
+fn assert_multi_thread() {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread,
+        "use #[tokio::test(flavor = \"multi_thread\")]"
+    );
+}
