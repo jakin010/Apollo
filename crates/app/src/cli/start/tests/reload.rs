@@ -1,7 +1,15 @@
+use std::time::Duration;
+
 use apollo_engine::Lifecycle;
+use apollo_proto::CreateListRequest;
+use apollo_proto::blocklist_client::BlocklistClient;
+use apollo_server::{AuthInterceptor, AuthSettings};
+use pasetors::claims::Claims;
 use tokio::net::TcpStream;
+use tonic::Code;
 
 use super::setup::{config_in, model_in, reloader_in};
+use crate::auth::Keypair;
 use crate::testing::{ask, health_config};
 
 #[tokio::test]
@@ -89,4 +97,89 @@ async fn a_reload_warns_of_a_health_allow_the_next_start_refuses() {
         ["health.endpoint", "health.allow"]
     );
     assert_eq!(outcome.warnings, Vec::<String>::new());
+}
+
+/// `CreateList` of the list `known`, authorized by `token`.
+async fn create_list(
+    client: &mut BlocklistClient<tonic::transport::Channel>, token: &str,
+) -> Result<(), Code> {
+    let mut request = tonic::Request::new(CreateListRequest {
+        list: "known".into(),
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", token.parse().unwrap());
+    client
+        .create_list(request)
+        .await
+        .map(|_| ())
+        .map_err(|s| s.code())
+}
+
+#[tokio::test]
+async fn a_reload_swaps_the_auth_scopes_into_the_running_interceptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("apollo.toml");
+    let toml = |blocklist: &str| {
+        let rest = format!(
+            "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
+             list = \"known\"\ncategories = {{ 1 = \"known\" }}\n\
+             [auth.scopes]\nadmin = [\"ops\"]\nblocklist = [{blocklist}]\n"
+        );
+        config_in(&dir, "port = 1\n", &rest)
+    };
+    let reloader = reloader_in(&dir, &toml(""), None).await;
+    let keys = Keypair::generate().unwrap();
+    let auth = AuthInterceptor::new(AuthSettings {
+        public_key: keys.public.to_string(),
+        scopes: reloader.scopes.clone(),
+        revocation_file: None,
+        shared_revocations: None,
+    })
+    .unwrap();
+    let engine = reloader.engine.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let health = apollo_server::Health::new(engine.lifecycle()).await;
+    let served = tokio::spawn(apollo_server::serve_on(
+        engine.clone(),
+        listener,
+        health,
+        auth,
+        None,
+    ));
+    let mut claims = Claims::new().unwrap();
+    claims.subject("lists").unwrap();
+    let token = format!("Bearer {}", keys.secret.sign(&claims).unwrap());
+    let mut client = BlocklistClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        create_list(&mut client, &token).await,
+        Err(Code::PermissionDenied)
+    );
+
+    // Added by a reload: the next call gets in, and the scopes aren't a
+    // restart-only change.
+    std::fs::write(&file, toml("\"lists\"")).unwrap();
+    let outcome = reloader.reload().await.unwrap();
+    assert_eq!(outcome.restart_required, Vec::<String>::new());
+    assert_eq!(engine.config().auth.scopes.blocklist, ["lists"]);
+    assert_eq!(create_list(&mut client, &token).await, Ok(()));
+
+    // Removed by the next: refused again.
+    std::fs::write(&file, toml("")).unwrap();
+    let outcome = reloader.reload().await.unwrap();
+    assert_eq!(outcome.restart_required, Vec::<String>::new());
+    assert_eq!(
+        create_list(&mut client, &token).await,
+        Err(Code::PermissionDenied)
+    );
+
+    engine.lifecycle().stopping();
+    tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .expect("the server stops in time")
+        .unwrap()
+        .unwrap();
 }

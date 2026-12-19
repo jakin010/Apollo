@@ -5,14 +5,17 @@ use std::future::Future;
 use std::net::SocketAddr;
 
 use tokio::sync::{oneshot, watch};
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Server;
 
 use apollo_engine::Engine;
+use apollo_proto::blocklist_server::BlocklistServer;
+use apollo_proto::legacy::inference_server::InferenceServer;
 
 use super::Health;
 use crate::auth::AuthInterceptor;
-use crate::blocklist::blocklist_service;
-use crate::inference::inference_service;
+use crate::blocklist::BlocklistService;
+use crate::inference::InferenceService;
 
 use super::aging::Aging;
 use super::stop;
@@ -128,7 +131,9 @@ pub(super) async fn serve_aging(
     Ok(())
 }
 
-/// The services, ready to serve on `addr`.
+/// The services, ready to serve on `addr`. Each refuses a request message
+/// larger than `[limits].max_request_bytes` with tonic's `OUT_OF_RANGE`; the
+/// key is restart-only, so the limit read here holds until the process ends.
 fn router(
     engine: Engine, addr: SocketAddr, health: &Health, auth: AuthInterceptor,
     tls: Option<&TlsSettings>,
@@ -144,9 +149,24 @@ fn router(
         mutual_tls = tls.is_some_and(|t| t.client_ca_pem.is_some()),
         "serving Inference and Blocklist gRPC (reflection + health enabled)"
     );
+    let max_request_bytes = engine
+        .config()
+        .limits
+        .request_bytes_limit()
+        .map_or(usize::MAX, |bytes| {
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        });
+    let blocklist = BlocklistServer::new(BlocklistService::new(engine.clone()))
+        .max_decoding_message_size(max_request_bytes);
+    let inference = InferenceServer::new(InferenceService::new(engine))
+        .max_decoding_message_size(max_request_bytes);
     Ok(builder
-        .add_service(blocklist_service(engine.clone(), auth.clone()))
-        .add_service(inference_service(engine, auth))
-        .add_service(reflection_service())
-        .add_service(health.service()))
+        .add_service(InterceptedService::new(blocklist, auth.clone()))
+        .add_service(InterceptedService::new(inference, auth))
+        .add_service(reflection_service().max_decoding_message_size(max_request_bytes))
+        .add_service(
+            health
+                .service()
+                .max_decoding_message_size(max_request_bytes),
+        ))
 }

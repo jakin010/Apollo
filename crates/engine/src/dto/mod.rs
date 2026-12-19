@@ -1,9 +1,11 @@
 // `budget_status`, `engine_status` and `model_status` hold the new path's
-// status, reached by module path until Step 7 swaps the root exports.
+// status, and `catalog_entry` its catalog, reached by module path until Step
+// 7 swaps the root exports.
 
 mod blocklist_status;
 pub(crate) mod budget_status;
 mod catalog;
+pub(crate) mod catalog_entry;
 mod database;
 pub(crate) mod engine_status;
 mod event_kind;

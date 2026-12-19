@@ -55,3 +55,321 @@ fn numbers_and_counters() {
         w.0
     );
 }
+
+mod engine_metrics {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use apollo_domain::model::DeviceSpec;
+    use apollo_inference::PdqHashIndex;
+    use apollo_storage::store::Storage;
+
+    use crate::Lifecycle;
+    use crate::blocklist::Blocklists;
+    use crate::dto::budget_status::BudgetStatus;
+    use crate::dto::engine_status::EngineStatus;
+    use crate::dto::model_status::ModelStatus;
+    use crate::metrics::EngineMetrics;
+    use crate::testing::live::TinyLive;
+    use crate::testing::stalled::Stalled;
+    use crate::testing::store::Scratch;
+
+    /// `vit` with a `max_pending`, and `hash` matching against the
+    /// database list `known`.
+    const MODELS: &str = r#"
+        [models.vit]
+        architecture = "vit"
+        path = "{models}/vit"
+        id2label = { 0 = "normal", 1 = "nsfw" }
+        max_pending = 4
+
+        [models.hash]
+        architecture = "pdq"
+        hash_source = "database"
+        list = "known"
+        categories = { 1 = "x" }
+
+        [[plans.classify.stages]]
+        steps = [{ model = "vit" }]
+    "#;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn model(label: &str, device: Option<DeviceSpec>, admitted: usize) -> ModelStatus {
+        ModelStatus {
+            label: label.to_string(),
+            repo: String::new(),
+            path: None,
+            architecture: "vit".to_string(),
+            enabled: true,
+            device,
+            loaded: true,
+            keep_in_memory: false,
+            batch: 1,
+            input_size: None,
+            queued_jobs: 2,
+            admitted,
+            loads: 1,
+            classified: 0,
+            last_used: None,
+        }
+    }
+
+    /// `vit` on metal:1 with one task admitted, `hash` on the CPU, and a
+    /// unified budget without a Metal limit.
+    fn sample_status() -> EngineStatus {
+        EngineStatus {
+            device: DeviceSpec::Auto,
+            in_flight: 3,
+            max_pending: 10,
+            memory_bytes: Some(2048),
+            max_memory_bytes: Some(4096),
+            models: vec![
+                model("vit", Some(DeviceSpec::Metal(1)), 1),
+                model("hash", Some(DeviceSpec::Cpu), 0),
+            ],
+            budgets: vec![BudgetStatus {
+                name: "unified".to_string(),
+                limit_bytes: Some(4096),
+                footprint_bytes: Some(2048),
+                metal_bytes: Some(512),
+                metal_limit_bytes: None,
+                models: vec!["vit".to_string(), "hash".to_string()],
+            }],
+            disabled_plans: BTreeMap::new(),
+            restart_required: Vec::new(),
+        }
+    }
+
+    async fn text(
+        metrics: &EngineMetrics, tiny: &TinyLive, store: &dyn Storage, blocklists: &Blocklists,
+    ) -> String {
+        metrics
+            .text_within(&tiny.live, &sample_status(), store, blocklists, LIMIT)
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_text_keeps_today_s_names_and_labels_and_shows_each_model_s_device() {
+        Scratch::on_every_backend(async |scratch: &Scratch| {
+            let tiny = TinyLive::new(MODELS);
+            let metrics = EngineMetrics::new(Lifecycle::new());
+            metrics.counters().model("vit");
+            let text = text(&metrics, &tiny, &*scratch.store(), &Blocklists::default()).await;
+
+            for family in [
+                "apollo_build_info",
+                "apollo_config_generation",
+                "apollo_config_loaded_timestamp_seconds",
+                "apollo_ready",
+                "apollo_lifecycle_phase",
+                "apollo_drained",
+                "apollo_ready_strict",
+                "apollo_utilization",
+                "apollo_lb_weight",
+                "apollo_degraded",
+                "apollo_submissions_total",
+                "apollo_submissions_overloaded_total",
+                "apollo_metrics_database_ok",
+                "apollo_tasks",
+                "apollo_items_in_flight",
+                "apollo_max_pending",
+                "apollo_memory_bytes",
+                "apollo_memory_limit_bytes",
+                "apollo_fetch_bytes_total",
+                "apollo_fetch_seconds",
+                "apollo_fetch_failures_total",
+                "apollo_cache_hits_total",
+                "apollo_webhook_deliveries_total",
+                "apollo_listener_refused_total",
+                "apollo_model_device",
+                "apollo_model_loaded",
+                "apollo_model_queued_jobs",
+                "apollo_model_items_admitted",
+                "apollo_model_utilization",
+                "apollo_model_inferences_total",
+                "apollo_model_failures_total",
+                "apollo_model_loads_total",
+                "apollo_scans_total",
+                "apollo_scan_frames_total",
+                "apollo_scan_early_exits_total",
+                "apollo_model_batch_size",
+                "apollo_model_batch_seconds",
+                "apollo_model_load_seconds",
+                "apollo_memory_budget_limit_bytes",
+                "apollo_memory_budget_footprint_bytes",
+                "apollo_memory_budget_metal_bytes",
+                "apollo_memory_budget_metal_limit_bytes",
+                "apollo_blocklist_applied_version",
+                "apollo_blocklist_entries",
+                "apollo_blocklist_sync_failures_total",
+                "apollo_blocklist_unknown_category_total",
+            ] {
+                assert!(
+                    text.contains(&format!("# TYPE {family} ")),
+                    "{family} in {text}"
+                );
+            }
+            for gone in [
+                "apollo_items_finished_total",
+                "apollo_slots",
+                "\napollo_webhooks_pending ",
+                "apollo_blocklist_applied_version{",
+            ] {
+                assert!(!text.contains(gone), "{gone} in {text}");
+            }
+            for sample in [
+                "apollo_config_generation 1\n",
+                "apollo_lifecycle_phase{phase=\"starting\"} 1\n",
+                "apollo_lifecycle_phase{phase=\"serving\"} 0\n",
+                "apollo_degraded{reason=\"load\"} 0\n",
+                "apollo_metrics_database_ok 1\n",
+                "apollo_tasks{state=\"queued\"} 0\n",
+                "apollo_tasks{state=\"deleted\"} 0\n",
+                "apollo_items_in_flight 3\n",
+                "apollo_max_pending 10\n",
+                "apollo_memory_bytes 2048\n",
+                "apollo_memory_limit_bytes 4096\n",
+                "apollo_model_device{model=\"vit\",device=\"metal:1\"} 1\n",
+                "apollo_model_device{model=\"hash\",device=\"cpu\"} 1\n",
+                "apollo_model_loaded{model=\"vit\"} 1\n",
+                "apollo_model_queued_jobs{model=\"hash\"} 2\n",
+                "apollo_model_items_admitted{model=\"vit\"} 1\n",
+                "apollo_model_utilization{model=\"vit\"} 0.25\n",
+                "apollo_model_inferences_total{model=\"vit\"} 0\n",
+                "apollo_model_batch_size_count{model=\"vit\"} 0\n",
+                "apollo_memory_budget_limit_bytes{budget=\"unified\"} 4096\n",
+                "apollo_memory_budget_metal_bytes{budget=\"unified\"} 512\n",
+                "apollo_blocklist_entries{list=\"known\"} 0\n",
+                "apollo_blocklist_sync_failures_total{list=\"known\"} 0\n",
+            ] {
+                assert!(text.contains(sample), "{sample:?} in {text}");
+            }
+            // Only models with a max_pending have a utilization, and a budget
+            // only the figures it has.
+            assert!(
+                !text.contains("apollo_model_utilization{model=\"hash\"}"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("apollo_memory_budget_metal_limit_bytes{"),
+                "{text}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_model_without_an_open_device_has_no_device_sample() {
+        let scratch = Scratch::sqlite().await;
+        let tiny = TinyLive::new(MODELS);
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let mut status = sample_status();
+        status.models[0].device = None;
+        let text = metrics
+            .text_within(
+                &tiny.live,
+                &status,
+                &*scratch.store(),
+                &Blocklists::default(),
+                LIMIT,
+            )
+            .await;
+        assert!(
+            !text.contains("apollo_model_device{model=\"vit\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("apollo_model_device{model=\"hash\",device=\"cpu\"} 1\n"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_webhook_events_show_only_with_a_webhook_target() {
+        Scratch::on_every_backend(async |scratch: &Scratch| {
+            let mut tiny = TinyLive::new(MODELS);
+            tiny.live.webhook_target = Some("http://127.0.0.1:9/hook".to_string());
+            let metrics = EngineMetrics::new(Lifecycle::new());
+            let text = text(&metrics, &tiny, &*scratch.store(), &Blocklists::default()).await;
+            assert!(text.contains("apollo_webhooks_pending 0\n"), "{text}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_loaded_copy_shows_its_version_and_entries() {
+        let scratch = Scratch::sqlite().await;
+        let tiny = TinyLive::new(MODELS);
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let blocklists = Blocklists::default();
+        assert!(
+            blocklists
+                .handle("known")
+                .publish(PdqHashIndex::new(3, "e", Vec::new()))
+        );
+        let text = text(&metrics, &tiny, &*scratch.store(), &blocklists).await;
+        assert!(
+            text.contains("apollo_blocklist_applied_version{list=\"known\"} 3\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("apollo_blocklist_entries{list=\"known\"} 0\n"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusals_count_by_listener_from_zero() {
+        let scratch = Scratch::sqlite().await;
+        let tiny = TinyLive::new(MODELS);
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let before = text(&metrics, &tiny, &*scratch.store(), &Blocklists::default()).await;
+        for listener in ["metrics", "health", "agent"] {
+            let sample = format!("apollo_listener_refused_total{{listener=\"{listener}\"}} 0\n");
+            assert!(before.contains(&sample), "{sample:?} in {before}");
+        }
+        metrics.note_refused("health");
+        metrics.note_refused("health");
+        let after = text(&metrics, &tiny, &*scratch.store(), &Blocklists::default()).await;
+        assert!(
+            after.contains("apollo_listener_refused_total{listener=\"health\"} 2\n"),
+            "{after}"
+        );
+        assert!(
+            after.contains("apollo_listener_refused_total{listener=\"agent\"} 0\n"),
+            "{after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_that_does_not_answer_in_time_leaves_its_counts_out() {
+        let scratch = Scratch::sqlite().await;
+        let mut tiny = TinyLive::new(MODELS);
+        tiny.live.webhook_target = Some("http://127.0.0.1:9/hook".to_string());
+        let (stalled, gate) = Stalled::new(scratch.store());
+        gate.shut();
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let text = tokio::time::timeout(
+            LIMIT,
+            metrics.text_within(
+                &tiny.live,
+                &sample_status(),
+                &stalled,
+                &Blocklists::default(),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the text within its limit");
+        assert!(text.contains("apollo_metrics_database_ok 0\n"), "{text}");
+        assert!(!text.contains("apollo_tasks{"), "{text}");
+        assert!(!text.contains("\napollo_webhooks_pending "), "{text}");
+        assert!(text.contains("apollo_items_in_flight 3\n"), "{text}");
+        assert!(
+            text.contains("apollo_model_device{model=\"vit\",device=\"metal:1\"} 1\n"),
+            "{text}"
+        );
+        gate.open();
+    }
+}

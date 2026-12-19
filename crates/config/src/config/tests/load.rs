@@ -1,4 +1,4 @@
-use crate::{Backend, Config, Overrides, SamplingKind};
+use crate::{AuthScopes, Backend, Config, Overrides, SamplingKind};
 
 #[test]
 fn parses_and_validates_example() {
@@ -225,8 +225,8 @@ fn auth_is_on_by_default() {
     let cfg = "".parse::<Config>().unwrap();
     assert!(cfg.auth.enabled);
     assert!(cfg.auth.public_key.is_none());
-    // Nobody may use the Blocklist service until someone is named.
-    assert!(cfg.auth.blocklist_subjects.is_empty());
+    // Nobody holds a scope until someone is named.
+    assert_eq!(cfg.auth.scopes, AuthScopes::default());
 
     let cfg = "[auth]\npublic_key = \"k4.public.x\"\n"
         .parse::<Config>()
@@ -237,16 +237,50 @@ fn auth_is_on_by_default() {
     let cfg = "[auth]\nenabled = false\n".parse::<Config>().unwrap();
     assert!(!cfg.auth.enabled);
 
-    let err = "[auth]\nblocklist_subjects = [\"lists\", \"\"]\n"
+    for scope in ["admin", "blocklist", "calibrator"] {
+        let err = format!("[auth.scopes]\n{scope} = [\"lists\", \"\"]\n")
+            .parse::<Config>()
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("auth.scopes.{scope}: a subject can't be empty")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn auth_scopes_parse_as_subject_lists() {
+    let cfg = "[auth.scopes]\nadmin = [\"ops\"]\nblocklist = [\"lists\", \"ops\"]\n\
+               calibrator = [\"tuner\"]\n"
         .parse::<Config>()
-        .unwrap()
-        .validate()
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("auth.blocklist_subjects: a subject can't be empty"),
-        "{err}"
-    );
+        .unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.auth.scopes.admin, ["ops"]);
+    assert_eq!(cfg.auth.scopes.blocklist, ["lists", "ops"]);
+    assert_eq!(cfg.auth.scopes.calibrator, ["tuner"]);
+    // One scope alone leaves the others empty.
+    let cfg = "[auth.scopes]\ncalibrator = [\"tuner\"]\n"
+        .parse::<Config>()
+        .unwrap();
+    assert!(cfg.auth.scopes.admin.is_empty() && cfg.auth.scopes.blocklist.is_empty());
+}
+
+#[test]
+fn the_removed_subject_keys_and_unknown_scopes_fail_naming_the_key() {
+    for (toml, key) in [
+        ("[auth]\nadmin_subjects = [\"ops\"]\n", "admin_subjects"),
+        (
+            "[auth]\nblocklist_subjects = [\"lists\"]\n",
+            "blocklist_subjects",
+        ),
+        ("[auth.scopes]\nreader = [\"ops\"]\n", "reader"),
+    ] {
+        let err = toml.parse::<Config>().unwrap_err().to_string();
+        assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+    }
 }
 
 #[test]
@@ -260,8 +294,8 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     std::fs::write(
         &path,
         "[tls]\ncert_file = \"cert.pem\"\nkey_file = \"key.pem\"\n\n\
-         [auth]\nadmin_subjects = [\"ops\"]\nblocklist_subjects = [\"lists\"]\n\
-         revocation_file = \"revoked\"\n",
+         [auth]\nrevocation_file = \"revoked\"\n\
+         [auth.scopes]\nadmin = [\"ops\"]\nblocklist = [\"lists\"]\n",
     )
     .unwrap();
     let cfg = Config::load_from(&path).unwrap();
@@ -269,8 +303,8 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     let tls = cfg.tls.as_ref().unwrap();
     assert_eq!(std::path::Path::new(&tls.cert_file), dir.join("cert.pem"));
     assert!(tls.client_ca_file.is_none());
-    assert_eq!(cfg.auth.admin_subjects, vec!["ops".to_string()]);
-    assert_eq!(cfg.auth.blocklist_subjects, vec!["lists".to_string()]);
+    assert_eq!(cfg.auth.scopes.admin, ["ops"]);
+    assert_eq!(cfg.auth.scopes.blocklist, ["lists"]);
     assert_eq!(
         std::path::Path::new(cfg.auth.revocation_file.as_deref().unwrap()),
         dir.join("revoked")

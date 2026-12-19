@@ -8,7 +8,7 @@ use crate::error::EngineError;
 /// The version of the thresholds a run works `triggered` and segments out
 /// with. In M1 the ThresholdSet is the config's `trigger`s, at version 0;
 /// stored thresholds and their versions come with M4.
-const THRESHOLD_VERSION: u64 = 0;
+pub(crate) const THRESHOLD_VERSION: u64 = 0;
 
 impl PlanRun<'_> {
     /// Finishes the task as its run `end`ed, under the run's fence, and gives

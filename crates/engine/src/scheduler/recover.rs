@@ -46,7 +46,7 @@ impl Scheduler {
         }
         let resumed = self.claim_pass().await?;
         if self.shared.store.shared() {
-            drop(self.spawn_takeover());
+            self.keep_loop(self.spawn_takeover());
         }
         Ok(resumed.len())
     }
@@ -61,7 +61,7 @@ impl Scheduler {
         }
         let scheduler = self.clone();
         let outbox = outbox.clone();
-        tokio::spawn(async move {
+        let redelivery = tokio::spawn(async move {
             let mut tick = tokio::time::interval(scheduler.renew_every());
             tick.tick().await;
             let mut unsettled = 0;
@@ -94,5 +94,6 @@ impl Scheduler {
                 }
             }
         });
+        self.keep_loop(redelivery);
     }
 }

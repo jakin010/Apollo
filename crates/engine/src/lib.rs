@@ -26,8 +26,8 @@
 //!   as a revision, the `request_id` checked, the task stored with its input
 //! - `scheduler` — the new path's scheduler: which tasks this node runs, each
 //!   under its claim, renewed while it runs and fenced once it is lost
-//! - `tasks`     — the new path's requests on stored tasks: cancel, and
-//!   delete leaving a tombstone
+//! - `tasks`     — the new path's requests on stored tasks: read in a view,
+//!   list, cancel, and delete leaving a tombstone
 //! - `models`    — what the new engine knows of its models beyond their
 //!   workers: the memory budgets they share
 //! - `status`    — the new path's status: each model's resolved device, the
@@ -40,7 +40,8 @@
 //!   events delivered from the outbox and PROGRESS pushed best-effort
 //! - `limits`    — memory use and the priority admission gate
 //! - `dto`       — data types: submissions, status, catalog, load, events
-//! - `lifecycle` — starting, serving, draining and stopping
+//! - `lifecycle` — starting, serving, draining and stopping, and the new
+//!   engine's handle (`lifecycle::Engine`)
 //! - `load`      — the load figure and database contact load balancers read
 //! - `metrics`   — Prometheus counters, histograms and the text writer
 //! - `testing`   — helpers for this and other crates' tests
@@ -61,16 +62,14 @@ mod dto;
 mod engine;
 mod error;
 mod ext;
-mod lifecycle;
+pub mod lifecycle;
 mod limits;
 mod live;
 mod load;
-// The engine handle runs it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code))]
 mod maintenance;
 mod metrics;
-// The new status reads it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code, unused_imports))]
+// The new status reads part of it; until then only its tests do.
+#[cfg_attr(not(test), expect(unused_imports))]
 mod models;
 // The scheduler runs it, and the engine handle the scheduler; until then
 // only their tests do.
@@ -79,14 +78,15 @@ mod runner;
 // The engine handle runs it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod scheduler;
-// The engine handle serves it; until then only its tests do.
-#[cfg_attr(not(test), expect(dead_code, unused_imports))]
+// The engine handle serves part of it; until the server does, only its
+// tests read the rest.
+#[cfg_attr(not(test), expect(dead_code))]
 mod status;
 // The new server path submits through it; until then only its tests do.
 #[cfg_attr(not(test), expect(dead_code))]
 mod submit;
 // The engine handle serves it; until then only its tests do.
-#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 mod tasks;
 #[cfg_attr(not(test), expect(dead_code))]
 mod uploads;

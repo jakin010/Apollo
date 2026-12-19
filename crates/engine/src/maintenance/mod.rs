@@ -12,7 +12,5 @@ mod upload_sweep;
 #[cfg(test)]
 mod tests;
 
-// The engine handle builds it; until then only the tests do.
-#[cfg_attr(not(any(test, feature = "test-util")), expect(unused_imports))]
 pub(crate) use maintenance::Maintenance;
 pub(crate) use upload_sweep::UploadSweep;

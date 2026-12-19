@@ -13,15 +13,21 @@
 //! - `recorder`    — a webhook receiver of the new sink that records events
 //! - `held_create` — the new store holding task creates
 //! - `stalled`     — the new store waiting while the database is unreachable
+//! - `offline_engine` — the engine handle with label downloads that never
+//!   leave the machine
+//! - `held_load`   — the engine handle whose workers call a hook before each
+//!   load
 
 #[cfg(test)]
 pub(crate) mod config;
 pub mod fail_finish;
 pub mod fixture;
 pub mod held_create;
+pub mod held_load;
 mod legacy;
 #[cfg(test)]
 pub(crate) mod live;
+pub mod offline_engine;
 pub mod recorder;
 pub mod stalled;
 #[cfg(test)]

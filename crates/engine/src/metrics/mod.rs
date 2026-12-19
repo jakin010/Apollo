@@ -8,6 +8,7 @@
 //! name, so they keep counting when a reload replaces a model's worker.
 
 mod counter_vec;
+mod engine_metrics;
 mod histogram;
 mod list_metrics;
 mod metrics;
@@ -19,6 +20,7 @@ mod writer;
 mod tests;
 
 pub(crate) use counter_vec::CounterVec;
+pub(crate) use engine_metrics::EngineMetrics;
 pub(crate) use histogram::Histogram;
 pub(crate) use list_metrics::ListMetrics;
 pub(crate) use metrics::Metrics;

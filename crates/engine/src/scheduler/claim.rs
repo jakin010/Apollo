@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use super::drain::Scope;
 use super::{Registered, Scheduler};
 use crate::error::{EngineError, Overload};
+use crate::live::Live;
 use crate::runner::{PlanRun, RunEnd};
 
 /// Candidates read per page of a claim pass.
@@ -161,9 +162,10 @@ impl Scheduler {
             }
         };
         let cancel = apollo_domain::cancel::CancelToken::new();
+        let live = self.live();
         let reading = PlanRun::new(
             shared.store.as_ref(),
-            &shared.live,
+            &live,
             &task,
             Fence::Unchecked,
             &cancel,
@@ -212,7 +214,7 @@ impl Scheduler {
         let reservation = if resumed {
             shared.admission.admit_resumed(&models)
         } else {
-            match shared.admission.admit(&shared.live, &models) {
+            match shared.admission.admit(&live, &models) {
                 Ok(reservation) => reservation,
                 Err(EngineError::Overloaded {
                     reason: Overload::Model,
@@ -334,9 +336,12 @@ impl Scheduler {
             return Ok(());
         }
         lease.start();
+        // The run starts and finishes on one snapshot, whatever a reload
+        // swaps in meanwhile.
+        let live = self.live();
         let run = PlanRun::new(
             shared.store.as_ref(),
-            &shared.live,
+            &live,
             task,
             lease.fence(),
             &lease.cancel,
@@ -360,34 +365,34 @@ impl Scheduler {
             }
             Err(e) => return Err(e),
         };
-        self.finish(registered, task, end).await
+        self.finish(registered, task, end, &live).await
     }
 
     /// Finishes `task`, claimed under `registered`, as its run `end`ed, and
     /// delivers its FINISHED event from here when this node claimed it. A
     /// finish that fails hands the claim back.
     pub(super) async fn finish_run(&self, registered: &Registered, task: &Task, end: RunEnd) {
-        if let Err(e) = self.finish(registered, task, end).await {
+        if let Err(e) = self.finish(registered, task, end, &self.live()).await {
             tracing::warn!(task = %task.id, error = %e, "could not finish a task; handing it back");
             self.give_up(registered);
         }
     }
 
-    /// [`Scheduler::finish_run`], the error left to the caller.
+    /// [`Scheduler::finish_run`] on `live`, the error left to the caller.
     async fn finish(
-        &self, registered: &Registered, task: &Task, end: RunEnd,
+        &self, registered: &Registered, task: &Task, end: RunEnd, live: &Live,
     ) -> Result<(), EngineError> {
         let shared = &self.shared;
         let lease = &registered.lease;
         let run = PlanRun::new(
             shared.store.as_ref(),
-            &shared.live,
+            live,
             task,
             lease.fence(),
             &lease.cancel,
             &shared.uploads,
         );
-        let delivery = self.delivery();
+        let delivery = self.delivery(live);
         let finished = run.finish(end, &shared.admission, delivery).await?;
         if let (Some(state), Some(outbox), Delivery::Claim { .. }) =
             (finished, &self.outbox, delivery)

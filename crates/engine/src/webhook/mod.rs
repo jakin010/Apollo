@@ -9,12 +9,9 @@
 //! [`OutboxDelivery`] sends it under a delivery claim, which it renews while
 //! sending, and retries it until it is delivered.
 
-mod delivering;
-// The engine handle runs them; until then only their tests do.
-#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod deliver;
+mod delivering;
 pub mod dto;
-#[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod outbox_delivery;
 #[cfg_attr(not(any(test, feature = "test-util")), expect(dead_code))]
 mod progress_push;
@@ -26,6 +23,5 @@ mod webhook_sink;
 mod tests;
 
 pub(crate) use outbox_delivery::OutboxDelivery;
-#[cfg_attr(not(any(test, feature = "test-util")), expect(unused_imports))]
 pub(crate) use progress_push::ProgressPush;
 pub use webhook_sink::{WebhookError, WebhookSink};

@@ -36,10 +36,6 @@ pub(crate) struct Live {
     pub(crate) labels: ModelLabels,
     /// The models' catalog and the compiled plans, which `labels` tells of
     /// labels from the repo as they arrive.
-    #[cfg_attr(
-        not(any(test, feature = "test-util")),
-        expect(dead_code, reason = "the new submit and status paths read it")
-    )]
     pub(crate) catalog: Arc<PlanCatalog>,
     pub(crate) webhook: Option<Arc<dyn WebhookSink>>,
     /// The receiver [`Live::webhook`] delivers to (see [`WebhookSink::target`]).

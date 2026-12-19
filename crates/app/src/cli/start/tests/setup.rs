@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use apollo_config::{Config, Overrides};
 use apollo_engine::Lifecycle;
+use apollo_server::ScopeSubjects;
 use tokio::sync::watch;
 
 use crate::cli::start::{ConfigSource, Reloader, Run, StatusSocket};
@@ -85,7 +86,7 @@ pub(super) async fn reloader_in(
         .await
         .unwrap();
     Reloader {
-        engine,
+        engine: engine.clone(),
         source: ConfigSource {
             path: Some(dir.path().join("apollo.toml")),
             overrides: Overrides::default(),
@@ -94,5 +95,11 @@ pub(super) async fn reloader_in(
         published,
         metrics,
         health,
+        scopes: ScopeSubjects::new(
+            engine.config_generation().0,
+            &config.auth.scopes.admin,
+            &config.auth.scopes.blocklist,
+            &config.auth.scopes.calibrator,
+        ),
     }
 }

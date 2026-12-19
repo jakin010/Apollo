@@ -52,15 +52,12 @@ impl Config {
             }
         }
 
-        if self
-            .auth
-            .blocklist_subjects
-            .iter()
-            .any(std::string::String::is_empty)
-        {
-            errs.push(
-                "auth.blocklist_subjects: a subject can't be empty (tokens always have one)".into(),
-            );
+        for (scope, subjects) in self.auth.scopes.named() {
+            if subjects.iter().any(String::is_empty) {
+                errs.push(format!(
+                    "auth.scopes.{scope}: a subject can't be empty (tokens always have one)"
+                ));
+            }
         }
 
         if !(1..=3600).contains(&self.database.lease_secs) {

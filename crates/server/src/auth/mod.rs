@@ -11,7 +11,9 @@
 //! `Bearer ` prefix. A verified token must carry a subject (`sub`); the
 //! interceptor attaches it to the request as a [`Caller`], which the services
 //! use to scope tasks to the subject that created them, and to let only
-//! `[auth].blocklist_subjects` use the `Blocklist` service.
+//! the `blocklist` scope use the `Blocklist` service. The subjects of each
+//! `[auth.scopes]` scope ([`ScopeSubjects`]) are looked up on every call, so a
+//! reload that replaces them applies at the next call.
 //!
 //! Individual tokens are revoked without rotating the keypair through a
 //! revocation file (see [`Revocation`](apollo_domain::Revocation)): one entry
@@ -24,12 +26,14 @@
 mod caller;
 mod interceptor;
 mod revocations;
+mod scope_subjects;
 mod settings;
 #[cfg(test)]
 mod tests;
 mod verifier;
 
-pub use caller::Caller;
+pub use caller::{Caller, Scopes};
 pub use interceptor::{AuthError, AuthInterceptor};
 pub use revocations::RevocationSource;
+pub use scope_subjects::ScopeSubjects;
 pub use settings::AuthSettings;

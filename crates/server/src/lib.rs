@@ -6,8 +6,8 @@
 //!   when no task takes them over.
 //! - `blocklist` — the `Blocklist` service (CreateList, AddHashes,
 //!   RemoveHashes, RemoveByReference, AddTaskHashes, ListHashes, GetVersion,
-//!   GetHash) on the PDQ blocklists in the database, for
-//!   `[auth].blocklist_subjects` only.
+//!   GetHash) on the PDQ blocklists in the database, for the
+//!   `[auth.scopes]` `blocklist` scope only.
 //! - `convert` — proto <-> `apollo-domain` conversions (the engine is wire-free,
 //!   so all protobuf knowledge lives here).
 //! - `ext` — engine errors and size limits as gRPC statuses, who calls, and
@@ -40,7 +40,9 @@ mod serve;
 mod testing;
 mod webhook;
 
-pub use auth::{AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource};
+pub use auth::{
+    AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource, ScopeSubjects, Scopes,
+};
 pub use blocklist::{BlocklistService, blocklist_service};
 pub use inference::{InferenceService, inference_service};
 pub use serve::{

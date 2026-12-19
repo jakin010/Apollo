@@ -12,7 +12,9 @@ use pasetors::version4::V4;
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
 
-use super::{AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource};
+use super::{
+    AuthError, AuthInterceptor, AuthSettings, Caller, RevocationSource, ScopeSubjects, Scopes,
+};
 
 struct Keys {
     public: String,
@@ -54,13 +56,17 @@ fn interceptor(keys: &Keys, file: Option<PathBuf>) -> AuthInterceptor {
     with_source(keys, file, None)
 }
 
+/// `ops` is an admin, `lists` holds `blocklist`, `tuner` holds `calibrator`.
+fn scopes() -> ScopeSubjects {
+    ScopeSubjects::new(1, &["ops".into()], &["lists".into()], &["tuner".into()])
+}
+
 fn with_source(
     keys: &Keys, file: Option<PathBuf>, source: Option<Arc<FakeSource>>,
 ) -> AuthInterceptor {
     AuthInterceptor::new(AuthSettings {
         public_key: keys.public.clone(),
-        admin_subjects: vec!["ops".into()],
-        blocklist_subjects: vec!["lists".into()],
+        scopes: scopes(),
         revocation_file: file,
         shared_revocations: source.map(|s| s as Arc<dyn RevocationSource>),
     })
@@ -160,7 +166,7 @@ async fn watch_polls_the_database_without_a_file() {
 }
 
 #[test]
-fn identifies_the_caller() {
+fn identifies_the_caller_and_the_scopes_it_holds() {
     let k = keys();
     let mut auth = interceptor(&k, None);
     let alice = call(&mut auth, &token(&k, Some("alice"), None)).unwrap();
@@ -168,19 +174,104 @@ fn identifies_the_caller() {
         alice,
         Some(Caller {
             subject: "alice".into(),
-            admin: false,
-            blocklist_writer: false,
+            scopes: Scopes::default(),
         })
     );
-    let ops = call(&mut auth, &token(&k, Some("ops"), None))
-        .unwrap()
-        .unwrap();
-    assert!(ops.admin && !ops.blocklist_writer, "{ops:?}");
-    // Blocklist writers aren't admins, and the other way around.
-    let lists = call(&mut auth, &token(&k, Some("lists"), None))
-        .unwrap()
-        .unwrap();
-    assert!(!lists.admin && lists.blocklist_writer, "{lists:?}");
+    // Each scope stands alone: an admin holds neither of the others.
+    for (subject, scopes) in [
+        (
+            "ops",
+            Scopes {
+                admin: true,
+                ..Scopes::default()
+            },
+        ),
+        (
+            "lists",
+            Scopes {
+                blocklist: true,
+                ..Scopes::default()
+            },
+        ),
+        (
+            "tuner",
+            Scopes {
+                calibrator: true,
+                ..Scopes::default()
+            },
+        ),
+    ] {
+        let caller = call(&mut auth, &token(&k, Some(subject), None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(caller.scopes, scopes, "{subject}");
+    }
+}
+
+#[test]
+fn replaced_scope_subjects_apply_at_the_next_call() {
+    let k = keys();
+    let subjects = scopes();
+    let mut auth = AuthInterceptor::new(AuthSettings {
+        scopes: subjects.clone(),
+        ..settings(&k, None)
+    })
+    .unwrap();
+    let alice = token(&k, Some("alice"), None);
+    let ops = token(&k, Some("ops"), None);
+    let scopes_of =
+        |auth: &mut AuthInterceptor, token: &str| call(auth, token).unwrap().unwrap().scopes;
+    assert_eq!(scopes_of(&mut auth, &alice), Scopes::default());
+
+    // Alice joins every scope and ops leaves admin.
+    let every = ["alice".to_string()];
+    assert!(subjects.replace(2, &every, &every, &every));
+    let all = Scopes {
+        admin: true,
+        blocklist: true,
+        calibrator: true,
+    };
+    assert_eq!(scopes_of(&mut auth, &alice), all);
+    assert_eq!(scopes_of(&mut auth, &ops), Scopes::default());
+    // The same subjects again change nothing.
+    assert!(!subjects.replace(3, &every, &every, &every));
+
+    // And leaves them all.
+    assert!(subjects.replace(4, &[], &[], &[]));
+    assert_eq!(scopes_of(&mut auth, &alice), Scopes::default());
+}
+
+#[test]
+fn scope_subjects_of_an_older_generation_never_replace_newer_ones() {
+    let k = keys();
+    let subjects = scopes();
+    let mut auth = AuthInterceptor::new(AuthSettings {
+        scopes: subjects.clone(),
+        ..settings(&k, None)
+    })
+    .unwrap();
+    let lists = token(&k, Some("lists"), None);
+    let blocklist = Scopes {
+        blocklist: true,
+        ..Scopes::default()
+    };
+
+    // Generation 3 takes `blocklist` from lists; generation 2 finishes after it.
+    assert!(subjects.replace(3, &[], &[], &[]));
+    assert!(!subjects.replace(2, &[], &["lists".into()], &[]));
+    assert_eq!(
+        call(&mut auth, &lists).unwrap().unwrap().scopes,
+        Scopes::default()
+    );
+    // Nor does the generation in force apply twice.
+    assert!(!subjects.replace(3, &[], &["lists".into()], &[]));
+    assert_eq!(
+        call(&mut auth, &lists).unwrap().unwrap().scopes,
+        Scopes::default()
+    );
+
+    assert!(subjects.replace(4, &[], &["lists".into()], &[]));
+    assert_eq!(call(&mut auth, &lists).unwrap().unwrap().scopes, blocklist);
 }
 
 #[test]
@@ -240,8 +331,7 @@ fn revocation_by_id_and_subject_applies_on_reload() {
 fn settings(keys: &Keys, file: Option<PathBuf>) -> AuthSettings {
     AuthSettings {
         public_key: keys.public.clone(),
-        admin_subjects: Vec::new(),
-        blocklist_subjects: Vec::new(),
+        scopes: ScopeSubjects::default(),
         revocation_file: file,
         shared_revocations: None,
     }

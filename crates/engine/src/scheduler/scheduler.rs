@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use apollo_storage::store::Storage;
 use apollo_storage::{Delivery, Held, Lease};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use super::takeover::Takeover;
 use super::{Registered, RunLease};
@@ -38,8 +39,9 @@ pub(crate) struct Scheduler {
 
 pub(super) struct Shared {
     pub(super) store: Arc<dyn Storage>,
-    /// The snapshot the runs run on.
-    pub(super) live: Arc<Live>,
+    /// The snapshot runs start on; a reload swaps it, and each run keeps
+    /// the one it started with.
+    live: Arc<RwLock<Arc<Live>>>,
     pub(super) admission: Admission,
     /// Where uploads are staged.
     pub(super) uploads: PathBuf,
@@ -63,6 +65,10 @@ pub(super) struct Shared {
     pub(super) closed: Notify,
     /// Woken as a run ends (its registration is dropped).
     pub(super) ended: Notify,
+    /// The loops recovery started (takeover, redelivery), aborted by
+    /// [`Scheduler::stop_loops`]; `None` once they were, so a loop started
+    /// after that is aborted at once.
+    loops: Mutex<Option<Vec<JoinHandle<()>>>>,
 }
 
 impl Scheduler {
@@ -78,7 +84,7 @@ impl Scheduler {
         Self {
             shared: Arc::new(Shared {
                 store,
-                live,
+                live: Arc::new(RwLock::new(live)),
                 admission,
                 uploads,
                 holder: format!("{node}/{process}"),
@@ -92,6 +98,7 @@ impl Scheduler {
                 closing: AtomicBool::new(false),
                 closed: Notify::new(),
                 ended: Notify::new(),
+                loops: Mutex::new(Some(Vec::new())),
             }),
             outbox: None,
             lifecycle: Lifecycle::new(),
@@ -120,6 +127,59 @@ impl Scheduler {
         &self.shared.holder
     }
 
+    /// The snapshot a run starting now runs on.
+    pub(crate) fn live(&self) -> Arc<Live> {
+        Arc::clone(
+            &self
+                .shared
+                .live
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Runs started from now on run on `live` (a reload); those going on
+    /// keep theirs.
+    pub(crate) fn set_live(&self, live: Arc<Live>) {
+        *self
+            .shared
+            .live
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = live;
+    }
+
+    /// Keeps `task`, a loop recovery started, for [`Scheduler::stop_loops`]
+    /// to abort.
+    pub(super) fn keep_loop(&self, task: JoinHandle<()>) {
+        match &mut *self.loops() {
+            Some(loops) => {
+                loops.retain(|task| !task.is_finished());
+                loops.push(task);
+            }
+            None => task.abort(),
+        }
+    }
+
+    /// Aborts the loops recovery started, and any it starts from now on.
+    pub(crate) fn stop_loops(&self) {
+        for task in self.loops().take().into_iter().flatten() {
+            task.abort();
+        }
+    }
+
+    fn loops(&self) -> MutexGuard<'_, Option<Vec<JoinHandle<()>>>> {
+        self.shared
+            .loops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The cell holding the snapshot a run starting now runs on, for the
+    /// parts that write into the snapshot in force (the label downloads).
+    pub(crate) fn live_cell(&self) -> Arc<RwLock<Arc<Live>>> {
+        Arc::clone(&self.shared.live)
+    }
+
     pub(crate) fn admission(&self) -> &Admission {
         &self.shared.admission
     }
@@ -139,9 +199,9 @@ impl Scheduler {
     /// for delivery here when this node delivers, pending for any instance
     /// that delivers to the receiver when it doesn't, stored as delivered
     /// with webhooks off.
-    pub(super) fn delivery(&self) -> Delivery<'_> {
+    pub(super) fn delivery<'a>(&'a self, live: &'a Live) -> Delivery<'a> {
         let shared = &self.shared;
-        match (&self.outbox, &shared.live.webhook_target) {
+        match (&self.outbox, &live.webhook_target) {
             (Some(_), Some(target)) => Delivery::Claim {
                 holder: &shared.holder,
                 target,

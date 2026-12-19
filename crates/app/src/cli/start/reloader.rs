@@ -1,5 +1,6 @@
 use apollo_config::Config;
 use apollo_engine::Engine;
+use apollo_server::ScopeSubjects;
 use tokio::sync::watch;
 
 use super::{ConfigSource, LogFilter};
@@ -20,6 +21,8 @@ pub(super) struct Reloader {
     pub(super) metrics: Option<Bound>,
     /// The health listener's socket, when it runs.
     pub(super) health: Option<Bound>,
+    /// The `[auth.scopes]` subjects the auth interceptor checks.
+    pub(super) scopes: ScopeSubjects,
 }
 
 impl Reloader {
@@ -38,7 +41,20 @@ impl Reloader {
         let next_start = self.check_health_allow(&config);
         let webhook = config.webhook_sink()?;
         let level = config.app.log_level.clone();
+        let scopes = config.auth.scopes.clone();
         let report = self.engine.reload(config, webhook).await?;
+        // `[auth.scopes]` is reloadable, so the subjects read are the ones
+        // applied, unless a newer reload applied its own already.
+        if self.scopes.replace(
+            report.generation, &scopes.admin, &scopes.blocklist, &scopes.calibrator,
+        ) {
+            tracing::info!(
+                admin = ?scopes.admin,
+                blocklist = ?scopes.blocklist,
+                calibrator = ?scopes.calibrator,
+                "applied [auth.scopes]"
+            );
+        }
         // `allow` is reloadable, so the list read is the one applied.
         let next = Published {
             generation: report.generation,

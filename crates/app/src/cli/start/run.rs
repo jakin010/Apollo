@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use apollo_config::{Config, TlsConfig};
 use apollo_engine::{Engine, Lifecycle, Step};
-use apollo_server::AuthInterceptor;
+use apollo_server::{AuthInterceptor, ScopeSubjects};
 use tokio::sync::watch;
 
 #[cfg(target_os = "macos")]
@@ -101,6 +101,14 @@ impl Run {
             metrics: metrics_allow,
         });
         let metrics = metrics::start(&config.metrics, engine.clone(), rules).await?;
+        // Shared by the auth interceptor and the reloads that replace them.
+        let named = &config.auth.scopes;
+        let scopes = ScopeSubjects::new(
+            engine.config_generation().0,
+            &named.admin,
+            &named.blocklist,
+            &named.calibrator,
+        );
         let reloader = Reloader {
             engine: engine.clone(),
             source: self.source,
@@ -108,6 +116,7 @@ impl Run {
             published,
             metrics,
             health: self.health,
+            scopes: scopes.clone(),
         };
         if self.hangup {
             reloader.clone().reload_on_hangup();
@@ -115,7 +124,12 @@ impl Run {
 
         lc.starting(Step::ConfiguringAuth);
         let Some(auth) = lc
-            .unless_stopped(AuthInterceptor::configure(&config, &db, engine.node()))
+            .unless_stopped(AuthInterceptor::configure(
+                &config,
+                &db,
+                engine.node(),
+                scopes,
+            ))
             .await
         else {
             return lc.stopped_starting(Some(&engine)).await;

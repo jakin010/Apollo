@@ -20,16 +20,9 @@ pub struct AuthConfig {
     /// if no key is, and a different stored key refuses the start.
     #[serde(default)]
     pub public_key: Option<String>,
-    /// Token subjects (`sub`) that may read, cancel and delete every task. Everyone else
-    /// only sees the tasks their own subject created.
+    /// The subjects each scope grants, applied on reload.
     #[serde(default)]
-    pub admin_subjects: Vec<String>,
-    /// Token subjects (`sub`) that may use the `Blocklist` service: create
-    /// the database lists `pdq` models match against, add and remove their
-    /// hashes, and read them. Nobody else may, admins included, and nobody
-    /// may with authentication disabled.
-    #[serde(default)]
-    pub blocklist_subjects: Vec<String>,
+    pub scopes: AuthScopes,
     /// File listing revoked token ids and subjects (written by `apollo revoke`,
     /// re-read by running servers within seconds). Defaults to
     /// `revoked_tokens` in the server's state directory. Relative paths resolve
@@ -44,9 +37,38 @@ impl Default for AuthConfig {
         Self {
             enabled: defaults::auth_enabled(),
             public_key: None,
-            admin_subjects: Vec::new(),
-            blocklist_subjects: Vec::new(),
+            scopes: AuthScopes::default(),
             revocation_file: None,
         }
+    }
+}
+
+/// `[auth.scopes]`: token subjects (`sub`) per scope. A subject in none of
+/// them only sees the tasks it created.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthScopes {
+    /// May read, cancel and delete every task.
+    #[serde(default)]
+    pub admin: Vec<String>,
+    /// May use the `Blocklist` service: create the database lists `pdq`
+    /// models match against, add and remove their hashes, and read them.
+    /// Nobody else may, admins included, and nobody may with authentication
+    /// disabled.
+    #[serde(default)]
+    pub blocklist: Vec<String>,
+    /// May submit Classify with the calibration run profile.
+    #[serde(default)]
+    pub calibrator: Vec<String>,
+}
+
+impl AuthScopes {
+    /// Each scope's name in `[auth.scopes]` with its subjects.
+    pub fn named(&self) -> [(&'static str, &[String]); 3] {
+        [
+            ("admin", &self.admin),
+            ("blocklist", &self.blocklist),
+            ("calibrator", &self.calibrator),
+        ]
     }
 }

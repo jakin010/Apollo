@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use apollo_config::{Config, ModelConfig};
+use apollo_config::{AuthConfig, Config, ModelConfig};
 use apollo_domain::model::DeviceSpec;
 use apollo_inference::DeviceKind;
 
@@ -120,7 +120,15 @@ impl ConfigExt for Config {
         keep!(inference.cpu_threads, "inference.cpu_threads");
         keep!(limits.max_request_bytes, "limits.max_request_bytes");
         keep!(tls, "tls");
-        keep!(auth, "auth");
+        // `[auth.scopes]` applies on reload; the rest of `[auth]` waits.
+        let auth = AuthConfig {
+            scopes: self.auth.scopes.clone(),
+            ..running.auth.clone()
+        };
+        if self.auth != auth {
+            changed.push("auth".to_string());
+            self.auth = auth;
+        }
         keep!(database.backend, "database.backend");
         keep!(database.lease_secs, "database.lease_secs");
         keep!(database.sqlite, "database.sqlite");
@@ -181,6 +189,32 @@ mod tests {
         assert_eq!(applied.app.max_concurrent, running.app.max_concurrent);
         // Live settings are applied.
         assert_eq!(applied.app.max_retries, running.app.max_retries + 1);
+    }
+
+    #[test]
+    fn auth_scopes_apply_on_reload_and_the_rest_of_auth_waits() {
+        let running: Config = "[auth]\npublic_key = \"k4.public.a\"\n\
+                               [auth.scopes]\nblocklist = [\"lists\"]\n"
+            .parse::<Config>()
+            .unwrap();
+        let mut scopes = running.clone();
+        scopes.auth.scopes.blocklist = vec!["ops".into()];
+        scopes.auth.scopes.admin = vec!["ops".into()];
+        scopes.auth.scopes.calibrator = vec!["tuner".into()];
+        let (applied, changed) = scopes.clone().keep_restart_only(&running);
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(applied.auth, scopes.auth);
+
+        // Another `[auth]` key is kept and reported, as today; the scopes
+        // beside it still apply.
+        let mut both = scopes.clone();
+        both.auth.public_key = Some("k4.public.b".into());
+        both.auth.enabled = false;
+        let (applied, changed) = both.keep_restart_only(&running);
+        assert_eq!(changed, ["auth"]);
+        assert_eq!(applied.auth.public_key, running.auth.public_key);
+        assert!(applied.auth.enabled);
+        assert_eq!(applied.auth.scopes, scopes.auth.scopes);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! `GetHash`, on the PDQ blocklists kept in the database (`pdq` models with
 //! `hash_source = "database"`).
 //!
-//! Only subjects listed in `[auth].blocklist_subjects` may call it, reads
+//! Only subjects in the `[auth.scopes]` `blocklist` scope may call it, reads
 //! included: everyone else gets `PERMISSION_DENIED`, and so does everyone with
 //! authentication disabled, since a caller with no token could otherwise
 //! empty a list one call at a time. Each call is for a list a model of this

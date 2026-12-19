@@ -8,10 +8,9 @@ use apollo_proto::{
 use tonic::{Code, Request, Response, Status};
 
 use super::BlocklistService;
-use crate::auth::{AuthInterceptor, AuthSettings};
+use crate::auth::{AuthInterceptor, AuthSettings, ScopeSubjects, Scopes};
 use crate::testing::{
-    Fixture, as_caller_with as as_caller, ends_within, fixture_with, serve_stoppable,
-    serve_stoppable_with,
+    Fixture, as_caller_with, ends_within, fixture_with, serve_stoppable, serve_stoppable_with,
 };
 
 /// A `pdq` model matching against the list `known` in the database.
@@ -25,7 +24,18 @@ async fn service() -> (Fixture, BlocklistService) {
     (f, svc)
 }
 
-/// `msg` from a subject in `[auth].blocklist_subjects`.
+/// `msg` from `subject`, holding the `admin` and `blocklist` scopes as
+/// given.
+fn as_caller<T>(msg: T, subject: Option<&str>, admin: bool, blocklist: bool) -> Request<T> {
+    let scopes = Scopes {
+        admin,
+        blocklist,
+        calibrator: false,
+    };
+    as_caller_with(msg, subject, scopes)
+}
+
+/// `msg` from a subject in the `blocklist` scope.
 fn writer<T>(msg: T) -> Request<T> {
     as_caller(msg, Some("lists"), false, true)
 }
@@ -84,60 +94,73 @@ fn code<T>(answer: Result<Response<T>, Status>) -> Code {
     answer.map_or_else(|s| s.code(), |_| Code::Ok)
 }
 
-/// The code every RPC answers a caller (`subject`, `admin`, `writer`) with.
-async fn codes(
-    svc: &BlocklistService, subject: Option<&str>, admin: bool, writer: bool,
-) -> [Code; 6] {
-    let caller = |msg| as_caller(msg, subject, admin, writer);
+/// The code every RPC answers a caller (`subject`, holding `scopes`) with.
+async fn codes(svc: &BlocklistService, subject: Option<&str>, scopes: Scopes) -> [Code; 6] {
     [
-        code(svc.create_list(caller(create("known"))).await),
         code(
-            svc.add_hashes(as_caller(
+            svc.create_list(as_caller_with(create("known"), subject, scopes))
+                .await,
+        ),
+        code(
+            svc.add_hashes(as_caller_with(
                 add("known", vec![entry(&hash(1), 1)]),
                 subject,
-                admin,
-                writer,
+                scopes,
             ))
             .await,
         ),
         code(
-            svc.get_hash(as_caller(get("known", &hash(1)), subject, admin, writer))
+            svc.get_hash(as_caller_with(get("known", &hash(1)), subject, scopes))
                 .await,
         ),
         code(
-            svc.remove_hashes(as_caller(
+            svc.remove_hashes(as_caller_with(
                 remove("known", vec![hash(1)]),
                 subject,
-                admin,
-                writer,
+                scopes,
             ))
             .await,
         ),
         code(
-            svc.list_hashes(as_caller(page("known", 0, ""), subject, admin, writer))
+            svc.list_hashes(as_caller_with(page("known", 0, ""), subject, scopes))
                 .await,
         ),
         code(
-            svc.get_version(as_caller(version("known"), subject, admin, writer))
+            svc.get_version(as_caller_with(version("known"), subject, scopes))
                 .await,
         ),
     ]
 }
 
 #[tokio::test]
-async fn only_blocklist_subjects_may_call_it() {
+async fn only_the_blocklist_scope_may_call_it() {
     let (_f, svc) = service().await;
     let denied = [Code::PermissionDenied; 6];
-    // No caller (authentication disabled), another subject, and an admin
-    // who isn't a blocklist subject: refused, reads included.
-    assert_eq!(codes(&svc, None, false, false).await, denied);
-    assert_eq!(codes(&svc, Some("alice"), false, false).await, denied);
-    assert_eq!(codes(&svc, Some("ops"), true, false).await, denied);
+    let only = |admin, blocklist, calibrator| Scopes {
+        admin,
+        blocklist,
+        calibrator,
+    };
+    // No caller (authentication disabled), another subject, an admin and
+    // a calibrator without the blocklist scope: refused, reads included.
+    assert_eq!(codes(&svc, None, Scopes::default()).await, denied);
+    assert_eq!(codes(&svc, Some("alice"), Scopes::default()).await, denied);
+    assert_eq!(
+        codes(&svc, Some("ops"), only(true, false, false)).await,
+        denied
+    );
+    assert_eq!(
+        codes(&svc, Some("tuner"), only(false, false, true)).await,
+        denied
+    );
     // Nothing was written: the list still doesn't exist.
     let err = svc.get_version(writer(version("known"))).await.unwrap_err();
     assert_eq!(err.code(), Code::NotFound, "{err:?}");
 
-    assert_eq!(codes(&svc, Some("lists"), false, true).await, [Code::Ok; 6]);
+    assert_eq!(
+        codes(&svc, Some("lists"), only(false, true, false)).await,
+        [Code::Ok; 6]
+    );
 }
 
 #[tokio::test]
@@ -704,7 +727,7 @@ async fn an_add_past_max_entries_is_refused_for_good() {
 }
 
 #[tokio::test]
-async fn with_auth_only_a_blocklist_subjects_token_gets_in() {
+async fn with_auth_only_a_blocklist_scope_token_gets_in() {
     use pasetors::keys::{AsymmetricKeyPair, Generate};
     use pasetors::paserk::FormatAsPaserk;
     use pasetors::version4::V4;
@@ -715,8 +738,7 @@ async fn with_auth_only_a_blocklist_subjects_token_gets_in() {
     pair.secret.fmt(&mut secret).unwrap();
     let auth = AuthInterceptor::new(AuthSettings {
         public_key: public,
-        admin_subjects: vec!["ops".into()],
-        blocklist_subjects: vec!["lists".into()],
+        scopes: ScopeSubjects::new(1, &["ops".into()], &["lists".into()], &["tuner".into()]),
         revocation_file: None,
         shared_revocations: None,
     })
@@ -730,8 +752,9 @@ async fn with_auth_only_a_blocklist_subjects_token_gets_in() {
             .build()
     };
 
-    // An admin and a plain subject are refused, reads included.
-    for subject in ["ops", "alice"] {
+    // An admin, a calibrator and a plain subject are refused, reads
+    // included.
+    for subject in ["ops", "tuner", "alice"] {
         let c = client(subject).await.unwrap();
         match c.create_blocklist("known").await {
             Err(apollo_client::ClientError::Status(s)) => {

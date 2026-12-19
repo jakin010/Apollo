@@ -30,6 +30,7 @@ mod tests;
 
 pub(super) use frame_scan::{FrameScan, FrameScanEnd};
 pub(super) use scan_checkpoint::ScanCheckpoint;
+pub(crate) use scan_view::{ScanAssembly, ScanView};
 pub(super) use segment_scan::SegmentScan;
 pub(super) use text_scan::TextScan;
 pub(super) use video::{Video, scan_seed};

@@ -3,37 +3,66 @@ use std::time::{Duration, Instant};
 
 /// Whether this node has been in touch with the database: since when every
 /// read and write of its claims (task leases and webhook delivery claims)
-/// answered, `None` after one that didn't. The scheduler and the outbox
+/// answered, `None` after one that didn't, and when one last answered. The scheduler and the outbox
 /// delivery share one, so a call of either that fails unsettles both, and an
 /// idle delivery still learns of an outage from the scheduler's passes.
 #[derive(Default)]
 pub(crate) struct Contact {
-    since: Mutex<Option<Instant>>,
+    times: Mutex<Times>,
+}
+
+#[derive(Default)]
+struct Times {
+    since: Option<Instant>,
+    last_ok: Option<Instant>,
+    /// A call has answered or failed.
+    finished: bool,
 }
 
 impl Contact {
-    fn since(&self) -> MutexGuard<'_, Option<Instant>> {
-        self.since.lock().unwrap_or_else(PoisonError::into_inner)
+    fn times_guard(&self) -> MutexGuard<'_, Times> {
+        self.times.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes whether the database answered a read or write of the claims.
     pub(crate) fn connected(&self, ok: bool) {
-        let mut since = self.since();
-        match (ok, *since) {
-            (true, None) => *since = Some(Instant::now()),
-            (false, _) => *since = None,
+        let mut times = self.times_guard();
+        times.finished = true;
+        match (ok, times.since) {
+            (true, None) => times.since = Some(Instant::now()),
+            (false, _) => times.since = None,
             (true, Some(_)) => {}
         }
+        if ok {
+            times.last_ok = Some(Instant::now());
+        }
+    }
+
+    /// Since when every call has answered (`None` after one that didn't),
+    /// and when one last answered, read together. Until a call first answers
+    /// or fails, both count from `started`.
+    pub(crate) fn times(&self, started: Instant) -> (Option<Instant>, Instant) {
+        let times = self.times_guard();
+        let since = if times.finished {
+            times.since
+        } else {
+            Some(started)
+        };
+        (since, times.last_ok.unwrap_or(started))
     }
 
     /// Whether the database has answered every call for `ttl`, a whole lease.
     pub(crate) fn settled(&self, ttl: Duration) -> bool {
-        self.since().is_some_and(|since| since.elapsed() >= ttl)
+        self.times_guard()
+            .since
+            .is_some_and(|since| since.elapsed() >= ttl)
     }
 
     /// Counts this node as in touch with the database since `since`.
     #[cfg(test)]
     pub(crate) fn connected_since(&self, since: Instant) {
-        *self.since() = Some(since);
+        let mut times = self.times_guard();
+        times.finished = true;
+        times.since = Some(since);
     }
 }

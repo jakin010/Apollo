@@ -25,4 +25,6 @@ mod stop_if;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use finish::THRESHOLD_VERSION;
 pub(crate) use plan_run::{PlanRun, RunEnd};
+pub(crate) use scan::{ScanAssembly, ScanView};

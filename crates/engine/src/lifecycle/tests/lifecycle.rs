@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Lifecycle, Phase, Step};
+use crate::lifecycle::{Lifecycle, Phase, Step};
 
 #[tokio::test]
 async fn phases_only_move_forward() {

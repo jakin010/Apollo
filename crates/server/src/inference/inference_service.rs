@@ -524,7 +524,7 @@ impl Inference for InferenceService {
         // Admins (and an auth-disabled server) see every task; anyone else
         // their own.
         let scope = match request.caller() {
-            Some(c) if !c.admin => Some(Some(c.subject)),
+            Some(c) if !c.scopes.admin => Some(Some(c.subject)),
             _ => None,
         };
         let query =

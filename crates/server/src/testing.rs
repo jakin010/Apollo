@@ -13,7 +13,7 @@ use apollo_storage::Storage;
 use tokio::sync::oneshot;
 use tonic::Request;
 
-use crate::auth::{AuthInterceptor, Caller};
+use crate::auth::{AuthInterceptor, Caller, Scopes};
 use crate::serve::Health;
 use crate::serve::{serve_on, serve_with_shutdown};
 
@@ -64,21 +64,24 @@ pub(crate) fn stored_task(id: &str, owner: Option<&str>) -> apollo_domain::Task 
     )
 }
 
+/// `msg` from `subject` (none with authentication disabled), an admin or
+/// holding no scope.
 pub(crate) fn as_caller<T>(msg: T, subject: Option<&str>, admin: bool) -> Request<T> {
-    as_caller_with(msg, subject, admin, false)
+    let scopes = Scopes {
+        admin,
+        ..Scopes::default()
+    };
+    as_caller_with(msg, subject, scopes)
 }
 
 /// `msg` as the authentication interceptor passes it on: from `subject`
-/// (none with authentication disabled), with its admin and blocklist flags.
-pub(crate) fn as_caller_with<T>(
-    msg: T, subject: Option<&str>, admin: bool, blocklist_writer: bool,
-) -> Request<T> {
+/// (none with authentication disabled), holding `scopes`.
+pub(crate) fn as_caller_with<T>(msg: T, subject: Option<&str>, scopes: Scopes) -> Request<T> {
     let mut req = Request::new(msg);
     if let Some(subject) = subject {
         req.extensions_mut().insert(Caller {
             subject: subject.into(),
-            admin,
-            blocklist_writer,
+            scopes,
         });
     }
     req

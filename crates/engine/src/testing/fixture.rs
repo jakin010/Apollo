@@ -1,6 +1,7 @@
-//! [`Fixture`]: the new engine's path composed as the engine handle will
-//! compose it, for tests that submit and read back whole tasks, and for the
-//! nodes of the multi-instance tests.
+//! [`Fixture`]: the new engine's path composed as the engine handle
+//! composes it, for tests that submit and read back whole tasks, and for the
+//! nodes of the multi-instance tests; and the handle itself
+//! ([`Fixture::engine`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ use crate::Submitted;
 use crate::admission::Admission;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
-use crate::lifecycle::Lifecycle;
+use crate::lifecycle::{Engine, Lifecycle};
 use crate::live::{Live, WorkerEnv};
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::Metrics;
@@ -89,6 +90,20 @@ impl Fixture {
     ) -> Result<Self, EngineError> {
         let store = apollo_storage::store::open(&config.database).await?;
         Self::on_store(config, store, Some(sink)).await
+    }
+
+    /// The engine handle over `config`, its webhooks going to `sink` when
+    /// given, as a new node: the store opened from the config's
+    /// `[database]`, its lifecycle serving. The caller calls
+    /// [`Engine::recover`] if the test needs it, and waits for its runs and
+    /// deliveries before it drops the handle and its database.
+    pub async fn engine(
+        config: Config, sink: Option<Arc<dyn WebhookSink>>,
+    ) -> Result<Engine, EngineError> {
+        // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
+        apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
+        let store = apollo_storage::store::open(&config.database).await?;
+        Engine::new(Arc::new(config), store, sink)
     }
 
     /// The new path over `config`, on `store` (opened and migrated; the

@@ -113,7 +113,6 @@ impl PlanCatalog {
     }
 
     /// The disabled plans by name, each with the reason.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the new status path reads it"))]
     pub(crate) fn disabled(&self) -> BTreeMap<String, PlanError> {
         self.read()
             .plans

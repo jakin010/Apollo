@@ -14,7 +14,7 @@ mod tls_config;
 mod webhook_config;
 
 pub use app_config::AppConfig;
-pub use auth_config::AuthConfig;
+pub use auth_config::{AuthConfig, AuthScopes};
 pub use blocklist_config::BlocklistConfig;
 pub use cache_config::CacheConfig;
 pub use database::{Backend, DatabaseConfig, PostgresConfig, SqliteConfig, SurrealdbConfig};
