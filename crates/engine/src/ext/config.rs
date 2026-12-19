@@ -108,6 +108,8 @@ impl ConfigExt for Config {
             app.max_connection_age_grace_secs,
             "app.max_connection_age_grace_secs"
         );
+        keep!(inference.cpu_threads, "inference.cpu_threads");
+        keep!(limits.max_request_bytes, "limits.max_request_bytes");
         keep!(tls, "tls");
         keep!(auth, "auth");
         keep!(database.backend, "database.backend");
@@ -154,6 +156,50 @@ mod tests {
         let (applied, changed) = new.keep_restart_only(&running);
         assert_eq!(changed, ["app.device"]);
         assert_eq!(applied.app.device, DeviceSpec::Auto);
+    }
+
+    #[test]
+    fn the_cpu_threads_and_the_request_size_wait_for_a_restart_with_the_app_device() {
+        let running: Config =
+            "[inference]\ncpu_threads = 4\n[limits]\nmax_request_bytes = \"8mb\"\n"
+                .parse::<Config>()
+                .unwrap();
+        let mut new = running.clone();
+        new.app.device = DeviceSpec::Cpu;
+        new.inference.cpu_threads = Some(8);
+        new.limits.max_request_bytes = "16mb".into();
+        new.limits.max_text = "1mb".into();
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(
+            changed,
+            [
+                "app.device",
+                "inference.cpu_threads",
+                "limits.max_request_bytes"
+            ]
+        );
+        assert_eq!(applied.app.device, running.app.device);
+        assert_eq!(applied.inference.cpu_threads, Some(4));
+        assert_eq!(applied.limits.max_request_bytes, "8mb");
+        // The other limits apply.
+        assert_eq!(applied.limits.max_text, "1mb");
+    }
+
+    #[test]
+    fn setting_or_unsetting_cpu_threads_waits_for_a_restart() {
+        let unset: Config = "".parse::<Config>().unwrap();
+        let mut set = unset.clone();
+        set.inference.cpu_threads = Some(2);
+        let (applied, changed) = set.clone().keep_restart_only(&unset);
+        assert_eq!(
+            (changed, applied.inference.cpu_threads),
+            (vec!["inference.cpu_threads".to_string()], None)
+        );
+        let (applied, changed) = unset.keep_restart_only(&set);
+        assert_eq!(
+            (changed, applied.inference.cpu_threads),
+            (vec!["inference.cpu_threads".to_string()], Some(2))
+        );
     }
 
     fn with_app_device(device: &str, models: &str) -> Config {

@@ -11,7 +11,7 @@ use crate::model::fingerprint::{
     prune, sha256_hex,
 };
 use crate::model::{Hub, labels_from_config};
-use crate::{DeviceKind, ModelFiles};
+use crate::{DeviceKind, DeviceNumerics, ModelFiles};
 
 /// What a configured model takes, gives and depends on, read from its config.
 pub trait ModelConfigExt {
@@ -68,6 +68,32 @@ pub trait ModelConfigExt {
     fn config_revision(
         &self, files: &ModelFiles, strategy: Option<&StrategyConfig>,
     ) -> Option<String>;
+
+    /// The key the model's results are cached under, with its `files`, its
+    /// video `strategy` and the `numerics` of the device it runs on:
+    /// `sr1:<sha-256 hex>`. The settings of [`Self::output_fingerprint`],
+    /// with Apollo's output versions, but without the `trigger`: for a model
+    /// with a `strategy` the labels and threshold its scan acts on
+    /// ([`ModelConfig::effective_scan`], which falls back to the `trigger`)
+    /// take its place. `numerics` is left out for a `pdq` model, plain
+    /// integer code whatever it runs on. A `path` model's folder goes in by
+    /// each file's name and BLAKE3 and the folder's labels, not its path.
+    /// `None` when its results aren't to be cached: a file it names couldn't
+    /// be read, a `path` model's folder isn't hashed
+    /// ([`ModelFiles::read_hashed`]), or it is a `pdq` model whose list is
+    /// in the database.
+    fn sr1(
+        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, numerics: &DeviceNumerics,
+    ) -> Option<String>;
+
+    /// The model revision reported with each result and stored with scan
+    /// checkpoints: `mr1:<sha-256 hex>`. [`Self::sr1`]'s settings without
+    /// `numerics`, so instances on other devices or CPUs agree on it, and
+    /// with `PDQ_RESULT_VERSION` for a `pdq` model, as
+    /// [`Self::config_revision`] has. A `pdq` model whose list is in the
+    /// database has one, naming the list. `None` when a file it names
+    /// couldn't be read, or a `path` model's folder isn't hashed.
+    fn mr1(&self, files: &ModelFiles, strategy: Option<&StrategyConfig>) -> Option<String>;
 }
 
 impl ModelConfigExt for ModelConfig {
@@ -161,6 +187,83 @@ impl ModelConfigExt for ModelConfig {
         }
         Some(format!("cfg{REVISION_VERSION}:{}", digest(v)))
     }
+
+    fn sr1(
+        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, numerics: &DeviceNumerics,
+    ) -> Option<String> {
+        self.sr1_with(files, strategy, numerics.as_str())
+    }
+
+    fn mr1(&self, files: &ModelFiles, strategy: Option<&StrategyConfig>) -> Option<String> {
+        let mut v = self.scan_settings(files, strategy)?;
+        if self.architecture == Architecture::Pdq {
+            v.insert("pdq_output".into(), PDQ_RESULT_VERSION.into());
+        }
+        Some(format!("mr1:{}", digest(v)))
+    }
+}
+
+/// What `sr1` and `mr1` are built from.
+trait ScanSettings {
+    /// [`ModelConfigExt::sr1`] with the numerics as text.
+    fn sr1_with(
+        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, numerics: &str,
+    ) -> Option<String>;
+
+    /// What both `sr1` and `mr1` hash: [`output_settings`] without the
+    /// `trigger` (it sets only `triggered` and segments), with the labels and
+    /// threshold a scan acts on when there is a `strategy` to scan with, and
+    /// with [`OUTPUT_VERSION`]. A `path` model adds each folder file's name and
+    /// BLAKE3 ([`ModelFiles::hashes`]) and the folder's labels, never the
+    /// folder's path; `None` until its folder is hashed. Each adds what it
+    /// follows on top.
+    fn scan_settings(
+        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>,
+    ) -> Option<serde_json::Map<String, serde_json::Value>>;
+}
+
+impl ScanSettings for ModelConfig {
+    fn sr1_with(
+        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, numerics: &str,
+    ) -> Option<String> {
+        if self.hash_source == Some(HashSource::Database) {
+            return None;
+        }
+        let mut v = self.scan_settings(files, strategy)?;
+        if self.architecture == Architecture::Pdq {
+            v.insert("pdq_output".into(), PDQ_OUTPUT_VERSION.into());
+        } else {
+            v.insert("numerics".into(), numerics.into());
+        }
+        Some(format!("sr1:{}", digest(v)))
+    }
+
+    fn scan_settings(
+        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let mut v = output_settings(self, files, strategy)?;
+        v.remove("early_exit");
+        if self.path.is_some() {
+            // The folder by its contents, so hosts holding the same files agree.
+            let hashes = files.hashes.as_ref()?;
+            v.insert("files".into(), serde_json::json!(hashes));
+            // Its labels under the key `labels_file` labels take.
+            if self.folder_labels_file().is_some() {
+                v.insert(
+                    "id2label".into(),
+                    serde_json::json!(files.labels.as_ref()?.names()),
+                );
+            }
+        }
+        if strategy.is_some()
+            && let Some(scan) = self.effective_scan()
+        {
+            let scan = serde_json::json!({ "labels": scan.labels, "threshold": scan.threshold });
+            v.insert("scan".into(), scan);
+        }
+        v.insert("output".into(), OUTPUT_VERSION.into());
+        Some(v)
+    }
 }
 
 /// The settings `cfg`'s outputs depend on, with its `files` (by their
@@ -181,7 +284,8 @@ fn output_settings(
         repo,
         // Read through `revision()`, for a Hub model only.
         revision: _,
-        // The folder by its contents, not its path (Step 6 adds them).
+        // The folder by its contents, not its path (`sr1` and `mr1` only,
+        // in `scan_settings`).
         path,
         // Where it runs; the numerics it runs with describe the device.
         device: _,
@@ -193,7 +297,7 @@ fn output_settings(
         priority: _,
         video_strategy: _,
         trigger,
-        // Not hashed yet: nothing reads it (Step 6 hashes it into `sr1`).
+        // Hashed by `sr1` and `mr1` only, through `effective_scan`.
         scan: _,
         labels,
         // Read through `inline_labels`.
@@ -285,6 +389,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::FileHashCache;
     use crate::testing::{REPO, cache_with, classifier, model};
 
     /// `extra` with `labels_file = <path>`.
@@ -575,6 +680,485 @@ mod tests {
             ));
             let settings = output_settings(&cfg, &ModelFiles::default(), None).unwrap();
             assert!(!settings.contains_key("revision"), "{arch}: {settings:?}");
+        }
+    }
+
+    const SAMPLING: &str = "[[strategies.s.sampling]]\nstep = 1\nmethod = \"fps\"\nfps = 1.0\n";
+    const PDQ: &str =
+        "architecture = \"pdq\"\nhash_list = \"/a/list.txt\"\ncategories = { 1 = \"known\" }\n";
+    const PDQ_DATABASE: &str = "architecture = \"pdq\"\nhash_source = \"database\"\n\
+                                categories = { 1 = \"known\" }\n";
+    const SIGLIP: &str = "labels = [\"a\", \"b\"]\n";
+
+    fn strategy(toml: &str) -> StrategyConfig {
+        format!(
+            "[models.m]\narchitecture = \"vit\"\nrepo = \"r\"\n[strategies.s]\n{toml}{SAMPLING}"
+        )
+        .parse::<apollo_config::Config>()
+        .unwrap()
+        .strategies
+        .remove("s")
+        .unwrap()
+    }
+
+    fn cpu() -> DeviceNumerics {
+        DeviceNumerics::from(&candle_core::Device::Cpu)
+    }
+
+    fn list(text: &str) -> ModelFiles {
+        let mut files = ModelFiles::default();
+        files.hash_list = Some(Arc::from(text));
+        files
+    }
+
+    /// `sr1` and `mr1` of `cfg` without files, on the CPU.
+    fn keys(
+        cfg: &ModelConfig, strategy: Option<&StrategyConfig>,
+    ) -> (Option<String>, Option<String>) {
+        let files = ModelFiles::default();
+        (cfg.sr1(&files, strategy, &cpu()), cfg.mr1(&files, strategy))
+    }
+
+    /// Asserts that `a` and `b` differ in both `sr1` and `mr1`.
+    fn assert_both_differ(
+        a: &(Option<String>, Option<String>), b: &(Option<String>, Option<String>), case: &str,
+    ) {
+        assert!(a.0.is_some() && a.1.is_some(), "{case}: {a:?}");
+        assert_ne!(a.0, b.0, "{case}: sr1");
+        assert_ne!(a.1, b.1, "{case}: mr1");
+    }
+
+    #[test]
+    fn sr1_and_mr1_are_stable_and_carry_their_prefixes() {
+        // pdq has no numerics, so these hold in every build. A change here
+        // drops every cached result or discards every checkpoint: bump an
+        // output version only when outputs change.
+        let pdq = model(PDQ);
+        let files = list("ab 1\n");
+        assert_eq!(
+            pdq.sr1(&files, None, &cpu()).as_deref(),
+            Some("sr1:c5e14a1e960bcb03ab5d24a18e540542789cfcf01ca6187a9271ffd54a45b66e")
+        );
+        assert_eq!(
+            pdq.mr1(&files, None).as_deref(),
+            Some("mr1:dce3de2ec92df3876867a4a27fa977167a94cd1e1ba88e61b7b0429c50fcf2ec")
+        );
+        // A model computed on the device, whatever this build's CPU features.
+        assert_eq!(
+            classifier("vit", "")
+                .mr1(&ModelFiles::default(), None)
+                .as_deref(),
+            Some("mr1:72318633e7da1dcfa544d33ab449636109f9e704439c962ff7c2faf40cdaab3a")
+        );
+        let (sr1, mr1) = keys(&classifier("vit", ""), None);
+        let (sr1, mr1) = (sr1.unwrap(), mr1.unwrap());
+        assert!(sr1.starts_with("sr1:") && sr1.len() == 4 + 64, "{sr1}");
+        assert!(mr1.starts_with("mr1:") && mr1.len() == 4 + 64, "{mr1}");
+    }
+
+    #[test]
+    fn sr1_names_the_numerics_and_mr1_does_not() {
+        let files = ModelFiles::default();
+        for arch in TEXT_ARCHITECTURES {
+            let cfg = classifier(arch, "");
+            let numerics = cpu();
+            assert_eq!(
+                cfg.sr1(&files, None, &numerics),
+                cfg.sr1_with(&files, None, numerics.as_str()),
+                "{arch}"
+            );
+            assert_ne!(
+                cfg.sr1_with(&files, None, "cpu-a"),
+                cfg.sr1_with(&files, None, "cpu-b"),
+                "{arch}"
+            );
+            let settings = cfg.scan_settings(&files, None).unwrap();
+            assert!(!settings.contains_key("numerics"), "{arch}: {settings:?}");
+            assert_eq!(
+                cfg.mr1(&files, None),
+                Some(format!("mr1:{}", digest(settings))),
+                "{arch}"
+            );
+        }
+        // pdq computes the same on any device.
+        let pdq = model(PDQ);
+        let files = list("ab 1\n");
+        assert_eq!(
+            pdq.sr1_with(&files, None, "cpu-a"),
+            pdq.sr1_with(&files, None, "metal-b")
+        );
+    }
+
+    #[test]
+    fn sr1_and_mr1_follow_their_own_output_versions() {
+        let files = list("ab 1\n");
+        let pdq = model(PDQ);
+        let mut settings = pdq.scan_settings(&files, None).unwrap();
+        assert_eq!(settings["output"], OUTPUT_VERSION);
+        let mut for_mr1 = settings.clone();
+        for_mr1.insert("pdq_output".into(), PDQ_RESULT_VERSION.into());
+        assert_eq!(
+            pdq.mr1(&files, None),
+            Some(format!("mr1:{}", digest(for_mr1)))
+        );
+        settings.insert("pdq_output".into(), PDQ_OUTPUT_VERSION.into());
+        assert_eq!(
+            pdq.sr1(&files, None, &cpu()),
+            Some(format!("sr1:{}", digest(settings)))
+        );
+    }
+
+    #[test]
+    fn a_device_setting_changes_neither_sr1_nor_mr1() {
+        for arch in TEXT_ARCHITECTURES {
+            let plain = keys(&classifier(arch, ""), None);
+            assert!(plain.1.is_some(), "{arch}");
+            for device in ["auto", "cpu", "metal:1", "cuda"] {
+                let placed = classifier(arch, &format!("device = \"{device}\"\n"));
+                assert_eq!(keys(&placed, None), plain, "{arch} {device}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_an_explicit_scan_a_trigger_edit_changes_sr1_and_mr1_of_a_scan_model() {
+        let s = strategy("early_exit = true\n");
+        for arch in TEXT_ARCHITECTURES {
+            let base = keys(&classifier(arch, "trigger = { labels = [1] }\n"), Some(&s));
+            for (case, edit) in [
+                ("no trigger", ""),
+                ("labels", "trigger = { labels = [0] }\n"),
+                ("threshold", "trigger = { labels = [1], threshold = 0.5 }\n"),
+                // A scan that sets one key takes the other from the trigger.
+                (
+                    "threshold under scan labels",
+                    "trigger = { labels = [1], threshold = 0.5 }\nscan = { labels = [1] }\n",
+                ),
+                (
+                    "labels under a scan threshold",
+                    "trigger = { labels = [0] }\nscan = { threshold = 0.85 }\n",
+                ),
+            ] {
+                assert_both_differ(&base, &keys(&classifier(arch, edit), Some(&s)), case);
+            }
+            // The same labels and threshold, from the trigger or the scan.
+            assert_eq!(
+                keys(
+                    &classifier(
+                        arch,
+                        "trigger = { labels = [1] }\nscan = { labels = [1] }\n"
+                    ),
+                    Some(&s)
+                ),
+                base,
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_an_explicit_scan_a_trigger_edit_leaves_sr1_and_mr1() {
+        let s = strategy("early_exit = true\n");
+        let scan = "scan = { labels = [0, 1], threshold = 0.4 }\n";
+        for arch in TEXT_ARCHITECTURES {
+            for strategy in [None, Some(&s)] {
+                let base = keys(
+                    &classifier(arch, &format!("trigger = {{ labels = [1] }}\n{scan}")),
+                    strategy,
+                );
+                assert!(base.1.is_some(), "{arch}");
+                for trigger in [
+                    "",
+                    "trigger = { labels = [0] }\n",
+                    "trigger = { labels = [0, 1], threshold = 0.5 }\n",
+                ] {
+                    assert_eq!(
+                        keys(&classifier(arch, &format!("{trigger}{scan}")), strategy),
+                        base,
+                        "{arch} {trigger:?} {:?}",
+                        strategy.is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_strategy_neither_the_trigger_nor_the_scan_changes_sr1_or_mr1() {
+        for arch in TEXT_ARCHITECTURES {
+            let base = keys(&classifier(arch, ""), None);
+            for edit in [
+                "trigger = { labels = [1] }\n",
+                "trigger = { labels = [0], threshold = 0.5 }\n",
+                "trigger = { labels = [1] }\nscan = { labels = [0, 1], threshold = 0.4 }\n",
+            ] {
+                assert_eq!(keys(&classifier(arch, edit), None), base, "{arch} {edit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_scan_or_score_threshold_changes_sr1_and_mr1() {
+        let s = strategy("early_exit = true\n");
+        for arch in TEXT_ARCHITECTURES {
+            let scanned = |scan: &str| {
+                keys(
+                    &classifier(
+                        arch,
+                        &format!("trigger = {{ labels = [1] }}\nscan = {scan}\n"),
+                    ),
+                    Some(&s),
+                )
+            };
+            let base = scanned("{ labels = [0, 1], threshold = 0.4 }");
+            for scan in [
+                "{ labels = [1], threshold = 0.4 }",
+                "{ labels = [0, 1], threshold = 0.5 }",
+                "{ labels = [0, 1] }",
+            ] {
+                assert_both_differ(&base, &scanned(scan), scan);
+            }
+        }
+        let siglip = |extra: &str| keys(&classifier("siglip", &format!("{SIGLIP}{extra}")), None);
+        let base = siglip("");
+        let low = siglip("score_threshold = 0.1\n");
+        assert_both_differ(&low, &base, "score_threshold set");
+        assert_both_differ(
+            &low,
+            &siglip("score_threshold = 0.2\n"),
+            "score_threshold edited",
+        );
+    }
+
+    #[test]
+    fn the_batch_size_changes_sr1_and_mr1_only_for_a_scan_that_confirms() {
+        let confirming = strategy("confirm = 2\n");
+        let plain = strategy("");
+        let sized = |n: u32, s: &StrategyConfig| {
+            keys(
+                &classifier("vit", &format!("max_concurrent = {n}\n")),
+                Some(s),
+            )
+        };
+        assert_both_differ(&sized(1, &confirming), &sized(8, &confirming), "confirming");
+        assert_eq!(sized(1, &plain), sized(8, &plain));
+        assert_eq!(
+            keys(&classifier("vit", "max_concurrent = 1\n"), None),
+            keys(&classifier("vit", "max_concurrent = 8\n"), None)
+        );
+    }
+
+    #[test]
+    fn scheduling_settings_keep_sr1_and_mr1() {
+        let base = keys(&classifier("vit", ""), None);
+        for change in [
+            "enabled = true\n",
+            "keep_in_memory = true\n",
+            "timeout = 5\n",
+            "max_pending = 3\n",
+            "priority = 9\n",
+            "video_strategy = \"s\"\n",
+        ] {
+            assert_eq!(keys(&classifier("vit", change), None), base, "{change}");
+        }
+        // A file at another path, with the same contents.
+        let files = list("ab 1\n");
+        let moved = model(&PDQ.replace("/a/list.txt", "/b/other.txt"));
+        assert_eq!(
+            moved.sr1(&files, None, &cpu()),
+            model(PDQ).sr1(&files, None, &cpu())
+        );
+        assert_eq!(moved.mr1(&files, None), model(PDQ).mr1(&files, None));
+    }
+
+    #[test]
+    fn a_pdq_model_with_its_list_in_the_database_has_no_sr1_but_an_mr1_naming_the_list() {
+        let files = ModelFiles::default();
+        let known = model(&format!("{PDQ_DATABASE}list = \"known\"\n"));
+        let other = model(&format!("{PDQ_DATABASE}list = \"other\"\n"));
+        assert_eq!(known.sr1(&files, None, &cpu()), None);
+        assert!(known.mr1(&files, None).is_some());
+        assert_ne!(known.mr1(&files, None), other.mr1(&files, None));
+    }
+
+    #[test]
+    fn an_unread_file_gives_neither_sr1_nor_mr1() {
+        assert_eq!(keys(&model(PDQ), None), (None, None));
+    }
+
+    #[test]
+    fn a_hub_model_hashes_sr1_and_mr1_the_same_with_revision_unset_and_set_to_main() {
+        let files = ModelFiles::default();
+        for arch in TEXT_ARCHITECTURES {
+            let unset = classifier(arch, "");
+            let main = classifier(arch, "revision = \"main\"\n");
+            let pinned = classifier(arch, "revision = \"0123abc\"\n");
+            assert_eq!(keys(&unset, None), keys(&main, None), "{arch}");
+            assert_eq!(
+                unset.scan_settings(&files, None).unwrap()["revision"],
+                "main"
+            );
+            assert_both_differ(&keys(&unset, None), &keys(&pinned, None), arch);
+        }
+    }
+
+    #[test]
+    fn a_path_model_hashes_no_revision_in_sr1_or_mr1() {
+        let dir = folder(&[("config.json", FOLDER_CONFIG)]);
+        for arch in TEXT_ARCHITECTURES {
+            let cfg = path_model(arch, dir.path(), "");
+            let files = hashed(&cfg);
+            let settings = cfg.scan_settings(&files, None).unwrap();
+            assert!(!settings.contains_key("revision"), "{arch}: {settings:?}");
+            assert!(cfg.mr1(&files, None).is_some(), "{arch}");
+        }
+    }
+
+    const FOLDER_CONFIG: &str = r#"{"id2label": {"0": "safe", "1": "nsfw"}}"#;
+
+    fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        dir
+    }
+
+    fn path_model(arch: &str, dir: &Path, extra: &str) -> ModelConfig {
+        model(&format!(
+            "architecture = \"{arch}\"\npath = {:?}\n{extra}",
+            dir.display().to_string()
+        ))
+    }
+
+    /// `cfg`'s files, its folder hashed through a cache of its own.
+    fn hashed(cfg: &ModelConfig) -> ModelFiles {
+        let base = tempfile::tempdir().unwrap();
+        ModelFiles::read_hashed("m", cfg, &mut FileHashCache::open(base.path())).unwrap()
+    }
+
+    fn path_keys(cfg: &ModelConfig) -> (Option<String>, Option<String>) {
+        let files = hashed(cfg);
+        (cfg.sr1(&files, None, &cpu()), cfg.mr1(&files, None))
+    }
+
+    #[test]
+    fn a_path_model_hashes_each_file_by_name_and_blake3_and_the_folder_labels_never_the_path() {
+        let dir = folder(&[("config.json", FOLDER_CONFIG), ("weights.bin", "w")]);
+        let cfg = path_model("vit", dir.path(), "");
+        let settings = cfg.scan_settings(&hashed(&cfg), None).unwrap();
+        let blake3 = |text: &str| blake3::hash(text.as_bytes()).to_hex().to_string();
+        assert_eq!(
+            settings["files"],
+            serde_json::json!({
+                "config.json": blake3(FOLDER_CONFIG),
+                "weights.bin": blake3("w"),
+            })
+        );
+        assert_eq!(settings["id2label"], serde_json::json!(["safe", "nsfw"]));
+        let text = serde_json::Value::Object(settings).to_string();
+        let folder_name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(!text.contains(&folder_name), "{text}");
+    }
+
+    #[test]
+    fn folder_labels_hash_as_the_same_labels_in_a_labels_file_do() {
+        let dir = folder(&[("config.json", FOLDER_CONFIG)]);
+        let labels = folder(&[("labels.json", r#"{"0": "safe", "1": "nsfw"}"#)]);
+        let from_folder = path_model("vit", dir.path(), "");
+        let from_file = path_model(
+            "vit",
+            dir.path(),
+            &with_file("", &labels.path().join("labels.json")),
+        );
+        let folder_settings = from_folder
+            .scan_settings(&hashed(&from_folder), None)
+            .unwrap();
+        let file_settings = from_file.scan_settings(&hashed(&from_file), None).unwrap();
+        assert_eq!(folder_settings["id2label"], file_settings["id2label"]);
+        assert_eq!(path_keys(&from_folder), path_keys(&from_file));
+    }
+
+    #[test]
+    fn a_path_model_whose_folder_is_not_hashed_has_neither_sr1_nor_mr1() {
+        let dir = folder(&[("config.json", FOLDER_CONFIG)]);
+        let cfg = path_model("vit", dir.path(), "");
+        let files = ModelFiles::read(&cfg);
+        assert_eq!(cfg.sr1(&files, None, &cpu()), None);
+        assert_eq!(cfg.mr1(&files, None), None);
+    }
+
+    #[test]
+    fn broken_folder_labels_give_neither_sr1_nor_mr1() {
+        let dir = folder(&[("config.json", "{}")]);
+        assert_eq!(path_keys(&path_model("vit", dir.path(), "")), (None, None));
+    }
+
+    #[test]
+    fn a_changed_or_added_file_changes_sr1_and_mr1() {
+        let dir = folder(&[("config.json", FOLDER_CONFIG), ("weights.bin", "w")]);
+        let cfg = path_model("vit", dir.path(), "");
+        let before = path_keys(&cfg);
+        std::fs::write(dir.path().join("weights.bin"), "v").unwrap();
+        let edited = path_keys(&cfg);
+        assert_both_differ(&before, &edited, "edited");
+        std::fs::write(dir.path().join("extra.json"), "{}").unwrap();
+        assert_both_differ(&edited, &path_keys(&cfg), "added");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_hashed_by_its_target_and_a_changed_target_changes_sr1_and_mr1() {
+        let targets = folder(&[("a.bin", "a"), ("b.bin", "b")]);
+        let dir = folder(&[("config.json", FOLDER_CONFIG)]);
+        let link = dir.path().join("weights.bin");
+        std::os::unix::fs::symlink(targets.path().join("a.bin"), &link).unwrap();
+        let cfg = path_model("vit", dir.path(), "");
+        let copy = folder(&[("config.json", FOLDER_CONFIG), ("weights.bin", "a")]);
+        let first = path_keys(&cfg);
+        assert_eq!(first, path_keys(&path_model("vit", copy.path(), "")));
+        std::fs::write(targets.path().join("a.bin"), "edited").unwrap();
+        let edited = path_keys(&cfg);
+        assert_both_differ(&first, &edited, "target edited");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(targets.path().join("b.bin"), &link).unwrap();
+        assert_both_differ(&edited, &path_keys(&cfg), "retargeted");
+    }
+
+    #[test]
+    fn the_same_files_in_two_folders_at_different_times_give_the_same_sr1_and_mr1() {
+        let files = [("config.json", FOLDER_CONFIG), ("weights.bin", "w")];
+        let one = folder(&files);
+        let two = folder(&files);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(two.path().join("weights.bin"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (a, b) = (
+            path_model("vit", one.path(), ""),
+            path_model("vit", two.path(), ""),
+        );
+        assert_ne!(a.path, b.path);
+        let keys = path_keys(&a);
+        assert!(keys.0.is_some() && keys.1.is_some(), "{keys:?}");
+        assert_eq!(keys, path_keys(&b));
+    }
+
+    #[test]
+    fn a_hub_model_hashes_no_files_and_no_folder_labels() {
+        for arch in TEXT_ARCHITECTURES {
+            let cfg = classifier(arch, "");
+            let settings = cfg.scan_settings(&ModelFiles::read(&cfg), None).unwrap();
+            assert!(!settings.contains_key("files"), "{arch}: {settings:?}");
+            assert!(!settings.contains_key("id2label"), "{arch}: {settings:?}");
         }
     }
 }

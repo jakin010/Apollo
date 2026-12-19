@@ -9,6 +9,7 @@ use tokenizers::Tokenizer;
 
 use apollo_config::ModelConfig;
 use apollo_domain::DecodedImage;
+use apollo_domain::cancel::CancelToken;
 
 use super::line::Line;
 use super::sizing::{FACTOR, MAX_ASPECT, PATCH};
@@ -104,7 +105,12 @@ impl PaddleOcrVl {
     }
 
     /// The text in an image: read in bands, or whole when it is short.
-    fn read_image(&self, image: &DecodedImage) -> Result<String, InferenceError> {
+    /// `cancel` is checked before each band; `after_band` gets the index of
+    /// each band read.
+    pub(super) fn read_image(
+        &self, image: &DecodedImage, cancel: &CancelToken, after_band: &mut dyn FnMut(usize),
+    ) -> Result<String, InferenceError> {
+        InferenceError::unless_cancelled(cancel)?;
         let (width, height) =
             Self::fit(image.width, image.height, self.max_pixels).ok_or_else(|| {
                 InferenceError::Preprocess(format!(
@@ -126,6 +132,7 @@ impl PaddleOcrVl {
             if budget == 0 {
                 break;
             }
+            InferenceError::unless_cancelled(cancel)?;
             let (top, rows) = (top as usize, rows as usize);
             let region = DecodedImage {
                 width: image.width,
@@ -143,6 +150,7 @@ impl PaddleOcrVl {
                 self.read_region(&region, self.max_pixels / 2, budget, self.min_confidence)?;
             budget = budget.saturating_sub(read.tokens.len());
             lines.extend(self.lines(band, &read.tokens)?);
+            after_band(band);
         }
         Ok(Line::merge(lines).join("\n"))
     }
@@ -299,7 +307,16 @@ impl PaddleOcrVl {
 
 impl ImageToText for PaddleOcrVl {
     fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
-        images.iter().map(|img| self.read_image(img)).collect()
+        self.read_cancellable(images, &CancelToken::new())
+    }
+
+    fn read_cancellable(
+        &self, images: &[&DecodedImage], cancel: &CancelToken,
+    ) -> Result<Vec<String>, InferenceError> {
+        images
+            .iter()
+            .map(|img| self.read_image(img, cancel, &mut |_| {}))
+            .collect()
     }
 
     fn warm_up(&self) -> Result<(), InferenceError> {

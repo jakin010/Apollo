@@ -40,9 +40,9 @@ pub use device::{
     DeviceKind, DeviceNumerics, DeviceOrigin, DeviceRule, MacosVersion, MacosVersionError,
     open_device,
 };
-pub use error::{DeviceError, DeviceProblem, InferenceError};
+pub use error::{DeviceError, DeviceProblem, FolderChange, InferenceError};
 pub use ext::{DecodedImageExt, ModelConfigExt, PipelineConfigExt};
 pub use model::{
-    FileStamp, Hub, ImageClassifier, ImageToText, LabelDownloadError, LoadedModel, ModelFiles,
-    OUTPUT_VERSION, TextClassifier,
+    FileHashCache, FileStamp, Hub, ImageClassifier, ImageToText, LabelDownloadError, LoadedModel,
+    ModelFiles, OUTPUT_VERSION, TextClassifier,
 };

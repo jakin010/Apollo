@@ -18,16 +18,28 @@ use apollo_config::Config;
 use apollo_inference::ModelFiles;
 use apollo_media::FetchLimits;
 
+use crate::catalog::PlanCatalog;
 use crate::dto::RegistryChanges;
 use crate::live::{ModelLabels, Registry, WorkerEnv};
+use crate::workers;
 use crate::{EngineError, Overload, WebhookSink};
 
 /// One config and everything derived from it.
 pub(crate) struct Live {
     pub(crate) config: Arc<Config>,
     pub(crate) registry: Registry,
+    /// The new engine's workers, each on its model's own device, beside the
+    /// legacy ones `registry` holds until the new engine replaces it.
+    pub(crate) workers: workers::Registry,
     /// The labels of every configured model, enabled or not.
     pub(crate) labels: ModelLabels,
+    /// The models' catalog and the compiled plans, which `labels` tells of
+    /// labels from the repo as they arrive.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the new submit and status paths read it")
+    )]
+    pub(crate) catalog: Arc<PlanCatalog>,
     pub(crate) webhook: Option<Arc<dyn WebhookSink>>,
     /// The receiver [`Live::webhook`] delivers to (see [`WebhookSink::target`]).
     pub(crate) webhook_target: Option<String>,
@@ -47,9 +59,11 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// The snapshot of `config`: its workers (carrying over those of
-    /// `previous` whose load key is unchanged) and its models' labels, both
-    /// from one read of each model's files.
+    /// The snapshot of `config`: its legacy and new workers (each carrying
+    /// over those of `previous` whose load key is unchanged; a new worker
+    /// whose device fails refuses the config) and its models' labels, all
+    /// from one read of each model's files, and its compiled plans. A plan
+    /// that doesn't compile refuses the config before any worker is built.
     pub(crate) fn build(
         config: Arc<Config>, env: &WorkerEnv<'_>, previous: Option<&Live>,
         webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
@@ -59,23 +73,31 @@ impl Live {
             .iter()
             .map(|(label, model)| (label.clone(), ModelFiles::read(model)))
             .collect();
-        let (registry, changes) =
-            Registry::build(&config, &files, env, previous.map(|p| &p.registry))?;
         let labels = ModelLabels::build(
             &config,
             &files,
             env.cache_dir.map(PathBuf::as_path),
             previous.map(|p| &p.labels),
         );
+        let catalog = Arc::new(PlanCatalog::build(&config, &labels)?);
+        let labels = labels.with_catalog(Arc::clone(&catalog));
+        // The reload reports the legacy registry's changes until the new
+        // engine replaces it.
+        let (workers, _) =
+            workers::Registry::build(&config, &files, env, previous.map(|p| &p.workers))?;
+        let (registry, changes) =
+            Registry::build(&config, &files, env, previous.map(|p| &p.registry))?;
         Ok((
-            Self::new(config, registry, labels, webhook, generation),
+            Self::new(
+                config, registry, workers, labels, catalog, webhook, generation,
+            ),
             changes,
         ))
     }
 
     fn new(
-        config: Arc<Config>, registry: Registry, labels: ModelLabels,
-        webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
+        config: Arc<Config>, registry: Registry, workers: workers::Registry, labels: ModelLabels,
+        catalog: Arc<PlanCatalog>, webhook: Option<Arc<dyn WebhookSink>>, generation: u64,
     ) -> Self {
         let limits = &config.limits;
         let fetch_limits = FetchLimits {
@@ -94,7 +116,9 @@ impl Live {
             max_memory_bytes: config.app.max_memory_bytes(),
             max_pending: config.app.max_pending as usize,
             registry,
+            workers,
             labels,
+            catalog,
             webhook_target: webhook.as_ref().map(|s| s.target()),
             webhook,
             generation,

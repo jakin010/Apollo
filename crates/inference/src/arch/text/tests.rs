@@ -335,3 +335,84 @@ fn every_text_architecture_classifies_a_text_longer_than_one_window() {
         assert_eq!(out.len(), 2, "{arch}");
     }
 }
+
+mod cancel {
+    use apollo_domain::cancel::CancelToken;
+
+    use super::super::text_model::WINDOW_BATCH;
+    use super::{TextModel, classifier, load_text, text_config, text_weights};
+    use crate::{InferenceError, TextClassifier};
+
+    fn bert() -> TextModel {
+        let cfg = classifier(
+            "bert",
+            "max_tokens = 16\nid2label = { 0 = \"ok\", 1 = \"toxic\" }",
+        );
+        load_text(&text_config(""), &text_weights("bert", 2), &cfg).unwrap()
+    }
+
+    /// One window per text: two batches, the second one short.
+    fn two_batches() -> Vec<&'static str> {
+        vec!["hello"; WINDOW_BATCH + 4]
+    }
+
+    #[test]
+    fn a_token_fired_after_the_first_batch_of_windows_stops_before_the_next() {
+        let model = bert();
+        let token = CancelToken::new();
+        let mut done = Vec::new();
+        let result = model.classify_windows(&two_batches(), &token, &mut |batch| {
+            done.push(batch);
+            token.cancel();
+        });
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(done, [0]);
+    }
+
+    #[test]
+    fn a_never_fired_token_runs_every_batch_and_scores_like_classify() {
+        let model = bert();
+        let texts = two_batches();
+        let mut done = Vec::new();
+        let out = model
+            .classify_windows(&texts, &CancelToken::new(), &mut |batch| done.push(batch))
+            .unwrap();
+        assert_eq!(done, [0, 1]);
+        assert_eq!(out, model.classify(&texts).unwrap());
+        assert_eq!(
+            model
+                .classify_cancellable(&texts, &CancelToken::new())
+                .unwrap(),
+            out
+        );
+    }
+
+    #[test]
+    fn a_token_fired_before_the_call_runs_no_window() {
+        let model = bert();
+        let token = CancelToken::new();
+        token.cancel();
+        let mut done = Vec::new();
+        let result = model.classify_windows(&["hello"], &token, &mut |batch| done.push(batch));
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(done.is_empty());
+        let result = model.classify_cancellable(&["hello"], &token);
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn no_texts_are_no_classifications_even_with_a_fired_token() {
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(bert().classify_cancellable(&[], &token).unwrap().is_empty());
+    }
+}

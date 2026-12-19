@@ -1,8 +1,9 @@
 //! What a loaded model is: the traits a model family implements, the loaded
-//! model, the files it loads from and the source they come from. Also the Hub
-//! they are fetched from, and the fingerprints of what a model's results
-//! depend on.
+//! model, the files it loads from, their content hashes and the source they
+//! come from. Also the Hub they are fetched from, and the fingerprints of
+//! what a model's results depend on.
 
+mod file_hash_cache;
 pub(crate) mod fingerprint;
 mod hub;
 mod image_classifier;
@@ -15,6 +16,7 @@ mod text_classifier;
 #[cfg(test)]
 mod tests;
 
+pub use file_hash_cache::FileHashCache;
 pub use fingerprint::OUTPUT_VERSION;
 pub(crate) use hub::labels_from_config;
 pub use hub::{Hub, LabelDownloadError};

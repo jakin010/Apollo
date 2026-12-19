@@ -227,6 +227,7 @@ dependencies = [
  "apollo-config",
  "apollo-domain",
  "apollo-inference",
+ "blake3",
  "candle-core",
  "candle-metal-kernels",
  "candle-nn",

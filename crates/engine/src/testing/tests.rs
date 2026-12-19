@@ -1,0 +1,434 @@
+//! Smoke tests of the new engine's test helpers.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use apollo_domain::DecodedImage;
+use apollo_domain::TaskState;
+use apollo_domain::cancel::CancelToken;
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind};
+use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::store::{LeaseStore, ResultStore, SampleStore, Storage, TaskStore};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
+
+use super::config::{CLASSIFY, GATED, OCR, PDQ};
+use super::fail_finish::FailFinish;
+use super::held_create::HeldCreate;
+use super::live::TinyLive;
+use super::stalled::Stalled;
+use super::store::Scratch;
+
+const TOKEN: &str = "claim-1";
+
+fn task(id: &str) -> Task {
+    Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None)
+}
+
+fn input() -> TaskInput {
+    TaskInput::new(Input::Text("some text".into()))
+}
+
+fn lease() -> Lease<'static> {
+    Lease {
+        token: TOKEN,
+        node: "node-a",
+        process: "p1",
+        ttl: Duration::from_secs(60),
+    }
+}
+
+/// Creates the task `id`, claimed as [`TOKEN`].
+async fn claimed(store: &dyn Storage, id: &str) {
+    store
+        .create_task(&task(id), &input(), Some(&lease()), None)
+        .await
+        .unwrap();
+}
+
+async fn finish(store: &dyn Storage, id: &str) -> Result<bool, StorageError> {
+    store
+        .finish_task(
+            id,
+            TaskState::Completed,
+            None,
+            None,
+            Fence::Claim(TOKEN),
+            Delivery::Off,
+        )
+        .await
+}
+
+fn slot(step: &str) -> Slot {
+    Slot::Unit {
+        unit: Unit::Part(0),
+        step: step.parse().unwrap(),
+    }
+}
+
+/// A queued result of `model`, with a content hash or not.
+fn update(model: &str, content_hash: bool) -> (Slot, Update) {
+    let update = Update {
+        model: model.parse().unwrap(),
+        from_model: None,
+        state: StepState::Queued,
+        value: None,
+        triggered: Vec::new(),
+        content_hash: content_hash.then(|| "c".repeat(64)),
+        low_quality: false,
+        mr1: None,
+        complete: false,
+        basis: None,
+        error: None,
+        retries: 0,
+    };
+    (slot(model), update)
+}
+
+async fn write(store: &dyn Storage, id: &str, updates: &[(Slot, Update)]) -> bool {
+    store
+        .write_batch(id, Fence::Claim(TOKEN), updates)
+        .await
+        .unwrap()
+}
+
+/// The databases in the SurrealDB namespace of `scratch`.
+async fn surreal_databases(scratch: &Scratch) -> Vec<String> {
+    let Scratch::Surreal(scratch) = scratch else {
+        panic!("not a SurrealDB scratch");
+    };
+    scratch
+        .client()
+        .query("RETURN object::keys((INFO FOR NS).databases)")
+        .await
+        .unwrap()
+        .take::<Vec<String>>(0)
+        .unwrap()
+}
+
+// Plan configs and the tiny-model snapshot.
+
+#[test]
+fn no_config_names_a_pipeline_an_item_or_a_run() {
+    for toml in [CLASSIFY, GATED, OCR, PDQ] {
+        for old in ["[pipelines.", "input = \"ocr\"", "Item", "Run"] {
+            assert!(!toml.contains(old), "{old} in {toml}");
+        }
+    }
+}
+
+#[test]
+fn every_plan_config_builds_a_snapshot_with_its_plan_and_workers() {
+    for (toml, plan, models) in [
+        (CLASSIFY, "classify", &["vit"][..]),
+        (GATED, "gated", &["first", "second"]),
+        (OCR, "read_and_check", &["ocr", "toxicity"]),
+        (PDQ, "hash", &["hash"]),
+    ] {
+        let tiny = TinyLive::new(toml);
+        let live = &tiny.live;
+        assert!(
+            matches!(live.catalog.plan(plan), Some(Ok(_))),
+            "plan {plan}: {:?}",
+            live.catalog.plan(plan)
+        );
+        for model in models {
+            assert!(live.workers.get(model).is_some(), "{plan}: {model}");
+        }
+        let cache_dir = live
+            .config
+            .app
+            .cache_dir
+            .as_deref()
+            .map(std::path::Path::new);
+        assert_eq!(cache_dir, Some(tiny.dir()));
+    }
+}
+
+#[tokio::test]
+async fn the_new_workers_run_the_tiny_models() {
+    let image = Arc::new(DecodedImage {
+        width: 16,
+        height: 16,
+        data: (0..16 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect(),
+    });
+    let tiny = TinyLive::new(CLASSIFY);
+    let vit = tiny.live.workers.get("vit").unwrap();
+    let first = vit
+        .classify_image(Arc::clone(&image), &CancelToken::new())
+        .await;
+    let again = vit
+        .classify_image(Arc::clone(&image), &CancelToken::new())
+        .await;
+    assert_eq!(first.unwrap(), again.unwrap());
+
+    let tiny = TinyLive::new(OCR);
+    let ocr = tiny.live.workers.get("ocr").unwrap();
+    ocr.read_image(image, &CancelToken::new()).await.unwrap();
+    let toxicity = tiny.live.workers.get("toxicity").unwrap();
+    let text = toxicity
+        .classify_text("a b".into(), &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(text.predictions.len(), 2);
+}
+
+// The scratch store.
+
+#[tokio::test]
+async fn a_scratch_opens_the_new_store_and_its_config_opens_the_same_database() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        scratch.store().put_revision("r1", b"plan").await.unwrap();
+        let reopened = apollo_storage::store::open(&scratch.database())
+            .await
+            .unwrap();
+        let revision = reopened.revision("r1").await.unwrap();
+        assert_eq!(
+            revision.as_deref(),
+            Some(&b"plan"[..]),
+            "{}",
+            scratch.name()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sqlite_scratch_removes_its_file_also_when_its_test_panics() {
+    let path = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&path);
+    let run = tokio::spawn(async move {
+        let scratch = Scratch::sqlite().await;
+        let Scratch::Sqlite(sqlite) = &scratch else {
+            unreachable!()
+        };
+        *seen.lock().unwrap() = Some(sqlite.path().to_path_buf());
+        scratch
+            .remove_after(async { panic!("the test failed") })
+            .await;
+    });
+    assert!(run.await.unwrap_err().is_panic());
+    let path = path.lock().unwrap().take().unwrap();
+    assert!(!path.exists(), "{}", path.display());
+}
+
+#[tokio::test]
+async fn a_surreal_scratch_is_removed_also_when_its_test_panics() {
+    let Some(scratch) = Scratch::surreal().await else {
+        return;
+    };
+    let database = scratch.database().surrealdb.unwrap().database;
+    let run = tokio::spawn(async move {
+        scratch
+            .remove_after(async { panic!("the test failed") })
+            .await;
+    });
+    assert!(run.await.unwrap_err().is_panic());
+    let Some(witness) = Scratch::surreal().await else {
+        return;
+    };
+    witness
+        .remove_after(async {
+            assert!(!surreal_databases(&witness).await.contains(&database));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_scratch_reads_and_expires_leases_and_outbox_claims() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let name = scratch.name();
+        claimed(&*store, "t1").await;
+        let holder = Some("node-a/p1".to_string());
+        assert_eq!(scratch.lease("t1").await, (holder.clone(), true), "{name}");
+        scratch.expire_lease("t1", Duration::from_secs(5)).await;
+        assert_eq!(scratch.lease("t1").await, (holder, false), "{name}");
+
+        let attempts = scratch.attempts("t1").await;
+        let other = Lease {
+            token: "claim-2",
+            ..lease()
+        };
+        let claimed = store
+            .claim_task("t1", &other, ClaimMode::Expired, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(claimed.is_some(), "{name}");
+        assert_eq!(scratch.attempts("t1").await, attempts + 1, "{name}");
+
+        let finished = store
+            .finish_task(
+                "t1",
+                TaskState::Completed,
+                None,
+                None,
+                Fence::Claim("claim-2"),
+                Delivery::Claim {
+                    holder: "sender",
+                    target: "http://receiver",
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(finished, "{name}");
+        let sender = Some("sender".to_string());
+        assert_eq!(
+            scratch.outbox_claim("t1").await,
+            (sender.clone(), true),
+            "{name}"
+        );
+        scratch
+            .expire_outbox_claim("t1", Duration::from_secs(5))
+            .await;
+        assert_eq!(scratch.outbox_claim("t1").await, (sender, false), "{name}");
+    })
+    .await;
+}
+
+// The wrappers.
+
+#[tokio::test]
+async fn fail_finish_fails_a_finish_once_then_lets_it_land() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = FailFinish::new(scratch.store(), 1);
+        claimed(&store, "t1").await;
+        assert!(finish(&store, "t1").await.is_err(), "{}", scratch.name());
+        let task = store.get_task("t1").await.unwrap().unwrap();
+        assert!(!task.state.is_terminal(), "{}", scratch.name());
+        assert!(finish(&store, "t1").await.unwrap(), "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fail_finish_fails_a_batch_with_a_content_hash_once() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = FailFinish::new(scratch.store(), 0);
+        store
+            .hash_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        claimed(&store, "t1").await;
+        assert!(write(&store, "t1", &[update("nsfw", false)]).await);
+        let hashed = [update("hash", true)];
+        let failed = store.write_batch("t1", Fence::Claim(TOKEN), &hashed).await;
+        assert!(failed.is_err(), "{}", scratch.name());
+        assert_eq!(store.results("t1").await.unwrap().len(), 1);
+        assert!(write(&store, "t1", &hashed).await, "{}", scratch.name());
+        assert_eq!(store.results("t1").await.unwrap().len(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fail_finish_fails_a_delete_once_after_it_lands() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = FailFinish::new(scratch.store(), 0);
+        store
+            .delete_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        claimed(&store, "t1").await;
+        assert!(store.delete_task("t1").await.is_err(), "{}", scratch.name());
+        let task = store.get_task("t1").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Deleted, "{}", scratch.name());
+        assert!(store.delete_task("t1").await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn held_create_holds_a_create_until_it_is_released() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (held, release) = HeldCreate::new(scratch.store(), false);
+        let held = Arc::new(held);
+        let create = tokio::spawn({
+            let held = Arc::clone(&held);
+            async move { held.create_task(&task("t1"), &input(), None, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!create.is_finished(), "{}", scratch.name());
+        assert!(held.get_task("t1").await.unwrap().is_none());
+        release.add_permits(1);
+        create.await.unwrap().unwrap();
+        assert!(held.get_task("t1").await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn held_create_fails_a_released_create_when_told_to() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (held, release) = HeldCreate::new(scratch.store(), true);
+        release.add_permits(1);
+        let created = held.create_task(&task("t1"), &input(), None, None).await;
+        assert!(created.is_err(), "{}", scratch.name());
+        assert!(held.get_task("t1").await.unwrap().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stalled_holds_calls_while_its_gate_is_shut() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (stalled, gate) = Stalled::new(scratch.store());
+        let stalled = Arc::new(stalled);
+        claimed(&*stalled, "t1").await;
+        gate.shut();
+        let read = tokio::spawn({
+            let stalled = Arc::clone(&stalled);
+            async move { stalled.get_task("t1").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!read.is_finished(), "{}", scratch.name());
+        assert_eq!(gate.calls(), 2);
+        gate.open();
+        assert!(read.await.unwrap().unwrap().is_some());
+
+        gate.shut_after("get_task", false);
+        stalled.get_task("t1").await.unwrap();
+        assert!(gate.is_shut());
+        gate.open();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stalled_fails_the_calls_it_is_told_to_once() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (stalled, gate) = Stalled::new(scratch.store());
+        claimed(&stalled, "t1").await;
+        let name = scratch.name();
+
+        gate.fail_call("load_samples", 1, 1);
+        assert!(
+            stalled.load_samples("t1", &slot("nsfw")).await.is_ok(),
+            "{name}"
+        );
+        assert!(
+            stalled.load_samples("t1", &slot("nsfw")).await.is_err(),
+            "{name}"
+        );
+        assert!(
+            stalled.load_samples("t1", &slot("nsfw")).await.is_ok(),
+            "{name}"
+        );
+
+        gate.fail_results_of("nsfw", 0, 1);
+        assert!(write(&stalled, "t1", &[update("other", false)]).await);
+        let nsfw = [update("nsfw", false)];
+        let failed = stalled.write_batch("t1", Fence::Claim(TOKEN), &nsfw).await;
+        assert!(failed.is_err(), "{name}");
+        assert!(write(&stalled, "t1", &nsfw).await, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shared_stalled_store_reports_itself_shared() {
+    let scratch = Scratch::sqlite().await;
+    let (stalled, _gate) = Stalled::new(scratch.store());
+    assert!(!stalled.shared());
+    let (shared, _gate) = Stalled::new_shared(scratch.store());
+    assert!(shared.shared());
+}

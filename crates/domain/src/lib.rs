@@ -4,6 +4,7 @@
 //! generated protobuf types in `apollo-proto`; `apollo-server` converts between them.
 //!
 //! - `blocklist` — PDQ lists: hashes, names, changes and headers
+//! - `cancel`    — cooperative cancellation of a run
 //! - `ext`       — methods on standard-library types
 //! - `identity`  — names, instance ids and token revocations
 //! - `legacy`    — the item-era task model (temporary, removed in Step 7)
@@ -14,6 +15,7 @@
 //! - `value`     — what models return: predictions, scans, text
 
 pub mod blocklist;
+pub mod cancel;
 pub mod ext;
 pub mod identity;
 pub mod legacy;

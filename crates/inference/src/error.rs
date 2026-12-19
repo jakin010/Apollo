@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::model::DeviceSpec;
 
 use crate::device::{DeviceOrigin, DeviceRule, MacosVersion};
@@ -30,6 +31,43 @@ pub enum InferenceError {
     /// to `EngineError::Config`.
     #[error(transparent)]
     Device(Box<DeviceError>),
+
+    /// A file of a `path` model's folder changed since the config was
+    /// applied, so the model's `sr1` and `mr1` no longer describe it.
+    #[error(
+        "model `{model}`: '{file}' {change} since the config was applied; reload the config to hash the folder again"
+    )]
+    FolderChanged {
+        model: String,
+        file: String,
+        change: FolderChange,
+    },
+
+    /// The run's `CancelToken` fired; the loop stopped between steps.
+    #[error("the run was cancelled")]
+    Cancelled,
+}
+
+/// How a `path` model's folder file changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderChange {
+    /// Its size or modified time differs.
+    Modified,
+    Added,
+    Removed,
+    /// It, or the folder, can no longer be read.
+    Unreadable(String),
+}
+
+impl fmt::Display for FolderChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Modified => write!(f, "changed"),
+            Self::Added => write!(f, "was added"),
+            Self::Removed => write!(f, "was removed"),
+            Self::Unreadable(why) => write!(f, "cannot be read ({why})"),
+        }
+    }
 }
 
 /// A model's configured device can't be used, and nothing falls back.
@@ -76,6 +114,17 @@ impl DeviceError {
 
     pub fn problem(&self) -> &DeviceProblem {
         &self.problem
+    }
+}
+
+impl InferenceError {
+    /// `Cancelled` once `cancel` has fired.
+    pub(crate) fn unless_cancelled(cancel: &CancelToken) -> Result<(), Self> {
+        if cancel.is_cancelled() {
+            Err(Self::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 

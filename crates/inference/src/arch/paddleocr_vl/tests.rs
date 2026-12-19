@@ -358,9 +358,10 @@ mod tiny {
     use candle_core::Device;
 
     use apollo_domain::DecodedImage;
+    use apollo_domain::cancel::CancelToken;
 
     use crate::testing::{FakeHub, classifier, tiny_paddleocr_vl_repo};
-    use crate::{LoadedModel, ModelFiles};
+    use crate::{ImageToText, InferenceError, LoadedModel, ModelFiles};
 
     #[test]
     fn the_tiny_paddleocr_vl_loads_through_the_fake_hub_and_reads_text_from_an_image_on_the_cpu() {
@@ -388,5 +389,87 @@ mod tiny {
         // Each word is one token, and reading stops at `max_tokens`.
         assert!(text.split_whitespace().count() <= 6, "{text}");
         assert_eq!(ocr.read(&[&image]).unwrap().remove(0), text);
+    }
+
+    /// Loaded through the fake hub. A first token is never as likely as
+    /// `min_confidence = 1.0`, so each band reads no token and leaves the
+    /// whole budget to the next: every band runs. The hub's folder is kept
+    /// for as long as the model.
+    fn tiny_ocr() -> (FakeHub, super::PaddleOcrVl) {
+        let repo = tiny_paddleocr_vl_repo();
+        let files: Vec<(&str, &[u8])> = repo.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        let fake = FakeHub::new(&files, &[]);
+        let cfg = classifier("paddleocr_vl", "max_tokens = 6\nmin_confidence = 1.0");
+        let ocr = super::PaddleOcrVl::load(fake.source(), &cfg, &Device::Cpu).unwrap();
+        (fake, ocr)
+    }
+
+    /// Read in three bands: 448 high, and each half is above the model's minimum.
+    fn banded_image() -> DecodedImage {
+        DecodedImage {
+            width: 672,
+            height: 448,
+            data: (0..672 * 448 * 3u32).map(|i| (i * 37) as u8).collect(),
+        }
+    }
+
+    #[test]
+    fn a_token_fired_after_the_first_band_stops_before_the_next() {
+        let (_hub, ocr) = tiny_ocr();
+        let token = CancelToken::new();
+        let mut done = Vec::new();
+        let result = ocr.read_image(&banded_image(), &token, &mut |band| {
+            done.push(band);
+            token.cancel();
+        });
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(done, [0]);
+    }
+
+    #[test]
+    fn a_never_fired_token_reads_every_band_and_the_same_text_as_read() {
+        let (_hub, ocr) = tiny_ocr();
+        let image = banded_image();
+        let mut done = Vec::new();
+        let text = ocr
+            .read_image(&image, &CancelToken::new(), &mut |band| done.push(band))
+            .unwrap();
+        assert_eq!(done, [0, 1, 2]);
+        assert_eq!(ocr.read(&[&image]).unwrap(), std::slice::from_ref(&text));
+        assert_eq!(
+            ocr.read_cancellable(&[&image], &CancelToken::new())
+                .unwrap(),
+            [text]
+        );
+    }
+
+    #[test]
+    fn a_token_fired_before_the_call_reads_nothing() {
+        let (_hub, ocr) = tiny_ocr();
+        let token = CancelToken::new();
+        token.cancel();
+        let small = DecodedImage {
+            width: 56,
+            height: 28,
+            data: vec![0; 56 * 28 * 3],
+        };
+        for image in [&banded_image(), &small] {
+            let mut done = Vec::new();
+            let result = ocr.read_image(image, &token, &mut |band| done.push(band));
+            assert!(
+                matches!(result, Err(InferenceError::Cancelled)),
+                "{result:?}"
+            );
+            assert!(done.is_empty());
+            let result = ocr.read_cancellable(&[image], &token);
+            assert!(
+                matches!(result, Err(InferenceError::Cancelled)),
+                "{result:?}"
+            );
+        }
+        assert!(ocr.read_cancellable(&[], &token).unwrap().is_empty());
     }
 }

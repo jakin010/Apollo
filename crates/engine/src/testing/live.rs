@@ -1,0 +1,99 @@
+//! [`TinyLive`]: a [`Live`] snapshot over the tiny deterministic models.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use apollo_inference::testing::{
+    TEXT_VOCAB, text_config, text_weights, tiny_paddleocr_vl_repo, tiny_vit_config,
+    tiny_vit_weights,
+};
+use tempfile::TempDir;
+
+use super::config::config_in;
+use crate::error::EngineError;
+use crate::ext::ConfigExt;
+use crate::live::{Live, WorkerEnv};
+use crate::metrics::Metrics;
+
+/// A [`Live`] built from a Plan config (see [`super::config`]), its new
+/// workers on the tiny models: `vit` (a vit with two outputs), `bert` (a bert
+/// with two outputs), `ocr` (a paddleocr_vl) and `pdq.txt` (a block list
+/// naming `ab…ab` as category 1), in a temp folder. The database and cache
+/// directory sit in another; both go on drop.
+pub(crate) struct TinyLive {
+    pub(crate) live: Live,
+    dir: TempDir,
+    // Dropped after `live`, whose models load from it.
+    _models: TempDir,
+}
+
+impl TinyLive {
+    /// Panics when the engine refuses the config.
+    pub(crate) fn new(toml: &str) -> Self {
+        Self::build(toml).unwrap_or_else(|e| panic!("building the snapshot: {e}"))
+    }
+
+    fn build(toml: &str) -> Result<Self, EngineError> {
+        let models = tempfile::tempdir().unwrap();
+        write_models(models.path());
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(config_in(dir.path(), models.path(), toml));
+        let (device, device_kind) = config.app_device()?;
+        let cache_dir = PathBuf::from(dir.path());
+        let env = WorkerEnv {
+            device,
+            device_kind,
+            cache_dir: Some(&cache_dir),
+            idle_ms: &Arc::new(AtomicU64::new(config.idle_ms())),
+            metrics: &Metrics::new(),
+            preloaded: &Arc::default(),
+            load_hook: None,
+        };
+        let (live, _) = Live::build(Arc::clone(&config), &env, None, None, 1)?;
+        Ok(Self {
+            live,
+            dir,
+            _models: models,
+        })
+    }
+
+    /// Where the config's database and cache directory are.
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// A model folder's files, by name.
+type Files = Vec<(&'static str, Vec<u8>)>;
+
+/// The tiny models' folders and the pdq block list, in `models`.
+fn write_models(models: &Path) {
+    let repos: [(&str, Files); 3] = [
+        (
+            "vit",
+            vec![
+                ("config.json", tiny_vit_config("")),
+                ("model.safetensors", tiny_vit_weights(2)),
+                ("preprocessor_config.json", b"{}".to_vec()),
+            ],
+        ),
+        (
+            "bert",
+            vec![
+                ("config.json", text_config("")),
+                ("model.safetensors", text_weights("bert", 2)),
+                ("vocab.txt", TEXT_VOCAB.to_vec()),
+            ],
+        ),
+        ("ocr", tiny_paddleocr_vl_repo()),
+    ];
+    for (name, files) in repos {
+        let folder = models.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        for (file, bytes) in files {
+            std::fs::write(folder.join(file), bytes).unwrap();
+        }
+    }
+    std::fs::write(models.join("pdq.txt"), format!("{} 1\n", "ab".repeat(32))).unwrap();
+}

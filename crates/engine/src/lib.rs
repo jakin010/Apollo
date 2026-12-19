@@ -9,9 +9,13 @@
 //!   (running an item: fetch-once, fan-out, global concurrency cap) and `scan`
 //!   (video frame scans)
 //! - `worker`    — per-model dedicated-thread batching worker (idle-unload)
+//! - `workers`   — the new engine's per-model workers: each on its own
+//!   opened device, with cancellable jobs
 //! - `ext`       — methods on other crates' types: scan assembly, what fired
 //! - `blocklist` — copies of the PDQ blocklists in the database, kept in step
 //! - `watch`     — task change notifications (`WatchTask`, `wait_seconds`)
+//! - `catalog`   — the models' catalog and the compiled plans, disabled by
+//!   a `stop_if` that the labels arriving later fail
 //! - `live`      — the reloadable part of the engine: the snapshot, the model
 //!   registry and submission validation
 //! - `limits`    — memory use and the priority admission gate
@@ -29,6 +33,7 @@
 //! snapshot it started with.
 
 mod blocklist;
+mod catalog;
 mod dto;
 mod engine;
 mod error;
@@ -40,6 +45,9 @@ mod load;
 mod metrics;
 mod watch;
 mod worker;
+// Built by `Live` beside the legacy workers; the new runner and status read them.
+#[cfg_attr(not(test), expect(dead_code))]
+mod workers;
 
 #[cfg(any(test, feature = "test-util"))]
 // Test helpers: a failed unwrap is a failed test.

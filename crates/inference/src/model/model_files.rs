@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use apollo_config::{LabelMap, ModelConfig};
+
+use super::FileHashCache;
+use crate::error::{FolderChange, InferenceError};
 
 /// The contents of the files a model reads besides its weights (a taxonomy,
 /// a hash list, its labels), read when the config is applied. A model
@@ -20,6 +24,10 @@ pub struct ModelFiles {
     /// Each file in a `path` model's folder by name, as it was when the
     /// config was applied. Empty for a `repo` model.
     pub stamps: BTreeMap<String, FileStamp>,
+    /// The BLAKE3 hex of each file in a `path` model's folder, by name, set
+    /// by [`Self::read_hashed`]. `None` until the folder is hashed, and then
+    /// the model has no `sr1` or `mr1`; always `None` for a `repo` model.
+    pub hashes: Option<BTreeMap<String, String>>,
     /// Why each file that couldn't be read or parsed couldn't, by path.
     pub(super) unread: BTreeMap<String, String>,
 }
@@ -80,8 +88,82 @@ impl ModelFiles {
             hash_list,
             labels,
             stamps,
+            hashes: None,
             unread,
         }
+    }
+
+    /// [`Self::read`], and for a `path` model also the BLAKE3 of each file in
+    /// its folder, through `cache`, with the stamps they were hashed at. A
+    /// folder that can't be listed or a file that can't be read is an error
+    /// naming `model` and the folder or file. What is not a file (a folder,
+    /// a dangling symlink) is left out, as [`Self::stamps`] leaves it.
+    pub fn read_hashed(
+        model: &str, cfg: &ModelConfig, cache: &mut FileHashCache,
+    ) -> Result<Self, InferenceError> {
+        let mut files = Self::read(cfg);
+        let Some(folder) = cfg.path.as_deref() else {
+            return Ok(files);
+        };
+        let folder = Path::new(folder);
+        let unreadable = |file: &Path, e: std::io::Error| {
+            InferenceError::Config(format!(
+                "model `{model}`: '{}' cannot be read: {e}",
+                file.display()
+            ))
+        };
+        let mut stamps = BTreeMap::new();
+        let mut hashes = BTreeMap::new();
+        for (name, path) in folder_files(folder).map_err(|e| unreadable(folder, e))? {
+            let (stamp, blake3) = cache.hash(&path).map_err(|e| unreadable(&path, e))?;
+            stamps.insert(name.clone(), stamp);
+            hashes.insert(name, blake3);
+        }
+        files.stamps = stamps;
+        files.hashes = Some(hashes);
+        Ok(files)
+    }
+
+    /// Fail when a file in a `path` model's folder changed since its stamp
+    /// was taken (its size or modified time differs, it is gone, or it is
+    /// new), naming `model` and the file: the model's `sr1` and `mr1` no
+    /// longer describe what it would load until the config is reloaded. A
+    /// folder or file that can't be read fails too. A `repo` model passes.
+    pub fn check_unchanged(&self, model: &str, cfg: &ModelConfig) -> Result<(), InferenceError> {
+        let Some(folder) = cfg.path.as_deref() else {
+            return Ok(());
+        };
+        let folder = Path::new(folder);
+        let changed = |file: &Path, change: FolderChange| InferenceError::FolderChanged {
+            model: model.to_string(),
+            file: file.display().to_string(),
+            change,
+        };
+        let listed = folder_files(folder)
+            .map_err(|e| changed(folder, FolderChange::Unreadable(e.to_string())))?;
+        for (name, stamp) in &self.stamps {
+            let path = folder.join(name);
+            let now = match std::fs::metadata(&path) {
+                Ok(meta) => FileStamp {
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                },
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(changed(&path, FolderChange::Removed));
+                }
+                Err(e) => return Err(changed(&path, FolderChange::Unreadable(e.to_string()))),
+            };
+            if now != *stamp {
+                return Err(changed(&path, FolderChange::Modified));
+            }
+        }
+        if let Some((_, path)) = listed
+            .iter()
+            .find(|(name, _)| !self.stamps.contains_key(*name))
+        {
+            return Err(changed(path, FolderChange::Added));
+        }
+        Ok(())
     }
 
     /// `": <why>"` for a file that couldn't be read or parsed.
@@ -91,6 +173,33 @@ impl ModelFiles {
             .map(|why| format!(": {why}"))
             .unwrap_or_default()
     }
+}
+
+/// Each file in `folder` by name, with its path: what [`folder_stamps`]
+/// stamps. An entry whose metadata can't be read for another reason than a
+/// missing target is an error.
+fn folder_files(folder: &Path) -> std::io::Result<BTreeMap<String, std::path::PathBuf>> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("'{}': {e}", path.display()),
+                ));
+            }
+        };
+        if meta.is_file()
+            && let Some(name) = path.file_name()
+            && !is_hidden(&name.to_string_lossy())
+        {
+            files.insert(name.to_string_lossy().into_owned(), path);
+        }
+    }
+    Ok(files)
 }
 
 /// The stamp of each file in `folder`, symlinks followed. What is not a file
@@ -103,11 +212,12 @@ fn folder_stamps(folder: &Path) -> std::io::Result<BTreeMap<String, FileStamp>> 
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };
-        if !meta.is_file() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !meta.is_file() || is_hidden(&name) {
             continue;
         }
         stamps.insert(
-            entry.file_name().to_string_lossy().into_owned(),
+            name,
             FileStamp {
                 size: meta.len(),
                 modified: meta.modified().ok(),
@@ -115,4 +225,11 @@ fn folder_stamps(folder: &Path) -> std::io::Result<BTreeMap<String, FileStamp>> 
         );
     }
     Ok(stamps)
+}
+
+// The OS and editors write dot-files into a folder on their own
+// (`.DS_Store`, AppleDouble `._*`, swap files); counting them would change
+// `sr1` and `mr1` and fail `check_unchanged` without the model changing.
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
 }

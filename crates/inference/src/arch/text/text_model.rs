@@ -4,6 +4,7 @@ use candle_nn::VarBuilder;
 use tokenizers::Tokenizer;
 
 use apollo_config::{LabelMap, ModelConfig};
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::{Classification, Label};
 
 use super::backbone::Backbone;
@@ -22,7 +23,7 @@ const DEFAULT_MAX_TOKENS: usize = 128;
 /// Tokens shared by consecutive windows of a long text.
 const WINDOW_OVERLAP: usize = 64;
 /// Windows classified per forward pass.
-const WINDOW_BATCH: usize = 16;
+pub(super) const WINDOW_BATCH: usize = 16;
 
 /// A loaded text classifier.
 pub(crate) struct TextModel {
@@ -131,6 +132,44 @@ impl TextModel {
         Ok(out)
     }
 
+    /// Classify `texts` window batch by window batch, checking `cancel`
+    /// before each batch; `after_batch` gets the index of each batch done.
+    pub(super) fn classify_windows(
+        &self, texts: &[&str], cancel: &CancelToken, after_batch: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Classification>, InferenceError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let windows = self.windows(texts)?;
+        let mut per_window = Vec::with_capacity(windows.len());
+        for (index, batch) in windows.chunks(WINDOW_BATCH).enumerate() {
+            InferenceError::unless_cancelled(cancel)?;
+            for (w, logits) in batch.iter().zip(self.batch_logits(batch)?) {
+                if logits.len() != self.labels.len() {
+                    return Err(InferenceError::Config(format!(
+                        "the model gives {} scores for {} labels",
+                        logits.len(),
+                        self.labels.len()
+                    )));
+                }
+                per_window.push((w.text, scores(&logits, self.multi_label)));
+            }
+            after_batch(index);
+        }
+        Ok(combine(&per_window, texts.len(), self.labels.len())
+            .into_iter()
+            .map(|s| {
+                Classification::from_top(
+                    self.labels
+                        .iter()
+                        .zip(s)
+                        .map(|(l, score)| l.predict(score))
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+
     /// Logits for a batch of windows, padded to the longest.
     fn batch_logits(&self, windows: &[Window]) -> Result<Vec<Vec<f32>>, InferenceError> {
         let len = windows
@@ -188,35 +227,13 @@ pub(super) fn combine(
 
 impl TextClassifier for TextModel {
     fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let windows = self.windows(texts)?;
-        let mut per_window = Vec::with_capacity(windows.len());
-        for batch in windows.chunks(WINDOW_BATCH) {
-            for (w, logits) in batch.iter().zip(self.batch_logits(batch)?) {
-                if logits.len() != self.labels.len() {
-                    return Err(InferenceError::Config(format!(
-                        "the model gives {} scores for {} labels",
-                        logits.len(),
-                        self.labels.len()
-                    )));
-                }
-                per_window.push((w.text, scores(&logits, self.multi_label)));
-            }
-        }
-        Ok(combine(&per_window, texts.len(), self.labels.len())
-            .into_iter()
-            .map(|s| {
-                Classification::from_top(
-                    self.labels
-                        .iter()
-                        .zip(s)
-                        .map(|(l, score)| l.predict(score))
-                        .collect(),
-                )
-            })
-            .collect())
+        self.classify_cancellable(texts, &CancelToken::new())
+    }
+
+    fn classify_cancellable(
+        &self, texts: &[&str], cancel: &CancelToken,
+    ) -> Result<Vec<Classification>, InferenceError> {
+        self.classify_windows(texts, cancel, &mut |_| {})
     }
 
     fn labels(&self) -> &[Label] {

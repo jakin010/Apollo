@@ -1055,3 +1055,456 @@ mod folder {
         assert_eq!(stamp.modified, target.modified().ok());
     }
 }
+
+mod cancel {
+    use apollo_domain::cancel::CancelToken;
+    use apollo_domain::{Classification, DecodedImage, Label};
+
+    use crate::{ImageToText, InferenceError, TextClassifier};
+
+    /// Implements only the token-less methods, as the engine's fakes do.
+    struct Plain;
+
+    impl ImageToText for Plain {
+        fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
+            Ok(images.iter().map(|i| i.width.to_string()).collect())
+        }
+    }
+
+    impl TextClassifier for Plain {
+        fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
+            Ok(texts.iter().map(|_| Classification::default()).collect())
+        }
+
+        fn labels(&self) -> &[Label] {
+            &[]
+        }
+    }
+
+    fn image() -> DecodedImage {
+        DecodedImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 3],
+        }
+    }
+
+    #[test]
+    fn by_default_a_never_fired_token_reads_and_classifies_like_the_plain_methods() {
+        let token = CancelToken::new();
+        assert_eq!(
+            Plain.read_cancellable(&[&image()], &token).unwrap(),
+            Plain.read(&[&image()]).unwrap()
+        );
+        assert_eq!(
+            Plain.classify_cancellable(&["a", "b"], &token).unwrap(),
+            Plain.classify(&["a", "b"]).unwrap()
+        );
+    }
+
+    #[test]
+    fn by_default_a_fired_token_is_cancelled_before_the_run() {
+        let token = CancelToken::new();
+        token.cancel();
+        let read = Plain.read_cancellable(&[&image()], &token);
+        assert!(matches!(read, Err(InferenceError::Cancelled)), "{read:?}");
+        let classified = Plain.classify_cancellable(&["a"], &token);
+        assert!(
+            matches!(classified, Err(InferenceError::Cancelled)),
+            "{classified:?}"
+        );
+    }
+}
+
+mod file_hashes {
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use apollo_config::ModelConfig;
+
+    use crate::testing::{folder_classifier, model, model_folder};
+    use crate::{
+        DeviceNumerics, FileHashCache, FolderChange, InferenceError, ModelConfigExt, ModelFiles,
+    };
+
+    const CONFIG: &[u8] = br#"{"id2label": {"0": "safe", "1": "nsfw"}}"#;
+
+    fn files() -> tempfile::TempDir {
+        model_folder(&[("config.json", CONFIG), ("model.safetensors", b"weights")])
+    }
+
+    fn vit(folder: &Path) -> ModelConfig {
+        folder_classifier("vit", folder, "")
+    }
+
+    fn hash(cfg: &ModelConfig, cache: &mut FileHashCache) -> Result<ModelFiles, InferenceError> {
+        ModelFiles::read_hashed("m", cfg, cache)
+    }
+
+    fn cache_file(base: &Path) -> std::path::PathBuf {
+        base.join(FileHashCache::FILE_NAME)
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn hashing_unchanged_files_again_reads_no_content_in_the_same_or_a_reopened_cache() {
+        let folder = files();
+        let base = tempfile::tempdir().unwrap();
+        let cfg = vit(folder.path());
+        let mut cache = FileHashCache::open(base.path());
+        let first = hash(&cfg, &mut cache).unwrap();
+        assert_eq!(cache.reads(), 2);
+        assert_eq!(hash(&cfg, &mut cache).unwrap(), first);
+        assert_eq!(cache.reads(), 2);
+        cache.save();
+        let mut reopened = FileHashCache::open(base.path());
+        assert_eq!(hash(&cfg, &mut reopened).unwrap(), first);
+        assert_eq!(reopened.reads(), 0);
+    }
+
+    #[test]
+    fn only_a_file_whose_size_or_modified_time_changed_is_read_again() {
+        let folder = files();
+        let base = tempfile::tempdir().unwrap();
+        let cfg = vit(folder.path());
+        let mut cache = FileHashCache::open(base.path());
+        let first = hash(&cfg, &mut cache).unwrap();
+        let weights = folder.path().join("model.safetensors");
+        std::fs::write(&weights, b"other weights").unwrap();
+        let resized = hash(&cfg, &mut cache).unwrap();
+        assert_eq!(cache.reads(), 3);
+        assert_ne!(resized.hashes, first.hashes);
+        assert_eq!(
+            resized.hashes.as_ref().unwrap()["config.json"],
+            first.hashes.as_ref().unwrap()["config.json"]
+        );
+        // Same size, another modified time.
+        std::fs::write(&weights, b"OTHER weights").unwrap();
+        set_modified(&weights, SystemTime::UNIX_EPOCH + Duration::from_secs(7));
+        let touched = hash(&cfg, &mut cache).unwrap();
+        assert_eq!(cache.reads(), 4);
+        assert_ne!(touched.hashes, resized.hashes);
+        assert_eq!(touched.stamps["model.safetensors"].size, 13);
+    }
+
+    #[test]
+    fn the_hashes_and_stamps_cover_each_file_and_leave_out_folders() {
+        let folder = files();
+        std::fs::create_dir(folder.path().join("nested")).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let hashed = hash(&vit(folder.path()), &mut FileHashCache::open(base.path())).unwrap();
+        let names: Vec<&str> = hashed
+            .hashes
+            .as_ref()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, ["config.json", "model.safetensors"]);
+        assert_eq!(
+            hashed.hashes.as_ref().unwrap()["model.safetensors"],
+            blake3::hash(b"weights").to_hex().to_string()
+        );
+        let stamped: Vec<&str> = hashed.stamps.keys().map(String::as_str).collect();
+        assert_eq!(stamped, names);
+        assert_eq!(hashed.labels.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_hub_model_is_read_without_hashes() {
+        let base = tempfile::tempdir().unwrap();
+        let cfg = model("architecture = \"vit\"\nrepo = \"org/vit\"\n");
+        let mut cache = FileHashCache::open(base.path());
+        let files = hash(&cfg, &mut cache).unwrap();
+        assert_eq!(files, ModelFiles::read(&cfg));
+        assert_eq!(files.hashes, None);
+        cache.save();
+        assert!(!cache_file(base.path()).exists());
+    }
+
+    #[test]
+    fn the_cache_file_is_written_whole_and_leaves_no_temp_file() {
+        let folder = files();
+        let base = tempfile::tempdir().unwrap();
+        let mut cache = FileHashCache::open(base.path());
+        hash(&vit(folder.path()), &mut cache).unwrap();
+        cache.save();
+        let names: Vec<String> = std::fs::read_dir(base.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [FileHashCache::FILE_NAME]);
+        let body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cache_file(base.path())).unwrap()).unwrap();
+        assert_eq!(body["files"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_missing_base_folder_is_created_when_the_cache_is_saved() {
+        let folder = files();
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("a").join("b");
+        let mut cache = FileHashCache::open(&base);
+        hash(&vit(folder.path()), &mut cache).unwrap();
+        cache.save();
+        let mut reopened = FileHashCache::open(&base);
+        hash(&vit(folder.path()), &mut reopened).unwrap();
+        assert_eq!(reopened.reads(), 0);
+    }
+
+    #[test]
+    fn a_corrupt_cache_file_is_rebuilt() {
+        let folder = files();
+        let cfg = vit(folder.path());
+        let base = tempfile::tempdir().unwrap();
+        let mut cache = FileHashCache::open(base.path());
+        let right = hash(&cfg, &mut cache).unwrap();
+        cache.save();
+        let good = std::fs::read_to_string(cache_file(base.path())).unwrap();
+        let wrong_hash = {
+            let mut body: serde_json::Value = serde_json::from_str(&good).unwrap();
+            for entry in body["files"].as_object_mut().unwrap().values_mut() {
+                entry["blake3"] = "not a hash".into();
+            }
+            body.to_string()
+        };
+        let other_version = good.replace("\"version\":1", "\"version\":99");
+        for corrupt in [
+            "not json",
+            "{}",
+            "[1, 2]",
+            &good[..good.len() / 2],
+            &wrong_hash,
+            &other_version,
+        ] {
+            std::fs::write(cache_file(base.path()), corrupt).unwrap();
+            let mut rebuilt = FileHashCache::open(base.path());
+            assert_eq!(hash(&cfg, &mut rebuilt).unwrap(), right, "{corrupt}");
+            assert_eq!(rebuilt.reads(), 2, "{corrupt}");
+            rebuilt.save();
+            let mut reopened = FileHashCache::open(base.path());
+            hash(&cfg, &mut reopened).unwrap();
+            assert_eq!(reopened.reads(), 0, "{corrupt}");
+        }
+    }
+
+    #[test]
+    fn an_unwritable_cache_still_hashes_and_saving_only_warns() {
+        let folder = files();
+        let cfg = vit(folder.path());
+        let parent = tempfile::tempdir().unwrap();
+        // The base is under a file, so no folder can be made there.
+        let blocker = parent.path().join("file");
+        std::fs::write(&blocker, b"").unwrap();
+        let mut cache = FileHashCache::open(&blocker.join("base"));
+        let unwritable = hash(&cfg, &mut cache).unwrap();
+        cache.save();
+        let writable = tempfile::tempdir().unwrap();
+        assert_eq!(
+            unwritable,
+            hash(&cfg, &mut FileHashCache::open(writable.path())).unwrap()
+        );
+        let mut again = FileHashCache::open(&blocker.join("base"));
+        hash(&cfg, &mut again).unwrap();
+        assert_eq!(again.reads(), 2);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_an_error_naming_the_model_and_the_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("missing");
+        let base = tempfile::tempdir().unwrap();
+        let err = hash(&vit(&missing), &mut FileHashCache::open(base.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model `m`") && err.contains(&missing.display().to_string()),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error_naming_the_model_and_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = files();
+        let weights = folder.path().join("model.safetensors");
+        std::fs::set_permissions(&weights, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&weights).is_ok() {
+            // Running as root: permissions don't stop a read.
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let err = hash(&vit(folder.path()), &mut FileHashCache::open(base.path()));
+        std::fs::set_permissions(&weights, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = err.unwrap_err();
+        assert!(matches!(err, InferenceError::Config(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(
+            err.contains("model `m`") && err.contains(&weights.display().to_string()),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_left_out_of_the_hashes() {
+        let folder = files();
+        std::os::unix::fs::symlink(folder.path().join("gone"), folder.path().join("dangling"))
+            .unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let hashed = hash(&vit(folder.path()), &mut FileHashCache::open(base.path())).unwrap();
+        assert!(!hashed.hashes.unwrap().contains_key("dangling"));
+        assert!(!hashed.stamps.contains_key("dangling"));
+    }
+
+    fn changed(folder: &Path, files: &ModelFiles) -> (String, FolderChange, String) {
+        match files.check_unchanged("m", &vit(folder)) {
+            Err(err @ InferenceError::FolderChanged { .. }) => {
+                let text = err.to_string();
+                let InferenceError::FolderChanged { file, change, .. } = err else {
+                    unreachable!()
+                };
+                (file, change, text)
+            }
+            other => panic!("expected a changed folder, got {other:?}"),
+        }
+    }
+
+    fn hashed(folder: &Path) -> ModelFiles {
+        let base = tempfile::tempdir().unwrap();
+        hash(&vit(folder), &mut FileHashCache::open(base.path())).unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_folder_and_a_hub_model_pass_the_check() {
+        let folder = files();
+        let files = hashed(folder.path());
+        files.check_unchanged("m", &vit(folder.path())).unwrap();
+        files.check_unchanged("m", &vit(folder.path())).unwrap();
+        let hub = model("architecture = \"vit\"\nrepo = \"org/vit\"\n");
+        ModelFiles::read(&hub).check_unchanged("m", &hub).unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_size_or_modified_time_changed_fails_the_check_naming_it() {
+        let folder = files();
+        let weights = folder.path().join("model.safetensors");
+        let files = hashed(folder.path());
+        std::fs::write(&weights, b"longer weights").unwrap();
+        let (file, change, text) = changed(folder.path(), &files);
+        assert_eq!(file, weights.display().to_string());
+        assert_eq!(change, FolderChange::Modified);
+        assert!(
+            text.contains("model `m`")
+                && text.contains(&file)
+                && text.contains("reload the config"),
+            "{text}"
+        );
+
+        let files = hashed(folder.path());
+        let modified = std::fs::metadata(&weights).unwrap().modified().unwrap();
+        set_modified(&weights, modified + Duration::from_secs(5));
+        assert_eq!(changed(folder.path(), &files).1, FolderChange::Modified);
+    }
+
+    #[test]
+    fn a_removed_or_added_file_fails_the_check_naming_it() {
+        let folder = files();
+        let files = hashed(folder.path());
+        let added = folder.path().join("tokenizer.json");
+        std::fs::write(&added, b"{}").unwrap();
+        let (file, change, _) = changed(folder.path(), &files);
+        assert_eq!(
+            (file, change),
+            (added.display().to_string(), FolderChange::Added)
+        );
+
+        let files = hashed(folder.path());
+        std::fs::remove_file(&added).unwrap();
+        let (file, change, _) = changed(folder.path(), &files);
+        assert_eq!(
+            (file, change),
+            (added.display().to_string(), FolderChange::Removed)
+        );
+    }
+
+    #[test]
+    fn a_dot_file_in_the_folder_changes_neither_sr1_nor_mr1() {
+        let numerics = DeviceNumerics::from(&candle_core::Device::Cpu);
+        let keys = |folder: &Path| {
+            let cfg = vit(folder);
+            let files = hashed(folder);
+            (cfg.sr1(&files, None, &numerics), cfg.mr1(&files, None))
+        };
+        let plain = files();
+        let with_dot_files = files();
+        for name in [".DS_Store", "._model.safetensors", ".config.json.swp"] {
+            std::fs::write(with_dot_files.path().join(name), b"os data").unwrap();
+        }
+        let (sr1, mr1) = keys(plain.path());
+        assert!(sr1.is_some() && mr1.is_some());
+        assert_eq!(keys(with_dot_files.path()), (sr1, mr1));
+        let hashed = hashed(with_dot_files.path());
+        assert!(hashed.stamps.keys().all(|name| !name.starts_with('.')));
+    }
+
+    #[test]
+    fn a_dot_file_added_after_apply_passes_the_check_but_a_new_file_does_not() {
+        let folder = files();
+        let files = hashed(folder.path());
+        std::fs::write(folder.path().join(".DS_Store"), b"os data").unwrap();
+        std::fs::write(folder.path().join("._x"), b"apple double").unwrap();
+        files.check_unchanged("m", &vit(folder.path())).unwrap();
+        let added = folder.path().join("x");
+        std::fs::write(&added, b"data").unwrap();
+        let (file, change, _) = changed(folder.path(), &files);
+        assert_eq!(
+            (file, change),
+            (added.display().to_string(), FolderChange::Added)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_symlink_target_fails_the_check() {
+        let targets = files();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            targets.path().join("config.json"),
+            folder.path().join("config.json"),
+        )
+        .unwrap();
+        let link = folder.path().join("model.safetensors");
+        std::os::unix::fs::symlink(targets.path().join("model.safetensors"), &link).unwrap();
+        let files = hashed(folder.path());
+        files.check_unchanged("m", &vit(folder.path())).unwrap();
+        std::fs::write(targets.path().join("model.safetensors"), b"new target").unwrap();
+        let (file, change, _) = changed(folder.path(), &files);
+        assert_eq!(
+            (file, change),
+            (link.display().to_string(), FolderChange::Modified)
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_fails_the_check() {
+        let folder = files();
+        let files = hashed(folder.path());
+        let path = folder.path().to_path_buf();
+        drop(folder);
+        let err = files.check_unchanged("m", &vit(&path)).unwrap_err();
+        assert!(
+            matches!(&err, InferenceError::FolderChanged { change: FolderChange::Unreadable(_), file, .. } if *file == path.display().to_string()),
+            "{err:?}"
+        );
+    }
+}

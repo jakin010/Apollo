@@ -9,6 +9,8 @@ apollo-config    = { path = "../config" }
 apollo-storage   = { path = "../storage" }
 apollo-inference = { path = "../inference" }
 apollo-media     = { path = "../media" }
+# The device a worker opens and hands its loader.
+candle-core = "0.11"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 async-trait = "0.1"
 crossbeam-channel = "0.5"
