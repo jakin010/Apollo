@@ -196,8 +196,8 @@ async fn the_inference_service_is_not_served() {
     let (url, _addr, served) = serve_stoppable(&f.engine, Duration::from_secs(5)).await;
     let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
     for path in [
-        "/apollo.legacy.v1.Inference/GetTask",
-        "/apollo.legacy.v1.Inference/ListModels",
+        "/apollo.v1.Inference/GetTask",
+        "/apollo.v1.Inference/ListModels",
     ] {
         assert_eq!(
             code(&channel, path, 64).await,

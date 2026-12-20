@@ -11,3 +11,5 @@ mod load;
 mod read;
 mod sync;
 mod write;
+
+pub use write::BLOCKLIST_WRITE_MAX;

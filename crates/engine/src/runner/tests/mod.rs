@@ -1,10 +1,10 @@
-mod bit_identical;
 mod cache;
 mod fence;
 mod finish;
 mod fixture;
 mod plan;
 mod profile;
+mod retry;
 mod scan;
 mod stop_if;
 mod url_fast_path;

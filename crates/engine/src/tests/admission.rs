@@ -1,6 +1,7 @@
 //! What the handle admits: the plans and models a submission names, the
-//! input each step takes, the places in flight overall and per model, and a
-//! submission whose task is being stored when its caller goes away.
+//! input each step takes, the places in flight overall and per model, the
+//! runs `[app].max_concurrent` lets go at once, and a submission whose task
+//! is being stored when its caller goes away.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -314,6 +315,143 @@ async fn a_model_limit_refuses_only_that_models_work() {
             assert_eq!(task.state, TaskState::Completed, "{name}");
         }
         let inspect = engine.inspect();
+        inspect.idle().await;
+        inspect.in_flight_drops_to_zero().await;
+        engine.shutdown().await;
+    })
+    .await;
+}
+
+/// One task runs at a time on the node, whatever its models: `held`, whose
+/// loads a test holds, and `vit`.
+const ONE_RUN_AT_A_TIME: &str = r#"
+    [app]
+    max_concurrent = 1
+
+    [models.held]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    [models.vit]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+"#;
+
+/// The handle over [`ONE_RUN_AT_A_TIME`] on `scratch`, `held`'s loads
+/// waiting for `held`.
+async fn one_run_at_a_time(folders: &TinyFolders, scratch: &Scratch, held: &HeldLoad) -> Engine {
+    let config = Arc::new(config(folders, scratch, ONE_RUN_AT_A_TIME));
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    engine_with_load_hook(config, store, None, "node".into(), lifecycle, held.hook())
+}
+
+/// A task of `held`, once its run waits at the held load: it holds the
+/// node's only run slot.
+async fn running_held(engine: &Engine, held: &HeldLoad) -> String {
+    let id = engine
+        .classify(image(engine, models(&["held"])).await, None)
+        .await
+        .unwrap()
+        .id;
+    tokio::time::timeout(WAIT, async {
+        while held.held() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first run waits at the load");
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn past_max_concurrent_a_task_waits_queued_and_runs_once_the_running_one_ends() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let held = HeldLoad::new("held");
+        let engine = one_run_at_a_time(&folders, scratch, &held).await;
+        let inspect = engine.inspect();
+        let first = running_held(&engine, &held).await;
+
+        // `vit` is free, but the node's only slot is taken.
+        let second = engine
+            .classify(image(&engine, models(&["vit"])).await, None)
+            .await
+            .unwrap()
+            .id;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            inspect.task(&second).await.unwrap().state,
+            TaskState::Queued,
+            "{name}"
+        );
+        assert_eq!(
+            inspect.task(&first).await.unwrap().state,
+            TaskState::Processing,
+            "{name}"
+        );
+        // Waiting for a slot keeps its place in flight.
+        assert_eq!(inspect.in_flight(), 2, "{name}");
+
+        held.release();
+        let first = engine.wait_for(&first, WAIT).await.unwrap().unwrap();
+        let second = engine.wait_for(&second, WAIT).await.unwrap().unwrap();
+        assert_eq!(first.state, TaskState::Completed, "{name}");
+        assert_eq!(second.state, TaskState::Completed, "{name}");
+        assert!(second.finished_at >= first.finished_at, "{name}");
+        inspect.idle().await;
+        inspect.in_flight_drops_to_zero().await;
+        engine.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_cancelled_while_it_waits_for_a_run_slot_ends_cancelled() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let held = HeldLoad::new("held");
+        let engine = one_run_at_a_time(&folders, scratch, &held).await;
+        let inspect = engine.inspect();
+        let first = running_held(&engine, &held).await;
+        let waiting = engine
+            .classify(image(&engine, models(&["vit"])).await, None)
+            .await
+            .unwrap()
+            .id;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            inspect.task(&waiting).await.unwrap().state,
+            TaskState::Queued,
+            "{name}"
+        );
+
+        engine.cancel(&waiting).await.unwrap();
+        // It ends while the running task still holds the slot.
+        let cancelled = engine.wait_for(&waiting, WAIT).await.unwrap().unwrap();
+        assert_eq!(cancelled.state, TaskState::Cancelled, "{name}");
+        assert_eq!(
+            inspect.task(&first).await.unwrap().state,
+            TaskState::Processing,
+            "{name}"
+        );
+        assert_eq!(inspect.in_flight(), 1, "{name}");
+
+        held.release();
+        let first = engine.wait_for(&first, WAIT).await.unwrap().unwrap();
+        assert_eq!(first.state, TaskState::Completed, "{name}");
+        // The slot the cancelled task never took is free for the next.
+        let next = engine
+            .classify(image(&engine, models(&["vit"])).await, None)
+            .await
+            .unwrap()
+            .id;
+        let next = engine.wait_for(&next, WAIT).await.unwrap().unwrap();
+        assert_eq!(next.state, TaskState::Completed, "{name}");
         inspect.idle().await;
         inspect.in_flight_drops_to_zero().await;
         engine.shutdown().await;

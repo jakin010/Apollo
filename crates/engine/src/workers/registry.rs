@@ -8,10 +8,9 @@ use candle_core::Device;
 use apollo_config::{Config, ModelConfig};
 use apollo_inference::{LoadedModel, ModelConfigExt, ModelFiles};
 
-use super::{Loader, ModelHandle, ResolvedDevice, WorkerSpec};
+use super::{Loader, ModelHandle, ResolvedDevice, WorkerEnv, WorkerSpec};
 use crate::dto::RegistryChanges;
 use crate::error::EngineError;
-use crate::live::WorkerEnv;
 
 /// One worker per enabled model, by label.
 pub(crate) struct Registry {
@@ -31,8 +30,8 @@ struct Registered {
 }
 
 /// What a worker's loaded state depends on: the model's config without the
-/// fields read per use (`timeout`, `priority`, `max_pending`,
-/// `video_strategy`, `trigger`), the files it loads from, and its device.
+/// fields read per use (`timeout`, `max_pending`, `video_strategy`,
+/// `trigger`), the files it loads from, and its device.
 #[derive(PartialEq)]
 struct LoadKey {
     config: ModelConfig,
@@ -44,7 +43,6 @@ impl LoadKey {
     fn new(model: &ModelConfig, files: ModelFiles, device: ResolvedDevice) -> Self {
         let mut config = model.clone();
         config.timeout = 0;
-        config.priority = 0;
         config.max_pending = 0;
         config.video_strategy = None;
         config.trigger = None;
@@ -111,8 +109,8 @@ impl Registry {
     /// with its device and numerics, and only the others are rebuilt; a
     /// device error refuses the whole build, so `previous` stays as it was.
     ///
-    /// Pinned models are not preloaded: until the new engine replaces the
-    /// legacy one, the legacy workers serve and preload them.
+    /// Pinned models are not preloaded here: the engine handle's
+    /// `Preloads` loads them.
     pub(crate) fn build(
         config: &Config, files: &HashMap<String, ModelFiles>, env: &WorkerEnv<'_>,
         previous: Option<&Registry>,
@@ -176,6 +174,7 @@ impl Registry {
 
     /// The device `label`'s worker runs on, as resolved from the config, and
     /// where it came from.
+    #[cfg(test)]
     pub(crate) fn device(&self, label: &str) -> Option<ResolvedDevice> {
         self.workers.get(label).map(|w| w.key.device)
     }

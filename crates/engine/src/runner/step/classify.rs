@@ -8,6 +8,7 @@ use apollo_domain::value::Value;
 use crate::blocklist::RunList;
 use crate::error::EngineError;
 use crate::ext::ClassificationExt;
+use crate::runner::run_services::RunServices;
 use crate::runner::scan::{FrameScan, FrameScanEnd, ScanCheckpoint, Video};
 use crate::runner::still_image::StillImage;
 use crate::workers::{InputShape, ModelHandle};
@@ -27,6 +28,8 @@ pub(in crate::runner) struct ClassifyStep<'a> {
     /// The copy of the database list the model's hashes are matched
     /// against; without one, a hash left unmatched fails the step.
     list: Option<&'a RunList>,
+    /// Where a video scan is counted; none counts nothing.
+    services: Option<&'a RunServices>,
 }
 
 impl<'a> ClassifyStep<'a> {
@@ -42,7 +45,14 @@ impl<'a> ClassifyStep<'a> {
             cancel,
             keeps_every_score: false,
             list: None,
+            services: None,
         }
+    }
+
+    /// The step, counting its video scans in `services`' model counters.
+    pub(in crate::runner) fn with_services(mut self, services: &'a RunServices) -> Self {
+        self.services = Some(services);
+        self
     }
 
     /// The step, keeping every label's score of an image or a video's
@@ -110,6 +120,9 @@ impl<'a> ClassifyStep<'a> {
         }
         if let Some(list) = self.list {
             scan = scan.matching(list);
+        }
+        if let Some(services) = self.services {
+            scan = scan.counting(services.model_metrics(self.label));
         }
         scan.run().await
     }

@@ -115,3 +115,34 @@ pub(crate) fn config_in(dir: &Path, models: &Path, toml: &str) -> Config {
     config.app.cache_dir = Some(dir.to_string_lossy().into_owned());
     config
 }
+
+/// `toml`, naming none of the tiny models, with the database and cache
+/// directory in `dir`.
+pub(crate) fn config_at(dir: &tempfile::TempDir, toml: &str) -> Config {
+    config_in(dir.path(), dir.path(), toml)
+}
+
+/// A `pdq` model `hash` whose block list (in `dir`) lists `ab…ab` as
+/// category `id`, with categories 1 = known and 2 = other; matching any image.
+pub(crate) fn pdq_config(dir: &Path, id: u32) -> String {
+    let list = dir.join("list.txt");
+    std::fs::write(&list, format!("{} {id}\n", "ab".repeat(32))).unwrap();
+    format!(
+        "[cache]\n[models.hash]\narchitecture = \"pdq\"\nhash_list = \"{}\"\n\
+         categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = 256\nmin_quality = 0\n",
+        list.display()
+    )
+}
+
+/// A `pdq` model `hash` matching against the database list `known`
+/// (categories 1 = known, 2 = other) within `max_distance` bits, scanning
+/// videos with 6 uniformly sampled frames one at a time.
+pub(crate) fn pdq_db_config(max_distance: u32) -> String {
+    format!(
+        "[cache]\n[blocklist]\npoll_secs = 3600\n\
+         [models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
+         categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = {max_distance}\n\
+         min_quality = 0\nmax_concurrent = 1\nvideo_strategy = \"s\"\n\
+         [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 6\n"
+    )
+}

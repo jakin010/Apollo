@@ -1,15 +1,11 @@
-use std::future::Future;
 use std::time::Duration;
 
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::Instant;
 
 use super::contact::ContactState;
 use super::{Inputs, LoadSnapshot};
-use crate::Lifecycle;
 use crate::dto::Database;
 
-/// How often the load is sampled.
-const PERIOD: Duration = Duration::from_secs(1);
 /// How fast utilization falls: to about a third of a peak in 5 s.
 const TAU: Duration = Duration::from_secs(5);
 /// How far below `[health].degraded_at` utilization must fall to clear `load`.
@@ -94,23 +90,5 @@ impl Sampler {
             generation: inputs.generation,
             restart_required: inputs.restart_required,
         }
-    }
-
-    /// Publish a sample of `read` into `lc` now and every second after, going
-    /// on from `self`.
-    pub(crate) fn spawn<R, F>(mut self, lc: Lifecycle, mut read: R)
-    where
-        R: FnMut() -> F + Send + 'static,
-        F: Future<Output = Inputs> + Send,
-    {
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(PERIOD);
-            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                let inputs = read().await;
-                lc.set_load(self.sample(inputs, Instant::now()));
-            }
-        });
     }
 }

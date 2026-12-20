@@ -11,9 +11,7 @@ import "google/protobuf/timestamp.proto";
 // messages here lets each service compile a self-contained FileDescriptorSet
 // for reflection without the services leaking into each other's schema. The
 // task (`Task`, its results and progress) is here, since `Tasks` returns it
-// and `Webhook` sends it. The item-era messages of the Inference service
-// (`Task`, `ModelResult`, ...) are in `legacy/common.proto`, package
-// `apollo.legacy.v1`.
+// and `Webhook` sends it.
 // =============================================================================
 
 // ---------------------------------- inputs -----------------------------------
@@ -24,7 +22,7 @@ enum MediaKind {
   MEDIA_KIND_VIDEO = 2;
   MEDIA_KIND_AUDIO = 3;
   // UTF-8 text: as `data`, or streamed. (Inline text can also be sent as
-  // `ClassifyRequest.text`.)
+  // `Source.text`.)
   MEDIA_KIND_TEXT = 4;
 }
 

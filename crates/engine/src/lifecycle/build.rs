@@ -11,12 +11,11 @@ use tokio::sync::{Notify, broadcast};
 
 use super::engine::Inner;
 use super::{Engine, Lifecycle, Preloads};
-use crate::LoadHook;
 use crate::admission::Admission;
 use crate::blocklist::Blocklists;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
-use crate::live::{Live, WorkerEnv};
+use crate::live::Live;
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::EngineMetrics;
 use crate::models::LabelFetch;
@@ -27,6 +26,8 @@ use crate::tasks::Tasks;
 use crate::uploads::Uploads;
 use crate::watch::{BUMP_BUFFER, Bumping};
 use crate::webhook::{OutboxDelivery, WebhookSink};
+use crate::workers::LoadHook;
+use crate::workers::WorkerEnv;
 
 impl Engine {
     /// A Hub endpoint on a local port nothing can listen on: a label
@@ -98,24 +99,21 @@ impl Engine {
         node: String, lifecycle: Lifecycle, load_hook: Option<LoadHook>,
         hub_endpoint: Option<String>,
     ) -> Result<Engine, EngineError> {
-        let (device, device_kind) = config.app_device()?;
+        let (device, _) = config.app_device()?;
         tracing::info!(%device, "selected compute device");
         let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
         let idle_ms = Arc::new(AtomicU64::new(config.idle_ms()));
         let metrics = EngineMetrics::new(lifecycle.clone());
         let preloaded = Arc::new(Notify::new());
         let env = WorkerEnv {
-            device,
-            device_kind,
             cache_dir: cache_dir.as_ref(),
             idle_ms: &idle_ms,
             metrics: metrics.counters(),
             preloaded: &preloaded,
             load_hook: load_hook.as_ref(),
         };
-        // `Live` still takes the legacy sink; the new path delivers through
-        // the outbox, to the new sink's target.
-        let (mut live, _) = Live::build(config, &env, None, None, 1)?;
+        // FINISHED events go through the outbox, to the sink's target.
+        let (mut live, _) = Live::build(config, &env, None, 1)?;
         live.webhook_target = webhook.as_ref().map(|sink| sink.target());
         let live = Arc::new(live);
         let config = Arc::clone(&live.config);
@@ -135,7 +133,9 @@ impl Engine {
             process.as_str(),
             lease_ttl,
         )
-        .with_lifecycle(lifecycle.clone());
+        .with_lifecycle(lifecycle.clone())
+        // `[app].max_concurrent` is restart-only.
+        .with_max_concurrent(config.app.max_concurrent);
         let reloading = Arc::new(tokio::sync::Mutex::new(()));
         let label_fetch = LabelFetch::new(
             scheduler.live_cell(),
@@ -194,8 +194,6 @@ impl Engine {
                 bumps,
                 node,
                 lifecycle,
-                device,
-                device_kind,
                 cache_dir,
                 idle_ms,
                 metrics,

@@ -1,4 +1,4 @@
-/// What a [`TaskEvent`](super::TaskEvent) reports.
+/// What a [`TaskEvent`](crate::webhook::dto::TaskEvent) reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     /// The task moved on but has not finished.

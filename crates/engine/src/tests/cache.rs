@@ -206,7 +206,7 @@ async fn a_reload_that_rewrites_a_list_misses_the_cache_and_scheduling_settings_
     // Scheduling settings keep the key, and the value cached under it.
     let scheduling = toml.replace(
         "min_quality = 0\n",
-        "min_quality = 0\ntimeout = 7\npriority = 3\nmax_pending = 9\nmax_concurrent = 2\n",
+        "min_quality = 0\ntimeout = 7\nmax_pending = 9\nmax_concurrent = 2\n",
     );
     assert_ne!(scheduling, toml);
     engine

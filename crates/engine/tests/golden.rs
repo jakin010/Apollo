@@ -60,6 +60,7 @@ use std::sync::Arc;
 
 use apollo_config::{Config, DatabaseConfig, SqliteConfig};
 use apollo_domain::MediaKind;
+use apollo_domain::model::DeviceSpec;
 use apollo_domain::plan::PlanChoice;
 use apollo_engine::testing::fixture::Fixture;
 use apollo_engine::testing::offline_engine;
@@ -345,12 +346,15 @@ fn metal_reports_its_language_version_and_whether_bf16_kernels_run() {
 }
 
 /// F-004/R-36: under `APOLLO_TEST_METAL=0` an engine from the test
-/// constructors resolves `auto` to the CPU; without it nothing in this binary
-/// turns the override on.
+/// constructors resolves `auto` to the CPU (its model's worker opens the
+/// CPU); without it nothing in this binary turns the override on.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_resolves_to_the_cpu_exactly_when_metal_tests_are_off() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config: Config = "[app]\ndevice = \"auto\"\n".parse().unwrap();
+    let mut config: Config =
+        "[app]\ndevice = \"auto\"\n[models.vit]\narchitecture = \"vit\"\nrepo = \"test/vit\"\n"
+            .parse()
+            .unwrap();
     config.validate().unwrap();
     config.database = DatabaseConfig {
         sqlite: Some(SqliteConfig {
@@ -359,11 +363,23 @@ async fn auto_resolves_to_the_cpu_exactly_when_metal_tests_are_off() {
         }),
         ..Default::default()
     };
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = offline_engine(Arc::new(config), storage, None).unwrap();
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = offline_engine(Arc::new(config), store, None).unwrap();
     let off = DeviceTestRules::from_env(TestDevice::Metal).off();
     assert_eq!(AutoOnCpu::is_on(), off);
     if off {
-        assert_eq!(engine.status().await.device, "cpu");
+        // The worker opens its device as it starts.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let device = loop {
+            if let Some(device) = engine.status().models.iter().find_map(|m| m.device) {
+                break device;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker opened no device"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(device, DeviceSpec::Cpu);
     }
 }

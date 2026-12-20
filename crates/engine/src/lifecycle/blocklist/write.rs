@@ -15,7 +15,7 @@ use crate::lifecycle::Engine;
 
 /// Most hashes one blocklist write from a client adds or removes by hash
 /// (`AddHashes`, `RemoveHashes`, `AddTaskHashes`).
-pub(crate) const BLOCKLIST_WRITE_MAX: usize = 5_000;
+pub const BLOCKLIST_WRITE_MAX: usize = 5_000;
 
 impl Engine {
     /// Create the list `list` in the database (version 0, no entries) unless

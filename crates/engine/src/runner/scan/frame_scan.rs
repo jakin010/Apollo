@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_config::{ModelConfig, SamplingKind, StrategyConfig};
@@ -12,6 +14,7 @@ use super::scan_view::{ScanAssembly, ScanView};
 use super::video::Video;
 use crate::blocklist::RunList;
 use crate::error::EngineError;
+use crate::metrics::ModelMetrics;
 use crate::workers::ModelHandle;
 
 /// One image classifier's scan of a video part.
@@ -36,6 +39,9 @@ pub(in crate::runner) struct FrameScan<'a> {
     /// against, the same for the whole scan; without one, a hash left
     /// unmatched fails the scan.
     pub(super) list: Option<&'a RunList>,
+    /// Where the scan, its classified frames and an early exit are counted;
+    /// none counts nothing.
+    pub(super) metrics: Option<Arc<ModelMetrics>>,
 }
 
 /// How a [`FrameScan`] ended.
@@ -65,6 +71,7 @@ impl<'a> FrameScan<'a> {
             checkpoint: None,
             keeps_every_score: false,
             list: None,
+            metrics: None,
         }
     }
 
@@ -87,6 +94,12 @@ impl<'a> FrameScan<'a> {
     /// The scan, matching every frame's hash against `list`.
     pub(in crate::runner) fn matching(mut self, list: &'a RunList) -> Self {
         self.list = Some(list);
+        self
+    }
+
+    /// The scan, counted in `metrics`.
+    pub(in crate::runner) fn counting(mut self, metrics: Arc<ModelMetrics>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -142,11 +155,7 @@ impl<'a> FrameScan<'a> {
                 }
             };
             if t.stop && fired {
-                return Ok(FrameScanEnd {
-                    scan: self.assemble(frames),
-                    complete: false,
-                    resumed,
-                });
+                return Ok(self.end(frames, false, resumed));
             }
         }
 
@@ -244,11 +253,23 @@ impl<'a> FrameScan<'a> {
             frames_shared = stats.frames_shared,
             "frame scan done (video totals so far)"
         );
-        Ok(FrameScanEnd {
+        Ok(self.end(frames, !stopped, resumed))
+    }
+
+    /// How the scan of `frames` ended, counted as a finished scan, and as an
+    /// early exit unless `complete`.
+    fn end(&self, frames: Vec<Sample>, complete: bool, resumed: bool) -> FrameScanEnd {
+        if let Some(metrics) = &self.metrics {
+            metrics.scans.fetch_add(1, Ordering::Relaxed);
+            if !complete {
+                metrics.scan_early_exits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        FrameScanEnd {
             scan: self.assemble(frames),
-            complete: !stopped,
+            complete,
             resumed,
-        })
+        }
     }
 
     /// The scan of `frames`: rolled up by the strategy's aggregation, with

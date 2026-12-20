@@ -4,8 +4,6 @@ use candle_core::Device;
 
 use apollo_domain::model::DeviceSpec;
 
-use super::Writer;
-
 /// The device a model's worker has open, which status and the model
 /// metrics show, with `auto` resolved. The worker sets it as it opens its
 /// device, and again when it opens a new one after a panic.
@@ -41,19 +39,6 @@ impl ModelDevice {
 
     pub(crate) fn spec(&self) -> Option<DeviceSpec> {
         self.lock().as_ref().map(|opened| opened.spec)
-    }
-
-    /// The `apollo_model_device` sample of `model`: 1, labelled with the
-    /// device, or nothing before the device is open.
-    pub(crate) fn write_sample(&self, out: &mut Writer, model: &str) {
-        if let Some(spec) = self.spec() {
-            let device = spec.to_string();
-            out.sample(
-                "apollo_model_device",
-                &[("model", model), ("device", &device)],
-                1.0,
-            );
-        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Opened>> {

@@ -18,15 +18,13 @@ use super::fixture::{
     TOKEN, TWO_VITS, clip, configured, models_plan, name, ocr_on_video, planted, ppm, run, scan,
     stored, upload, vit_scan,
 };
-use crate::LoadHook;
 use crate::error::EngineError;
 use crate::runner::RunEnd;
 use crate::runner::scan::{FrameScan, SegmentScan, TextScan, Video};
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
-use crate::testing::{offline_engine, wait_terminal};
-use crate::{Run, Submission};
+use crate::workers::LoadHook;
 
 /// Runs `plan` over the test clip on the runner, as task `id`.
 async fn scanned(tiny: &TinyLive, plan: &Plan, id: &str) -> (RunEnd, BTreeMap<String, Update>) {
@@ -40,8 +38,41 @@ async fn scanned(tiny: &TinyLive, plan: &Plan, id: &str) -> (RunEnd, BTreeMap<St
     (end, stored(store.as_ref(), id).await)
 }
 
+/// What a frame scan of the test clip gives under one strategy. Times are
+/// in milliseconds; scores hold to [`SCORE_TOLERANCE`], as the tiny vit's
+/// last bits differ between CPUs.
+struct FrameScanExpected {
+    triggered: &'static [u32],
+    complete: bool,
+    /// The aggregated nsfw score.
+    nsfw: f32,
+    /// Each sample's (index, start), in time order.
+    samples: &'static [(u32, i64)],
+    /// Each segment's (start, end, samples, peak, peak_at, bound_start,
+    /// bound_end), all on label 1.
+    segments: &'static [(i64, i64, u32, f32, i64, i64, i64)],
+}
+
+const SCORE_TOLERANCE: f32 = 1e-4;
+
+fn millis(seconds: f64) -> i64 {
+    (seconds * 1000.0).round() as i64
+}
+
+/// The six uniform frames of a 10 s clip.
+const SIX_UNIFORM: &[(u32, i64)] = &[
+    (0, 833),
+    (1, 2500),
+    (2, 4167),
+    (3, 5833),
+    (4, 7500),
+    (5, 9167),
+];
+
+// The values the legacy item path gave for the same clip and strategies,
+// which the runner matched bit for bit until the legacy path was deleted.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_frame_scan_scores_on_the_runner_as_on_the_legacy_item_path() {
+async fn a_frame_scan_ends_done_with_its_samples_under_each_strategy() {
     if !apollo_media::testing::have_ffmpeg() {
         eprintln!("skipping: ffmpeg not installed");
         return;
@@ -50,57 +81,151 @@ async fn a_frame_scan_scores_on_the_runner_as_on_the_legacy_item_path() {
     let refine = "[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 4\n\
                   [[strategies.s.sampling]]\nstep = 2\nmethod = \"refine\"\nmin_score = 0.0\n\
                   window = 0.5\nfps = 4.0\n";
-    // (case, model keys, strategy keys, sampling, complete)
+    // Confirmation frames are indexed from 2^31.
+    const CONFIRMING: u32 = 1 << 31;
     let cases = [
-        ("whole", trigger, "", "", true),
-        ("early exit", trigger, "early_exit = true", "", false),
+        (
+            "whole",
+            trigger,
+            "",
+            "",
+            FrameScanExpected {
+                triggered: &[1],
+                complete: true,
+                nsfw: 0.513_086_74,
+                samples: SIX_UNIFORM,
+                segments: &[(833, 9167, 6, 0.513_584_7, 2500, 0, 10_000)],
+            },
+        ),
+        (
+            "early exit",
+            trigger,
+            "early_exit = true",
+            "",
+            FrameScanExpected {
+                triggered: &[1],
+                complete: false,
+                nsfw: 0.513_077_8,
+                samples: &[(0, 833)],
+                segments: &[(833, 833, 1, 0.513_077_8, 833, 0, 10_000)],
+            },
+        ),
         (
             "confirmed",
             trigger,
             "early_exit = true\nconfirm = 1\nconfirm_window = 1.0",
             "",
-            false,
+            FrameScanExpected {
+                triggered: &[1],
+                complete: false,
+                nsfw: 0.512_820_4,
+                samples: &[(CONFIRMING, 0), (0, 833), (CONFIRMING + 1, 1833)],
+                segments: &[(0, 1833, 3, 0.513_077_8, 833, 0, 10_000)],
+            },
         ),
         (
             "refined",
             "trigger = { labels = [1], threshold = 1.0 }",
             "",
             refine,
-            true,
+            FrameScanExpected {
+                triggered: &[],
+                complete: true,
+                nsfw: 0.512_873_77,
+                // Four uniform frames (0 to 3), each with four refine frames
+                // in the half second either side of it.
+                samples: &[
+                    (6, 750),
+                    (4, 1000),
+                    (0, 1250),
+                    (5, 1500),
+                    (7, 1750),
+                    (14, 3250),
+                    (12, 3500),
+                    (1, 3750),
+                    (13, 4000),
+                    (15, 4250),
+                    (10, 5750),
+                    (8, 6000),
+                    (2, 6250),
+                    (9, 6500),
+                    (11, 6750),
+                    (18, 8250),
+                    (16, 8500),
+                    (3, 8750),
+                    (17, 9000),
+                    (19, 9250),
+                ],
+                segments: &[],
+            },
         ),
-        ("no trigger", "", "early_exit = true", "", true),
+        (
+            "no trigger",
+            "",
+            "early_exit = true",
+            "",
+            FrameScanExpected {
+                triggered: &[],
+                complete: true,
+                nsfw: 0.513_086_74,
+                samples: SIX_UNIFORM,
+                segments: &[],
+            },
+        ),
     ];
-    for (case, model_keys, strategy_keys, sampling, complete) in cases {
+    for (case, model_keys, strategy_keys, sampling, expected) in cases {
         // One frame at a time: how the tiny vit batches frames changes its
         // scores, and at a higher `max_concurrent` the batches depend on
         // timing.
         let model_keys = format!("max_concurrent = 1\n{model_keys}");
         let tiny = TinyLive::new(&vit_scan(&model_keys, strategy_keys, sampling));
-        let config = Arc::clone(&tiny.live.config);
-        let legacy_store = apollo_storage::open(&config.database).await.unwrap();
-        let engine = offline_engine(Arc::clone(&config), legacy_store.clone(), None).unwrap();
-        let submission = Submission {
-            input: clip(&tiny, "legacy.mp4"),
-            run: Run::Models(vec!["vit".into()]),
-            metadata: Default::default(),
-            request_id: None,
-            content_hash: None,
-        };
-        let id = engine.submit(submission, None).await.unwrap().id;
-        let legacy = wait_terminal(&legacy_store, &id).await;
-        let old = &legacy.items[0].results["vit"];
-        assert!(old.output.is_some(), "{case}: legacy: {old:?}");
-
         let (end, results) = scanned(&tiny, &models_plan(&tiny, &["vit"]), "t-scan").await;
         assert_eq!(end, RunEnd::Done { stopped_by: None }, "{case}");
         let new = &results["vit"];
         assert_eq!(new.state, StepState::Done, "{case}: {new:?}");
-        assert_eq!(new.value, old.output, "{case}");
-        assert_eq!(new.triggered, old.triggered_labels, "{case}");
-        assert_eq!(new.low_quality, old.low_quality, "{case}");
-        assert_eq!(new.complete, complete, "{case}");
+        assert_eq!(new.triggered, expected.triggered, "{case}");
+        assert!(!new.low_quality, "{case}");
+        assert_eq!(new.complete, expected.complete, "{case}");
         assert!(new.content_hash.is_some(), "{case}");
-        assert!(!scan(new).samples.is_empty(), "{case}");
+        let scan = scan(new);
+        let nsfw = scan.aggregated.predictions.iter().find(|p| p.label == 1);
+        let nsfw = nsfw.map_or(0.0, |p| p.score);
+        assert!(
+            (nsfw - expected.nsfw).abs() < SCORE_TOLERANCE,
+            "{case}: {nsfw}"
+        );
+        let samples: Vec<(u32, i64)> = scan
+            .samples
+            .iter()
+            .map(|s| (s.index, millis(s.start)))
+            .collect();
+        assert_eq!(samples, expected.samples, "{case}");
+        assert_eq!(scan.segments.len(), expected.segments.len(), "{case}");
+        for (segment, want) in scan.segments.iter().zip(expected.segments) {
+            let (start, end, count, peak, peak_at, bound_start, bound_end) = *want;
+            assert_eq!(
+                (segment.label, segment.name.as_str()),
+                (1, "nsfw"),
+                "{case}"
+            );
+            assert_eq!(
+                (
+                    millis(segment.start),
+                    millis(segment.end),
+                    segment.samples,
+                    millis(segment.peak_at),
+                    millis(segment.bound_start),
+                    millis(segment.bound_end),
+                ),
+                (start, end, count, peak_at, bound_start, bound_end),
+                "{case}"
+            );
+            assert!(
+                (segment.peak - peak).abs() < SCORE_TOLERANCE,
+                "{case}: {}",
+                segment.peak
+            );
+        }
     }
 }
 
@@ -165,7 +290,7 @@ async fn scan_labels_other_than_the_triggers_drive_the_early_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ocr_to_toxicity_on_a_video_classifies_each_timed_text_segment_as_the_legacy_path_does() {
+async fn ocr_to_toxicity_on_a_video_classifies_each_timed_text_segment() {
     if !apollo_media::testing::have_ffmpeg() {
         eprintln!("skipping: ffmpeg not installed");
         return;
@@ -176,23 +301,8 @@ async fn ocr_to_toxicity_on_a_video_classifies_each_timed_text_segment_as_the_le
              trigger = { labels = [1], threshold = 0.01 }\n    \
              max_concurrent = 1\n",
     ) + "[strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\n\
-           count = 4\n\
-           [pipelines.legacy]\nsteps = [{ model = \"ocr\", order = 1 }, \
-           { model = \"toxicity\", order = 2, input = \"ocr\" }]\n";
+           count = 4\n";
     let tiny = TinyLive::new(&toml);
-    let config = Arc::clone(&tiny.live.config);
-    let legacy_store = apollo_storage::open(&config.database).await.unwrap();
-    let engine = offline_engine(Arc::clone(&config), legacy_store.clone(), None).unwrap();
-    let submission = Submission {
-        input: clip(&tiny, "legacy.mp4"),
-        run: Run::Pipeline("legacy".into()),
-        metadata: Default::default(),
-        request_id: None,
-        content_hash: None,
-    };
-    let id = engine.submit(submission, None).await.unwrap().id;
-    let legacy = wait_terminal(&legacy_store, &id).await;
-    let legacy = &legacy.items[0].results;
 
     let (end, results) = scanned(&tiny, &configured(&tiny, "read_and_check"), "t-ocr").await;
     assert_eq!(end, RunEnd::Done { stopped_by: None });
@@ -211,9 +321,6 @@ async fn ocr_to_toxicity_on_a_video_classifies_each_timed_text_segment_as_the_le
         assert_eq!((sample.start, sample.end), (part.start, part.end));
     }
     assert!(tox.complete && ocr.complete);
-    assert_eq!(ocr.value, legacy["ocr"].output);
-    assert_eq!(tox.value, legacy["toxicity"].output);
-    assert_eq!(tox.triggered, legacy["toxicity"].triggered_labels);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -329,7 +436,7 @@ async fn video_text_without_segments_scans_as_clear_and_never_loads_its_model() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_load_fails_every_video_text_segment_after_one_attempt() {
+async fn a_failed_load_fails_every_video_text_segment_after_one_attempt_per_try() {
     if !apollo_media::testing::have_ffmpeg() {
         eprintln!("skipping: ffmpeg not installed");
         return;
@@ -341,10 +448,14 @@ async fn a_failed_load_fails_every_video_text_segment_after_one_attempt() {
             counted.fetch_add(1, Ordering::SeqCst);
         }
     });
-    // The three segments go to the model in one batch.
-    let toml = OCR.replace(
-        "id2label = { 0 = \"ok\", 1 = \"toxic\" }\n",
-        "id2label = { 0 = \"ok\", 1 = \"toxic\" }\n    max_concurrent = 4\n",
+    // The three segments go to the model in one batch; the failed load is
+    // transient, so the step runs once more.
+    let toml = format!(
+        "[app]\nmax_retries = 1\n{}",
+        OCR.replace(
+            "id2label = { 0 = \"ok\", 1 = \"toxic\" }\n",
+            "id2label = { 0 = \"ok\", 1 = \"toxic\" }\n    max_concurrent = 4\n",
+        )
     );
     let tiny = TinyLive::with_load_hook(&toml, &hook);
     let path = tiny.live.config.models["toxicity"].path.clone().unwrap();
@@ -359,7 +470,8 @@ async fn a_failed_load_fails_every_video_text_segment_after_one_attempt() {
     };
     assert!(error.message.contains("toxicity"), "{error:?}");
     assert_eq!(results["tox_ocr"].state, StepState::Failed);
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(results["tox_ocr"].retries, 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

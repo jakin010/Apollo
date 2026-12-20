@@ -4,7 +4,7 @@ package apollo.v1;
 
 // =============================================================================
 // Blocklist service — implemented by the apollo server, on the same port as
-// Inference.
+// Tasks.
 //
 // Edits the PDQ blocklists kept in the database, which `pdq` models with
 // `hash_source = "database"` match against. A list is named by those models'
@@ -38,10 +38,11 @@ service Blocklist {
   // one new version. A reference no hash has changes nothing.
   rpc RemoveByReference (RemoveByReferenceRequest) returns (WriteHashesResponse);
 
-  // Add the PDQ hashes a finished task's `pdq` models returned
-  // (`ModelResult.hashes`, from models with `emit_hashes`) to the list, all
-  // with one category and reference: an AddHashes of those hashes. The task
-  // must be one the caller may read (GetTask): NOT_FOUND otherwise.
+  // Add the PDQ hashes a finished task's `pdq` steps returned
+  // (`Value.hashes` of its step results, from models with `emit_hashes`) to
+  // the list, all with one category and reference: an AddHashes of those
+  // hashes. The task must be one the caller may read (`Tasks.Get`):
+  // NOT_FOUND otherwise.
   rpc AddTaskHashes (AddTaskHashesRequest) returns (WriteHashesResponse);
 
   // The list's hashes in hash order, a page at a time.
@@ -51,7 +52,7 @@ service Blocklist {
   rpc GetVersion (GetVersionRequest) returns (BlocklistInfo);
 
   // One hash on the list, with its category and reference: say, the entry a
-  // result's `ModelResult.matches` names. NOT_FOUND when the list doesn't
+  // result's `Value.matches` names. NOT_FOUND when the list doesn't
   // have it (never added, or removed).
   rpc GetHash (GetHashRequest) returns (BlockedHash);
 }

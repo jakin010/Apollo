@@ -15,13 +15,13 @@ use apollo_domain::value::Value;
 use apollo_domain::{MediaKind, TaskState};
 use apollo_inference::testing::{FakeHub, REPO, add_to_cache, tiny_vit_config, tiny_vit_weights};
 
-use crate::LoadHook;
 use crate::error::EngineError;
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::live::LabelState;
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::config_in;
 use crate::testing::{HeldLoad, ppm, wait_within};
+use crate::workers::LoadHook;
 
 const WAIT: Duration = Duration::from_secs(60);
 

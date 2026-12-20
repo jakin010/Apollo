@@ -103,6 +103,7 @@ impl ModelHandle {
         rx.await.map_err(|_| EngineError::WorkerGone)?
     }
 
+    #[cfg(test)]
     pub(crate) async fn classify_image(
         &self, image: Arc<DecodedImage>, cancel: &CancelToken,
     ) -> Result<Classification, EngineError> {

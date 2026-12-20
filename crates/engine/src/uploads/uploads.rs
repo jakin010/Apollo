@@ -21,7 +21,7 @@ impl Uploads {
         Self { dir }
     }
 
-    /// The upload folder of `config`, the one the legacy engine stages in too.
+    /// The upload folder of `config`: `uploads` in its cache base.
     pub(crate) fn from_config(config: &Config) -> Self {
         Self::new(config.cache_base().join("uploads"))
     }

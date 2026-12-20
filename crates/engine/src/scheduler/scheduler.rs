@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::takeover::Takeover;
-use super::{Registered, RunLease};
+use super::{Registered, RunLease, RunSlots};
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
 use crate::live::Live;
@@ -38,6 +38,9 @@ pub(crate) struct Scheduler {
     pub(super) lifecycle: Lifecycle,
     /// What its runs share besides their snapshot.
     pub(super) services: RunServices,
+    /// The `[app].max_concurrent` run slots: a run waits for one before it
+    /// begins its task.
+    pub(super) run_slots: Arc<RunSlots>,
 }
 
 pub(super) struct Shared {
@@ -106,6 +109,7 @@ impl Scheduler {
             outbox: None,
             lifecycle: Lifecycle::new(),
             services: RunServices::default(),
+            run_slots: Arc::new(RunSlots::unlimited()),
         }
     }
 
@@ -131,6 +135,14 @@ impl Scheduler {
     /// labels, and counts on its own. Set it before handing out clones.
     pub(crate) fn with_services(mut self, services: RunServices) -> Self {
         self.services = services;
+        self
+    }
+
+    /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`);
+    /// the others wait for a slot, their claims renewed. Without it as many
+    /// run as are claimed. Set it before handing out clones.
+    pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
+        self.run_slots = Arc::new(RunSlots::new(max_concurrent));
         self
     }
 
@@ -194,6 +206,10 @@ impl Scheduler {
 
     pub(crate) fn admission(&self) -> &Admission {
         &self.shared.admission
+    }
+
+    pub(crate) fn run_slots(&self) -> &RunSlots {
+        &self.run_slots
     }
 
     pub(super) fn lease<'a>(&'a self, token: &'a str) -> Lease<'a> {

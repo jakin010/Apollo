@@ -8,4 +8,6 @@ mod memory_budget;
 mod tests;
 
 pub(crate) use label_fetch::LabelFetch;
-pub(crate) use memory_budget::{MemoryBudget, Platform};
+pub(crate) use memory_budget::MemoryBudget;
+#[cfg(test)]
+pub(crate) use memory_budget::Platform;

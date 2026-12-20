@@ -1,5 +1,4 @@
-//! Schema-stability tests for the `apollo.v1` and `apollo.legacy.v1` protobuf
-//! messages.
+//! Schema-stability tests for the `apollo.v1` protobuf messages.
 //!
 //! Field numbers and wire types are the *contract*: a serialized `Task` in the
 //! database, or a client built against an older schema, decodes purely by field
@@ -19,16 +18,7 @@
 //!      serialize with those field numbers and wire types; plus a full
 //!      encode/decode round trip over a populated `Task`.
 
-use apollo_proto::legacy::*;
-// The legacy names the `apollo.v1` Tasks messages reuse, picked over the glob.
-use apollo_proto::legacy::{
-    ClassifyChunk, ClassifyRequest, ClassifyStreamInit, GetTaskRequest, Progress, Task,
-    classify_chunk, classify_request,
-};
 use apollo_proto::*;
-// The `apollo.v1` Tasks and Catalog messages, by path where a legacy name is
-// the same.
-use apollo_proto as v1;
 use prost::Message;
 use prost_types::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorSet,
@@ -41,12 +31,10 @@ use std::collections::BTreeMap;
 // ---------------------------------------------------------------------------
 
 /// Decode every service descriptor set and index every top-level message by
-/// its full name (`apollo.v1.Task`, `apollo.legacy.v1.Task`), so a simple name
-/// both packages use keeps both messages.
+/// its full name (`apollo.v1.Task`, `google.protobuf.Timestamp`).
 fn all_messages() -> BTreeMap<String, DescriptorProto> {
     let mut out = BTreeMap::new();
     for bytes in [
-        INFERENCE_DESCRIPTOR_SET,
         TASKS_DESCRIPTOR_SET,
         CATALOG_DESCRIPTOR_SET,
         BLOCKLIST_DESCRIPTOR_SET,
@@ -197,287 +185,6 @@ fn enumeration(f: &FieldDescriptorProto, number: i32, type_name: &str, label: La
 use Label::{Optional, Repeated};
 
 #[test]
-fn classify_requests() {
-    let msgs = all_messages();
-
-    let m = fields_by_name(&msgs["apollo.legacy.v1.Media"]);
-    enumeration(&m["kind"], 1, ".apollo.v1.MediaKind", Optional);
-    scalar(&m["url"], 2, Type::String, Optional);
-    scalar(&m["data"], 3, Type::Bytes, Optional);
-    scalar(&m["fallback_url"], 4, Type::String, Optional);
-    assert_eq!(m.len(), 4);
-
-    let ml = fields_by_name(&msgs["apollo.v1.ModelList"]);
-    scalar(&ml["names"], 1, Type::String, Repeated);
-    assert_eq!(ml.len(), 1);
-
-    let cr = fields_by_name(&msgs["apollo.legacy.v1.ClassifyRequest"]);
-    message(&cr["media"], 1, ".apollo.legacy.v1.Media", Optional);
-    scalar(&cr["text"], 8, Type::String, Optional);
-    message(&cr["models"], 2, ".apollo.v1.ModelList", Optional);
-    scalar(&cr["pipeline"], 3, Type::String, Optional);
-    message(
-        &cr["metadata"],
-        4,
-        ".apollo.legacy.v1.ClassifyRequest.MetadataEntry",
-        Repeated,
-    );
-    scalar(&cr["request_id"], 5, Type::String, Optional);
-    scalar(&cr["wait_seconds"], 6, Type::Uint32, Optional);
-    enumeration(&cr["view"], 7, ".apollo.legacy.v1.ResultView", Optional);
-    scalar(&cr["expected_blake3"], 9, Type::String, Optional);
-    scalar(&cr["expected_size"], 10, Type::Uint64, Optional);
-    assert_eq!(cr.len(), 10);
-
-    // The stream's init mirrors ClassifyRequest, with `kind` for `media`.
-    let si = fields_by_name(&msgs["apollo.legacy.v1.ClassifyStreamInit"]);
-    enumeration(&si["kind"], 1, ".apollo.v1.MediaKind", Optional);
-    message(&si["models"], 2, ".apollo.v1.ModelList", Optional);
-    scalar(&si["pipeline"], 3, Type::String, Optional);
-    message(
-        &si["metadata"],
-        4,
-        ".apollo.legacy.v1.ClassifyStreamInit.MetadataEntry",
-        Repeated,
-    );
-    scalar(&si["request_id"], 5, Type::String, Optional);
-    scalar(&si["wait_seconds"], 6, Type::Uint32, Optional);
-    enumeration(&si["view"], 7, ".apollo.legacy.v1.ResultView", Optional);
-    scalar(&si["expected_blake3"], 8, Type::String, Optional);
-    scalar(&si["expected_size"], 9, Type::Uint64, Optional);
-    assert_eq!(si.len(), 9);
-
-    let cc = fields_by_name(&msgs["apollo.legacy.v1.ClassifyChunk"]);
-    message(
-        &cc["init"],
-        1,
-        ".apollo.legacy.v1.ClassifyStreamInit",
-        Optional,
-    );
-    scalar(&cc["data"], 2, Type::Bytes, Optional);
-    assert_eq!(cc.len(), 2);
-}
-
-#[test]
-fn task_requests() {
-    let msgs = all_messages();
-
-    for name in [
-        "apollo.legacy.v1.GetTaskRequest",
-        "apollo.legacy.v1.WatchTaskRequest",
-    ] {
-        let f = fields_by_name(&msgs[name]);
-        scalar(&f["task_id"], 1, Type::String, Optional);
-        enumeration(&f["view"], 2, ".apollo.legacy.v1.ResultView", Optional);
-        assert_eq!(f.len(), 2, "{name}");
-    }
-    for name in [
-        "apollo.legacy.v1.CancelTaskRequest",
-        "apollo.legacy.v1.DeleteTaskRequest",
-    ] {
-        let c = fields_by_name(&msgs[name]);
-        scalar(&c["task_id"], 1, Type::String, Optional);
-        assert_eq!(c.len(), 1, "{name}");
-    }
-
-    let lt = fields_by_name(&msgs["apollo.legacy.v1.ListTasksRequest"]);
-    enumeration(&lt["states"], 1, ".apollo.v1.TaskState", Repeated);
-    message(
-        &lt["created_after"],
-        2,
-        ".google.protobuf.Timestamp",
-        Optional,
-    );
-    message(
-        &lt["created_before"],
-        3,
-        ".google.protobuf.Timestamp",
-        Optional,
-    );
-    scalar(&lt["page_size"], 4, Type::Uint32, Optional);
-    scalar(&lt["page_token"], 5, Type::String, Optional);
-    assert_eq!(lt.len(), 5);
-
-    let ltr = fields_by_name(&msgs["apollo.legacy.v1.ListTasksResponse"]);
-    message(&ltr["tasks"], 1, ".apollo.legacy.v1.Task", Repeated);
-    scalar(&ltr["next_page_token"], 2, Type::String, Optional);
-    assert_eq!(ltr.len(), 2);
-
-    assert!(msgs["apollo.legacy.v1.ListModelsRequest"].field.is_empty());
-    assert!(
-        msgs["apollo.v1.Ack"].field.is_empty(),
-        "Ack carries no fields"
-    );
-}
-
-#[test]
-fn model_discovery() {
-    let msgs = all_messages();
-
-    let r = fields_by_name(&msgs["apollo.legacy.v1.ListModelsResponse"]);
-    message(&r["models"], 1, ".apollo.legacy.v1.ModelInfo", Repeated);
-    message(
-        &r["pipelines"],
-        2,
-        ".apollo.legacy.v1.PipelineInfo",
-        Repeated,
-    );
-    assert_eq!(r.len(), 2);
-
-    let mi = fields_by_name(&msgs["apollo.legacy.v1.ModelInfo"]);
-    scalar(&mi["name"], 1, Type::String, Optional);
-    scalar(&mi["architecture"], 2, Type::String, Optional);
-    scalar(&mi["repo"], 3, Type::String, Optional);
-    enumeration(&mi["accepts"], 4, ".apollo.v1.MediaKind", Repeated);
-    scalar(&mi["enabled"], 5, Type::Bool, Optional);
-    scalar(&mi["loaded"], 6, Type::Bool, Optional);
-    message(&mi["labels"], 7, ".apollo.legacy.v1.Label", Repeated);
-    message(&mi["trigger"], 8, ".apollo.legacy.v1.Trigger", Optional);
-    scalar(&mi["video_strategy"], 9, Type::String, Optional);
-    enumeration(
-        &mi["output"],
-        10,
-        ".apollo.legacy.v1.ModelOutputKind",
-        Optional,
-    );
-    scalar(&mi["config_revision"], 11, Type::String, Optional);
-    assert_eq!(mi.len(), 11);
-
-    let l = fields_by_name(&msgs["apollo.legacy.v1.Label"]);
-    scalar(&l["id"], 1, Type::Uint32, Optional);
-    scalar(&l["name"], 2, Type::String, Optional);
-    assert_eq!(l.len(), 2);
-
-    let t = fields_by_name(&msgs["apollo.legacy.v1.Trigger"]);
-    scalar(&t["labels"], 1, Type::Uint32, Repeated);
-    scalar(&t["threshold"], 2, Type::Float, Optional);
-    assert_eq!(t.len(), 2);
-
-    let p = fields_by_name(&msgs["apollo.legacy.v1.PipelineInfo"]);
-    scalar(&p["name"], 1, Type::String, Optional);
-    message(
-        &p["steps"],
-        2,
-        ".apollo.legacy.v1.PipelineStepInfo",
-        Repeated,
-    );
-    scalar(&p["revision"], 3, Type::String, Optional);
-    assert_eq!(p.len(), 3);
-
-    let ps = fields_by_name(&msgs["apollo.legacy.v1.PipelineStepInfo"]);
-    scalar(&ps["models"], 1, Type::String, Repeated);
-    message(&ps["stop_if"], 2, ".apollo.legacy.v1.StopIf", Optional);
-    scalar(&ps["input"], 3, Type::String, Optional);
-    assert_eq!(ps.len(), 3);
-
-    let si = fields_by_name(&msgs["apollo.legacy.v1.StopIf"]);
-    scalar(&si["model"], 1, Type::String, Optional);
-    message(&si["trigger"], 2, ".apollo.legacy.v1.Trigger", Optional);
-    assert_eq!(si.len(), 2);
-}
-
-#[test]
-fn task_and_results() {
-    let msgs = all_messages();
-
-    let t = fields_by_name(&msgs["apollo.legacy.v1.Task"]);
-    scalar(&t["id"], 1, Type::String, Optional);
-    enumeration(&t["state"], 2, ".apollo.v1.TaskState", Optional);
-    message(&t["error"], 3, ".apollo.v1.Error", Optional);
-    message(&t["results"], 4, ".apollo.legacy.v1.ModelResult", Repeated);
-    scalar(&t["pipeline"], 5, Type::String, Optional);
-    message(
-        &t["metadata"],
-        6,
-        ".apollo.legacy.v1.Task.MetadataEntry",
-        Repeated,
-    );
-    scalar(&t["request_id"], 7, Type::String, Optional);
-    message(&t["created_at"], 8, ".google.protobuf.Timestamp", Optional);
-    message(&t["updated_at"], 9, ".google.protobuf.Timestamp", Optional);
-    message(
-        &t["finished_at"],
-        10,
-        ".google.protobuf.Timestamp",
-        Optional,
-    );
-    message(&t["progress"], 11, ".apollo.legacy.v1.Progress", Optional);
-    scalar(&t["retries"], 12, Type::Uint32, Optional);
-    scalar(&t["content_hash"], 13, Type::String, Optional);
-    scalar(&t["stopped_by"], 14, Type::String, Optional);
-    scalar(&t["pipeline_revision"], 15, Type::String, Optional);
-    assert_eq!(t.len(), 15);
-
-    let p = fields_by_name(&msgs["apollo.legacy.v1.Progress"]);
-    scalar(&p["models_total"], 1, Type::Uint32, Optional);
-    scalar(&p["models_finished"], 2, Type::Uint32, Optional);
-    assert_eq!(p.len(), 2);
-
-    let m = fields_by_name(&msgs["apollo.legacy.v1.ModelResult"]);
-    scalar(&m["model"], 1, Type::String, Optional);
-    enumeration(&m["state"], 2, ".apollo.legacy.v1.ModelState", Optional);
-    message(&m["error"], 3, ".apollo.v1.Error", Optional);
-    message(
-        &m["classification"],
-        4,
-        ".apollo.v1.Classification",
-        Optional,
-    );
-    message(&m["scan"], 5, ".apollo.v1.Scan", Optional);
-    message(&m["text"], 6, ".apollo.v1.TextOutput", Optional);
-    message(&m["hashes"], 7, ".apollo.v1.PerceptualHash", Repeated);
-    message(&m["list_versions"], 8, ".apollo.v1.ListVersions", Optional);
-    scalar(&m["triggered"], 9, Type::Bool, Optional);
-    scalar(&m["triggered_labels"], 10, Type::Uint32, Repeated);
-    scalar(&m["low_quality"], 11, Type::Bool, Optional);
-    scalar(&m["config_revision"], 12, Type::String, Optional);
-    message(&m["matches"], 13, ".apollo.v1.ListMatch", Repeated);
-    assert_eq!(m.len(), 13);
-    // Outside the oneof: they come alongside any output.
-    for field in [
-        "hashes", "list_versions", "triggered", "triggered_labels", "low_quality",
-        "config_revision", "matches",
-    ] {
-        assert_eq!(m[field].oneof_index, None, "{field}");
-    }
-
-    let lm = fields_by_name(&msgs["apollo.v1.ListMatch"]);
-    scalar(&lm["hash"], 1, Type::String, Optional);
-    scalar(&lm["category"], 2, Type::Uint32, Optional);
-    scalar(&lm["distance"], 3, Type::Uint32, Optional);
-    scalar(&lm["at"], 4, Type::Double, Optional);
-    assert_eq!(lm.len(), 4);
-
-    let lv = fields_by_name(&msgs["apollo.v1.ListVersions"]);
-    scalar(&lv["min"], 1, Type::Uint64, Optional);
-    scalar(&lv["max"], 2, Type::Uint64, Optional);
-    assert_eq!(lv.len(), 2);
-
-    let ph = fields_by_name(&msgs["apollo.v1.PerceptualHash"]);
-    scalar(&ph["hash"], 1, Type::String, Optional);
-    scalar(&ph["quality"], 2, Type::Uint32, Optional);
-    scalar(&ph["at"], 3, Type::Double, Optional);
-    assert_eq!(ph.len(), 3);
-
-    let to = fields_by_name(&msgs["apollo.v1.TextOutput"]);
-    scalar(&to["text"], 1, Type::String, Optional);
-    scalar(&to["language"], 2, Type::String, Optional);
-    message(&to["parts"], 3, ".apollo.v1.TimedText", Repeated);
-    assert_eq!(to.len(), 3);
-
-    let tt = fields_by_name(&msgs["apollo.v1.TimedText"]);
-    scalar(&tt["start"], 1, Type::Double, Optional);
-    scalar(&tt["end"], 2, Type::Double, Optional);
-    scalar(&tt["text"], 3, Type::String, Optional);
-    assert_eq!(tt.len(), 3);
-
-    let e = fields_by_name(&msgs["apollo.v1.Error"]);
-    enumeration(&e["kind"], 1, ".apollo.v1.ErrorType", Optional);
-    scalar(&e["message"], 2, Type::String, Optional);
-    assert_eq!(e.len(), 2);
-}
-
-#[test]
 fn classification_and_scan() {
     let msgs = all_messages();
 
@@ -521,6 +228,64 @@ fn classification_and_scan() {
     scalar(&sg["bound_start"], 8, Type::Double, Optional);
     scalar(&sg["bound_end"], 9, Type::Double, Optional);
     assert_eq!(sg.len(), 9);
+}
+
+#[test]
+fn result_value_messages() {
+    let msgs = all_messages();
+
+    let lm = fields_by_name(&msgs["apollo.v1.ListMatch"]);
+    scalar(&lm["hash"], 1, Type::String, Optional);
+    scalar(&lm["category"], 2, Type::Uint32, Optional);
+    scalar(&lm["distance"], 3, Type::Uint32, Optional);
+    scalar(&lm["at"], 4, Type::Double, Optional);
+    assert_eq!(lm.len(), 4);
+
+    let lv = fields_by_name(&msgs["apollo.v1.ListVersions"]);
+    scalar(&lv["min"], 1, Type::Uint64, Optional);
+    scalar(&lv["max"], 2, Type::Uint64, Optional);
+    assert_eq!(lv.len(), 2);
+
+    let ph = fields_by_name(&msgs["apollo.v1.PerceptualHash"]);
+    scalar(&ph["hash"], 1, Type::String, Optional);
+    scalar(&ph["quality"], 2, Type::Uint32, Optional);
+    scalar(&ph["at"], 3, Type::Double, Optional);
+    assert_eq!(ph.len(), 3);
+
+    let to = fields_by_name(&msgs["apollo.v1.TextOutput"]);
+    scalar(&to["text"], 1, Type::String, Optional);
+    scalar(&to["language"], 2, Type::String, Optional);
+    message(&to["parts"], 3, ".apollo.v1.TimedText", Repeated);
+    assert_eq!(to.len(), 3);
+
+    let tt = fields_by_name(&msgs["apollo.v1.TimedText"]);
+    scalar(&tt["start"], 1, Type::Double, Optional);
+    scalar(&tt["end"], 2, Type::Double, Optional);
+    scalar(&tt["text"], 3, Type::String, Optional);
+    assert_eq!(tt.len(), 3);
+
+    let e = fields_by_name(&msgs["apollo.v1.Error"]);
+    enumeration(&e["kind"], 1, ".apollo.v1.ErrorType", Optional);
+    scalar(&e["message"], 2, Type::String, Optional);
+    assert_eq!(e.len(), 2);
+}
+
+#[test]
+fn every_message_is_in_apollo_v1_or_a_well_known_type() {
+    let msgs = all_messages();
+    for name in msgs.keys() {
+        assert!(
+            name.starts_with("apollo.v1.") || name.starts_with("google.protobuf."),
+            "{name}"
+        );
+    }
+    // The item-era messages of the removed Inference service are gone.
+    for name in [
+        "ModelResult", "Media", "ListTasksResponse", "ListModelsRequest", "ListModelsResponse",
+        "ModelInfo", "Trigger", "PipelineInfo", "PipelineStepInfo", "StopIf",
+    ] {
+        assert!(!msgs.contains_key(&format!("apollo.v1.{name}")), "{name}");
+    }
 }
 
 #[test]
@@ -661,64 +426,6 @@ fn services_and_methods() {
         ])
     );
 
-    let inference = services(INFERENCE_DESCRIPTOR_SET);
-    assert_eq!(
-        inference.keys().collect::<Vec<_>>(),
-        ["apollo.legacy.v1.Inference"]
-    );
-    let legacy_unary = |input: &str, output: &str| {
-        (
-            format!(".apollo.legacy.v1.{input}"),
-            format!(".apollo.legacy.v1.{output}"),
-            false,
-            false,
-        )
-    };
-    let streaming = |input: &str, output: &str, client: bool, server: bool| {
-        (
-            format!(".apollo.legacy.v1.{input}"),
-            format!(".apollo.legacy.v1.{output}"),
-            client,
-            server,
-        )
-    };
-    assert_eq!(
-        inference["apollo.legacy.v1.Inference"],
-        BTreeMap::from([
-            (
-                "Classify".to_string(),
-                legacy_unary("ClassifyRequest", "Task")
-            ),
-            (
-                "ClassifyStream".to_string(),
-                streaming("ClassifyChunk", "Task", true, false)
-            ),
-            (
-                "GetTask".to_string(),
-                legacy_unary("GetTaskRequest", "Task")
-            ),
-            (
-                "WatchTask".to_string(),
-                streaming("WatchTaskRequest", "Task", false, true)
-            ),
-            (
-                "ListTasks".to_string(),
-                legacy_unary("ListTasksRequest", "ListTasksResponse")
-            ),
-            (
-                "CancelTask".to_string(),
-                legacy_unary("CancelTaskRequest", "Task")
-            ),
-            (
-                "DeleteTask".to_string(),
-                legacy_unary("DeleteTaskRequest", "Task")
-            ),
-            (
-                "ListModels".to_string(),
-                legacy_unary("ListModelsRequest", "ListModelsResponse")
-            ),
-        ])
-    );
     assert_eq!(
         services(WEBHOOK_DESCRIPTOR_SET).keys().collect::<Vec<_>>(),
         ["apollo.v1.Webhook"]
@@ -790,49 +497,6 @@ fn services_and_methods() {
 }
 
 #[test]
-fn item_era_messages_are_only_in_the_legacy_package() {
-    let msgs = all_messages();
-    for name in [
-        "ModelResult", "Media", "ListTasksResponse", "ListModelsRequest", "ModelInfo", "Trigger",
-        "PipelineInfo", "PipelineStepInfo", "StopIf",
-    ] {
-        assert!(
-            msgs.contains_key(&format!("apollo.legacy.v1.{name}")),
-            "{name}"
-        );
-        assert!(!msgs.contains_key(&format!("apollo.v1.{name}")), "{name}");
-    }
-}
-
-#[test]
-fn reused_simple_names_keep_both_messages() {
-    let msgs = all_messages();
-    for name in [
-        "Task", "Progress", "ClassifyRequest", "ClassifyStreamInit", "ClassifyChunk",
-        "GetTaskRequest", "WatchTaskRequest", "ListTasksRequest", "CancelTaskRequest",
-        "DeleteTaskRequest", "Label",
-    ] {
-        let legacy = &msgs[&format!("apollo.legacy.v1.{name}")];
-        let current = &msgs[&format!("apollo.v1.{name}")];
-        assert_eq!(legacy.name(), name);
-        assert_eq!(current.name(), name);
-    }
-    // The two Tasks are different messages, not one indexed twice.
-    assert!(
-        msgs["apollo.v1.Task"]
-            .field
-            .iter()
-            .any(|f| f.name() == "revision")
-    );
-    assert!(
-        msgs["apollo.legacy.v1.Task"]
-            .field
-            .iter()
-            .any(|f| f.name() == "pipeline")
-    );
-}
-
-#[test]
 fn webhook_event() {
     let msgs = all_messages();
     let e = fields_by_name(&msgs["apollo.v1.TaskEvent"]);
@@ -841,6 +505,11 @@ fn webhook_event() {
     scalar(&e["attempt"], 3, Type::Uint32, Optional);
     message(&e["sent_at"], 4, ".google.protobuf.Timestamp", Optional);
     assert_eq!(e.len(), 4);
+
+    assert!(
+        msgs["apollo.v1.Ack"].field.is_empty(),
+        "Ack carries no fields"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -867,6 +536,10 @@ fn tasks_classify_requests() {
         Repeated,
     );
     assert_eq!(f.len(), 7);
+
+    let ml = fields_by_name(&msgs["apollo.v1.ModelList"]);
+    scalar(&ml["names"], 1, Type::String, Repeated);
+    assert_eq!(ml.len(), 1);
 
     let source = &msgs["apollo.v1.Source"];
     assert_eq!(oneof_members(source, "content"), ["url", "data", "text"]);
@@ -1088,27 +761,11 @@ fn enum_values() {
     assert_eq!(TaskState::Cancelled as i32, 5);
     assert_eq!(TaskState::Deleted as i32, 6);
 
-    assert_eq!(ModelState::Unspecified as i32, 0);
-    assert_eq!(ModelState::Queued as i32, 1);
-    assert_eq!(ModelState::Processing as i32, 2);
-    assert_eq!(ModelState::Completed as i32, 3);
-    assert_eq!(ModelState::Failed as i32, 4);
-    assert_eq!(ModelState::Skipped as i32, 5);
-    assert_eq!(ModelState::Cancelled as i32, 6);
-
     assert_eq!(MediaKind::Unspecified as i32, 0);
     assert_eq!(MediaKind::Image as i32, 1);
     assert_eq!(MediaKind::Video as i32, 2);
     assert_eq!(MediaKind::Audio as i32, 3);
     assert_eq!(MediaKind::Text as i32, 4);
-
-    assert_eq!(ResultView::Unspecified as i32, 0);
-    assert_eq!(ResultView::Summary as i32, 1);
-    assert_eq!(ResultView::Full as i32, 2);
-
-    assert_eq!(ModelOutputKind::Unspecified as i32, 0);
-    assert_eq!(ModelOutputKind::Classification as i32, 1);
-    assert_eq!(ModelOutputKind::Text as i32, 2);
 
     assert_eq!(TaskEventType::Unspecified as i32, 0);
     assert_eq!(TaskEventType::Progress as i32, 1);
@@ -1211,82 +868,7 @@ fn first_wire_tag<M: Message>(msg: &M) -> (u64, u64) {
 }
 
 #[test]
-fn wire_tags_cover_each_type() {
-    // string (length-delimited), field 1
-    assert_eq!(
-        first_wire_tag(&GetTaskRequest {
-            task_id: "x".into(),
-            view: 0,
-        }),
-        (1, LEN)
-    );
-    // enum (varint), field 2
-    assert_eq!(
-        first_wire_tag(&GetTaskRequest {
-            task_id: String::new(),
-            view: ResultView::Full as i32,
-        }),
-        (2, VARINT)
-    );
-
-    // oneof arms carry their own field numbers: media #1, models #2, pipeline #3
-    assert_eq!(
-        first_wire_tag(&ClassifyRequest {
-            input: Some(classify_request::Input::Media(Media::default())),
-            ..Default::default()
-        }),
-        (1, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&ClassifyRequest {
-            run: Some(classify_request::Run::Pipeline("p".into())),
-            ..Default::default()
-        }),
-        (3, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&ClassifyRequest {
-            wait_seconds: 5,
-            ..Default::default()
-        }),
-        (6, VARINT)
-    );
-    assert_eq!(
-        first_wire_tag(&ClassifyRequest {
-            expected_blake3: "ab".into(),
-            ..Default::default()
-        }),
-        (9, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&ClassifyRequest {
-            expected_size: 5,
-            ..Default::default()
-        }),
-        (10, VARINT)
-    );
-    assert_eq!(
-        first_wire_tag(&ClassifyStreamInit {
-            expected_blake3: "ab".into(),
-            ..Default::default()
-        }),
-        (8, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&ClassifyStreamInit {
-            expected_size: 5,
-            ..Default::default()
-        }),
-        (9, VARINT)
-    );
-    assert_eq!(
-        first_wire_tag(&Media {
-            source: Some(media::Source::Data(vec![1])),
-            ..Default::default()
-        }),
-        (3, LEN)
-    );
-
+fn shared_wire_tags_cover_each_type() {
     // uint32 (varint) field 1 and float (32-bit) field 3 on Prediction
     assert_eq!(
         first_wire_tag(&Prediction {
@@ -1312,91 +894,15 @@ fn wire_tags_cover_each_type() {
         (2, I64)
     );
 
-    // bytes (length-delimited) field 2, via the ClassifyChunk oneof
+    // repeated message (length-delimited) field 4 on Value
     assert_eq!(
-        first_wire_tag(&ClassifyChunk {
-            payload: Some(classify_chunk::Payload::Data(vec![1, 2, 3])),
-        }),
-        (2, LEN)
-    );
-
-    // enum state on Task is field 2 (varint)
-    assert_eq!(
-        first_wire_tag(&Task {
-            state: TaskState::Queued as i32,
-            ..Default::default()
-        }),
-        (2, VARINT)
-    );
-
-    // repeated message (length-delimited) field 7 on ModelResult
-    assert_eq!(
-        first_wire_tag(&ModelResult {
+        first_wire_tag(&Value {
             hashes: vec![PerceptualHash::default()],
             ..Default::default()
         }),
-        (7, LEN)
+        (4, LEN)
     );
-    // message field 8 on ModelResult, set even with both versions 0
-    assert_eq!(
-        first_wire_tag(&ModelResult {
-            list_versions: Some(ListVersions::default()),
-            ..Default::default()
-        }),
-        (8, LEN)
-    );
-    // bool (varint) field 9 and packed repeated uint32 field 10 on ModelResult
-    assert_eq!(
-        first_wire_tag(&ModelResult {
-            triggered: true,
-            ..Default::default()
-        }),
-        (9, VARINT)
-    );
-    assert_eq!(
-        first_wire_tag(&ModelResult {
-            triggered_labels: vec![1, 2],
-            ..Default::default()
-        }),
-        (10, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&ModelResult {
-            low_quality: true,
-            ..Default::default()
-        }),
-        (11, VARINT)
-    );
-    // string field 12 and repeated message field 13 on ModelResult
-    assert_eq!(
-        first_wire_tag(&ModelResult {
-            config_revision: "cfg1:00".into(),
-            ..Default::default()
-        }),
-        (12, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&ModelResult {
-            matches: vec![ListMatch::default()],
-            ..Default::default()
-        }),
-        (13, LEN)
-    );
-    // string fields 14 and 15 on Task
-    assert_eq!(
-        first_wire_tag(&Task {
-            stopped_by: "nsfw".into(),
-            ..Default::default()
-        }),
-        (14, LEN)
-    );
-    assert_eq!(
-        first_wire_tag(&Task {
-            pipeline_revision: "pl1:00".into(),
-            ..Default::default()
-        }),
-        (15, LEN)
-    );
+
     // uint64 (varint) field 3 on ListHashesResponse
     assert_eq!(
         first_wire_tag(&ListHashesResponse {
@@ -1432,7 +938,7 @@ fn encoding_is_deterministic() {
     // bytes regardless of insertion order — webhook signatures rely on this.
     let event = |pairs: &[(&str, &str)]| TaskEvent {
         r#type: TaskEventType::Finished as i32,
-        task: Some(v1::Task {
+        task: Some(Task {
             id: "t".into(),
             metadata: pairs
                 .iter()
@@ -1451,168 +957,45 @@ fn encoding_is_deterministic() {
 }
 
 #[test]
-fn full_task_round_trips() {
-    // A completed task with a classification, a scan with a segment and
-    // samples, and a failed model, plus every task-level field.
-    let task = Task {
-        id: "task-123".into(),
-        state: TaskState::Completed as i32,
-        error: None,
-        results: vec![
-            ModelResult {
-                model: "vit".into(),
-                state: ModelState::Completed as i32,
-                error: None,
-                output: Some(model_result::Output::Classification(classification(
-                    3, "cat", 0.97,
-                ))),
-                hashes: vec![PerceptualHash {
-                    hash: "ab".repeat(32),
-                    quality: 87,
-                    at: 0.0,
-                }],
-                list_versions: None,
-                triggered: true,
-                triggered_labels: vec![3],
-                low_quality: false,
-                config_revision: format!("cfg1:{}", "1".repeat(64)),
-                matches: Vec::new(),
-            },
-            ModelResult {
-                model: "nsfw".into(),
-                state: ModelState::Completed as i32,
-                error: None,
-                output: Some(model_result::Output::Scan(Scan {
-                    aggregated: Some(classification(1, "nsfw", 0.9)),
-                    segments: vec![Segment {
-                        label: 1,
-                        name: "nsfw".into(),
-                        start: 4.0,
-                        end: 6.0,
-                        peak: 0.9,
-                        peak_at: 5.0,
-                        samples: 3,
-                        bound_start: 2.0,
-                        bound_end: 8.0,
-                    }],
-                    samples: vec![Sample {
-                        index: 0,
-                        start: 5.0,
-                        end: 5.0,
-                        classification: Some(classification(1, "nsfw", 0.9)),
-                    }],
-                    sample_count: 1,
-                })),
-                hashes: vec![PerceptualHash {
-                    hash: "cd".repeat(32),
-                    quality: 64,
-                    at: 5.0,
-                }],
-                list_versions: Some(ListVersions { min: 3, max: 4 }),
-                triggered: true,
-                triggered_labels: vec![1],
-                low_quality: false,
-                config_revision: format!("cfg1:{}", "2".repeat(64)),
-                matches: vec![ListMatch {
-                    hash: "ef".repeat(32),
-                    category: 1,
-                    distance: 7,
-                    at: 5.0,
-                }],
-            },
-            ModelResult {
-                model: "siglip".into(),
-                state: ModelState::Failed as i32,
-                error: Some(Error {
-                    kind: ErrorType::Inference as i32,
-                    message: "model errored".into(),
-                }),
-                output: None,
-                hashes: Vec::new(),
-                list_versions: None,
-                triggered: false,
-                triggered_labels: Vec::new(),
-                low_quality: false,
-                config_revision: format!("cfg1:{}", "3".repeat(64)),
-                matches: Vec::new(),
-            },
-        ],
-        pipeline: "moderation".into(),
-        metadata: BTreeMap::from([("ref".to_string(), "42".to_string())]),
-        request_id: "r-1".into(),
-        created_at: Some(Timestamp {
-            seconds: 100,
-            nanos: 0,
-        }),
-        updated_at: Some(Timestamp {
-            seconds: 110,
-            nanos: 0,
-        }),
-        finished_at: Some(Timestamp {
-            seconds: 110,
-            nanos: 0,
-        }),
-        progress: Some(Progress {
-            models_total: 3,
-            models_finished: 3,
-        }),
-        retries: 1,
-        content_hash: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262".into(),
-        stopped_by: "nsfw".into(),
-        pipeline_revision: format!("pl1:{}", "4".repeat(64)),
-    };
-
-    let decoded = Task::decode(&task.encode_to_vec()[..]).expect("decode");
-    assert_eq!(
-        task, decoded,
-        "Task should survive an encode/decode round trip"
-    );
-}
-
-#[test]
 fn tasks_wire_tags_cover_each_type() {
-    use v1::{
-        classify_chunk, classify_request, classify_stream_init, source, unit, value, watch_event,
-    };
-
     // ClassifyRequest: the plan oneof arms #1 and #2, then the plain fields.
     assert_eq!(
-        first_wire_tag(&v1::ClassifyRequest {
+        first_wire_tag(&ClassifyRequest {
             plan: Some(classify_request::Plan::PlanName("p".into())),
             ..Default::default()
         }),
         (1, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyRequest {
+        first_wire_tag(&ClassifyRequest {
             plan: Some(classify_request::Plan::Models(ModelList::default())),
             ..Default::default()
         }),
         (2, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyRequest {
+        first_wire_tag(&ClassifyRequest {
             source: Some(Source::default()),
             ..Default::default()
         }),
         (3, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyRequest {
+        first_wire_tag(&ClassifyRequest {
             profile: RunProfile::Calibration as i32,
             ..Default::default()
         }),
         (4, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyRequest {
+        first_wire_tag(&ClassifyRequest {
             wait_seconds: 5,
             ..Default::default()
         }),
         (6, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyRequest {
+        first_wire_tag(&ClassifyRequest {
             metadata: BTreeMap::from([("k".to_string(), "v".to_string())]),
             ..Default::default()
         }),
@@ -1664,43 +1047,41 @@ fn tasks_wire_tags_cover_each_type() {
 
     // ClassifyStreamInit and ClassifyChunk.
     assert_eq!(
-        first_wire_tag(&v1::ClassifyStreamInit {
+        first_wire_tag(&ClassifyStreamInit {
             plan: Some(classify_stream_init::Plan::PlanName("p".into())),
             ..Default::default()
         }),
         (1, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyStreamInit {
+        first_wire_tag(&ClassifyStreamInit {
             kind: MediaKind::Video as i32,
             ..Default::default()
         }),
         (3, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyStreamInit {
+        first_wire_tag(&ClassifyStreamInit {
             expected_blake3: vec![0; 32],
             ..Default::default()
         }),
         (8, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyStreamInit {
+        first_wire_tag(&ClassifyStreamInit {
             expected_size: 5,
             ..Default::default()
         }),
         (9, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyChunk {
-            payload: Some(classify_chunk::Payload::Init(
-                v1::ClassifyStreamInit::default()
-            )),
+        first_wire_tag(&ClassifyChunk {
+            payload: Some(classify_chunk::Payload::Init(ClassifyStreamInit::default())),
         }),
         (1, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ClassifyChunk {
+        first_wire_tag(&ClassifyChunk {
             payload: Some(classify_chunk::Payload::Data(vec![1, 2, 3])),
         }),
         (2, LEN)
@@ -1708,48 +1089,48 @@ fn tasks_wire_tags_cover_each_type() {
 
     // The task requests and replies.
     assert_eq!(
-        first_wire_tag(&v1::GetTaskRequest {
+        first_wire_tag(&GetTaskRequest {
             task_id: "x".into(),
             view: 0,
         }),
         (1, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::GetTaskRequest {
+        first_wire_tag(&GetTaskRequest {
             task_id: String::new(),
             view: TaskView::Full as i32,
         }),
         (2, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::WatchTaskRequest {
+        first_wire_tag(&WatchTaskRequest {
             task_id: String::new(),
             view: TaskView::CurrentThresholds as i32,
         }),
         (2, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::CancelTaskRequest {
+        first_wire_tag(&CancelTaskRequest {
             task_id: "x".into()
         }),
         (1, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::DeleteTaskRequest {
+        first_wire_tag(&DeleteTaskRequest {
             task_id: "x".into()
         }),
         (1, LEN)
     );
     // Packed repeated enum, field 1.
     assert_eq!(
-        first_wire_tag(&v1::ListTasksRequest {
+        first_wire_tag(&ListTasksRequest {
             states: vec![TaskState::Queued as i32],
             ..Default::default()
         }),
         (1, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::ListTasksRequest {
+        first_wire_tag(&ListTasksRequest {
             page_size: 10,
             ..Default::default()
         }),
@@ -1764,62 +1145,62 @@ fn tasks_wire_tags_cover_each_type() {
     );
     assert_eq!(
         first_wire_tag(&WatchEvent {
-            event: Some(watch_event::Event::Progress(v1::Progress::default())),
+            event: Some(watch_event::Event::Progress(Progress::default())),
         }),
         (1, LEN)
     );
     assert_eq!(
         first_wire_tag(&WatchEvent {
-            event: Some(watch_event::Event::Task(v1::Task::default())),
+            event: Some(watch_event::Event::Task(Task::default())),
         }),
         (2, LEN)
     );
 
     // Task: the enums, the uint64 and the last field.
     assert_eq!(
-        first_wire_tag(&v1::Task {
+        first_wire_tag(&Task {
             kind: TaskKind::Classify as i32,
             ..Default::default()
         }),
         (2, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::Task {
+        first_wire_tag(&Task {
             state: TaskState::Queued as i32,
             ..Default::default()
         }),
         (3, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::Task {
+        first_wire_tag(&Task {
             results: vec![StepResult::default()],
             ..Default::default()
         }),
         (5, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::Task {
+        first_wire_tag(&Task {
             stopped_by: "nsfw".into(),
             ..Default::default()
         }),
         (7, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::Task {
+        first_wire_tag(&Task {
             threshold_version: 3,
             ..Default::default()
         }),
         (8, VARINT)
     );
     assert_eq!(
-        first_wire_tag(&v1::Task {
-            progress: Some(v1::Progress::default()),
+        first_wire_tag(&Task {
+            progress: Some(Progress::default()),
             ..Default::default()
         }),
         (16, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::Progress {
+        first_wire_tag(&Progress {
             queue_position: 2,
             ..Default::default()
         }),
@@ -1934,7 +1315,7 @@ fn tasks_wire_tags_cover_each_type() {
         (8, LEN)
     );
     assert_eq!(
-        first_wire_tag(&v1::Label {
+        first_wire_tag(&apollo_proto::Label {
             id: 7,
             ..Default::default()
         }),
@@ -1945,10 +1326,10 @@ fn tasks_wire_tags_cover_each_type() {
 /// A completed Classify task: a classification with a pdq hash, a scan with
 /// list matches, OCR text, a failed step, a skipped step, and every task-level
 /// field.
-fn populated_task() -> v1::Task {
+fn populated_task() -> Task {
     let done = |step: &str, value: Value, triggered: Vec<u32>| StepResult {
         unit: Some(Unit {
-            kind: Some(v1::unit::Kind::Part(0)),
+            kind: Some(unit::Kind::Part(0)),
         }),
         step: step.into(),
         model: step.into(),
@@ -1958,7 +1339,7 @@ fn populated_task() -> v1::Task {
         mr1: format!("mr1:{}", "1".repeat(64)),
         ..Default::default()
     };
-    v1::Task {
+    Task {
         id: "task-123".into(),
         kind: TaskKind::Classify as i32,
         state: TaskState::Completed as i32,
@@ -1967,7 +1348,7 @@ fn populated_task() -> v1::Task {
             done(
                 "vit",
                 Value {
-                    output: Some(v1::value::Output::Classification(classification(
+                    output: Some(value::Output::Classification(classification(
                         3, "cat", 0.97,
                     ))),
                     hashes: vec![PerceptualHash {
@@ -1994,7 +1375,7 @@ fn populated_task() -> v1::Task {
                 ..done(
                     "nsfw",
                     Value {
-                        output: Some(v1::value::Output::Scan(Scan {
+                        output: Some(value::Output::Scan(Scan {
                             aggregated: Some(classification(1, "nsfw", 0.9)),
                             segments: Vec::new(),
                             samples: vec![Sample {
@@ -2020,7 +1401,7 @@ fn populated_task() -> v1::Task {
             done(
                 "ocr",
                 Value {
-                    output: Some(v1::value::Output::Text(TextOutput {
+                    output: Some(value::Output::Text(TextOutput {
                         text: "hello".into(),
                         language: "en".into(),
                         parts: vec![TimedText {
@@ -2035,7 +1416,7 @@ fn populated_task() -> v1::Task {
             ),
             StepResult {
                 unit: Some(Unit {
-                    kind: Some(v1::unit::Kind::Part(0)),
+                    kind: Some(unit::Kind::Part(0)),
                 }),
                 step: "ocr_text".into(),
                 model: "bert".into(),
@@ -2077,7 +1458,7 @@ fn populated_task() -> v1::Task {
             seconds: 110,
             nanos: 5,
         }),
-        progress: Some(v1::Progress {
+        progress: Some(Progress {
             state: TaskState::Completed as i32,
             steps_done: 5,
             steps_total: 5,
@@ -2089,7 +1470,7 @@ fn populated_task() -> v1::Task {
 #[test]
 fn a_populated_tasks_task_round_trips() {
     let task = populated_task();
-    let decoded = v1::Task::decode(&task.encode_to_vec()[..]).expect("decode");
+    let decoded = Task::decode(&task.encode_to_vec()[..]).expect("decode");
     assert_eq!(task, decoded);
 }
 
@@ -2101,13 +1482,11 @@ fn a_populated_tasks_task_encodes_deterministically() {
     let bytes = task.encode_to_vec();
     assert_eq!(bytes, populated_task().encode_to_vec());
     assert_eq!(
-        v1::Task::decode(&bytes[..])
-            .expect("decode")
-            .encode_to_vec(),
+        Task::decode(&bytes[..]).expect("decode").encode_to_vec(),
         bytes
     );
     let event = WatchEvent {
-        event: Some(v1::watch_event::Event::Task(task)),
+        event: Some(watch_event::Event::Task(task)),
     };
     let event_bytes = event.encode_to_vec();
     assert_eq!(

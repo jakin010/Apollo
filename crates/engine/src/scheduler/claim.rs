@@ -326,6 +326,11 @@ impl Scheduler {
     async fn run_task(&self, registered: &Registered, task: &Task) -> Result<(), EngineError> {
         let shared = &self.shared;
         let lease = &registered.lease;
+        // One of the `[app].max_concurrent` slots, held until the task is
+        // finished; a run cancelled (or whose claim is lost) while it waits
+        // needs none. The task stays queued meanwhile, its claim renewed, so
+        // a drain hands it back as a run that hasn't begun.
+        let _slot = self.run_slots.acquire(&lease.cancel).await;
         if !lease.cancel.is_cancelled()
             && !shared
                 .store

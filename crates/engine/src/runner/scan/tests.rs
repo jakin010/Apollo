@@ -18,7 +18,6 @@ use super::scan_seed;
 use super::scan_trigger::ScanTrigger;
 use super::scan_view::{ScanAssembly, ScanView};
 use crate::error::EngineError;
-use crate::ext::Flagging;
 use crate::testing::store::Scratch;
 
 #[test]
@@ -29,11 +28,11 @@ fn a_scan_seed_is_fixed_per_task_and_part() {
 }
 
 #[test]
-fn a_scan_seed_is_the_legacy_seed_of_the_same_task_and_index() {
+fn a_scan_seed_is_the_sha256_of_the_task_and_part_index() {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(b"t-1:0");
-    let legacy = u64::from_le_bytes(digest[..8].try_into().unwrap());
-    assert_eq!(scan_seed("t-1", 0), legacy);
+    let seed = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    assert_eq!(scan_seed("t-1", 0), seed);
 }
 
 /// The scan trigger of model `m` under strategy `s`, with `model` added to
@@ -145,107 +144,6 @@ const CONFIRM: Option<Confirm> = Some(Confirm {
     window: 0.25,
 });
 
-/// Frames with hashes near one another, list matches, and a frame sampled
-/// later between earlier ones.
-fn hashed_frames() -> Vec<Sample> {
-    const A: u64 = 0x0123_4567_89ab_cdef;
-    let hash = |n: u32| PerceptualHash {
-        hash: PdqHash([A ^ ((1u64 << n) - 1), 1, 2, 3]).to_string(),
-        quality: 90,
-        at: 0.0,
-    };
-    let entry = |c: char, category: u32, distance: u32| ListMatch {
-        hash: c.to_string().repeat(64),
-        category,
-        distance,
-        at: 0.0,
-    };
-    let mut frames = vec![
-        frame(0, 0.0, 0.2),
-        frame(1, 1.0, 0.95),
-        frame(2, 2.0, 0.9),
-        frame(5, 1.5, 0.3),
-        frame(3, 3.0, 0.1),
-    ];
-    frames[0].classification.hashes = vec![hash(0)];
-    frames[1].classification.hashes = vec![hash(6)];
-    frames[2].classification.hashes = vec![hash(20)];
-    frames[1].classification.matches = vec![entry('a', 1, 4), entry('b', 2, 0)];
-    frames[3].classification.matches = vec![entry('a', 1, 2)];
-    frames
-}
-
-#[test]
-fn assemble_equals_the_legacy_assembly_for_every_view_and_trigger() {
-    let sets: Vec<(&str, Vec<Sample>, f64)> = vec![
-        ("empty", Vec::new(), 4.0),
-        ("one", vec![frame(0, 1.0, 0.9)], 2.0),
-        (
-            "lone spike",
-            vec![
-                frame(0, 2.0, 0.01),
-                frame(1, 5.0, 0.9),
-                frame(2, 4.75, 0.3),
-                frame(3, 5.25, 0.02),
-            ],
-            10.0,
-        ),
-        (
-            "two segments",
-            vec![
-                frame(0, 0.0, 0.1),
-                frame(1, 10.0, 0.9),
-                frame(2, 20.0, 0.97),
-                frame(3, 30.0, 0.2),
-                frame(4, 40.0, 0.88),
-                frame(5, 15.0, 0.86),
-            ],
-            45.0,
-        ),
-        ("hashes and matches", hashed_frames(), 4.0),
-    ];
-    let triggers = [
-        None,
-        Some(trigger(&[1], 0.85)),
-        Some(trigger(&[0, 1], 0.5)),
-        Some(trigger(&[], 0.5)),
-        // A label no frame carries (outside every frame's top k).
-        Some(trigger(&[7], 0.01)),
-    ];
-    for (case, samples, duration) in &sets {
-        for aggregation in [Aggregation::Max, Aggregation::Mean] {
-            for rule in [None, CONFIRM] {
-                for trigger in &triggers {
-                    // The legacy trait is named here only, so `Scan::assemble`
-                    // elsewhere is the runner's.
-                    let legacy = <Scan as crate::ext::ScanExt>::assemble(
-                        samples.clone(),
-                        aggregation,
-                        trigger
-                            .as_ref()
-                            .filter(|t| !t.labels.is_empty())
-                            .map(|t| Flagging {
-                                labels: &t.labels,
-                                threshold: t.threshold,
-                                rule,
-                            }),
-                        *duration,
-                    );
-                    let new = <Scan as ScanAssembly>::assemble(
-                        samples.clone(),
-                        &view(aggregation, rule, *duration),
-                        trigger.as_ref(),
-                    );
-                    assert_eq!(
-                        new, legacy,
-                        "{case}, {aggregation:?}, {rule:?}, {trigger:?}"
-                    );
-                }
-            }
-        }
-    }
-}
-
 #[test]
 fn a_mean_scan_with_one_frame_above_the_trigger_flags_that_frame() {
     let samples = vec![
@@ -327,6 +225,314 @@ fn a_frames_view_takes_the_strategys_aggregation_and_rule() {
     assert!(frames.rule.is_some());
     assert_eq!(frames.duration, 9.0);
     assert_eq!(ScanView::segments(3.0), view(Aggregation::Max, None, 3.0));
+}
+
+#[test]
+fn flagged_samples_merge_into_segments_bounded_by_clear_ones() {
+    let samples = vec![
+        frame(0, 0.0, 0.1),
+        frame(1, 10.0, 0.9),
+        frame(2, 20.0, 0.97),
+        frame(3, 30.0, 0.2),
+        frame(4, 40.0, 0.88),
+        // Sampled later (refine), but in time between 1 and 2: still one
+        // segment, since it is flagged too.
+        frame(5, 15.0, 0.86),
+    ];
+    let scan = Scan::assemble(
+        samples,
+        &view(Aggregation::Max, None, 45.0),
+        Some(&trigger(&[1], 0.85)),
+    );
+    assert_eq!(scan.segments.len(), 2);
+
+    let first = &scan.segments[0];
+    assert_eq!((first.label, first.name.as_str()), (1, "nsfw"));
+    assert_eq!((first.start, first.end), (10.0, 20.0));
+    assert_eq!((first.bound_start, first.bound_end), (0.0, 30.0));
+    assert_eq!(first.samples, 3);
+    assert!((first.peak - 0.97).abs() < 1e-6);
+    assert_eq!(first.peak_at, 20.0);
+
+    // The last one runs to the end of the media.
+    let last = &scan.segments[1];
+    assert_eq!((last.start, last.end), (40.0, 40.0));
+    assert_eq!((last.bound_start, last.bound_end), (30.0, 45.0));
+    assert_eq!(last.samples, 1);
+    assert!((last.peak - 0.88).abs() < 1e-6);
+    assert_eq!(last.peak_at, 40.0);
+}
+
+#[test]
+fn a_clear_sample_splits_a_segment() {
+    let samples = vec![frame(0, 1.0, 0.9), frame(1, 2.0, 0.5), frame(2, 3.0, 0.9)];
+    let scan = Scan::assemble(
+        samples,
+        &view(Aggregation::Max, None, 4.0),
+        Some(&trigger(&[1], 0.85)),
+    );
+    let spans: Vec<_> = scan
+        .segments
+        .iter()
+        .map(|s| (s.bound_start, s.start, s.end, s.bound_end))
+        .collect();
+    assert_eq!(spans, [(0.0, 1.0, 1.0, 2.0), (2.0, 3.0, 3.0, 4.0)]);
+}
+
+#[test]
+fn each_trigger_label_gets_its_own_segments_ordered_by_start_then_label() {
+    let samples = vec![frame(0, 0.0, 0.9), frame(1, 1.0, 0.2), frame(2, 2.0, 0.6)];
+    let scan = Scan::assemble(
+        samples,
+        &view(Aggregation::Max, None, 3.0),
+        Some(&trigger(&[0, 1], 0.5)),
+    );
+    let spans: Vec<_> = scan
+        .segments
+        .iter()
+        .map(|s| (s.label, s.start, s.end, s.samples))
+        .collect();
+    // Label 0 (sfw = 1 - nsfw) only on the middle frame.
+    assert_eq!(
+        spans,
+        [(1, 0.0, 0.0, 1), (0, 1.0, 1.0, 1), (1, 2.0, 2.0, 1)]
+    );
+}
+
+#[test]
+fn a_trigger_without_labels_or_on_a_label_no_frame_carries_flags_nothing() {
+    let samples = vec![frame(0, 0.0, 0.99), frame(1, 1.0, 0.98)];
+    for (case, trigger) in [
+        ("no labels", trigger(&[], 0.01)),
+        ("label outside the top k", trigger(&[7], 0.01)),
+    ] {
+        for rule in [None, CONFIRM] {
+            let scan = Scan::assemble(
+                samples.clone(),
+                &view(Aggregation::Max, rule, 2.0),
+                Some(&trigger),
+            );
+            assert!(scan.segments.is_empty(), "{case}, {rule:?}");
+            // Nothing to confirm: the scores stay as classified.
+            assert!((nsfw(&scan) - 0.99).abs() < 1e-6, "{case}, {rule:?}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_scan_has_no_scores_segments_hashes_or_matches() {
+    let scan = Scan::assemble(
+        Vec::new(),
+        &view(Aggregation::Mean, CONFIRM, 4.0),
+        Some(&trigger(&[1], 0.5)),
+    );
+    assert!(scan.samples.is_empty());
+    assert!(scan.segments.is_empty());
+    assert!(scan.aggregated.predictions.is_empty());
+    assert!(scan.aggregated.hashes.is_empty());
+    assert!(scan.aggregated.matches.is_empty());
+}
+
+const A: u64 = 0x0123_4567_89ab_cdef;
+
+/// The hex of `base` with its low `flipped` bits flipped.
+fn hex(base: u64, flipped: u32) -> String {
+    PdqHash([base ^ ((1u64 << flipped) - 1), 1, 2, 3]).to_string()
+}
+
+/// A frame at `start` whose hash is `base` with its low `flipped` bits
+/// flipped; `None` is a frame without a hash (low quality).
+fn hashed(index: u32, start: f64, base: u64, flipped: Option<u32>) -> Sample {
+    let mut c = Classification::default();
+    if let Some(n) = flipped {
+        c.hashes.push(PerceptualHash {
+            hash: hex(base, n),
+            quality: 90,
+            at: 0.0,
+        });
+    }
+    Sample::frame(index, start, c)
+}
+
+fn kept(scan: &Scan) -> Vec<(f64, String)> {
+    scan.aggregated
+        .hashes
+        .iter()
+        .map(|h| (h.at, h.hash.clone()))
+        .collect()
+}
+
+#[test]
+fn a_scan_keeps_each_distinct_hash_once() {
+    let samples = vec![
+        hashed(0, 0.0, A, Some(0)),
+        // Sampled later, in time after the blank frame.
+        hashed(5, 3.0, A, Some(12)),
+        hashed(1, 1.0, A, Some(6)),
+        hashed(2, 2.0, A, None),
+        hashed(3, 4.0, !A, Some(0)),
+        hashed(4, 5.0, A, Some(0)),
+    ];
+    let out = Scan::assemble(samples, &view(Aggregation::Max, None, 6.0), None);
+    assert_eq!(
+        kept(&out),
+        [
+            (0.0, hex(A, 0)),
+            // 6 bits from the first: the same shot. 12 bits from the first:
+            // kept, though only 6 from the frame before, which was left out.
+            (3.0, hex(A, 12)),
+            (4.0, hex(!A, 0)),
+            // The first shot again, after another one.
+            (5.0, hex(A, 0)),
+        ]
+    );
+    // The samples keep their own hashes, at 0.
+    assert_eq!(out.samples[1].classification.hashes.len(), 1);
+    assert_eq!(out.samples[1].classification.hashes[0].at, 0.0);
+    // Without hashes, none.
+    let plain = Scan::assemble(
+        vec![frame(0, 1.0, 0.5)],
+        &view(Aggregation::Max, None, 2.0),
+        None,
+    );
+    assert!(plain.aggregated.hashes.is_empty());
+}
+
+#[test]
+fn a_blank_frame_between_two_copies_of_a_shot_does_not_repeat_it() {
+    let blank = vec![
+        hashed(0, 0.0, A, Some(0)),
+        hashed(1, 1.0, A, None),
+        hashed(2, 2.0, A, Some(3)),
+    ];
+    let out = Scan::assemble(blank, &view(Aggregation::Max, None, 3.0), None);
+    assert_eq!(kept(&out), [(0.0, hex(A, 0))]);
+}
+
+#[test]
+fn a_hash_eight_bits_from_the_last_kept_is_a_repeat_and_nine_is_not() {
+    let at = |flipped: u32| {
+        let samples = vec![hashed(0, 0.0, A, Some(0)), hashed(1, 1.0, A, Some(flipped))];
+        kept(&Scan::assemble(
+            samples,
+            &view(Aggregation::Max, None, 2.0),
+            None,
+        ))
+        .len()
+    };
+    assert_eq!((at(8), at(9)), (1, 2));
+}
+
+#[test]
+fn a_hash_that_does_not_parse_is_kept_and_never_compared() {
+    let mut odd = Sample::frame(1, 1.0, Classification::default());
+    odd.classification.hashes.push(PerceptualHash {
+        hash: "not a hash".into(),
+        quality: 90,
+        at: 0.0,
+    });
+    let samples = vec![
+        hashed(0, 0.0, A, Some(0)),
+        odd,
+        // Compared with the hash before the one that did not parse.
+        hashed(2, 2.0, A, Some(3)),
+        hashed(3, 3.0, !A, Some(0)),
+    ];
+    let out = Scan::assemble(samples, &view(Aggregation::Max, None, 4.0), None);
+    assert_eq!(
+        kept(&out),
+        [
+            (0.0, hex(A, 0)),
+            (1.0, "not a hash".to_string()),
+            (3.0, hex(!A, 0)),
+        ]
+    );
+}
+
+fn entry(hash: char, category: u32, distance: u32) -> ListMatch {
+    ListMatch {
+        hash: hash.to_string().repeat(64),
+        category,
+        distance,
+        at: 0.0,
+    }
+}
+
+#[test]
+fn a_scan_reports_each_matched_entry_once_with_its_closest_frame() {
+    let matched = |index: u32, start: f64, matches: Vec<ListMatch>| {
+        Sample::frame(
+            index,
+            start,
+            Classification {
+                matches,
+                ..Classification::default()
+            },
+        )
+    };
+    let samples = vec![
+        // Sampled later, in time before the others.
+        matched(3, 0.5, vec![entry('b', 1, 9)]),
+        matched(0, 1.0, vec![entry('a', 1, 4), entry('c', 2, 0)]),
+        matched(1, 2.0, vec![entry('a', 1, 2)]),
+        matched(2, 3.0, vec![entry('a', 1, 2), entry('b', 1, 1)]),
+        matched(4, 4.0, Vec::new()),
+    ];
+    let out = Scan::assemble(samples, &view(Aggregation::Max, None, 5.0), None);
+    let got: Vec<(char, u32, u32, f64)> = out
+        .aggregated
+        .matches
+        .iter()
+        .map(|m| (m.hash.chars().next().unwrap(), m.category, m.distance, m.at))
+        .collect();
+    // By category, then distance; each entry at the first frame that came
+    // closest to it.
+    assert_eq!(got, [('b', 1, 1, 3.0), ('a', 1, 2, 2.0), ('c', 2, 0, 1.0)]);
+    // The frames keep their own, at 0.
+    assert_eq!(
+        out.samples[1].classification.matches,
+        [entry('a', 1, 4), entry('c', 2, 0)]
+    );
+    // Without matches, none.
+    let plain = Scan::assemble(
+        vec![frame(0, 1.0, 0.5)],
+        &view(Aggregation::Max, None, 2.0),
+        None,
+    );
+    assert!(plain.aggregated.matches.is_empty());
+}
+
+#[test]
+fn matches_at_the_same_distance_are_ordered_by_hash() {
+    let mut first = frame(0, 0.0, 0.1);
+    first.classification.matches = vec![entry('d', 1, 3), entry('b', 1, 3)];
+    let out = Scan::assemble(vec![first], &view(Aggregation::Max, None, 1.0), None);
+    let hashes: Vec<char> = out
+        .aggregated
+        .matches
+        .iter()
+        .filter_map(|m| m.hash.chars().next())
+        .collect();
+    assert_eq!(hashes, ['b', 'd']);
+}
+
+#[test]
+fn a_scan_lists_a_match_its_confirm_rule_did_not_confirm() {
+    // A lone frame matches; its neighbours score low.
+    let listed = entry('a', 1, 25);
+    let mut lone = frame(1, 5.0, 0.9);
+    lone.classification.matches = vec![listed.clone()];
+    let samples = vec![frame(0, 4.75, 0.3), lone, frame(2, 5.25, 0.02)];
+    let out = Scan::assemble(
+        samples,
+        &view(Aggregation::Max, CONFIRM, 10.0),
+        Some(&trigger(&[1], 0.85)),
+    );
+    // The video's score is capped by the unconfirmed frame's surroundings,
+    // but the entry the frame matched is still listed, from the raw frame.
+    assert!((nsfw(&out) - 0.3).abs() < 1e-6);
+    assert!(out.segments.is_empty());
+    assert_eq!(out.aggregated.matches, [ListMatch { at: 5.0, ..listed }]);
 }
 
 // Checkpoints.

@@ -195,7 +195,7 @@ mod tests {
         let mut ready = watch(&svc, "").await;
         assert_eq!(next(&mut ready).await, Some(Wire::NotServing));
         // Names of services not served here are unknown.
-        for name in ["apollo.v1.Webhook", "apollo.legacy.v1.Inference"] {
+        for name in ["apollo.v1.Webhook", "apollo.v1.Inference"] {
             assert_eq!(check(&svc, name).await, Err(tonic::Code::NotFound));
         }
 

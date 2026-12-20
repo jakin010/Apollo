@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_config::{ModelConfig, StrategyConfig};
@@ -8,6 +10,7 @@ use apollo_media::FrameRequest;
 
 use super::video::Video;
 use crate::error::EngineError;
+use crate::metrics::ModelMetrics;
 use crate::workers::ModelHandle;
 
 /// Frames extracted per ffmpeg batch for a model that reads text: they are
@@ -23,6 +26,8 @@ pub(in crate::runner) struct TextScan<'a> {
     handle: &'a ModelHandle,
     video: &'a Video,
     cancel: &'a CancelToken,
+    /// Where the scan and its read frames are counted; none counts nothing.
+    metrics: Option<Arc<ModelMetrics>>,
 }
 
 impl<'a> TextScan<'a> {
@@ -37,7 +42,14 @@ impl<'a> TextScan<'a> {
             handle,
             video,
             cancel,
+            metrics: None,
         }
+    }
+
+    /// The scan, counted in `metrics`.
+    pub(in crate::runner) fn counting(mut self, metrics: Arc<ModelMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Reads the frames the strategy's steps plan (early exit, confirmation
@@ -89,8 +101,14 @@ impl<'a> TextScan<'a> {
                                 ))
                             })??;
                     read.push((fref.timestamp, text));
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scan_frames.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.scans.fetch_add(1, Ordering::Relaxed);
         }
         read.sort_by(|a, b| a.0.total_cmp(&b.0));
         tracing::debug!(model = %label, frames = read.len(), "text scan done");

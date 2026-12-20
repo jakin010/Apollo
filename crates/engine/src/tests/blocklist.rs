@@ -26,7 +26,7 @@ use crate::lifecycle::Engine;
 use crate::submit::{ClassifySubmission, Content};
 use crate::tasks::TaskView;
 use crate::testing::stalled::Stalled;
-use crate::testing::{config_in, pdq_db_config, pdq_distance, pdq_hex, ppm, wait_within};
+use crate::testing::{config_at, pdq_db_config, pdq_distance, pdq_hex, ppm, wait_within};
 
 /// How long a test waits for a task to finish.
 const FINISH: Duration = Duration::from_secs(120);
@@ -50,7 +50,7 @@ struct Node {
 impl Node {
     async fn new(toml: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir, toml);
+        let config = config_at(&dir, toml);
         let store = apollo_storage::store::open(&config.database).await.unwrap();
         let engine = Engine::new(Arc::new(config), Arc::clone(&store), None).unwrap();
         Self { dir, store, engine }
@@ -418,7 +418,7 @@ async fn the_handle_polls_the_lists_from_its_build_on() {
 #[tokio::test]
 async fn a_load_the_database_doesnt_answer_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = config_in(&dir, &pdq_db_config(0));
+    let mut config = config_at(&dir, &pdq_db_config(0));
     config.database.timeout = 1;
     let sqlite = apollo_storage::store::open(&config.database).await.unwrap();
     sqlite.blocklist_create("known").await.unwrap();
@@ -760,7 +760,7 @@ async fn a_run_matches_the_database_list_and_is_not_cached() {
 #[tokio::test]
 async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir, &pdq_db_config(0));
+    let config = config_at(&dir, &pdq_db_config(0));
     let store = apollo_storage::store::open(&config.database).await.unwrap();
     let held = crate::testing::HeldLoad::new("hash");
     let engine = crate::testing::held_load::engine_with_load_hook(
@@ -803,7 +803,7 @@ async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
         "hash_source = \"database\"\nlist = \"known\"",
         &format!("hash_list = \"{}\"", list.display()),
     );
-    let report = engine.reload(config_in(&dir, &file_mode)).await.unwrap();
+    let report = engine.reload(config_at(&dir, &file_mode)).await.unwrap();
     assert_eq!(report.models.reloaded, ["hash"]);
     held.release();
 
@@ -836,7 +836,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
     }
     let dir = tempfile::tempdir().unwrap();
     // Any frame matches any entry.
-    let config = config_in(&dir, &pdq_db_config(256));
+    let config = config_at(&dir, &pdq_db_config(256));
     let sqlite = apollo_storage::store::open(&config.database).await.unwrap();
     let (store, gate) = Stalled::new(Arc::clone(&sqlite));
     let engine = Engine::new(Arc::new(config), Arc::new(store), None).unwrap();

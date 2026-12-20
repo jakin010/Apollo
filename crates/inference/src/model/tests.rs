@@ -234,7 +234,6 @@ fn other_settings_keep_the_fingerprint() {
         "max_concurrent = 7\n",
         "timeout = 5\n",
         "max_pending = 3\n",
-        "priority = 9\n",
         "video_strategy = \"s\"\n",
     ] {
         assert_eq!(
@@ -377,7 +376,6 @@ fn other_settings_keep_the_config_revision() {
         "max_concurrent = 7\n",
         "timeout = 5\n",
         "max_pending = 3\n",
-        "priority = 9\n",
         "video_strategy = \"s\"\n",
     ] {
         assert_eq!(

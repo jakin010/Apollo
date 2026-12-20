@@ -8,13 +8,13 @@ use apollo_config::Config;
 use apollo_inference::testing::{FakeHub, REPO, add_to_cache, tiny_vit_config, tiny_vit_weights};
 
 use super::fixture::Tiny;
-use crate::LoadHook;
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::live::LabelState;
 use crate::testing::HeldLoad;
 use crate::testing::config::CLASSIFY;
 use crate::testing::fixture::Fixture;
 use crate::testing::store::Scratch;
+use crate::workers::LoadHook;
 
 const WAIT: Duration = Duration::from_secs(60);
 

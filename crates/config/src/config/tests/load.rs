@@ -339,6 +339,15 @@ fn a_models_early_exit_is_refused_with_its_new_name() {
 }
 
 #[test]
+fn a_model_that_sets_priority_fails_to_load_naming_the_key() {
+    let err = "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\npriority = 5\n"
+        .parse::<Config>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `priority`"), "{err}");
+}
+
+#[test]
 fn health_and_drain_defaults() {
     let cfg = "".parse::<Config>().unwrap();
     let h = &cfg.health;

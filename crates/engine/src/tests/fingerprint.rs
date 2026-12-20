@@ -123,10 +123,8 @@ async fn a_result_records_the_mr1_it_was_given_under_and_keeps_it_after_a_reload
         assert_eq!(kept["hash"].mr1.as_deref(), Some(first.as_str()));
 
         // A scheduling setting leaves it as it was.
-        let scheduled = closer_toml.replace(
-            "min_quality = 0\n",
-            "min_quality = 0\n    priority = 5\n    timeout = 9\n",
-        );
+        let scheduled =
+            closer_toml.replace("min_quality = 0\n", "min_quality = 0\n    timeout = 9\n");
         engine
             .reload(config(&folders, scratch, &scheduled))
             .await

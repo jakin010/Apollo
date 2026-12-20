@@ -7,6 +7,7 @@ use apollo_domain::value::{TextOutput, Value};
 use apollo_inference::ModelConfigExt;
 
 use crate::error::EngineError;
+use crate::runner::run_services::RunServices;
 use crate::runner::scan::{TextScan, Video};
 use crate::runner::still_image::StillImage;
 use crate::workers::ModelHandle;
@@ -18,6 +19,8 @@ pub(in crate::runner) struct ReadStep<'a> {
     model: &'a ModelConfig,
     handle: &'a ModelHandle,
     cancel: &'a CancelToken,
+    /// Where a video scan is counted; none counts nothing.
+    services: Option<&'a RunServices>,
 }
 
 impl<'a> ReadStep<'a> {
@@ -29,7 +32,14 @@ impl<'a> ReadStep<'a> {
             model,
             handle,
             cancel,
+            services: None,
         }
+    }
+
+    /// The step, counting its video scans in `services`' model counters.
+    pub(in crate::runner) fn with_services(mut self, services: &'a RunServices) -> Self {
+        self.services = Some(services);
+        self
     }
 
     /// The text of a still. The model sizes the image itself, from the full
@@ -55,11 +65,13 @@ impl<'a> ReadStep<'a> {
     pub(in crate::runner) async fn video(
         &self, video: &Video, strategy: &StrategyConfig,
     ) -> Result<Value, EngineError> {
-        let text = TextScan::new(
+        let mut scan = TextScan::new(
             self.label, self.model, strategy, self.handle, video, self.cancel,
-        )
-        .run()
-        .await?;
+        );
+        if let Some(services) = self.services {
+            scan = scan.counting(services.model_metrics(self.label));
+        }
+        let text = scan.run().await?;
         Ok(Value::Text(text))
     }
 }

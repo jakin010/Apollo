@@ -85,16 +85,6 @@ impl ModelLabel {
     }
 }
 
-impl LabelState {
-    /// The labels `ListModels` lists: none while they aren't known.
-    pub(crate) fn listed(self) -> Vec<Label> {
-        match self {
-            Self::Known(labels) => labels,
-            Self::NotKnown { .. } => Vec::new(),
-        }
-    }
-}
-
 impl ModelLabels {
     /// The labels of every model in `config`, from its `files` (read once per
     /// model, shared with the registry) and, for labels from the repo, the

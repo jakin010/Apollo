@@ -9,6 +9,8 @@
 //!   `threshold_version` and its one FINISHED event
 //! - `cache`       — the content cache by `(content_hash, model, sr1)`, and
 //!   the URL fast path
+//! - `retry`       — `Retry`: the tries after a transient failure, up to
+//!   `[app].max_retries`
 //! - `still_image` — a decoded still and its copies at the models' sizes
 //! - `stop_if`     — a fired `stop_if`, which skips the unit's later stages
 //! - `step`        — what a step does: classify or read
@@ -19,6 +21,7 @@ mod cache;
 mod finish;
 mod part_run;
 mod plan_run;
+mod retry;
 mod run_services;
 mod scan;
 mod step;

@@ -1,4 +1,3 @@
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -7,9 +6,7 @@ use super::contact::ContactState;
 use super::load_snapshot::weight;
 use super::sampler::{HYSTERESIS, Overload, clears_below, smooth};
 use super::{Contact, Inputs, LoadSnapshot, Sampler};
-use crate::Lifecycle;
-use crate::admission::Admission;
-use crate::dto::{Database, ModelLoad, Preload};
+use crate::dto::Database;
 
 const SEC: Duration = Duration::from_secs(1);
 
@@ -67,32 +64,22 @@ fn utilization_rises_at_once_and_falls_over_5_s() {
     assert_eq!(smooth(0.3, 1.0, Duration::from_secs(60)), 0.3);
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_sampler_rises_at_once_and_falls_under_paused_time() {
-    let lc = Lifecycle::new();
-    let in_flight = Arc::new(Mutex::new(0usize));
-    let read = {
-        let in_flight = Arc::clone(&in_flight);
-        move || {
-            let n = *in_flight.lock().unwrap();
-            async move { inputs(n, 10) }
-        }
-    };
-    Sampler::default().spawn(lc.clone(), read);
-    tokio::time::sleep(SEC / 2).await;
-    assert_eq!(lc.load().utilization, 0.0);
-
-    *in_flight.lock().unwrap() = 8;
-    tokio::time::sleep(SEC).await;
-    assert_eq!(lc.load().utilization, 0.8, "the next sample has it");
-
-    *in_flight.lock().unwrap() = 0;
-    tokio::time::sleep(5 * SEC).await;
-    let u = lc.load().utilization;
+#[test]
+fn the_sampler_rises_at_once_and_falls_over_its_samples() {
+    let start = Instant::now();
+    let mut sampler = Sampler::default();
+    assert_eq!(sampler.sample(inputs(0, 10), start).utilization, 0.0);
+    assert_eq!(
+        sampler.sample(inputs(8, 10), start + SEC).utilization,
+        0.8,
+        "the next sample has it"
+    );
+    let u = sampler.sample(inputs(0, 10), start + 6 * SEC).utilization;
     assert!((u - 0.8 * (-1.0f64).exp()).abs() < 1e-9, "{u}");
-    tokio::time::sleep(30 * SEC).await;
-    assert!(lc.load().utilization < 0.01);
-    assert_eq!(lc.load().sampled_at, Some(Instant::now() - SEC / 2));
+    let last = start + 36 * SEC;
+    let snapshot = sampler.sample(inputs(0, 10), last);
+    assert!(snapshot.utilization < 0.01);
+    assert_eq!(snapshot.sampled_at, Some(last));
 }
 
 #[test]
@@ -201,53 +188,4 @@ fn the_database_goes_stale_and_is_ok_again_after_a_third_of_a_lease() {
     // In touch all along, but no answer since: not ok yet.
     assert_eq!(state.step(contact(Some(0), 0), at(70)).name(), "stale");
     assert_eq!(state.step(contact(Some(0), 70), at(71)).name(), "ok");
-}
-
-fn model(label: &str, admitted: usize) -> ModelLoad {
-    ModelLoad {
-        label: label.into(),
-        pinned: false,
-        preload: Preload::Lazy,
-        admitted,
-        max_pending: 0,
-    }
-}
-
-#[test]
-fn the_new_path_s_tasks_in_flight_add_to_the_queue_depth_and_each_model_s_count() {
-    let admission = Admission::default();
-    let vit = admission.admit_resumed(&["vit".into()]);
-    let _both = admission.admit_resumed(&["vit".into(), "bert".into()]);
-    // `ocr` was removed by a reload while one of its tasks still runs.
-    let _ocr = admission.admit_resumed(&["ocr".into()]);
-    let legacy = Inputs {
-        models: vec![model("vit", 1), model("bert", 0)],
-        ..inputs(3, 12)
-    };
-
-    let both = legacy.with_admission(&admission);
-    assert_eq!(both.in_flight, 6);
-    assert_eq!(both.raw(), 0.5);
-    let counts: Vec<_> = both
-        .models
-        .iter()
-        .map(|m| (m.label.as_str(), m.admitted))
-        .collect();
-    assert_eq!(counts, [("vit", 3), ("bert", 1)]);
-
-    // What /load, /readyz/strict and the agent read.
-    let snapshot = Sampler::default().sample(both, Instant::now());
-    assert_eq!((snapshot.in_flight, snapshot.free()), (6, Some(6)));
-    assert_eq!(snapshot.utilization, 0.5);
-
-    drop(vit);
-    let after = inputs(3, 12).with_admission(&admission);
-    assert_eq!(after.in_flight, 5);
-    // Nothing admitted on the new path: the legacy figures as they are.
-    assert_eq!(
-        inputs(3, 12)
-            .with_admission(&Admission::default())
-            .in_flight,
-        3
-    );
 }

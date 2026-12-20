@@ -1,9 +1,8 @@
 //! Test helpers, compiled for this crate's tests and with the `test-util`
 //! feature (enabled only by other crates' dev-dependencies).
 //!
-//! - `legacy`      — the helpers of the legacy engine and store, re-exported
-//!   here under their names until Step 7
-//! - `config`      — Plan configs over the tiny models
+//! - `config`      — Plan configs over the tiny models, and `pdq` model
+//!   configs
 //! - `store`       — the new store on a throwaway SQLite file or SurrealDB
 //!   database
 //! - `live`        — a `Live` snapshot with the new workers over the tiny models
@@ -16,15 +15,21 @@
 //! - `offline_engine` — the engine handle with label downloads that never
 //!   leave the machine
 //! - `held_load`   — the engine handle whose workers call a hook before each
-//!   load
+//!   load, and the hook that holds a model's loads
+//! - `input`       — test images
+//! - `hash`        — the PDQ hashes and distances of test images
+//! - `wait`        — waiting for a condition within a limit
 
 #[cfg(test)]
 pub(crate) mod config;
 pub mod fail_finish;
 pub mod fixture;
+#[cfg(test)]
+mod hash;
 pub mod held_create;
 pub mod held_load;
-mod legacy;
+#[cfg(test)]
+mod input;
 #[cfg(test)]
 pub(crate) mod live;
 pub mod offline_engine;
@@ -32,16 +37,22 @@ pub mod recorder;
 pub mod stalled;
 #[cfg(test)]
 pub(crate) mod store;
+#[cfg(test)]
+mod wait;
 
 #[cfg(test)]
 mod tests;
 
-pub use legacy::{
-    FailFinish, HeldCreate, HeldLoad, StallGate, Stalled, engine_with_load_hook, offline_engine,
-    offline_engine_with_lifecycle, wait_terminal,
-};
 #[cfg(test)]
-pub(crate) use legacy::{
-    Fixture, NSFW, REDELIVERY, WAIT, config_in, crashed_claim, pdq_config, pdq_db_config,
-    pdq_distance, pdq_hex, ppm, wait_within,
-};
+pub(crate) use config::{config_at, pdq_config, pdq_db_config};
+pub use fail_finish::FailFinish;
+#[cfg(test)]
+pub(crate) use hash::{pdq_distance, pdq_hex};
+pub use held_create::HeldCreate;
+pub use held_load::{HeldLoad, engine_with_load_hook};
+#[cfg(test)]
+pub(crate) use input::ppm;
+pub use offline_engine::{offline_engine, offline_engine_with_lifecycle};
+pub use stalled::{StallGate, Stalled};
+#[cfg(test)]
+pub(crate) use wait::{WAIT, wait_within};

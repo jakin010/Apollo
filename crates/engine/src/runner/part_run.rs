@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::{Plan, Stage, Step, StepName};
@@ -13,6 +13,7 @@ use apollo_storage::dto::Update;
 use tokio::sync::OnceCell;
 
 use super::plan_run::RunEnd;
+use super::retry::Retry;
 use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
@@ -31,11 +32,12 @@ pub(super) struct PartRun<'a> {
     /// Where the server stages uploads: an upload anywhere else is refused.
     uploads: &'a Path,
     cancel: &'a CancelToken,
-    /// Counts a fetch that failed.
+    /// Counts fetches, and the ones that failed.
     services: &'a RunServices,
     /// Places the `random` frames of every scan of this part.
     seed: u64,
-    fetched: OnceCell<Result<Fetched, TaskError>>,
+    /// The fetch's outcome, and the retries it took.
+    fetched: OnceCell<(Result<Fetched, TaskError>, u32)>,
     slots: BTreeMap<StepName, StepResult>,
 }
 
@@ -183,22 +185,49 @@ impl<'a> PartRun<'a> {
             })
     }
 
-    /// The part's content, fetched on the first call. Every step that reads
-    /// it shares the one fetch, and its failure, counted once unless a
-    /// cancel stopped it.
+    /// The part's content, fetched on the first call. A transient failure
+    /// is fetched again, up to `[app].max_retries` times. Every step that
+    /// reads it shares the one fetch, and its failure. Each failed try is
+    /// counted, unless a cancel stopped it.
     pub(super) async fn fetched(&self) -> Result<&Fetched, TaskError> {
         self.fetched
-            .get_or_init(|| async {
-                self.fetch().await.map_err(|e| {
-                    if !matches!(e, EngineError::Cancelled) {
-                        self.services.fetch_failed(e.is_transient());
-                    }
-                    e.to_fetch_error()
-                })
-            })
+            .get_or_init(|| self.fetch_with_retries())
             .await
+            .0
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The retries the part's fetch took: 0 before it ran.
+    pub(super) fn fetch_retries(&self) -> u32 {
+        self.fetched.get().map_or(0, |(_, retries)| *retries)
+    }
+
+    async fn fetch_with_retries(&self) -> (Result<Fetched, TaskError>, u32) {
+        let mut retry = Retry::new(self.live.config.app.max_retries, self.cancel);
+        loop {
+            let error = match self.fetch().await {
+                Ok(fetched) => return (Ok(fetched), retry.made()),
+                Err(error) => error,
+            };
+            if matches!(error, EngineError::Cancelled) {
+                return (Err(error.to_fetch_error()), retry.made());
+            }
+            self.services.fetch_failed(error.is_transient());
+            if retry.again(error.is_transient()).await {
+                tracing::warn!(
+                    unit = ?self.unit, retry = retry.made(), error = %error,
+                    "fetch failed; trying again"
+                );
+                continue;
+            }
+            let error = if self.cancel.is_cancelled() {
+                EngineError::Cancelled
+            } else {
+                error
+            };
+            return (Err(error.to_fetch_error()), retry.made());
+        }
     }
 
     /// Whether the part's content was fetched from its URL's fallback. False
@@ -206,7 +235,7 @@ impl<'a> PartRun<'a> {
     pub(super) fn used_fallback(&self) -> bool {
         self.fetched
             .get()
-            .is_some_and(|fetched| fetched.as_ref().is_ok_and(Fetched::used_fallback))
+            .is_some_and(|(fetched, _)| fetched.as_ref().is_ok_and(Fetched::used_fallback))
     }
 
     /// Download (with fallback) or read the upload, then decode an image,
@@ -267,9 +296,18 @@ impl<'a> PartRun<'a> {
         Ok(Fetched::Text { text, content_hash })
     }
 
-    /// A URL input, with its fallback. A cancel drops the download, which
-    /// closes its connection and removes what it had stored.
+    /// A URL input, with its fallback, its time and size counted. A cancel
+    /// drops the download, which closes its connection and removes what it
+    /// had stored.
     async fn download(&self, url: &Url) -> Result<LocalMedia, EngineError> {
+        let started = Instant::now();
+        let media = self.download_until_cancelled(url).await?;
+        let bytes = std::fs::metadata(media.path()).map_or(0, |meta| meta.len());
+        self.services.fetched(bytes, started.elapsed());
+        Ok(media)
+    }
+
+    async fn download_until_cancelled(&self, url: &Url) -> Result<LocalMedia, EngineError> {
         let download = LocalMedia::fetch(url, &self.live.fetch_limits);
         tokio::pin!(download);
         let mut poll = tokio::time::interval(CANCEL_POLL);

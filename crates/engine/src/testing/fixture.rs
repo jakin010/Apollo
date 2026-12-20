@@ -26,7 +26,7 @@ use crate::admission::Admission;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::lifecycle::{Engine, Lifecycle};
-use crate::live::{Live, WorkerEnv};
+use crate::live::Live;
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::Metrics;
 use crate::scheduler::Scheduler;
@@ -35,6 +35,7 @@ use crate::tasks::Tasks;
 use crate::uploads::Uploads;
 use crate::watch::progress_watch::{ProgressWatch, WatchBump};
 use crate::webhook::{OutboxDelivery, ProgressPush, WebhookSink};
+use crate::workers::WorkerEnv;
 
 /// The process name the fixture's claims carry.
 const PROCESS: &str = "fixture";
@@ -115,20 +116,17 @@ impl Fixture {
         // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
         apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
         let config = Arc::new(config);
-        let (device, device_kind) = config.app_device()?;
+        config.app_device()?;
         let cache_dir = config.app.cache_dir.clone().map(PathBuf::from);
         let env = WorkerEnv {
-            device,
-            device_kind,
             cache_dir: cache_dir.as_ref(),
             idle_ms: &Arc::new(AtomicU64::new(config.idle_ms())),
             metrics: &Metrics::new(),
             preloaded: &Arc::default(),
             load_hook: None,
         };
-        // The legacy sink `Live` takes stays unset: the new path delivers
-        // through the outbox, to the new sink's target.
-        let (mut live, _) = Live::build(Arc::clone(&config), &env, None, None, 1)?;
+        // FINISHED events go through the outbox, to the sink's target.
+        let (mut live, _) = Live::build(Arc::clone(&config), &env, None, 1)?;
         live.webhook_target = sink.as_ref().map(|sink| sink.target());
         let live = Arc::new(live);
 

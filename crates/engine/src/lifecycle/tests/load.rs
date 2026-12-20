@@ -11,7 +11,7 @@ use crate::dto::{Database, ModelLoad, Preload};
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::load::{LoadSnapshot, Sampler};
 use crate::testing::HeldLoad;
-use crate::testing::config::CLASSIFY;
+use crate::testing::config::{CLASSIFY, ORDERED};
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
@@ -92,6 +92,55 @@ async fn the_handle_samples_its_load_at_once_and_counts_its_tasks_and_a_held_pre
         engine.shutdown().await;
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sampled_load_counts_each_admitted_task_overall_and_for_each_of_its_models() {
+    let tiny = Tiny::new();
+    let scratch = Scratch::sqlite().await;
+    let toml = format!("{CLASSIFY}{ORDERED}");
+    let config = Arc::new(tiny.config(&scratch, &toml));
+    let engine = Engine::new(config, scratch.store(), None).unwrap();
+    let admission = &engine.inner.admission;
+    let vit_only = admission.admit_resumed(&["vit".into()]);
+    let _both = admission.admit_resumed(&["vit".into(), "zeta".into()]);
+    // A model a reload removed while one of its tasks still runs.
+    let _gone = admission.admit_resumed(&["gone".into()]);
+    let started = std::time::Instant::now();
+    let counts = |load: &LoadSnapshot| {
+        let mut counts: Vec<(String, usize)> = load
+            .models
+            .iter()
+            .map(|m| (m.label.clone(), m.admitted))
+            .collect();
+        counts.sort();
+        counts
+    };
+    let mut sampler = Sampler::default();
+
+    let load = sampler.sample(engine.load_inputs(None, started), Instant::now());
+    assert_eq!(load.in_flight, 3);
+    assert_eq!(
+        counts(&load),
+        [
+            ("alpha".to_string(), 0),
+            ("vit".to_string(), 2),
+            ("zeta".to_string(), 1)
+        ]
+    );
+
+    drop(vit_only);
+    let load = sampler.sample(engine.load_inputs(None, started), Instant::now());
+    assert_eq!(load.in_flight, 2);
+    assert_eq!(
+        counts(&load),
+        [
+            ("alpha".to_string(), 0),
+            ("vit".to_string(), 1),
+            ("zeta".to_string(), 1)
+        ]
+    );
+    engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

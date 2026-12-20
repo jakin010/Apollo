@@ -44,7 +44,6 @@ mod blocklists;
 mod list_handle;
 pub mod result_hashes;
 mod run_list;
-mod task_hashes;
 
 #[cfg(test)]
 mod tests;
@@ -52,4 +51,3 @@ mod tests;
 pub(crate) use blocklists::Blocklists;
 pub(crate) use list_handle::ListHandle;
 pub(crate) use run_list::RunList;
-pub use task_hashes::TaskHashes;

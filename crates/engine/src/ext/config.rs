@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use apollo_config::{AuthConfig, Config, ModelConfig};
 use apollo_domain::model::DeviceSpec;
@@ -26,8 +26,9 @@ pub(crate) trait ConfigExt: Sized {
     /// device stays unchecked until a worker opens it.
     fn app_device(&self) -> Result<(DeviceSpec, DeviceKind), EngineError>;
 
-    /// The base folder of the upload dir and the path hash cache, from
-    /// `[app].cache_dir` (see [`cache_base`]).
+    /// The base folder of the engine's local files (the upload dir and the
+    /// path hash cache): `[app].cache_dir` when set, else the per-user cache
+    /// folder, or the temp folder when there is none, joined with `apollo`.
     fn cache_base(&self) -> PathBuf;
 
     /// `self` with every restart-only setting set back to its value in `running`,
@@ -92,7 +93,12 @@ impl ConfigExt for Config {
     }
 
     fn cache_base(&self) -> PathBuf {
-        cache_base(self.app.cache_dir.as_deref().map(Path::new))
+        match &self.app.cache_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("apollo"),
+        }
     }
 
     fn keep_restart_only(mut self, running: &Self) -> (Self, Vec<String>) {
@@ -146,18 +152,6 @@ impl ConfigExt for Config {
     }
 }
 
-/// The base folder of the engine's local files (the upload dir and the path
-/// hash cache): `cache_dir` (`[app].cache_dir`) when set, else the per-user
-/// cache folder, or the temp folder when there is none, joined with `apollo`.
-pub(crate) fn cache_base(cache_dir: Option<&Path>) -> PathBuf {
-    match cache_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("apollo"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,7 +167,6 @@ mod tests {
             .unwrap_or_else(std::env::temp_dir)
             .join("apollo");
         assert_eq!(unset.cache_base(), platform);
-        assert_eq!(cache_base(None), platform);
     }
 
     #[test]

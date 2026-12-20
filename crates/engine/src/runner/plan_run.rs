@@ -15,6 +15,7 @@ use apollo_storage::{Fence, StorageError};
 
 use super::cache::{CacheWrite, ContentCache};
 use super::part_run::{Fetched, PartRun, blake3_hex};
+use super::retry::Retry;
 use super::run_services::RunServices;
 use super::scan::{ScanCheckpoint, SegmentScan};
 use super::step::{ClassifyStep, ReadStep};
@@ -279,37 +280,72 @@ impl<'a> PlanRun<'a> {
     }
 
     /// `step`'s finished result: done with its value, failed with the error,
-    /// or cancelled; and what the content cache keeps of it. An error when
-    /// the store failed under the step: the step isn't finished.
+    /// or cancelled; and what the content cache keeps of it. A transient
+    /// failure of its model is run again, within the `[app].max_retries`
+    /// the part's fetch left; its retries are the fetch's and its own. An
+    /// error when the store failed under the step: the step isn't finished.
     async fn run_step(
         &self, part: &PartRun<'_>, step: &Step, cache: Option<&ContentCache<'_>>,
     ) -> Result<(StepResult, CacheWrite), EngineError> {
         let label = step.model.as_str();
         let mut result = part.queued(step);
         result.mr1 = self.live.workers.mr1(label).as_deref().map(str::to_string);
-        match self.output(part, step, cache).await {
-            Ok(StepOutput {
-                value,
-                content_hash,
-                complete,
-                write,
-            }) => {
-                self.done(&mut result, value, content_hash, complete);
-                return Ok((result, write));
+        let mut retry: Option<Retry<'_>> = None;
+        let error = loop {
+            let error = match self.output(part, step, cache).await {
+                Ok(StepOutput {
+                    value,
+                    content_hash,
+                    complete,
+                    write,
+                }) => {
+                    self.done(&mut result, value, content_hash, complete);
+                    result.retries = self.retries(part, step, retry.as_ref());
+                    return Ok((result, write));
+                }
+                Err(error) => error,
+            };
+            if matches!(&error, StepError::Engine(error) if StepError::is_store_failure(error)) {
+                break error;
             }
-            Err(error) if error.is_cancel() => result.state = StepState::Cancelled,
-            Err(StepError::Engine(error)) if StepError::is_store_failure(&error) => {
+            let retry = retry.get_or_insert_with(|| {
+                Retry::new(self.live.config.app.max_retries, self.cancel)
+                    .after(self.retries(part, step, None))
+            });
+            if error.is_cancel() || !retry.again(error.is_transient()).await {
+                break error;
+            }
+            tracing::warn!(
+                task = %self.task.id, step = %step.name, retry = retry.made(),
+                "step failed; running it again"
+            );
+        };
+        result.retries = self.retries(part, step, retry.as_ref());
+        match error {
+            error if error.is_cancel() => result.state = StepState::Cancelled,
+            StepError::Engine(error) if StepError::is_store_failure(&error) => {
                 return Err(error);
             }
             // A cancel that came before the failure wins: a load that failed
-            // after it still ends the step cancelled.
-            Err(_) if self.cancel.is_cancelled() => result.state = StepState::Cancelled,
-            Err(error) => {
+            // after it, or a wait for the next try that it ended, still ends
+            // the step cancelled.
+            _ if self.cancel.is_cancelled() => result.state = StepState::Cancelled,
+            error => {
                 result.state = StepState::Failed;
                 result.error = Some(error.into_task_error());
             }
         }
         Ok((result, CacheWrite::Nothing))
+    }
+
+    /// The retries `step` took: its own (`retry`), or else those of the
+    /// part's fetch when it reads the part's content.
+    fn retries(&self, part: &PartRun<'_>, step: &Step, retry: Option<&Retry<'_>>) -> u32 {
+        match retry {
+            Some(retry) => retry.made(),
+            None if step.from == ValueRef::Input || part.is_video() => part.fetch_retries(),
+            None => 0,
+        }
     }
 
     /// Sets `result` done with `value`: what fired, the model revision, the
@@ -380,12 +416,14 @@ impl<'a> PlanRun<'a> {
                     Fetched::Video { video, .. } if reads_text => {
                         let strategy = self.strategy(label, model)?;
                         ReadStep::new(label, model, &handle, self.cancel)
+                            .with_services(self.services)
                             .video(video, strategy)
                             .await?
                     }
                     Fetched::Video { video, .. } => {
                         let strategy = self.strategy(label, model)?;
                         let end = ClassifyStep::new(label, model, &handle, shape, self.cancel)
+                            .with_services(self.services)
                             .keeping_every_score(self.task.profile.keeps_every_score())
                             .matching(list.as_ref())
                             .video(
@@ -593,6 +631,16 @@ impl StepError {
                 StorageError::Corrupt(_) | StorageError::NoSuchList(_) | StorageError::Invalid(_)
             )
         )
+    }
+
+    /// Whether running the step again could succeed. A fetch's transient
+    /// failures were fetched again already, and a corrupt record reads the
+    /// same on every try.
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Fetch(_) | Self::Engine(EngineError::Storage(StorageError::Corrupt(_))) => false,
+            Self::Engine(error) => error.is_transient(),
+        }
     }
 
     fn into_task_error(self) -> TaskError {

@@ -29,6 +29,7 @@ mod output;
 mod registry;
 mod resolved_device;
 mod worker;
+mod worker_env;
 mod worker_spec;
 
 #[cfg(test)]
@@ -38,4 +39,5 @@ pub(crate) use input_shape::InputShape;
 pub(crate) use model_handle::ModelHandle;
 pub(crate) use registry::Registry;
 pub(crate) use resolved_device::ResolvedDevice;
+pub(crate) use worker_env::{LoadHook, WorkerEnv};
 pub(crate) use worker_spec::{Loader, WorkerSpec};

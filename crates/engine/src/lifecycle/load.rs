@@ -63,8 +63,7 @@ impl Engine {
     /// path's tasks in flight overall and by model, the pinned models'
     /// first loads, and on a shared database the contact with it, counted
     /// as in touch since `started` until a call to it first answers or
-    /// fails. The new engine has no slots: without a `max_pending`, only
-    /// memory raises utilization.
+    /// fails, and the `[app].max_concurrent` run slots.
     pub(super) fn load_inputs(
         &self, memory_used: Option<u64>, started: std::time::Instant,
     ) -> Inputs {
@@ -111,7 +110,7 @@ impl Engine {
         Inputs {
             in_flight: inner.admission.in_flight(),
             max_pending: live.max_pending,
-            slots: (0, 0, 0),
+            slots: inner.scheduler.run_slots().snapshot(),
             memory,
             degraded_at: live.config.health.degraded_at,
             contact,

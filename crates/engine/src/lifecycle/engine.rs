@@ -7,15 +7,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use apollo_config::Config;
-use apollo_domain::model::DeviceSpec;
-use apollo_inference::DeviceKind;
 use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
 use super::{Lifecycle, Preloads};
-use crate::LoadHook;
 use crate::admission::Admission;
 use crate::blocklist::Blocklists;
 use crate::error::EngineError;
@@ -28,6 +25,7 @@ use crate::tasks::Tasks;
 use crate::uploads::Uploads;
 use crate::watch::progress_watch::WatchBump;
 use crate::webhook::WebhookSink;
+use crate::workers::LoadHook;
 
 /// The new engine: submission, the scheduler that runs this node's tasks,
 /// the requests on stored tasks, webhooks, maintenance, reload and stop,
@@ -47,9 +45,6 @@ pub(super) struct Inner {
     /// instances sharing a database, the same across restarts.
     pub(super) node: String,
     pub(super) lifecycle: Lifecycle,
-    /// `[app].device` resolved at build (restart-only), and its backend.
-    pub(super) device: DeviceSpec,
-    pub(super) device_kind: DeviceKind,
     /// Where model weights are cached (`[app].cache_dir`; restart-only).
     pub(super) cache_dir: Option<PathBuf>,
     /// The idle-unload timeout in milliseconds, which a reload changes for
@@ -57,7 +52,8 @@ pub(super) struct Inner {
     pub(super) idle_ms: Arc<AtomicU64>,
     /// The counters the workers write, and the metrics text.
     pub(super) metrics: EngineMetrics,
-    /// Woken as a legacy worker of the snapshot finishes its first load.
+    /// Woken as a worker finishes a preload it started itself (the
+    /// registry starts none: [`Preloads`] loads the pinned models).
     pub(super) preloaded: Arc<Notify>,
     /// Serializes reloads, and the label downloads' writes with them.
     pub(super) reloading: Arc<tokio::sync::Mutex<()>>,

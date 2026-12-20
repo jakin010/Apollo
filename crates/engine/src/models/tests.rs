@@ -11,11 +11,12 @@ use apollo_inference::testing::{FakeHub, REPO, add_to_cache, tiny_vit_config, ti
 
 use super::LabelFetch;
 use super::label_fetch::FetchTimes;
-use crate::LoadHook;
 use crate::ext::ConfigExt;
-use crate::live::{LabelState, Live, WorkerEnv};
+use crate::live::{LabelState, Live};
 use crate::metrics::Metrics;
-use crate::testing::{WAIT, config_in, wait_within};
+use crate::testing::{WAIT, config_at, wait_within};
+use crate::workers::LoadHook;
+use crate::workers::WorkerEnv;
 
 /// The config.json of [`REPO`], with labels 0 = normal and 1 = nsfw.
 const REPO_CONFIG: &[u8] = br#"{"id2label": {"0": "normal", "1": "nsfw"}, "hidden_size": 8}"#;
@@ -103,7 +104,7 @@ impl Harness {
 
 /// `toml` in `dir`, with `fake`'s cache.
 fn config(dir: &tempfile::TempDir, fake: &FakeHub, toml: &str) -> Config {
-    let mut config = config_in(dir, toml);
+    let mut config = config_at(dir, toml);
     config.app.cache_dir = Some(fake.cache_dir().to_string_lossy().into_owned());
     config
 }
@@ -113,11 +114,8 @@ fn build(
     config: Config, fake: &FakeHub, previous: Option<&Live>, load_hook: Option<&LoadHook>,
 ) -> Live {
     let config = Arc::new(config);
-    let (device, device_kind) = config.app_device().unwrap();
     let cache_dir = fake.cache_dir().to_path_buf();
     let env = WorkerEnv {
-        device,
-        device_kind,
         cache_dir: Some(&cache_dir),
         idle_ms: &Arc::new(AtomicU64::new(config.idle_ms())),
         metrics: &Metrics::new(),
@@ -125,9 +123,7 @@ fn build(
         load_hook,
     };
     let generation = previous.map_or(1, |p| p.generation + 1);
-    Live::build(config, &env, previous, None, generation)
-        .unwrap()
-        .0
+    Live::build(config, &env, previous, generation).unwrap().0
 }
 
 /// A `vit` model on [`REPO`], its labels from the repo.

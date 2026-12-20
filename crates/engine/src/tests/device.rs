@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use apollo_inference::testing::{FakeHub, REPO, tiny_vit_config, tiny_vit_weights};
 
-use crate::LoadHook;
 use crate::error::EngineError;
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::testing::store::Scratch;
+use crate::workers::LoadHook;
 
 /// A pinned tiny vit `a` on [`REPO`], which loads as the engine starts, and
 /// a vit `b` with `b_device` as its own `device` (none when empty).

@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::Label;
@@ -7,13 +8,16 @@ use apollo_domain::cancel::CancelToken;
 use apollo_domain::model::DeviceSpec;
 
 use super::StatusReader;
+use crate::Lifecycle;
 use crate::admission::Admission;
 use crate::blocklist::Blocklists;
+use crate::dto::engine_status::EngineStatus;
 use crate::error::{EngineError, Overload};
 use crate::ext::ConfigExt;
-use crate::metrics::{Metrics, Writer};
+use crate::metrics::{EngineMetrics, Metrics};
 use crate::models::Platform;
 use crate::testing::live::TinyLive;
+use crate::testing::store::Scratch;
 
 /// `vit` and `hash` on the inherited `[app].device = "cpu"` (pdq by the
 /// table), `ocr` on its own `auto`, and `off` disabled; plan `classify`.
@@ -256,16 +260,28 @@ fn status_reports_the_restart_only_keys_a_reload_kept() {
     assert_eq!(status.device, DeviceSpec::Cpu);
 }
 
-#[test]
-fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
+/// The metrics text of `tiny`'s status as the reader reads it.
+async fn metrics_text(tiny: &TinyLive, status: &EngineStatus, blocklists: &Blocklists) -> String {
+    let scratch = Scratch::sqlite().await;
+    EngineMetrics::new(Lifecycle::new())
+        .text_within(
+            &tiny.live,
+            status,
+            &*scratch.store(),
+            blocklists,
+            Duration::from_secs(5),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
     let (blocklists, counters) = (Blocklists::default(), Metrics::new());
     let reader = StatusReader::new(&tiny.live, &admission, &blocklists, &counters);
     let status = reader.read();
-    let mut out = Writer::default();
-    reader.write_metrics(&status, &mut out);
-    let text = out.0;
+    let text = metrics_text(&tiny, &status, &blocklists).await;
 
     assert!(text.contains("# TYPE apollo_model_device gauge"), "{text}");
     assert!(
@@ -288,7 +304,10 @@ fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
         )),
         "{text}"
     );
-    assert!(!text.contains("model=\"off\""), "{text}");
+    assert!(
+        !text.contains("apollo_model_device{model=\"off\""),
+        "{text}"
+    );
     let budget = &status.budgets[0];
     assert!(
         text.contains(&format!(
@@ -307,20 +326,18 @@ fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
     );
 }
 
-#[test]
-fn the_footprint_gauge_help_names_what_each_platform_measures() {
+#[tokio::test]
+async fn the_footprint_gauge_help_names_what_each_platform_measures() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
     let (blocklists, counters) = (Blocklists::default(), Metrics::new());
     let reader = StatusReader::new(&tiny.live, &admission, &blocklists, &counters);
-    let mut out = Writer::default();
-    reader.write_metrics(&reader.read(), &mut out);
-    let help = out
-        .0
+    let text = metrics_text(&tiny, &reader.read(), &blocklists).await;
+    let help = text
         .lines()
         .find(|line| line.starts_with("# HELP apollo_memory_budget_footprint_bytes "))
         .map(str::to_owned)
-        .unwrap_or_else(|| panic!("no footprint help in {}", out.0));
+        .unwrap_or_else(|| panic!("no footprint help in {text}"));
     assert!(help.contains("phys_footprint on macOS"), "{help}");
     assert!(help.contains("cpu on an Intel Mac"), "{help}");
     assert!(help.contains("resident set size on Linux"), "{help}");

@@ -14,8 +14,8 @@ use apollo_inference::testing::{
     tiny_paddleocr_vl_repo, tiny_siglip_repo, tiny_vit_config, tiny_vit_weights,
 };
 use apollo_inference::{
-    DeviceKind, DeviceNumerics, DeviceOrigin, ImageClassifier, ImageToText, InferenceError,
-    LoadedModel, ModelConfigExt, ModelFiles, TextClassifier,
+    DeviceNumerics, DeviceOrigin, ImageClassifier, ImageToText, InferenceError, LoadedModel,
+    ModelConfigExt, ModelFiles, TextClassifier,
 };
 
 use super::job::{Job, Payload};
@@ -23,8 +23,8 @@ use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, ModelHandle, Registry, ResolvedDevice, WorkerSpec};
 use crate::dto::RegistryChanges;
 use crate::error::EngineError;
-use crate::live::WorkerEnv;
-use crate::testing::{config_in, pdq_config};
+use crate::testing::{config_at, pdq_config};
+use crate::workers::WorkerEnv;
 
 /// Classifies every image as label = its width; panics on width 0 and scores
 /// NaN on width 13.
@@ -671,7 +671,7 @@ struct Env {
     metrics: crate::metrics::Metrics,
     preloaded: Arc<tokio::sync::Notify>,
     loads: Arc<AtomicUsize>,
-    hook: crate::LoadHook,
+    hook: crate::workers::LoadHook,
 }
 
 impl Env {
@@ -702,8 +702,6 @@ impl Env {
             .map(|(label, model)| (label.clone(), ModelFiles::read(model)))
             .collect();
         let env = WorkerEnv {
-            device: DeviceSpec::Cpu,
-            device_kind: DeviceKind::Cpu,
             cache_dir: None,
             idle_ms: &self.idle_ms,
             metrics: &self.metrics,
@@ -716,7 +714,7 @@ impl Env {
 
 /// `toml` plus pdq model `hash`, its list in `dir`.
 fn with_pdq(dir: &tempfile::TempDir, toml: &str) -> Config {
-    config_in(dir, &format!("{toml}\n{}", pdq_config(dir.path(), 1)))
+    config_at(dir, &format!("{toml}\n{}", pdq_config(dir.path(), 1)))
 }
 
 fn cpu() -> ResolvedDevice {
@@ -792,7 +790,7 @@ fn the_registry_has_one_worker_per_enabled_model_with_its_device_and_source() {
 fn a_pdq_model_ignores_an_inherited_app_device_and_runs_on_the_cpu() {
     let dir = tempfile::tempdir().unwrap();
     // No classifier inherits it, so only pdq would open it.
-    let config = config_in(
+    let config = config_at(
         &dir,
         &format!(
             "[app]\ndevice = \"metal:99\"\n{}",
@@ -814,7 +812,7 @@ fn a_pdq_model_ignores_an_inherited_app_device_and_runs_on_the_cpu() {
 #[test]
 fn an_inherited_device_that_does_not_open_is_an_error_naming_the_model_device_and_source() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config_in(
+    let config = config_at(
         &dir,
         "[app]\ndevice = \"metal:99\"\n[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n",
     );
@@ -829,7 +827,7 @@ fn an_own_device_that_does_not_open_is_an_error_with_no_fallback() {
     let dir = tempfile::tempdir().unwrap();
     // `[app].device` is the CPU, which always opens: nothing falls back to it.
     for device in ["metal:99", "cuda:99"] {
-        let config = config_in(
+        let config = config_at(
             &dir,
             &format!(
                 "[app]\ndevice = \"cpu\"\n[models.nsfw]\narchitecture = \"vit\"\n\
@@ -884,7 +882,7 @@ fn a_worker_on_metal_takes_sr1_from_the_metal_numerics() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let config = config_in(
+    let config = config_at(
         &dir,
         "[app]\ndevice = \"cpu\"\n[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n\
          device = \"metal\"\n",
@@ -925,10 +923,10 @@ const BEFORE: &str = r#"
 fn a_kept_worker_takes_sr1_from_its_stored_numerics_and_a_new_device_gets_a_new_worker() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env::new();
-    let previous = env.build(&config_in(&dir, BEFORE), None).unwrap();
+    let previous = env.build(&config_at(&dir, BEFORE), None).unwrap();
     // A scan keeps `kept`'s loaded model but moves its sr1; a new device
     // rebuilds `moved`'s worker.
-    let after = config_in(
+    let after = config_at(
         &dir,
         &BEFORE
             .replace(
@@ -966,7 +964,7 @@ fn a_kept_worker_takes_sr1_from_its_stored_numerics_and_a_new_device_gets_a_new_
 async fn a_new_worker_does_not_preload_a_pinned_model() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env::new();
-    let config = config_in(
+    let config = config_at(
         &dir,
         "[app]\ndevice = \"cpu\"\n[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n\
          keep_in_memory = true\n",
@@ -1030,7 +1028,7 @@ fn a_rebuild_reports_the_models_added_and_removed() {
             "    repo = \"test/off\"\n    enabled = false\n",
             "    repo = \"test/off\"\n",
         );
-    let config = config_in(&dir, &swapped);
+    let config = config_at(&dir, &swapped);
     assert!(config.models["off"].enabled && !config.models["inherits"].enabled);
     let (registry, changes) = env.rebuild(&config, Some(&previous)).unwrap();
     assert_eq!(
@@ -1094,7 +1092,7 @@ fn tiny_vit_registry(env: &Env) -> (Registry, tempfile::TempDir) {
     ]);
     let path = folder.path().to_str().unwrap().replace('\\', "/");
     let dir = tempfile::tempdir().unwrap();
-    let config = config_in(
+    let config = config_at(
         &dir,
         &format!(
             "[app]\ndevice = \"cpu\"\n[models.local]\narchitecture = \"vit\"\npath = \"{path}\"\n\

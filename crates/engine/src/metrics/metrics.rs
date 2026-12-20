@@ -2,8 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use apollo_domain::ItemState;
-
 use super::histogram::SECONDS;
 use super::{CounterVec, Histogram, ListMetrics, ModelMetrics};
 use crate::Overload;
@@ -14,8 +12,6 @@ pub(crate) struct Metrics {
     pub(crate) submissions: CounterVec,
     /// Overloaded submissions, by the limit that refused them.
     pub(crate) overloaded: CounterVec,
-    /// By final state.
-    pub(crate) items_finished: CounterVec,
     /// Bytes fetched for remote and local-file inputs (not uploads).
     pub(crate) fetch_bytes: AtomicU64,
     pub(crate) fetch_seconds: Histogram,
@@ -35,7 +31,6 @@ impl Metrics {
         Self {
             submissions: CounterVec::default(),
             overloaded: CounterVec::default(),
-            items_finished: CounterVec::default(),
             fetch_bytes: AtomicU64::new(0),
             fetch_seconds: Histogram::new(SECONDS),
             fetch_failures: CounterVec::default(),
@@ -74,10 +69,6 @@ impl Metrics {
 
     pub(crate) fn overloaded(&self, reason: Overload) {
         self.overloaded.inc(&[reason.as_str()]);
-    }
-
-    pub(crate) fn item_finished(&self, state: ItemState) {
-        self.items_finished.inc(&[state.as_str()]);
     }
 
     pub(crate) fn fetch_failed(&self, transient: bool) {

@@ -16,8 +16,6 @@
 //! APOLLO_TEST_SURREAL_PASS=root APOLLO_TEST_REQUIRE_SURREAL=1 \
 //! cargo test -p apollo-engine multi_instance
 //! ```
-//!
-//! `legacy` holds the same suite on the legacy engine until Step 7.
 
 mod blocklist;
 mod cache;
@@ -30,7 +28,6 @@ mod drain;
 mod fleet;
 mod hold;
 mod instance;
-mod legacy;
 mod log;
 mod origin;
 mod probe;

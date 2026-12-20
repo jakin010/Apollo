@@ -10,7 +10,8 @@ use super::Engine;
 use crate::dto::ReloadReport;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
-use crate::live::{Live, WorkerEnv};
+use crate::live::Live;
+use crate::workers::WorkerEnv;
 
 impl Engine {
     /// Applies `config` to the running engine. The config is validated
@@ -40,8 +41,6 @@ impl Engine {
 
         let idle_ms = config.idle_ms();
         let env = WorkerEnv {
-            device: inner.device,
-            device_kind: inner.device_kind,
             cache_dir: inner.cache_dir.as_ref(),
             idle_ms: &inner.idle_ms,
             metrics: inner.metrics.counters(),
@@ -50,8 +49,7 @@ impl Engine {
         };
         let generation = current.generation + 1;
         let (mut live, models) =
-            Live::build_off_runtime(Arc::new(config), &env, Some(&current), None, generation)
-                .await?;
+            Live::build_off_runtime(Arc::new(config), &env, Some(&current), generation).await?;
         live.webhook_target = current.webhook_target.clone();
         live.restart_required = restart_required.clone();
         let live = Arc::new(live);

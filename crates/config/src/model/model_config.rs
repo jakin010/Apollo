@@ -48,10 +48,6 @@ pub struct ModelConfig {
     /// limit of its own.
     #[serde(default)]
     pub max_pending: u32,
-    /// Scheduling priority: higher is admitted from the queue ahead of
-    /// earlier-submitted lower-priority work. Defaults to 0; may be negative.
-    #[serde(default)]
-    pub priority: i32,
     /// Opts an image-classifier into video input via the named strategy.
     #[serde(default)]
     pub video_strategy: Option<String>,

@@ -41,7 +41,7 @@ pub trait ModelConfigExt {
     /// The output fingerprint of the model with its `files` (as the worker loads
     /// them), its video `strategy`, on `device`: `fp<OUTPUT_VERSION>:<sha-256 hex>`. Built
     /// from the settings that change outputs only (scheduling settings —
-    /// `timeout`, `priority`, ... — file paths and the strategy's name are left
+    /// `timeout`, `max_pending`, ... — file paths and the strategy's name are left
     /// out), and what computes the numbers on `device`. `None` when its results aren't to
     /// be cached: a file it names couldn't be read (the model can't load), or it
     /// is a `pdq` model whose list is in the database (`hash_source =
@@ -271,7 +271,7 @@ impl ScanSettings for ModelConfig {
 /// settings: what both [`ModelConfigExt::output_fingerprint`] and
 /// [`ModelConfigExt::config_revision`] hash (each adds the output versions it
 /// follows).
-/// Scheduling settings (`timeout`, `priority`, ...), file paths and the
+/// Scheduling settings (`timeout`, `max_pending`, ...), file paths and the
 /// strategy's name are left out. `None` when a file it names couldn't be
 /// read, or its labels are not a valid map.
 fn output_settings(
@@ -294,7 +294,6 @@ fn output_settings(
         max_concurrent,
         timeout: _,
         max_pending: _,
-        priority: _,
         video_strategy: _,
         trigger,
         // Hashed by `sr1` and `mr1` only, through `effective_scan`.
@@ -956,7 +955,6 @@ mod tests {
             "keep_in_memory = true\n",
             "timeout = 5\n",
             "max_pending = 3\n",
-            "priority = 9\n",
             "video_strategy = \"s\"\n",
         ] {
             assert_eq!(keys(&classifier("vit", change), None), base, "{change}");

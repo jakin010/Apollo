@@ -2,6 +2,7 @@
 //! that reach the scan threshold.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use apollo_domain::{DecodedImage, Sample};
 use apollo_media::{FrameRef, FrameRequest};
@@ -216,6 +217,10 @@ impl FrameScan<'_> {
             })?
         });
         let results = futures::future::join_all(calls).await;
+        if let Some(metrics) = &self.metrics {
+            let classified = results.iter().filter(|result| result.is_ok()).count() as u64;
+            metrics.scan_frames.fetch_add(classified, Ordering::Relaxed);
+        }
         let mut done = Vec::with_capacity(refs.len());
         let mut failure = None;
         for result in results {

@@ -45,6 +45,7 @@ mod watch;
 #[cfg(test)]
 mod tests;
 
+pub use blocklist::BLOCKLIST_WRITE_MAX;
 pub use engine::Engine;
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle};
 pub use phase::Phase;

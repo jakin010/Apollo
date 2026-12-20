@@ -11,11 +11,12 @@ use apollo_inference::testing::{
 use tempfile::TempDir;
 
 use super::config::config_in;
-use crate::LoadHook;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
-use crate::live::{Live, WorkerEnv};
+use crate::live::Live;
 use crate::metrics::Metrics;
+use crate::workers::LoadHook;
+use crate::workers::WorkerEnv;
 
 /// A [`Live`] built from a Plan config (see [`super::config`]), its new
 /// workers on the tiny models: `vit` (a vit with two outputs), `bert` (a bert
@@ -46,18 +47,16 @@ impl TinyLive {
         write_models(models.path());
         let dir = tempfile::tempdir().unwrap();
         let config = Arc::new(config_in(dir.path(), models.path(), toml));
-        let (device, device_kind) = config.app_device()?;
+        config.app_device()?;
         let cache_dir = PathBuf::from(dir.path());
         let env = WorkerEnv {
-            device,
-            device_kind,
             cache_dir: Some(&cache_dir),
             idle_ms: &Arc::new(AtomicU64::new(config.idle_ms())),
             metrics: &Metrics::new(),
             preloaded: &Arc::default(),
             load_hook,
         };
-        let (live, _) = Live::build(Arc::clone(&config), &env, None, None, 1)?;
+        let (live, _) = Live::build(Arc::clone(&config), &env, None, 1)?;
         Ok(Self {
             live,
             dir,

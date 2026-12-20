@@ -1,7 +1,5 @@
 //! `Scan::assemble` on the T0 video cases, and scan checkpoints.
 
-use std::sync::Arc;
-
 use apollo_domain::MediaKind;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::value::{Classification, Prediction};
@@ -15,8 +13,6 @@ use super::fixture::{
 use crate::runner::RunEnd;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
-use crate::testing::{offline_engine, wait_terminal};
-use crate::{Run, Submission};
 
 /// The `w`×`h` RGB pixels `(i * 37 + seed * 101) as u8`.
 fn pattern(w: u32, h: u32, seed: u32) -> Vec<u8> {
@@ -49,7 +45,7 @@ fn scene_video(w: u32, h: u32, scenes: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_t0_video_cases_assemble_on_the_runner_as_on_the_legacy_item_path() {
+async fn the_t0_video_cases_flag_by_their_segments_not_their_aggregate() {
     if !apollo_media::testing::have_ffmpeg() {
         eprintln!("skipping: ffmpeg not installed");
         return;
@@ -110,21 +106,6 @@ async fn the_t0_video_cases_assemble_on_the_runner_as_on_the_legacy_item_path() 
 
     for (case, toml, label, video) in cases {
         let tiny = TinyLive::new(&toml);
-        let config = Arc::clone(&tiny.live.config);
-        let legacy_store = apollo_storage::open(&config.database).await.unwrap();
-        let engine = offline_engine(Arc::clone(&config), legacy_store.clone(), None).unwrap();
-        let submission = Submission {
-            input: upload(&tiny, "legacy.nut", &video, MediaKind::Video),
-            run: Run::Models(vec![label.into()]),
-            metadata: Default::default(),
-            request_id: None,
-            content_hash: None,
-        };
-        let id = engine.submit(submission, None).await.unwrap().id;
-        let legacy = wait_terminal(&legacy_store, &id).await;
-        let old = &legacy.items[0].results[label];
-        assert!(old.output.is_some(), "{case}: legacy: {old:?}");
-
         let scratch = Scratch::sqlite().await;
         let store = scratch.store();
         let input = upload(&tiny, "runner.nut", &video, MediaKind::Video);
@@ -132,8 +113,6 @@ async fn the_t0_video_cases_assemble_on_the_runner_as_on_the_legacy_item_path() 
         let end = run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN)).await;
         assert_eq!(end.unwrap(), RunEnd::Done { stopped_by: None }, "{case}");
         let new = &stored(store.as_ref(), "t-t0").await[label];
-        assert_eq!(new.value, old.output, "{case}");
-        assert_eq!(new.triggered, old.triggered_labels, "{case}");
         assert_eq!(scan(new).samples.len(), 4, "{case}");
         match case {
             // One frame flags a segment though the mean is below the trigger.

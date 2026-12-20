@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use apollo_config::ModelConfig;
 
 use crate::blocklist::{Blocklists, RunList};
 use crate::error::EngineError;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, ModelMetrics};
 use crate::models::LabelFetch;
 use crate::workers::ModelHandle;
 
@@ -50,6 +51,20 @@ impl RunServices {
     /// (`apollo_cache_hits_total`).
     pub(super) fn cache_hits(&self, hits: u64) {
         self.metrics.cache_hits.fetch_add(hits, Ordering::Relaxed);
+    }
+
+    /// The counters of model `label`, which its scans count in
+    /// (`apollo_scans_total`, `apollo_scan_frames_total`,
+    /// `apollo_scan_early_exits_total`).
+    pub(super) fn model_metrics(&self, label: &str) -> Arc<ModelMetrics> {
+        self.metrics.model(label)
+    }
+
+    /// Counts a download of `bytes` that took `took`
+    /// (`apollo_fetch_bytes_total`, `apollo_fetch_seconds`).
+    pub(super) fn fetched(&self, bytes: u64, took: Duration) {
+        self.metrics.fetch_seconds.observe_duration(took);
+        self.metrics.fetch_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Counts a part whose content couldn't be fetched

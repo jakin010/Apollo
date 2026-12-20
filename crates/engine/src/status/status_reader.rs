@@ -10,34 +10,8 @@ use crate::dto::model_status::ModelStatus;
 use crate::ext::ConfigExt;
 use crate::limits::memory;
 use crate::live::Live;
-use crate::metrics::{Metrics, Writer};
+use crate::metrics::Metrics;
 use crate::models::MemoryBudget;
-
-/// A memory budget gauge: its name, its help and the figure it shows.
-type BudgetGauge = (&'static str, &'static str, fn(&BudgetStatus) -> Option<u64>);
-
-const BUDGET_GAUGES: [BudgetGauge; 4] = [
-    (
-        "apollo_memory_budget_limit_bytes",
-        "The memory budget's limit: max_memory capped by the RAM (unified), max_memory or the RAM (cpu), or the device's total memory (cuda).",
-        |b| b.limit_bytes,
-    ),
-    (
-        "apollo_memory_budget_footprint_bytes",
-        "What the memory budget holds now: the process's phys_footprint on macOS (unified, and cpu on an Intel Mac) or its resident set size on Linux (cpu), or total minus free memory (cuda).",
-        |b| b.footprint_bytes,
-    ),
-    (
-        "apollo_memory_budget_metal_bytes",
-        "The unified budget's Metal part: what the Metal device has allocated.",
-        |b| b.metal_bytes,
-    ),
-    (
-        "apollo_memory_budget_metal_limit_bytes",
-        "The Metal device's recommendedMaxWorkingSetSize, which the Metal part is held to.",
-        |b| b.metal_limit_bytes,
-    ),
-];
 
 /// Reads the new path's [`EngineStatus`] from one snapshot, the places its
 /// tasks hold, and the blocklists' copies and counters, with the lists'
@@ -159,28 +133,5 @@ impl<'a> StatusReader<'a> {
             }
         }
         MemoryBudget::read(self.live.max_memory_bytes, &devices).statuses(&models)
-    }
-
-    /// The new path's model and budget metrics: each model's device, and
-    /// each budget's limit and footprint, from `status` read before.
-    pub(crate) fn write_metrics(&self, status: &EngineStatus, out: &mut Writer) {
-        out.family(
-            "apollo_model_device",
-            "gauge",
-            "1 for the device the model's worker has open (auto resolved).",
-        );
-        for label in self.live.config.models.keys() {
-            if let Some(handle) = self.live.workers.get(label) {
-                handle.device().write_sample(out, label);
-            }
-        }
-        for (name, help, value) in BUDGET_GAUGES {
-            out.family(name, "gauge", help);
-            for budget in &status.budgets {
-                if let Some(bytes) = value(budget) {
-                    out.sample(name, &[("budget", &budget.name)], bytes as f64);
-                }
-            }
-        }
     }
 }

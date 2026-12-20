@@ -75,10 +75,9 @@ fn matched<'a>(classifications: impl IntoIterator<Item = &'a Classification>) ->
 
 #[cfg(test)]
 mod tests {
-    use apollo_domain::{ModelResult, Prediction, Sample, Scan, Segment, TextOutput};
+    use apollo_domain::{Prediction, Sample, Scan, Segment, TextOutput};
 
     use super::*;
-    use crate::ext::ModelResultExt as _;
 
     fn model(toml: &str) -> ModelConfig {
         format!("[models.m]\n{toml}")
@@ -200,13 +199,5 @@ mod tests {
         let out = ModelOutput::Text(TextOutput::still("anything"));
         let ocr = model("architecture = \"paddleocr_vl\"\nrepo = \"a/b\"\n");
         assert_eq!(ocr.report(&out), (vec![], false));
-        let r = ModelResult::done_by(Some(&ocr), out);
-        assert!(!r.triggered() && !r.low_quality);
-        // A model no longer configured reports nothing.
-        let r = ModelResult::done_by(
-            None,
-            ModelOutput::Classification(classification(&[(1, 1.0)])),
-        );
-        assert!(r.triggered_labels.is_empty());
     }
 }

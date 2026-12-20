@@ -26,8 +26,8 @@ pub(crate) struct WorkerSpec {
     pub(crate) batch: usize,
     /// Pin the weights: never idle-unload.
     pub(crate) keep_in_memory: bool,
-    /// Load a pinned model as the worker starts. Off until the new engine
-    /// replaces the legacy one, so a pinned model isn't loaded twice.
+    /// Load a pinned model as the worker starts. The registry leaves it off:
+    /// the engine handle's `Preloads` loads the pinned models.
     pub(crate) preload: bool,
     /// Unload after this many milliseconds without work (unless pinned).
     /// Shared by every worker, so a config reload changes it for all of them.

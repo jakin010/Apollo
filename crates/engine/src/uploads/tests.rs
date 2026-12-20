@@ -136,7 +136,7 @@ fn only_a_file_directly_in_the_folder_is_staged() {
 }
 
 #[test]
-fn the_folder_is_uploads_in_the_cache_base_the_legacy_engine_uses() {
+fn the_folder_is_uploads_in_the_cache_base() {
     let config: apollo_config::Config = "[app]\ncache_dir = \"/srv/cache\"\n".parse().unwrap();
     assert_eq!(
         Uploads::from_config(&config).dir(),
