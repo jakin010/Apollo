@@ -1,6 +1,39 @@
-# Operations — metrics, health checks, live reload, calibration
+# Operations — exit codes, devices, metrics, health checks, live reload, calibration
 
-This page covers running Apollo day to day: scraping its metrics, health checks for load balancers, how a stop drains and how to take an instance out of rotation, changing its config without a restart, choosing thresholds from labelled examples, and the memory allocator Linux builds use. For the server's live state at a glance, see `apollo status` in [configuration.md → CLI reference](./configuration.md#cli-reference).
+This page covers running Apollo day to day: what its exit codes mean, where its models run and the memory each device holds, scraping its metrics, health checks for load balancers, how a stop drains and how to take an instance out of rotation, changing its config without a restart, choosing thresholds from labelled examples, and the memory allocator its builds use. For the server's live state at a glance, see `apollo status` in [configuration.md → CLI reference](./configuration.md#cli-reference).
+
+---
+
+## Exit codes
+
+| Status | When |
+|--------|------|
+| `0` | A clean stop, or a command that succeeded. |
+| `78` (`EX_CONFIG`) | The config can't be used: it doesn't load or validate, a plan doesn't compile, a `path` folder can't be read, or a model's device can't be opened. `apollo start` checks all of this before any model loads, and before it binds the gRPC port. Other commands that read the config (`calibrate`, `config`, …) exit 78 for a bad config too. |
+| `1` | Any other fatal error: a database that can't be opened, a port already in use, a config without models, … |
+| `3` | `apollo status` only: no server is running. |
+| `75` | Reserved for a later startup check; nothing exits with it yet. |
+
+The message on stderr names what is wrong, e.g. ``model `ocr`: device `cuda:1` from `[models.ocr].device` does not exist: this machine has 1 CUDA device; use …``. A process manager should not restart a server that exited 78 in a loop: the next start fails the same way until the config is fixed. On systemd, `RestartPreventExitStatus=78` does that.
+
+---
+
+## Devices and memory budgets
+
+Each model runs on its own device: its `[models.<label>].device`, else `[app].device` (see [configuration.md → Devices](./configuration.md#devices)). Nothing falls back: a device that doesn't open is a config error (exit 78 at startup; a refused reload). `apollo status` shows the default device and each model's device with `auto` resolved, as do the `Catalog` reply and `apollo_model_device`.
+
+**Memory budgets.** The memory the models use comes from one or more budgets, which `apollo status` (`memory.budgets` in `--json`) and the `apollo_memory_budget_*` metrics show, each with its limit, its footprint and the models whose memory comes from it:
+
+| Host | Budget | Limit | Footprint |
+|------|--------|-------|-----------|
+| Apple silicon | `unified`: every model, on the CPU or Metal | `min([app].max_memory, RAM)`; the RAM with `max_memory = 0` | the process's `phys_footprint` (what Activity Monitor shows), Metal buffers included |
+| | its Metal part, while a model has Metal open | the GPU's `recommendedMaxWorkingSetSize` | what the Metal device has allocated |
+| Linux, Intel Mac | `cpu`: the models on the CPU | `[app].max_memory`; the RAM with `max_memory = 0` | the resident set size on Linux, `phys_footprint` on an Intel Mac |
+| | `cuda:N`: the models on that GPU, one budget per GPU in use | the GPU's total memory, whatever `max_memory` says | total minus free memory, which counts other processes on the GPU too |
+
+Models on Metal on an Intel Mac have no budget. A figure that can't be read shows as `unknown` in `apollo status` and is left out of the metrics.
+
+The budgets are shown only. No load or task is refused on them: `[app].max_memory` is what refuses new work, measured as the process's whole footprint (see [configuration.md → `[app]`](./configuration.md#app--applicationwide-settings)). On a GPU, watch the `cuda:N` footprint against its limit and lower the models' batch sizes (`max_concurrent`) or move a model to another device when it nears it.
 
 ---
 
@@ -42,21 +75,23 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_submissions_total` | counter | `outcome` | Submissions: `accepted`, `existing` (a repeated `request_id`), `invalid` (with it, a repeat whose task was deleted while the request came in; one whose task was deleted before is refused earlier, and isn't counted), `overloaded` (backpressure), `error`. |
 | `apollo_submissions_overloaded_total` | counter | `reason` | Overloaded submissions by the limit that refused them: `queue` (`[app].max_pending`), `memory` (`[app].max_memory`), `model` (a model's `max_pending`). |
 | `apollo_metrics_database_ok` | gauge | | 1 when the database answered this scrape's counts in time; 0 when `apollo_tasks` and `apollo_webhooks_pending` are left out. |
-| `apollo_tasks` | gauge | `state` | Tasks in the database by state: `queued`, `processing`, `completed`, `failed`, `cancelled`, `deleted` (the tombstones `DeleteTask` leaves), until [retention](./database.md#retention) purges them. Left out when the database doesn't answer in time. |
-| `apollo_items_in_flight` | gauge | | Inputs accepted and not finished. |
+| `apollo_tasks` | gauge | `state` | Tasks in the database by state: `queued`, `processing`, `completed`, `failed`, `cancelled`, `deleted` (the tombstones `Tasks.Delete` leaves), until [retention](./database.md#retention) purges them. Left out when the database doesn't answer in time. |
+| `apollo_items_in_flight` | gauge | | Tasks accepted and not finished. |
 | `apollo_max_pending` | gauge | | `[app].max_pending` (0 = no limit). |
-| `apollo_slots` / `apollo_slots_busy` / `apollo_slots_waiting` | gauge | | `[app].max_concurrent`, the tasks running, and those waiting for a slot. |
 | `apollo_memory_bytes` / `apollo_memory_limit_bytes` | gauge | | Memory in use (as for `max_memory`) and the cap, when known / set. |
+| `apollo_memory_budget_limit_bytes` / `apollo_memory_budget_footprint_bytes` | gauge | `budget` | Each [memory budget](#devices-and-memory-budgets)'s limit and what it holds now: `unified`, `cpu` or `cuda:N`. A figure that can't be read is left out. |
+| `apollo_memory_budget_metal_bytes` / `apollo_memory_budget_metal_limit_bytes` | gauge | `budget` | The `unified` budget's Metal part: what the Metal device has allocated, and its `recommendedMaxWorkingSetSize`. Only while a model has Metal open. |
 | `apollo_fetch_bytes_total` | counter | | Bytes fetched for URL and local-file inputs (uploads are not fetches). |
 | `apollo_fetch_seconds` | histogram | | Time to fetch an input. |
 | `apollo_fetch_failures_total` | counter | `kind` | Failed fetches: `transient` (retried) or `permanent`. |
 | `apollo_cache_hits_total` | counter | | Model results served from the result cache. |
-| `apollo_webhooks_pending` | gauge | | Finished inputs whose webhook event is not delivered yet (with a webhook configured). Left out when the database doesn't answer in time. |
+| `apollo_webhooks_pending` | gauge | | Finished tasks whose webhook event is not delivered yet (with a webhook configured). Left out when the database doesn't answer in time. |
 | `apollo_webhook_deliveries_total` | counter | `event`, `result` | Delivery attempts: `progress` / `finished`, `ok` / `error`. |
 | `apollo_listener_refused_total` | counter | `listener` | Peers a listener's `allow` list refused, at connect or with a 403: `metrics`, `health` or `agent`. Each has a series from the start, at 0. |
+| `apollo_model_device` | gauge | `model`, `device` | 1 for the device the model's worker has open, with `auto` resolved (`cpu`, `metal`, `cuda:1`, …). |
 | `apollo_model_loaded` | gauge | `model` | 1 while the model's weights are in memory. |
 | `apollo_model_queued_jobs` | gauge | `model` | Requests waiting for the model's worker. |
-| `apollo_model_items_admitted` | gauge | `model` | Inputs accepted and not finished that run the model (what its `max_pending` is checked against). |
+| `apollo_model_items_admitted` | gauge | `model` | Tasks accepted and not finished that run the model (what its `max_pending` is checked against). |
 | `apollo_model_utilization` | gauge | `model` | `apollo_model_items_admitted` over the model's `max_pending`, for models with one. |
 | `apollo_model_inferences_total` | counter | `model` | Images (and video frames) classified. |
 | `apollo_model_failures_total` | counter | `model` | Images whose forward pass failed. |
@@ -118,7 +153,7 @@ A ready server that is [degraded](#degraded) answers `200 ok degraded: load,data
 - There is no authentication and no TLS. To limit who may connect, see [Who may connect](#who-may-connect).
 - Each connection carries one request: the connection closes after the answer (an HTTP/1.1 answer says `connection: close`), so a checker that keeps its connections open holds none between checks. A client that shuts down its side after sending the request still gets the answer. At most 256 connections are open at once; more wait until one closes. A connection that sends no complete request head within 10 s is closed.
 
-gRPC health on the gRPC port follows the same states: the names `""`, `apollo.v1.Inference` and `readiness` answer like `/readyz`, `readiness-strict` like `/readyz/strict`, and `liveness` like `/livez`, until the stop removes them all. gRPC health has no degraded state: a degraded server is `SERVING` (see [grpc-api.md → Health checking](./grpc-api.md#health-checking)). Prefer the health port: it speaks HTTP/1.1, needs no client certificate under mutual TLS, and answers before tasks are recovered.
+gRPC health on the gRPC port follows the same states: the names `""`, `apollo.v1.Tasks` and `readiness` answer like `/readyz`, `readiness-strict` like `/readyz/strict`, and `liveness` like `/livez`, until the stop removes them all. gRPC health has no degraded state: a degraded server is `SERVING` (see [grpc-api.md → Health checking](./grpc-api.md#health-checking)). Prefer the health port: it speaks HTTP/1.1, needs no client certificate under mutual TLS, and answers before tasks are recovered.
 
 **The rules:**
 
@@ -142,7 +177,7 @@ gRPC health on the gRPC port follows the same states: the names `""`, `apollo.v1
 | Reloading the config | 200 | 200, with no dip | 200, with no dip | unchanged | serves |
 | Drained with [`apollo drain`](#taking-an-instance-out-of-rotation) | 200 | 503 drained | 503 drained | 0 | serves as usual; takes no tasks over from other instances |
 | Draining (`drain_delay_secs`) | 200 | 503 draining | 503 draining | 0 | serves as usual; takes no tasks over from other instances |
-| Stopping (up to `drain_timeout_secs`) | 200 | 503 stopping | 503 stopping | 0 | closed: open calls finish, `WatchTask` ends with `UNAVAILABLE`, waits return |
+| Stopping (up to `drain_timeout_secs`) | 200 | 503 stopping | 503 stopping | 0 | closed: open calls finish, `Watch` ends with `UNAVAILABLE`, waits return |
 | Handing tasks back (up to 5 s) | 200 | 503 stopping | 503 stopping | 0 | closed |
 | The process is stuck | no answer | no answer | no answer | no answer | no answer |
 
@@ -174,7 +209,7 @@ A degraded server stays in rotation. `/readyz` and `/readyz/strict` (when it pas
 - `utilization`: how close the server is to refusing work, from 0 to 1. It is the larger of `in_flight / [app].max_pending` and the memory in use over `[app].max_memory`; with no `max_pending`, the tasks running or waiting for a slot over `[app].max_concurrent` stand in for the queue. A server at its limit (tasks resumed after a restart can take it past) counts as 1. It rises at once and falls over about 5 s (an exponential decay, τ = 5 s), so a burst that just ended still counts for a moment.
 - `weight`: `5 × round(20 × (1 − utilization))`, from 100 when idle down to 1 in steps of 5; 1 while the database contact is stale, and 0 when not ready. For a balancer that takes weights.
 - `ready`, `ready_strict`: what `/readyz` and `/readyz/strict` answer. `drained`: taken out of rotation with [`apollo drain`](#taking-an-instance-out-of-rotation). `degraded`: the [reasons](#degraded), `[]` when none.
-- `items`: inputs accepted and not finished, `[app].max_pending` (0 = no limit), and the room left (`null` with no limit). `slots`: `[app].max_concurrent`, the tasks running, and those waiting for a slot.
+- `items`: tasks accepted and not finished, `[app].max_pending` (0 = no limit), and the room left (`null` with no limit). `slots`: `[app].max_concurrent`, the tasks running, and those waiting for a slot.
 - `memory.utilization`: memory in use over `[app].max_memory`; `null` with no cap, or when memory use can't be read.
 - `database`: `ok` or `stale` for a shared database, `n/a` for SQLite (or before the database opens).
 - `sampled_ms_ago`: the age of the sample, taken every second; `null` before the first one.
@@ -231,7 +266,7 @@ backend apollo
 ```
 
 - `step` is `null` outside `starting`, and `since_secs` is how long the phase (or the step) has run. `reasons` says why the server isn't ready, and why `/readyz/strict` fails when it does.
-- For each model: whether it has `keep_in_memory` (`pinned`), its first load (`lazy` without `keep_in_memory`, else `loading`, `loaded` or `failed`), the inputs admitted that run it, and its `max_pending` (`null` without one).
+- For each model: whether it has `keep_in_memory` (`pinned`), its first load (`lazy` without `keep_in_memory`, else `loading`, `loaded` or `failed`), the tasks admitted that run it, and its `max_pending` (`null` without one).
 - `load` is the `/load` body. `config_generation` counts configs applied since start (as `apollo_config_generation`), and `restart_required` lists the settings the last reload left at their running values until a restart (such as `app.port`).
 
 Only local tools get them. `?verbose` is honoured when the peer is exactly `127.0.0.1` or `::1` (an IPv4-mapped `::ffff:127.0.0.1` counts as `127.0.0.1`), the request has none of the headers `Forwarded`, `X-Forwarded-For`, `X-Real-IP` and `Via`, and `[health].allow`, when set, admits the peer. Anyone else gets the plain answer, as if the query weren't there. A proxy on the same host connects from loopback too, so make it add one of those headers.
@@ -241,7 +276,7 @@ Only local tools get them. `?verbose` is honoured when the peer is exactly `127.
 The first `SIGTERM` or Ctrl-C (`apollo stop` sends `SIGTERM`) starts the stop:
 
 1. **Draining**, for `[app].drain_delay_secs`: `/readyz` answers 503 and gRPC readiness `NOT_SERVING`, so load balancers stop sending work here. Every call is still served, new ones included. The server takes no tasks or webhook deliveries over from other instances.
-2. **Stopping**, for at most `[app].drain_timeout_secs`: the gRPC port closes, so new connections are refused at once, and open connections are told to finish. An open `WatchTask` ends with `UNAVAILABLE`, and a `Classify` waiting in `wait_seconds` returns the task as it is. The stop waits for the calls still running (an upload, say) and the tasks running on this instance, and when the timeout passes cuts the calls and hands the tasks still running back (step 3); `0` waits as long as they take, a long video's task included, until a second signal.
+2. **Stopping**, for at most `[app].drain_timeout_secs`: the gRPC port closes, so new connections are refused at once, and open connections are told to finish. An open `Watch` ends with `UNAVAILABLE`, and a `Classify` waiting in `wait_seconds` returns the task as it is. The stop waits for the calls still running (an upload, say) and the tasks running on this instance, and when the timeout passes cuts the calls and hands the tasks still running back (step 3); `0` waits as long as they take, a long video's task included, until a second signal.
 3. **Handing back**, for at most 5 s: unfinished tasks are handed back, so another instance (or the next start) takes them at once, with no resume attempt counted. If the database doesn't answer in time, Apollo logs a warning and exits. Those claims then lapse after `[database].lease_secs`, and each counts a resume attempt.
 
 A second signal stops at once: it skips the rest of the drain delay and cuts the open calls, then hands the tasks back (up to 5 s). A signal before the gRPC port serves (while the database opens, auth is set up or tasks are recovered) ends the start instead: that step is dropped (recovery stops at its next step, once a claim already sent is answered), the tasks recovery took are handed back (up to 5 s), and the process exits with status 0. A second one then exits without handing them back. The health port answers all along, until the process exits.
@@ -301,7 +336,7 @@ apollo drain --undo   # back in
 
 While drained:
 
-- `/readyz`, `/` and `/readyz/strict` answer `503 not ready: drained`, and the gRPC readiness names (`""`, `apollo.v1.Inference`, `readiness`, `readiness-strict`) `NOT_SERVING`. The weight is 0, and the [HAProxy agent](#the-haproxy-agent) sends `drain`. `/livez` and gRPC `liveness` still pass.
+- `/readyz`, `/` and `/readyz/strict` answer `503 not ready: drained`, and the gRPC readiness names (`""`, `apollo.v1.Tasks`, `readiness`, `readiness-strict`) `NOT_SERVING`. The weight is 0, and the [HAProxy agent](#the-haproxy-agent) sends `drain`. `/livez` and gRPC `liveness` still pass.
 - Every call is still served, new ones included, as while a stop drains. Balancers stop sending work here at their next check; a client that connects directly can still send it.
 - The server takes no tasks over from other instances, and the redelivery of failed webhooks waits: the background one (`[webhook].redelivery_secs`) and, on a shared database, the one after a start for the webhooks a crash left. Tasks it runs go on, and their webhooks are sent. On a shared database it still takes back its own uploads and local-file tasks when they are handed back (after a database hiccup, say), since no other instance can run them.
 - `apollo status` shows `drained` next to the phase, `/load` has `"drained": true`, and `apollo_drained` is 1.
@@ -395,19 +430,19 @@ With Apollo on several servers, a busy instance refuses work it can't start soon
 
 **What "busy" means.** A refusal is `RESOURCE_EXHAUSTED` with metadata `apollo-overloaded`, whose value says which limit was reached:
 
-- `queue`: `[app].max_pending` inputs are in flight;
+- `queue`: `[app].max_pending` tasks are in flight;
 - `memory`: the process is over `[app].max_memory`;
 - `model`: a model's own `[models.<label>].max_pending` is reached.
 
 Nothing is kept when a request is refused as overloaded, so the same request can be sent again elsewhere. It's usually refused before any content arrives (at a `ClassifyStream` init frame, or before inline content is written to disk). But if the instance fills up while an upload is arriving, the refusal comes after it, and the received bytes are discarded. Size limits are different: every instance would refuse them, so they carry `grpc-retry-pushback-ms: -1` and no tag.
 
-Free slots alone don't show how busy a server is. Each model works through its inputs one batch at a time, and OCR reads one image at a time. So set `max_pending` on heavy models: for OCR on a CPU, `max_pending = 2` refuses a third OCR input while two are unfinished (one being read, one waiting), even if the server has free slots for other models. An input counts toward its models from when it's accepted until it finishes; a pipeline input counts toward every model in the pipeline, including later steps and ones a `stop_if` may skip. A cancelled input stops counting at once. Keep `[app].max_pending` at about 3–4× `[app].max_concurrent`, so a full server refuses early rather than queueing minutes of work. `apollo_model_items_admitted` and `apollo_model_queued_jobs` show which model is the bottleneck.
+Free slots alone don't show how busy a server is. Each model works through its inputs one batch at a time, and OCR reads one image at a time. So set `max_pending` on heavy models: for OCR on a CPU, `max_pending = 2` refuses a third OCR task while two are unfinished (one being read, one waiting), even if the server has free slots for other models. A task counts toward each model of its plan from when it's accepted until it finishes, including the steps a `stop_if` may skip. A cancelled task stops counting at once. Keep `[app].max_pending` at about 3–4× `[app].max_concurrent`, so a full server refuses early rather than queueing minutes of work. `apollo_model_items_admitted` and `apollo_model_queued_jobs` show which model is the bottleneck.
 
 **A proxy.** Balance every request separately with an HTTP/2-aware proxy. With an L4 or DNS balancer, one client's connection stays on one server. Classify returns at once, so open-request counts say little about load; retrying refusals is what moves the work. An Envoy route might look like this (a sketch: the `apollo` cluster needs HTTP/2, and TLS when the servers are on other hosts):
 
 ```yaml
 routes:
-  - match: { prefix: "/apollo.v1.Inference/Classify" }   # Classify and ClassifyStream
+  - match: { prefix: "/apollo.v1.Tasks/Classify" }   # Classify and ClassifyStream
     request_body_buffer_limit: 5242880 # so a refused inline Classify can be resent
     route:
       cluster: apollo
@@ -425,7 +460,7 @@ routes:
               "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
         host_selection_retry_max_attempts: 3
   - match: { prefix: "/" }
-    route: { cluster: apollo, timeout: 0s, idle_timeout: 0s }   # WatchTask streams can be quiet
+    route: { cluster: apollo, timeout: 0s, idle_timeout: 0s }   # Watch streams can be quiet
 ```
 
 Give the `apollo` cluster health checks on the health port, so a stopping instance leaves before its port closes, and outlier detection for one that fails calls:
@@ -456,15 +491,15 @@ clusters:
 
 With those numbers Envoy sees a draining instance unready within about 6 s (two checks, each up to 3 s apart), so `drain_delay_secs = 7` covers it.
 
-Envoy resends only a request that still fits its buffer: `request_body_buffer_limit` above covers inline content up to gRPC's 4 MiB message limit. On an Envoy without that field, raise the listener's `per_connection_buffer_limit_bytes` (1 MiB by default) together with the route's `per_request_buffer_limit_bytes`. Resend large `ClassifyStream` uploads from the client. Also raise the cluster's `circuit_breakers` `max_retries` above its default of 3, or bursts aren't retried.
+Envoy resends only a request that still fits its buffer: `request_body_buffer_limit` above covers inline content up to `[limits].max_request_bytes` (4 MiB by default); raise it with that setting. On an Envoy without that field, raise the listener's `per_connection_buffer_limit_bytes` (1 MiB by default) together with the route's `per_request_buffer_limit_bytes`. Resend large `ClassifyStream` uploads from the client. Also raise the cluster's `circuit_breakers` `max_retries` above its default of 3, or bursts aren't retried.
 
-**An L4 or DNS balancer** (an AWS NLB, a Kubernetes Service without a mesh, DNS round robin) picks an instance for each connection, and a gRPC client keeps its connection as long as it can, so an instance that starts later gets no share of the work. Set `[app].max_connection_age_secs` (a few minutes, such as 300): a connection that old, give or take 10% so they don't all go at once, is told to finish (`GOAWAY`), and the client opens a new one, which the balancer may send elsewhere. The calls still running on it go on for up to `[app].max_connection_age_grace_secs` (300 s by default, the longest `wait_seconds`) and are then cut; a `WatchTask` cut that way should watch again. Both settings need a restart.
+**An L4 or DNS balancer** (an AWS NLB, a Kubernetes Service without a mesh, DNS round robin) picks an instance for each connection, and a gRPC client keeps its connection as long as it can, so an instance that starts later gets no share of the work. Set `[app].max_connection_age_secs` (a few minutes, such as 300): a connection that old, give or take 10% so they don't all go at once, is told to finish (`GOAWAY`), and the client opens a new one, which the balancer may send elsewhere. The calls still running on it go on for up to `[app].max_connection_age_grace_secs` (300 s by default, the longest `wait_seconds`) and are then cut; a `Watch` cut that way should watch again. Both settings need a restart.
 
 **In the client.** Keep a connection to each instance. When a `Classify` or `ClassifyStream` is refused with `apollo-overloaded`, or the connection fails, send it to the next instance. Don't resend after an ambiguous error (a reset or a deadline): the first instance may have taken it.
 
-**A shared database.** Instances sharing one SurrealDB database share its tasks: each task is claimed by the instance running it, under a lease it renews (`[database].lease_secs`, 30 s by default; keep it the same everywhere). When an instance stops, another takes its tasks over: at once after a graceful stop, which hands them back, or once their leases lapse after a crash. A database outage of more than a third of `lease_secs` can stop running tasks everywhere (depending on when it starts; one longer than 5/6 always does); they resume within about two thirds of the lease once it is back, without using up their resume attempts. A longer lease rides out longer outages (to ride out D seconds, use `lease_secs` ≥ 3·D), a shorter one takes over a crashed instance's tasks sooner. It takes over only tasks whose models it has, up to its own free room, and an upload or local-file input stays with the node that accepted it (`[app].node_id`; give each instance its own), which takes it back after a restart; other instances fail it once its lease has lapsed for ten leases. A task no instance has held for ten leases and the one looking can't run (its model is gone everywhere) is failed, saying why. A cancel or a delete through any instance reaches the runner at its next renewal (the instance holding a deleted task's upload removes it then, or within about two hours if the task wasn't running); a `request_id` deduplicates across all of them; `WatchTask` and `wait_seconds` see changes another instance makes (within about 2 seconds); and a finished task or item keeps its state, whoever writes later. Run the same version everywhere: older instances don't take part in leases. Give every instance the same `[webhook]` `url` and `secret`: each sends only the pending events for its own receiver, so after a fleet-wide `url` change, events that had already failed against the old one stay pending (see `apollo_webhooks_pending`). Cached results are shared only between instances whose model output settings match (each logs its models' `result cache key` at startup). They verify tokens with one public key, stored in the database: the first instance to start publishes its own, and one configured with a different `[auth].public_key` refuses to start. Upgrading a fleet whose instances each made their own keypair: the first to start publishes its key, and tokens minted on the others stop working there once each restarts (it logs a warning), so pick the host to mint on and start it first, or publish its key with `apollo publish-key` before the restarts. Revocations go to the database too (`apollo revoke`), and `apollo publish-key --replace` plus a restart of each instance rotates the key. Not covered yet: an instance with `[auth] enabled = false`, or with other `admin_subjects`, shows tasks the others keep apart, so give every instance the same `[auth]`. To keep instances apart instead, give each its own database (`[database.surrealdb].database`). Each instance then knows only its own tasks:
+**A shared database.** Instances sharing one SurrealDB database share its tasks: each task is claimed by the instance running it, under a lease it renews (`[database].lease_secs`, 30 s by default; keep it the same everywhere). When an instance stops, another takes its tasks over: at once after a graceful stop, which hands them back, or once their leases lapse after a crash. A database outage of more than a third of `lease_secs` can stop running tasks everywhere (depending on when it starts; one longer than 5/6 always does); they resume within about two thirds of the lease once it is back, without using up their resume attempts. A longer lease rides out longer outages (to ride out D seconds, use `lease_secs` ≥ 3·D), a shorter one takes over a crashed instance's tasks sooner. It takes over only tasks whose models it has, up to its own free room, and an upload or local-file input stays with the node that accepted it (`[app].node_id`; give each instance its own), which takes it back after a restart; other instances fail it once its lease has lapsed for ten leases. A task no instance has held for ten leases and the one looking can't run (its model is gone everywhere) is failed, saying why. A cancel or a delete through any instance reaches the runner at its next renewal (the instance holding a deleted task's upload removes it then, or within about two hours if the task wasn't running); a `request_id` deduplicates across all of them; `Watch` and `wait_seconds` see changes another instance makes (within about 2 seconds); and a finished task or step keeps its state, whoever writes later. Run the same version everywhere: older instances don't take part in leases. Give every instance the same `[webhook]` `url` and `secret`: each sends only the pending events for its own receiver, so after a fleet-wide `url` change, events that had already failed against the old one stay pending (see `apollo_webhooks_pending`). Cached results are shared only between instances whose models have the same cache key (`sr1`): the same output settings and files, on devices that compute alike (see [configuration.md → `[cache]`](./configuration.md#cache--result-cache)). They verify tokens with one public key, stored in the database: the first instance to start publishes its own, and one configured with a different `[auth].public_key` refuses to start. Upgrading a fleet whose instances each made their own keypair: the first to start publishes its key, and tokens minted on the others stop working there once each restarts (it logs a warning), so pick the host to mint on and start it first, or publish its key with `apollo publish-key` before the restarts. Revocations go to the database too (`apollo revoke`), and `apollo publish-key --replace` plus a restart of each instance rotates the key. Not covered yet: an instance with `[auth] enabled = false`, or with other `[auth.scopes]`, shows tasks the others keep apart, so give every instance the same `[auth]`. To keep instances apart instead, give each its own database (`[database.surrealdb].database`). Each instance then knows only its own tasks:
 
-- `GetTask`, `WatchTask`, `CancelTask`, `DeleteTask` and `ListTasks` must reach the instance that accepted the task. A proxy that balances every request sends them anywhere, so behind one, get results with `wait_seconds` or a webhook, or make those calls from a client that keeps one connection per instance.
+- `Tasks.Get`, `Watch`, `Cancel`, `Delete` and `List` must reach the instance that accepted the task. A proxy that balances every request sends them anywhere, so behind one, get results with `wait_seconds` or a webhook, or make those calls from a client that keeps one connection per instance.
 - On one host, give each its own `app.cache_dir`: uploads are staged there (without it, in a directory all servers of one user share), and a server that starts removes uploads over an hour old that no unfinished task in its own database reads.
 - A `request_id` only deduplicates within one instance. Don't resend through the proxy after an ambiguous error: another instance would run the request again.
 
@@ -490,19 +525,19 @@ config reloaded (generation 3)
 
 The new config is read the way `start` read it, with the same file and the same `--endpoint` / `--port` / `--webhook-url` / `--health-port` / `--metrics-port` overrides. It is validated first; an invalid config (or one without models) is rejected with its errors, and **the running config stays**. `apollo status` shows the generation and when the running config was applied.
 
-**What applies at once:** thresholds and `trigger` (for results from then on: a result keeps what it fired on when it ran), strategies, pipelines, model `timeout`, `[limits]`, `[cache]`, `[webhook]` (URL, secret, redelivery interval), `max_retries`, `max_pending`, `max_memory`, `idle_timeout`, `drain_delay_secs`, `drain_timeout_secs`, `database.retention`, `database.timeout` (for calls from then on), `metrics.allow`, `health.degraded_at`, and `log_level` (unless `RUST_LOG` is set, which keeps winning). A `metrics.allow` that can't match the running listener's address rejects the reload.
+**What applies at once:** thresholds and `trigger` (for results from then on: a result keeps what it fired on when it ran), `scan`, strategies, plans, model `timeout` and `max_pending`, each model's `device`, `[auth.scopes]`, `[limits]` except `max_request_bytes`, `[cache]`, `max_retries`, `max_pending`, `max_memory`, `idle_timeout`, `drain_delay_secs`, `drain_timeout_secs`, `database.retention`, `database.timeout` (for calls from then on), `metrics.allow`, `health.degraded_at`, and `log_level` (unless `RUST_LOG` is set, which keeps winning). A `metrics.allow` that can't match the running listener's address rejects the reload, and so does a plan that doesn't compile, a device that can't open, or a `path` folder that can't be read.
 
-**Models:** each model's worker is kept, loaded weights included, unless something its weights depend on changed: `architecture`, `repo`, `revision`, `labels`, `prompt_template`, `score_threshold`, `max_results`, `taxonomy_file` (or the taxonomy file's contents), `keep_in_memory` or `max_concurrent`. A model with such a change gets a new worker, which loads on first use (or at once with `keep_in_memory`). Added or newly enabled models get a worker. Removed or disabled models are rejected for new requests at once; their workers finish the work they have, then unload. A change to any setting that changes outputs (including `trigger`, the video strategy and a list's contents) starts new result-cache entries, even when the worker is kept.
+**Models:** each model's worker is kept, loaded weights and device included, while nothing but its `timeout`, `max_pending`, `video_strategy` and `trigger` changed, and the files it loads from are the same (a taxonomy's or hash list's contents, a `path` folder's files). Any other change, its `device` included, gives it a new worker, which opens its device, and loads on first use (or at once with `keep_in_memory`); the other models' workers are kept. Added or newly enabled models get a worker. Removed or disabled models are rejected for new requests at once; their workers finish the work they have, then unload. A change to any setting that changes outputs (including the video strategy, `scan` and a list's contents) starts new result-cache entries, even when the worker is kept.
 
-**Config revisions:** the same changes give the model a new [config revision](./grpc-api.md#config-revisions), which the results given from then on record (`ModelResult.config_revision`) and `ListModels` reports (`ModelInfo.config_revision`): `architecture`, `repo`, `revision` (as written), `labels`, `prompt_template`, `score_threshold`, `max_results`, `max_tokens`, `multi_label`, `max_pixels`, `min_confidence`, a `pdq` model's `categories`, `max_distance`, `min_quality`, `match_rotations` and `emit_hashes`, `trigger`, the contents of its video strategy (and `max_concurrent` with a strategy whose `confirm` is set), the contents of its taxonomy or hash list, and a database list's name (`list`). Scheduling settings (`enabled`, `keep_in_memory`, `timeout`, `max_pending`, `max_concurrent` otherwise), renaming a strategy or moving a file without changing its contents, changes to a database list's entries (results say which `list_versions` they saw), and the instance's device keep it. A pipeline's steps, their order, `input` and `stop_if` make its `PipelineInfo.revision`, which a task records when its run starts (`Task.pipeline_revision`). Results already given keep the revisions they were given under, so comparing them with `ListModels` finds the ones to check again.
+**Model revisions:** the settings that change a model's output give it a new model revision (`mr1`), which the results given from then on record (`StepResult.mr1`): `architecture`, the source (`repo` and `revision` as written, or a `path` folder's files by content), labels (`labels`, `id2label`, `labels_file` or the folder's `config.json`), `prompt_template`, `score_threshold`, `max_results`, `max_tokens`, `multi_label`, `max_pixels`, `min_confidence`, a `pdq` model's `categories`, `max_distance`, `min_quality`, `match_rotations` and `emit_hashes`, the contents of its video strategy, with a strategy its `scan` (by default the trigger's labels and threshold), and `max_concurrent` with a strategy whose `confirm` is set, the contents of its taxonomy or hash list, and a database list's name (`list`). The `trigger` (except where it stands in for a missing `scan`), scheduling settings (`enabled`, `keep_in_memory`, `timeout`, `max_pending`, `max_concurrent` otherwise), the `device`, renaming a strategy or moving a file without changing its contents, and changes to a database list's entries (results say which `list_versions` they saw) keep it. A plan's stages, steps, `from` and `stop_if` make its revision, which a task records when it is submitted (`Task.revision`). Results already given keep the revisions they were given under.
 
-**Files a model reads** — a SigLIP taxonomy, a PDQ hash list — are read when the config is applied, at startup or on a reload; the model loads from that copy (also after an idle unload), so editing a file takes effect on the next reload, and a broken file is rejected with the config.
+**Files a model reads** — a SigLIP taxonomy, a PDQ hash list, a `labels_file`, the files of a `path` folder — are read (or hashed) when the config is applied, at startup or on a reload. A model loads from that copy (also after an idle unload), so editing a file takes effect on the next reload, and a broken file is rejected with the config. A `path` model whose files changed since then fails its next load until a reload hashes them again (see [configuration.md → Local models](./configuration.md#local-models-path)).
 
 **Lists in the database** (`hash_source = "database"`) don't need a reload: instances follow their changes every `[blocklist].poll_secs`, and `[blocklist]` itself applies on reload. A model added by a reload, or pointed at another `list`, gets its list at the next poll; until then its inputs fail as unavailable (and are retried, with `max_retries`).
 
-**Tasks already running** finish on the config they started with, so a scan is not switched to a different strategy halfway, and a pipeline keeps its steps. New submissions use the new config.
+**Tasks already running** finish on the config they started with, so a scan is not switched to a different strategy halfway, and a task runs the plan revision it was submitted with. New submissions use the new config.
 
-**Restart-only:** `app.endpoint`, `app.port`, `app.device`, `app.cache_dir`, `app.max_concurrent`, `app.node_id`, `app.max_connection_age_secs`, `app.max_connection_age_grace_secs`, `[tls]`, `[auth]`, `[database]` except `retention` and `timeout` (`backend`, `lease_secs` and the backend's own section), `metrics.enabled`, `metrics.endpoint`, `metrics.port`, and `[health]` except `degraded_at` (`enabled`, `endpoint`, `port`, `allow`, `agent_port`). A reload reports these and keeps their running values until the next restart. Uploads are read only from the current `app.cache_dir`, so uploaded inputs still waiting when it changes fail: let them finish first.
+**Restart-only:** `app.endpoint`, `app.port`, `app.device`, `app.cache_dir`, `app.max_concurrent`, `app.node_id`, `app.max_connection_age_secs`, `app.max_connection_age_grace_secs`, `inference.cpu_threads`, `limits.max_request_bytes`, `[webhook]`, `[tls]`, `[auth]` except `[auth.scopes]` (reported as `auth`), `[database]` except `retention` and `timeout` (`backend`, `lease_secs` and the backend's own section), `metrics.enabled`, `metrics.endpoint`, `metrics.port`, and `[health]` except `degraded_at` (`enabled`, `endpoint`, `port`, `allow`, `agent_port`). A reload reports these and keeps their running values until the next restart; `/readyz?verbose` lists them too. Uploads are read only from the current `app.cache_dir`, so uploaded inputs still waiting when it changes fail: let them finish first.
 
 The request goes over the same owner-only local socket as `apollo status`, so only the OS user running the server can reload it.
 
@@ -534,9 +569,9 @@ Images (`jpg`, `png`, `webp`, `gif`, `bmp`, `tiff`), videos (`mp4`, `m4v`, `mov`
 
 By default every label that appears in the data is reported, or the model's `trigger` labels if the data has only negatives. `--label` (repeatable) picks labels instead. An example counts as positive for a label when it is listed under it; every other example is a negative for it.
 
-**How it runs.** Calibration starts an engine in the same process, with a throwaway database, the model from your config and nothing else. Each example is classified exactly as the server would classify it: a video through the model's strategy, its score being the scan's aggregated result. A few settings change for the run, so that every score is seen:
+**How it runs.** Calibration starts an engine in the same process, with a throwaway database, the model from your config and nothing else, the webhook and metrics off. Each example is a Classify with the **calibration run profile**, classified as the server would classify it: a video through the model's strategy, its score being the scan's aggregated result. The profile changes a few settings, so that every score is seen, and reads and writes no cached result. A client can run the same profile against a running server, as a subject in the `calibrator` scope of [`[auth.scopes]`](./configuration.md#authscopes--what-a-subject-may-do-besides-its-own-tasks):
 
-- **Video scans run to the end:** the strategy's `early_exit` is turned off, since a scan stopping at the current threshold would hide higher scores. `confirm` and `refine` still use the current threshold.
+- **Video scans run to the end:** the strategy's `early_exit` is turned off, since a scan stopping at the current threshold would hide higher scores. `confirm` and `refine` still use the model's current scan threshold.
 - **Every SigLIP label is kept:** `score_threshold` is 0 and `max_results` is off, and a taxonomy's per-category thresholds are left out.
 - **Labels the model doesn't return count as 0:** a ViT model returns its top five labels plus any above 0.90, so another label it scored lower counts as 0. This only matters when you calibrate a label outside a model's usual top five.
 
@@ -549,10 +584,10 @@ Failed examples (unreadable, too large, …) are listed and left out of the coun
 
 Run `apollo reload` (or restart) to apply them. Results given before keep what they fired on.
 
-Calibration loads the model on the machine you run it on, with the config's `device` and `cache_dir`, so run it where the weights are already cached to avoid a download.
+Calibration loads the model on the machine you run it on, on the model's device (its own `device`, else `[app].device`) and with the config's `cache_dir`, so run it where the weights are already cached to avoid a download.
 
 ---
 
 ## Memory allocator
 
-Linux builds use [mimalloc](https://github.com/microsoft/mimalloc) as the allocator. glibc's malloc hands candle's large, short-lived tensor buffers back to the kernel, and every forward pass then faults them in again: 1.9 million page faults in one 18 s video scan on a test server. mimalloc keeps the memory, which made CPU video scans 1.2–1.3× faster there, with unchanged scores. The cost is about 120 MB more resident memory. macOS builds stay on the system allocator, since only Linux was measured.
+Linux and macOS builds use [mimalloc](https://github.com/microsoft/mimalloc) as the allocator. glibc's malloc, and macOS's, hand candle's large, short-lived tensor buffers back to the kernel, and every forward pass then faults them in again: 1.9 million page faults in one 18 s video scan on a Linux test server. mimalloc keeps the memory, which made CPU video scans 1.2–1.3× faster there, with unchanged scores. The cost is about 120 MB more resident memory.

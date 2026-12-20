@@ -159,7 +159,7 @@ impl ThreadFinding {
 
 #[cfg(test)]
 mod tests {
-    use apollo_domain::{Classification, ModelOutput, Prediction};
+    use apollo_domain::{Classification, Prediction, Value};
 
     use super::*;
     use crate::fixture_file::{CaseResult, ModelScores};
@@ -173,7 +173,7 @@ mod tests {
     }
 
     fn keyed(key: &Numerics, score: f32) -> FixtureFile {
-        let output = ModelOutput::Classification(Classification {
+        let output = Value::Classification(Classification {
             predictions: vec![Prediction::new(1, "nsfw", score)],
             ..Classification::default()
         });

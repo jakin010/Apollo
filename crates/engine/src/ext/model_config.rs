@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use apollo_config::{HashSource, ModelConfig, TriggerConfig};
-use apollo_domain::{Architecture, Classification, ModelOutput};
+use apollo_domain::{Architecture, Classification, Value};
 
 pub(crate) trait ModelConfigExt {
     /// The database list the model matches against, if it has one.
@@ -26,7 +26,7 @@ pub(crate) trait ModelConfigExt {
     /// results are cached under `sr1`, which leaves the trigger out, so a cached
     /// output may come from a run with another trigger. Kept out of the output
     /// itself, so the outputs already cached stay valid.
-    fn report(&self, output: &ModelOutput) -> (Vec<u32>, bool);
+    fn report(&self, output: &Value) -> (Vec<u32>, bool);
 }
 
 impl ModelConfigExt for ModelConfig {
@@ -36,11 +36,11 @@ impl ModelConfigExt for ModelConfig {
             .flatten()
     }
 
-    fn report(&self, output: &ModelOutput) -> (Vec<u32>, bool) {
+    fn report(&self, output: &Value) -> (Vec<u32>, bool) {
         if self.architecture == Architecture::Pdq {
             return match output {
-                ModelOutput::Classification(c) => (matched([c]), c.low_quality),
-                ModelOutput::Scan(scan) => {
+                Value::Classification(c) => (matched([c]), c.low_quality),
+                Value::Scan(scan) => {
                     let frames = scan.samples.iter().map(|s| &s.classification);
                     // Frames sampled, none with a usable hash: not one of them
                     // was checked. (A scan without samples says nothing of the
@@ -49,14 +49,14 @@ impl ModelConfigExt for ModelConfig {
                         !scan.samples.is_empty() && frames.clone().all(|c| c.low_quality);
                     (matched(frames), low_quality)
                 }
-                ModelOutput::Text(_) => (Vec::new(), false),
+                Value::Text(_) => (Vec::new(), false),
             };
         }
         let labels = match (output, &self.trigger) {
-            (ModelOutput::Classification(c), Some(TriggerConfig { labels, threshold })) => {
+            (Value::Classification(c), Some(TriggerConfig { labels, threshold })) => {
                 c.triggered_labels(labels, *threshold)
             }
-            (ModelOutput::Scan(scan), Some(_)) => scan.segments.iter().map(|s| s.label).collect(),
+            (Value::Scan(scan), Some(_)) => scan.segments.iter().map(|s| s.label).collect(),
             _ => BTreeSet::new(),
         };
         (labels.into_iter().collect(), false)
@@ -120,7 +120,7 @@ mod tests {
         let m = model(&format!(
             "{VIT}trigger = {{ labels = [1, 3, 4], threshold = 0.7 }}\n"
         ));
-        let out = ModelOutput::Classification(classification(&[
+        let out = Value::Classification(classification(&[
             (4, 0.95),
             (2, 0.9), // not a trigger label
             (1, 0.7), // at the threshold
@@ -141,9 +141,9 @@ mod tests {
             segments: vec![segment(2), segment(1), segment(2)],
             samples: Vec::new(),
         };
-        let out = ModelOutput::Scan(scan.clone());
+        let out = Value::Scan(scan.clone());
         assert_eq!(m.report(&out), (vec![1, 2], false));
-        let quiet = ModelOutput::Scan(Scan {
+        let quiet = Value::Scan(Scan {
             segments: Vec::new(),
             ..scan
         });
@@ -159,11 +159,11 @@ mod tests {
                 "{PDQ}trigger = {{ labels = [2], threshold = 0.99 }}\n"
             )),
         ] {
-            let hit = ModelOutput::Classification(classification(&[(1, 0.9)]));
+            let hit = Value::Classification(classification(&[(1, 0.9)]));
             assert_eq!(m.report(&hit), (vec![1], false));
-            let clean = ModelOutput::Classification(Classification::default());
+            let clean = Value::Classification(Classification::default());
             assert_eq!(m.report(&clean), (vec![], false));
-            let low = ModelOutput::Classification(Classification {
+            let low = Value::Classification(Classification {
                 low_quality: true,
                 ..Classification::default()
             });
@@ -174,7 +174,7 @@ mod tests {
                 low_quality: true,
                 ..Classification::default()
             };
-            let video = ModelOutput::Scan(Scan {
+            let video = Value::Scan(Scan {
                 aggregated: Classification::default(),
                 segments: Vec::new(),
                 samples: vec![
@@ -184,19 +184,19 @@ mod tests {
                 ],
             });
             assert_eq!(m.report(&video), (vec![1, 2], false));
-            let unreadable = ModelOutput::Scan(Scan {
+            let unreadable = Value::Scan(Scan {
                 samples: vec![frame(0, low_frame()), frame(1, low_frame())],
                 ..Scan::default()
             });
             assert_eq!(m.report(&unreadable), (vec![], true));
-            let unsampled = ModelOutput::Scan(Scan::default());
+            let unsampled = Value::Scan(Scan::default());
             assert_eq!(m.report(&unsampled), (vec![], false));
         }
     }
 
     #[test]
     fn text_never_fires() {
-        let out = ModelOutput::Text(TextOutput::still("anything"));
+        let out = Value::Text(TextOutput::still("anything"));
         let ocr = model("architecture = \"paddleocr_vl\"\nrepo = \"a/b\"\n");
         assert_eq!(ocr.report(&out), (vec![], false));
     }

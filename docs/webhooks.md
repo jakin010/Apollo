@@ -1,8 +1,8 @@
 # Webhooks — the `Webhook` service
 
-Apollo can push task updates to a receiver instead of (or in addition to) clients polling `GetTask`. The direction is inverted from the main API: here **Apollo is the gRPC client** and **you implement the server**.
+Apollo can push task events to a receiver instead of (or in addition to) clients polling `Tasks.Get` or following `Tasks.Watch`. The direction is inverted from the main API: here **Apollo is the gRPC client** and **you implement the server**.
 
-The contract is `apollo.v1.Webhook`, defined in `proto/webhook.proto` (sharing message types with `common.proto`). Enable it by configuring `[webhook].url`; omit the section, or set `enabled = false`, to disable delivery and rely on polling or `WatchTask`.
+The contract is `apollo.v1.Webhook`, defined in `proto/webhook.proto` (sharing the `Task` and its messages with `common.proto`). Enable it by configuring `[webhook].url`; omit the section, or set `enabled = false`, to disable delivery and rely on polling or `Watch`.
 
 ---
 
@@ -15,39 +15,43 @@ service Webhook {
 
 message TaskEvent {
   TaskEventType type = 1;                   // PROGRESS or FINISHED
-  Task task = 2;                            // the task as it is now (summary view)
+  Task task = 2;                            // the task as it is now (DEFAULT view), metadata included
   uint32 attempt = 3;                       // delivery attempt, from 1
   google.protobuf.Timestamp sent_at = 4;
 }
 
 enum TaskEventType {
   TASK_EVENT_TYPE_UNSPECIFIED = 0;
-  TASK_EVENT_TYPE_PROGRESS    = 1;          // moved on but not finished (processing, retrying)
+  TASK_EVENT_TYPE_PROGRESS    = 1;          // moved on but not finished
   TASK_EVENT_TYPE_FINISHED    = 2;          // COMPLETED, FAILED or CANCELLED
 }
 
 message Ack {}   // empty acknowledgement
 ```
 
-`Notify` takes a `TaskEvent` and returns an empty `Ack`. Return a successful gRPC response (an `Ack`) to acknowledge; return an error status to signal a delivery failure (Apollo will retry; see below).
+`Notify` takes a `TaskEvent` and returns an empty `Ack`. Return a successful gRPC response (an `Ack`) to acknowledge; return an error status to signal a delivery failure (Apollo will retry a FINISHED event; see below).
 
 | Event | Sent when |
 |-------|-----------|
-| `PROGRESS` | The task starts processing, or a retry begins after a transient failure. Best‑effort: not retried. |
-| `FINISHED` | The task is `COMPLETED`, `FAILED` or `CANCELLED`. Retried until delivered. |
+| `PROGRESS` | The task moves on without finishing: it starts processing, a stage starts, a step finishes. Best‑effort: not stored, not retried. |
+| `FINISHED` | The task is `COMPLETED`, `FAILED` or `CANCELLED`. Stored in the outbox and retried until delivered. |
 
-`task` is the same `Task` message `GetTask` returns, in its summary view (scans without per‑sample results): its `state`, per‑model `results` (each completed one with whether the model fired and on which labels, [`triggered` and `triggered_labels`](grpc-api.md#triggers), and a `pdq` model's `low_quality`; each completed result, and each failed one whose model ran, with the model's [`config_revision`](grpc-api.md#config-revisions); with a `pdq` model's `hashes` when [`emit_hashes`](configuration.md#returning-hashes) is on, the `list_versions` it was matched against when its [list is in the database](configuration.md#lists-in-the-database), and the list entries it matched, `matches`), `error`, the model whose pipeline gate fired (`stopped_by`) and the pipeline revision its run followed (`pipeline_revision`), and the client's `metadata` and `request_id` from the request, so you can match it to your own records without a lookup.
+`task` is the same `Task` message `Tasks.Get` returns in its `DEFAULT` view, read from the database when the event is sent (scans without per‑sample results; see [grpc-api.md → Results](./grpc-api.md#results)): its `state`, its plan `revision`, its step `results` (each `DONE` one with its `value`, the label ids it fired on in [`triggered`](grpc-api.md#triggers), its scan's `segments`, its model revision [`mr1`](grpc-api.md#revisions), a `pdq` model's `low_quality`, `hashes` when [`emit_hashes`](configuration.md#returning-hashes) is on, the `list_versions` it was matched against when its [list is in the database](configuration.md#lists-in-the-database), and the list entries it matched, `matches`), `error`, the step whose gate fired (`stopped_by`), `threshold_version`, and the client's `request_id` from the request.
+
+### The `metadata` echo
+
+`task.metadata` is the `metadata` map of the `Classify` or `ClassifyStream` request, unchanged (at most 16 entries; keys up to 64 bytes, values up to 512). Put your own record id, batch name or callback context there, and every event of the task carries it back, so you can match an event to your own records without a lookup. `Tasks.Get`, `Watch` and `List` return it too. A deleted task has none: `Delete` clears it with the rest of the task's data.
 
 ---
 
 ## Delivery semantics
 
-- **One `FINISHED` event per task**, plus progress events on the way. Every `Classify` submits a single input, so a task finishes once.
-- **Nothing for a deleted task.** [`DeleteTask`](./grpc-api.md#deletetaskdeletetaskrequest--task) drops the task's pending deliveries, and no event is sent once it is deleted, not even for the stop of a running task. An event already being sent at that moment may still arrive.
-- **At‑least‑once.** Apollo persists a "delivered" flag and only sets it after a successful call, but a crash between finishing and the flag being set causes a redelivery. **Receivers must dedupe on `task.id`** (with `task.created_at` if clients reuse a `request_id` for longer than `[database].retention`: a key reused once its task is purged makes a new task with the same id). A `FINISHED` event always carries a finished task: if writing the task's final state failed (e.g. the database dropped the connection just then), the delivery writes it first, and the event waits for redelivery until it can.
-- **Retries on failure.** A failed `FINISHED` delivery is retried right away (three attempts in a few seconds), then by a background loop every `[webhook].redelivery_secs` seconds (default 60; `0` disables periodic retry), and on server **restart**, recovered from the persisted flag. `attempt` counts the attempts of the current round, so it starts again at 1 for each redelivery pass.
-- **Several instances on one database.** The instance that finishes an item sends its `FINISHED` event, under a delivery claim on the database's clock that lasts `[database].lease_secs` and is renewed while it delivers, so no other instance sends it meanwhile. A delivery that fails all three attempts hands the claim back, to the next redelivery round of any instance with the same webhook `url`. After a crash, another instance sends it once the claim has lapsed: at its next redelivery round, or one lease after it starts when `redelivery_secs = 0`. An instance with a different `url` sends only the events of items it finished itself; one with webhooks off sends nothing and keeps nothing to send. Duplicates are still possible (a delivery that outlives its claim, say during a database outage), so keep deduping on `task.id`.
-- **Progress events are best‑effort** and may arrive after the task has finished; a progress event is dropped when the task has already finished by the time it is sent. Go by `task.state` (or `type`), not by arrival order.
+- **One `FINISHED` event per task**, plus progress events on the way. The event is written to the database's **outbox** in the same transaction that finishes the task, and only the first finish writes one, so a task has exactly one FINISHED event however many instances or runs were involved (a takeover, a stale runner, a cancel at the same moment). See [database.md → `outbox`](./database.md#outbox).
+- **Nothing for a deleted task.** [`Delete`](./grpc-api.md#deletedeletetaskrequest--task) removes the task's outbox row, and no event is sent once it is deleted, not even for the stop of a running task. An event already being sent at that moment may still arrive.
+- **At‑least‑once.** An event is marked delivered only after the receiver acknowledged it, so a crash in between sends it again. **Receivers must dedupe on `task.id`.** A FINISHED event always carries a finished task, as stored when it is sent; one whose results can't be read (a database error, say) is not sent and counts as a failed attempt.
+- **Retries on failure.** A failed `FINISHED` delivery is tried three times in a few seconds (at once, then after 1 s and 3 s), then by a background round every `[webhook].redelivery_secs` seconds (default 60; `0` turns the periodic rounds off), and at the next **start**, which sends the events a crash left unsent. `attempt` counts the attempts of the current round, so it starts again at 1 for each round. Each call has a 10 s connect timeout and a 30 s request timeout.
+- **Several instances on one database.** The instance that finishes a task sends its `FINISHED` event, under a delivery claim on the database's clock that lasts `[database].lease_secs` and is renewed while it delivers, so no other instance sends it meanwhile. A delivery that fails all three attempts hands the claim back, to the next round of any instance with the same webhook receiver (`scheme://host:port` of its `url`). After a crash, another instance sends it once the claim has lapsed: at its next round, or one lease after its next start even with `redelivery_secs = 0`. An instance with a different receiver sends only the events of tasks it finished itself; one with webhooks off writes its tasks' events as delivered, so it sends nothing and keeps nothing to send. An instance that is draining or stopping claims no events. Duplicates are still possible (a delivery that outlives its claim, say during a database outage), so keep deduping on `task.id`.
+- **Progress events are best‑effort** and may arrive after the task has finished; a progress event is dropped when the task has already finished by the time it is sent, and one the receiver refuses is not sent again. Go by `task.state` (or `type`), not by arrival order.
 
 Because delivery is at‑least‑once and unordered across retries, treat each event as "here is the current state of this task" rather than "here is a single change."
 
@@ -70,13 +74,11 @@ When `[webhook].secret` is set, every delivery is signed (scheme `v1`) with two 
 2. Reject it if the timestamp is more than your tolerance (5 minutes recommended) away from your clock.
 3. Compute `HMAC-SHA256(secret, timestamp + "." + payload)` over the **raw message bytes**, hex‑encode it, and compare it to the header (after `v1=`) in constant time.
 
-If your gRPC framework only gives you the decoded message, re‑encode it with **deterministic** serialization (fields in number order, map entries sorted by key — e.g. Go `proto.MarshalOptions{Deterministic: true}`, Java `CodedOutputStream.useDeterministicSerialization()`). Apollo encodes that way, so the bytes match as long as both sides were generated from the same schema version: a receiver built from an older schema whose library drops unknown fields on decode (prost does) re-encodes without them, so its check fails once Apollo sends a newer field, such as `ModelResult.hashes` from a model with `emit_hashes`, `ModelResult.list_versions`, `ModelResult.triggered_labels`, `ModelResult.config_revision`, `ModelResult.matches`, `Task.stopped_by` or `Task.pipeline_revision`. Verifying raw bytes avoids that caveat.
+If your gRPC framework only gives you the decoded message, re‑encode it with **deterministic** serialization (fields in number order, map entries sorted by key — e.g. Go `proto.MarshalOptions{Deterministic: true}`, Java `CodedOutputStream.useDeterministicSerialization()`). Apollo encodes that way, so the bytes match as long as both sides were generated from the same schema version: a receiver built from an older schema whose library drops unknown fields on decode (prost does) re-encodes without them, so its check fails once Apollo sends a newer field, such as a field a later Apollo version adds to `Task`, `StepResult` or `Value`. Verifying raw bytes avoids that caveat.
 
 The Rust SDK does all of this for you: `apollo_client::WebhookReceiver::new(handler).secret(WebhookSecret::new("…")?)` verifies the raw bytes before your handler runs (tolerance adjustable with `.signature_tolerance(…)`), and `apollo_client::webhook_signature::SignedHeaders::parse` with `WebhookSecret::verify` is available for custom receivers.
 
 The signature authenticates the sender and protects the payload's integrity; it does **not** encrypt it. Pair it with a TLS `https://` webhook URL for confidentiality.
-
-> **Changed from the original scheme:** the signature used to be HMAC‑SHA256 of the task id only, which let anyone holding one captured delivery forge any payload for that task. Receivers written against the old scheme reject `v1` deliveries (which Apollo then retries) until they are updated.
 
 ---
 
@@ -92,9 +94,9 @@ redelivery_secs = 60                                 # background retry interval
 
 - `url` is a gRPC endpoint. The **scheme selects transport**: `https://` uses TLS, `http://` is plaintext. Any path component is ignored — the gRPC method path is fixed by the service definition.
 - The channel connects **lazily and reconnects automatically**, so the receiver need not be reachable when Apollo starts.
-- `enabled = false` turns delivery off but keeps the settings, like leaving the section out. While it's off nothing is sent, and nothing is kept to send later: turning it back on (with `apollo reload` or a restart) sends events only for tasks that finish from then on.
+- `enabled = false` turns delivery off but keeps the settings, like leaving the section out. While it's off nothing is sent, and nothing is kept to send later (the tasks' outbox rows are written as delivered): turning it back on (with `apollo reload` or a restart) sends events only for tasks that finish from then on.
 - For a quick local override during `start`, use `--webhook-url http://127.0.0.1:9090` (run‑only; it does not persist to the file). It also enables delivery when the config has no `[webhook]` section, or has `enabled = false`.
-- Each delivery has a 10 s connect timeout and a 30 s request timeout; a call that exceeds them counts as a failed delivery and is retried.
+- Each delivery has a 10 s connect timeout and a 30 s request timeout; a call that exceeds them counts as a failed attempt.
 
 See [configuration.md → Webhook](./configuration.md#webhook--outbound-delivery) for field details.
 
@@ -111,19 +113,19 @@ service Webhook:
           ts  = header x-apollo-webhook-timestamp;  reject if |now - ts| > 300s
           sig = header x-apollo-webhook-signature
           reject unless sig == "v1=" + hex(HMAC_SHA256(secret, ts + "." + raw_payload))
-      task = event.task
+      task = event.task                     # task.metadata: your own fields, echoed
       if event.type != FINISHED:
           return Ack()                      # optional: show progress
       if already_processed(task.id):        # idempotency / dedupe
           return Ack()
       switch task.state:
-          case COMPLETED: record each of task.results (check every result's state;
-                          act on result.triggered / result.triggered_labels)
-          case FAILED:    record task.error
+          case COMPLETED: record each of task.results (act on result.triggered;
+                          SKIPPED steps were gated by task.stopped_by)
+          case FAILED:    record task.error (a failed step's result has its own)
           case CANCELLED: record the cancellation
       return Ack()
 ```
 
-Return `Ack{}` (success) to acknowledge. Returning a gRPC error causes Apollo to keep the task marked undelivered and retry it later.
+Return `Ack{}` (success) to acknowledge. Returning a gRPC error leaves a FINISHED event undelivered in the outbox, and Apollo retries it later.
 
 With the Rust SDK, implement `apollo_client::WebhookHandler::on_event` and serve it with `apollo_client::WebhookReceiver`.

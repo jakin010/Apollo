@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepState, Task};
-use apollo_domain::{Classification, ModelOutput, TaskState};
+use apollo_domain::{Classification, TaskState, Value};
 use apollo_inference::testing::{DeviceTestRules, TestDevice};
 use apollo_storage::dto::Update;
 use serde::{Deserialize, Serialize};
@@ -447,14 +447,14 @@ fn compare<E: Entry>(at: &str, kind: &str, here: &[E], there: &[E], out: &mut Ve
 }
 
 impl ModelScores {
-    pub(crate) fn new(model: &str, triggered_labels: Vec<u32>, output: &ModelOutput) -> Self {
+    pub(crate) fn new(model: &str, triggered_labels: Vec<u32>, output: &Value) -> Self {
         let mut scores = Vec::new();
         let mut texts = Vec::new();
         match output {
-            ModelOutput::Classification(classification) => {
+            Value::Classification(classification) => {
                 push_predictions("", classification, &mut scores);
             }
-            ModelOutput::Scan(scan) => {
+            Value::Scan(scan) => {
                 push_predictions("aggregated ", &scan.aggregated, &mut scores);
                 for sample in &scan.samples {
                     let at = format!("sample {} at {}s ", sample.index, sample.start);
@@ -475,7 +475,7 @@ impl ModelScores {
                     ));
                 }
             }
-            ModelOutput::Text(text) => {
+            Value::Text(text) => {
                 texts.push(Text {
                     at: format!("text ({})", text.language),
                     text: text.text.clone(),
@@ -584,7 +584,7 @@ mod tests {
 
     fn file(numerics: &Numerics, score: f32, triggered: Vec<u32>) -> FixtureFile {
         let output =
-            ModelOutput::Classification(classification(&[(1, "nsfw", score), (0, "normal", 0.25)]));
+            Value::Classification(classification(&[(1, "nsfw", score), (0, "normal", 0.25)]));
         FixtureFile::new(
             numerics,
             "vit",
@@ -658,7 +658,7 @@ mod tests {
             .enumerate()
             .map(|(i, v)| (i as u32, "x", *v))
             .collect();
-        let output = ModelOutput::Classification(classification(&scores));
+        let output = Value::Classification(classification(&scores));
         let original = FixtureFile::new(
             &cpu(),
             "vit",
@@ -777,7 +777,7 @@ mod tests {
 
     #[test]
     fn a_scan_and_a_text_flatten_into_named_entries() {
-        let scan = ModelOutput::Scan(Scan {
+        let scan = Value::Scan(Scan {
             aggregated: classification(&[(1, "nsfw", 0.75)]),
             segments: vec![Segment {
                 label: 1,
@@ -806,7 +806,7 @@ mod tests {
             ]
         );
 
-        let text = ModelOutput::Text(apollo_domain::TextOutput {
+        let text = Value::Text(apollo_domain::TextOutput {
             text: "hello".into(),
             language: "en".into(),
             ..Default::default()
@@ -832,7 +832,7 @@ mod tests {
 
     /// A stored result of `model`'s step over part `part`, done with
     /// `value` or failed without one.
-    fn stored(model: &str, part: u32, value: Option<ModelOutput>) -> (Slot, Update) {
+    fn stored(model: &str, part: u32, value: Option<Value>) -> (Slot, Update) {
         let slot = Slot::Unit {
             unit: Unit::Part(part),
             step: model.parse().unwrap(),
@@ -862,11 +862,7 @@ mod tests {
     fn a_case_takes_every_done_step_and_refuses_one_that_isn_t() {
         let mut task = Task::new("t", TaskKind::Classify, "rev", RunProfile::Normal, None);
         task.state = TaskState::Completed;
-        let done = || {
-            Some(ModelOutput::Classification(classification(&[(
-                0, "a", 0.5,
-            )])))
-        };
+        let done = || Some(Value::Classification(classification(&[(0, "a", 0.5)])));
         let case = CaseResult::from_results("image", &task, &[stored("vit", 0, done())]).unwrap();
         assert_eq!(case.models[0].model, "vit");
         assert_eq!(case.models[0].triggered_labels, [0]);
@@ -888,9 +884,7 @@ mod tests {
         let mut task = Task::new("t", TaskKind::Classify, "rev", RunProfile::Normal, None);
         task.state = TaskState::Failed;
         task.error = Some(TaskError::internal("the finish failed"));
-        let done = Some(ModelOutput::Classification(classification(&[(
-            0, "a", 0.5,
-        )])));
+        let done = Some(Value::Classification(classification(&[(0, "a", 0.5)])));
         let error = CaseResult::from_results("image", &task, &[stored("vit", 0, done.clone())])
             .unwrap_err();
         assert!(error.contains("case `image` didn't complete"), "{error}");
