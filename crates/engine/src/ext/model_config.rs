@@ -22,10 +22,10 @@ pub(crate) trait ModelConfigExt {
     /// Worked out once, when the model runs (or its output comes from the
     /// result cache), with the config of that run, and stored with the result:
     /// a later change of the trigger leaves results already given as they were.
-    /// A cached output is reported with the config of the run that reuses it;
-    /// the trigger is part of the cache key (the output fingerprint), so that is
-    /// the trigger the output was cached under. Kept out of the output itself, so
-    /// the outputs already cached stay valid.
+    /// A cached output is reported with the config of the run that reuses it:
+    /// results are cached under `sr1`, which leaves the trigger out, so a cached
+    /// output may come from a run with another trigger. Kept out of the output
+    /// itself, so the outputs already cached stay valid.
     fn report(&self, output: &ModelOutput) -> (Vec<u32>, bool);
 }
 

@@ -5,7 +5,7 @@ use apollo_config::{Backend, DatabaseConfig, SqliteConfig};
 use apollo_domain::TaskState;
 use apollo_domain::plan::PlanChoice;
 use apollo_storage::dto::TaskQuery;
-use apollo_storage::testing::store::SurrealScratch;
+use apollo_storage::testing::SurrealScratch;
 
 use super::{Call, scratch_fleet_test};
 use crate::tasks::TaskView;

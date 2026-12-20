@@ -1,4 +1,4 @@
-//! The settings types, one file per section of the TOML file. Models, pipelines
+//! The settings types, one file per section of the TOML file. Models, plans
 //! and strategies have folders of their own.
 
 mod app_config;

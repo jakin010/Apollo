@@ -27,9 +27,6 @@ impl Config {
         }
         let labels = self.check_models(&mut errs);
         self.check_shared_lists(&mut errs);
-        for (name, pipeline) in &self.pipelines {
-            pipeline.validate(name, &self.models, &labels, &mut errs);
-        }
         let catalog = self.catalog_with(&labels, &mut errs);
         for (name, plan) in &self.plans {
             if let Err(e) = plan.compile(name, &catalog) {
@@ -176,7 +173,7 @@ impl Config {
 
     /// Each model: how it fits the strategy it names, then its own checks.
     /// Returns the labels each model configures in `id2label`, `labels_file`
-    /// or its `path` folder's `config.json`, for the pipeline checks.
+    /// or its `path` folder's `config.json`, for the plan checks.
     pub(super) fn check_models(&self, errs: &mut Vec<String>) -> BTreeMap<String, LabelMap> {
         let mut labels = BTreeMap::new();
         for (label, model) in &self.models {

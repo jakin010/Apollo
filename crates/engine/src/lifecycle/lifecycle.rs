@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::{Phase, Step};
-use crate::load::LoadSnapshot;
+use crate::load_signal::LoadSnapshot;
 use crate::metrics::CounterVec;
 
 /// How long a stop waits for the tasks to be handed back (see
@@ -34,7 +34,7 @@ struct Shared {
     /// refused, by listener. Kept here, as those listeners may start before
     /// the engine.
     refused: CounterVec,
-    /// The engine's latest load sample (see [`crate::load`]).
+    /// The engine's latest load sample (see [`crate::load_signal`]).
     load: watch::Sender<Arc<LoadSnapshot>>,
 }
 

@@ -17,7 +17,7 @@ use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{self as pb, CancelTaskRequest};
 use apollo_storage::dto::{TaskInput, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use apollo_storage::{Delivery, Fence, Lease};
 use tonic::{Request, Response, Status};
 

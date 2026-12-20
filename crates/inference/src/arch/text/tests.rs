@@ -4,6 +4,7 @@ use candle_core::Device;
 use tokenizers::Tokenizer;
 
 use apollo_config::ModelConfig;
+use apollo_domain::cancel::CancelToken;
 
 use super::TextModel;
 use super::backbone::modernbert_config;
@@ -309,7 +310,10 @@ fn a_text_classify_names_its_predictions_like_the_listed_labels() {
     let model = load_text(&text_config(""), &text_weights("bert", 2), &cfg).unwrap();
     let listed = cfg.labels(&ModelFiles::read(&cfg), None).unwrap();
     assert_eq!(model.labels(), listed.as_slice());
-    let result = model.classify(&["hello"]).unwrap().remove(0);
+    let result = model
+        .classify_cancellable(&["hello"], &CancelToken::new())
+        .unwrap()
+        .remove(0);
     assert_eq!(result.predictions.len(), 2);
     for p in &result.predictions {
         let label = listed.iter().find(|l| l.id == p.label).unwrap();
@@ -325,7 +329,7 @@ fn classify_batched(arch: &str) -> Result<Vec<apollo_domain::Classification>, In
     );
     let model = load_text(&text_config(""), &text_weights(arch, 2), &cfg)?;
     let long = ["hello"; 40].join(" ");
-    model.classify(&[long.as_str(), "hello"])
+    model.classify_cancellable(&[long.as_str(), "hello"], &CancelToken::new())
 }
 
 #[test]
@@ -373,7 +377,7 @@ mod cancel {
     }
 
     #[test]
-    fn a_never_fired_token_runs_every_batch_and_scores_like_classify() {
+    fn a_never_fired_token_runs_every_batch_and_scores_like_classify_cancellable() {
         let model = bert();
         let texts = two_batches();
         let mut done = Vec::new();
@@ -381,7 +385,6 @@ mod cancel {
             .classify_windows(&texts, &CancelToken::new(), &mut |batch| done.push(batch))
             .unwrap();
         assert_eq!(done, [0, 1]);
-        assert_eq!(out, model.classify(&texts).unwrap());
         assert_eq!(
             model
                 .classify_cancellable(&texts, &CancelToken::new())

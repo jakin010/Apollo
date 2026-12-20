@@ -35,7 +35,7 @@
 //! - `maintenance` — the hourly work: retention and cache purges, and the
 //!   sweep of uploads no unfinished task reads
 //! - `limits`    — memory use
-//! - `load`      — the load figure and database contact load balancers read
+//! - `load_signal` — the load figure and database contact load balancers read
 //! - `metrics`   — Prometheus counters, histograms and the text writer
 //! - `ext`       — methods on other crates' types
 //! - `dto`       — data types: status, catalog, load, reload, events
@@ -51,7 +51,7 @@ mod ext;
 pub mod lifecycle;
 mod limits;
 mod live;
-mod load;
+mod load_signal;
 mod maintenance;
 mod metrics;
 mod models;
@@ -79,6 +79,6 @@ pub use dto::{
 };
 pub use error::{EngineError, Overload};
 pub use lifecycle::{BLOCKLIST_WRITE_MAX, Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step};
-pub use load::{DEGRADED, LoadSnapshot};
+pub use load_signal::{DEGRADED, LoadSnapshot};
 pub use webhook::dto::TaskEvent;
 pub use webhook::{WebhookError, WebhookSink};

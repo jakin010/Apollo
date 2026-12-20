@@ -45,8 +45,13 @@ fn parses_and_validates_example() {
     assert_eq!(scan.sampling[0].method, SamplingKind::Iframes);
     assert!(scan.early_exit);
 
-    let moderation = cfg.pipelines.get("moderation").expect("pipeline");
-    assert_eq!(moderation.models(), ["nsfw", "category", "general"]);
+    let moderation = cfg.plans.get("moderation").expect("plan");
+    let models: Vec<Vec<&str>> = moderation
+        .stages
+        .iter()
+        .map(|stage| stage.steps.iter().map(|s| s.model.as_str()).collect())
+        .collect();
+    assert_eq!(models, [vec!["nsfw"], vec!["category", "general"]]);
 
     // Health checks on, and a stop that waits for load balancers.
     assert!(cfg.health.enabled);
@@ -336,6 +341,26 @@ fn a_models_early_exit_is_refused_with_its_new_name() {
         .parse::<Config>()
         .unwrap();
     assert!(cfg.strategies["s"].early_exit);
+}
+
+#[test]
+fn a_pipelines_section_fails_to_load_naming_the_key() {
+    let err = "[pipelines.p]\nsteps = [{ model = \"m\", order = 1 }]\n"
+        .parse::<Config>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `pipelines`"), "{err}");
+}
+
+#[test]
+fn an_input_key_fails_to_load_naming_the_key() {
+    for toml in [
+        "[models.m]\narchitecture = \"bert\"\nrepo = \"a/b\"\ninput = \"ocr\"\n",
+        "[[plans.p.stages]]\nsteps = [{ model = \"m\", input = \"ocr\" }]\n",
+    ] {
+        let err = toml.parse::<Config>().unwrap_err().to_string();
+        assert!(err.contains("unknown field `input`"), "{err}");
+    }
 }
 
 #[test]

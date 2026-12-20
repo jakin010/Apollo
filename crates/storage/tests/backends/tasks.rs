@@ -10,7 +10,7 @@ use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::{RequestMatch, TaskInput};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::store::SurrealScratch;
+use apollo_storage::testing::SurrealScratch;
 use apollo_storage::{Fence, Lease, StorageError, TaskCursor, TaskQuery};
 
 use super::{Backend, Raw, on_every_backend};

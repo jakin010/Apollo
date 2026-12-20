@@ -213,7 +213,7 @@ fps    = 5
 
 # --- Reading text in images (OCR) --------------------------------------------
 # PaddleOCR-VL (1.9 GB download) reads the text in images and video frames; a
-# pipeline step with `input` classifies it with text models. ~1.6-2 s per
+# plan step `from` it classifies that text with a text model. ~1.6-2 s per
 # 1080p image or frame on an Apple M1 Max GPU, ~14 s on its CPU: best with a
 # GPU. Images are read in overlapping bands at up to `max_pixels`; a read the
 # model is unsure of from its first token (`min_confidence`) is dropped, as it
@@ -236,11 +236,10 @@ fps    = 5
 # method = "fps"
 # fps    = 0.5
 #
-# [pipelines.read_and_check]       # read, then classify what was read
-# steps = [
-#   { model = "ocr", order = 1 },
-#   { model = "toxicity", order = 2, input = "ocr" },
-# ]
+# [[plans.read_and_check.stages]]  # read, then classify what was read
+# steps = [{ model = "ocr" }]
+# [[plans.read_and_check.stages]]
+# steps = [{ model = "toxicity", from = "ocr" }]
 
 # --- Metrics: a Prometheus scrape endpoint ------------------------------------
 # Off by default. `GET /metrics` on its own listener (not the gRPC port). It is
@@ -280,26 +279,23 @@ enabled = true
 # set `video_strategy` on a `vit` model (see `general`/`nsfw` above). There is no
 # separate video-model architecture.
 
-# --- Pipelines: ordered, gated model execution ---------------------------------
-# A pipeline runs its steps in ascending `order` for one input, rather than
-# running `models` as one parallel set; a step's models (one name, or a list)
-# run concurrently. Once a step finishes, its optional `stop_if` is checked (any
-# listed category id at/above the threshold on the output of `stop_if.model`,
-# which may be left out for a one-model step): if it fires, every model of the
-# later steps is skipped and the task completes, firing the task webhook. A
-# model *failure* (inference error) instead fails the whole pipeline: it is
-# retried up to [app].max_retries, then dead-lettered. A request sets
-# `pipeline = "moderation"` instead of `models`.
-[pipelines.moderation]
-steps = [
-  { model = "nsfw", order = 1, stop_if = { labels = [1], threshold = 0.85 } },
-  { model = ["category", "general"], order = 2 },
-]
+# --- Plans: staged, gated model execution -------------------------------------
+# A plan runs its stages in order over each unit of an input (an image, a
+# frame, a text), rather than running `models` as one set; the steps of a
+# stage run at the same time. A step reads the input or, with `from`, the
+# output of a step of an earlier stage. Once a step finishes, its optional
+# `stop_if` is checked (any listed category id at/above the threshold): if it
+# fires, the unit's later stages are skipped. A request names the plan
+# (`plan_name = "moderation"`) instead of listing models.
+[[plans.moderation.stages]]
+steps = [{ model = "nsfw", stop_if = { labels = [1], threshold = 0.85 } }]
+[[plans.moderation.stages]]
+steps = [{ model = "category" }, { model = "general" }]
 
 [models.general]
 architecture   = "vit"
 repo           = "google/vit-base-patch16-224"
-revision       = "main"         # pin a commit sha: a branch can move, and config_revision can't tell
+revision       = "main"         # pin a commit sha: a branch can move under the same name
 # path         = "models/vit-base"  # instead of repo (and revision): a local folder holding the
                                     # repo's files, relative to this file
 enabled        = true

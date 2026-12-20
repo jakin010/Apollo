@@ -61,7 +61,12 @@ fn img(width: u32) -> Arc<DecodedImage> {
 struct FakeText;
 
 impl TextClassifier for FakeText {
-    fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
+    fn classify_cancellable(
+        &self, texts: &[&str], cancel: &CancelToken,
+    ) -> Result<Vec<Classification>, InferenceError> {
+        if cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
         Ok(texts
             .iter()
             .map(|t| Classification::new(vec![Prediction::new(t.len() as u32, "len", 0.9)]))
@@ -188,7 +193,12 @@ async fn text_models_take_text_and_refuse_images() {
 struct FakeReader;
 
 impl ImageToText for FakeReader {
-    fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
+    fn read_cancellable(
+        &self, images: &[&DecodedImage], cancel: &CancelToken,
+    ) -> Result<Vec<String>, InferenceError> {
+        if cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
         Ok(images
             .iter()
             .map(|img| match img.width {
@@ -205,7 +215,12 @@ struct SlowReader {
 }
 
 impl ImageToText for SlowReader {
-    fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
+    fn read_cancellable(
+        &self, images: &[&DecodedImage], cancel: &CancelToken,
+    ) -> Result<Vec<String>, InferenceError> {
+        if cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
         images
             .iter()
             .map(|img| {
@@ -473,18 +488,11 @@ impl GatedText {
 }
 
 impl TextClassifier for GatedText {
-    fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
-        self.wait(texts);
-        FakeText.classify(texts)
-    }
     fn classify_cancellable(
         &self, texts: &[&str], cancel: &CancelToken,
     ) -> Result<Vec<Classification>, InferenceError> {
         self.wait(texts);
-        if cancel.is_cancelled() {
-            return Err(InferenceError::Cancelled);
-        }
-        FakeText.classify(texts)
+        FakeText.classify_cancellable(texts, cancel)
     }
     fn labels(&self) -> &[Label] {
         &[]
@@ -558,9 +566,6 @@ impl<T> FiresItsToken<T> {
 }
 
 impl ImageToText for FiresItsToken<Box<dyn ImageToText>> {
-    fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
-        self.model.read(images)
-    }
     fn read_cancellable(
         &self, images: &[&DecodedImage], cancel: &CancelToken,
     ) -> Result<Vec<String>, InferenceError> {
@@ -570,9 +575,6 @@ impl ImageToText for FiresItsToken<Box<dyn ImageToText>> {
 }
 
 impl TextClassifier for FiresItsToken<Box<dyn TextClassifier>> {
-    fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
-        self.model.classify(texts)
-    }
     fn classify_cancellable(
         &self, texts: &[&str], cancel: &CancelToken,
     ) -> Result<Vec<Classification>, InferenceError> {

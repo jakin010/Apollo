@@ -1,4 +1,4 @@
-/// What [`Storage::blocklist_apply`](crate::Storage::blocklist_apply) did.
+/// What [`BlocklistStore::blocklist_apply`](crate::BlocklistStore::blocklist_apply) did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListVersion {
     /// The list's version after the write: the one this write made, or the

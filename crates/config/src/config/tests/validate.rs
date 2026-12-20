@@ -624,17 +624,3 @@ fn a_plan_naming_an_unknown_model_fails_validation() {
         "{err}"
     );
 }
-
-#[test]
-fn a_plan_and_a_pipeline_may_share_a_name() {
-    with_plans(
-        r#"
-        [[plans.moderation.stages]]
-        steps = [{ model = "nsfw" }]
-        [pipelines.moderation]
-        steps = [{ model = "nsfw", order = 1 }]
-        "#,
-    )
-    .validate()
-    .unwrap();
-}

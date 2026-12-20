@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::plan_error::PlanProblem;
-use crate::pipeline::StopIf;
+use super::stop_if::StopIf;
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::{StepName, ValueRef};
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use apollo_config::{Backend, DatabaseConfig};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 
 /// A fresh database on the new store's schema for one test: a SQLite temp
 /// file, removed on drop, or a database in the SurrealDB namespace

@@ -7,11 +7,10 @@ use apollo_domain::{Architecture, Label};
 use crate::arch::paddleocr_vl::PaddleOcrVl;
 use crate::error::InferenceError;
 use crate::model::fingerprint::{
-    OUTPUT_VERSION, PDQ_OUTPUT_VERSION, PDQ_RESULT_VERSION, REVISION_VERSION, digest, numerics,
-    prune, sha256_hex,
+    OUTPUT_VERSION, PDQ_OUTPUT_VERSION, PDQ_RESULT_VERSION, digest, prune, sha256_hex,
 };
 use crate::model::{Hub, labels_from_config};
-use crate::{DeviceKind, DeviceNumerics, ModelFiles};
+use crate::{DeviceNumerics, ModelFiles};
 
 /// What a configured model takes, gives and depends on, read from its config.
 pub trait ModelConfigExt {
@@ -38,41 +37,12 @@ pub trait ModelConfigExt {
     /// The model's categories (`categories = { 1 = "csam" }`) as labels.
     fn category_labels(&self) -> Result<Vec<Label>, InferenceError>;
 
-    /// The output fingerprint of the model with its `files` (as the worker loads
-    /// them), its video `strategy`, on `device`: `fp<OUTPUT_VERSION>:<sha-256 hex>`. Built
-    /// from the settings that change outputs only (scheduling settings —
-    /// `timeout`, `max_pending`, ... — file paths and the strategy's name are left
-    /// out), and what computes the numbers on `device`. `None` when its results aren't to
-    /// be cached: a file it names couldn't be read (the model can't load), or it
-    /// is a `pdq` model whose list is in the database (`hash_source =
-    /// "database"`), which changes under it.
-    fn output_fingerprint(
-        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, device: DeviceKind,
-    ) -> Option<String>;
-
-    /// The config revision of the model with its `files` and its video `strategy`:
-    /// `cfg<REVISION_VERSION>:<sha-256 hex>`, reported with each of its results
-    /// so a client can tell which were given under an older config. Built from
-    /// the same settings as [`Self::output_fingerprint`], and Apollo's own output
-    /// version ([`OUTPUT_VERSION`]; for a `pdq` model also
-    /// `PDQ_RESULT_VERSION`, not the version its cache follows), but not what
-    /// computes the numbers: two
-    /// instances with the same config get the same revision, whatever their
-    /// device or CPU. A `pdq` model whose list is in the database has one too:
-    /// its list's name is part of it (its contents change under it; a result
-    /// says which versions of the list it was matched against). The weights are
-    /// named by the configured `revision` as written, not the commit it
-    /// resolves to: pin it to a commit for the revision to follow weight
-    /// updates. `None` when a file it names couldn't be read (the model can't
-    /// load, so it gives no results).
-    fn config_revision(
-        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>,
-    ) -> Option<String>;
-
     /// The key the model's results are cached under, with its `files`, its
     /// video `strategy` and the `numerics` of the device it runs on:
-    /// `sr1:<sha-256 hex>`. The settings of [`Self::output_fingerprint`],
-    /// with Apollo's output versions, but without the `trigger`: for a model
+    /// `sr1:<sha-256 hex>`. The settings that change outputs (scheduling
+    /// settings — `timeout`, `max_pending`, ... — file paths and the
+    /// strategy's name are left out), with Apollo's output versions, but
+    /// without the `trigger`: for a model
     /// with a `strategy` the labels and threshold its scan acts on
     /// ([`ModelConfig::effective_scan`], which falls back to the `trigger`)
     /// take its place. `numerics` is left out for a `pdq` model, plain
@@ -89,8 +59,8 @@ pub trait ModelConfigExt {
     /// The model revision reported with each result and stored with scan
     /// checkpoints: `mr1:<sha-256 hex>`. [`Self::sr1`]'s settings without
     /// `numerics`, so instances on other devices or CPUs agree on it, and
-    /// with `PDQ_RESULT_VERSION` for a `pdq` model, as
-    /// [`Self::config_revision`] has. A `pdq` model whose list is in the
+    /// with `PDQ_RESULT_VERSION` for a `pdq` model: the version of what its
+    /// results say, not the one its cache follows. A `pdq` model whose list is in the
     /// database has one, naming the list. `None` when a file it names
     /// couldn't be read, or a `path` model's folder isn't hashed.
     fn mr1(&self, files: &ModelFiles, strategy: Option<&StrategyConfig>) -> Option<String>;
@@ -161,33 +131,6 @@ impl ModelConfigExt for ModelConfig {
             .collect()
     }
 
-    fn output_fingerprint(
-        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, device: DeviceKind,
-    ) -> Option<String> {
-        if self.hash_source == Some(HashSource::Database) {
-            return None;
-        }
-        let mut v = output_settings(self, files, strategy)?;
-        if let Some(numerics) = numerics(self.architecture, device) {
-            v.insert("numerics".into(), numerics.into());
-        }
-        if self.architecture == Architecture::Pdq {
-            v.insert("pdq_output".into(), PDQ_OUTPUT_VERSION.into());
-        }
-        Some(format!("fp{OUTPUT_VERSION}:{}", digest(v)))
-    }
-
-    fn config_revision(
-        &self, files: &ModelFiles, strategy: Option<&StrategyConfig>,
-    ) -> Option<String> {
-        let mut v = output_settings(self, files, strategy)?;
-        v.insert("output".into(), OUTPUT_VERSION.into());
-        if self.architecture == Architecture::Pdq {
-            v.insert("pdq_output".into(), PDQ_RESULT_VERSION.into());
-        }
-        Some(format!("cfg{REVISION_VERSION}:{}", digest(v)))
-    }
-
     fn sr1(
         &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, numerics: &DeviceNumerics,
     ) -> Option<String> {
@@ -210,8 +153,10 @@ trait ScanSettings {
         &self, files: &ModelFiles, strategy: Option<&StrategyConfig>, numerics: &str,
     ) -> Option<String>;
 
-    /// What both `sr1` and `mr1` hash: [`output_settings`] without the
-    /// `trigger` (it sets only `triggered` and segments), with the labels and
+    /// What both `sr1` and `mr1` hash: the settings the model's outputs
+    /// depend on, with its `files` (by their contents) and its video
+    /// `strategy`, without unset settings and without the `trigger` (it sets
+    /// only `triggered` and segments), with the labels and
     /// threshold a scan acts on when there is a `strategy` to scan with, and
     /// with [`OUTPUT_VERSION`]. A `path` model adds each folder file's name and
     /// BLAKE3 ([`ModelFiles::hashes`]) and the folder's labels, never the
@@ -241,8 +186,104 @@ impl ScanSettings for ModelConfig {
     fn scan_settings(
         &self, files: &ModelFiles, strategy: Option<&StrategyConfig>,
     ) -> Option<serde_json::Map<String, serde_json::Value>> {
-        let mut v = output_settings(self, files, strategy)?;
-        v.remove("early_exit");
+        // Every field, so a new one can't be added without deciding whether it
+        // changes outputs.
+        let ModelConfig {
+            architecture,
+            repo,
+            // Read through `revision()`, for a Hub model only.
+            revision: _,
+            // The folder by its contents, not its path (below).
+            path,
+            // Where it runs; the numerics it runs with describe the device.
+            device: _,
+            enabled: _,
+            keep_in_memory: _,
+            max_concurrent,
+            timeout: _,
+            max_pending: _,
+            video_strategy: _,
+            // It sets only `triggered` and segments; a scan's labels and
+            // threshold go in through `effective_scan` (below).
+            trigger: _,
+            scan: _,
+            labels,
+            // Read through `inline_labels`.
+            id2label: _,
+            labels_file,
+            prompt_template,
+            score_threshold,
+            max_results,
+            taxonomy_file,
+            hash_list,
+            categories,
+            max_distance,
+            min_quality,
+            match_rotations,
+            // `file` is what `hash_list` covers; `database`, what `list` does.
+            hash_source,
+            list,
+            emit_hashes,
+            max_tokens,
+            multi_label,
+            max_pixels,
+            min_confidence,
+        } = self;
+        // A file by its contents, not its path.
+        let contents = |path: &Option<String>, text: &Option<Arc<str>>| match (path, text) {
+            (None, _) => Some(None),
+            (Some(_), Some(text)) => Some(Some(sha256_hex(text.as_bytes()))),
+            (Some(_), None) => None,
+        };
+        let taxonomy = contents(taxonomy_file, &files.taxonomy)?;
+        let hash_list = contents(hash_list, &files.hash_list)?;
+        // The parsed map, whichever key gave it, so the same labels hash the
+        // same; a `labels_file` that `id2label` overrides isn't read.
+        let inline = self.inline_labels().transpose().ok()?;
+        let id2label = match (&inline, labels_file) {
+            (Some(inline), _) => Some(inline.names()),
+            (None, Some(_)) => Some(files.labels.as_ref()?.names()),
+            (None, None) => None,
+        };
+        let mut settings = serde_json::json!({
+            "architecture": architecture,
+            "repo": repo,
+            // `"main"` when unset, as it always was; a folder has no revision.
+            "revision": path.is_none().then(|| self.revision()),
+            "labels": labels,
+            "id2label": id2label,
+            "prompt_template": prompt_template,
+            "score_threshold": score_threshold,
+            "max_results": max_results,
+            "taxonomy": taxonomy,
+            "hash_list": hash_list,
+            // The list a `pdq` model matches against in the database (never in
+            // an `sr1`: those models have none).
+            "list": (*hash_source == Some(HashSource::Database))
+                .then_some(list.as_ref())
+                .flatten(),
+            "categories": categories,
+            "max_distance": max_distance,
+            "min_quality": min_quality,
+            "match_rotations": match_rotations,
+            "emit_hashes": emit_hashes,
+            "max_tokens": max_tokens,
+            "multi_label": multi_label,
+            "max_pixels": max_pixels,
+            "min_confidence": min_confidence,
+            "strategy": strategy,
+            // A scan that confirms its triggers classifies whole batches before it
+            // looks, so which frames it samples depends on the batch size.
+            "batch": strategy.filter(|s| s.confirm > 0).map(|_| max_concurrent),
+            // A `pdq` model's own output version goes in as `pdq_output`: its
+            // `sr1` takes PDQ_OUTPUT_VERSION, its `mr1` PDQ_RESULT_VERSION.
+        });
+        // Unset settings leave no trace, so one added later keeps every
+        // `sr1` and `mr1` while it is unset.
+        prune(&mut settings);
+        let serde_json::Value::Object(mut v) = settings else {
+            unreachable!("built as an object")
+        };
         if self.path.is_some() {
             // The folder by its contents, so hosts holding the same files agree.
             let hashes = files.hashes.as_ref()?;
@@ -263,123 +304,6 @@ impl ScanSettings for ModelConfig {
         }
         v.insert("output".into(), OUTPUT_VERSION.into());
         Some(v)
-    }
-}
-
-/// The settings `cfg`'s outputs depend on, with its `files` (by their
-/// contents) and its video `strategy`, as a JSON object without unset
-/// settings: what both [`ModelConfigExt::output_fingerprint`] and
-/// [`ModelConfigExt::config_revision`] hash (each adds the output versions it
-/// follows).
-/// Scheduling settings (`timeout`, `max_pending`, ...), file paths and the
-/// strategy's name are left out. `None` when a file it names couldn't be
-/// read, or its labels are not a valid map.
-fn output_settings(
-    cfg: &ModelConfig, files: &ModelFiles, strategy: Option<&StrategyConfig>,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    // Every field, so a new one can't be added without deciding whether it
-    // changes outputs.
-    let ModelConfig {
-        architecture,
-        repo,
-        // Read through `revision()`, for a Hub model only.
-        revision: _,
-        // The folder by its contents, not its path (`sr1` and `mr1` only,
-        // in `scan_settings`).
-        path,
-        // Where it runs; the numerics it runs with describe the device.
-        device: _,
-        enabled: _,
-        keep_in_memory: _,
-        max_concurrent,
-        timeout: _,
-        max_pending: _,
-        video_strategy: _,
-        trigger,
-        // Hashed by `sr1` and `mr1` only, through `effective_scan`.
-        scan: _,
-        labels,
-        // Read through `inline_labels`.
-        id2label: _,
-        labels_file,
-        prompt_template,
-        score_threshold,
-        max_results,
-        taxonomy_file,
-        hash_list,
-        categories,
-        max_distance,
-        min_quality,
-        match_rotations,
-        // `file` is what `hash_list` covers; `database`, what `list` does.
-        hash_source,
-        list,
-        emit_hashes,
-        max_tokens,
-        multi_label,
-        max_pixels,
-        min_confidence,
-    } = cfg;
-    // A file by its contents, not its path.
-    let contents = |path: &Option<String>, text: &Option<Arc<str>>| match (path, text) {
-        (None, _) => Some(None),
-        (Some(_), Some(text)) => Some(Some(sha256_hex(text.as_bytes()))),
-        (Some(_), None) => None,
-    };
-    let taxonomy = contents(taxonomy_file, &files.taxonomy)?;
-    let hash_list = contents(hash_list, &files.hash_list)?;
-    // The parsed map, whichever key gave it, so the same labels hash the
-    // same; a `labels_file` that `id2label` overrides isn't read.
-    let inline = cfg.inline_labels().transpose().ok()?;
-    let id2label = match (&inline, labels_file) {
-        (Some(inline), _) => Some(inline.names()),
-        (None, Some(_)) => Some(files.labels.as_ref()?.names()),
-        (None, None) => None,
-    };
-    let mut v = serde_json::json!({
-        "architecture": architecture,
-        "repo": repo,
-        // `"main"` when unset, as it always was; a folder has no revision.
-        "revision": path.is_none().then(|| cfg.revision()),
-        // Still under its old name, `early_exit`: renaming the key would
-        // change the fingerprint of every model with a trigger, and so drop
-        // their cached results, for nothing.
-        "early_exit": trigger,
-        "labels": labels,
-        "id2label": id2label,
-        "prompt_template": prompt_template,
-        "score_threshold": score_threshold,
-        "max_results": max_results,
-        "taxonomy": taxonomy,
-        "hash_list": hash_list,
-        // The list a `pdq` model matches against in the database (never in
-        // a fingerprint: those models have none).
-        "list": (*hash_source == Some(HashSource::Database))
-            .then_some(list.as_ref())
-            .flatten(),
-        "categories": categories,
-        "max_distance": max_distance,
-        "min_quality": min_quality,
-        "match_rotations": match_rotations,
-        "emit_hashes": emit_hashes,
-        "max_tokens": max_tokens,
-        "multi_label": multi_label,
-        "max_pixels": max_pixels,
-        "min_confidence": min_confidence,
-        "strategy": strategy,
-        // A scan that confirms its triggers classifies whole batches before it
-        // looks, so which frames it samples depends on the batch size.
-        "batch": strategy.filter(|s| s.confirm > 0).map(|_| max_concurrent),
-        // A `pdq` model's own output version goes in as `pdq_output`: its
-        // fingerprint takes PDQ_OUTPUT_VERSION, its revision
-        // PDQ_RESULT_VERSION.
-    });
-    // Unset settings leave no trace, so one added later keeps every
-    // fingerprint and revision while it is unset.
-    prune(&mut v);
-    match v {
-        serde_json::Value::Object(map) => Some(map),
-        _ => unreachable!("built as an object"),
     }
 }
 
@@ -418,51 +342,6 @@ mod tests {
     const TEXT_ARCHITECTURES: [&str; 6] = [
         "vit", "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
     ];
-
-    #[test]
-    fn a_device_changes_neither_the_fingerprint_nor_the_config_revision() {
-        for arch in TEXT_ARCHITECTURES {
-            let plain = classifier(arch, "");
-            let files = ModelFiles::read(&plain);
-            assert!(plain.config_revision(&files, None).is_some(), "{arch}");
-            for device in ["auto", "cpu", "metal:1", "cuda"] {
-                let placed = classifier(arch, &format!("device = \"{device}\"\n"));
-                assert_eq!(
-                    placed.output_fingerprint(&files, None, DeviceKind::Cpu),
-                    plain.output_fingerprint(&files, None, DeviceKind::Cpu),
-                    "{arch} {device}"
-                );
-                assert_eq!(
-                    placed.config_revision(&files, None),
-                    plain.config_revision(&files, None),
-                    "{arch} {device}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_scan_changes_neither_the_fingerprint_nor_the_config_revision() {
-        for arch in TEXT_ARCHITECTURES {
-            let plain = classifier(arch, "trigger = { labels = [1] }\n");
-            let files = ModelFiles::read(&plain);
-            assert!(plain.config_revision(&files, None).is_some(), "{arch}");
-            let scanned = classifier(
-                arch,
-                "trigger = { labels = [1] }\nscan = { labels = [0, 1], threshold = 0.4 }\n",
-            );
-            assert_eq!(
-                scanned.output_fingerprint(&files, None, DeviceKind::Cpu),
-                plain.output_fingerprint(&files, None, DeviceKind::Cpu),
-                "{arch}"
-            );
-            assert_eq!(
-                scanned.config_revision(&files, None),
-                plain.config_revision(&files, None),
-                "{arch}"
-            );
-        }
-    }
 
     #[test]
     fn inline_id2label_gives_the_labels_with_an_empty_cache() {
@@ -631,55 +510,6 @@ mod tests {
         assert_eq!(names(cfg.labels(&files, None)), Some(expected));
         // Files that hold no taxonomy give none, though the path is set.
         assert_eq!(cfg.labels(&ModelFiles::default(), None), None);
-    }
-
-    #[test]
-    fn a_hub_model_hashes_the_same_with_revision_unset_and_set_to_main() {
-        let files = ModelFiles::default();
-        for arch in TEXT_ARCHITECTURES {
-            let unset = classifier(arch, "");
-            let main = classifier(arch, "revision = \"main\"\n");
-            let pinned = classifier(arch, "revision = \"0123abc\"\n");
-            assert_eq!(unset.revision(), "main");
-            assert_eq!(
-                output_settings(&unset, &files, None),
-                output_settings(&main, &files, None)
-            );
-            assert_eq!(
-                output_settings(&unset, &files, None).unwrap()["revision"],
-                "main"
-            );
-            for device in [DeviceKind::Cpu, DeviceKind::Metal] {
-                assert_eq!(
-                    unset.output_fingerprint(&files, None, device),
-                    main.output_fingerprint(&files, None, device),
-                    "{arch}"
-                );
-            }
-            assert_eq!(
-                unset.config_revision(&files, None),
-                main.config_revision(&files, None),
-                "{arch}"
-            );
-            assert_ne!(
-                unset.config_revision(&files, None),
-                pinned.config_revision(&files, None),
-                "{arch}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_path_model_hashes_no_revision() {
-        let dir = tempfile::tempdir().unwrap();
-        for arch in TEXT_ARCHITECTURES {
-            let cfg = model(&format!(
-                "architecture = \"{arch}\"\npath = {:?}\n",
-                dir.path().display().to_string()
-            ));
-            let settings = output_settings(&cfg, &ModelFiles::default(), None).unwrap();
-            assert!(!settings.contains_key("revision"), "{arch}: {settings:?}");
-        }
     }
 
     const SAMPLING: &str = "[[strategies.s.sampling]]\nstep = 1\nmethod = \"fps\"\nfps = 1.0\n";

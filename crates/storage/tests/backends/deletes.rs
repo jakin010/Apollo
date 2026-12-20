@@ -9,7 +9,7 @@ use apollo_domain::{SystemTimeExt, TaskState};
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::dto::{DeletedTask, TaskInput, TaskQuery, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use apollo_storage::{ClaimMode, Delivery, Fence, Held, Renewal};
 
 use super::results::{TOKEN, claimed_task, lease, slot};

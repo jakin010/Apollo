@@ -33,7 +33,6 @@ impl CalibrationConfig {
         // admission limit must not refuse one (`[app].max_pending` is lifted below).
         m.max_pending = 0;
         cfg.models = BTreeMap::from([(model.to_string(), m)]);
-        cfg.pipelines.clear();
         cfg.plans.clear();
         cfg.webhook = None;
         cfg.metrics.enabled = false;

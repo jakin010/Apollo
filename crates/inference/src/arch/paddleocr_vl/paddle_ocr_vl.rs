@@ -306,10 +306,6 @@ impl PaddleOcrVl {
 }
 
 impl ImageToText for PaddleOcrVl {
-    fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
-        self.read_cancellable(images, &CancelToken::new())
-    }
-
     fn read_cancellable(
         &self, images: &[&DecodedImage], cancel: &CancelToken,
     ) -> Result<Vec<String>, InferenceError> {

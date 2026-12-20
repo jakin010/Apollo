@@ -12,7 +12,7 @@ use apollo_domain::{MediaKind, TaskState};
 
 use crate::dto::{Database, ModelLoad, Preload};
 use crate::lifecycle::{Engine, Lifecycle};
-use crate::load::LoadSnapshot;
+use crate::load_signal::LoadSnapshot;
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, config_in};

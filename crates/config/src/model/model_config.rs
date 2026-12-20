@@ -55,7 +55,7 @@ pub struct ModelConfig {
     /// each of its results (`triggered`), and, in a video scan, what stops the
     /// scan early (with the strategy's `early_exit`), what `confirm` and
     /// `refine` act on, and what marks the scan's segments. For a text model
-    /// classifying text read from a video (a pipeline step's `input`), the
+    /// classifying text read from a video (a plan step `from` an OCR step), the
     /// labels that mark the segments. Not for a model that reads text.
     #[serde(default)]
     pub trigger: Option<TriggerConfig>,

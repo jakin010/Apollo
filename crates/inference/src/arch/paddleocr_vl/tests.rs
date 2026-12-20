@@ -384,11 +384,19 @@ mod tiny {
             height: 28,
             data: (0..56 * 28 * 3u32).map(|i| (i * 37) as u8).collect(),
         };
-        let text = ocr.read(&[&image]).unwrap().remove(0);
+        let text = ocr
+            .read_cancellable(&[&image], &CancelToken::new())
+            .unwrap()
+            .remove(0);
         assert!(!text.is_empty());
         // Each word is one token, and reading stops at `max_tokens`.
         assert!(text.split_whitespace().count() <= 6, "{text}");
-        assert_eq!(ocr.read(&[&image]).unwrap().remove(0), text);
+        assert_eq!(
+            ocr.read_cancellable(&[&image], &CancelToken::new())
+                .unwrap()
+                .remove(0),
+            text
+        );
     }
 
     /// Loaded through the fake hub. A first token is never as likely as
@@ -430,7 +438,7 @@ mod tiny {
     }
 
     #[test]
-    fn a_never_fired_token_reads_every_band_and_the_same_text_as_read() {
+    fn a_never_fired_token_reads_every_band_and_gives_the_text_it_read() {
         let (_hub, ocr) = tiny_ocr();
         let image = banded_image();
         let mut done = Vec::new();
@@ -438,7 +446,6 @@ mod tiny {
             .read_image(&image, &CancelToken::new(), &mut |band| done.push(band))
             .unwrap();
         assert_eq!(done, [0, 1, 2]);
-        assert_eq!(ocr.read(&[&image]).unwrap(), std::slice::from_ref(&text));
         assert_eq!(
             ocr.read_cancellable(&[&image], &CancelToken::new())
                 .unwrap(),

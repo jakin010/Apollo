@@ -1,4 +1,4 @@
-/// A [`Storage::blocklist_changes`](crate::Storage::blocklist_changes) cursor
+/// A [`BlocklistStore::blocklist_changes`](crate::BlocklistStore::blocklist_changes) cursor
 /// and limit as stored values: the hash lowercased like the keys, the limit
 /// bounded.
 pub(crate) struct ChangeCursor {

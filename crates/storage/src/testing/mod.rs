@@ -1,7 +1,8 @@
 //! Test helpers for this crate's and other crates' tests (the `test-util`
-//! feature). `store` holds the new store's scratch databases; the legacy
-//! `SurrealScratch` stays reachable here until Step 7.
+//! feature): throwaway SQLite and SurrealDB databases on the store's schema.
 
-pub mod store;
+mod sqlite_scratch;
+mod surreal_scratch;
 
-pub use crate::legacy::testing::{NAMESPACE, SurrealScratch};
+pub use sqlite_scratch::SqliteScratch;
+pub use surreal_scratch::{NAMESPACE, SurrealScratch};

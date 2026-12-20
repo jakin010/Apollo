@@ -13,7 +13,7 @@ pub enum StorageError {
     #[error("surrealdb error: {0}")]
     Surreal(String),
 
-    /// [`crate::Storage::create_task`]: a task with this id is already stored.
+    /// [`crate::TaskStore::create_task`]: a task with this id is already stored.
     #[error("task '{0}' already exists")]
     TaskExists(String),
 
@@ -34,7 +34,7 @@ pub enum StorageError {
     #[error("invalid stored state: {0}")]
     State(#[from] apollo_domain::ParseStateError),
 
-    /// [`crate::Storage::blocklist_apply`]: the list was never created.
+    /// [`crate::BlocklistStore::blocklist_apply`]: the list was never created.
     #[error("blocklist '{0}' does not exist")]
     NoSuchList(String),
 

@@ -441,7 +441,7 @@ impl ModelConfig {
                     not_for(
                         field,
                         set,
-                        "needs labels; this model reads text (classify it with a pipeline step's `input`)",
+                        "needs labels; this model reads text (classify it with a plan step `from` this one)",
                     );
                 }
             }

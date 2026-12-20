@@ -1,4 +1,4 @@
-//! The new store's scratch databases in `apollo_storage::testing::store`.
+//! The new store's scratch databases in `apollo_storage::testing`.
 
 // Test-only crate: a failed unwrap is a failed test.
 #![allow(clippy::unwrap_used)]
@@ -14,7 +14,7 @@ use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::NAMESPACE;
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
 
 const TTL: Duration = Duration::from_secs(60);

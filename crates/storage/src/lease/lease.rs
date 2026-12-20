@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-/// A claim to write with a task: [`Storage::create_task`] and
-/// [`Storage::claim_task`](crate::Storage::claim_task).
+/// A claim to write with a task: [`TaskStore::create_task`] and
+/// [`LeaseStore::claim_task`](crate::LeaseStore::claim_task).
 ///
-/// [`Storage::create_task`]: crate::Storage::create_task
+/// [`TaskStore::create_task`]: crate::TaskStore::create_task
 #[derive(Debug, Clone, Copy)]
 pub struct Lease<'a> {
     /// The claim: fences the runner's writes.

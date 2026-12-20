@@ -1,13 +1,6 @@
 //! Row types, deserialized from query results and serialized for binds. They
 //! implement `SurrealValue` (by derive); complex fields are opaque JSON
 //! strings.
-// Until each concern's ticket uses its rows. The last Step 4 ticket that edits
-// `dto/` removes this.
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "the concern tickets read and write these rows"
-)]
 
 mod applied_row;
 mod auth_key_row;

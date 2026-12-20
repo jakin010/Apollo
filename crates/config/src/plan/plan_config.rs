@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::plan_error::{PlanError, PlanProblem};
 use super::plan_step::PlanStep;
-use crate::pipeline::StopIf as ConfigStopIf;
+use super::stop_if::StopIf as ConfigStopIf;
 use apollo_domain::model::{CatalogModel, ModelCatalog, ModelLabels, ModelName};
 use apollo_domain::plan::{Plan, Stage, Step, StepName, StopIf, ValueRef};
 use apollo_domain::{ModelInput, OutputKind};

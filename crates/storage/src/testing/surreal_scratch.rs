@@ -1,10 +1,10 @@
-//! Test helpers for other crates' tests (the `test-util` feature): a throwaway
-//! SurrealDB database, like the one the storage contract test uses.
-
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
@@ -12,31 +12,33 @@ use surrealdb::opt::auth::Root;
 use apollo_config::SurrealdbConfig;
 use apollo_domain::SystemTimeExt;
 
-use crate::{Storage, StorageError, SurrealStorage};
+use crate::StorageError;
+use crate::backends::SurrealStorage;
 
 /// The namespace throwaway databases are created in.
 pub const NAMESPACE: &str = "apollo_test";
 
-/// A fresh, migrated database for one test, on the SurrealDB server named by
-/// `APOLLO_TEST_SURREAL_URL` (signed in with `APOLLO_TEST_SURREAL_USER` /
-/// `APOLLO_TEST_SURREAL_PASS` when set). It isn't removed on drop: call
-/// [`SurrealScratch::remove`].
+/// A fresh database for one test on the new store's schema, on the SurrealDB
+/// server named by `APOLLO_TEST_SURREAL_URL` (signed in with
+/// `APOLLO_TEST_SURREAL_USER` / `APOLLO_TEST_SURREAL_PASS` when set). It
+/// isn't removed on drop: run the test through [`SurrealScratch::remove_after`],
+/// or call [`SurrealScratch::remove`].
 pub struct SurrealScratch {
     config: SurrealdbConfig,
-    admin: Surreal<Any>,
+    store: Arc<SurrealStorage>,
+    client: Surreal<Any>,
 }
 
 impl SurrealScratch {
-    /// `None` when `APOLLO_TEST_SURREAL_URL` isn't set, so the test can skip;
-    /// a panic instead when `APOLLO_TEST_REQUIRE_SURREAL` is set.
+    /// A migrated database. `None` when `APOLLO_TEST_SURREAL_URL` isn't set,
+    /// so the test can skip; a panic instead when `APOLLO_TEST_REQUIRE_SURREAL`
+    /// is set.
     pub async fn create() -> Option<Self> {
         let scratch = Self::create_empty().await?;
-        SurrealStorage::connect(&scratch.config)
-            .await
-            .expect("connecting to the test database")
-            .migrate()
-            .await
-            .expect("migrating the test database");
+        if let Err(e) = scratch.store.migrate().await {
+            scratch.remove().await;
+            panic!("migrating the test database: {e}");
+        }
         Some(scratch)
     }
 
@@ -59,7 +61,7 @@ impl SurrealScratch {
             url: url.clone(),
             namespace: NAMESPACE.into(),
             database: format!(
-                "t{}_{nanos}_{}",
+                "s{}_{nanos}_{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
@@ -69,11 +71,11 @@ impl SurrealScratch {
                 .map(Into::into),
         };
 
-        let admin = surrealdb::engine::any::connect(url)
+        let client = surrealdb::engine::any::connect(url)
             .await
             .expect("connecting to APOLLO_TEST_SURREAL_URL");
         if let (Some(username), Some(password)) = (&config.user, &config.password) {
-            admin
+            client
                 .signin(Root {
                     username: username.clone(),
                     password: password.expose().to_owned(),
@@ -89,17 +91,24 @@ impl SurrealScratch {
             config.database
         );
         retry(|| async {
-            admin.query(define.as_str()).await?.check()?;
+            client.query(define.as_str()).await?.check()?;
             Ok(())
         })
         .await
         .expect("creating the test database");
-        admin
+        client
             .use_ns(NAMESPACE)
             .use_db(config.database.clone())
             .await
             .expect("selecting the test database");
-        Some(Self { config, admin })
+        let store = SurrealStorage::connect(&config)
+            .await
+            .expect("connecting to the test database");
+        Some(Self {
+            config,
+            store: Arc::new(store),
+            client,
+        })
     }
 
     /// The `[database.surrealdb]` section for this database.
@@ -107,87 +116,106 @@ impl SurrealScratch {
         self.config.clone()
     }
 
-    /// A task's resume attempt count, which [`Storage`] doesn't read back.
-    pub async fn attempts(&self, task_id: &str) -> u32 {
-        let mut resp = self
-            .admin
-            .query("SELECT VALUE attempts FROM ONLY type::record('task', $tid)")
-            .bind(("tid", task_id.to_string()))
-            .await
-            .expect("reading a task's attempts");
-        let attempts: Option<i64> = resp.take(0).expect("reading a task's attempts");
-        attempts.expect("the task row and its attempts field") as u32
+    /// The new store, connected to this database.
+    pub fn store(&self) -> Arc<SurrealStorage> {
+        self.store.clone()
     }
 
-    /// End a task's lease `ago` ago, as if its holder had stopped renewing
-    /// it then (its claim stays).
-    pub async fn expire_lease(&self, task_id: &str, ago: Duration) {
-        self.admin
-            .query("UPDATE type::record('task', $tid) SET lease_until = time::now() - $ago")
-            .bind(("tid", task_id.to_string()))
-            .bind(("ago", ago))
+    /// A client of its own on this database, for planting and reading rows.
+    pub fn client(&self) -> &Surreal<Any> {
+        &self.client
+    }
+
+    /// A task's attempts.
+    pub async fn attempts(&self, task_id: &str) -> u32 {
+        let attempts: Option<i64> = self
+            .client
+            .query("SELECT VALUE attempts FROM ONLY type::record('tasks', $id)")
+            .bind(("id", task_id.to_string()))
             .await
-            .and_then(surrealdb::IndexedResults::check)
-            .expect("expiring a lease");
+            .expect("reading a task's attempts")
+            .take(0)
+            .expect("reading a task's attempts");
+        u32::try_from(attempts.expect("the task record and its attempts"))
+            .expect("a task's attempts as a u32")
     }
 
     /// Who holds a task's claim (`<node>/<process>`), if anyone, and whether
-    /// its lease is still running.
+    /// its lease is still running on the database clock.
     pub async fn lease(&self, task_id: &str) -> (Option<String>, bool) {
-        let mut resp = self
-            .admin
+        let mut response = self
+            .client
             .query(
-                "SELECT VALUE claimed_by FROM ONLY type::record('task', $tid);
+                "SELECT VALUE claimed_by FROM ONLY type::record('tasks', $id);
                  SELECT VALUE lease_until != NONE AND lease_until > time::now()
-                    FROM ONLY type::record('task', $tid);",
+                    FROM ONLY type::record('tasks', $id);",
             )
-            .bind(("tid", task_id.to_string()))
+            .bind(("id", task_id.to_string()))
             .await
             .expect("reading a lease");
-        let holder: Option<String> = resp.take(0).expect("reading a lease's holder");
-        let live: Option<bool> = resp.take(1).expect("reading a lease's end");
-        (holder, live.expect("the task row"))
+        let holder: Option<String> = response.take(0).expect("reading a lease's holder");
+        let live: Option<bool> = response.take(1).expect("reading a lease's end");
+        (holder, live.expect("the task record"))
     }
 
-    /// Who holds an item's finished-webhook delivery claim, if anyone, and
-    /// whether it is still running.
-    pub async fn delivery_claim(&self, task_id: &str, item: usize) -> (Option<String>, bool) {
-        let mut resp = self
-            .admin
+    /// End a task's lease `ago` ago on the database clock, as if its holder
+    /// had stopped renewing it then (its claim stays).
+    pub async fn expire_lease(&self, task_id: &str, ago: Duration) {
+        let expired: Vec<bool> = self
+            .client
             .query(
-                "SELECT VALUE webhook_claim FROM ONLY type::record('item', [$tid, $idx]);
-                 SELECT VALUE webhook_claim_until != NONE AND webhook_claim_until > time::now()
-                    FROM ONLY type::record('item', [$tid, $idx]);",
+                "UPDATE type::record('tasks', $id) SET lease_until = time::now() - $ago
+                 RETURN VALUE true",
             )
-            .bind(("tid", task_id.to_string()))
-            .bind(("idx", item as i64))
-            .await
-            .expect("reading a delivery claim");
-        let holder: Option<String> = resp.take(0).expect("reading a delivery claim's holder");
-        let live: Option<bool> = resp.take(1).expect("reading a delivery claim's end");
-        (holder, live.expect("the item row"))
-    }
-
-    /// End an item's delivery claim `ago` ago, as if its holder had stopped
-    /// renewing it then (the claim stays).
-    pub async fn expire_delivery_claim(&self, task_id: &str, item: usize, ago: Duration) {
-        self.admin
-            .query(
-                "UPDATE type::record('item', [$tid, $idx])
-                 SET webhook_claim_until = time::now() - $ago",
-            )
-            .bind(("tid", task_id.to_string()))
-            .bind(("idx", item as i64))
+            .bind(("id", task_id.to_string()))
             .bind(("ago", ago))
             .await
-            .and_then(surrealdb::IndexedResults::check)
+            .expect("expiring a lease")
+            .take(0)
+            .expect("expiring a lease");
+        assert_eq!(expired.len(), 1, "the task record");
+    }
+
+    /// Who holds a task's FINISHED-event delivery claim, if anyone, and
+    /// whether it is still running on the database clock.
+    pub async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {
+        let mut response = self
+            .client
+            .query(
+                "SELECT VALUE claim FROM ONLY type::record('outbox', $id);
+                 SELECT VALUE claim_until != NONE AND claim_until > time::now()
+                    FROM ONLY type::record('outbox', $id);",
+            )
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("reading a delivery claim");
+        let holder: Option<String> = response.take(0).expect("reading a delivery claim's holder");
+        let live: Option<bool> = response.take(1).expect("reading a delivery claim's end");
+        (holder, live.expect("the task's outbox record"))
+    }
+
+    /// End a task's delivery claim `ago` ago on the database clock, as if its
+    /// holder had stopped renewing it then (the claim stays).
+    pub async fn expire_outbox_claim(&self, task_id: &str, ago: Duration) {
+        let expired: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('outbox', $id) SET claim_until = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("expiring a delivery claim")
+            .take(0)
             .expect("expiring a delivery claim");
+        assert_eq!(expired.len(), 1, "the task's outbox record");
     }
 
     /// Set blocklist `list`'s record to `version` and `epoch` by hand, as a
     /// restored database or a list made again would have them.
     pub async fn set_blocklist_header(&self, list: &str, version: u64, epoch: &str) {
-        self.admin
+        self.client
             .query("UPDATE type::record('pdq_list', $list) SET version = $version, epoch = $epoch")
             .bind(("list", list.to_string()))
             .bind(("version", version as i64))
@@ -197,9 +225,18 @@ impl SurrealScratch {
             .expect("editing a blocklist's record");
     }
 
+    /// Runs `test`, then drops the database, also when `test` panics.
+    pub async fn remove_after(&self, test: impl Future<Output = ()>) {
+        let run = AssertUnwindSafe(test).catch_unwind().await;
+        self.remove().await;
+        if let Err(panic) = run {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// Drop the database.
     pub async fn remove(&self) {
-        self.admin
+        self.client
             .query(format!(
                 "REMOVE DATABASE IF EXISTS `{}`",
                 self.config.database

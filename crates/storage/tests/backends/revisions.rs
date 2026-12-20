@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use apollo_storage::backends::SurrealStorage;
 use apollo_storage::store::{RevisionStore, Storage};
-use apollo_storage::testing::store::SurrealScratch;
+use apollo_storage::testing::SurrealScratch;
 
 use super::{Backend, Raw, on_every_backend};
 

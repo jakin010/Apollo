@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
 use crate::model::ModelConfig;
-use crate::pipeline::PipelineConfig;
 use crate::plan::PlanConfig;
 use crate::sections::AppConfig;
 use crate::sections::AuthConfig;
@@ -53,8 +52,6 @@ pub struct Config {
     pub blocklist: BlocklistConfig,
     #[serde(default)]
     pub strategies: BTreeMap<String, StrategyConfig>,
-    #[serde(default)]
-    pub pipelines: BTreeMap<String, PipelineConfig>,
     #[serde(default)]
     pub plans: BTreeMap<String, PlanConfig>,
     #[serde(default)]

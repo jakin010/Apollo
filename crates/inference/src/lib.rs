@@ -41,7 +41,7 @@ pub use device::{
     open_device,
 };
 pub use error::{DeviceError, DeviceProblem, FolderChange, InferenceError};
-pub use ext::{DecodedImageExt, ModelConfigExt, PipelineConfigExt};
+pub use ext::{DecodedImageExt, ModelConfigExt};
 pub use model::{
     FileHashCache, FileStamp, Hub, ImageClassifier, ImageToText, LabelDownloadError, LoadedModel,
     ModelFiles, OUTPUT_VERSION, TextClassifier,

@@ -2,7 +2,7 @@
 //!
 //! Each concern's module holds its own `#[tokio::test]` functions, and each
 //! runs its body through [`on_every_backend`], on the scratch databases of
-//! `apollo_storage::testing::store`. SQLite runs against a temp file that is
+//! `apollo_storage::testing`. SQLite runs against a temp file that is
 //! removed afterwards; SurrealDB runs when `APOLLO_TEST_SURREAL_URL` is set, in
 //! a throwaway database of the `apollo_test` namespace that is removed
 //! afterwards. Both are removed also when the body panics.
@@ -34,7 +34,7 @@ use surrealdb::engine::any::Any;
 use apollo_storage::StorageError;
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 
 /// One backend's new, migrated store, and what a test needs to look under it.
 pub(crate) struct Backend {
@@ -116,6 +116,20 @@ async fn surreal_tables(client: &Surreal<Any>) -> BTreeSet<String> {
         .unwrap()
         .into_iter()
         .collect()
+}
+
+/// The item-era store's SQLite tables; the store refuses a database that
+/// holds any of them.
+const ITEM_ERA_SQLITE_TABLES: [&str; 3] = ["items", "model_results", "frames"];
+
+/// Creates `table` as the item-era store left it, as far as `migrate` looks.
+pub(crate) async fn write_item_era_sqlite_table(pool: &SqlitePool, table: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {table} (id TEXT PRIMARY KEY)"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// Runs `body` once per backend, each time on a new, migrated store.
@@ -250,16 +264,21 @@ async fn sqlite_request_ids_are_unique_per_owner_also_without_an_owner() {
 
 #[tokio::test]
 async fn sqlite_migrate_refuses_a_database_the_item_era_store_wrote() {
-    let scratch = SqliteScratch::create_empty().await;
-    let legacy = apollo_storage::SqliteStorage::connect(&scratch.config())
-        .await
-        .unwrap();
-    apollo_storage::Storage::migrate(&legacy).await.unwrap();
-    let error = scratch.store().migrate().await.unwrap_err();
-    assert!(
-        matches!(&error, StorageError::Corrupt(message) if message.contains("`items`")),
-        "{error}"
-    );
+    for table in ITEM_ERA_SQLITE_TABLES {
+        let scratch = SqliteScratch::create_empty().await;
+        write_item_era_sqlite_table(scratch.pool(), table).await;
+        let error = scratch.store().migrate().await.unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Corrupt(message) if message.contains(&format!("`{table}`"))),
+            "{error}"
+        );
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(scratch.pool())
+                .await
+                .unwrap();
+        assert_eq!(tables, [table], "migrate created nothing");
+    }
 }
 
 #[tokio::test]
@@ -355,22 +374,26 @@ async fn surreal_instances_migrating_a_new_database_together_all_succeed() {
 
 #[tokio::test]
 async fn surreal_migrate_refuses_a_database_the_item_era_store_wrote() {
-    let Some(scratch) = SurrealScratch::create_empty().await else {
-        return;
-    };
-    scratch
-        .remove_after(async {
-            let legacy = apollo_storage::SurrealStorage::connect(&scratch.config())
-                .await
-                .unwrap();
-            apollo_storage::Storage::migrate(&legacy).await.unwrap();
-            let error = scratch.store().migrate().await.unwrap_err();
-            assert!(
-                matches!(&error, StorageError::Corrupt(message) if message.contains("`item`")),
-                "{error}"
-            );
-            let tables = surreal_tables(scratch.client()).await;
-            assert!(!tables.contains("tasks"), "{tables:?}");
-        })
-        .await;
+    for table in ["item", "model_result", "frame"] {
+        let Some(scratch) = SurrealScratch::create_empty().await else {
+            return;
+        };
+        scratch
+            .remove_after(async {
+                scratch
+                    .client()
+                    .query(format!("DEFINE TABLE {table} SCHEMALESS"))
+                    .await
+                    .and_then(surrealdb::IndexedResults::check)
+                    .unwrap();
+                let error = scratch.store().migrate().await.unwrap_err();
+                assert!(
+                    matches!(&error, StorageError::Corrupt(message) if message.contains(&format!("`{table}`"))),
+                    "{error}"
+                );
+                let tables = surreal_tables(scratch.client()).await;
+                assert_eq!(tables, BTreeSet::from([table.to_string()]), "migrate defined nothing");
+            })
+            .await;
+    }
 }

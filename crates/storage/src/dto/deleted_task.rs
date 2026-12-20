@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// What [`Storage::delete_task`](crate::Storage::delete_task) did.
+/// What [`TaskStore::delete_task`](crate::TaskStore::delete_task) did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeletedTask {
     /// Whether this call deleted anything: `false` when the task was deleted

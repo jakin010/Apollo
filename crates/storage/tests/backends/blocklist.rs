@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use apollo_domain::{BlockedHash, BlocklistChange};
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use apollo_storage::{ListVersion, StorageError};
 
 use super::{Backend, Raw, on_every_backend};

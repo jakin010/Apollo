@@ -47,7 +47,7 @@ impl DeviceNumerics {
     }
 
     /// `cpu-<arch>` and the speed features in use: those compiled in, where
-    /// they apply at run time. The output fingerprint's CPU string.
+    /// they apply at run time. The CPU part of `sr1`'s numerics.
     pub(crate) fn cpu_flags() -> String {
         let mut cpu = format!("cpu-{}", std::env::consts::ARCH);
         let avx512 = cfg!(feature = "avx512") && x86_has("avx512f");

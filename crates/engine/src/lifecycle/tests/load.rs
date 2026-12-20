@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use super::fixture::{Tiny, classify};
 use crate::dto::{Database, ModelLoad, Preload};
 use crate::lifecycle::{Engine, Lifecycle};
-use crate::load::{LoadSnapshot, Sampler};
+use crate::load_signal::{LoadSnapshot, Sampler};
 use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, ORDERED};
 use crate::testing::held_load::engine_with_load_hook;

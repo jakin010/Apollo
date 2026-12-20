@@ -226,10 +226,6 @@ pub(super) fn combine(
 }
 
 impl TextClassifier for TextModel {
-    fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
-        self.classify_cancellable(texts, &CancelToken::new())
-    }
-
     fn classify_cancellable(
         &self, texts: &[&str], cancel: &CancelToken,
     ) -> Result<Vec<Classification>, InferenceError> {

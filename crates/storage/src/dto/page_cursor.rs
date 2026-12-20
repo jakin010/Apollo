@@ -1,6 +1,6 @@
 use super::ChangeCursor;
 
-/// A [`Storage::blocklist_page`](crate::Storage::blocklist_page) cursor and
+/// A [`BlocklistStore::blocklist_page`](crate::BlocklistStore::blocklist_page) cursor and
 /// limit as stored values (see [`ChangeCursor`]).
 pub(crate) struct PageCursor {
     pub(crate) after: String,

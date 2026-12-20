@@ -98,7 +98,7 @@ fn a_plan_compiles_to_its_stages_with_names_and_sources_filled_in() {
 }
 
 #[test]
-fn a_stop_if_threshold_defaults_as_a_pipelines_does() {
+fn a_stop_if_threshold_defaults_to_a_triggers() {
     let compiled = plan(
         r#"
         [[plans.p.stages]]
@@ -456,4 +456,16 @@ fn a_plan_round_trips_through_toml() {
     let text = toml::to_string(&config).unwrap();
     let again: Config = text.parse().unwrap();
     assert_eq!(again.plans, config.plans);
+}
+
+#[test]
+fn a_stop_if_with_an_unknown_key_fails_to_load_naming_the_key() {
+    let err = r#"
+        [[plans.p.stages]]
+        steps = [{ model = "nsfw", stop_if = { labels = [1], order = 1 } }]
+        "#
+    .parse::<Config>()
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown field `order`"), "{err}");
 }

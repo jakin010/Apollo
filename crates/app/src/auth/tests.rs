@@ -198,7 +198,7 @@ fn accepts(auth: &mut apollo_server::AuthInterceptor, token: &str) -> bool {
 /// apply each other's revocations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instances_sharing_a_database_accept_the_same_tokens() {
-    let Some(scratch) = apollo_storage::testing::store::SurrealScratch::create().await else {
+    let Some(scratch) = apollo_storage::testing::SurrealScratch::create().await else {
         return;
     };
     let config = scratch.config();

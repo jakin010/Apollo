@@ -8,9 +8,9 @@ use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::StorageError;
 use apollo_storage::dto::TaskInput;
 use apollo_storage::store::{Storage, connect_shared, open};
-use apollo_storage::testing::store::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 
-use super::surreal_tables;
+use super::{surreal_tables, write_item_era_sqlite_table};
 
 fn sqlite_config(sqlite: SqliteConfig) -> DatabaseConfig {
     DatabaseConfig {
@@ -56,10 +56,7 @@ async fn open_on_a_migrated_sqlite_file_keeps_its_tasks() {
 #[tokio::test]
 async fn open_refuses_a_sqlite_file_the_item_era_store_wrote() {
     let scratch = SqliteScratch::create_empty().await;
-    let legacy = apollo_storage::open(&sqlite_config(scratch.config()))
-        .await
-        .unwrap();
-    drop(legacy);
+    write_item_era_sqlite_table(scratch.pool(), "items").await;
     let error = open(&sqlite_config(scratch.config())).await.err().unwrap();
     assert!(matches!(error, StorageError::Corrupt(_)), "{error}");
 }

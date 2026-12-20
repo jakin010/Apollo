@@ -24,7 +24,7 @@ use apollo_config::{Backend, DatabaseConfig};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind, Url};
 use apollo_storage::StorageError;
 use apollo_storage::dto::TaskInput;
-use apollo_storage::testing::store::SurrealScratch;
+use apollo_storage::testing::SurrealScratch;
 
 /// The time limit the test runs with.
 const LIMIT: Duration = Duration::from_secs(1);

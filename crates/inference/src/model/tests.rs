@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use apollo_config::{LabelMap, ModelConfig, PipelineConfig, StrategyConfig};
+use apollo_config::{LabelMap, ModelConfig, StrategyConfig};
 
 use crate::testing::model;
-use crate::{DeviceKind, ModelConfigExt, ModelFiles, PipelineConfigExt};
+use crate::{DeviceNumerics, ModelConfigExt, ModelFiles};
 
 fn strategy(toml: &str) -> StrategyConfig {
     format!("[models.m]\narchitecture = \"vit\"\nrepo = \"r\"\n[strategies.s]\n{toml}")
@@ -26,55 +26,34 @@ fn list(text: &str) -> ModelFiles {
     }
 }
 
-fn fp(cfg: &ModelConfig, files: &ModelFiles, s: Option<&StrategyConfig>) -> String {
-    cfg.output_fingerprint(files, s, DeviceKind::Cpu).unwrap()
+/// `sr1` on the CPU and `mr1` of `cfg` with `files` and strategy `s`.
+fn keys(cfg: &ModelConfig, files: &ModelFiles, s: Option<&StrategyConfig>) -> (String, String) {
+    let cpu = DeviceNumerics::from(&candle_core::Device::Cpu);
+    (cfg.sr1(files, s, &cpu).unwrap(), cfg.mr1(files, s).unwrap())
+}
+
+/// Asserts that `changed` differs from `base` in both `sr1` and `mr1`.
+fn assert_both_differ(changed: &(String, String), base: &(String, String), what: &str) {
+    assert_ne!(changed.0, base.0, "sr1: {what}");
+    assert_ne!(changed.1, base.1, "mr1: {what}");
 }
 
 #[test]
-fn a_fingerprint_is_stable() {
-    // pdq has no numerics, so this holds in every build. A change here
-    // changes every model's cache key: bump OUTPUT_VERSION (or, for pdq
-    // alone, PDQ_OUTPUT_VERSION) only when outputs change, and expect
-    // this value to move with it.
+fn a_file_list_hashes_the_same_whether_it_says_so_or_not() {
     assert_eq!(
-        fp(&model(PDQ), &list("ab 1\n"), None),
-        "fp1:7c19cfaa0867dd44f31d04605e594f2ba1483c4cf79451b74cdecb63426d14e4"
-    );
-    // A trigger, with the key it has always had.
-    assert_eq!(
-        fp(
-            &model(&format!("{PDQ}trigger = {{ labels = [1] }}\n")),
-            &list("ab 1\n"),
-            None
-        ),
-        "fp1:dcf0e95c4b0865ae5fc2c2e6a62e402af38f63da2168da3b370baf82e6622327"
-    );
-}
-
-#[test]
-fn a_list_in_the_database_is_not_cached() {
-    let db = model(
-        "architecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
-         categories = { 1 = \"known\" }\n",
-    );
-    assert_eq!(
-        db.output_fingerprint(&ModelFiles::default(), None, DeviceKind::Cpu),
-        None
-    );
-    // A file list says so or not: the same key.
-    assert_eq!(
-        fp(
+        keys(
             &model(&format!("{PDQ}hash_source = \"file\"\n")),
             &list("ab 1\n"),
             None
         ),
-        fp(&model(PDQ), &list("ab 1\n"), None)
+        keys(&model(PDQ), &list("ab 1\n"), None)
     );
 }
 
 #[test]
-fn output_settings_change_the_fingerprint() {
-    let base_vit = fp(&model(VIT), &ModelFiles::default(), None);
+fn output_settings_change_sr1_and_mr1() {
+    let none = ModelFiles::default();
+    let base_vit = keys(&model(VIT), &none, None);
     for change in [
         "architecture = \"siglip\"\nrepo = \"org/vit\"\n",
         "architecture = \"vit\"\nrepo = \"org/other\"\n",
@@ -87,36 +66,17 @@ fn output_settings_change_the_fingerprint() {
         "multi_label = false\n",
         "max_pixels = 1000\n",
         "min_confidence = 0.3\n",
-        "trigger = { labels = [1] }\n",
-        "trigger = { labels = [1], threshold = 0.9 }\n",
     ] {
         let toml = if change.starts_with("architecture") {
             change.to_string()
         } else {
             format!("{VIT}{change}")
         };
-        assert_ne!(
-            fp(&model(&toml), &ModelFiles::default(), None),
-            base_vit,
-            "{change}"
-        );
+        assert_both_differ(&keys(&model(&toml), &none, None), &base_vit, change);
     }
-    // Each trigger field on its own.
-    assert_ne!(
-        fp(
-            &model(&format!("{VIT}trigger = {{ labels = [1] }}\n")),
-            &ModelFiles::default(),
-            None
-        ),
-        fp(
-            &model(&format!("{VIT}trigger = {{ labels = [2] }}\n")),
-            &ModelFiles::default(),
-            None
-        ),
-    );
 
     let files = list("ab 1\n");
-    let base_pdq = fp(&model(PDQ), &files, None);
+    let base_pdq = keys(&model(PDQ), &files, None);
     for change in [
         "max_distance = 10\n",
         "min_quality = 10\n",
@@ -125,43 +85,53 @@ fn output_settings_change_the_fingerprint() {
         "emit_hashes = true\n",
         "emit_hashes = false\n",
     ] {
-        assert_ne!(
-            fp(&model(&format!("{PDQ}{change}")), &files, None),
-            base_pdq,
-            "{change}"
+        assert_both_differ(
+            &keys(&model(&format!("{PDQ}{change}")), &files, None),
+            &base_pdq,
+            change,
         );
     }
     // An explicit default isn't taken for an unset one.
-    assert_ne!(
-        fp(
+    assert_both_differ(
+        &keys(
             &model(&format!("{PDQ}match_rotations = true\n")),
             &files,
-            None
+            None,
         ),
-        fp(
+        &keys(
             &model(&format!("{PDQ}match_rotations = false\n")),
             &files,
-            None
+            None,
         ),
+        "match_rotations",
     );
     let other_categories = PDQ.replace("1 = \"known\"", "1 = \"other\"");
-    assert_ne!(fp(&model(&other_categories), &files, None), base_pdq);
+    assert_both_differ(
+        &keys(&model(&other_categories), &files, None),
+        &base_pdq,
+        "categories",
+    );
     // The files' contents.
-    assert_ne!(fp(&model(PDQ), &list("ab 2\n"), None), base_pdq);
+    assert_both_differ(
+        &keys(&model(PDQ), &list("ab 2\n"), None),
+        &base_pdq,
+        "the list's contents",
+    );
     let siglip = "architecture = \"siglip\"\nrepo = \"org/s\"\ntaxonomy_file = \"/t.toml\"\n";
     let taxonomy = |text: &str| ModelFiles {
         taxonomy: Some(Arc::from(text)),
         ..ModelFiles::default()
     };
-    assert_ne!(
-        fp(&model(siglip), &taxonomy("a"), None),
-        fp(&model(siglip), &taxonomy("b"), None)
+    assert_both_differ(
+        &keys(&model(siglip), &taxonomy("a"), None),
+        &keys(&model(siglip), &taxonomy("b"), None),
+        "the taxonomy's contents",
     );
 
     // The strategy's contents.
     let s = strategy(SAMPLING);
-    let with = fp(&model(VIT), &ModelFiles::default(), Some(&s));
-    assert_ne!(with, base_vit);
+    let with = keys(&model(VIT), &none, Some(&s));
+    assert_both_differ(&with, &base_vit, "a strategy");
     for change in [
         "aggregation = \"max\"\n",
         "early_exit = true\n",
@@ -170,11 +140,7 @@ fn output_settings_change_the_fingerprint() {
         "max_frames = 10\n",
     ] {
         let s = strategy(&format!("{change}{SAMPLING}"));
-        assert_ne!(
-            fp(&model(VIT), &ModelFiles::default(), Some(&s)),
-            with,
-            "{change}"
-        );
+        assert_both_differ(&keys(&model(VIT), &none, Some(&s)), &with, change);
     }
     for sampling in [
         SAMPLING.replace("fps = 1.0", "fps = 2.0"),
@@ -182,51 +148,13 @@ fn output_settings_change_the_fingerprint() {
         format!("{SAMPLING}random = true\n"),
     ] {
         let s = strategy(&sampling);
-        assert_ne!(
-            fp(&model(VIT), &ModelFiles::default(), Some(&s)),
-            with,
-            "{sampling}"
-        );
+        assert_both_differ(&keys(&model(VIT), &none, Some(&s)), &with, &sampling);
     }
-
-    // The batch size, for a scan that confirms its triggers.
-    let confirming = strategy(&format!("confirm = 1\n{SAMPLING}"));
-    assert_ne!(
-        fp(
-            &model(&format!("{VIT}max_concurrent = 1\n")),
-            &ModelFiles::default(),
-            Some(&confirming)
-        ),
-        fp(
-            &model(&format!("{VIT}max_concurrent = 8\n")),
-            &ModelFiles::default(),
-            Some(&confirming)
-        ),
-    );
-    assert_eq!(
-        fp(
-            &model(&format!("{VIT}max_concurrent = 1\n")),
-            &ModelFiles::default(),
-            Some(&s)
-        ),
-        fp(
-            &model(&format!("{VIT}max_concurrent = 8\n")),
-            &ModelFiles::default(),
-            Some(&s)
-        ),
-        "without confirmation"
-    );
-
-    // The device, for a model the device computes.
-    assert_ne!(
-        model(VIT).output_fingerprint(&ModelFiles::default(), None, DeviceKind::Cuda),
-        Some(base_vit)
-    );
 }
 
 #[test]
-fn other_settings_keep_the_fingerprint() {
-    let base = fp(&model(VIT), &ModelFiles::default(), None);
+fn other_settings_keep_sr1_and_mr1() {
+    let base = keys(&model(VIT), &ModelFiles::default(), None);
     for change in [
         "enabled = true\n",
         "keep_in_memory = true\n",
@@ -237,7 +165,7 @@ fn other_settings_keep_the_fingerprint() {
         "video_strategy = \"s\"\n",
     ] {
         assert_eq!(
-            fp(
+            keys(
                 &model(&format!("{VIT}{change}")),
                 &ModelFiles::default(),
                 None
@@ -249,159 +177,17 @@ fn other_settings_keep_the_fingerprint() {
     // A file at another path, with the same contents.
     let files = list("ab 1\n");
     assert_eq!(
-        fp(
+        keys(
             &model(&PDQ.replace("/a/list.txt", "/b/other.txt")),
             &files,
             None
         ),
-        fp(&model(PDQ), &files, None)
-    );
-    // pdq computes the same on any device.
-    assert_eq!(
-        model(PDQ).output_fingerprint(&files, None, DeviceKind::Cuda),
-        model(PDQ).output_fingerprint(&files, None, DeviceKind::Cpu)
+        keys(&model(PDQ), &files, None)
     );
 }
 
 #[test]
-fn an_unread_file_gives_no_fingerprint() {
-    assert_eq!(
-        model(PDQ).output_fingerprint(&ModelFiles::default(), None, DeviceKind::Cpu),
-        None
-    );
-    assert_eq!(
-        model(PDQ).config_revision(&ModelFiles::default(), None),
-        None
-    );
-}
-
-fn rev(cfg: &ModelConfig, files: &ModelFiles, s: Option<&StrategyConfig>) -> String {
-    cfg.config_revision(files, s).unwrap()
-}
-
-#[test]
-fn a_config_revision_is_stable() {
-    // The same in every build, on every device: a client compares it with
-    // the revisions stored with results. Bump REVISION_VERSION only when
-    // the same config hashes differently, and expect this to move with
-    // OUTPUT_VERSION and PDQ_RESULT_VERSION (not PDQ_OUTPUT_VERSION: the
-    // pdq value is the same as before `matches` were added).
-    assert_eq!(
-        rev(&model(PDQ), &list("ab 1\n"), None),
-        "cfg1:dce3de2ec92df3876867a4a27fa977167a94cd1e1ba88e61b7b0429c50fcf2ec"
-    );
-    // A model computed on the device, whatever this build's CPU features.
-    assert_eq!(
-        rev(&model(VIT), &ModelFiles::default(), None),
-        "cfg1:0aada7424dbc1d19d2d687174db05e703b52fa5b305bbd29b0527bb2079f5acb"
-    );
-}
-
-#[test]
-fn a_config_revision_leaves_out_the_device() {
-    let vit = model(VIT);
-    let files = ModelFiles::default();
-    let r = rev(&vit, &files, None);
-    assert!(r.starts_with("cfg1:") && r.len() == 5 + 64, "{r}");
-    // The fingerprint names what computes the numbers; the revision does
-    // not, so instances on other devices or CPUs agree on it.
-    assert_ne!(
-        vit.output_fingerprint(&files, None, DeviceKind::Cuda),
-        vit.output_fingerprint(&files, None, DeviceKind::Cpu)
-    );
-    for device in [DeviceKind::Cpu, DeviceKind::Cuda, DeviceKind::Metal] {
-        let fp = vit.output_fingerprint(&files, None, device).unwrap();
-        assert_ne!(fp, r, "a revision is not a fingerprint");
-    }
-    assert_eq!(vit.config_revision(&files, None), Some(r));
-}
-
-#[test]
-fn output_settings_change_the_config_revision() {
-    let base = rev(&model(VIT), &ModelFiles::default(), None);
-    for change in [
-        "revision = \"0123abc\"\n",
-        "score_threshold = 0.4\n",
-        "trigger = { labels = [1] }\n",
-        "labels = [\"a\"]\n",
-    ] {
-        assert_ne!(
-            rev(
-                &model(&format!("{VIT}{change}")),
-                &ModelFiles::default(),
-                None
-            ),
-            base,
-            "{change}"
-        );
-    }
-    // A trigger's threshold on its own.
-    assert_ne!(
-        rev(
-            &model(&format!(
-                "{VIT}trigger = {{ labels = [1], threshold = 0.8 }}\n"
-            )),
-            &ModelFiles::default(),
-            None
-        ),
-        rev(
-            &model(&format!(
-                "{VIT}trigger = {{ labels = [1], threshold = 0.9 }}\n"
-            )),
-            &ModelFiles::default(),
-            None
-        ),
-    );
-    // The video strategy's contents, and the files' contents.
-    assert_ne!(
-        rev(
-            &model(VIT),
-            &ModelFiles::default(),
-            Some(&strategy(SAMPLING))
-        ),
-        base
-    );
-    assert_ne!(
-        rev(&model(PDQ), &list("ab 2\n"), None),
-        rev(&model(PDQ), &list("ab 1\n"), None)
-    );
-}
-
-#[test]
-fn other_settings_keep_the_config_revision() {
-    let base = rev(&model(VIT), &ModelFiles::default(), None);
-    for change in [
-        "enabled = true\n",
-        "keep_in_memory = true\n",
-        "max_concurrent = 7\n",
-        "timeout = 5\n",
-        "max_pending = 3\n",
-        "video_strategy = \"s\"\n",
-    ] {
-        assert_eq!(
-            rev(
-                &model(&format!("{VIT}{change}")),
-                &ModelFiles::default(),
-                None
-            ),
-            base,
-            "{change}"
-        );
-    }
-    // A file at another path, with the same contents.
-    let files = list("ab 1\n");
-    assert_eq!(
-        rev(
-            &model(&PDQ.replace("/a/list.txt", "/b/other.txt")),
-            &files,
-            None
-        ),
-        rev(&model(PDQ), &files, None)
-    );
-}
-
-#[test]
-fn a_list_in_the_database_has_a_config_revision() {
+fn a_list_in_the_database_has_an_mr1_that_follows_the_list_and_its_settings() {
     let db = |list: &str, distance: u32| {
         model(&format!(
             "architecture = \"pdq\"\nhash_source = \"database\"\nlist = \"{list}\"\n\
@@ -409,67 +195,14 @@ fn a_list_in_the_database_has_a_config_revision() {
         ))
     };
     let files = ModelFiles::default();
-    let known = rev(&db("known", 31), &files, None);
+    let mr1 = |cfg: ModelConfig| cfg.mr1(&files, None).unwrap();
+    let known = mr1(db("known", 31));
     // The list it is matched against, and its settings, change it.
-    assert_ne!(rev(&db("other", 31), &files, None), known);
-    assert_ne!(rev(&db("known", 20), &files, None), known);
+    assert_ne!(mr1(db("other", 31)), known);
+    assert_ne!(mr1(db("known", 20)), known);
     // Its results are still not cached.
-    assert_eq!(
-        db("known", 31).output_fingerprint(&files, None, DeviceKind::Cpu),
-        None
-    );
-}
-
-fn pipeline(toml: &str) -> PipelineConfig {
-    format!(
-        "[models.a]\narchitecture = \"vit\"\nrepo = \"r\"\n\
-         [models.b]\narchitecture = \"vit\"\nrepo = \"r\"\n\
-         [models.c]\narchitecture = \"vit\"\nrepo = \"r\"\n{toml}"
-    )
-    .parse::<apollo_config::Config>()
-    .unwrap()
-    .pipelines
-    .remove("p")
-    .unwrap()
-}
-
-#[test]
-fn a_pipeline_revision_follows_its_steps() {
-    let base = pipeline(
-        "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
-         stop_if = { labels = [1, 2], threshold = 0.9 }\n\
-         [[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 2\n",
-    );
-    let r = base.revision();
-    assert!(r.starts_with("pl1:") && r.len() == 4 + 64, "{r}");
-    // Written another way, the same pipeline: steps renumbered and listed
-    // out of order, a step's models in another order, the gate naming
-    // the step's only model, its labels in another order.
-    let same = pipeline(
-        "[[pipelines.p.steps]]\nmodel = [\"c\", \"b\"]\norder = 20\n\
-         [[pipelines.p.steps]]\nmodel = \"a\"\norder = 10\n\
-         stop_if = { model = \"a\", labels = [2, 1], threshold = 0.9 }\n",
-    );
-    assert_eq!(same.revision(), r);
-    for other in [
-        // Another threshold.
-        "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
-         stop_if = { labels = [1, 2], threshold = 0.8 }\n\
-         [[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 2\n",
-        // No gate.
-        "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
-         [[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 2\n",
-        // Another order.
-        "[[pipelines.p.steps]]\nmodel = [\"b\", \"c\"]\norder = 1\n\
-         [[pipelines.p.steps]]\nmodel = \"a\"\norder = 2\n\
-         stop_if = { labels = [1, 2], threshold = 0.9 }\n",
-        // A model fewer.
-        "[[pipelines.p.steps]]\nmodel = \"a\"\norder = 1\n\
-         stop_if = { labels = [1, 2], threshold = 0.9 }\n\
-         [[pipelines.p.steps]]\nmodel = \"b\"\norder = 2\n",
-    ] {
-        assert_ne!(pipeline(other).revision(), r, "{other}");
-    }
+    let cpu = DeviceNumerics::from(&candle_core::Device::Cpu);
+    assert_eq!(db("known", 31).sr1(&files, None, &cpu), None);
 }
 
 #[test]
@@ -506,22 +239,23 @@ fn with_labels_file(path: &std::path::Path, inline: Option<&str>) -> ModelConfig
     ))
 }
 
-fn fp_rev(cfg: &ModelConfig, files: &ModelFiles) -> (String, String) {
-    (fp(cfg, files, None), rev(cfg, files, None))
+/// [`keys`] without a strategy.
+fn unscanned_keys(cfg: &ModelConfig, files: &ModelFiles) -> (String, String) {
+    keys(cfg, files, None)
 }
 
 #[test]
-fn configured_labels_change_the_fingerprint_and_revision() {
+fn configured_labels_change_sr1_and_mr1() {
     let none = ModelFiles::default();
-    let base = fp_rev(&model(VIT), &none);
+    let base = unscanned_keys(&model(VIT), &none);
     let ab = labelled("id2label = { 0 = \"a\", 1 = \"b\" }\n");
     let ac = labelled("id2label = { 0 = \"a\", 1 = \"c\" }\n");
-    assert_ne!(fp_rev(&ab, &none), base);
-    assert_ne!(fp_rev(&ac, &none), fp_rev(&ab, &none));
+    assert_ne!(unscanned_keys(&ab, &none), base);
+    assert_ne!(unscanned_keys(&ac, &none), unscanned_keys(&ab, &none));
     // Pinned: the map hashes as its names in id order, under `id2label`.
     assert_eq!(
-        rev(&ab, &none, None),
-        "cfg1:2941cab575508896f3843de4a35738233e5e544d5ad65c9b8f658be5fb633cf1"
+        ab.mr1(&none, None).unwrap(),
+        "mr1:2941cab575508896f3843de4a35738233e5e544d5ad65c9b8f658be5fb633cf1"
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -530,17 +264,20 @@ fn configured_labels_change_the_fingerprint_and_revision() {
     std::fs::write(&path, r#"{"0": "a", "1": "b"}"#).unwrap();
     let files_ab = ModelFiles::read(&cfg);
     assert_eq!(files_ab.labels.as_ref().map(LabelMap::len), Some(2));
-    assert_ne!(fp_rev(&cfg, &files_ab), base);
+    assert_ne!(unscanned_keys(&cfg, &files_ab), base);
     std::fs::write(&path, r#"{"0": "a", "1": "c"}"#).unwrap();
     let files_ac = ModelFiles::read(&cfg);
     assert_ne!(files_ac, files_ab);
-    assert_ne!(fp_rev(&cfg, &files_ac), fp_rev(&cfg, &files_ab));
+    assert_ne!(
+        unscanned_keys(&cfg, &files_ac),
+        unscanned_keys(&cfg, &files_ab)
+    );
 }
 
 #[test]
 fn the_same_labels_hash_the_same_from_either_key() {
     let none = ModelFiles::default();
-    let inline = fp_rev(&labelled("id2label = { 0 = \"a\", 1 = \"b\" }\n"), &none);
+    let inline = unscanned_keys(&labelled("id2label = { 0 = \"a\", 1 = \"b\" }\n"), &none);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("labels.json");
     let cfg = with_labels_file(&path, None);
@@ -553,7 +290,11 @@ fn the_same_labels_hash_the_same_from_either_key() {
         r#"{"id2label": {"0": "a", "1": "b"}, "hidden_size": 1024, "label2id": {}}"#,
     ] {
         std::fs::write(&path, json).unwrap();
-        assert_eq!(fp_rev(&cfg, &ModelFiles::read(&cfg)), inline, "{json}");
+        assert_eq!(
+            unscanned_keys(&cfg, &ModelFiles::read(&cfg)),
+            inline,
+            "{json}"
+        );
     }
 }
 
@@ -561,7 +302,7 @@ fn the_same_labels_hash_the_same_from_either_key() {
 fn a_labels_file_that_id2label_overrides_is_not_read_or_hashed() {
     let inline = "{ 0 = \"a\", 1 = \"b\" }";
     let alone = labelled(&format!("id2label = {inline}\n"));
-    let expected = fp_rev(&alone, &ModelFiles::default());
+    let expected = unscanned_keys(&alone, &ModelFiles::default());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("labels.json");
     let cfg = with_labels_file(&path, Some(inline));
@@ -578,12 +319,12 @@ fn a_labels_file_that_id2label_overrides_is_not_read_or_hashed() {
         let files = ModelFiles::read(&cfg);
         assert_eq!(files, ModelFiles::default(), "{contents:?}");
         assert_eq!(files.reason(&path.display().to_string()), "");
-        assert_eq!(fp_rev(&cfg, &files), expected, "{contents:?}");
+        assert_eq!(unscanned_keys(&cfg, &files), expected, "{contents:?}");
     }
 }
 
 #[test]
-fn a_labels_file_that_cannot_be_read_or_parsed_gives_no_fingerprint() {
+fn a_labels_file_that_cannot_be_read_or_parsed_gives_neither_sr1_nor_mr1() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("labels.json");
     let cfg = with_labels_file(&path, None);
@@ -603,8 +344,9 @@ fn a_labels_file_that_cannot_be_read_or_parsed_gives_no_fingerprint() {
         assert_eq!(files.labels, None);
         let reason = files.reason(&path.display().to_string());
         assert!(reason.contains(why), "{why}: {reason}");
-        assert_eq!(cfg.output_fingerprint(&files, None, DeviceKind::Cpu), None);
-        assert_eq!(cfg.config_revision(&files, None), None);
+        let cpu = DeviceNumerics::from(&candle_core::Device::Cpu);
+        assert_eq!(cfg.sr1(&files, None, &cpu), None);
+        assert_eq!(cfg.mr1(&files, None), None);
     }
 }
 
@@ -651,6 +393,7 @@ mod folder {
 
     use apollo_config::ModelConfig;
     use apollo_domain::DecodedImage;
+    use apollo_domain::cancel::CancelToken;
 
     use crate::arch::vit::VitClassifier;
     use crate::model::ModelSource;
@@ -786,7 +529,10 @@ mod folder {
         else {
             panic!("bert is a text classifier");
         };
-        assert_eq!(bert.classify(&["hello"]).unwrap().len(), 1);
+        let classified = bert
+            .classify_cancellable(&["hello"], &CancelToken::new())
+            .unwrap();
+        assert_eq!(classified.len(), 1);
     }
 
     #[test]
@@ -1051,66 +797,6 @@ mod folder {
         let stamp = stamps["model.safetensors"];
         assert_eq!(stamp.size, target.len());
         assert_eq!(stamp.modified, target.modified().ok());
-    }
-}
-
-mod cancel {
-    use apollo_domain::cancel::CancelToken;
-    use apollo_domain::{Classification, DecodedImage, Label};
-
-    use crate::{ImageToText, InferenceError, TextClassifier};
-
-    /// Implements only the token-less methods, as the engine's fakes do.
-    struct Plain;
-
-    impl ImageToText for Plain {
-        fn read(&self, images: &[&DecodedImage]) -> Result<Vec<String>, InferenceError> {
-            Ok(images.iter().map(|i| i.width.to_string()).collect())
-        }
-    }
-
-    impl TextClassifier for Plain {
-        fn classify(&self, texts: &[&str]) -> Result<Vec<Classification>, InferenceError> {
-            Ok(texts.iter().map(|_| Classification::default()).collect())
-        }
-
-        fn labels(&self) -> &[Label] {
-            &[]
-        }
-    }
-
-    fn image() -> DecodedImage {
-        DecodedImage {
-            width: 1,
-            height: 1,
-            data: vec![0; 3],
-        }
-    }
-
-    #[test]
-    fn by_default_a_never_fired_token_reads_and_classifies_like_the_plain_methods() {
-        let token = CancelToken::new();
-        assert_eq!(
-            Plain.read_cancellable(&[&image()], &token).unwrap(),
-            Plain.read(&[&image()]).unwrap()
-        );
-        assert_eq!(
-            Plain.classify_cancellable(&["a", "b"], &token).unwrap(),
-            Plain.classify(&["a", "b"]).unwrap()
-        );
-    }
-
-    #[test]
-    fn by_default_a_fired_token_is_cancelled_before_the_run() {
-        let token = CancelToken::new();
-        token.cancel();
-        let read = Plain.read_cancellable(&[&image()], &token);
-        assert!(matches!(read, Err(InferenceError::Cancelled)), "{read:?}");
-        let classified = Plain.classify_cancellable(&["a"], &token);
-        assert!(
-            matches!(classified, Err(InferenceError::Cancelled)),
-            "{classified:?}"
-        );
     }
 }
 

@@ -3,6 +3,7 @@ use std::path::Path;
 use candle_core::Device;
 
 use apollo_config::{LabelMap, ModelConfig};
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::{Architecture, DecodedImage, Label};
 
 use super::{ImageClassifier, ImageToText, ModelFiles, TextClassifier};
@@ -125,7 +126,9 @@ impl LoadedModel {
                 };
                 m.classify(&[&warm]).map(drop)
             }
-            LoadedModel::Text(m) => m.classify(&["warm up"]).map(drop),
+            LoadedModel::Text(m) => m
+                .classify_cancellable(&["warm up"], &CancelToken::new())
+                .map(drop),
             LoadedModel::ImageToText(m) => m.warm_up(),
         }
     }

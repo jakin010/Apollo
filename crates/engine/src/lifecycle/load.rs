@@ -10,7 +10,7 @@ use super::Engine;
 use super::engine::Inner;
 use crate::dto::{ModelLoad, Preload};
 use crate::limits::memory;
-use crate::load::{Contact, Inputs, Sampler};
+use crate::load_signal::{Contact, Inputs, Sampler};
 
 /// How often the load is sampled.
 const PERIOD: Duration = Duration::from_secs(1);

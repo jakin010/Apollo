@@ -14,6 +14,7 @@
 // A test binary: a failed unwrap is a failed test.
 #![allow(clippy::unwrap_used)]
 
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::{Classification, DecodedImage};
 use apollo_inference::testing::{
     TEXT_ARCHITECTURES, TEXT_VOCAB, TestDevice, folder_classifier, model_folder, text_config,
@@ -122,10 +123,15 @@ fn run(model: &LoadedModel) -> Output {
     match model {
         LoadedModel::Image(m) => Output::Scores(scores(m.classify(&images).unwrap())),
         LoadedModel::Text(m) => Output::Scores(scores(
-            m.classify(&["hello", "Hello hello hello", "unknown words"])
-                .unwrap(),
+            m.classify_cancellable(
+                &["hello", "Hello hello hello", "unknown words"],
+                &CancelToken::new(),
+            )
+            .unwrap(),
         )),
-        LoadedModel::ImageToText(m) => Output::Texts(m.read(&images).unwrap()),
+        LoadedModel::ImageToText(m) => {
+            Output::Texts(m.read_cancellable(&images, &CancelToken::new()).unwrap())
+        }
     }
 }
 
