@@ -32,7 +32,7 @@ jobs:
     name: ${{ inputs.mode }} golden fixtures (ubuntu x86)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # apollo-proto's build.rs runs `protoc`; the video cases run ffmpeg.
       - name: Install protoc and ffmpeg
@@ -71,7 +71,7 @@ jobs:
 
       - name: Upload the fixtures
         if: inputs.mode == 'record'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fixtures
           path: crates/engine/tests/fixtures/
