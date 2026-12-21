@@ -63,6 +63,60 @@ fn parses_and_validates_example() {
 }
 
 #[test]
+fn the_example_loads_with_its_auth_lines_uncommented() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    let start = example
+        .find("# [auth]\n")
+        .expect("the example has an [auth] block");
+    let end = start + example[start..].find("\n\n").expect("the block ends");
+    let mut uncommented = 0;
+    let lines: Vec<String> = example
+        .lines()
+        .scan(0, |at, line| {
+            let offset = *at;
+            *at += line.len() + 1;
+            let in_block = (start..end).contains(&offset);
+            Some(match line.strip_prefix("# ") {
+                Some(rest)
+                    if in_block
+                        && (rest.starts_with('[')
+                            || rest.starts_with(|c: char| c.is_ascii_lowercase())
+                                && rest.contains('=')) =>
+                {
+                    uncommented += 1;
+                    rest.to_string()
+                }
+                _ => line.to_string(),
+            })
+        })
+        .collect();
+    assert_eq!(uncommented, 8, "the [auth] and [auth.scopes] lines");
+
+    // Beside the taxonomy it names, as the example is.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        "../../taxonomy.example.toml",
+        dir.path().join("taxonomy.example.toml"),
+    )
+    .unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.auth.enabled);
+    assert!(cfg.auth.public_key.is_some());
+    assert!(cfg.auth.revocation_file.is_some());
+    assert_eq!(
+        cfg.auth.scopes,
+        AuthScopes {
+            admin: vec!["ops".into()],
+            blocklist: vec!["trust-and-safety".into()],
+            calibrator: vec!["tuning".into()],
+        }
+    );
+}
+
+#[test]
 fn defaults_apply_to_minimal_model() {
     let cfg = r#"
         [models.m]

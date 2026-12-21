@@ -72,7 +72,8 @@ pub(super) fn sample() -> StatusReport {
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// A server on the new engine: no slots, and models with their own devices.
+/// A report without slots (an older server's), and models on their own
+/// devices.
 fn new_engine(device: &str, budgets: Vec<Budget>, models: Vec<Model>) -> StatusReport {
     let base = sample();
     StatusReport {

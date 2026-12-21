@@ -93,13 +93,12 @@ impl StatusReport {
             log_file: info.log_file.clone(),
             device: s.device.to_string(),
             memory: Memory::from(&s),
-            // The engine has no slots: tasks run as they are claimed.
             queue: Queue {
                 items_in_flight: s.in_flight,
                 max_pending: s.max_pending,
-                slots_total: 0,
-                slots_busy: 0,
-                slots_waiting: 0,
+                slots_total: load.slots_total,
+                slots_busy: load.slots_busy,
+                slots_waiting: load.slots_waiting,
             },
             load: Some(Load {
                 utilization: load.utilization,

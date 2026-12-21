@@ -16,9 +16,9 @@ package apollo.v1;
 // answered a write already matches against it when the call returns; the other
 // instances sharing the database follow within `[blocklist].poll_secs`.
 //
-// Only token subjects listed in `[auth].blocklist_subjects` may call it, for
-// reads too: anyone else gets PERMISSION_DENIED, and so does everyone when
-// authentication is disabled.
+// Only token subjects in the `blocklist` scope of `[auth.scopes]` may call
+// it, for reads too: anyone else gets PERMISSION_DENIED, and so does everyone
+// when authentication is disabled.
 // =============================================================================
 
 service Blocklist {

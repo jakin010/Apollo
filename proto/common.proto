@@ -38,14 +38,17 @@ enum TaskState {
   TASK_STATE_QUEUED = 1;
   // Running, or waiting to retry after a transient failure.
   TASK_STATE_PROCESSING = 2;
-  // Every model finished; check each result's state (one may have failed).
+  // Every stage ran, or a stop_if gate skipped the later ones (their steps
+  // are SKIPPED). A failed step fails the task instead.
   TASK_STATE_COMPLETED = 3;
   // The task as a whole failed; see `Task.error`.
   TASK_STATE_FAILED = 4;
   // Cancelled by a client.
   TASK_STATE_CANCELLED = 5;
-  // Its data was removed with DeleteTask; only the id, request_id,
-  // created_at and updated_at (when it was deleted) remain.
+  // Removed with Delete: a tombstone, without results, metadata or
+  // finished_at. It keeps the id, kind, revision, request_id, attempts and
+  // created_at, and updated_at is when it was deleted; a task that had
+  // finished also keeps its threshold_version, and a failed one its error.
   TASK_STATE_DELETED = 6;
 }
 
@@ -130,7 +133,7 @@ message Scan {
   Classification aggregated = 1;
   // Stretches where the model's trigger labels reached their threshold.
   repeated Segment segments = 2;
-  // Every classified sample, in time order. Only with RESULT_VIEW_FULL.
+  // Every classified sample, in time order. Only with TASK_VIEW_FULL.
   repeated Sample samples = 3;
   // How many samples were classified (also when `samples` is left out).
   uint32 sample_count = 4;

@@ -82,7 +82,7 @@ impl StatusReport {
         } else {
             format!("limit {}", thousands(q.max_pending as u64))
         };
-        // Servers that run tasks as they are claimed have no slots.
+        // An older server's report has no slots.
         let slots = if q.slots_total == 0 {
             String::new()
         } else {

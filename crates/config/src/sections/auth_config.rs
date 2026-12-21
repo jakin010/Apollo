@@ -2,15 +2,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::defaults;
 
-/// Authentication for the `Inference` service — **on by default**. Every
-/// Inference RPC must carry a valid PASETO v4 token signed by the matching secret
-/// key (mint tokens with `apollo token`). Health and reflection stay open.
+/// Authentication — **on by default**. Every `Tasks`, `Catalog` and
+/// `Blocklist` RPC must carry a valid PASETO v4 token signed by the matching
+/// secret key (mint tokens with `apollo token`). Health and reflection stay
+/// open.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
-    /// Require a token on every Inference RPC. Defaults to `true`; set `false`
-    /// only on a trusted network (anyone who can reach the port can then submit
-    /// work).
+    /// Require a token on every `Tasks`, `Catalog` and `Blocklist` RPC.
+    /// Defaults to `true`; set `false` only on a trusted network (anyone who
+    /// can reach the port can then submit work).
     #[serde(default = "crate::config::defaults::auth_enabled")]
     pub enabled: bool,
     /// PASERK-encoded v4 **public** key (`k4.public.…`) used to verify tokens.

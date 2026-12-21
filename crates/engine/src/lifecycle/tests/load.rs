@@ -10,11 +10,11 @@ use super::fixture::{Tiny, classify};
 use crate::dto::{Database, ModelLoad, Preload};
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::load_signal::{LoadSnapshot, Sampler};
-use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, ORDERED};
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
+use crate::testing::{HeldLoad, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -78,7 +78,8 @@ async fn the_handle_samples_its_load_at_once_and_counts_its_tasks_and_a_held_pre
         let load = sample_until(&lifecycle, |load| load.in_flight == 1).await;
         assert_eq!(vit(&load).admitted, 1, "{name}");
         assert_eq!(vit(&load).preload, Preload::Loading, "{name}");
-        assert!(held.held() >= 1, "{name}");
+        // The preload reaches the held hook on its own task.
+        assert!(wait_within(WAIT, || held.held() >= 1).await, "{name}");
 
         held.release();
         let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();

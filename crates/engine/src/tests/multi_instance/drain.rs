@@ -156,6 +156,8 @@ async fn a_graceful_stop_hands_its_tasks_back_uncounted() {
                 (TaskState::Completed, 0),
                 "{backend}: {id}"
             );
+            // The FINISHED event goes out after the task is stored.
+            fleet.delivered("b", id).await;
             assert_eq!(fleet.log.finished(id), [("b", TaskState::Completed)]);
             // Only its running mark.
             assert_eq!(fleet.log.batches("a", id), 1, "{backend}: A's batches");

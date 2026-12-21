@@ -149,3 +149,50 @@ fn disabled_plans_keep_their_reason_in_name_order() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_queue_shows_the_run_slots_of_max_concurrent() {
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    use apollo_config::Config;
+
+    use crate::status::{ServerInfo, StatusReport};
+
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[app]\ncache_dir = \"{}\"\nmax_concurrent = 3\n[database.sqlite]\npath = \"{}\"\n",
+        dir.path().display(),
+        dir.path().join("apollo.db").display()
+    );
+    let config = toml.parse::<Config>().unwrap();
+    let storage = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine =
+        apollo_engine::testing::offline_engine::offline_engine(Arc::new(config), storage, None)
+            .unwrap();
+    let mut load = engine.lifecycle().subscribe_load();
+    load.wait_for(|l| l.sampled_at.is_some()).await.unwrap();
+    let info = ServerInfo {
+        started_at: SystemTime::now(),
+        listen: "127.0.0.1:0".into(),
+        tls: false,
+        mutual_tls: false,
+        auth: false,
+        config_file: None,
+        database: "sqlite".into(),
+        log_file: None,
+    };
+
+    let report = StatusReport::from_engine(&engine, &info).await;
+    assert_eq!(
+        (
+            report.queue.slots_total,
+            report.queue.slots_busy,
+            report.queue.slots_waiting
+        ),
+        (3, 0, 0)
+    );
+    let text = report.render(SystemTime::now(), None);
+    assert!(text.contains("; 0 of 3 slots busy, 0 waiting\n"), "{text}");
+}

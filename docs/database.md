@@ -51,7 +51,7 @@ Values are stored in backend‑native columns where queries need them (ids, stat
 
 ## Tables
 
-The tables are the same in both backends, with the same names and columns (SurrealDB's are schemaless records whose fields are the columns below; see [SurrealDB](#surrealdb)).
+The tables are the same in both backends, with the same columns (SurrealDB's are schemaless records whose fields are the columns below; see [SurrealDB](#surrealdb)) and the same names, but one: the revocations table is `revocations` on SQLite and `revocation` on SurrealDB.
 
 | Table | Holds | Concern |
 |-------|-------|---------|
@@ -62,7 +62,7 @@ The tables are the same in both backends, with the same names and columns (Surre
 | [`samples`](#samples) | The classified samples of a scan, its checkpoint. | sample |
 | [`outbox`](#outbox) | The task's one FINISHED webhook event, with its delivery claim. | outbox |
 | [`cache`, `url_cache`](#cache-and-url_cache) | The result cache, and URL hints. | cache |
-| [`auth_key`, `revocations`](#auth_key-and-revocations) | The shared public key and token revocations. | auth |
+| [`auth_key`, `revocations`](#auth_key-and-revocations) (`revocation` on SurrealDB) | The shared public key and token revocations. | auth |
 | [`pdq_list`, `pdq_entry`](#pdq_list-and-pdq_entry) | The PDQ blocklists. | blocklist |
 
 On SQLite, `task_inputs`, `results`, `samples` and `outbox` reference `tasks(id)` with `ON DELETE CASCADE`; SurrealDB has no foreign keys, so removing a task removes those records itself. `revisions`, the caches, the auth tables and the blocklists are independent of any task.
@@ -196,7 +196,7 @@ Where instances share the database (SurrealDB), the public key they all verify t
 | `created_by` | TEXT | | `revoked_at` | INTEGER |
 | `created_at` | INTEGER | | | |
 
-`auth_key` holds one row (`slot = 'current'`); `revocations` is keyed by `(kind, value)`.
+`auth_key` holds one row (`slot = 'current'`); `revocations` (`revocation` on SurrealDB) is keyed by `(kind, value)`.
 
 ### `pdq_list` and `pdq_entry`
 
@@ -308,13 +308,13 @@ Clearing the claim fences out a runner: none of its writes land, samples include
 
 When `[cache]` is enabled, step values are cached so identical content skips inference:
 
-- **Content cache** (`cache` table): keyed by the **content hash** of what the step classified, the model, and the model's settings revision **`sr1`**. A hit returns the stored value directly, unless it is not the kind of value the step gives now. A step that reads an earlier step's text is keyed by that text's hash instead (for a video, each `TimedText` part's), and not cached when the text is empty. What the model fired on isn't part of the cached value, nor is the trigger part of the key: a hit's `triggered` and segments are worked out again with the trigger in force for the task that reuses it.
+- **Content cache** (`cache` table): keyed by the **content hash** of what the step classified, the model, and the model's settings revision **`sr1`**. A hit returns the stored value directly, unless it is not the kind of value the step gives now. A step that reads an earlier step's text is keyed by that text's hash instead (for a video, each `TimedText` part's), and not cached when the text is empty. What the model fired on isn't part of the cached value, nor is the trigger part of the key (beyond the scan labels and threshold `sr1` holds, below): a hit's `triggered` and segments are worked out again with the trigger in force for the task that reuses it.
 - **Hashes** are lowercase-hex BLAKE3: the content hash of the input's bytes (or its UTF-8 text), the URL hash of its `url`.
 - **URL→content hint** (`url_cache` table): maps a URL's hash to the content hash it last resolved to, so a repeated URL can reach the content cache without re‑downloading. Local files (`file://` or a bare path) get no hint: they are read each time, so a file replaced at the same path gets its own result. The URL fast path takes every unfinished step's value from the cache through the hint, all or nothing, and only for a plan without a `stop_if` (a gate must see its step's value before the later stages run).
 
 A `pdq` model whose list is in the database (`hash_source = "database"`) is never cached, neither looked up nor stored: the list changes under it, and a cached answer would miss that. The calibration profile uses no cache. A scan that stopped early or resumed from stored samples is not cached.
 
-**`sr1`** (`sr1:<sha-256 hex>`) covers what a model's values depend on: its architecture, its source (`repo` and `revision`, through the revision's default `main` when unset; or for a `path` model each of its files by name and BLAKE3, never the folder's path), its labels, `prompt_template`, thresholds, `max_results` and the other output settings, the contents of its `taxonomy_file` and `hash_list` (not their paths), the contents of its video strategy (and its `max_concurrent` when the strategy confirms triggers), the labels and threshold its scan acts on (`[models.<name>.scan]`, by default the `trigger`'s), the `numerics` of the device it runs on (left out for `pdq`, plain integer code wherever it runs), and the version of Apollo's own output code. Scheduling settings (`timeout`, `max_pending`, `max_concurrent` otherwise, `keep_in_memory`), file paths, `[limits]`, plans and the `trigger` are left out. A model whose files can't be read, or a `path` model whose folder isn't hashed, has no `sr1` and is not cached. Changing any of the covered settings starts new entries; a restart with the same config keeps hitting the old ones. Instances sharing a database share values only where their `sr1` match. A `revision` such as `main` can move between downloads without the cache noticing: pin a commit for instances that share a database.
+**`sr1`** (`sr1:<sha-256 hex>`) covers what a model's values depend on: its architecture, its source (`repo` and `revision`, through the revision's default `main` when unset; or for a `path` model each of its files by name and BLAKE3, never the folder's path), its labels, `prompt_template`, thresholds, `max_results` and the other output settings, the contents of its `taxonomy_file` and `hash_list` (not their paths), the contents of its video strategy (and its `max_concurrent` when the strategy confirms triggers), the labels and threshold its scan acts on (`[models.<name>.scan]`, by default the `trigger`'s), the `numerics` of the device it runs on (left out for `pdq`, plain integer code wherever it runs), and the version of Apollo's own output code. Scheduling settings (`timeout`, `max_pending`, `max_concurrent` otherwise, `keep_in_memory`), file paths, `[limits]`, plans and the `trigger` (other than as the scan's default) are left out. A model whose files can't be read, or a `path` model whose folder isn't hashed, has no `sr1` and is not cached. Changing any of the covered settings starts new entries; a restart with the same config keeps hitting the old ones. Instances sharing a database share values only where their `sr1` match. A `revision` such as `main` can move between downloads without the cache noticing: pin a commit for instances that share a database.
 
 `mr1`, the model revision sent with each result, is `sr1` without the `numerics`, so instances on other devices agree on it; a scan checkpoint whose `mr1` differs from the current one is discarded.
 
