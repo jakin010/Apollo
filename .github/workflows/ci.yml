@@ -113,7 +113,7 @@ jobs:
     env:
       APOLLO_TEST_METAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install protoc
         run: brew install protobuf
