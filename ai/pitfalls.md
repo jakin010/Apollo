@@ -34,6 +34,11 @@ comes back in review after the tests have passed.
   through callbacks, hooks or result enums.
 - **Before adding a file, find the CLAUDE.md pattern that places it;**
   if none does, ask the user first.
+- **Deleting or replacing code:** before the old code goes, list every config
+  key it reads, metric it counts and test it carries, and name the new home
+  of each. A key nothing reads still parses and a metric nothing counts
+  still shows 0, so no test fails. A ported test keeps every assertion, and
+  can still fail.
 - **When a check starts reading a field, update everything that writes the
   rows:** seed data, test helpers, hand-made fixtures.
 - **Before writing a helper, grep for copies** and place it as CLAUDE.md's
@@ -100,6 +105,20 @@ comes back in review after the tests have passed.
   the CI and release workflows unset it, and CI checks each macOS binary's
   minimum OS with `vtool -show-build`.
 
+- Code only a GPU backend uses is dead code in a build without one, so clippy
+  fails on Linux and passes on the Mac. Use an `expect(dead_code)` under the
+  matching `cfg`.
+- Plain `cargo test` stops at the first test program that fails, and later
+  ones never run. `bin/check` passes `--no-fail-fast`; add it to a test
+  command whose log someone has to fetch.
+
+## GitHub Actions
+
+- A `workflow_dispatch` workflow can be started only once its file is on
+  `main`. It can then run on any branch, with that branch's copy of the file.
+- Without a sign-in the API shows a run's jobs, steps and annotations, but not
+  its logs, summary or artifacts: ask the user for those.
+
 ## SurrealDB
 
 - The local `surreal` CLI (4.x) is a launcher: `surreal db start …`. It may
@@ -147,6 +166,12 @@ comes back in review after the tests have passed.
     APOLLO_TEST_REQUIRE_SURREAL=1 cargo test --workspace --all-targets
     --locked --offline` (`--locked --offline` only for the offline
     container; without the URL the SurrealDB tests skip silently).
+- Install `libprotobuf-dev` beside `protobuf-compiler`, or the build misses
+  protobuf's own `.proto` files.
+- Docker's memory limit can kill the linker. Build with fewer jobs (`-j`) and
+  `CARGO_PROFILE_DEV_DEBUG=0`.
+- Test videos come from the local ffmpeg, and another version's encoder
+  changes their scores (6e-4 seen). Compare such scores with a tolerance.
 - Pulling an image or installing packages in it is a download: ask first.
 - Set `RUSTUP_TOOLCHAIN=<the image's versioned toolchain>` and
   `RUSTUP_AUTO_INSTALL=0`, or rustup downloads `stable` because of
