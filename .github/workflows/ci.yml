@@ -42,7 +42,7 @@ jobs:
     name: fmt, clippy, test (SQLite + SurrealDB)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # apollo-proto's build.rs shells out to `protoc` — required for any
       # `cargo build`/`test` that touches the workspace, CI included. The video

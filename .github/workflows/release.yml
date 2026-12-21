@@ -25,7 +25,7 @@ jobs:
     name: macOS (arm64)
     runs-on: macos-latest # currently macOS 15, Apple Silicon
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install protoc
         run: |
@@ -48,7 +48,7 @@ jobs:
         run: |
           bash .github/scripts/package.sh aarch64-apple-darwin "${{ github.ref_name }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: apollo-aarch64-apple-darwin
           path: dist/*.tar.gz
@@ -61,7 +61,7 @@ jobs:
     name: macOS (x86_64)
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install protoc
         run: |
@@ -84,7 +84,7 @@ jobs:
         run: |
           bash .github/scripts/package.sh x86_64-apple-darwin "${{ github.ref_name }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: apollo-x86_64-apple-darwin
           path: dist/*.tar.gz
@@ -100,7 +100,7 @@ jobs:
     name: Linux x86_64 (CPU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install protoc
         run: |
@@ -123,7 +123,7 @@ jobs:
         run: |
           bash .github/scripts/package.sh x86_64-unknown-linux-gnu "${{ github.ref_name }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: apollo-x86_64-unknown-linux-gnu
           path: dist/*.tar.gz
@@ -180,7 +180,7 @@ jobs:
           unzip -o "protoc-${PROTOC_VERSION}-linux-x86_64.zip" -d "$HOME/.local"; \
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -194,7 +194,7 @@ jobs:
       - name: Package
         run: bash .github/scripts/package.sh x86_64-unknown-linux-gnu-cuda "${{ github.ref_name }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: apollo-x86_64-unknown-linux-gnu-cuda
           path: dist/*.tar.gz
@@ -208,7 +208,7 @@ jobs:
     needs: [build-macos-arm64, build-macos-intel, build-linux-cpu, build-linux-cuda]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -218,7 +218,7 @@ jobs:
         run: sha256sum *.tar.gz > SHA256SUMS.txt
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.tar.gz
