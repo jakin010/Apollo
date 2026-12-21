@@ -125,7 +125,11 @@ async fn a_model_device_that_cannot_be_used_fails_the_build_before_any_model_loa
             )),
             "{message}"
         );
-        assert!(message.contains("; use auto, cpu"), "{message}");
+        // The hint lists metal and cuda only in a build that has them.
+        assert!(
+            message.contains("; use auto, cpu") || message.ends_with("; use auto or cpu"),
+            "{message}"
+        );
         // A refused build starts no worker, so no load can begin later.
         assert_eq!(loads.load(Ordering::SeqCst), 0, "{device}");
     }

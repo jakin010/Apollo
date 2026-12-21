@@ -39,8 +39,9 @@ async fn scanned(tiny: &TinyLive, plan: &Plan, id: &str) -> (RunEnd, BTreeMap<St
 }
 
 /// What a frame scan of the test clip gives under one strategy. Times are
-/// in milliseconds; scores hold to [`SCORE_TOLERANCE`], as the tiny vit's
-/// last bits differ between CPUs.
+/// in milliseconds; scores hold to [`SCORE_TOLERANCE`], as the clip comes
+/// from the local ffmpeg, whose encoder version changes its pixels, and the
+/// tiny vit's last bits differ between CPUs.
 struct FrameScanExpected {
     triggered: &'static [u32],
     complete: bool,
@@ -53,7 +54,9 @@ struct FrameScanExpected {
     segments: &'static [(i64, i64, u32, f32, i64, i64, i64)],
 }
 
-const SCORE_TOLERANCE: f32 = 1e-4;
+// The thresholds (0.01 and 1.0) sit far from these scores, so a looser
+// tolerance changes no sample, segment or trigger.
+const SCORE_TOLERANCE: f32 = 2e-3;
 
 fn millis(seconds: f64) -> i64 {
     (seconds * 1000.0).round() as i64
