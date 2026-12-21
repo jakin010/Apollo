@@ -656,3 +656,63 @@ async fn a_pinned_model_whose_preload_fails_leaves_the_repo_s_download_running()
     download_still_runs(&engine, &fake, "a").await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_repo_id2label_that_repeats_a_name_runs_under_its_names_and_lists_no_labels_with_one_warning()
+ {
+    let (logs, _guard) = Logs::capture();
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeHub::new(&[], &[]);
+    // ImageNet names two classes `crane`.
+    let repo_config = tiny_vit_config(r#", "id2label": {"0": "crane", "1": "crane"}"#);
+    fake.serve("config.json", &repo_config);
+    let cache = fake.cache_dir().to_path_buf();
+    let weights = tiny_vit_weights(2);
+    let hook: LoadHook = Arc::new(move |_| {
+        add_to_cache(
+            &cache,
+            &[
+                ("config.json", &repo_config),
+                ("model.safetensors", &weights),
+                ("preprocessor_config.json", b"{}"),
+            ],
+        );
+    });
+    let toml = format!(
+        "{}keep_in_memory = true\n[[plans.check.stages]]\nsteps = [{{ model = \"a\" }}]\n",
+        vit("a")
+    );
+    let engine = engine_with_hook(&dir, &fake, &toml, Some(hook)).await;
+    let unusable = "has no usable labels";
+    assert!(wait_within(WAIT, || !logs.lines(unusable).is_empty()).await);
+    engine.preloads_attempted().await;
+
+    let id = classify(&engine, "check").await.unwrap();
+    let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+    let inspect = engine.inspect();
+    let results = inspect.results(&id).await;
+    let Some(Value::Classification(c)) = &results[0].1.value else {
+        panic!("no classification in {results:?}");
+    };
+    let mut named: Vec<_> = c
+        .predictions
+        .iter()
+        .map(|p| (p.label, p.name.as_str()))
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, [(0, "crane"), (1, "crane")]);
+
+    engine.load_model("a").await.unwrap();
+    assert_eq!(listed(&engine, "a"), None);
+    assert!(!known(&engine, "a"));
+    let warnings = logs.lines(unusable);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for named in ["WARN", r#"models=["a"]"#, REPO, "the same name 'crane'"] {
+        assert!(warnings[0].contains(named), "{}", warnings[0]);
+    }
+    assert!(logs.lines("a model load gave the labels").is_empty());
+    requests_stop(&fake).await;
+    inspect.idle().await;
+    engine.shutdown().await;
+}

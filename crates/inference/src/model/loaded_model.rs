@@ -113,6 +113,18 @@ impl LoadedModel {
         }
     }
 
+    /// [`Self::labels`] when they are the model's labels, which a client
+    /// looks up by name; `None` for a model whose repo `config.json` repeats
+    /// a name in its `id2label`, which runs under those names all the same.
+    pub fn known_labels(&self) -> Option<&[Label]> {
+        let known = match self {
+            LoadedModel::Image(m) => m.labels_known(),
+            LoadedModel::Text(m) => m.labels_known(),
+            LoadedModel::ImageToText(_) => true,
+        };
+        known.then(|| self.labels())
+    }
+
     /// Run a tiny input through the model: the first run compiles GPU kernels
     /// and allocates buffers, and can take seconds that would otherwise come
     /// out of the first real request's timeout.

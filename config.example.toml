@@ -300,8 +300,6 @@ steps = [{ model = "category" }, { model = "general" }]
 architecture   = "vit"
 repo           = "google/vit-base-patch16-224"
 revision       = "main"         # pin a commit sha: a branch can move under the same name
-# path         = "models/vit-base"  # instead of repo (and revision): a local folder holding the
-                                    # repo's files, relative to this file
 enabled        = true
 keep_in_memory = true
 max_concurrent = 8              # GPU batch size
@@ -334,3 +332,62 @@ taxonomy_file = "taxonomy.example.toml"
 score_threshold = 0.20                  # calibrated 0-1 score: a clear match ~0.5-0.9,
                                         # noise below ~0.1
 max_results = 5                         # at most the 5 strongest categories
+
+# --- A model from a local folder (`path`) -----------------------------------
+# `path` in place of `repo`: a folder holding the files a Hub repo has at its
+# top (config.json, model.safetensors, preprocessor_config.json, ...), such as
+# a repo's snapshot folder copied out of a Hugging Face cache. A relative path
+# resolves from this file's folder. Nothing is downloaded, `revision` is an
+# error with it, and the labels come from the folder's config.json unless
+# `id2label` or `labels_file` is set. See docs/configuration.md.
+# [models.nsfw_local]
+# architecture   = "vit"
+# path           = "models/nsfw_image_detection"
+# video_strategy = "coverage_scan"
+# trigger        = { labels = [1], threshold = 0.85 }
+
+# ============================== on a Mac ==============================
+# Apple silicon, measured on an M1 Max, 32 GB: a release build (mimalloc), one
+# model per server, the requests in flight given, on a set of 14 photos (20 KB
+# to 9.5 MB) or short texts: photos or texts per second (for ocr, the median
+# time per image) and p99 latency:
+#
+#   model (architecture)    Metal                       CPU
+#   nsfw (vit)              83/s, p99 0.41 s (16)       9.1/s, p99 2.1 s (16)
+#   category (siglip)       87/s, p99 0.48 s (32)       9.6/s, p99 2.0 s (16)
+#   toxicity (bert)         743/s, p99 0.17 s (64)      99/s, p99 0.43 s (32)
+#   ocr (paddleocr_vl)      1.5 s, p99 5.3 s (1)        14 s, p99 25 s (1)
+#   pdq                     CPU only                    181/s, p99 0.28 s (16)
+#
+# Metal is 7-10x faster for every model with weights, so each runs there,
+# named rather than `auto`, so a Mac whose GPU can't be used fails to start
+# instead of running 10x slower. From about 16 photos in flight, decoding them
+# on the CPU is the limit. To run the models above on a Mac, add these keys to
+# their sections (a key already there takes the value here):
+#
+# [app]
+# max_concurrent = 32       # photos level off at 16 in flight; texts gain up to 64
+# max_memory     = "14gb"   # the models below and pdq loaded: 7.3 GB idle, 10.7 GB at the
+#                           # peak of mixed load (photos at 32 in flight on nsfw, general
+#                           # and category, texts at 64, ocr); on a Mac this counts the
+#                           # Metal buffers of the weights
+#
+# [models.nsfw]
+# device         = "metal"
+# max_concurrent = 16       # batch size: 83/s at 16 in flight (80/s with 8, 78/s with 4)
+#
+# [models.general]          # the same ViT-Base as nsfw
+# device         = "metal"
+# max_concurrent = 16
+#
+# [models.category]
+# device         = "metal"
+# max_concurrent = 16       # 87/s, p99 0.48 s at 32 in flight (80/s, p99 0.70 s with 8)
+#
+# [models.toxicity]
+# device         = "metal"
+# max_concurrent = 16       # batch size: 743/s at 64 in flight (621/s with 32); 3,000 words
+#                           # take 0.23 s (1.9 s on the CPU)
+#
+# [models.ocr]
+# device         = "metal"  # reads one image at a time, 1.5 s each (14 s on the CPU)

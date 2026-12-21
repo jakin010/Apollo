@@ -32,7 +32,8 @@ pub(super) struct WorkerStats {
     pub(super) classified: AtomicU64,
     /// Unix milliseconds of the last run (0 = never).
     pub(super) last_used_ms: AtomicU64,
-    /// The labels of the first successful load, set before its reply. A
+    /// The labels of the first successful load, set before its reply, unless
+    /// they are not the model's labels ([`LoadedModel::known_labels`]). A
     /// worker's loader never changes, so neither do they.
     pub(super) labels: OnceLock<Vec<Label>>,
     /// Times the worker synchronized its Metal device after dropping a model.
@@ -280,7 +281,9 @@ impl Worker {
             "model loaded"
         );
         let shape = InputShape::from(&m);
-        self.stats.labels.get_or_init(|| m.labels().to_vec());
+        if let Some(labels) = m.known_labels() {
+            self.stats.labels.get_or_init(|| labels.to_vec());
+        }
         self.model = Some(m);
         self.stats.input_size.store(shape.size, Ordering::Relaxed);
         self.stats.loads.fetch_add(1, Ordering::Relaxed);

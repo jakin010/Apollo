@@ -66,6 +66,21 @@ impl LabelMap {
         Self::from_id2label(value.get("id2label").ok_or(LabelMapError::NoId2Label)?)
     }
 
+    /// The output names of a Hugging Face `config.json`'s `id2label`, by id,
+    /// for running the model: the rules of [`Self::from_model_config`], except
+    /// that a name may repeat (ImageNet names ids 134 and 517 `crane`). Names
+    /// that repeat are no `LabelMap`: a client can't look a label up by them.
+    pub fn output_names_from_model_config(bytes: &[u8]) -> Result<Vec<String>, LabelMapError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| LabelMapError::NotJson(e.to_string()))?;
+        let id2label = value
+            .get("id2label")
+            .ok_or(LabelMapError::NoId2Label)?
+            .as_object()
+            .ok_or(LabelMapError::Id2LabelNotAnObject)?;
+        names_by_id(text_entries(id2label)?, false)
+    }
+
     fn from_id2label(id2label: &serde_json::Value) -> Result<Self, LabelMapError> {
         Self::from_object(
             id2label
@@ -77,14 +92,7 @@ impl LabelMap {
     fn from_object(
         map: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, LabelMapError> {
-        let entries = map
-            .iter()
-            .map(|(id, name)| match name.as_str() {
-                Some(name) => Ok((id.as_str(), name)),
-                None => Err(LabelMapError::NameNotText(id.clone())),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Self::from_entries(entries)
+        Self::from_entries(text_entries(map)?)
     }
 
     /// The names, ordered by id.
@@ -111,35 +119,8 @@ impl LabelMap {
     fn from_entries<'a>(
         entries: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, LabelMapError> {
-        let mut by_id = BTreeMap::new();
-        for (key, name) in entries {
-            let id = parse_id(key)?;
-            if by_id.insert(id, name).is_some() {
-                return Err(LabelMapError::DuplicateId(id));
-            }
-        }
-        let Some(&last) = by_id.keys().next_back() else {
-            return Err(LabelMapError::Empty);
-        };
-        if let Some(missing) = (0..=last).find(|id| !by_id.contains_key(id)) {
-            return Err(LabelMapError::MissingId { missing, last });
-        }
-        let mut first_with_name = BTreeMap::new();
-        for (&id, &name) in &by_id {
-            if name.trim().is_empty() {
-                return Err(LabelMapError::EmptyName(id));
-            }
-            if let Some(&first) = first_with_name.get(name) {
-                return Err(LabelMapError::DuplicateName {
-                    first,
-                    second: id,
-                    name: name.to_string(),
-                });
-            }
-            first_with_name.insert(name, id);
-        }
         Ok(Self {
-            names: by_id.into_values().map(str::to_string).collect(),
+            names: names_by_id(entries, true)?,
         })
     }
 }
@@ -159,6 +140,56 @@ impl TryFrom<&BTreeMap<String, toml::Value>> for LabelMap {
             .collect::<Result<Vec<_>, _>>()?;
         Self::from_entries(entries)
     }
+}
+
+/// The entries of a JSON id map, each name checked to be text.
+fn text_entries(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<(&str, &str)>, LabelMapError> {
+    map.iter()
+        .map(|(id, name)| match name.as_str() {
+            Some(name) => Ok((id.as_str(), name)),
+            None => Err(LabelMapError::NameNotText(id.clone())),
+        })
+        .collect()
+}
+
+/// The names of an id map, ordered by id, checked against the rules of
+/// [`LabelMap`]; the rule that names are distinct only when `distinct`.
+fn names_by_id<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>, distinct: bool,
+) -> Result<Vec<String>, LabelMapError> {
+    let mut by_id = BTreeMap::new();
+    for (key, name) in entries {
+        let id = parse_id(key)?;
+        if by_id.insert(id, name).is_some() {
+            return Err(LabelMapError::DuplicateId(id));
+        }
+    }
+    let Some(&last) = by_id.keys().next_back() else {
+        return Err(LabelMapError::Empty);
+    };
+    if let Some(missing) = (0..=last).find(|id| !by_id.contains_key(id)) {
+        return Err(LabelMapError::MissingId { missing, last });
+    }
+    let mut first_with_name = BTreeMap::new();
+    for (&id, &name) in &by_id {
+        if name.trim().is_empty() {
+            return Err(LabelMapError::EmptyName(id));
+        }
+        if !distinct {
+            continue;
+        }
+        if let Some(&first) = first_with_name.get(name) {
+            return Err(LabelMapError::DuplicateName {
+                first,
+                second: id,
+                name: name.to_string(),
+            });
+        }
+        first_with_name.insert(name, id);
+    }
+    Ok(by_id.into_values().map(str::to_string).collect())
 }
 
 /// An id written as a plain number (`0`, `12`): not `01`, `+1` or ` 1`, which
@@ -359,5 +390,45 @@ mod tests {
             LabelMap::from_model_config(b"{"),
             Err(LabelMapError::NotJson(_))
         ));
+    }
+
+    #[test]
+    fn output_names_of_a_model_config_may_repeat_a_name_and_follow_every_other_rule() {
+        let config = br#"{"id2label": {"2": "crane", "0": "crane", "1": "kite"}}"#;
+        assert!(matches!(
+            LabelMap::from_model_config(config),
+            Err(LabelMapError::DuplicateName { .. })
+        ));
+        assert_eq!(
+            LabelMap::output_names_from_model_config(config).unwrap(),
+            ["crane", "kite", "crane"]
+        );
+        for (json, err) in [
+            (
+                r#"{"id2label": {"0": "a", "2": "a"}}"#,
+                LabelMapError::MissingId {
+                    missing: 1,
+                    last: 2,
+                },
+            ),
+            (r#"{"id2label": {}}"#, LabelMapError::Empty),
+            (r#"{"id2label": {"0": " "}}"#, LabelMapError::EmptyName(0)),
+            (
+                r#"{"id2label": {"0": 7}}"#,
+                LabelMapError::NameNotText("0".into()),
+            ),
+            (
+                r#"{"id2label": {"01": "a"}}"#,
+                LabelMapError::NotAnId("01".into()),
+            ),
+            (r#"{"0": "a"}"#, LabelMapError::NoId2Label),
+            (r#"{"id2label": "a"}"#, LabelMapError::Id2LabelNotAnObject),
+        ] {
+            assert_eq!(
+                LabelMap::output_names_from_model_config(json.as_bytes()),
+                Err(err),
+                "{json}"
+            );
+        }
     }
 }

@@ -292,6 +292,24 @@ fn every_text_architecture_without_configured_labels_takes_the_repo_id2label() {
 }
 
 #[test]
+fn every_text_architecture_runs_a_repo_id2label_that_repeats_a_name_but_its_labels_are_not_known() {
+    let repo = text_config(r#", "id2label": {"0": "toxic", "1": "toxic"}"#);
+    for arch in TEXT_ARCHITECTURES {
+        let model = load_text(&repo, &text_weights(arch, 2), &classifier(arch, ""))
+            .unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(label_names(&model), ["toxic", "toxic"], "{arch}");
+        assert!(!model.labels_known(), "{arch}");
+        let result = model
+            .classify_cancellable(&["hello"], &CancelToken::new())
+            .unwrap()
+            .remove(0);
+        let mut ids: Vec<_> = result.predictions.iter().map(|p| p.label).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1], "{arch}");
+    }
+}
+
+#[test]
 fn every_text_architecture_fails_on_an_id2label_count_that_differs_from_its_head() {
     for arch in TEXT_ARCHITECTURES {
         let cfg = classifier(arch, "id2label = { 0 = \"a\", 1 = \"b\", 2 = \"c\" }");

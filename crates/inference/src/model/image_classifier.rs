@@ -20,6 +20,14 @@ pub trait ImageClassifier: Send + Sync {
     }
     /// The labels the model can predict (ids as in its predictions).
     fn labels(&self) -> &[Label];
+    /// Whether [`labels`](Self::labels) are the model's labels, which a
+    /// client looks up by name: false when they come from a repo
+    /// `config.json` whose `id2label` repeats a name ([`OutputNames`]).
+    ///
+    /// [`OutputNames`]: crate::model::OutputNames
+    fn labels_known(&self) -> bool {
+        true
+    }
     /// Side of the square input the model is fed; images of exactly this size
     /// skip resizing (video frames are extracted at this size).
     fn input_size(&self) -> u32;

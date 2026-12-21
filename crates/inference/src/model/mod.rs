@@ -11,6 +11,7 @@ mod image_to_text;
 mod loaded_model;
 mod model_files;
 mod model_source;
+mod output_names;
 mod text_classifier;
 
 #[cfg(test)]
@@ -25,4 +26,5 @@ pub use image_to_text::ImageToText;
 pub use loaded_model::LoadedModel;
 pub use model_files::{FileStamp, ModelFiles};
 pub(crate) use model_source::ModelSource;
+pub(crate) use output_names::OutputNames;
 pub use text_classifier::TextClassifier;

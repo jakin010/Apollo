@@ -92,13 +92,7 @@ fn the_example_loads_with_its_auth_lines_uncommented() {
         .collect();
     assert_eq!(uncommented, 8, "the [auth] and [auth.scopes] lines");
 
-    // Beside the taxonomy it names, as the example is.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        "../../taxonomy.example.toml",
-        dir.path().join("taxonomy.example.toml"),
-    )
-    .unwrap();
+    let dir = example_dir();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, lines.join("\n")).unwrap();
     let cfg = Config::load_from(&path).unwrap();
@@ -114,6 +108,109 @@ fn the_example_loads_with_its_auth_lines_uncommented() {
             calibrator: vec!["tuning".into()],
         }
     );
+}
+
+/// The example's lines from `header` on, while they are comments, with the
+/// `# ` taken off.
+fn commented_block(example: &str, header: &str) -> String {
+    let start = example.find(header).expect("the example has the block");
+    example[start..]
+        .lines()
+        .map_while(|line| match line {
+            "#" => Some(""),
+            _ => line.strip_prefix("# "),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A folder for a copy of the example, holding the taxonomy it names, as the
+/// example's own folder does.
+fn example_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        "../../taxonomy.example.toml",
+        dir.path().join("taxonomy.example.toml"),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn the_example_loads_with_its_path_model_uncommented() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    let block = commented_block(&example, "# [models.nsfw_local]\n");
+    let dir = example_dir();
+    let folder = dir.path().join("models/nsfw_image_detection");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("config.json"),
+        r#"{"id2label": {"0": "normal", "1": "nsfw"}}"#,
+    )
+    .unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, format!("{example}\n{block}\n")).unwrap();
+
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    let model = &cfg.models["nsfw_local"];
+    assert_eq!(
+        model.path.as_deref().map(std::path::Path::new),
+        Some(folder.as_path())
+    );
+    assert_eq!((model.repo.as_str(), model.revision.as_deref()), ("", None));
+}
+
+/// Sets every key of `from` in `into`, merging tables.
+fn merge(into: &mut toml::Table, from: toml::Table) {
+    for (key, value) in from {
+        match (into.get_mut(&key), value) {
+            (Some(toml::Value::Table(into)), toml::Value::Table(from)) => merge(into, from),
+            (_, value) => {
+                into.insert(key, value);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_example_loads_with_its_mac_block_merged_into_every_model() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    // The commented text models it names, uncommented.
+    let text = format!(
+        "{example}\n{}\n{}\n",
+        commented_block(&example, "# [models.toxicity]\n"),
+        commented_block(&example, "# [models.ocr]\n"),
+    );
+    let mut table: toml::Table = toml::from_str(&text).unwrap();
+    let mac = &example[example.find("== on a Mac ==").expect("the Mac block")..];
+    let block: toml::Table = toml::from_str(&commented_block(mac, "# [app]\n")).unwrap();
+    let mac_models: Vec<String> = block["models"]
+        .as_table()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    merge(&mut table, block);
+    let dir = example_dir();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(
+        (cfg.app.max_concurrent, cfg.app.max_memory.as_str()),
+        (32, "14gb")
+    );
+    let mut models: Vec<&String> = cfg.models.keys().collect();
+    models.sort();
+    let mut named: Vec<&String> = mac_models.iter().collect();
+    named.sort();
+    assert_eq!(models, named, "the block names every model");
+    for (name, model) in &cfg.models {
+        assert_eq!(model.device.as_deref(), Some("metal"), "{name}");
+    }
+    assert_eq!(cfg.models["nsfw"].max_concurrent, 16);
 }
 
 #[test]

@@ -182,11 +182,17 @@ pub(crate) fn labels_from_config(bytes: &[u8]) -> Result<Vec<String>, InferenceE
 /// The `id2label` of a model `config.json`, or why it has none that follows
 /// the rules of [`LabelMap`].
 fn config_label_map(bytes: &[u8]) -> Result<LabelMap, String> {
-    LabelMap::from_model_config(bytes).map_err(|e| match e {
+    LabelMap::from_model_config(bytes).map_err(config_label_error)
+}
+
+/// Why a model `config.json` has no `id2label` that follows the rules of
+/// [`LabelMap`], naming the file.
+pub(super) fn config_label_error(e: LabelMapError) -> String {
+    match e {
         LabelMapError::NotJson(e) => format!("{CONFIG}: {e}"),
         LabelMapError::NoId2Label => format!("{CONFIG} has no id2label"),
         e => format!("{CONFIG} `id2label` {e}"),
-    })
+    }
 }
 
 /// The model config file of a Hugging Face repo.

@@ -83,7 +83,8 @@ impl ModelHandle {
         self.stats.preload_attempted.load(Ordering::SeqCst)
     }
 
-    /// The labels the model's weights were loaded with, once they have been.
+    /// The labels the model's weights were loaded with, once they have been,
+    /// when they are the model's labels (`LoadedModel::known_labels`).
     pub(crate) fn labels(&self) -> Option<&[Label]> {
         self.stats.labels.get().map(Vec::as_slice)
     }

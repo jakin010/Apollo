@@ -12,7 +12,7 @@ use super::specials::Specials;
 use crate::TextClassifier;
 use crate::error::InferenceError;
 use crate::ext::MmapedSafetensorsExt;
-use crate::model::{ModelSource, labels_from_config};
+use crate::model::{ModelSource, OutputNames};
 
 /// Tokens per window by default (at most the model's limit). Smaller
 /// windows find a short passage in a long text better, since a window's
@@ -34,6 +34,8 @@ pub(crate) struct TextModel {
     content_len: usize,
     overlap: usize,
     labels: Vec<Label>,
+    /// See [`TextClassifier::labels_known`].
+    labels_known: bool,
     multi_label: bool,
     pad_id: u32,
     device: Device,
@@ -55,10 +57,10 @@ impl TextModel {
         let config_bytes = std::fs::read(source.file("config.json")?)?;
         let config: serde_json::Value = serde_json::from_slice(&config_bytes)
             .map_err(|e| InferenceError::Config(format!("config.json: {e}")))?;
-        let names = match configured {
-            Some(map) => map.names().to_vec(),
-            None => labels_from_config(&config_bytes)?,
-        };
+        let OutputNames { names, known } = configured.map_or_else(
+            || OutputNames::from_config(&config_bytes),
+            |map| Ok(map.into()),
+        )?;
         let labels = Label::indexed(&names);
         let multi_label = cfg.multi_label.unwrap_or_else(|| {
             config.get("problem_type").and_then(|v| v.as_str())
@@ -108,6 +110,7 @@ impl TextModel {
             content_len,
             overlap: WINDOW_OVERLAP.min(content_len / 4),
             labels,
+            labels_known: known,
             multi_label,
             pad_id,
             device: device.clone(),
@@ -234,5 +237,9 @@ impl TextClassifier for TextModel {
 
     fn labels(&self) -> &[Label] {
         &self.labels
+    }
+
+    fn labels_known(&self) -> bool {
+        self.labels_known
     }
 }

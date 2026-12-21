@@ -12,12 +12,14 @@ use crate::ImageClassifier;
 use crate::arch::Normalization;
 use crate::error::InferenceError;
 use crate::ext::MmapedSafetensorsExt;
-use crate::model::{ModelSource, labels_from_config};
+use crate::model::{ModelSource, OutputNames};
 
 /// A loaded ViT image classifier: weights, labels, and the input normalization.
 pub(crate) struct VitClassifier {
     model: vit::Model,
     labels: Vec<Label>,
+    /// See [`ImageClassifier::labels_known`].
+    labels_known: bool,
     norm: Normalization,
     device: Device,
 }
@@ -36,10 +38,10 @@ impl VitClassifier {
         let config_bytes = std::fs::read(source.file("config.json")?)?;
         let config: vit::Config = serde_json::from_slice(&config_bytes)
             .map_err(|e| InferenceError::Config(format!("vit config: {e}")))?;
-        let names = match configured {
-            Some(map) => map.names().to_vec(),
-            None => labels_from_config(&config_bytes)?,
-        };
+        let OutputNames { names, known } = configured.map_or_else(
+            || OutputNames::from_config(&config_bytes),
+            |map| Ok(map.into()),
+        )?;
 
         let weights = source.weights()?;
         // SAFETY: mmap of a trusted, locally-cached safetensors file.
@@ -53,6 +55,7 @@ impl VitClassifier {
         Ok(Self {
             model,
             labels,
+            labels_known: known,
             norm,
             device: device.clone(),
         })
@@ -84,6 +87,10 @@ impl ImageClassifier for VitClassifier {
 
     fn labels(&self) -> &[Label] {
         &self.labels
+    }
+
+    fn labels_known(&self) -> bool {
+        self.labels_known
     }
 
     fn input_size(&self) -> u32 {
@@ -182,6 +189,48 @@ mod tests {
         let repo = config(r#", "id2label": {"1": "nsfw", "0": "normal"}"#);
         let vit = load(&repo, &weights(2), &cfg).unwrap();
         assert_eq!(names(vit.labels()), ["normal", "nsfw"]);
+    }
+
+    #[test]
+    fn a_repo_id2label_that_repeats_a_name_loads_and_names_the_outputs_but_its_labels_are_not_known()
+     {
+        let cfg = classifier("vit", "");
+        let repo = config(r#", "id2label": {"0": "crane", "1": "kite", "2": "crane"}"#);
+        let vit = load(&repo, &weights(3), &cfg).unwrap();
+        assert_eq!(names(vit.labels()), ["crane", "kite", "crane"]);
+        assert!(!vit.labels_known());
+
+        let image = DecodedImage {
+            width: 4,
+            height: 4,
+            data: vec![0; 48],
+        };
+        let result = vit.classify(&[&image]).unwrap().remove(0);
+        let mut named: Vec<_> = result
+            .predictions
+            .iter()
+            .map(|p| (p.label, p.name.as_str()))
+            .collect();
+        named.sort_unstable();
+        assert_eq!(named, [(0, "crane"), (1, "kite"), (2, "crane")]);
+    }
+
+    #[test]
+    fn a_repo_id2label_with_distinct_names_is_known() {
+        let cfg = classifier("vit", "");
+        let repo = config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#);
+        assert!(load(&repo, &weights(2), &cfg).unwrap().labels_known());
+    }
+
+    #[test]
+    fn a_repo_id2label_with_a_gap_still_fails_the_load() {
+        let cfg = classifier("vit", "");
+        let repo = config(r#", "id2label": {"0": "a", "2": "a"}"#);
+        let err = load(&repo, &weights(3), &cfg).err().unwrap().to_string();
+        assert!(
+            err.contains("config.json `id2label` id 1 is missing"),
+            "{err}"
+        );
     }
 
     #[test]
