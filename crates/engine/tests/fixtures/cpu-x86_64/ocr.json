@@ -1,0 +1,75 @@
+{
+  "numerics": "cpu-x86_64",
+  "family": "ocr",
+  "cases": [
+    {
+      "name": "image",
+      "models": [
+        {
+          "model": "ocr",
+          "triggered_labels": [],
+          "scores": [],
+          "texts": [
+            {
+              "at": "text ()",
+              "text": "! User User User User User"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video_to_toxicity",
+      "models": [
+        {
+          "model": "ocr",
+          "triggered_labels": [],
+          "scores": [],
+          "texts": [
+            {
+              "at": "text ()",
+              "text": "! User User User User User"
+            },
+            {
+              "at": "part 0 from 0.4833333333333333s to 2.4166666666666665s",
+              "text": "! User User User User User"
+            }
+          ]
+        },
+        {
+          "model": "toxicity",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "aggregated label 1 (toxic)",
+              "value": "0.5089954",
+              "bits": "3f024d86"
+            },
+            {
+              "at": "aggregated label 0 (ok)",
+              "value": "0.49100462",
+              "bits": "3efb64f5"
+            },
+            {
+              "at": "sample 0 at 0.4833333333333333s label 1 (toxic)",
+              "value": "0.5089954",
+              "bits": "3f024d86"
+            },
+            {
+              "at": "sample 0 at 0.4833333333333333s label 0 (ok)",
+              "value": "0.49100462",
+              "bits": "3efb64f5"
+            },
+            {
+              "at": "segment 0 label 1 (toxic) from 0.4833333333333333s to 2.4166666666666665s, 1 samples, peak at 0.4833333333333333s",
+              "value": "0.5089954",
+              "bits": "3f024d86"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
