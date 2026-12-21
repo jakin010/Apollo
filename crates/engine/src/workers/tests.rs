@@ -1243,15 +1243,19 @@ async fn wait_unloaded(stats: &WorkerStats) {
 /// The synchronizes of a worker whose model loads, idles out, loads again
 /// and is dropped as the worker stops.
 async fn synchronizes_over_two_drops(spec: WorkerSpec) -> u64 {
-    spec.idle_ms.store(20, Ordering::Relaxed);
+    let idle_ms = Arc::clone(&spec.idle_ms);
+    idle_ms.store(20, Ordering::Relaxed);
     let (tx, stats, thread) = drive(
         spec,
         Box::new(|_: &Device| Ok(LoadedModel::Image(Box::new(Fake)))),
     );
     load_on(&tx).await.unwrap();
     wait_unloaded(&stats).await;
-    let after_idle = stats.synchronizes.load(Ordering::Relaxed);
+    // `loaded` clears just before the drop and its synchronize; the worker is
+    // past both once it answers the next load, and must not idle out again.
+    idle_ms.store(60_000, Ordering::Relaxed);
     load_on(&tx).await.unwrap();
+    let after_idle = stats.synchronizes.load(Ordering::Relaxed);
     // A reload drops the old worker's handles: the worker stops.
     drop(tx);
     thread.join().unwrap();
