@@ -18,6 +18,8 @@ pub(crate) trait DeviceSpecExt {
 pub(crate) enum BackendOpen {
     Opened(Device),
     NotInBuild,
+    // Only the Metal and CUDA backends can fail to open.
+    #[cfg_attr(not(any(target_os = "macos", feature = "cuda")), expect(dead_code))]
     Failed(DeviceProblem),
 }
 
