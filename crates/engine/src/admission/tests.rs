@@ -33,9 +33,9 @@ fn refusal(result: Result<Reservation, EngineError>) -> (Overload, String) {
 }
 
 fn counts(admission: &Admission) -> (usize, usize, usize) {
-    let admitted = admission.admitted();
-    let model = |label: &str| admitted.get(label).copied().unwrap_or(0);
-    (admission.in_flight(), model("vit"), model("bert"))
+    let taken = admission.taken();
+    let model = |label: &str| taken.models.get(label).copied().unwrap_or(0);
+    (taken.in_flight, model("vit"), model("bert"))
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn a_task_takes_one_place_overall_and_one_per_model_until_its_reservation_drops(
     drop(bert);
     assert_eq!(counts(&admission), (0, 0, 0));
     assert!(
-        admission.admitted().is_empty(),
+        admission.taken().models.is_empty(),
         "a model at 0 is not listed"
     );
 }

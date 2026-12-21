@@ -82,7 +82,7 @@ impl Engine {
                 lease: Duration::from_secs(live.config.database.lease_secs.max(1).into()),
             }
         });
-        let admitted = inner.admission.admitted();
+        let taken = inner.admission.taken();
         let models = live
             .config
             .models
@@ -102,13 +102,13 @@ impl Engine {
                     label: label.clone(),
                     pinned: config.keep_in_memory,
                     preload,
-                    admitted: admitted.get(label).copied().unwrap_or(0),
+                    admitted: taken.models.get(label).copied().unwrap_or(0),
                     max_pending: config.max_pending as usize,
                 })
             })
             .collect();
         Inputs {
-            in_flight: inner.admission.in_flight(),
+            in_flight: taken.in_flight,
             max_pending: live.max_pending,
             slots: inner.scheduler.run_slots().snapshot(),
             memory,

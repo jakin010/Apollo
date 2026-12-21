@@ -55,7 +55,7 @@ async fn recovery_resumes_every_unfinished_task_with_a_resumed_place_held_until_
     gate.hold_call("write_batch");
     assert_eq!(scheduler.recover().await.unwrap(), 2);
     assert_eq!(admission.in_flight(), 3, "each resumed task holds a place");
-    assert_eq!(admission.admitted().get("vit"), Some(&3));
+    assert_eq!(admission.taken().models.get("vit"), Some(&3));
     assert_eq!(scratch.attempts("crashed").await, 1, "the crash counts");
     assert_eq!(scratch.attempts("queued").await, 0, "never claimed before");
 

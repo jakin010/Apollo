@@ -77,7 +77,7 @@ async fn task_row(store: &dyn Storage, id: &str) -> Task {
 
 fn gave_back_its_places(admission: &Admission, task: &Task) {
     assert_eq!(admission.in_flight(), 0);
-    assert!(admission.admitted().is_empty());
+    assert!(admission.taken().models.is_empty());
     assert!(!admission.release(&task.id), "released twice");
 }
 

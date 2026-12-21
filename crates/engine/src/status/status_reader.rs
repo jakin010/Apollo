@@ -46,7 +46,7 @@ impl<'a> StatusReader<'a> {
 
     pub(crate) fn read(&self) -> EngineStatus {
         let live = self.live;
-        let admitted = self.admission.admitted();
+        let taken = self.admission.taken();
         let models = live
             .config
             .models
@@ -66,7 +66,7 @@ impl<'a> StatusReader<'a> {
                     batch: cfg.max_concurrent.max(1) as usize,
                     input_size: worker.as_ref().and_then(|w| w.input_size),
                     queued_jobs: worker.as_ref().map_or(0, |w| w.queued_jobs),
-                    admitted: admitted.get(label).copied().unwrap_or(0),
+                    admitted: taken.models.get(label).copied().unwrap_or(0),
                     loads: worker.as_ref().map_or(0, |w| w.loads),
                     classified: worker.as_ref().map_or(0, |w| w.classified),
                     last_used: worker.as_ref().and_then(|w| w.last_used),
@@ -75,7 +75,7 @@ impl<'a> StatusReader<'a> {
             .collect();
         EngineStatus {
             device: live.config.app.device,
-            in_flight: self.admission.in_flight(),
+            in_flight: taken.in_flight,
             max_pending: live.max_pending,
             memory_bytes: memory::current_memory_bytes(),
             max_memory_bytes: live.max_memory_bytes,

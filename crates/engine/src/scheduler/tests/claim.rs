@@ -429,7 +429,7 @@ async fn a_task_claimed_after_a_restart_takes_a_resumed_place_until_it_finishes(
     gate.hold_call("write_batch");
     assert_eq!(scheduler.claim_pass().await.unwrap(), ["resumed"]);
     assert_eq!(admission.in_flight(), 2);
-    assert_eq!(admission.admitted().get("vit"), Some(&2));
+    assert_eq!(admission.taken().models.get("vit"), Some(&2));
     assert_eq!(
         scratch.attempts("resumed").await,
         1,

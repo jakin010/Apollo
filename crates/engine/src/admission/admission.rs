@@ -19,10 +19,12 @@ pub(crate) struct Admission {
 #[derive(Default)]
 pub(super) struct Counters(Mutex<Taken>);
 
-#[derive(Default)]
-struct Taken {
-    in_flight: usize,
-    models: HashMap<String, usize>,
+/// The counts of one moment: the tasks in flight, and per model that runs
+/// any, the tasks that run it.
+#[derive(Clone, Default)]
+pub(crate) struct Taken {
+    pub(crate) in_flight: usize,
+    pub(crate) models: HashMap<String, usize>,
 }
 
 impl Counters {
@@ -99,14 +101,16 @@ impl Admission {
         released.is_some()
     }
 
-    /// Tasks in flight.
-    pub(crate) fn in_flight(&self) -> usize {
-        self.counters.lock().in_flight
+    /// The places taken now, read under one lock, so the overall count and
+    /// the models' agree.
+    pub(crate) fn taken(&self) -> Taken {
+        self.counters.lock().clone()
     }
 
-    /// Tasks in flight per model, for the models that run any.
-    pub(crate) fn admitted(&self) -> HashMap<String, usize> {
-        self.counters.lock().models.clone()
+    /// Tasks in flight.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.counters.lock().in_flight
     }
 
     fn held(&self) -> MutexGuard<'_, HashMap<String, Reservation>> {

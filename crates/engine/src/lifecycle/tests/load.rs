@@ -1,6 +1,7 @@
 //! The handle's load sampler.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use apollo_domain::TaskState;
@@ -141,6 +142,37 @@ async fn the_sampled_load_counts_each_admitted_task_overall_and_for_each_of_its_
             ("zeta".to_string(), 1)
         ]
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_load_and_the_status_never_count_a_task_overall_but_not_for_its_model() {
+    let tiny = Tiny::new();
+    let scratch = Scratch::sqlite().await;
+    let config = Arc::new(tiny.config(&scratch, CLASSIFY));
+    let engine = Engine::new(config, scratch.store(), None).unwrap();
+    let started = std::time::Instant::now();
+    let done = AtomicBool::new(false);
+    let torn = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                drop(engine.inner.admission.admit_resumed(&["vit".into()]));
+            }
+        });
+        let torn = (0..2_000).find_map(|_| {
+            let load = engine.load_inputs(None, started);
+            let status = engine.status();
+            [
+                ("load", load.in_flight, load.models[0].admitted),
+                ("status", status.in_flight, status.models[0].admitted),
+            ]
+            .into_iter()
+            .find(|(_, overall, vit)| overall != vit)
+        });
+        done.store(true, Ordering::Relaxed);
+        torn
+    });
+    assert_eq!(torn, None);
     engine.shutdown().await;
 }
 

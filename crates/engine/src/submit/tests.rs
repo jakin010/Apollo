@@ -87,13 +87,9 @@ async fn until_calls(gate: &StallGate, calls: usize) {
 
 /// Tasks in flight, and those running `vit` and `toxicity`.
 fn places(submit: &Submit) -> (usize, usize, usize) {
-    let admitted = submit.admission.admitted();
-    let model = |label: &str| admitted.get(label).copied().unwrap_or(0);
-    (
-        submit.admission.in_flight(),
-        model("vit"),
-        model("toxicity"),
-    )
+    let taken = submit.admission.taken();
+    let model = |label: &str| taken.models.get(label).copied().unwrap_or(0);
+    (taken.in_flight, model("vit"), model("toxicity"))
 }
 
 fn overload(result: &Result<Classified, EngineError>) -> Option<(Overload, &str)> {
