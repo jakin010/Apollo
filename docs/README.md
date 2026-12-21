@@ -200,12 +200,14 @@ The server exits at startup if **no models are configured** — there would be n
 | [configuration.md](./configuration.md) | Every config section and field, defaults, units, validation, and the CLI. |
 | [operations.md](./operations.md) | Prometheus metrics, health checks, load balancer recipes, stopping and `apollo drain`, live config reload, and threshold calibration. |
 | [database.md](./database.md) | Persistence: backends, the schema of both, resume and recovery, retention, deleted tasks, and the result cache. |
+| [mac.md](./mac.md) | Running on a Mac: the deployment target, the unified memory budget, launchd, App Nap, sleep and AC power, and how macOS updates and fast math move the golden fixtures, with both ways to re-record them. |
 
 ### Working on the code
 
 | Document | Covers |
 |----------|--------|
 | [develop/cleaning-target.md](./develop/cleaning-target.md) | Removing unused build artifacts from `target/` without losing the build cache. |
+| [develop/release-checklist.md](./develop/release-checklist.md) | What passes before a release tag: CI, the x86 fixtures check, and the Mac gate (`bin/check --metal` on the dev Mac). |
 | [workflow/project-context.md](./workflow/project-context.md) | Structure, conventions and commands, for planning features. |
 | [workflow/feature-workflow.md](./workflow/feature-workflow.md) | Planning a feature: spec, checkpoints, review. |
 | [workflow/agent-workflow.md](./workflow/agent-workflow.md) | Building a feature ticket by ticket, alone or with subagents. |
