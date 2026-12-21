@@ -24,9 +24,10 @@
 # launcher; the plain server binary and the Docker image take `start`):
 #   surreal db start --bind 127.0.0.1:8012 --username root --password root memory
 #
-# The fixtures privacy check fails on home paths and IPv4, MAC and email
-# shapes in crates/engine/tests/fixtures/, except the exact placeholder
-# values in its allowlist.
+# The privacy check fails on home paths and IPv4, IPv6, MAC and email shapes
+# in crates/engine/tests/fixtures/, docs/ and config.example.toml, except the
+# exact placeholder values in its allowlist, and prints file:line: match for
+# each.
 #
 # The release features check fails when a release build of `apollo` (default
 # features, and `--features cuda`) turns on a `test-util` feature through its
@@ -78,31 +79,61 @@ run() {
   if "$@"; then results+=("ok    $name"); else results+=("FAIL  $name"); failed=1; fi
 }
 
-# Exact placeholder values the fixtures may hold; never a whole file.
-fixtures_privacy_allowlist=(127.0.0.1 0.0.0.0 00:00:00:00:00:00)
+# Exact values the checked files may hold; never a whole file. Each is a
+# placeholder (loopback, unspecified, link-local, RFC 1918 or RFC 5737
+# examples) or an address a provider publishes for its proxies or health
+# checks.
+privacy_allowlist=(
+  127.0.0.1 127.0.0.6 0.0.0.0 00:00:00:00:00:00 :: ::1 ::6
+  10.0.0.0 10.0.0.1 10.0.0.11 10.0.0.12 10.20.0.0 010.0.0.0 192.0.2.7
+  fe80:: fe80::1
+  35.191.0.0 209.85.152.0 209.85.204.0 136.124.104.0 136.124.108.0
+  2600:2d00:1:b029:: 2600:1901:8001:: 2600:1904:7:: 2600:1904:8::
+  169.254.169.254 168.63.129.16 fe80::1234:5678:9abc
+)
+privacy_paths=(crates/engine/tests/fixtures docs config.example.toml)
 
-# Prints file:line: match for every home path, IPv4, MAC or email shape in the
-# fixtures that isn't allowlisted, and fails if there is one.
-fixtures_privacy() {
-  local dir=crates/engine/tests/fixtures
-  [ -d "$dir" ] || return 0
-  local found
-  found=$(FIXTURES_PRIVACY_ALLOWLIST="${fixtures_privacy_allowlist[*]}" \
-    find "$dir" -type f -exec perl -ne '
-    BEGIN { %allowed = map { $_ => 1 } split / /, $ENV{FIXTURES_PRIVACY_ALLOWLIST} }
+# Prints file:line: match for every home path, IPv4, IPv6, MAC or email shape
+# in the checked files that isn't allowlisted, and fails if there is one. An
+# IPv4 shape ends at a word character only, so one that ends a sentence
+# (`10.1.2.3.`) is still matched, and a longer run (`1.2.3.4.5`) is matched
+# whole, never as an allowlisted prefix. MAC and IPv6 shapes are found in each
+# run of word, colon, dot and hyphen characters: the run, or its part after a
+# `:` or `-` (so `mac:aa:bb:cc:dd:ee:ff` finds the address), must be the whole
+# shape. An IPv6 shape is eight hex groups, or fewer with one `::`; times
+# (`12:30:45`) and Rust paths (`std::io`) are neither.
+privacy() {
+  local paths=() path found
+  for path in "${privacy_paths[@]}"; do [ -e "$path" ] && paths+=("$path"); done
+  [ "${#paths[@]}" -gt 0 ] || return 0
+  found=$(PRIVACY_ALLOWLIST="${privacy_allowlist[*]}" \
+    find "${paths[@]}" -type f -exec perl -ne '
+    BEGIN { %allowed = map { $_ => 1 } split / /, $ENV{PRIVACY_ALLOWLIST} }
+    BEGIN {
+      $h = qr/[0-9A-Fa-f]{1,4}/;
+      $mac = qr/^(?:[0-9A-Fa-f]{2}[:-]){5,}[0-9A-Fa-f]{2}$/;
+      $ipv6 = qr/^(?:(?:$h:){7}$h|(?:$h(?::$h)*)?::(?:$h(?::$h)*)?)$/;
+    }
+    sub report { print "$ARGV:$.: $_[0]\n" unless $allowed{$_[0]} }
     while (m{
       ( /(?:Users|home)/[^\s"'"'"',]*
-      | (?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])
-      | (?<![\w:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![\w:-])
+      | (?<!\w)(?<!\d\.)(?:\d{1,3}\.){3,}\d{1,3}(?!\w|\.\d)
       | [\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}
       )
-    }xg) {
-      print "$ARGV:$.: $1\n" unless $allowed{$1};
+    }xg) { report($1) }
+    for my $run (/[\w:.-]+/g) {
+      $run =~ s/[:.-]+$//;
+      my @starts = (0);
+      push @starts, pos($run) while $run =~ /[:-]/g;
+      for my $start (@starts) {
+        my $part = substr($run, $start);
+        if ($part =~ $mac or ($part =~ /:/ and $part =~ $ipv6)) { report($part); last }
+      }
     }
     close ARGV if eof;
   ' {} + 2>&1) || { echo "$found" >&2; return 1; }
   if [ -n "$found" ]; then
-    echo "identifying data in the fixtures (nothing committed may identify a user or machine):" >&2
+    echo "identifying data in the fixtures, docs or example config (nothing committed may identify a user or machine):" >&2
     echo "$found" >&2
     return 1
   fi
@@ -127,7 +158,7 @@ release_features() {
   return "$status"
 }
 
-run "fixtures privacy" fixtures_privacy
+run "privacy" privacy
 run "release features" release_features
 run "format" cargo fmt --all -- --check
 run "clippy" cargo clippy --workspace --all-targets -- -D warnings
