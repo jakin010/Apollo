@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use hf_hub::api::sync::{Api, ApiBuilder, ApiError, ApiRepo};
 use hf_hub::{Cache, Repo, RepoType};
 
-use apollo_config::{LabelMap, ModelConfig};
+use apollo_config::{LabelMap, LabelMapError, ModelConfig};
 
 use crate::error::InferenceError;
 
@@ -23,7 +23,11 @@ impl Hub {
     pub(crate) fn open(
         cfg: &ModelConfig, cache_dir: Option<&Path>,
     ) -> Result<Self, InferenceError> {
-        let repo = Repo::with_revision(cfg.repo.clone(), RepoType::Model, cfg.revision.clone());
+        let repo = Repo::with_revision(
+            cfg.repo.clone(),
+            RepoType::Model,
+            cfg.revision().to_string(),
+        );
         Self::connect(repo, cache_dir, None, true).map_err(|e| InferenceError::Hub(e.to_string()))
     }
 
@@ -79,7 +83,7 @@ impl Hub {
             .repo(Repo::with_revision(
                 cfg.repo.clone(),
                 RepoType::Model,
-                cfg.revision.clone(),
+                cfg.revision().to_string(),
             ))
             .get(name)
     }
@@ -142,12 +146,16 @@ impl Hub {
             .ok_or_else(|| InferenceError::Config(format!("the repo has no '{name}' ({missing})")))
     }
 
+    /// The one weights file a model loads.
+    pub(crate) const WEIGHTS: &str = "model.safetensors";
+
+    /// Why a model may lack [`Hub::WEIGHTS`], for a folder model too.
+    pub(crate) const UNSUPPORTED_WEIGHTS: &str =
+        "sharded or .bin weights are not supported in this build";
+
     /// The model's single `model.safetensors`.
     pub(crate) fn weights(&self) -> Result<PathBuf, InferenceError> {
-        self.required_file(
-            "model.safetensors",
-            "sharded or .bin weights are not supported in this build",
-        )
+        self.required_file(Self::WEIGHTS, Self::UNSUPPORTED_WEIGHTS)
     }
 }
 
@@ -174,12 +182,17 @@ pub(crate) fn labels_from_config(bytes: &[u8]) -> Result<Vec<String>, InferenceE
 /// The `id2label` of a model `config.json`, or why it has none that follows
 /// the rules of [`LabelMap`].
 fn config_label_map(bytes: &[u8]) -> Result<LabelMap, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("{CONFIG}: {e}"))?;
-    if v.get("id2label").is_none() {
-        return Err(format!("{CONFIG} has no id2label"));
+    LabelMap::from_model_config(bytes).map_err(config_label_error)
+}
+
+/// Why a model `config.json` has no `id2label` that follows the rules of
+/// [`LabelMap`], naming the file.
+pub(super) fn config_label_error(e: LabelMapError) -> String {
+    match e {
+        LabelMapError::NotJson(e) => format!("{CONFIG}: {e}"),
+        LabelMapError::NoId2Label => format!("{CONFIG} has no id2label"),
+        e => format!("{CONFIG} `id2label` {e}"),
     }
-    LabelMap::from_json(bytes).map_err(|e| format!("{CONFIG} `id2label` {e}"))
 }
 
 /// The model config file of a Hugging Face repo.

@@ -1,276 +1,124 @@
 use std::fmt::Write as _;
 use std::time::SystemTime;
 
+use async_trait::async_trait;
 use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
 
-use apollo_domain::{
-    Input, Item, ItemState, ModelOutput, ModelResult, ModelState, SystemTimeExt, Task, TaskError,
-    TaskState,
-};
+use apollo_domain::task::{RunProfile, Task, TaskKind};
+use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState};
 
 use super::SqliteStorage;
 use super::bind::Bind;
 use super::clock::now_ms;
-use super::item::{triggered_from_json, triggered_to_json};
+use crate::dto::{DeletedTask, RequestMatch, TaskCursor, TaskInput, TaskPage, TaskQuery};
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt};
-use crate::{DeletedTask, Fence, Lease, TaskCursor, TaskPage, TaskQuery};
+use crate::store::TaskStore;
+use crate::{Delivery, Fence, Lease};
 
-impl SqliteStorage {
-    pub(super) async fn touch(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
-            .bind(SystemTime::now().unix_secs())
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
+/// The columns [`task_from`] reads.
+const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
+    metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at";
 
-    /// Shared reconstruction used by `get_task` and `load_incomplete_tasks`.
-    /// One read transaction, so it is the task as it was at one moment: never
-    /// half of one deleted meanwhile.
-    pub(super) async fn load_task(&self, id: &str) -> Result<Option<Task>> {
-        let mut tx = self.pool.begin().await?;
-        let Some(trow) = sqlx::query(
-            "SELECT state, owner, metadata_json, request_id, created_at, updated_at, finished_at
-             FROM tasks WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(None);
-        };
-        let state = trow.try_get::<String, _>("state")?.parse::<TaskState>()?;
-        let owner: Option<String> = trow.try_get("owner")?;
-        let metadata_json: Option<String> = trow.try_get("metadata_json")?;
-        let metadata = match metadata_json {
-            Some(j) => serde_json::from_str(&j)?,
-            None => Default::default(),
-        };
-
-        let irows = sqlx::query(
-            "SELECT idx, input_json, models_json, pipeline, state, error, retries, content_hash,
-                    stopped_by, pipeline_revision
-             FROM items WHERE task_id = ? ORDER BY idx",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut items = Vec::with_capacity(irows.len());
-        for ir in irows {
-            let idx: i64 = ir.try_get("idx")?;
-            let input_json: String = ir.try_get("input_json")?;
-            let models_json: String = ir.try_get("models_json")?;
-            let ipipeline: Option<String> = ir.try_get("pipeline")?;
-            let istate = ir.try_get::<String, _>("state")?.parse::<ItemState>()?;
-            let ierror: Option<String> = ir.try_get("error")?;
-            let iretries: i64 = ir.try_get("retries")?;
-            let icontent_hash: Option<String> = ir.try_get("content_hash")?;
-            let istopped_by: Option<String> = ir.try_get("stopped_by")?;
-            let ipipeline_revision: Option<String> = ir.try_get("pipeline_revision")?;
-
-            let input = serde_json::from_str(&input_json)?;
-            let models: Vec<String> = serde_json::from_str(&models_json)?;
-
-            // Baseline: every requested model is queued; overlay stored progress.
-            let mut results = std::collections::BTreeMap::new();
-            for label in &models {
-                results.insert(label.clone(), ModelResult::queued());
-            }
-            let mrows = sqlx::query(
-                "SELECT label, state, output_json, error, triggered_labels, low_quality,
-                        config_revision
-                 FROM model_results WHERE task_id = ? AND item_idx = ?",
-            )
-            .bind(id)
-            .bind(idx)
-            .fetch_all(&mut *tx)
-            .await?;
-            for mr in mrows {
-                let label: String = mr.try_get("label")?;
-                let mstate = mr.try_get::<String, _>("state")?.parse::<ModelState>()?;
-                let output_json: Option<String> = mr.try_get("output_json")?;
-                let merror: Option<String> = mr.try_get("error")?;
-                let triggered: Option<String> = mr.try_get("triggered_labels")?;
-                let output = match output_json {
-                    Some(j) => Some(serde_json::from_str::<ModelOutput>(&j)?),
-                    None => None,
-                };
-                results.insert(
-                    label,
-                    ModelResult {
-                        state: mstate,
-                        output,
-                        error: merror.map(TaskError::from_stored),
-                        triggered_labels: triggered_from_json(triggered)?,
-                        low_quality: mr.try_get("low_quality")?,
-                        config_revision: mr.try_get("config_revision")?,
-                    },
-                );
-            }
-
-            items.push(Item {
-                input,
-                models,
-                pipeline: ipipeline,
-                state: istate,
-                results,
-                error: ierror.map(TaskError::from_stored),
-                retries: iretries.stored()?,
-                content_hash: icontent_hash,
-                stopped_by: istopped_by,
-                pipeline_revision: ipipeline_revision,
-            });
-        }
-
-        tx.commit().await?;
-        Ok(Some(Task {
-            id: id.to_string(),
-            state,
-            items,
-            owner,
-            metadata,
-            request_id: trow.try_get("request_id")?,
-            created_at: trow.try_get("created_at")?,
-            updated_at: trow.try_get("updated_at")?,
-            finished_at: trow.try_get("finished_at")?,
-        }))
-    }
-
-    pub(super) async fn sqlite_create_task(
-        &self, task: &Task, lease: Option<&Lease<'_>>, pin: Option<&str>,
+#[async_trait]
+impl TaskStore for SqliteStorage {
+    async fn create_task(
+        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
         let ts = SystemTime::now().unix_secs();
+        let finished = task.state.is_terminal().then_some(ts);
+        let mut tx = self.pool.begin().await?;
         sqlx::query(concat!(
             "INSERT INTO tasks
-                (id, state, attempts, created_at, updated_at, owner, metadata_json, request_id,
-                 claim, claimed_by, lease_until, pin)
-             VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ",
+                (id, kind, owner, request_id, request_hash, state, revision, profile,
+                 metadata_json, attempts, error, threshold_version, claim, claimed_by,
+                 lease_until, pin, created_at, updated_at, finished_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                     CASE WHEN ? IS NULL THEN NULL ELSE ",
             now_ms!(),
-            " + ? END, ?)"
+            " + ? END, ?, ?, ?, ?)"
         ))
         .bind(&task.id)
-        .bind(task.state.as_str())
-        .bind(ts)
-        .bind(ts)
+        .bind(task.kind.as_str())
         .bind(task.owner.as_deref())
-        .bind(task.metadata_json()?)
         .bind(task.request_id.as_deref())
+        .bind(task.request_hash.as_deref())
+        .bind(task.state.as_str())
+        .bind(&task.revision)
+        .bind(task.profile.as_str())
+        .bind(task.metadata_json()?)
+        .bind(i64::from(task.attempts))
+        .bind(task.error.as_ref().map(TaskError::to_json).transpose()?)
+        .bind(task.threshold_version_column()?)
         .bind(lease.map(|l| l.token))
         .bind(lease.map(Lease::holder))
         .bind(lease.map(|l| l.token))
         .bind(lease.map_or(0, Lease::ttl_ms))
         .bind(pin)
+        .bind(ts)
+        .bind(ts)
+        .bind(finished)
         .execute(&mut *tx)
         .await
         .map_err(|e| match &e {
             sqlx::Error::Database(d) if d.is_unique_violation() => {
-                StorageError::TaskExists(task.id.clone())
+                // SQLite names the key: `tasks.id`, or the request id's
+                // columns.
+                if d.message().contains("tasks.id") {
+                    StorageError::TaskExists(task.id.clone())
+                } else {
+                    StorageError::RequestExists(task.request_id.clone().unwrap_or_default())
+                }
             }
             _ => e.into(),
         })?;
-
-        for (idx, item) in task.items.iter().enumerate() {
-            let input_json = serde_json::to_string(&item.input)?;
-            let models_json = serde_json::to_string(&item.models)?;
-            sqlx::query(
-                "INSERT INTO items
-                    (task_id, idx, input_json, models_json, pipeline, state, error, content_hash,
-                     webhook_delivered)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            )
-            .bind(&task.id)
-            .bind(idx as i64)
-            .bind(&input_json)
-            .bind(&models_json)
-            .bind(item.pipeline.as_deref())
-            .bind(item.state.as_str())
-            .bind(item.error.as_ref().map(TaskError::to_json).transpose()?)
-            .bind(item.content_hash.as_deref())
-            .execute(&mut *tx)
-            .await?;
-
-            for (label, mr) in &item.results {
-                let output_json = match &mr.output {
-                    Some(o) => Some(serde_json::to_string(o)?),
-                    None => None,
-                };
-                sqlx::query(
-                    "INSERT INTO model_results
-                        (task_id, item_idx, label, state, output_json, error,
-                         triggered_labels, low_quality, config_revision)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&task.id)
-                .bind(idx as i64)
-                .bind(label)
-                .bind(mr.state.as_str())
-                .bind(output_json)
-                .bind(mr.error.as_ref().map(TaskError::to_json).transpose()?)
-                .bind(triggered_to_json(&mr.triggered_labels)?)
-                .bind(mr.low_quality)
-                .bind(mr.config_revision.as_deref())
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
+        sqlx::query(
+            "INSERT INTO task_inputs (task_id, spec_json, passthrough_json) VALUES (?, ?, ?)",
+        )
+        .bind(&task.id)
+        .bind(input.spec_json()?)
+        .bind(input.passthrough_json()?)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub(super) async fn sqlite_set_task_state(
-        &self, id: &str, state: TaskState, fence: Fence<'_>,
-    ) -> Result<bool> {
-        let ts = SystemTime::now().unix_secs();
-        let finished = state.is_terminal().then_some(ts);
-        let res = sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
-        )
-        .bind(state.as_str())
-        .bind(ts)
-        .bind(finished)
-        .bind(id)
-        .bind(fence.token())
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+    async fn get_task(&self, id: &str) -> Result<Option<Task>> {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|row| task_from(&row))
+            .transpose()
     }
 
-    pub(super) async fn sqlite_cancel_task_if_active(&self, id: &str) -> Result<bool> {
-        let ts = SystemTime::now().unix_secs();
-        let res = sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing')",
-        )
-        .bind(TaskState::Cancelled.as_str())
-        .bind(ts)
-        .bind(ts)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
-    }
-
-    pub(super) async fn sqlite_find_task_by_request(
+    async fn task_by_request(
         &self, owner: Option<&str>, request_id: &str,
-    ) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE request_id = ? AND owner IS ?
-             ORDER BY created_at LIMIT 1",
-        )
-        .bind(request_id)
-        .bind(owner)
-        .fetch_optional(&self.pool)
-        .await?)
+    ) -> Result<Option<RequestMatch>> {
+        // `owner IS ?` would use neither partial unique index, so each owner
+        // case names its own.
+        let query = match owner {
+            Some(owner) => sqlx::query_as(
+                "SELECT id, request_hash FROM tasks WHERE owner = ? AND request_id = ?",
+            )
+            .bind(owner),
+            None => sqlx::query_as(
+                "SELECT id, request_hash FROM tasks WHERE owner IS NULL AND request_id = ?",
+            ),
+        };
+        let row: Option<(String, Option<String>)> =
+            query.bind(request_id).fetch_optional(&self.pool).await?;
+        Ok(row.map(|(task_id, request_hash)| RequestMatch {
+            task_id,
+            request_hash,
+        }))
     }
 
-    pub(super) async fn sqlite_list_tasks(&self, query: &TaskQuery) -> Result<TaskPage> {
-        let mut sql = String::from("SELECT id, created_at FROM tasks WHERE 1 = 1");
+    async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage> {
+        let mut sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE 1 = 1");
         let mut binds: Vec<Bind> = Vec::new();
         if let Some(owner) = &query.owner {
             sql.push_str(" AND owner IS ?");
@@ -324,27 +172,114 @@ impl SqliteStorage {
         }
         let rows = q.fetch_all(&self.pool).await?;
         let more = rows.len() > limit;
-        let mut page = TaskPage::default();
-        let mut last = None;
-        for r in rows.into_iter().take(limit) {
-            let id: String = r.try_get("id")?;
-            if let Some(task) = self.load_task(&id).await?
-                && query.lists(task.state)
-            {
-                page.tasks.push(task);
-            }
-            last = Some(TaskCursor {
-                created_at: r.try_get("created_at")?,
-                id,
-            });
-        }
-        if more {
-            page.next = last;
-        }
-        Ok(page)
+        let tasks = rows
+            .iter()
+            .take(limit)
+            .map(task_from)
+            .collect::<Result<Vec<_>>>()?;
+        let next = tasks.last().filter(|_| more).map(|task| TaskCursor {
+            created_at: task.created_at,
+            id: task.id.clone(),
+        });
+        Ok(TaskPage { tasks, next })
     }
 
-    pub(super) async fn sqlite_delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
+    async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>> {
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT state, COUNT(*) FROM tasks GROUP BY state")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(state, n)| Ok((state.parse::<TaskState>()?, n.stored()?)))
+            .collect()
+    }
+
+    async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
+        if state.is_terminal() {
+            return Err(StorageError::terminal_state(state));
+        }
+        let res = sqlx::query(
+            "UPDATE tasks SET state = ?, updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
+        )
+        .bind(state.as_str())
+        .bind(SystemTime::now().unix_secs())
+        .bind(id)
+        .bind(fence.token())
+        .bind(fence.token())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn request_cancel(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE tasks SET cancel_requested = 1, updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'processing')",
+        )
+        .bind(SystemTime::now().unix_secs())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn finish_task(
+        &self, id: &str, state: TaskState, error: Option<&TaskError>,
+        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
+    ) -> Result<bool> {
+        if !matches!(
+            state,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+        ) {
+            return Err(StorageError::not_a_finish(state));
+        }
+        let error = error.map(TaskError::to_json).transpose()?;
+        let threshold_version = Task::threshold_version_to_column(threshold_version)?;
+        let (delivered, target, holder, ttl) = delivery.parts();
+        let ts = SystemTime::now().unix_secs();
+        let mut tx = self.pool.begin().await?;
+        // The state check first: it takes the write lock, so no other finish
+        // or claim lands before the commit.
+        let finished = sqlx::query(
+            "UPDATE tasks SET state = ?, error = ?, threshold_version = ?, finished_at = ?,
+                 updated_at = ?, changes = changes + 1
+             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
+        )
+        .bind(state.as_str())
+        .bind(error)
+        .bind(threshold_version)
+        .bind(ts)
+        .bind(ts)
+        .bind(id)
+        .bind(fence.token())
+        .bind(fence.token())
+        .execute(&mut *tx)
+        .await?;
+        if finished.rows_affected() == 0 {
+            return Ok(false); // dropping `tx` rolls it back
+        }
+        sqlx::query(concat!(
+            "INSERT INTO outbox (task_id, state, target, claim, claim_until, delivered, created_at)
+             VALUES (?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE ",
+            now_ms!(),
+            " + ? END, ?, ?)"
+        ))
+        .bind(id)
+        .bind(state.as_str())
+        .bind(target)
+        .bind(holder)
+        .bind(holder)
+        .bind(ttl.as_millis() as i64)
+        .bind(delivered)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
         // `BEGIN IMMEDIATE`: the write lock from the start, so nothing
         // changes the task between the reads and the writes.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -358,17 +293,24 @@ impl SqliteStorage {
         if state == TaskState::Deleted.as_str() {
             return Ok(Some(DeletedTask::default()));
         }
-        let items: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT input_json, content_hash FROM items WHERE task_id = ?")
+        let spec: Option<String> =
+            sqlx::query_scalar("SELECT spec_json FROM task_inputs WHERE task_id = ?")
                 .bind(id)
-                .fetch_all(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
-        // Children first: the cascades would do it, but this doesn't depend
-        // on them.
+        let hashes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT content_hash FROM results
+             WHERE task_id = ? AND content_hash IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        // The tombstone keeps its row, so the cascades don't remove these.
         for stmt in [
-            "DELETE FROM frames WHERE task_id = ?",
-            "DELETE FROM model_results WHERE task_id = ?",
-            "DELETE FROM items WHERE task_id = ?",
+            "DELETE FROM samples WHERE task_id = ?",
+            "DELETE FROM results WHERE task_id = ?",
+            "DELETE FROM task_inputs WHERE task_id = ?",
+            "DELETE FROM outbox WHERE task_id = ?",
         ] {
             sqlx::query(stmt).bind(id).execute(&mut *tx).await?;
         }
@@ -382,9 +324,6 @@ impl SqliteStorage {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        let mut hashes: Vec<&str> = items.iter().filter_map(|(_, h)| h.as_deref()).collect();
-        hashes.sort_unstable();
-        hashes.dedup();
         let mut cache_entries = 0;
         if !hashes.is_empty() {
             let hashes = serde_json::to_string(&hashes)?;
@@ -402,60 +341,57 @@ impl SqliteStorage {
         tx.commit().await?;
         Ok(Some(DeletedTask {
             deleted_now: true,
-            uploads: items
-                .iter()
-                .filter_map(|(input, _)| Input::stored_upload_path(input))
+            uploads: spec
+                .as_deref()
+                .and_then(Input::stored_upload_path)
+                .into_iter()
                 .collect(),
             cache_entries,
         }))
     }
 
-    pub(super) async fn sqlite_count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>> {
-        let rows = sqlx::query("SELECT state, COUNT(*) AS n FROM tasks GROUP BY state")
-            .fetch_all(&self.pool)
-            .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let state = r.try_get::<String, _>("state")?.parse::<TaskState>()?;
-            let n: i64 = r.try_get("n")?;
-            out.push((state, n as u64));
-        }
-        Ok(out)
-    }
-
-    pub(super) async fn sqlite_load_incomplete_tasks(&self) -> Result<Vec<Task>> {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE state IN ('queued', 'processing') ORDER BY created_at",
+    async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
+        // The task's input, results, samples and outbox row cascade.
+        let res = sqlx::query(
+            "DELETE FROM tasks
+             WHERE state IN ('completed', 'failed', 'cancelled', 'deleted') AND updated_at < ?",
         )
-        .fetch_all(&self.pool)
+        .bind(cutoff_unix_secs)
+        .execute(&self.pool)
         .await?;
-
-        let mut tasks = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(t) = self.load_task(&id).await? {
-                tasks.push(t);
-            }
-        }
-        Ok(tasks)
-    }
-
-    pub(super) async fn sqlite_increment_attempts(&self, id: &str) -> Result<u32> {
-        let n: i64 = sqlx::query_scalar(
-            "UPDATE tasks SET attempts = attempts + 1, updated_at = ? WHERE id = ? RETURNING attempts",
-        )
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(n as u32)
-    }
-
-    pub(super) async fn sqlite_purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
-        let res =
-            sqlx::query("DELETE FROM tasks WHERE state IN ('completed', 'failed', 'cancelled', 'deleted') AND updated_at < ?")
-                .bind(cutoff_unix_secs)
-                .execute(&self.pool)
-                .await?;
         Ok(res.rows_affected())
     }
+}
+
+/// A task from its row of [`TASK_COLUMNS`], without results.
+fn task_from(row: &SqliteRow) -> Result<Task> {
+    let kind: String = row.try_get("kind")?;
+    let profile: String = row.try_get("profile")?;
+    let metadata: Option<String> = row.try_get("metadata_json")?;
+    let error: Option<String> = row.try_get("error")?;
+    let threshold_version: Option<i64> = row.try_get("threshold_version")?;
+    let attempts: i64 = row.try_get("attempts")?;
+    Ok(Task {
+        id: row.try_get("id")?,
+        kind: kind
+            .parse::<TaskKind>()
+            .map_err(|e| StorageError::Corrupt(e.to_string()))?,
+        state: row.try_get::<String, _>("state")?.parse()?,
+        owner: row.try_get("owner")?,
+        request_id: row.try_get("request_id")?,
+        request_hash: row.try_get("request_hash")?,
+        revision: row.try_get("revision")?,
+        profile: profile
+            .parse::<RunProfile>()
+            .map_err(|e| StorageError::Corrupt(e.to_string()))?,
+        metadata: Task::metadata_from_stored(metadata.as_deref())?,
+        results: Vec::new(),
+        stopped_by: None,
+        threshold_version: threshold_version.map(i64::stored).transpose()?,
+        error: error.map(TaskError::from_stored),
+        attempts: attempts.stored()?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        finished_at: row.try_get("finished_at")?,
+    })
 }

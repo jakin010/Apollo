@@ -10,10 +10,11 @@ import "google/protobuf/timestamp.proto";
 //
 // The apollo server is the client here, calling the receiver configured by
 // [webhook].url. It sends a FINISHED event when a task is COMPLETED, FAILED or
-// CANCELLED and, best-effort, PROGRESS events on intermediate transitions
-// (processing, retrying). Each event carries the full current Task (summary
-// view). Delivery of FINISHED is at-least-once, so receivers should dedupe by
-// Task.id. When the server is configured with a secret, each call is signed:
+// CANCELLED and, best-effort, PROGRESS events as it moves on (it starts
+// processing, a stage starts, a step finishes). Each event carries the full
+// current Task (DEFAULT view). Delivery of FINISHED is at-least-once, so
+// receivers should dedupe by Task.id. When the server is configured with a
+// secret, each call is signed:
 // `x-apollo-webhook-timestamp` (unix seconds) and `x-apollo-webhook-signature`
 // = "v1=" + lowercase-hex HMAC-SHA256(secret, "<timestamp>." + the encoded
 // TaskEvent bytes as sent). See docs/webhooks.md for verification.
@@ -25,6 +26,8 @@ service Webhook {
 
 message TaskEvent {
   TaskEventType type = 1;
+  // The task as `Tasks.Get` returns it in the DEFAULT view, `metadata`
+  // included.
   Task task = 2;
   // Delivery attempt for this event, starting at 1.
   uint32 attempt = 3;
@@ -33,7 +36,8 @@ message TaskEvent {
 
 enum TaskEventType {
   TASK_EVENT_TYPE_UNSPECIFIED = 0;
-  // The task moved on but has not finished (processing, retrying).
+  // The task moved on but has not finished (it started processing, a stage
+  // started, a step finished).
   TASK_EVENT_TYPE_PROGRESS = 1;
   // The task is COMPLETED, FAILED or CANCELLED.
   TASK_EVENT_TYPE_FINISHED = 2;

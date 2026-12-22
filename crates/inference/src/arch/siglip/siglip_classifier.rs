@@ -11,9 +11,8 @@ use super::embed_cache::EmbedCache;
 use super::mode::Mode;
 use crate::arch::Normalization;
 use crate::error::InferenceError;
-use crate::model::Hub;
-use crate::model::fingerprint::numerics;
-use crate::{ImageClassifier, ModelFiles};
+use crate::model::ModelSource;
+use crate::{DeviceNumerics, ImageClassifier, ModelFiles};
 
 /// Per-label keep threshold for flat mode when the config doesn't set one.
 const DEFAULT_THRESHOLD: f32 = 0.5;
@@ -39,13 +38,13 @@ impl SiglipClassifier {
     /// come from the model's `[models.<label>]` config (a `labels` list or a
     /// `taxonomy_file`), not from the weights.
     pub(crate) fn load(
-        hub: &Hub, cfg: &ModelConfig, files: &ModelFiles, device: &Device,
+        source: &ModelSource, cfg: &ModelConfig, files: &ModelFiles, device: &Device,
     ) -> Result<Self, InferenceError> {
-        let config_bytes = std::fs::read(hub.file("config.json")?)?;
+        let config_bytes = std::fs::read(source.file("config.json")?)?;
         let config: siglip::Config = serde_json::from_slice(&config_bytes)
             .map_err(|e| InferenceError::Config(format!("siglip config: {e}")))?;
 
-        let weights = hub.weights()?;
+        let weights = source.weights()?;
         // SAFETY: mmap of a trusted, locally-cached safetensors file.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, device)? };
         let model = siglip::Model::new(&config, vb.clone())?;
@@ -105,11 +104,17 @@ impl SiglipClassifier {
 
         // Encode the prompts once; reuse the embeddings for every image.
         let tokenizer_path =
-            hub.required_file("tokenizer.json", "siglip needs the fast tokenizer")?;
+            source.required_file("tokenizer.json", "siglip needs the fast tokenizer")?;
         let max_len = config.text_config.max_position_embeddings;
         let cache = {
-            let numerics = numerics(cfg.architecture, device.into()).unwrap_or_default();
-            EmbedCache::new(&weights, &tokenizer_path, max_len, &text_inputs, &numerics)
+            let numerics = DeviceNumerics::from(device);
+            EmbedCache::new(
+                &weights,
+                &tokenizer_path,
+                max_len,
+                &text_inputs,
+                numerics.as_str(),
+            )
         };
         let text_embeds = match cache
             .as_ref()
@@ -132,7 +137,7 @@ impl SiglipClassifier {
             }
         };
 
-        let norm = Normalization::from_hub(hub, config.vision_config.image_size)?;
+        let norm = Normalization::from_hub(source, config.vision_config.image_size)?;
 
         Ok(Self {
             model,
@@ -146,15 +151,8 @@ impl SiglipClassifier {
         })
     }
 
-    /// L2-normalize each row (last dim) of a 2-D embedding tensor.
-    pub(super) fn l2_normalize(t: &Tensor) -> Result<Tensor, InferenceError> {
-        let norm = t.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
-        Ok(t.broadcast_div(&norm)?)
-    }
-}
-
-impl ImageClassifier for SiglipClassifier {
-    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError> {
+    /// Each image's raw probability per prompt, from one forward pass.
+    fn scores(&self, images: &[&DecodedImage]) -> Result<Vec<Vec<f32>>, InferenceError> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
@@ -171,11 +169,47 @@ impl ImageClassifier for SiglipClassifier {
             .broadcast_mul(&scale)?
             .broadcast_add(&self.logit_bias)?;
         let probs = logits.neg()?.exp()?.affine(1.0, 1.0)?.recip()?;
-        let rows: Vec<Vec<f32>> = probs.to_vec2()?;
+        Ok(probs.to_vec2()?)
+    }
 
-        let out = rows
+    /// L2-normalize each row (last dim) of a 2-D embedding tensor.
+    pub(super) fn l2_normalize(t: &Tensor) -> Result<Tensor, InferenceError> {
+        let norm = t.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
+        Ok(t.broadcast_div(&norm)?)
+    }
+}
+
+impl ImageClassifier for SiglipClassifier {
+    fn classify(&self, images: &[&DecodedImage]) -> Result<Vec<Classification>, InferenceError> {
+        let out = self
+            .scores(images)?
             .into_iter()
             .map(|row| self.mode.classification(&row, &self.labels))
+            .collect();
+        Ok(out)
+    }
+
+    fn classify_keeping_every_score(
+        &self, images: &[&DecodedImage], keeps_every_score: &[bool],
+    ) -> Result<Vec<Classification>, InferenceError> {
+        if keeps_every_score.len() != images.len() {
+            return Err(InferenceError::Preprocess(format!(
+                "{} images came with {} keep-every-score flags",
+                images.len(),
+                keeps_every_score.len()
+            )));
+        }
+        let out = self
+            .scores(images)?
+            .into_iter()
+            .zip(keeps_every_score)
+            .map(|(row, &keeps)| {
+                if keeps {
+                    self.mode.every_score(&row, &self.labels)
+                } else {
+                    self.mode.classification(&row, &self.labels)
+                }
+            })
             .collect();
         Ok(out)
     }

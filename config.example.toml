@@ -4,15 +4,15 @@
 endpoint       = "127.0.0.1"
 port           = 8080
 cache_dir      = "/var/cache/apollo"           # optional
-max_concurrent = 20                            # global in-flight / VRAM ceiling
+max_concurrent = 20                            # tasks run at once, all models (VRAM / memory ceiling)
 idle_timeout   = 300                           # seconds a model stays resident while idle (unless keep_in_memory)
 max_memory     = "4gb"                          # soft process-memory cap (incl. Metal buffers on macOS); new work rejected above it (0 = off)
-max_pending    = 1024                           # max queued/in-flight items before backpressure (0 = off)
-max_retries    = 3                              # times a failed item is retried before it is marked failed (0 = off)
+max_pending    = 1024                           # max tasks queued or running before backpressure (0 = off)
+max_retries    = 3                              # times a step is retried after a transient failure before it fails (0 = off)
 device         = "auto"                         # auto (CUDA → Metal → CPU), or pin one: cpu / metal / cuda
 # node_id      = "apollo-1"                     # this instance's name when several share one database (default: kept in the state dir)
 drain_delay_secs   = 5                          # a stop keeps serving this long while load balancers see it unready (default 0)
-drain_timeout_secs = 15                         # then waits this long for open calls before cutting them (0 = no limit)
+drain_timeout_secs = 15                         # then waits this long for open calls and running tasks before cutting them (0 = no limit)
 # Several instances behind an L4 or DNS balancer: tell each gRPC connection to
 # reconnect after this long (give or take 10%), so new instances get a share.
 # max_connection_age_secs       = 300           # 0 = off (the default)
@@ -25,20 +25,24 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 # secret          = "change-me"                 # optional shared secret; signs each delivery's payload + timestamp (verify on the receiver)
 # redelivery_secs = 60                           # background retry interval for failed deliveries (0 = off)
 
-# Authentication is ON by default: every Inference RPC must carry a valid PASETO
-# v4 token (mint one with `apollo token --subject NAME`). Without a public_key the
-# server creates and uses a local keypair (auth.key in its state directory), which
-# `apollo token` reads. To share a key across servers, run `apollo keygen` and set
-# the public key here.
+# Authentication is ON by default: every Tasks, Catalog and Blocklist RPC must
+# carry a valid PASETO v4 token (mint one with `apollo token --subject NAME`).
+# Without a public_key the server creates and uses a local keypair (auth.key in
+# its state directory), which `apollo token` reads. To share a key across
+# servers, run `apollo keygen` and set the public key here.
 # [auth]
 # enabled    = true                                   # false = no authentication (trusted networks only)
 # public_key = "k4.public.REPLACE_WITH_GENERATED_PUBLIC_KEY"
 #                       # several instances on one SurrealDB: leave unset — the first to start publishes
 #                       # its key and the rest verify with it (`apollo publish-key --replace` rotates)
-# admin_subjects  = ["ops"]                         # may read/cancel/delete every task (others see only their own)
-# blocklist_subjects = ["trust-safety"]             # may use the Blocklist service (database PDQ lists)
 # revocation_file = "/var/lib/apollo/revoked_tokens" # `apollo revoke` writes here; default: state dir
 #                                                   # (on a shared database revocations also go to the database)
+# What a token subject (`sub`) may do besides its own tasks (applies on reload;
+# a subject in none of these only sees the tasks it created):
+# [auth.scopes]
+# admin      = ["ops"]                              # may read, cancel and delete every task
+# blocklist  = ["trust-and-safety"]                 # may use the Blocklist service (database PDQ lists)
+# calibrator = ["tuning"]                           # may submit a Classify with the calibration run profile
 
 # TLS (optional). Without it the API is plaintext — fine on loopback or behind a
 # TLS-terminating proxy. With client_ca_file, clients must present a certificate
@@ -69,6 +73,11 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 # allow_local_files = false                      # allow file:// and bare local paths as inputs (off by default)
 # local_roots       = ["/srv/media"]            # dirs a local input must resolve inside (required when allow_local_files = true)
 # max_pixels        = 50000000                  # max decoded image pixels W*H, guards decompression bombs (0 = unlimited)
+# max_request_bytes = "4mb"                     # largest gRPC request message; larger content goes in a stream (0 = unlimited; restart to change)
+
+# How models compute on the CPU. Restart to change.
+# [inference]
+# cpu_threads = 8                               # default (best left unset): RAYON_NUM_THREADS or CANDLE_NUM_THREADS, else one per core
 
 [database]
 backend   = "sqlite"            # sqlite | postgres | surrealdb  (postgres: future)
@@ -208,7 +217,7 @@ fps    = 5
 
 # --- Reading text in images (OCR) --------------------------------------------
 # PaddleOCR-VL (1.9 GB download) reads the text in images and video frames; a
-# pipeline step with `input` classifies it with text models. ~1.6-2 s per
+# plan step `from` it classifies that text with a text model. ~1.6-2 s per
 # 1080p image or frame on an Apple M1 Max GPU, ~14 s on its CPU: best with a
 # GPU. Images are read in overlapping bands at up to `max_pixels`; a read the
 # model is unsure of from its first token (`min_confidence`) is dropped, as it
@@ -231,11 +240,10 @@ fps    = 5
 # method = "fps"
 # fps    = 0.5
 #
-# [pipelines.read_and_check]       # read, then classify what was read
-# steps = [
-#   { model = "ocr", order = 1 },
-#   { model = "toxicity", order = 2, input = "ocr" },
-# ]
+# [[plans.read_and_check.stages]]  # read, then classify what was read
+# steps = [{ model = "ocr" }]
+# [[plans.read_and_check.stages]]
+# steps = [{ model = "toxicity", from = "ocr" }]
 
 # --- Metrics: a Prometheus scrape endpoint ------------------------------------
 # Off by default. `GET /metrics` on its own listener (not the gRPC port). It is
@@ -275,26 +283,23 @@ enabled = true
 # set `video_strategy` on a `vit` model (see `general`/`nsfw` above). There is no
 # separate video-model architecture.
 
-# --- Pipelines: ordered, gated model execution ---------------------------------
-# A pipeline runs its steps in ascending `order` for one input, rather than
-# running `models` as one parallel set; a step's models (one name, or a list)
-# run concurrently. Once a step finishes, its optional `stop_if` is checked (any
-# listed category id at/above the threshold on the output of `stop_if.model`,
-# which may be left out for a one-model step): if it fires, every model of the
-# later steps is skipped and the task completes, firing the task webhook. A
-# model *failure* (inference error) instead fails the whole pipeline: it is
-# retried up to [app].max_retries, then dead-lettered. A request sets
-# `pipeline = "moderation"` instead of `models`.
-[pipelines.moderation]
-steps = [
-  { model = "nsfw", order = 1, stop_if = { labels = [1], threshold = 0.85 } },
-  { model = ["category", "general"], order = 2 },
-]
+# --- Plans: staged, gated model execution -------------------------------------
+# A plan runs its stages in order over each unit of an input (an image, a
+# frame, a text), rather than running `models` as one set; the steps of a
+# stage run at the same time. A step reads the input or, with `from`, the
+# output of a step of an earlier stage. Once a step finishes, its optional
+# `stop_if` is checked (any listed category id at/above the threshold): if it
+# fires, the unit's later stages are skipped. A request names the plan
+# (`plan_name = "moderation"`) instead of listing models.
+[[plans.moderation.stages]]
+steps = [{ model = "nsfw", stop_if = { labels = [1], threshold = 0.85 } }]
+[[plans.moderation.stages]]
+steps = [{ model = "category" }, { model = "general" }]
 
 [models.general]
 architecture   = "vit"
 repo           = "google/vit-base-patch16-224"
-revision       = "main"         # pin a commit sha: a branch can move, and config_revision can't tell
+revision       = "main"         # pin a commit sha: a branch can move under the same name
 enabled        = true
 keep_in_memory = true
 max_concurrent = 8              # GPU batch size
@@ -314,6 +319,12 @@ id2label       = { 0 = "normal", 1 = "nsfw" }   # its labels, listed before the 
 labels    = [1]
 threshold = 0.85
 
+# [models.nsfw.scan]            # what a video scan acts on (early exit, confirm, refine), when it
+#                               # differs from the trigger; each key defaults to the trigger's,
+#                               # which is best for this model
+# labels    = [1]
+# threshold = 0.85
+
 [models.category]
 architecture = "siglip"
 repo = "google/siglip-base-patch16-224"
@@ -321,3 +332,62 @@ taxonomy_file = "taxonomy.example.toml"
 score_threshold = 0.20                  # calibrated 0-1 score: a clear match ~0.5-0.9,
                                         # noise below ~0.1
 max_results = 5                         # at most the 5 strongest categories
+
+# --- A model from a local folder (`path`) -----------------------------------
+# `path` in place of `repo`: a folder holding the files a Hub repo has at its
+# top (config.json, model.safetensors, preprocessor_config.json, ...), such as
+# a repo's snapshot folder copied out of a Hugging Face cache. A relative path
+# resolves from this file's folder. Nothing is downloaded, `revision` is an
+# error with it, and the labels come from the folder's config.json unless
+# `id2label` or `labels_file` is set. See docs/configuration.md.
+# [models.nsfw_local]
+# architecture   = "vit"
+# path           = "models/nsfw_image_detection"
+# video_strategy = "coverage_scan"
+# trigger        = { labels = [1], threshold = 0.85 }
+
+# ============================== on a Mac ==============================
+# Apple silicon, measured on an M1 Max, 32 GB: a release build (mimalloc), one
+# model per server, the requests in flight given, on a set of 14 photos (20 KB
+# to 9.5 MB) or short texts: photos or texts per second (for ocr, the median
+# time per image) and p99 latency:
+#
+#   model (architecture)    Metal                       CPU
+#   nsfw (vit)              83/s, p99 0.41 s (16)       9.1/s, p99 2.1 s (16)
+#   category (siglip)       87/s, p99 0.48 s (32)       9.6/s, p99 2.0 s (16)
+#   toxicity (bert)         743/s, p99 0.17 s (64)      99/s, p99 0.43 s (32)
+#   ocr (paddleocr_vl)      1.5 s, p99 5.3 s (1)        14 s, p99 25 s (1)
+#   pdq                     CPU only                    181/s, p99 0.28 s (16)
+#
+# Metal is 7-10x faster for every model with weights, so each runs there,
+# named rather than `auto`, so a Mac whose GPU can't be used fails to start
+# instead of running 10x slower. From about 16 photos in flight, decoding them
+# on the CPU is the limit. To run the models above on a Mac, add these keys to
+# their sections (a key already there takes the value here):
+#
+# [app]
+# max_concurrent = 32       # photos level off at 16 in flight; texts gain up to 64
+# max_memory     = "14gb"   # the models below and pdq loaded: 7.3 GB idle, 10.7 GB at the
+#                           # peak of mixed load (photos at 32 in flight on nsfw, general
+#                           # and category, texts at 64, ocr); on a Mac this counts the
+#                           # Metal buffers of the weights
+#
+# [models.nsfw]
+# device         = "metal"
+# max_concurrent = 16       # batch size: 83/s at 16 in flight (80/s with 8, 78/s with 4)
+#
+# [models.general]          # the same ViT-Base as nsfw
+# device         = "metal"
+# max_concurrent = 16
+#
+# [models.category]
+# device         = "metal"
+# max_concurrent = 16       # 87/s, p99 0.48 s at 32 in flight (80/s, p99 0.70 s with 8)
+#
+# [models.toxicity]
+# device         = "metal"
+# max_concurrent = 16       # batch size: 743/s at 64 in flight (621/s with 32); 3,000 words
+#                           # take 0.23 s (1.9 s on the CPU)
+#
+# [models.ocr]
+# device         = "metal"  # reads one image at a time, 1.5 s each (14 s on the CPU)

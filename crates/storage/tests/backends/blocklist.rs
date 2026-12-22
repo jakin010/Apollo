@@ -1,12 +1,21 @@
+//! PDQ blocklists.
+
+use std::time::{Duration, Instant};
+
 use apollo_domain::{BlockedHash, BlocklistChange};
-use apollo_storage::{ListVersion, Storage, StorageError};
+use apollo_storage::backends::{SqliteStorage, SurrealStorage};
+use apollo_storage::store::Storage;
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+use apollo_storage::{ListVersion, StorageError};
+
+use super::{Backend, Raw, on_every_backend};
 
 /// A PDQ hash of 64 `c`s.
-pub(super) fn pdq(c: char) -> String {
+fn pdq(c: char) -> String {
     c.to_string().repeat(64)
 }
 
-pub(super) fn blocked(c: char, category: u32, reference: Option<&str>) -> BlockedHash {
+fn blocked(c: char, category: u32, reference: Option<&str>) -> BlockedHash {
     BlockedHash {
         hash: pdq(c),
         category,
@@ -53,7 +62,7 @@ async fn all_entries(store: &dyn Storage, list: &str, page: usize) -> Vec<Blocke
 
 /// Shared PDQ blocklists. `other` is a second connection to the same
 /// database.
-pub(super) async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
+async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage) {
     // A list that was never created is missing, not empty, and can't be
     // written to.
     assert_eq!(store.blocklist_header("bl").await.unwrap(), None);
@@ -390,7 +399,7 @@ pub(super) async fn exercise_blocklist(store: &dyn Storage, other: &dyn Storage)
 }
 
 /// Removing a list's entries by reference, and tombstones without one.
-pub(super) async fn exercise_blocklist_references(store: &dyn Storage) {
+async fn exercise_blocklist_references(store: &dyn Storage) {
     let refused = store
         .blocklist_remove_reference("refs", "case-1", "admin")
         .await;
@@ -519,68 +528,9 @@ pub(super) async fn exercise_blocklist_references(store: &dyn Storage) {
     );
 }
 
-/// The list `old` with two entries with the reference `case-1`, before
-/// [`assert_old_tombstones_cleared`]: the caller then removes `pdq('7')` by
-/// hand, keeping its reference, as removals did before they cleared it.
-pub(super) async fn plant_old_tombstone_list(store: &dyn Storage) {
-    store.blocklist_create("old").await.unwrap();
-    store
-        .blocklist_apply(
-            "old",
-            &[
-                blocked('7', 1, Some("case-1")),
-                blocked('8', 1, Some("case-1")),
-            ],
-            &[],
-            "admin",
-        )
-        .await
-        .unwrap();
-}
-
-/// After [`plant_old_tombstone_list`] and the hand-made tombstone: removal
-/// by reference leaves it alone, and the migration clears its reference.
-pub(super) async fn assert_old_tombstones_cleared(store: &dyn Storage) {
-    let (written, hashes) = store
-        .blocklist_remove_reference("old", "case-1", "admin")
-        .await
-        .unwrap();
-    assert_eq!((written.version, written.changed), (2, 1));
-    assert_eq!(hashes, [pdq('8')]);
-    let before = all_changes(store, "old", (0, ""), 10).await;
-    assert_eq!(
-        before[0].entry,
-        blocked('7', 1, Some("case-1")),
-        "an old tombstone"
-    );
-    store.migrate().await.unwrap();
-    store.migrate().await.unwrap();
-    let after = all_changes(store, "old", (0, ""), 10).await;
-    assert_eq!(
-        after,
-        [
-            BlocklistChange {
-                entry: blocked('7', 1, None),
-                removed: true,
-                version: 1,
-            },
-            BlocklistChange {
-                entry: blocked('8', 1, None),
-                removed: true,
-                version: 2,
-            },
-        ]
-    );
-    // Active entries keep theirs.
-    assert_eq!(
-        store.blocklist_get("refs", &pdq('5')).await.unwrap(),
-        Some(blocked('5', 1, Some("Case-1")))
-    );
-}
-
 /// After [`exercise_blocklist`] and rows of the wrong shape planted in `bl`:
 /// reads leave them out.
-pub(super) async fn assert_blocklist_skips_malformed(store: &dyn Storage) {
+async fn assert_blocklist_skips_malformed(store: &dyn Storage) {
     assert_eq!(all_entries(store, "bl", 3).await.len(), 14);
     let version = store.blocklist_header("bl").await.unwrap().unwrap().version;
     let changes = all_changes(store, "bl", (0, ""), 3).await;
@@ -602,4 +552,249 @@ pub(super) async fn assert_blocklist_skips_malformed(store: &dyn Storage) {
             .unwrap()
             .is_some()
     );
+}
+
+/// Plants rows of the wrong shape (as written by hand) in the list `bl`.
+async fn plant_malformed_entries(backend: &Backend) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            for (hash, category, removed, version, reference) in [
+                (format!("{:064x}", 0xbad1), "'x'", "0", "99", "NULL"),
+                (pdq('A'), "1", "0", "99", "NULL"),
+                (format!("{:064x}", 0xbad2), "1", "0", "'x'", "NULL"),
+                (format!("{:064x}", 0xbad3), "-1", "0", "99", "NULL"),
+                (format!("{:064x}", 0xbad4), "1", "2", "99", "NULL"),
+                (format!("{:064x}", 0xbad5), "1", "'x'", "99", "NULL"),
+                (format!("{:064x}", 0xbad6), "1", "0", "99", "x'05'"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO pdq_entry
+                        (list, hash, category, removed, version, reference, updated_at)
+                     VALUES ('bl', '{hash}', {category}, {removed}, {version}, {reference}, 0)"
+                )))
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+        Raw::Surreal { client, .. } => {
+            // Also rows whose fields don't match their record id.
+            let (h7, h8, h9) = (
+                format!("{:064x}", 0xbad7),
+                format!("{:064x}", 0xbad8),
+                format!("{:064x}", 0xbad9),
+            );
+            for (id, list, hash, category, removed, version, reference) in [
+                (
+                    None,
+                    "'bl'",
+                    format!("{:064x}", 0xbad1),
+                    "'x'",
+                    "false",
+                    "99",
+                    "NONE",
+                ),
+                (None, "'bl'", pdq('A'), "1", "false", "99", "NONE"),
+                (
+                    None,
+                    "'bl'",
+                    format!("{:064x}", 0xbad2),
+                    "1",
+                    "false",
+                    "'x'",
+                    "NONE",
+                ),
+                (
+                    None,
+                    "'bl'",
+                    format!("{:064x}", 0xbad3),
+                    "-1",
+                    "false",
+                    "99",
+                    "NONE",
+                ),
+                (
+                    None,
+                    "'bl'",
+                    format!("{:064x}", 0xbad5),
+                    "1",
+                    "'x'",
+                    "99",
+                    "NONE",
+                ),
+                (
+                    None,
+                    "'bl'",
+                    format!("{:064x}", 0xbad6),
+                    "1",
+                    "false",
+                    "99",
+                    "5",
+                ),
+                (None, "'other'", h7.clone(), "1", "false", "99", "NONE"),
+                (Some(h8), "'bl'", h9, "1", "false", "99", "NONE"),
+            ] {
+                let id = id.unwrap_or_else(|| hash.clone());
+                client
+                    .query(format!(
+                        "CREATE pdq_entry:['bl', '{id}'] CONTENT {{
+                            list: {list}, hash: '{hash}', category: {category},
+                            removed: {removed}, version: {version}, reference: {reference}
+                        }}"
+                    ))
+                    .await
+                    .and_then(surrealdb::IndexedResults::check)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// [`exercise_blocklist`] with a second connection to the backend's
+/// database, then rows of the wrong shape planted and left out by reads.
+async fn exercise_blocklist_on(backend: Backend, other: &dyn Storage) {
+    exercise_blocklist(&*backend.store, other).await;
+    plant_malformed_entries(&backend).await;
+    assert_blocklist_skips_malformed(&*backend.store).await;
+}
+
+#[tokio::test]
+async fn blocklist_writes_from_two_connections_agree_and_reads_leave_out_rows_of_the_wrong_shape() {
+    let sqlite = SqliteScratch::create().await;
+    let other = SqliteStorage::connect(&sqlite.config()).await.unwrap();
+    exercise_blocklist_on(Backend::sqlite(&sqlite), &other).await;
+    drop(other);
+    drop(sqlite);
+
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let other = SurrealStorage::connect(&scratch.config()).await.unwrap();
+            exercise_blocklist_on(Backend::surreal(&scratch), &other).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn removing_by_reference_removes_every_active_entry_with_it_under_one_version() {
+    on_every_backend(|backend| async move {
+        exercise_blocklist_references(&*backend.store).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn removing_by_reference_leaves_an_old_tombstone_that_kept_its_reference_alone() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        store.blocklist_create("old").await.unwrap();
+        store
+            .blocklist_apply(
+                "old",
+                &[
+                    blocked('7', 1, Some("case-1")),
+                    blocked('8', 1, Some("case-1")),
+                    blocked('9', 1, Some("case-2")),
+                ],
+                &[],
+                "admin",
+            )
+            .await
+            .unwrap();
+        // Removed by hand, keeping its reference, as removals did before
+        // they cleared it.
+        let h7 = pdq('7');
+        match &backend.raw {
+            Raw::Sqlite { pool, .. } => {
+                sqlx::query("UPDATE pdq_entry SET removed = 1 WHERE list = 'old' AND hash = ?")
+                    .bind(&h7)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE pdq_list SET count = count - 1 WHERE list = 'old'")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            Raw::Surreal { client, .. } => {
+                client
+                    .query(format!(
+                        "UPDATE pdq_entry:['old', '{h7}'] SET removed = true;
+                         UPDATE pdq_list:old SET count -= 1;"
+                    ))
+                    .await
+                    .and_then(surrealdb::IndexedResults::check)
+                    .unwrap();
+            }
+        }
+        let (written, hashes) = store
+            .blocklist_remove_reference("old", "case-1", "admin")
+            .await
+            .unwrap();
+        assert_eq!(
+            (written.version, written.changed),
+            (2, 1),
+            "{}",
+            backend.name
+        );
+        assert_eq!(hashes, [pdq('8')], "{}", backend.name);
+        let header = store.blocklist_header("old").await.unwrap().unwrap();
+        assert_eq!((header.version, header.count), (2, 1), "{}", backend.name);
+        assert_eq!(
+            all_changes(store, "old", (0, ""), 10).await,
+            [
+                BlocklistChange {
+                    entry: blocked('7', 1, Some("case-1")),
+                    removed: true,
+                    version: 1,
+                },
+                BlocklistChange {
+                    entry: blocked('9', 1, Some("case-2")),
+                    removed: false,
+                    version: 1,
+                },
+                BlocklistChange {
+                    entry: blocked('8', 1, None),
+                    removed: true,
+                    version: 2,
+                },
+            ],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store.blocklist_get("old", &pdq('9')).await.unwrap(),
+            Some(blocked('9', 1, Some("case-2"))),
+            "active entries keep theirs"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn surreal_a_write_to_a_list_whose_header_was_broken_fails_at_once_without_retries() {
+    on_every_backend(|backend| async move {
+        let Raw::Surreal { client, .. } = &backend.raw else {
+            return;
+        };
+        let store = &*backend.store;
+        store.blocklist_create("broken").await.unwrap();
+        client
+            .query("UPDATE pdq_list:broken SET version = 'x'")
+            .await
+            .and_then(surrealdb::IndexedResults::check)
+            .unwrap();
+        let started = Instant::now();
+        let broken = store
+            .blocklist_apply("broken", &[blocked('b', 1, None)], &[], "admin")
+            .await;
+        let Err(StorageError::Surreal(why)) = broken else {
+            panic!("{broken:?}");
+        };
+        assert!(why.contains("Cannot perform addition"), "{why}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    })
+    .await;
 }

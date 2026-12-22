@@ -1,17 +1,13 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
-use crate::testing::WAIT;
+use super::WAIT;
 
-/// An HTTP server whose downloads wait until the test answers them, so an item
-/// can be held mid-run, before any model is needed.
+/// An HTTP server whose downloads wait until the test answers them, so a run
+/// can be held after it started, before any model is needed.
 pub(super) struct Origin {
     addr: SocketAddr,
     arrivals: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Arrival>>,
-    hits: Arc<AtomicUsize>,
 }
 
 impl Origin {
@@ -20,18 +16,15 @@ impl Origin {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (tx, counter) = (tx.clone(), counter.clone());
-                std::thread::spawn(move || serve(&stream, &tx, &counter));
+                let tx = tx.clone();
+                std::thread::spawn(move || serve(&stream, &tx));
             }
         });
         Origin {
             addr,
             arrivals: tokio::sync::Mutex::new(rx),
-            hits,
         }
     }
 
@@ -47,33 +40,12 @@ impl Origin {
             .unwrap()
     }
 
-    /// The next download, unless `done` turns true first.
-    pub(super) async fn next_unless(&self, what: &str, done: impl Fn() -> bool) -> Option<Arrival> {
-        let deadline = Instant::now() + WAIT;
-        let mut arrivals = self.arrivals.lock().await;
-        loop {
-            if let Ok(arrival) = arrivals.try_recv() {
-                return Some(arrival);
-            }
-            if done() {
-                return None;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting until {what}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    /// The next download within `limit`, if any.
-    pub(super) async fn next_within(&self, limit: Duration) -> Option<Arrival> {
+    /// The next download, if one comes within `limit`.
+    pub(super) async fn next_within(&self, limit: std::time::Duration) -> Option<Arrival> {
         tokio::time::timeout(limit, self.arrivals.lock().await.recv())
             .await
             .ok()
             .flatten()
-    }
-
-    /// Downloads so far.
-    pub(super) fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
     }
 }
 
@@ -91,8 +63,8 @@ impl Arrival {
 }
 
 pub(super) enum Reply {
-    /// 200 with bytes that aren't an image: the item fails, permanently.
-    Garbage,
+    /// 200 with these bytes.
+    Body(Vec<u8>),
 }
 
 /// reqwest sends downloads through a proxy from the environment, which would
@@ -113,9 +85,7 @@ fn check_no_proxy() {
     );
 }
 
-fn serve(
-    stream: &TcpStream, arrivals: &tokio::sync::mpsc::UnboundedSender<Arrival>, hits: &AtomicUsize,
-) {
+fn serve(stream: &TcpStream, arrivals: &tokio::sync::mpsc::UnboundedSender<Arrival>) {
     let mut reader = BufReader::new(stream);
     // The request head; the body (none for a GET) is ignored.
     let mut line = String::new();
@@ -132,7 +102,6 @@ fn serve(
             Ok(_) => {}
         }
     }
-    hits.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = std::sync::mpsc::channel();
     let arrival = Arrival {
         path: path.unwrap_or_default(),
@@ -142,11 +111,8 @@ fn serve(
         return;
     }
     // A dropped arrival (the test ended) closes the connection.
-    let Ok(reply) = rx.recv() else {
+    let Ok(Reply::Body(body)) = rx.recv() else {
         return;
-    };
-    let body = match reply {
-        Reply::Garbage => b"not an image".to_vec(),
     };
     let mut stream = stream;
     let _ = write!(

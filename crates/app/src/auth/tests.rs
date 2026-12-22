@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use apollo_config::AuthConfig;
 use apollo_domain::Revocation;
-use apollo_storage::{SharedKey, Storage};
+use apollo_storage::SharedKey;
+use apollo_storage::store::{AuthStore, Storage};
 use pasetors::claims::Claims;
 
 use super::{DbRevocations, KeyChoice, Keypair, LocalKey, RevocationFile, SecretKey};
@@ -210,7 +211,7 @@ async fn instances_sharing_a_database_accept_the_same_tokens() {
         keys.0.load_or_create().unwrap();
         keys.1.load_or_create().unwrap();
         let connect = || async {
-            let store = apollo_storage::SurrealStorage::connect(&config)
+            let store = apollo_storage::backends::SurrealStorage::connect(&config)
                 .await
                 .unwrap();
             Arc::new(store) as Arc<dyn Storage>
@@ -242,8 +243,7 @@ async fn instances_sharing_a_database_accept_the_same_tokens() {
         let verifier = |db: Arc<dyn Storage>| {
             apollo_server::AuthInterceptor::new(apollo_server::AuthSettings {
                 public_key: key_a.clone(),
-                admin_subjects: Vec::new(),
-                blocklist_subjects: Vec::new(),
+                scopes: apollo_server::ScopeSubjects::default(),
                 revocation_file: None,
                 shared_revocations: Some(Arc::new(DbRevocations(db))),
             })

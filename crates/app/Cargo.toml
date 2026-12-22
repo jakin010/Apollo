@@ -16,6 +16,8 @@ apollo-media   = { path = "../media" }
 apollo-proto   = { path = "../proto" }
 apollo-server  = { path = "../server" }
 apollo-storage = { path = "../storage" }
+# Builds rayon's global pool before any runtime or worker starts.
+candle-core = "0.11"
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync"] }
 tracing = { workspace = true }
@@ -35,7 +37,7 @@ axum = { version = "0.8", default-features = false, features = ["tokio", "http1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 mimalloc = "0.1"
 
 [dev-dependencies]
@@ -47,6 +49,8 @@ apollo-engine = { path = "../engine", features = ["test-util"] }
 # A tiny vit in a Hub cache, for the calibrate labels test.
 apollo-inference = { path = "../inference", features = ["test-util"] }
 tonic = { workspace = true }
+# The global pool's size, for the cpu_threads tests.
+rayon = "1"
 
 [features]
 # Build the binary with GPU support: `cargo build -p apollo --features cuda`.

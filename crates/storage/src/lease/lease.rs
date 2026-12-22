@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-/// A claim to write with a task: [`Storage::create_task`] and
-/// [`Storage::claim_task`](crate::Storage::claim_task).
+/// A claim to write with a task: [`TaskStore::create_task`] and
+/// [`LeaseStore::claim_task`](crate::LeaseStore::claim_task).
 ///
-/// [`Storage::create_task`]: crate::Storage::create_task
+/// [`TaskStore::create_task`]: crate::TaskStore::create_task
 #[derive(Debug, Clone, Copy)]
 pub struct Lease<'a> {
     /// The claim: fences the runner's writes.
@@ -16,7 +16,17 @@ pub struct Lease<'a> {
     pub ttl: Duration,
 }
 
-impl Lease<'_> {
+impl<'a> Lease<'a> {
+    /// The claim `token`, held by `node`'s `process` for `ttl`.
+    pub fn new(token: &'a str, node: &'a str, process: &'a str, ttl: Duration) -> Self {
+        Self {
+            token,
+            node,
+            process,
+            ttl,
+        }
+    }
+
     /// Who holds the claim, for operators: `<node>/<process>`.
     pub(crate) fn holder(&self) -> String {
         format!("{}/{}", self.node, self.process)

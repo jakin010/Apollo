@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
 use apollo_config::Config;
-use apollo_server::{AuthInterceptor, AuthSettings, RevocationSource};
-use apollo_storage::Storage;
+use apollo_server::{AuthInterceptor, AuthSettings, RevocationSource, ScopeSubjects};
+use apollo_storage::store::Storage;
 
 use super::DatabaseConfigExt;
 use crate::auth::{DbRevocations, KeyChoice, LocalKey, RevocationFile};
@@ -12,14 +12,15 @@ pub(crate) trait AuthInterceptorExt: Sized {
     /// Build the auth interceptor. Authentication is on unless the config says
     /// `[auth] enabled = false`; without a configured `public_key` the server uses
     /// (creating it on first start) the local keypair that `apollo token` reads.
+    /// `scopes` are the `[auth.scopes]` subjects, which a reload replaces.
     async fn configure(
-        config: &Config, storage: &Arc<dyn Storage>, node: &str,
+        config: &Config, storage: &Arc<dyn Storage>, node: &str, scopes: ScopeSubjects,
     ) -> anyhow::Result<Self>;
 }
 
 impl AuthInterceptorExt for AuthInterceptor {
     async fn configure(
-        config: &Config, storage: &Arc<dyn Storage>, node: &str,
+        config: &Config, storage: &Arc<dyn Storage>, node: &str, scopes: ScopeSubjects,
     ) -> anyhow::Result<Self> {
         let auth = &config.auth;
         if !auth.enabled {
@@ -27,10 +28,10 @@ impl AuthInterceptorExt for AuthInterceptor {
                 "authentication is DISABLED ([auth] enabled = false): anyone who can reach this \
                  port can submit work and read results"
             );
-            if !auth.blocklist_subjects.is_empty() {
+            if !auth.scopes.blocklist.is_empty() {
                 tracing::warn!(
-                    "[auth].blocklist_subjects has no effect with authentication disabled: the \
-                     Blocklist service refuses every call"
+                    "the `blocklist` scope of [auth.scopes] has no effect with authentication \
+                     disabled: the Blocklist service refuses every call"
                 );
             }
             return Ok(Self::disabled());
@@ -109,21 +110,30 @@ impl AuthInterceptorExt for AuthInterceptor {
             }
         }
         let revocation_file = RevocationFile::from_config(auth)?;
-        if !auth.admin_subjects.is_empty() {
-            tracing::info!(admins = ?auth.admin_subjects, "admin subjects may access every task");
-        }
-        if !auth.blocklist_subjects.is_empty() {
+        let named = &auth.scopes;
+        if !named.admin.is_empty() {
             tracing::info!(
-                subjects = ?auth.blocklist_subjects,
-                "blocklist subjects may use the Blocklist service"
+                subjects = ?named.admin,
+                "[auth.scopes] admin may read, cancel and delete every task"
+            );
+        }
+        if !named.blocklist.is_empty() {
+            tracing::info!(
+                subjects = ?named.blocklist,
+                "[auth.scopes] blocklist may use the Blocklist service"
+            );
+        }
+        if !named.calibrator.is_empty() {
+            tracing::info!(
+                subjects = ?named.calibrator,
+                "[auth.scopes] calibrator may submit Classify with the calibration run profile"
             );
         }
         let shared_revocations = shared
             .map(|_| Arc::new(DbRevocations(Arc::clone(storage))) as Arc<dyn RevocationSource>);
         let interceptor = Self::new(AuthSettings {
             public_key,
-            admin_subjects: auth.admin_subjects.clone(),
-            blocklist_subjects: auth.blocklist_subjects.clone(),
+            scopes,
             revocation_file: Some(revocation_file.path().to_path_buf()),
             shared_revocations,
         })

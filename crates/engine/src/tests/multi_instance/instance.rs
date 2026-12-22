@@ -1,26 +1,49 @@
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use apollo_domain::{ModelOutput, Task};
+use apollo_domain::plan::PlanChoice;
+use apollo_domain::task::{RunProfile, Task};
+use apollo_domain::value::Value;
+use apollo_domain::{BlockedHash, MediaKind, TaskState};
 
-use super::{Call, Fleet, Hold, Probe, Sink, wait_until};
-use crate::testing::WAIT;
-use crate::{Engine, EngineError, EventKind, Run, Submission, Submitted};
+use super::{Call, Hold, Probe, WAIT};
+use crate::dto::{Database, EventKind};
+use crate::error::EngineError;
+use crate::lifecycle::Engine;
+use crate::submit::{ClassifySubmission, Content};
+use crate::tasks::TaskView;
+use crate::testing::fixture::Fixture;
+use crate::{ListVersion, Submitted};
 
-/// One Apollo instance: an engine on a runtime of its own.
-pub(super) struct Instance {
+/// The plan every instance runs: `classify` of [`crate::testing::config::CLASSIFY`].
+const PLAN: &str = "classify";
+
+/// Longer than [`Fixture::idle`]'s own limit (60 s), so its error, which
+/// names what is left, is the one a test fails with.
+const IDLE_WAIT: Duration = Duration::from_secs(90);
+
+/// Longer than a stop's drain ([`WAIT`]) and hand-back limit together, so
+/// their asserts are the ones a test fails with.
+const STOP_WAIT: Duration = WAIT
+    .saturating_add(crate::HAND_BACK_LIMIT)
+    .saturating_add(Duration::from_secs(30));
+
+/// One Apollo instance on a runtime of its own, with its own connection and
+/// cache directory: a [`Fixture`] node, or the engine handle a server runs
+/// (an [`Engine`], with its load sampler and blocklist poll). Dropping it
+/// stops it as a crash would: everything it was doing stops where it is.
+pub(super) struct Instance<N = Fixture> {
     pub(super) who: &'static str,
     pub(super) rt: Option<tokio::runtime::Runtime>,
-    pub(super) engine: Engine,
+    /// What the instance runs: the fixture node or the handle.
+    pub(super) fixture: Arc<N>,
     pub(super) probe: Arc<Probe>,
-    pub(super) sink: Arc<Sink>,
-    pub(super) _dir: Option<tempfile::TempDir>,
+    pub(super) _cache_dir: Option<tempfile::TempDir>,
 }
 
-impl Instance {
+impl<N: Send + Sync + 'static> Instance<N> {
     fn rt(&self) -> &tokio::runtime::Runtime {
         self.rt.as_ref().expect("a running instance")
     }
@@ -28,182 +51,242 @@ impl Instance {
     /// Start `f` on this instance, as a request to this server would run.
     pub(super) fn spawn<F, Fut, T>(&self, f: F) -> tokio::task::JoinHandle<T>
     where
-        F: FnOnce(Engine) -> Fut,
+        F: FnOnce(Arc<N>) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.rt().spawn(f(self.engine.clone()))
+        self.rt().spawn(f(Arc::clone(&self.fixture)))
     }
 
-    /// Run `f` on this instance to its end.
+    /// Run `f` on this instance to its end, [`WAIT`] at most.
     pub(super) async fn on<F, Fut, T>(&self, f: F) -> T
     where
-        F: FnOnce(Engine) -> Fut,
+        F: FnOnce(Arc<N>) -> Fut,
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.on_within(WAIT, f).await
+    }
+
+    /// Run `f` on this instance to its end, `limit` at most: for a call
+    /// with limits of its own, a longer one than theirs.
+    async fn on_within<F, Fut, T>(&self, limit: Duration, f: F) -> T
+    where
+        F: FnOnce(Arc<N>) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.join_within(limit, self.spawn(f)).await
+    }
+
+    /// The end of the call `running` on this instance, `limit` at most.
+    async fn join_within<T>(&self, limit: Duration, running: tokio::task::JoinHandle<T>) -> T {
         let who = self.who;
-        match tokio::time::timeout(WAIT, self.spawn(f)).await {
+        match tokio::time::timeout(limit, running).await {
             Ok(Ok(value)) => value,
             Ok(Err(e)) => std::panic::resume_unwind(e.into_panic()),
-            Err(_) => panic!("{who} didn't finish a call within {WAIT:?}"),
+            Err(_) => panic!("{who} didn't finish a call within {limit:?}"),
         }
     }
 
-    pub(super) async fn submit(&self, submission: Submission) -> Submitted {
-        self.on(move |e| async move { e.submit(submission, None).await.unwrap() })
-            .await
+    /// Stops this instance as a crash would: everything it was doing stops
+    /// where it is, its claims left to lapse.
+    pub(super) fn crash(self) {
+        drop(self);
     }
 
-    /// The startup step that takes over unfinished tasks.
-    pub(super) async fn recover(&self) -> usize {
-        self.on(|e| async move { e.recover().await.unwrap() }).await
-    }
-
-    pub(super) async fn cancel(&self, id: &str) {
-        let id = id.to_string();
-        self.on(move |e| async move { e.cancel(&id).await.unwrap() })
-            .await;
-    }
-
-    /// Items this instance has accepted or resumed and not finished.
-    pub(super) fn in_flight(&self) -> usize {
-        self.engine.in_flight()
-    }
-
-    /// Claim `id` now, in `mode`, and start running it, as a takeover of it
-    /// would (whether or not this instance would take it). Whether it won.
-    pub(super) async fn take(&self, id: &str, mode: apollo_storage::ClaimMode) -> bool {
-        let id = id.to_string();
-        self.on(move |e| async move {
-            let token = uuid::Uuid::new_v4().to_string();
-            let sent = Instant::now();
-            let claimed = e
-                .inner
-                .storage
-                .claim_task(&id, &e.lease(&token), mode, Duration::ZERO)
-                .await
-                .unwrap();
-            if claimed.is_none() {
-                return false;
-            }
-            let task = e.get_task(&id).await.unwrap().unwrap();
-            let run = e.register(&id, token, sent).unwrap();
-            let reservations = task
-                .items
-                .iter()
-                .map(|item| e.reserve_resumed(&item.models))
-                .collect();
-            tokio::spawn(async move { e.run_task(task, run, reservations).await });
-            true
-        })
-        .await
-    }
-
-    /// Tasks this instance runs now.
-    pub(super) fn runs(&self) -> usize {
-        self.engine.inner.runs.lock().unwrap().len()
-    }
-
-    /// Whether this instance's run of `id` has stopped writing (lost its
-    /// claim, or stopped for want of a renewal); `None` when it has no run of
-    /// `id`.
-    pub(super) fn run_lost(&self, id: &str) -> Option<bool> {
-        self.engine.run_lost(id)
-    }
-
-    /// Whether this instance's run of `id` has stopped: it writes nothing more,
-    /// or is gone already.
-    pub(super) fn run_stopped(&self, id: &str) -> bool {
-        self.run_lost(id) != Some(false)
-    }
-
-    /// Items waiting for one of this instance's slots.
-    pub(super) fn slots_waiting(&self) -> usize {
-        self.engine.inner.gate.snapshot().2
-    }
-
-    /// Wait until this instance has no item left in flight.
-    pub(super) async fn wait_idle(&self) {
-        wait_until(format!("{} has no item in flight", self.who), || {
-            self.in_flight() == 0
-        })
-        .await;
-    }
-
-    /// A new upload of `bytes` in this instance's upload directory, as an
-    /// inline-bytes `Classify` stages it.
-    pub(super) fn stage(&self, bytes: &[u8]) -> PathBuf {
-        self.engine.stage(bytes)
-    }
-
-    /// Hold this instance's next `times` storage writes that `matches` picks,
-    /// before they run.
+    /// Hold this instance's next `times` store calls or webhook sends that
+    /// `matches` picks, before they run.
     pub(super) fn hold_storage(
         &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
     ) -> Hold {
         self.probe.holds.add(times, matches)
     }
+}
 
-    /// Like [`Instance::hold_storage`], for renewals and hand-backs only, but
-    /// a held call goes on in a task of its own: a caller that stops waiting
-    /// doesn't cancel it, as a database client's queue wouldn't.
-    pub(super) fn hold_storage_detached(
-        &self, times: usize, matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
-    ) -> Hold {
-        self.probe.detached.add(times, matches)
+impl Instance {
+    /// The startup step that resumes unfinished tasks (and on a shared
+    /// database starts the takeover loop); how many it resumed.
+    pub(super) async fn recover(&self) -> usize {
+        self.on(|f| async move { f.recover().await.unwrap() }).await
     }
 
-    /// Hold this instance's next delivery of a finished webhook.
+    /// Submits Classify of the image `bytes` under the plan `classify`.
+    pub(super) async fn classify(&self, bytes: Vec<u8>) -> String {
+        self.on(|f| async move { f.classify(plan(), MediaKind::Image, bytes).await.unwrap() })
+            .await
+    }
+
+    /// Submits Classify of the image at `url` under the plan `classify`.
+    pub(super) async fn classify_url(&self, url: &str) -> String {
+        let url = url.to_string();
+        self.on(|f| async move { f.classify_url(plan(), &url).await.unwrap() })
+            .await
+    }
+
+    /// Starts submitting Classify of the image `bytes` under `owner`'s
+    /// `request_id`.
+    pub(super) fn spawn_request(
+        &self, bytes: Vec<u8>, request_id: &str, owner: Option<&str>,
+    ) -> tokio::task::JoinHandle<Submitted> {
+        let (request_id, owner) = (request_id.to_string(), owner.map(str::to_string));
+        self.spawn(|f| async move {
+            f.classify_request(
+                plan(),
+                MediaKind::Image,
+                bytes,
+                &request_id,
+                owner.as_deref(),
+            )
+            .await
+            .unwrap()
+        })
+    }
+
+    /// Cancels the task `id` through this instance.
+    pub(super) async fn cancel(&self, id: &str) {
+        let id = id.to_string();
+        self.on(|f| async move { f.cancel(&id).await.unwrap() })
+            .await;
+    }
+
+    /// Deletes the task `id` through this instance; its tombstone.
+    pub(super) async fn delete(&self, id: &str) -> apollo_domain::task::Task {
+        let id = id.to_string();
+        self.on(|f| async move { f.delete(&id).await.unwrap() })
+            .await
+    }
+
+    /// How many runs this instance has going on.
+    pub(super) fn runs(&self) -> usize {
+        self.fixture.runs()
+    }
+
+    /// The task as this instance reads it now.
+    pub(super) async fn task(&self, id: &str) -> apollo_domain::task::Task {
+        let id = id.to_string();
+        self.on(|f| async move { f.store().get_task(&id).await.unwrap().expect("the task") })
+            .await
+    }
+
+    /// Wait until this instance runs nothing and no FINISHED event is left
+    /// undelivered; a test calls it before it ends, so nothing lands after
+    /// the database is removed.
+    pub(super) async fn idle(&self) {
+        let who = self.who;
+        self.on_within(IDLE_WAIT, move |f| async move {
+            f.idle()
+                .await
+                .unwrap_or_else(|e| panic!("{who} never went idle: {e}"));
+        })
+        .await;
+    }
+
+    /// A clean stop: drained, then every claim handed back.
+    pub(super) async fn stop(self) {
+        self.on_within(STOP_WAIT, |f| async move {
+            assert!(f.drain(Some(WAIT)).await, "the drain left runs going on");
+            assert!(
+                f.stop(crate::HAND_BACK_LIMIT).await,
+                "the hand-back timed out"
+            );
+        })
+        .await;
+    }
+
+    /// Hold this instance's next FINISHED webhook send, before it reaches
+    /// the receiver.
     pub(super) fn hold_finished_webhook(&self) -> Hold {
-        self.sink
-            .holds
-            .add(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)))
+        self.hold_storage(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)))
     }
 
-    /// Fail this instance's next `n` finished-webhook deliveries.
-    pub(super) fn fail_webhooks(&self, n: usize) {
-        self.sink.fail.store(n, Ordering::SeqCst);
+    /// Hold this instance's next processing write: its run of the next task
+    /// it starts waits there.
+    pub(super) fn hold_processing(&self) -> Hold {
+        self.hold_storage(1, |c| {
+            matches!(c, Call::SetTaskState(_, TaskState::Processing, _))
+        })
+    }
+}
+
+impl Instance<Engine> {
+    /// The handle this instance runs.
+    pub(super) fn engine(&self) -> &Engine {
+        &self.fixture
+    }
+
+    /// The startup step that resumes unfinished tasks (and on a shared
+    /// database starts the takeover loop); how many it resumed.
+    pub(super) async fn recover(&self) -> usize {
+        self.on(|e| async move { e.recover().await.unwrap() }).await
+    }
+
+    /// Submits Classify of the image `bytes` under `plan`, as an upload.
+    pub(super) async fn classify(&self, plan: PlanChoice, bytes: Vec<u8>) -> String {
+        self.join_within(WAIT, self.spawn_classify(plan, bytes))
+            .await
+    }
+
+    /// Starts submitting Classify of the image `bytes` under `plan`, as an
+    /// upload; its task's id.
+    pub(super) fn spawn_classify(
+        &self, plan: PlanChoice, bytes: Vec<u8>,
+    ) -> tokio::task::JoinHandle<String> {
+        self.spawn(|e| async move {
+            let upload = e.uploads().stage(MediaKind::Image, bytes).await.unwrap();
+            let submission = ClassifySubmission {
+                plan,
+                content: Content::Data(upload),
+                profile: RunProfile::Normal,
+                request_id: None,
+                metadata: BTreeMap::new(),
+                expected_blake3: None,
+                expected_size: None,
+            };
+            e.classify(submission, None).await.unwrap().id
+        })
+    }
+
+    /// The task `id` once it has finished, with its results, after this
+    /// instance has gone idle.
+    pub(super) async fn finished(&self, id: &str) -> Task {
+        let id = id.to_string();
+        let task = self
+            .on(|e| async move {
+                let task = e.wait_for(&id, WAIT).await.unwrap().expect("the task");
+                assert!(task.state.is_terminal(), "{task:?}");
+                // `wait_for` reads the task without its results.
+                e.get(&id, TaskView::Default)
+                    .await
+                    .unwrap()
+                    .expect("the task")
+                    .task
+            })
+            .await;
+        self.idle().await;
+        task
+    }
+
+    /// Wait until this instance runs nothing and no FINISHED event is left
+    /// undelivered; a test calls it before it ends, so nothing lands after
+    /// the database is removed.
+    pub(super) async fn idle(&self) {
+        self.on_within(IDLE_WAIT, |e| async move { e.inspect().idle().await })
+            .await;
+    }
+
+    /// How many runs this instance has going on.
+    pub(super) fn runs(&self) -> usize {
+        self.engine().inspect().runs()
+    }
+
+    /// The database contact this instance's `/load` reports now.
+    pub(super) fn database(&self) -> Database {
+        self.engine().lifecycle().load().database
     }
 
     pub(super) async fn load_blocklists(&self) -> Result<(), EngineError> {
         self.on(|e| async move { e.load_blocklists().await }).await
-    }
-
-    pub(super) async fn block(&self, hash: &str) -> apollo_storage::ListVersion {
-        let adds = vec![entry(hash)];
-        self.on(move |e| async move { e.blocklist_add("known", adds, "admin").await.unwrap() })
-            .await
-    }
-
-    pub(super) async fn unblock(&self, hash: &str) -> apollo_storage::ListVersion {
-        let removes = vec![hash.to_string()];
-        self.on(
-            move |e| async move { e.blocklist_remove("known", removes, "admin").await.unwrap() },
-        )
-        .await
-    }
-
-    /// The category names this instance answers for an upload of `bytes`.
-    pub(super) async fn hash_names(&self, fleet: &Fleet, bytes: &[u8]) -> Vec<String> {
-        let task = self.hash_task(fleet, bytes).await;
-        hash_names(&task).unwrap_or_else(|| panic!("no classification in {task:?}"))
-    }
-
-    /// This instance's finished task for an upload of `bytes` through `hash`.
-    pub(super) async fn hash_task(&self, fleet: &Fleet, bytes: &[u8]) -> Task {
-        let submission = Submission {
-            run: Run::hash_only(),
-            ..Submission::uploaded(&self.stage(bytes))
-        };
-        let t = self.submit(submission).await.id;
-        self.wait_idle().await;
-        fleet.log.delivered(self.who, &t).await;
-        fleet.task(&t).await
-    }
-
-    pub(super) fn copy_version(&self) -> Option<u64> {
-        self.engine.blocklist_copy_version("known")
     }
 
     /// One sync pass over this instance's lists, now.
@@ -211,32 +294,82 @@ impl Instance {
         self.on(|e| async move { e.sync_blocklists().await }).await;
     }
 
+    /// Adds `hash` to list `known` as category 1, through this instance.
+    pub(super) async fn block(&self, hash: &str) -> ListVersion {
+        let adds = vec![entry(hash)];
+        self.on(move |e| async move { e.blocklist_add("known", adds, "admin").await.unwrap() })
+            .await
+    }
+
+    /// Removes `hash` from list `known`, through this instance.
+    pub(super) async fn unblock(&self, hash: &str) -> ListVersion {
+        let removes = vec![hash.to_string()];
+        self.on(
+            move |e| async move { e.blocklist_remove("known", removes, "admin").await.unwrap() },
+        )
+        .await
+    }
+
+    /// The version of this instance's copy of `list`; `None` until it loaded.
+    pub(super) fn copy_version_of(&self, list: &str) -> Option<u64> {
+        self.engine().blocklist_copy_version(list)
+    }
+
+    /// [`Instance::copy_version_of`] list `known`.
+    pub(super) fn copy_version(&self) -> Option<u64> {
+        self.copy_version_of("known")
+    }
+
+    /// Whether this instance's copy of list `known` holds `hash`.
     pub(super) fn copy_has(&self, hash: &str) -> bool {
-        self.engine.blocklist_copy_has("known", hash)
+        self.engine().blocklist_copy_has("known", hash)
     }
 
-    pub(super) fn sync_failures(&self) -> u64 {
-        self.sync_failures_of("known")
+    /// How many syncs of `list` failed here, as the metrics count them.
+    pub(super) async fn sync_failures_of(&self, list: &str) -> u64 {
+        let prefix = format!("apollo_blocklist_sync_failures_total{{list=\"{list}\"}} ");
+        let text = self.on(|e| async move { e.metrics_text().await }).await;
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .map_or(0, |n| n.parse().unwrap())
     }
 
-    pub(super) fn sync_failures_of(&self, list: &str) -> u64 {
-        self.engine
-            .inner
-            .metrics
-            .blocklist(list)
-            .sync_failures
-            .load(Ordering::SeqCst)
+    /// [`Instance::sync_failures_of`] list `known`.
+    pub(super) async fn sync_failures(&self) -> u64 {
+        self.sync_failures_of("known").await
     }
 
-    /// Stop the instance as a crash would: everything it was doing stops where
-    /// it is, and its connections close. Returns its cache directory, which a
-    /// crash leaves on disk.
-    pub(super) fn crash(mut self) -> Option<tempfile::TempDir> {
-        self._dir.take()
+    /// This instance's finished task for an upload of the image `bytes`
+    /// through the pdq model `hash` alone.
+    pub(super) async fn hash_task(&self, bytes: Vec<u8>) -> Task {
+        let plan = PlanChoice::Models(vec!["hash".parse().unwrap()]);
+        let id = self.classify(plan, bytes).await;
+        self.finished(&id).await
+    }
+
+    /// The category names this instance answers for an upload of `bytes`.
+    pub(super) async fn hash_names(&self, bytes: &[u8]) -> Vec<String> {
+        let task = self.hash_task(bytes.to_vec()).await;
+        let names = task.results.iter().find_map(|r| match &r.value {
+            Some(Value::Classification(c)) if r.model.as_str() == "hash" => {
+                Some(c.predictions.iter().map(|p| p.name.clone()).collect())
+            }
+            _ => None,
+        });
+        names.unwrap_or_else(|| panic!("no classification of hash in {task:?}"))
     }
 }
 
-impl Drop for Instance {
+/// A list entry of `hash` in category 1.
+pub(super) fn entry(hash: &str) -> BlockedHash {
+    BlockedHash {
+        hash: hash.to_string(),
+        category: 1,
+        reference: None,
+    }
+}
+
+impl<N> Drop for Instance<N> {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
             // Waits until every task of the instance is gone, so nothing it was
@@ -246,20 +379,6 @@ impl Drop for Instance {
     }
 }
 
-pub(super) fn entry(hash: &str) -> apollo_domain::BlockedHash {
-    apollo_domain::BlockedHash {
-        hash: hash.to_string(),
-        category: 1,
-        reference: None,
-    }
-}
-
-/// The category names a finished `hash` result gave, if it gave one.
-pub(super) fn hash_names(task: &Task) -> Option<Vec<String>> {
-    match &task.items[0].results.get("hash")?.output {
-        Some(ModelOutput::Classification(c)) => {
-            Some(c.predictions.iter().map(|p| p.name.clone()).collect())
-        }
-        _ => None,
-    }
+fn plan() -> PlanChoice {
+    PlanChoice::Named(PLAN.into())
 }

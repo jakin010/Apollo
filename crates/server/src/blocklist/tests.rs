@@ -8,10 +8,9 @@ use apollo_proto::{
 use tonic::{Code, Request, Response, Status};
 
 use super::BlocklistService;
-use crate::auth::{AuthInterceptor, AuthSettings};
+use crate::auth::{AuthInterceptor, AuthSettings, ScopeSubjects, Scopes};
 use crate::testing::{
-    Fixture, as_caller_with as as_caller, ends_within, fixture_with, serve_stoppable,
-    serve_stoppable_with,
+    TasksFixture, as_caller_with, ends_within, serve_stoppable, serve_stoppable_with, tasks_fixture,
 };
 
 /// A `pdq` model matching against the list `known` in the database.
@@ -19,13 +18,24 @@ const CONFIG: &str = "[blocklist]\npoll_secs = 3600\n\
     [models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
     categories = { 1 = \"known\", 2 = \"other\" }\n";
 
-async fn service() -> (Fixture, BlocklistService) {
-    let f = fixture_with(CONFIG).await;
+async fn service() -> (TasksFixture, BlocklistService) {
+    let f = tasks_fixture(CONFIG).await;
     let svc = BlocklistService::new(f.engine.clone());
     (f, svc)
 }
 
-/// `msg` from a subject in `[auth].blocklist_subjects`.
+/// `msg` from `subject`, holding the `admin` and `blocklist` scopes as
+/// given.
+fn as_caller<T>(msg: T, subject: Option<&str>, admin: bool, blocklist: bool) -> Request<T> {
+    let scopes = Scopes {
+        admin,
+        blocklist,
+        calibrator: false,
+    };
+    as_caller_with(msg, subject, scopes)
+}
+
+/// `msg` from a subject in the `blocklist` scope.
 fn writer<T>(msg: T) -> Request<T> {
     as_caller(msg, Some("lists"), false, true)
 }
@@ -84,60 +94,73 @@ fn code<T>(answer: Result<Response<T>, Status>) -> Code {
     answer.map_or_else(|s| s.code(), |_| Code::Ok)
 }
 
-/// The code every RPC answers a caller (`subject`, `admin`, `writer`) with.
-async fn codes(
-    svc: &BlocklistService, subject: Option<&str>, admin: bool, writer: bool,
-) -> [Code; 6] {
-    let caller = |msg| as_caller(msg, subject, admin, writer);
+/// The code every RPC answers a caller (`subject`, holding `scopes`) with.
+async fn codes(svc: &BlocklistService, subject: Option<&str>, scopes: Scopes) -> [Code; 6] {
     [
-        code(svc.create_list(caller(create("known"))).await),
         code(
-            svc.add_hashes(as_caller(
+            svc.create_list(as_caller_with(create("known"), subject, scopes))
+                .await,
+        ),
+        code(
+            svc.add_hashes(as_caller_with(
                 add("known", vec![entry(&hash(1), 1)]),
                 subject,
-                admin,
-                writer,
+                scopes,
             ))
             .await,
         ),
         code(
-            svc.get_hash(as_caller(get("known", &hash(1)), subject, admin, writer))
+            svc.get_hash(as_caller_with(get("known", &hash(1)), subject, scopes))
                 .await,
         ),
         code(
-            svc.remove_hashes(as_caller(
+            svc.remove_hashes(as_caller_with(
                 remove("known", vec![hash(1)]),
                 subject,
-                admin,
-                writer,
+                scopes,
             ))
             .await,
         ),
         code(
-            svc.list_hashes(as_caller(page("known", 0, ""), subject, admin, writer))
+            svc.list_hashes(as_caller_with(page("known", 0, ""), subject, scopes))
                 .await,
         ),
         code(
-            svc.get_version(as_caller(version("known"), subject, admin, writer))
+            svc.get_version(as_caller_with(version("known"), subject, scopes))
                 .await,
         ),
     ]
 }
 
 #[tokio::test]
-async fn only_blocklist_subjects_may_call_it() {
+async fn only_the_blocklist_scope_may_call_it() {
     let (_f, svc) = service().await;
     let denied = [Code::PermissionDenied; 6];
-    // No caller (authentication disabled), another subject, and an admin
-    // who isn't a blocklist subject: refused, reads included.
-    assert_eq!(codes(&svc, None, false, false).await, denied);
-    assert_eq!(codes(&svc, Some("alice"), false, false).await, denied);
-    assert_eq!(codes(&svc, Some("ops"), true, false).await, denied);
+    let only = |admin, blocklist, calibrator| Scopes {
+        admin,
+        blocklist,
+        calibrator,
+    };
+    // No caller (authentication disabled), another subject, an admin and
+    // a calibrator without the blocklist scope: refused, reads included.
+    assert_eq!(codes(&svc, None, Scopes::default()).await, denied);
+    assert_eq!(codes(&svc, Some("alice"), Scopes::default()).await, denied);
+    assert_eq!(
+        codes(&svc, Some("ops"), only(true, false, false)).await,
+        denied
+    );
+    assert_eq!(
+        codes(&svc, Some("tuner"), only(false, false, true)).await,
+        denied
+    );
     // Nothing was written: the list still doesn't exist.
     let err = svc.get_version(writer(version("known"))).await.unwrap_err();
     assert_eq!(err.code(), Code::NotFound, "{err:?}");
 
-    assert_eq!(codes(&svc, Some("lists"), false, true).await, [Code::Ok; 6]);
+    assert_eq!(
+        codes(&svc, Some("lists"), only(false, true, false)).await,
+        [Code::Ok; 6]
+    );
 }
 
 #[tokio::test]
@@ -403,23 +426,22 @@ fn from_task(task_id: &str, category: u32, reference: &str) -> AddTaskHashesRequ
 /// Store the task `id` of `owner`, in `state`, whose `hash` result
 /// returned `hashes` (as a `pdq` model with `emit_hashes` does).
 async fn plant_task(
-    f: &Fixture, id: &str, owner: Option<&str>, state: apollo_domain::TaskState, hashes: &[String],
+    f: &TasksFixture, id: &str, owner: Option<&str>, state: apollo_domain::task::TaskState,
+    hashes: &[String],
 ) {
-    use apollo_domain::{
-        Classification, Input, Item, ItemState, ModelOutput, ModelResult, PerceptualHash, Url,
-    };
-    let input = Input::Image(Url {
-        main: "https://example.com/a.png".into(),
-        fallback: None,
-    });
-    let mut task = apollo_domain::Task::new(
-        id,
-        vec![Item::new(input, vec!["hash".into()], None)],
-        owner.map(str::to_string),
+    use apollo_domain::PerceptualHash;
+    use apollo_domain::plan::ValueRef;
+    use apollo_domain::slot::Unit;
+    use apollo_domain::task::{StepResult, StepState};
+    use apollo_domain::value::{Classification, Value};
+    let mut result = StepResult::queued(
+        Unit::Part(0),
+        "hash".parse().unwrap(),
+        "hash".parse().unwrap(),
+        ValueRef::Input,
     );
-    task.state = state;
-    task.items[0].state = ItemState::Completed;
-    let output = Classification {
+    result.state = StepState::Done;
+    result.value = Some(Value::Classification(Classification {
         hashes: hashes
             .iter()
             .map(|h| PerceptualHash {
@@ -429,12 +451,8 @@ async fn plant_task(
             })
             .collect(),
         ..Classification::default()
-    };
-    task.items[0].results.insert(
-        "hash".into(),
-        ModelResult::done(ModelOutput::Classification(output)),
-    );
-    f.storage.create_task(&task, None, None).await.unwrap();
+    }));
+    f.plant(id, owner, state, &["hash"], vec![result]).await;
 }
 
 #[tokio::test]
@@ -513,7 +531,7 @@ async fn removal_by_reference_removes_every_hash_with_it() {
 
 #[tokio::test]
 async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
-    use apollo_domain::TaskState;
+    use apollo_domain::task::TaskState;
 
     let (f, svc) = service().await;
     let mine = [hash(1), hash(2)];
@@ -541,8 +559,9 @@ async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
     }
     svc.create_list(writer(create("known"))).await.unwrap();
 
-    // Another's task, or none: missing, as GetTask says, whatever else
+    // Another's task, or none: missing, in GetTask's words, whatever else
     // the request asks.
+    let tasks = crate::tasks::TasksService::new(f.engine.clone());
     for req in [
         from_task("alices", 1, ""),
         from_task("nope", 1, ""),
@@ -552,9 +571,14 @@ async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
         },
         from_task("alices", 9, ""),
     ] {
+        let get = apollo_proto::GetTaskRequest {
+            task_id: req.task_id.clone(),
+            view: 0,
+        };
         let err = svc.add_task_hashes(writer(req)).await.unwrap_err();
         assert_eq!(err.code(), Code::NotFound, "{err:?}");
-        assert!(err.message().ends_with("not found"), "{err:?}");
+        let got = apollo_proto::tasks_server::Tasks::get(&tasks, writer(get)).await;
+        assert_eq!(err.message(), got.unwrap_err().message());
     }
     // Not finished, whatever else the request asks, or with no hashes.
     for category in [1, 9] {
@@ -669,11 +693,12 @@ async fn a_tasks_hashes_are_added_for_a_caller_who_may_read_it() {
         .unwrap()
         .into_inner();
     assert_eq!((removed.version, removed.changed), (4, 2));
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn an_add_past_max_entries_is_refused_for_good() {
-    let f = fixture_with(&CONFIG.replace("poll_secs = 3600", "poll_secs = 3600\nmax_entries = 1"))
+    let f = tasks_fixture(&CONFIG.replace("poll_secs = 3600", "poll_secs = 3600\nmax_entries = 1"))
         .await;
     let svc = BlocklistService::new(f.engine.clone());
     svc.create_list(writer(create("known"))).await.unwrap();
@@ -704,7 +729,7 @@ async fn an_add_past_max_entries_is_refused_for_good() {
 }
 
 #[tokio::test]
-async fn with_auth_only_a_blocklist_subjects_token_gets_in() {
+async fn with_auth_only_a_blocklist_scope_token_gets_in() {
     use pasetors::keys::{AsymmetricKeyPair, Generate};
     use pasetors::paserk::FormatAsPaserk;
     use pasetors::version4::V4;
@@ -715,13 +740,12 @@ async fn with_auth_only_a_blocklist_subjects_token_gets_in() {
     pair.secret.fmt(&mut secret).unwrap();
     let auth = AuthInterceptor::new(AuthSettings {
         public_key: public,
-        admin_subjects: vec!["ops".into()],
-        blocklist_subjects: vec!["lists".into()],
+        scopes: ScopeSubjects::new(1, &["ops".into()], &["lists".into()], &["tuner".into()]),
         revocation_file: None,
         shared_revocations: None,
     })
     .unwrap();
-    let f = fixture_with(CONFIG).await;
+    let f = tasks_fixture(CONFIG).await;
     let (url, _addr, served) = serve_stoppable_with(&f.engine, Duration::from_secs(5), auth).await;
     let client = |subject: &str| {
         apollo_client::Client::builder(url.clone())
@@ -730,8 +754,9 @@ async fn with_auth_only_a_blocklist_subjects_token_gets_in() {
             .build()
     };
 
-    // An admin and a plain subject are refused, reads included.
-    for subject in ["ops", "alice"] {
+    // An admin, a calibrator and a plain subject are refused, reads
+    // included.
+    for subject in ["ops", "tuner", "alice"] {
         let c = client(subject).await.unwrap();
         match c.create_blocklist("known").await {
             Err(apollo_client::ClientError::Status(s)) => {
@@ -794,7 +819,7 @@ async fn the_server_serves_it_and_reflection_lists_it() {
     use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
     use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
 
-    let f = fixture_with(CONFIG).await;
+    let f = tasks_fixture(CONFIG).await;
     let (url, _addr, served) = serve_stoppable(&f.engine, Duration::from_secs(5)).await;
 
     let channel = tonic::transport::Channel::from_shared(url.clone())
@@ -818,12 +843,14 @@ async fn the_server_serves_it_and_reflection_lists_it() {
     };
     let mut names: Vec<String> = list.service.into_iter().map(|s| s.name).collect();
     names.sort();
-    assert!(
-        ["apollo.v1.Blocklist", "apollo.v1.Inference"]
-            .iter()
-            .all(|n| names.iter().any(|m| m == n)),
-        "{names:?}"
-    );
+    for name in [
+        "apollo.v1.Tasks",
+        "apollo.v1.Catalog",
+        "apollo.v1.Blocklist",
+    ] {
+        assert!(names.iter().any(|m| m == name), "{name}: {names:?}");
+    }
+    assert!(!names.iter().any(|m| m.contains("Inference")), "{names:?}");
     drop(answers);
 
     // Served, with the auth this server has: none, so it is refused.

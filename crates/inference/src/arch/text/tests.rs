@@ -1,19 +1,19 @@
 use std::path::Path;
 
-use candle_core::{DType, Device};
-use candle_nn::{VarBuilder, VarMap};
+use candle_core::Device;
 use tokenizers::Tokenizer;
 
 use apollo_config::ModelConfig;
+use apollo_domain::cancel::CancelToken;
 
 use super::TextModel;
-use super::backbone::{Backbone, modernbert_config};
+use super::backbone::modernbert_config;
 use super::specials::Specials;
 use super::text_model::{combine, scores};
-use crate::testing::{FakeHub, classifier, safetensors};
+use crate::testing::{
+    FakeHub, TEXT_ARCHITECTURES, TEXT_VOCAB as VOCAB, classifier, text_config, text_weights,
+};
 use crate::{InferenceError, LoadedModel, ModelConfigExt, ModelFiles, TextClassifier};
-
-const VOCAB: &[u8] = b"[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\nHello\n";
 
 /// The id `text`'s one word gets, between `[CLS]` and `[SEP]`.
 fn word_id(tokenizer: &Tokenizer, text: &str) -> u32 {
@@ -31,14 +31,14 @@ fn a_repo_with_a_tokenizer_json_uses_it() {
         .save(&json, false)
         .unwrap();
     let fake = FakeHub::new(&[("tokenizer.json", &std::fs::read(&json).unwrap())], &[]);
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 5);
 }
 
 #[test]
 fn a_repo_with_only_vocab_txt_gets_a_lower_casing_wordpiece_tokenizer() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[]);
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 4);
 }
 
@@ -46,13 +46,13 @@ fn a_repo_with_only_vocab_txt_gets_a_lower_casing_wordpiece_tokenizer() {
 fn a_vocab_only_repo_loads_the_same_tokenizer_again_when_the_hub_is_down() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[]);
     assert_eq!(
-        word_id(&TextModel::load_tokenizer(fake.hub()).unwrap(), "Hello"),
+        word_id(&TextModel::load_tokenizer(fake.source()).unwrap(), "Hello"),
         4
     );
     fake.answer("tokenizer.json", 503);
     fake.answer("tokenizer_config.json", 503);
     assert_eq!(
-        word_id(&TextModel::load_tokenizer(fake.hub()).unwrap(), "Hello"),
+        word_id(&TextModel::load_tokenizer(fake.source()).unwrap(), "Hello"),
         4
     );
 }
@@ -64,7 +64,7 @@ fn a_tokenizer_config_without_lower_casing_keeps_case() {
         &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
         &[],
     );
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 5);
 }
 
@@ -75,14 +75,14 @@ fn a_tokenizer_config_without_do_lower_case_lower_cases() {
         &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
         &[],
     );
-    let tokenizer = TextModel::load_tokenizer(fake.hub()).unwrap();
+    let tokenizer = TextModel::load_tokenizer(fake.source()).unwrap();
     assert_eq!(word_id(&tokenizer, "Hello"), 4);
 }
 
 #[test]
 fn a_failed_tokenizer_json_fetch_is_an_error_not_a_wordpiece_fallback() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[("tokenizer.json", 500)]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("tokenizer.json"), "{err}");
@@ -92,7 +92,7 @@ fn a_failed_tokenizer_json_fetch_is_an_error_not_a_wordpiece_fallback() {
 #[test]
 fn a_failed_tokenizer_config_fetch_is_an_error_not_lower_casing() {
     let fake = FakeHub::new(&[("vocab.txt", VOCAB)], &[("tokenizer_config.json", 429)]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("tokenizer_config.json"), "{err}");
@@ -105,7 +105,7 @@ fn a_tokenizer_config_that_is_not_json_is_an_error() {
         &[("vocab.txt", VOCAB), ("tokenizer_config.json", config)],
         &[],
     );
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("tokenizer_config.json"), "{err}");
@@ -114,7 +114,7 @@ fn a_tokenizer_config_that_is_not_json_is_an_error() {
 #[test]
 fn a_repo_with_neither_tokenizer_json_nor_vocab_txt_names_both() {
     let fake = FakeHub::new(&[], &[]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("vocab.txt"), "{err}");
@@ -124,7 +124,7 @@ fn a_repo_with_neither_tokenizer_json_nor_vocab_txt_names_both() {
 #[test]
 fn a_failed_vocab_txt_fetch_is_reported_as_a_fetch_error() {
     let fake = FakeHub::new(&[], &[("vocab.txt", 503)]);
-    let err = TextModel::load_tokenizer(fake.hub())
+    let err = TextModel::load_tokenizer(fake.source())
         .unwrap_err()
         .to_string();
     assert!(err.contains("vocab.txt"), "{err}");
@@ -241,42 +241,6 @@ fn long_text_is_split_into_overlapping_windows() {
     assert_eq!(specials.windows(&[1, 2, 3, 4], 4, 1).len(), 1);
 }
 
-const TEXT_ARCHITECTURES: [&str; 5] = [
-    "bert", "distilbert", "xlm_roberta", "modernbert", "deberta_v2",
-];
-
-/// A `config.json` every tiny text architecture reads, with `extra` fields
-/// (`, "id2label": ...`).
-fn text_config(extra: &str) -> Vec<u8> {
-    format!(
-        r#"{{"vocab_size": 16, "hidden_size": 8, "num_hidden_layers": 1,
-        "num_attention_heads": 2, "intermediate_size": 16, "hidden_act": "gelu",
-        "hidden_dropout_prob": 0.0, "attention_probs_dropout_prob": 0.0,
-        "max_position_embeddings": 64, "type_vocab_size": 2, "initializer_range": 0.02,
-        "layer_norm_eps": 1e-12, "pad_token_id": 0, "position_embedding_type": "absolute",
-        "dim": 8, "n_layers": 1, "n_heads": 2, "hidden_dim": 16, "activation": "gelu",
-        "global_attn_every_n_layers": 1, "global_rope_theta": 10000.0,
-        "local_attention": 16, "local_rope_theta": 10000.0,
-        "relative_attention": false, "max_relative_positions": -1,
-        "position_biased_input": true, "pos_att_type": [], "pooler_hidden_size": 8,
-        "pooler_hidden_act": "gelu", "pooler_dropout": 0.0{extra}}}"#
-    )
-    .into_bytes()
-}
-
-/// The weights of a whole tiny model of `architecture` whose head gives
-/// `outputs` scores.
-fn text_weights(architecture: &str, outputs: usize) -> Vec<u8> {
-    let cfg = classifier(architecture, "");
-    let bytes = text_config("");
-    let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let names: Vec<String> = (0..outputs).map(|i| format!("LABEL_{i}")).collect();
-    let vars = VarMap::new();
-    let vb = VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu);
-    Backbone::load(cfg.architecture, &config, &bytes, &names, &vb).unwrap();
-    safetensors(|path| vars.save(path).unwrap())
-}
-
 fn load_text(
     config_json: &[u8], weights: &[u8], cfg: &ModelConfig,
 ) -> Result<TextModel, InferenceError> {
@@ -289,7 +253,7 @@ fn load_text(
         &[],
     );
     let configured = LoadedModel::configured_labels(cfg, &ModelFiles::read(cfg)).unwrap();
-    TextModel::load(fake.hub(), cfg, configured.as_ref(), &Device::Cpu)
+    TextModel::load(fake.source(), cfg, configured.as_ref(), &Device::Cpu)
 }
 
 fn label_names(model: &TextModel) -> Vec<&str> {
@@ -328,6 +292,24 @@ fn every_text_architecture_without_configured_labels_takes_the_repo_id2label() {
 }
 
 #[test]
+fn every_text_architecture_runs_a_repo_id2label_that_repeats_a_name_but_its_labels_are_not_known() {
+    let repo = text_config(r#", "id2label": {"0": "toxic", "1": "toxic"}"#);
+    for arch in TEXT_ARCHITECTURES {
+        let model = load_text(&repo, &text_weights(arch, 2), &classifier(arch, ""))
+            .unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(label_names(&model), ["toxic", "toxic"], "{arch}");
+        assert!(!model.labels_known(), "{arch}");
+        let result = model
+            .classify_cancellable(&["hello"], &CancelToken::new())
+            .unwrap()
+            .remove(0);
+        let mut ids: Vec<_> = result.predictions.iter().map(|p| p.label).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1], "{arch}");
+    }
+}
+
+#[test]
 fn every_text_architecture_fails_on_an_id2label_count_that_differs_from_its_head() {
     for arch in TEXT_ARCHITECTURES {
         let cfg = classifier(arch, "id2label = { 0 = \"a\", 1 = \"b\", 2 = \"c\" }");
@@ -346,10 +328,112 @@ fn a_text_classify_names_its_predictions_like_the_listed_labels() {
     let model = load_text(&text_config(""), &text_weights("bert", 2), &cfg).unwrap();
     let listed = cfg.labels(&ModelFiles::read(&cfg), None).unwrap();
     assert_eq!(model.labels(), listed.as_slice());
-    let result = model.classify(&["hello"]).unwrap().remove(0);
+    let result = model
+        .classify_cancellable(&["hello"], &CancelToken::new())
+        .unwrap()
+        .remove(0);
     assert_eq!(result.predictions.len(), 2);
     for p in &result.predictions {
         let label = listed.iter().find(|l| l.id == p.label).unwrap();
         assert_eq!(p.name, label.name);
+    }
+}
+
+/// Several windows of one text, and several texts, run as one batch.
+fn classify_batched(arch: &str) -> Result<Vec<apollo_domain::Classification>, InferenceError> {
+    let cfg = classifier(
+        arch,
+        "max_tokens = 16\nid2label = { 0 = \"ok\", 1 = \"toxic\" }",
+    );
+    let model = load_text(&text_config(""), &text_weights(arch, 2), &cfg)?;
+    let long = ["hello"; 40].join(" ");
+    model.classify_cancellable(&[long.as_str(), "hello"], &CancelToken::new())
+}
+
+#[test]
+fn every_text_architecture_classifies_a_text_longer_than_one_window() {
+    for arch in TEXT_ARCHITECTURES {
+        let out = classify_batched(arch).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(out.len(), 2, "{arch}");
+    }
+}
+
+mod cancel {
+    use apollo_domain::cancel::CancelToken;
+
+    use super::super::text_model::WINDOW_BATCH;
+    use super::{TextModel, classifier, load_text, text_config, text_weights};
+    use crate::{InferenceError, TextClassifier};
+
+    fn bert() -> TextModel {
+        let cfg = classifier(
+            "bert",
+            "max_tokens = 16\nid2label = { 0 = \"ok\", 1 = \"toxic\" }",
+        );
+        load_text(&text_config(""), &text_weights("bert", 2), &cfg).unwrap()
+    }
+
+    /// One window per text: two batches, the second one short.
+    fn two_batches() -> Vec<&'static str> {
+        vec!["hello"; WINDOW_BATCH + 4]
+    }
+
+    #[test]
+    fn a_token_fired_after_the_first_batch_of_windows_stops_before_the_next() {
+        let model = bert();
+        let token = CancelToken::new();
+        let mut done = Vec::new();
+        let result = model.classify_windows(&two_batches(), &token, &mut |batch| {
+            done.push(batch);
+            token.cancel();
+        });
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(done, [0]);
+    }
+
+    #[test]
+    fn a_never_fired_token_runs_every_batch_and_scores_like_classify_cancellable() {
+        let model = bert();
+        let texts = two_batches();
+        let mut done = Vec::new();
+        let out = model
+            .classify_windows(&texts, &CancelToken::new(), &mut |batch| done.push(batch))
+            .unwrap();
+        assert_eq!(done, [0, 1]);
+        assert_eq!(
+            model
+                .classify_cancellable(&texts, &CancelToken::new())
+                .unwrap(),
+            out
+        );
+    }
+
+    #[test]
+    fn a_token_fired_before_the_call_runs_no_window() {
+        let model = bert();
+        let token = CancelToken::new();
+        token.cancel();
+        let mut done = Vec::new();
+        let result = model.classify_windows(&["hello"], &token, &mut |batch| done.push(batch));
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(done.is_empty());
+        let result = model.classify_cancellable(&["hello"], &token);
+        assert!(
+            matches!(result, Err(InferenceError::Cancelled)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn no_texts_are_no_classifications_even_with_a_fired_token() {
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(bert().classify_cancellable(&[], &token).unwrap().is_empty());
     }
 }

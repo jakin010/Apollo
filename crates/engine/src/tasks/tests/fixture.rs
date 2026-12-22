@@ -1,0 +1,161 @@
+//! What the tests of reads, cancels and deletes share: a node's scheduler
+//! and tasks on a scratch database, and planted tasks.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
+use apollo_domain::{Input, MediaKind};
+use apollo_storage::Lease;
+use apollo_storage::dto::TaskInput;
+use apollo_storage::store::Storage;
+
+use crate::admission::Admission;
+use crate::live::Live;
+use crate::scheduler::Scheduler;
+use crate::tasks::Tasks;
+use crate::testing::config::CLASSIFY;
+use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::stalled::{StallGate, Stalled};
+use crate::uploads::Uploads;
+
+pub(super) const NODE: &str = "node-a";
+pub(super) const OTHER_NODE: &str = "node-b";
+pub(super) const PROCESS: &str = "process-1";
+pub(super) const LONG: Duration = Duration::from_secs(60);
+
+/// The tiny vit's snapshot with the plan `classify` (and `extra` config),
+/// shared, and its folders.
+pub(super) fn tiny(extra: &str) -> (Arc<Live>, TinyFolders) {
+    TinyLive::new(&format!("{extra}\n{CLASSIFY}")).into_shared()
+}
+
+pub(super) fn uploads(folders: &TinyFolders) -> Uploads {
+    let dir = folders.dir().join("uploads");
+    std::fs::create_dir_all(&dir).unwrap();
+    Uploads::new(dir)
+}
+
+/// A node on `store`: its scheduler, and its tasks acting on `tasks_store`
+/// (the same database).
+pub(super) fn node(
+    store: Arc<dyn Storage>, tasks_store: Arc<dyn Storage>, live: &Arc<Live>,
+    folders: &TinyFolders, node: &str,
+) -> (Scheduler, Tasks) {
+    let uploads = uploads(folders);
+    let scheduler = Scheduler::new(
+        store,
+        Arc::clone(live),
+        Admission::default(),
+        uploads.dir().to_path_buf(),
+        node,
+        PROCESS,
+        LONG,
+    );
+    let tasks = Tasks::new(tasks_store, scheduler.clone(), uploads);
+    (scheduler, tasks)
+}
+
+/// A binary PPM image the tiny vit classifies.
+pub(super) fn ppm(seed: u32) -> Vec<u8> {
+    let mut bytes = b"P6\n8 8\n255\n".to_vec();
+    bytes.extend((0..8 * 8 * 3).map(|i: u32| (i * 37 + seed * 101) as u8));
+    bytes
+}
+
+/// Stores the plan `classify` of `live` as a revision, and the task `id`
+/// running it over an upload staged in the folders' upload folder, claimed
+/// with `lease` (none: nobody holds it). Returns the upload's path.
+pub(super) async fn plant(
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, lease: Option<&Lease<'_>>,
+) -> PathBuf {
+    let task = Task::new(id, TaskKind::Classify, "", RunProfile::Normal, None);
+    let image = ppm(id.len() as u32);
+    plant_task(
+        store,
+        live,
+        folders,
+        task,
+        "classify",
+        lease,
+        (MediaKind::Image, &image),
+    )
+    .await
+}
+
+/// [`plant`] of `task` (its revision set here) running the plan `plan` over
+/// an upload of `kind` holding `bytes`.
+pub(super) async fn plant_task(
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, mut task: Task, plan: &str,
+    lease: Option<&Lease<'_>>, (kind, bytes): (MediaKind, &[u8]),
+) -> PathBuf {
+    let id = task.id.clone();
+    let plan = live.catalog.plan(plan).unwrap().unwrap();
+    let compiled = serde_json::to_vec(&plan).unwrap();
+    let revision = blake3::hash(&compiled).to_hex().to_string();
+    store.put_revision(&revision, &compiled).await.unwrap();
+    let path = uploads(folders).dir().join(format!("{id}.upload"));
+    std::fs::write(&path, bytes).unwrap();
+    let input = Input::Bytes {
+        path: path.clone(),
+        kind,
+    };
+    task.revision = revision;
+    store
+        .create_task(&task, &TaskInput::new(input), lease, None)
+        .await
+        .unwrap();
+    path
+}
+
+/// `inner` behind a [`Stalled`] store, reported as shared when `shared`.
+pub(super) fn stalled(inner: Arc<dyn Storage>, shared: bool) -> (Arc<dyn Storage>, StallGate) {
+    let (store, gate) = if shared {
+        Stalled::new_shared(inner)
+    } else {
+        Stalled::new(inner)
+    };
+    (Arc::new(store), gate)
+}
+
+/// Waits up to 30 seconds for `done`.
+pub(super) async fn until(mut done: impl AsyncFnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
+pub(super) async fn state(store: &dyn Storage, id: &str) -> TaskState {
+    store.get_task(id).await.unwrap().unwrap().state
+}
+
+/// The task `id` once it finished; fails after 30 seconds.
+pub(super) async fn finished(store: &dyn Storage, id: &str) -> Task {
+    assert!(
+        until(async || state(store, id).await.is_terminal()).await,
+        "task {id} never finished"
+    );
+    store.get_task(id).await.unwrap().unwrap()
+}
+
+/// Waits until `scheduler` runs nothing.
+pub(super) async fn idle(scheduler: &Scheduler) {
+    assert!(
+        until(async || scheduler.runs().is_empty()).await,
+        "the runs never ended"
+    );
+}
+
+/// Waits until the run of `id` has marked its task processing.
+pub(super) async fn processing(store: &dyn Storage, id: &str) {
+    assert!(
+        until(async || state(store, id).await == TaskState::Processing).await,
+        "task {id} never started"
+    );
+}

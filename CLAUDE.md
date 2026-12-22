@@ -215,10 +215,15 @@ user asks.
   propose a place. An agent that needs such a file stops and reports instead
   of creating it.
 
-**Which crate.** Wire types stay in `apollo-proto` and are converted at the
-edge in `apollo-server`; `apollo-domain` holds wire-free runtime types; a
-storage backend implements the `Storage` trait in `apollo-storage`; model code
-goes in `apollo-inference/src/arch/`. The crate table in
+**Which crate.** Wire types (`apollo.v1`) stay in `apollo-proto` and are
+converted at the edge in `apollo-server`, which owns the gRPC services
+(`Tasks`, `Catalog`, `Blocklist`, in `tasks/`, `catalog/`, `blocklist/`);
+`apollo-domain` holds wire-free runtime types (`task/`, `plan/`, `slot/`,
+`value/`, `model/`); `apollo-engine` runs them behind its handle
+(`lifecycle/`); a storage concern is a trait in `apollo-storage`'s `store/`,
+combined by `Storage`, and each backend implements it in
+`backends/{sqlite,surreal}/<concern>.rs`; model code goes in
+`apollo-inference/src/arch/`. The crate table in
 [docs/README.md](docs/README.md#workspace-layout) says what each crate owns.
 
 ## Tests

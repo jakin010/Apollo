@@ -350,10 +350,11 @@ fn degraded_at_is_above_0_and_at_most_1() {
     }
 }
 
-const SIZE_KEYS: [(&str, &str); 3] = [
+const SIZE_KEYS: [(&str, &str); 4] = [
     ("app", "max_memory"),
     ("limits", "max_download"),
     ("limits", "max_text"),
+    ("limits", "max_request_bytes"),
 ];
 
 #[test]
@@ -386,6 +387,7 @@ fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
             let bytes = match key {
                 "max_memory" => cfg.app.max_memory_bytes(),
                 "max_download" => cfg.limits.max_download_bytes(),
+                "max_request_bytes" => cfg.limits.request_bytes_limit(),
                 _ => cfg.limits.max_text_bytes(),
             };
             assert_eq!(bytes, None, "{key} = {zero}");
@@ -396,24 +398,43 @@ fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
 #[test]
 fn every_size_key_reads_binary_units() {
     let cfg =
-        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\n"
+        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\nmax_request_bytes = \"16mb\"\n"
             .parse::<Config>()
             .unwrap();
     cfg.validate().unwrap();
     assert_eq!(cfg.app.max_memory_bytes(), Some(2 << 30));
     assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
     assert_eq!(cfg.limits.max_text_bytes(), Some(64 << 10));
+    assert_eq!(cfg.limits.request_bytes_limit(), Some(16 << 20));
 }
 
 #[test]
 fn an_unvalidated_size_that_does_not_parse_keeps_the_default_cap() {
-    let cfg =
-        "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\n"
-            .parse::<Config>()
-            .unwrap();
+    let cfg = "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\nmax_request_bytes = \"y\"\n"
+        .parse::<Config>()
+        .unwrap();
     assert_eq!(cfg.app.max_memory_bytes(), Some(4 << 30));
     assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
     assert_eq!(cfg.limits.max_text_bytes(), Some(100 << 10));
+    assert_eq!(cfg.limits.request_bytes_limit(), Some(4 << 20));
+}
+
+#[test]
+fn cpu_threads_of_0_is_an_error_and_any_other_count_is_accepted() {
+    let check = |n: &str| {
+        format!("[inference]\ncpu_threads = {n}\n")
+            .parse::<Config>()
+            .unwrap()
+            .validate()
+    };
+    for ok in ["1", "8", "512"] {
+        check(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    let err = check("0").unwrap_err().to_string();
+    assert!(
+        err.contains("inference.cpu_threads must be at least 1"),
+        "{err}"
+    );
 }
 
 fn retention_error(retention: &str) -> Option<String> {
@@ -521,4 +542,85 @@ fn a_cache_ttl_up_to_i64_max_seconds_is_accepted() {
             .validate()
             .unwrap_or_else(|e| panic!("{toml}: {e}"));
     }
+}
+
+/// A config with a vit `nsfw` (labels known), a paddleocr_vl `ocr` and a bert
+/// `toxicity` (labels from its repo), and `plans`.
+fn with_plans(plans: &str) -> Config {
+    format!(
+        r#"
+        [models.nsfw]
+        architecture = "vit"
+        repo = "a/b"
+        id2label = {{ 0 = "normal", 1 = "nsfw" }}
+        [models.ocr]
+        architecture = "paddleocr_vl"
+        repo = "a/c"
+        [models.toxicity]
+        architecture = "bert"
+        repo = "a/d"
+        {plans}
+        "#
+    )
+    .parse()
+    .unwrap()
+}
+
+#[test]
+fn a_plan_that_compiles_is_valid() {
+    with_plans(
+        r#"
+        [[plans.read_and_check.stages]]
+        steps = [{ model = "nsfw", stop_if = { labels = [1] } }, { model = "ocr" }]
+        [[plans.read_and_check.stages]]
+        steps = [{ name = "tox_ocr", model = "toxicity", from = "ocr", stop_if = { labels = [3] } }]
+        "#,
+    )
+    .validate()
+    .unwrap();
+}
+
+#[test]
+fn a_plan_with_a_wrong_edge_fails_validation_naming_the_plan_and_both_steps() {
+    let err = with_plans(
+        r#"
+        [[plans.read_and_check.stages]]
+        steps = [{ model = "nsfw" }]
+        [[plans.read_and_check.stages]]
+        steps = [{ name = "tox_ocr", model = "toxicity", from = "nsfw" }]
+        [[plans.fine.stages]]
+        steps = [{ model = "ocr" }]
+        [[plans.bad_gate.stages]]
+        steps = [{ model = "nsfw", stop_if = { labels = [5] } }]
+        "#,
+    )
+    .validate()
+    .unwrap_err();
+    let crate::ConfigError::Validation(errs) = err else {
+        panic!("{err}");
+    };
+    assert_eq!(
+        errs,
+        [
+            "plan `bad_gate`: step `nsfw`: stop_if label id 5 is not one of the labels of model `nsfw`",
+            "plan `read_and_check`: step `tox_ocr` takes Text, step `nsfw` gives Classification",
+        ]
+    );
+}
+
+#[test]
+fn a_plan_naming_an_unknown_model_fails_validation() {
+    let err = with_plans(
+        r#"
+        [[plans.p.stages]]
+        steps = [{ model = "missing" }]
+        "#,
+    )
+    .validate()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("plan `p`: step `missing` runs model `missing`, which is not configured"),
+        "{err}"
+    );
 }

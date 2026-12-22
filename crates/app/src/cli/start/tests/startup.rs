@@ -209,7 +209,8 @@ async fn the_listener_answers_while_storage_opens() {
 
 #[tokio::test]
 async fn readiness_waits_for_a_pinned_model_to_load() {
-    use apollo_engine::testing::{HeldLoad, engine_with_load_hook};
+    use apollo_engine::testing::HeldLoad;
+    use apollo_engine::testing::held_load::engine_with_load_hook;
 
     let dir = tempfile::tempdir().unwrap();
     let lc = Lifecycle::new();
@@ -229,7 +230,7 @@ async fn readiness_waits_for_a_pinned_model_to_load() {
     );
     let config = toml.parse::<Config>().unwrap();
     config.validate().unwrap();
-    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let storage = apollo_storage::store::open(&config.database).await.unwrap();
     let held = HeldLoad::new("known");
     let engine = engine_with_load_hook(
         Arc::new(config),

@@ -3,12 +3,12 @@ use std::time::Duration;
 #[cfg(unix)]
 use apollo_domain::SystemTimeExt;
 #[cfg(unix)]
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::{Engine, Phase};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 use super::ServerInfo;
-use super::dto::{Blocklist, Load, Memory, Model, Queue, Tasks, Webhook};
+use super::dto::{Blocklist, DisabledPlan, Load, Memory, Model, Queue, Tasks, Webhook};
 
 /// Everything `apollo status` shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +40,7 @@ pub(crate) struct StatusReport {
     pub database: String,
     /// Where a `--daemon` server logs (foreground servers log to their terminal).
     pub log_file: Option<String>,
+    /// The configured `[app].device`: the default of models without their own.
     pub device: String,
     pub memory: Memory,
     pub queue: Queue,
@@ -54,25 +55,30 @@ pub(crate) struct StatusReport {
     #[serde(default)]
     pub blocklists: Option<Vec<Blocklist>>,
     pub models: Vec<Model>,
+    /// The plans a failed `stop_if` check disabled, in name order. Empty from
+    /// older servers.
+    #[serde(default)]
+    pub disabled_plans: Vec<DisabledPlan>,
 }
 
 impl StatusReport {
     /// Combine the static server facts with the engine's live state.
     #[cfg(unix)]
     pub(crate) async fn from_engine(engine: &Engine, info: &ServerInfo) -> Self {
-        let s = engine.status().await;
+        let s = engine.status_with_stored().await;
         let config = engine.config();
         let (generation, loaded_at) = engine.config_generation();
         let lc = engine.lifecycle();
         let phase = lc.phase();
         let load = lc.load();
+        let disabled_plans = DisabledPlan::all_in(&s);
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
             started_at: info.started_at.unix_secs() as u64,
             phase: Some(phase.name().to_string()),
             step: match phase {
-                apollo_engine::Phase::Starting(step) => Some(step.name().to_string()),
+                Phase::Starting(step) => Some(step.name().to_string()),
                 _ => None,
             },
             drained: Some(lc.drained()),
@@ -85,17 +91,14 @@ impl StatusReport {
             config_loaded_at: Some(loaded_at.unix_secs() as u64),
             database: info.database.clone(),
             log_file: info.log_file.clone(),
-            device: s.device,
-            memory: Memory {
-                used_bytes: s.memory_bytes,
-                limit_bytes: s.max_memory_bytes,
-            },
+            device: s.device.to_string(),
+            memory: Memory::from(&s),
             queue: Queue {
-                items_in_flight: s.items_in_flight,
+                items_in_flight: s.in_flight,
                 max_pending: s.max_pending,
-                slots_total: s.slots_total,
-                slots_busy: s.slots_busy,
-                slots_waiting: s.slots_waiting,
+                slots_total: load.slots_total,
+                slots_busy: load.slots_busy,
+                slots_waiting: load.slots_waiting,
             },
             load: Some(Load {
                 utilization: load.utilization,
@@ -114,6 +117,7 @@ impl StatusReport {
                 }),
             blocklists: Some(s.blocklists.into_iter().map(Blocklist::from).collect()),
             models: s.models.into_iter().map(Model::from).collect(),
+            disabled_plans,
         }
     }
 

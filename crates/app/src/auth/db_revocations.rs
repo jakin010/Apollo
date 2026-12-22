@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use apollo_domain::Revocation;
-use apollo_storage::Storage;
+use apollo_storage::store::Storage;
 
 /// The shared database's revocations, for the server to poll.
 pub(crate) struct DbRevocations(pub(crate) Arc<dyn Storage>);

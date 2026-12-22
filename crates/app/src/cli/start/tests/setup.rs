@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use apollo_config::{Config, Overrides};
 use apollo_engine::Lifecycle;
+use apollo_server::ScopeSubjects;
 use tokio::sync::watch;
 
 use crate::cli::start::{ConfigSource, Reloader, Run, StatusSocket};
@@ -13,10 +14,11 @@ use crate::testing::assert_in;
 
 /// A config for [`Run::serve`] that keeps to `dir`: its database and
 /// cache there, its node id given and no auth, so nothing outside `dir`
-/// is read or written. `app` are more `[app]` lines, `rest` more tables.
+/// is read or written. On the CPU: opening Metal can take longer than a
+/// start test waits. `app` are more `[app]` lines, `rest` more tables.
 pub(super) fn config_in(dir: &tempfile::TempDir, app: &str, rest: &str) -> String {
     format!(
-        "[app]\nnode_id = \"n\"\ncache_dir = \"{}\"\n{app}[auth]\nenabled = false\n\
+        "[app]\nnode_id = \"n\"\ndevice = \"cpu\"\ncache_dir = \"{}\"\n{app}[auth]\nenabled = false\n\
          [database.sqlite]\npath = \"{}\"\n{rest}",
         dir.path().display(),
         dir.path().join("apollo.db").display()
@@ -67,8 +69,8 @@ pub(super) async fn reloader_in(
     dir: &tempfile::TempDir, toml: &str, health: Option<Bound>,
 ) -> Reloader {
     let config = toml.parse::<Config>().unwrap();
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let engine = apollo_engine::testing::offline_engine_with_lifecycle(
+    let storage = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = apollo_engine::testing::offline_engine::offline_engine_with_lifecycle(
         Arc::new(config.clone()),
         storage,
         None,
@@ -85,7 +87,7 @@ pub(super) async fn reloader_in(
         .await
         .unwrap();
     Reloader {
-        engine,
+        engine: engine.clone(),
         source: ConfigSource {
             path: Some(dir.path().join("apollo.toml")),
             overrides: Overrides::default(),
@@ -94,5 +96,11 @@ pub(super) async fn reloader_in(
         published,
         metrics,
         health,
+        scopes: ScopeSubjects::new(
+            engine.config_generation().0,
+            &config.auth.scopes.admin,
+            &config.auth.scopes.blocklist,
+            &config.auth.scopes.calibrator,
+        ),
     }
 }

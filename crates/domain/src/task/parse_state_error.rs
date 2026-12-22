@@ -8,7 +8,7 @@ pub struct ParseStateError {
 }
 
 impl ParseStateError {
-    pub(super) fn new(kind: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &'static str, value: impl Into<String>) -> Self {
         Self {
             kind,
             value: value.into(),

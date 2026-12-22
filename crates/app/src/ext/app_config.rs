@@ -13,14 +13,15 @@ impl AppConfigExt for AppConfig {
         match self.drain_timeout_secs {
             0 => tracing::info!(
                 drain_delay_secs = delay,
-                "a stop waits for the open calls with no time limit ([app].drain_timeout_secs = 0)"
+                "a stop waits for the open calls and the running tasks with no time limit, \
+                 until a second signal ([app].drain_timeout_secs = 0)"
             ),
             timeout => {
                 let budget = u64::from(delay) + u64::from(timeout) + hand_back;
                 tracing::info!(
-                    "a stop takes at most {budget}s (drain delay {delay}s + drain timeout {timeout}s \
-                     + {hand_back}s to hand tasks back): give it that long, e.g. \
-                     terminationGracePeriodSeconds >= {budget}"
+                    "a stop takes at most {budget}s (drain delay {delay}s + drain timeout \
+                     {timeout}s for the open calls and running tasks + {hand_back}s to hand \
+                     tasks back): give it that long, e.g. terminationGracePeriodSeconds >= {budget}"
                 );
             }
         }

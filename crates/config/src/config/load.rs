@@ -42,7 +42,7 @@ impl Config {
         Self::load_from(&path)
     }
 
-    /// Resolve relative file paths (model `taxonomy_file`, `hash_list` and `labels_file`, the `[tls]` files, and
+    /// Resolve relative file paths (model `path`, `taxonomy_file`, `hash_list` and `labels_file`, the `[tls]` files, and
     /// `[auth].revocation_file`) against `base` (the directory of the config
     /// file), so downstream consumers can open them directly.
     fn resolve_paths(&mut self, base: &Path) {
@@ -52,6 +52,9 @@ impl Config {
             }
         };
         for model in self.models.values_mut() {
+            if let Some(folder) = model.path.as_mut() {
+                resolve(folder);
+            }
             if let Some(tf) = model.taxonomy_file.as_mut() {
                 resolve(tf);
             }

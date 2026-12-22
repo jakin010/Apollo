@@ -1,0 +1,73 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use apollo_config::Config;
+use apollo_storage::StorageError;
+use apollo_storage::store::Storage;
+
+use super::RunsSubmitted;
+use crate::admission::Admission;
+use crate::error::EngineError;
+use crate::uploads::Uploads;
+
+/// Where submissions go: the store their tasks are written to, the folder
+/// their uploads are staged in, the admission their tasks take a place in,
+/// and the node and process that claim the tasks they store, for
+/// `lease_ttl` (a task whose input is local to the node is also pinned to
+/// it). The tasks it stores go to `runs` to be run.
+#[derive(Clone)]
+pub(crate) struct Submit {
+    pub(super) store: Arc<dyn Storage>,
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(dead_code, reason = "only the test fixture stages through it")
+    )]
+    pub(super) uploads: Uploads,
+    pub(super) admission: Admission,
+    pub(super) node: String,
+    pub(super) process: String,
+    pub(super) lease_ttl: Duration,
+    pub(super) runs: Arc<dyn RunsSubmitted>,
+}
+
+impl Submit {
+    pub(crate) fn new(
+        store: Arc<dyn Storage>, uploads: Uploads, admission: Admission, node: impl Into<String>,
+        process: impl Into<String>, lease_ttl: Duration, runs: Arc<dyn RunsSubmitted>,
+    ) -> Self {
+        Self {
+            store,
+            uploads,
+            admission,
+            node: node.into(),
+            process: process.into(),
+            lease_ttl,
+            runs,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(dead_code, reason = "only the test fixture stages through it")
+    )]
+    pub(crate) fn uploads(&self) -> &Uploads {
+        &self.uploads
+    }
+
+    /// `work` within `[database].timeout` of `config` (`0`: no limit). Past
+    /// it the database may be unreachable, and a write may still land.
+    pub(super) async fn within<T>(
+        config: &Config, work: impl Future<Output = Result<T, EngineError>>,
+    ) -> Result<T, EngineError> {
+        match config.database.timeout {
+            0 => work.await,
+            secs => {
+                let limit = Duration::from_secs(secs.into());
+                tokio::time::timeout(limit, work)
+                    .await
+                    .unwrap_or(Err(StorageError::Timeout(limit).into()))
+            }
+        }
+    }
+}

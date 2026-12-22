@@ -1,4 +1,4 @@
-use crate::{Backend, Config, Overrides, SamplingKind};
+use crate::{AuthScopes, Backend, Config, Overrides, SamplingKind};
 
 #[test]
 fn parses_and_validates_example() {
@@ -13,6 +13,13 @@ fn parses_and_validates_example() {
     assert_eq!(nsfw.video_strategy.as_deref(), Some("coverage_scan"));
     let ee = nsfw.trigger.as_ref().expect("nsfw trigger");
     assert_eq!(ee.labels, vec![1u32]);
+    let scan = nsfw.effective_scan().expect("nsfw scan");
+    assert_eq!(
+        (scan.labels, scan.threshold),
+        (ee.labels.clone(), ee.threshold)
+    );
+    assert_eq!(cfg.inference.cpu_threads, None);
+    assert_eq!(cfg.limits.request_bytes_limit(), Some(4 << 20));
 
     let coverage = cfg.strategies.get("coverage_scan").expect("strategy");
     assert!(coverage.early_exit);
@@ -38,8 +45,13 @@ fn parses_and_validates_example() {
     assert_eq!(scan.sampling[0].method, SamplingKind::Iframes);
     assert!(scan.early_exit);
 
-    let moderation = cfg.pipelines.get("moderation").expect("pipeline");
-    assert_eq!(moderation.models(), ["nsfw", "category", "general"]);
+    let moderation = cfg.plans.get("moderation").expect("plan");
+    let models: Vec<Vec<&str>> = moderation
+        .stages
+        .iter()
+        .map(|stage| stage.steps.iter().map(|s| s.model.as_str()).collect())
+        .collect();
+    assert_eq!(models, [vec!["nsfw"], vec!["category", "general"]]);
 
     // Health checks on, and a stop that waits for load balancers.
     assert!(cfg.health.enabled);
@@ -48,6 +60,157 @@ fn parses_and_validates_example() {
         (cfg.app.drain_delay_secs, cfg.app.drain_timeout_secs),
         (5, 15)
     );
+}
+
+#[test]
+fn the_example_loads_with_its_auth_lines_uncommented() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    let start = example
+        .find("# [auth]\n")
+        .expect("the example has an [auth] block");
+    let end = start + example[start..].find("\n\n").expect("the block ends");
+    let mut uncommented = 0;
+    let lines: Vec<String> = example
+        .lines()
+        .scan(0, |at, line| {
+            let offset = *at;
+            *at += line.len() + 1;
+            let in_block = (start..end).contains(&offset);
+            Some(match line.strip_prefix("# ") {
+                Some(rest)
+                    if in_block
+                        && (rest.starts_with('[')
+                            || rest.starts_with(|c: char| c.is_ascii_lowercase())
+                                && rest.contains('=')) =>
+                {
+                    uncommented += 1;
+                    rest.to_string()
+                }
+                _ => line.to_string(),
+            })
+        })
+        .collect();
+    assert_eq!(uncommented, 8, "the [auth] and [auth.scopes] lines");
+
+    let dir = example_dir();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.auth.enabled);
+    assert!(cfg.auth.public_key.is_some());
+    assert!(cfg.auth.revocation_file.is_some());
+    assert_eq!(
+        cfg.auth.scopes,
+        AuthScopes {
+            admin: vec!["ops".into()],
+            blocklist: vec!["trust-and-safety".into()],
+            calibrator: vec!["tuning".into()],
+        }
+    );
+}
+
+/// The example's lines from `header` on, while they are comments, with the
+/// `# ` taken off.
+fn commented_block(example: &str, header: &str) -> String {
+    let start = example.find(header).expect("the example has the block");
+    example[start..]
+        .lines()
+        .map_while(|line| match line {
+            "#" => Some(""),
+            _ => line.strip_prefix("# "),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A folder for a copy of the example, holding the taxonomy it names, as the
+/// example's own folder does.
+fn example_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        "../../taxonomy.example.toml",
+        dir.path().join("taxonomy.example.toml"),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn the_example_loads_with_its_path_model_uncommented() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    let block = commented_block(&example, "# [models.nsfw_local]\n");
+    let dir = example_dir();
+    let folder = dir.path().join("models/nsfw_image_detection");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("config.json"),
+        r#"{"id2label": {"0": "normal", "1": "nsfw"}}"#,
+    )
+    .unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, format!("{example}\n{block}\n")).unwrap();
+
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    let model = &cfg.models["nsfw_local"];
+    assert_eq!(
+        model.path.as_deref().map(std::path::Path::new),
+        Some(folder.as_path())
+    );
+    assert_eq!((model.repo.as_str(), model.revision.as_deref()), ("", None));
+}
+
+/// Sets every key of `from` in `into`, merging tables.
+fn merge(into: &mut toml::Table, from: toml::Table) {
+    for (key, value) in from {
+        match (into.get_mut(&key), value) {
+            (Some(toml::Value::Table(into)), toml::Value::Table(from)) => merge(into, from),
+            (_, value) => {
+                into.insert(key, value);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_example_loads_with_its_mac_block_merged_into_every_model() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    // The commented text models it names, uncommented.
+    let text = format!(
+        "{example}\n{}\n{}\n",
+        commented_block(&example, "# [models.toxicity]\n"),
+        commented_block(&example, "# [models.ocr]\n"),
+    );
+    let mut table: toml::Table = toml::from_str(&text).unwrap();
+    let mac = &example[example.find("== on a Mac ==").expect("the Mac block")..];
+    let block: toml::Table = toml::from_str(&commented_block(mac, "# [app]\n")).unwrap();
+    let mac_models: Vec<String> = block["models"]
+        .as_table()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    merge(&mut table, block);
+    let dir = example_dir();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(
+        (cfg.app.max_concurrent, cfg.app.max_memory.as_str()),
+        (32, "14gb")
+    );
+    let mut models: Vec<&String> = cfg.models.keys().collect();
+    models.sort();
+    let mut named: Vec<&String> = mac_models.iter().collect();
+    named.sort();
+    assert_eq!(models, named, "the block names every model");
+    for (name, model) in &cfg.models {
+        assert_eq!(model.device.as_deref(), Some("metal"), "{name}");
+    }
+    assert_eq!(cfg.models["nsfw"].max_concurrent, 16);
 }
 
 #[test]
@@ -60,7 +223,9 @@ fn defaults_apply_to_minimal_model() {
     .parse::<Config>()
     .unwrap();
     let m = cfg.models.get("m").unwrap();
-    assert_eq!(m.revision, "main");
+    assert_eq!(m.revision, None);
+    assert_eq!(m.revision(), "main");
+    assert_eq!(m.path, None);
     assert!(m.enabled);
     assert_eq!(m.max_concurrent, 8);
     assert_eq!(m.timeout, 30);
@@ -79,16 +244,77 @@ fn defaults_apply_to_minimal_model() {
 }
 
 #[test]
-fn device_defaults_to_auto_and_parses_overrides() {
-    use crate::DevicePreference;
+fn app_device_defaults_to_auto() {
+    use apollo_domain::model::DeviceSpec;
 
+    assert_eq!("".parse::<Config>().unwrap().app.device, DeviceSpec::Auto);
     assert_eq!(
-        "".parse::<Config>().unwrap().app.device,
-        DevicePreference::Auto
+        "[app]\n".parse::<Config>().unwrap().app.device,
+        DeviceSpec::Auto
     );
-    let cfg = "[app]\ndevice = \"cpu\"\n".parse::<Config>().unwrap();
-    assert_eq!(cfg.app.device, DevicePreference::Cpu);
-    assert!("[app]\ndevice = \"tpu\"\n".parse::<Config>().is_err());
+}
+
+#[test]
+fn app_device_parses_every_form() {
+    use apollo_domain::model::DeviceSpec;
+
+    for (text, device) in [
+        ("auto", DeviceSpec::Auto),
+        ("cpu", DeviceSpec::Cpu),
+        ("metal", DeviceSpec::Metal(0)),
+        ("metal:1", DeviceSpec::Metal(1)),
+        ("cuda", DeviceSpec::Cuda(0)),
+        ("cuda:0", DeviceSpec::Cuda(0)),
+    ] {
+        let config = format!("[app]\ndevice = \"{text}\"\n")
+            .parse::<Config>()
+            .unwrap();
+        assert_eq!(config.app.device, device, "{text}");
+    }
+}
+
+#[test]
+fn an_unknown_app_device_is_an_error_naming_the_key_and_the_value() {
+    for text in ["tpu", "metal:", "cpu:0", "Metal"] {
+        let error = format!("[app]\ndevice = \"{text}\"\n")
+            .parse::<Config>()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`[app].device`"), "{text}: {error}");
+        assert!(error.contains(&format!("`{text}`")), "{text}: {error}");
+    }
+}
+
+#[test]
+fn cpu_threads_is_unset_by_default_and_parses_a_count() {
+    assert_eq!("".parse::<Config>().unwrap().inference.cpu_threads, None);
+    assert_eq!(
+        "[inference]\n"
+            .parse::<Config>()
+            .unwrap()
+            .inference
+            .cpu_threads,
+        None
+    );
+    let cfg = "[inference]\ncpu_threads = 6\n".parse::<Config>().unwrap();
+    assert_eq!(cfg.inference.cpu_threads, Some(6));
+    for bad in ["cpu_threads = -1", "cpu_threads = \"4\"", "threads = 4"] {
+        assert!(
+            format!("[inference]\n{bad}\n").parse::<Config>().is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn max_request_bytes_defaults_to_4_mib() {
+    let cfg = "".parse::<Config>().unwrap();
+    assert_eq!(cfg.limits.max_request_bytes, "4mb");
+    assert_eq!(cfg.limits.request_bytes_limit(), Some(4_194_304));
+    let set = "[limits]\nmax_request_bytes = \"32mb\"\n"
+        .parse::<Config>()
+        .unwrap();
+    assert_eq!(set.limits.request_bytes_limit(), Some(32 << 20));
 }
 
 #[test]
@@ -155,8 +381,8 @@ fn auth_is_on_by_default() {
     let cfg = "".parse::<Config>().unwrap();
     assert!(cfg.auth.enabled);
     assert!(cfg.auth.public_key.is_none());
-    // Nobody may use the Blocklist service until someone is named.
-    assert!(cfg.auth.blocklist_subjects.is_empty());
+    // Nobody holds a scope until someone is named.
+    assert_eq!(cfg.auth.scopes, AuthScopes::default());
 
     let cfg = "[auth]\npublic_key = \"k4.public.x\"\n"
         .parse::<Config>()
@@ -167,16 +393,50 @@ fn auth_is_on_by_default() {
     let cfg = "[auth]\nenabled = false\n".parse::<Config>().unwrap();
     assert!(!cfg.auth.enabled);
 
-    let err = "[auth]\nblocklist_subjects = [\"lists\", \"\"]\n"
+    for scope in ["admin", "blocklist", "calibrator"] {
+        let err = format!("[auth.scopes]\n{scope} = [\"lists\", \"\"]\n")
+            .parse::<Config>()
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("auth.scopes.{scope}: a subject can't be empty")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn auth_scopes_parse_as_subject_lists() {
+    let cfg = "[auth.scopes]\nadmin = [\"ops\"]\nblocklist = [\"lists\", \"ops\"]\n\
+               calibrator = [\"tuner\"]\n"
         .parse::<Config>()
-        .unwrap()
-        .validate()
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("auth.blocklist_subjects: a subject can't be empty"),
-        "{err}"
-    );
+        .unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.auth.scopes.admin, ["ops"]);
+    assert_eq!(cfg.auth.scopes.blocklist, ["lists", "ops"]);
+    assert_eq!(cfg.auth.scopes.calibrator, ["tuner"]);
+    // One scope alone leaves the others empty.
+    let cfg = "[auth.scopes]\ncalibrator = [\"tuner\"]\n"
+        .parse::<Config>()
+        .unwrap();
+    assert!(cfg.auth.scopes.admin.is_empty() && cfg.auth.scopes.blocklist.is_empty());
+}
+
+#[test]
+fn the_removed_subject_keys_and_unknown_scopes_fail_naming_the_key() {
+    for (toml, key) in [
+        ("[auth]\nadmin_subjects = [\"ops\"]\n", "admin_subjects"),
+        (
+            "[auth]\nblocklist_subjects = [\"lists\"]\n",
+            "blocklist_subjects",
+        ),
+        ("[auth.scopes]\nreader = [\"ops\"]\n", "reader"),
+    ] {
+        let err = toml.parse::<Config>().unwrap_err().to_string();
+        assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+    }
 }
 
 #[test]
@@ -190,8 +450,8 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     std::fs::write(
         &path,
         "[tls]\ncert_file = \"cert.pem\"\nkey_file = \"key.pem\"\n\n\
-         [auth]\nadmin_subjects = [\"ops\"]\nblocklist_subjects = [\"lists\"]\n\
-         revocation_file = \"revoked\"\n",
+         [auth]\nrevocation_file = \"revoked\"\n\
+         [auth.scopes]\nadmin = [\"ops\"]\nblocklist = [\"lists\"]\n",
     )
     .unwrap();
     let cfg = Config::load_from(&path).unwrap();
@@ -199,8 +459,8 @@ fn tls_and_auth_paths_resolve_from_the_config_dir() {
     let tls = cfg.tls.as_ref().unwrap();
     assert_eq!(std::path::Path::new(&tls.cert_file), dir.join("cert.pem"));
     assert!(tls.client_ca_file.is_none());
-    assert_eq!(cfg.auth.admin_subjects, vec!["ops".to_string()]);
-    assert_eq!(cfg.auth.blocklist_subjects, vec!["lists".to_string()]);
+    assert_eq!(cfg.auth.scopes.admin, ["ops"]);
+    assert_eq!(cfg.auth.scopes.blocklist, ["lists"]);
     assert_eq!(
         std::path::Path::new(cfg.auth.revocation_file.as_deref().unwrap()),
         dir.join("revoked")
@@ -232,6 +492,35 @@ fn a_models_early_exit_is_refused_with_its_new_name() {
         .parse::<Config>()
         .unwrap();
     assert!(cfg.strategies["s"].early_exit);
+}
+
+#[test]
+fn a_pipelines_section_fails_to_load_naming_the_key() {
+    let err = "[pipelines.p]\nsteps = [{ model = \"m\", order = 1 }]\n"
+        .parse::<Config>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `pipelines`"), "{err}");
+}
+
+#[test]
+fn an_input_key_fails_to_load_naming_the_key() {
+    for toml in [
+        "[models.m]\narchitecture = \"bert\"\nrepo = \"a/b\"\ninput = \"ocr\"\n",
+        "[[plans.p.stages]]\nsteps = [{ model = \"m\", input = \"ocr\" }]\n",
+    ] {
+        let err = toml.parse::<Config>().unwrap_err().to_string();
+        assert!(err.contains("unknown field `input`"), "{err}");
+    }
+}
+
+#[test]
+fn a_model_that_sets_priority_fails_to_load_naming_the_key() {
+    let err = "[models.m]\narchitecture = \"vit\"\nrepo = \"a/b\"\npriority = 5\n"
+        .parse::<Config>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `priority`"), "{err}");
 }
 
 #[test]
@@ -374,4 +663,83 @@ fn a_relative_labels_file_resolves_from_the_config_dir() {
             .map(std::path::Path::new),
         Some(absolute.as_path())
     );
+}
+
+#[test]
+fn a_relative_model_path_resolves_from_the_config_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("models/nsfw")).unwrap();
+    let absolute = tempfile::tempdir().unwrap();
+    // Each folder gives the labels; a relative one is read from the config dir.
+    let labels = r#"{"id2label": {"0": "a", "1": "b"}}"#;
+    std::fs::write(dir.join("models/nsfw/config.json"), labels).unwrap();
+    std::fs::write(absolute.path().join("config.json"), labels).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[models.nsfw]\narchitecture = \"vit\"\npath = \"models/nsfw\"\n\
+             [models.toxic]\narchitecture = \"bert\"\npath = {:?}\n",
+            absolute.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    cfg.validate().unwrap();
+    let folder = |model: &str| cfg.models[model].path.as_deref().map(std::path::Path::new);
+    assert_eq!(folder("nsfw"), Some(dir.join("models/nsfw").as_path()));
+    assert_eq!(folder("toxic"), Some(absolute.path()));
+}
+
+#[test]
+fn a_reload_of_a_config_with_a_bad_model_source_is_refused_naming_the_model() {
+    // A reload loads the file as `load_from` does and is refused when
+    // `validate` fails, keeping the running config.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("file.json"), "{}").unwrap();
+    std::fs::write(dir.join("list.txt"), "").unwrap();
+    let path = dir.join("config.toml");
+    let missing = dir.join("missing");
+    let file = dir.join("file.json");
+    for (model, needle) in [
+        (
+            "architecture = \"vit\"\nrepo = \"a/b\"\npath = \"folder\"\n".to_string(),
+            "set either `repo` or `path`, not both".to_string(),
+        ),
+        (
+            "architecture = \"siglip\"\nlabels = [\"a\"]\n".to_string(),
+            "`repo` or `path` is required".to_string(),
+        ),
+        (
+            "architecture = \"pdq\"\nhash_list = \"list.txt\"\ncategories = { 1 = \"a\" }\npath = \"folder\"\n"
+                .to_string(),
+            "`path` does not apply (architecture \"pdq\")".to_string(),
+        ),
+        (
+            "architecture = \"bert\"\npath = \"folder\"\nrevision = \"main\"\n".to_string(),
+            "`revision` only applies with `repo`, not with `path`".to_string(),
+        ),
+        (
+            "architecture = \"paddleocr_vl\"\npath = \"missing\"\n".to_string(),
+            format!("`path` '{}' does not exist", missing.display()),
+        ),
+        (
+            "architecture = \"vit\"\npath = \"file.json\"\n".to_string(),
+            format!("`path` '{}' is a file, not a folder", file.display()),
+        ),
+    ] {
+        std::fs::write(&path, format!("[models.k]\n{model}")).unwrap();
+        let err = Config::load_from(&path)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model 'k'") && err.contains(&needle),
+            "{model}: {err}"
+        );
+    }
 }

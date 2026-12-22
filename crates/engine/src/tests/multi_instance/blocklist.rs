@@ -1,12 +1,15 @@
-//! A PDQ blocklist in the shared database: a write on one instance reaches
-//! the others' copies within a poll, and a copy that can't follow the
-//! database stays as it was rather than match against less.
+//! A PDQ blocklist in the shared database, on the engine handle: a write on
+//! one instance reaches the others' copies within a poll, and a copy that
+//! can't follow the database stays as it was rather than match against
+//! less. The matches are Classify runs of the pdq model `hash`.
 
 use std::time::Duration;
 
-use apollo_domain::ModelState;
+use apollo_domain::ErrorKind;
+use apollo_domain::task::StepState;
 
-use super::{Call, entry, fleet_test, wait_until};
+use super::instance::entry;
+use super::{Call, fleet_test, scratch_fleet_test, wait_until};
 use crate::testing::{pdq_hex, ppm, wait_within};
 
 /// How often the instances poll their lists.
@@ -26,7 +29,9 @@ fn pdq_db_model(list: &str) -> String {
 /// A one-second database timeout, so a held poll gives up within a second.
 const SHORT_TIMEOUT: &str = "[database]\ntimeout = 1\n";
 
-/// [`pdq_db_model`] polled only when the test says (`sync_blocklists`).
+/// [`pdq_db_model`] polled only when the test says ([`Instance::poll`]).
+///
+/// [`Instance::poll`]: super::Instance::poll
 fn pdq_db_model_unpolled(list: &str) -> String {
     pdq_db_model(list).replace("poll_secs = 1", "poll_secs = 3600")
 }
@@ -34,44 +39,46 @@ fn pdq_db_model_unpolled(list: &str) -> String {
 /// What the lists are for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_on_one_instance_reaches_the_others_within_a_poll() {
-    fleet_test(|fleet| async move {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
         fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model("known")).await;
-        let b = fleet.start("b", &pdq_db_model("known")).await;
+        let a = fleet.start_handle("a", &pdq_db_model("known")).await;
+        let b = fleet.start_handle("b", &pdq_db_model("known")).await;
         a.load_blocklists().await.unwrap();
         b.load_blocklists().await.unwrap();
         let image = ppm(64, 64, 7);
         let hash = pdq_hex(&image);
-        assert!(a.hash_names(&fleet, &image).await.is_empty());
+        assert!(a.hash_names(&image).await.is_empty(), "{backend}");
 
         // A matches at once, B within two polls.
         assert_eq!(a.block(&hash).await.version, 1);
-        assert_eq!(a.hash_names(&fleet, &image).await, ["known"]);
+        assert_eq!(a.hash_names(&image).await, ["known"], "{backend}");
         assert!(
             wait_within(2 * POLL, || b.copy_version() == Some(1)).await,
-            "B didn't sync within two polls"
+            "{backend}: B didn't sync within two polls"
         );
-        assert_eq!(b.hash_names(&fleet, &image).await, ["known"]);
+        assert_eq!(b.hash_names(&image).await, ["known"], "{backend}");
 
         // A removal the same way.
         assert_eq!(b.unblock(&hash).await.version, 2);
-        assert!(b.hash_names(&fleet, &image).await.is_empty());
+        assert!(b.hash_names(&image).await.is_empty(), "{backend}");
         assert!(
             wait_within(2 * POLL, || a.copy_version() == Some(2)).await,
-            "A didn't sync within two polls"
+            "{backend}: A didn't sync within two polls"
         );
-        assert!(a.hash_names(&fleet, &image).await.is_empty());
-        assert_eq!((a.sync_failures(), b.sync_failures()), (0, 0));
+        assert!(a.hash_names(&image).await.is_empty(), "{backend}");
+        assert_eq!((a.sync_failures().await, b.sync_failures().await), (0, 0));
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_by_reference_reaches_the_others_within_a_poll() {
-    fleet_test(|fleet| async move {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
         fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model("known")).await;
-        let b = fleet.start("b", &pdq_db_model("known")).await;
+        let a = fleet.start_handle("a", &pdq_db_model("known")).await;
+        let b = fleet.start_handle("b", &pdq_db_model("known")).await;
         a.load_blocklists().await.unwrap();
         b.load_blocklists().await.unwrap();
         let image = ppm(64, 64, 7);
@@ -88,9 +95,9 @@ async fn a_removal_by_reference_reaches_the_others_within_a_poll() {
         assert_eq!(added.version, 1);
         assert!(
             wait_within(2 * POLL, || b.copy_version() == Some(1)).await,
-            "B didn't sync within two polls"
+            "{backend}: B didn't sync within two polls"
         );
-        assert_eq!(b.hash_names(&fleet, &image).await, ["known"]);
+        assert_eq!(b.hash_names(&image).await, ["known"], "{backend}");
 
         // Removed on B by their reference: gone there at once, and on A
         // within two polls.
@@ -102,52 +109,49 @@ async fn a_removal_by_reference_reaches_the_others_within_a_poll() {
             })
             .await;
         assert_eq!((removed.version, removed.changed), (2, 2));
-        assert!(b.hash_names(&fleet, &image).await.is_empty());
+        assert!(b.hash_names(&image).await.is_empty(), "{backend}");
         assert!(
             wait_within(2 * POLL, || a.copy_version() == Some(2)).await,
-            "A didn't sync within two polls"
+            "{backend}: A didn't sync within two polls"
         );
-        assert!(!a.copy_has(&hash) && !a.copy_has(&other));
-        assert!(a.hash_names(&fleet, &image).await.is_empty());
-        assert_eq!((a.sync_failures(), b.sync_failures()), (0, 0));
+        assert!(!a.copy_has(&hash) && !a.copy_has(&other), "{backend}");
+        assert!(a.hash_names(&image).await.is_empty(), "{backend}");
+        assert_eq!((a.sync_failures().await, b.sync_failures().await), (0, 0));
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_poll_the_database_doesnt_answer_keeps_the_copy() {
-    fleet_test(|fleet| async move {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
         fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model("known")).await;
+        let a = fleet.start_handle("a", &pdq_db_model("known")).await;
         // B polls only when the test says, so no later poll catches up
         // before the test has looked.
-        let b = fleet
-            .start(
-                "b",
-                &format!("{SHORT_TIMEOUT}{}", pdq_db_model_unpolled("known")),
-            )
-            .await;
+        let b_toml = format!("{SHORT_TIMEOUT}{}", pdq_db_model_unpolled("known"));
+        let b = fleet.start_handle("b", &b_toml).await;
         a.load_blocklists().await.unwrap();
         b.load_blocklists().await.unwrap();
         let image = ppm(64, 64, 7);
         let hash = pdq_hex(&image);
 
-        let held = b.hold_storage(1, |c| matches!(c, Call::BlocklistPoll(_)));
+        let held = b.hold_storage(1, |c| matches!(c, Call::BlocklistHeader(_)));
         let polling = b.spawn(|e| async move { e.sync_blocklists().await });
         held.entered("b polls").await;
         a.block(&hash).await;
         // B's poll gives up after the database timeout: counted, and B keeps
         // matching against its copy.
         polling.await.unwrap();
-        assert_eq!(b.sync_failures(), 1);
-        assert_eq!(b.copy_version(), Some(0));
-        assert!(b.hash_names(&fleet, &image).await.is_empty());
+        assert_eq!(b.sync_failures().await, 1, "{backend}");
+        assert_eq!(b.copy_version(), Some(0), "{backend}");
+        assert!(b.hash_names(&image).await.is_empty(), "{backend}");
 
         // The next poll catches up.
         b.poll().await;
-        assert_eq!(b.copy_version(), Some(1));
-        assert_eq!(b.hash_names(&fleet, &image).await, ["known"]);
-        assert_eq!(b.sync_failures(), 1);
+        assert_eq!(b.copy_version(), Some(1), "{backend}");
+        assert_eq!(b.hash_names(&image).await, ["known"], "{backend}");
+        assert_eq!(b.sync_failures().await, 1, "{backend}");
     })
     .await;
 }
@@ -156,12 +160,15 @@ async fn a_poll_the_database_doesnt_answer_keeps_the_copy() {
 /// applying it to the copy directly would skip that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_after_another_instances_write_applies_both() {
-    fleet_test(|fleet| async move {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
         fleet.store.blocklist_create("known").await.unwrap();
         // A polls only when the test says, so only its write can bring its
         // copy up.
-        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
-        let b = fleet.start("b", &pdq_db_model("known")).await;
+        let a = fleet
+            .start_handle("a", &pdq_db_model_unpolled("known"))
+            .await;
+        let b = fleet.start_handle("b", &pdq_db_model("known")).await;
         a.load_blocklists().await.unwrap();
         b.load_blocklists().await.unwrap();
         let (first, second) = (ppm(64, 64, 7), ppm(64, 64, 99));
@@ -172,35 +179,41 @@ async fn a_write_after_another_instances_write_applies_both() {
         assert_eq!(b.block(&first_hash).await.version, 1);
         assert_eq!(a.copy_version(), Some(0));
         assert_eq!(a.block(&second_hash).await.version, 2);
-        assert_eq!(a.copy_version(), Some(2), "read your writes");
+        assert_eq!(a.copy_version(), Some(2), "{backend}: read your writes");
         assert!(
             a.copy_has(&first_hash) && a.copy_has(&second_hash),
-            "A's copy skipped B's write"
+            "{backend}: A's copy skipped B's write"
         );
-        assert_eq!(a.hash_names(&fleet, &first).await, ["known"]);
-        assert_eq!(a.hash_names(&fleet, &second).await, ["known"]);
-        assert_eq!(a.sync_failures(), 0);
+        assert_eq!(a.hash_names(&first).await, ["known"], "{backend}");
+        assert_eq!(a.hash_names(&second).await, ["known"], "{backend}");
+        assert_eq!(a.sync_failures().await, 0, "{backend}");
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_instance_whose_list_never_loaded_fails_its_tasks() {
-    fleet_test(|fleet| async move {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
         // No list in the database: it never loads.
-        let a = fleet.start("a", &pdq_db_model("known")).await;
+        let a = fleet.start_handle("a", &pdq_db_model("known")).await;
         a.load_blocklists().await.unwrap();
         assert_eq!(a.copy_version(), None);
-        let task = a.hash_task(&fleet, &ppm(64, 64, 7)).await;
-        let result = &task.items[0].results["hash"];
+        let task = a.hash_task(ppm(64, 64, 7)).await;
+        let result = task
+            .results
+            .iter()
+            .find(|r| r.model.as_str() == "hash")
+            .unwrap_or_else(|| panic!("{backend}: no result of hash in {task:?}"));
         assert_eq!(
-            (result.state, &result.output),
-            (ModelState::Failed, &None),
-            "a model whose list never loaded came back done: {task:?}"
+            (&result.state, &result.value),
+            (&StepState::Failed, &None),
+            "{backend}: a model whose list never loaded came back done: {task:?}"
         );
         assert_eq!(
             result.error.as_ref().map(|e| e.kind),
-            Some(apollo_domain::ErrorKind::ModelUnavailable)
+            Some(ErrorKind::ModelUnavailable),
+            "{backend}"
         );
     })
     .await;
@@ -210,57 +223,81 @@ async fn an_instance_whose_list_never_loaded_fails_its_tasks() {
 /// taken for an empty one, and loads once it is created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_list_stays_unloaded_until_it_is_created() {
-    fleet_test(|fleet| async move {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
         fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model("known")).await;
+        let a = fleet.start_handle("a", &pdq_db_model("known")).await;
         a.load_blocklists().await.unwrap();
         // Another name has no rows.
-        let b = fleet.start("b", &pdq_db_model("renamed")).await;
+        let b = fleet.start_handle("b", &pdq_db_model("renamed")).await;
         b.load_blocklists().await.unwrap();
-        assert_eq!(b.engine.blocklist_copy_version("renamed"), None);
-        assert!(b.sync_failures_of("renamed") >= 1, "the load didn't count");
+        assert_eq!(b.copy_version_of("renamed"), None, "{backend}");
+        assert!(
+            b.sync_failures_of("renamed").await >= 1,
+            "{backend}: the load didn't count"
+        );
 
         // Created elsewhere: B's next poll loads it.
         fleet.store.blocklist_create("renamed").await.unwrap();
         assert!(
-            wait_within(2 * POLL, || b.engine.blocklist_copy_version("renamed")
-                == Some(0))
-            .await,
-            "B didn't load the new list within two polls"
+            wait_within(2 * POLL, || b.copy_version_of("renamed") == Some(0)).await,
+            "{backend}: B didn't load the new list within two polls"
         );
     })
     .await;
 }
 
+/// A restored database: the list's version went back. The copy stays as it
+/// was, and the sync counts a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_list_going_back_or_made_again_keeps_the_copy() {
-    fleet_test(|fleet| async move {
+async fn a_list_going_back_keeps_the_copy() {
+    scratch_fleet_test(async |fleet, scratch| {
+        let backend = fleet.backend;
         let created = fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model("known")).await;
+        let a = fleet.start_handle("a", &pdq_db_model("known")).await;
         a.load_blocklists().await.unwrap();
         let hash = "ab".repeat(32);
         a.block(&hash).await;
         a.block(&"cd".repeat(32)).await;
         assert_eq!(a.copy_version(), Some(2));
 
-        // A restored database: the version went back.
-        fleet
-            .db
+        scratch
             .set_blocklist_header("known", 1, &created.epoch)
             .await;
-        wait_until("a counts a failed sync", || a.sync_failures() >= 1).await;
-        assert_eq!(a.copy_version(), Some(2));
-        assert!(a.copy_has(&hash));
-
-        // Another list by that name (another epoch), at a later version.
-        fleet.db.set_blocklist_header("known", 5, "another").await;
-        let failed = a.sync_failures();
-        wait_until("a counts another failed sync", || {
-            a.sync_failures() > failed
+        wait_until("a counts a failed sync", async || {
+            a.sync_failures().await >= 1
         })
         .await;
+        assert_eq!(a.copy_version(), Some(2), "{backend}");
+        assert!(a.copy_has(&hash), "{backend}");
+    })
+    .await;
+}
+
+/// Another list by that name (another epoch) at a later version, on a list
+/// that hasn't diverged before: the poll sees the epoch changed, keeps the
+/// copy, and counts a failure, rather than reading the other list's changes
+/// after the copy's version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_made_again_keeps_the_copy() {
+    scratch_fleet_test(async |fleet, scratch| {
+        let backend = fleet.backend;
+        fleet.store.blocklist_create("known").await.unwrap();
+        let a = fleet
+            .start_handle("a", &pdq_db_model_unpolled("known"))
+            .await;
+        a.load_blocklists().await.unwrap();
+        let hash = "ab".repeat(32);
+        a.block(&hash).await;
+        a.block(&"cd".repeat(32)).await;
         assert_eq!(a.copy_version(), Some(2));
-        assert!(a.copy_has(&hash));
+        assert_eq!(a.sync_failures().await, 0, "{backend}");
+
+        scratch.set_blocklist_header("known", 5, "another").await;
+        a.poll().await;
+        assert_eq!(a.sync_failures().await, 1, "{backend}");
+        assert_eq!(a.copy_version(), Some(2), "{backend}");
+        assert!(a.copy_has(&hash), "{backend}");
     })
     .await;
 }
@@ -270,9 +307,12 @@ async fn a_list_going_back_or_made_again_keeps_the_copy() {
 /// and every later pass and write still counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_list_stays_diverged_once_its_version_catches_up() {
-    fleet_test(|fleet| async move {
+    scratch_fleet_test(async |fleet, scratch| {
+        let backend = fleet.backend;
         let created = fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
+        let a = fleet
+            .start_handle("a", &pdq_db_model_unpolled("known"))
+            .await;
         a.load_blocklists().await.unwrap();
         let hash = |n: u8| format!("{n:02x}").repeat(32);
         a.block(&hash(1)).await;
@@ -280,12 +320,11 @@ async fn a_restored_list_stays_diverged_once_its_version_catches_up() {
         assert_eq!(a.copy_version(), Some(2));
 
         // Restored to version 1: the next poll sees it.
-        fleet
-            .db
+        scratch
             .set_blocklist_header("known", 1, &created.epoch)
             .await;
         a.poll().await;
-        assert_eq!(a.sync_failures(), 1);
+        assert_eq!(a.sync_failures().await, 1, "{backend}");
 
         // Writes elsewhere take it past the copy's version, with another
         // history: a poll would otherwise read only version 3.
@@ -297,15 +336,15 @@ async fn a_restored_list_stays_diverged_once_its_version_catches_up() {
                 .unwrap();
         }
         a.poll().await;
-        assert_eq!(a.sync_failures(), 2);
+        assert_eq!(a.sync_failures().await, 2, "{backend}");
         // A write through A: the copy doesn't take it either.
         assert_eq!(a.block(&hash(5)).await.version, 4);
-        assert_eq!(a.sync_failures(), 3);
-        assert_eq!(a.copy_version(), Some(2));
+        assert_eq!(a.sync_failures().await, 3, "{backend}");
+        assert_eq!(a.copy_version(), Some(2), "{backend}");
         for n in [3, 4, 5] {
-            assert!(!a.copy_has(&hash(n)), "the copy took hash {n}");
+            assert!(!a.copy_has(&hash(n)), "{backend}: the copy took hash {n}");
         }
-        assert!(a.copy_has(&hash(1)) && a.copy_has(&hash(2)));
+        assert!(a.copy_has(&hash(1)) && a.copy_has(&hash(2)), "{backend}");
     })
     .await;
 }
@@ -315,27 +354,33 @@ async fn a_restored_list_stays_diverged_once_its_version_catches_up() {
 /// (at the copy's version + 1) isn't applied onto the copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_after_a_restore_is_not_applied_to_the_copy() {
-    fleet_test(|fleet| async move {
+    scratch_fleet_test(async |fleet, scratch| {
+        let backend = fleet.backend;
         let created = fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
+        let a = fleet
+            .start_handle("a", &pdq_db_model_unpolled("known"))
+            .await;
         a.load_blocklists().await.unwrap();
         let hash = |n: u8| format!("{n:02x}").repeat(32);
         a.block(&hash(1)).await;
         a.block(&hash(2)).await;
-        fleet
-            .db
+        scratch
             .set_blocklist_header("known", 1, &created.epoch)
             .await;
 
         assert_eq!(a.block(&hash(3)).await.version, 2);
-        assert_eq!(a.sync_failures(), 1, "the restore went unseen");
+        assert_eq!(
+            a.sync_failures().await,
+            1,
+            "{backend}: the restore went unseen"
+        );
         assert_eq!(a.block(&hash(4)).await.version, 3);
-        assert_eq!(a.sync_failures(), 2);
-        assert_eq!(a.copy_version(), Some(2));
-        assert!(!a.copy_has(&hash(3)) && !a.copy_has(&hash(4)));
+        assert_eq!(a.sync_failures().await, 2, "{backend}");
+        assert_eq!(a.copy_version(), Some(2), "{backend}");
+        assert!(!a.copy_has(&hash(3)) && !a.copy_has(&hash(4)), "{backend}");
         a.poll().await;
-        assert_eq!(a.sync_failures(), 3);
-        assert_eq!(a.copy_version(), Some(2));
+        assert_eq!(a.sync_failures().await, 3, "{backend}");
+        assert_eq!(a.copy_version(), Some(2), "{backend}");
     })
     .await;
 }
@@ -345,22 +390,28 @@ async fn a_write_after_a_restore_is_not_applied_to_the_copy() {
 /// into the copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_to_a_list_made_again_is_not_merged_into_the_copy() {
-    fleet_test(|fleet| async move {
+    scratch_fleet_test(async |fleet, scratch| {
+        let backend = fleet.backend;
         let created = fleet.store.blocklist_create("known").await.unwrap();
-        let a = fleet.start("a", &pdq_db_model_unpolled("known")).await;
+        let a = fleet
+            .start_handle("a", &pdq_db_model_unpolled("known"))
+            .await;
         a.load_blocklists().await.unwrap();
         let hash = |n: u8| format!("{n:02x}").repeat(32);
         a.block(&hash(1)).await;
-        fleet.db.set_blocklist_header("known", 1, "another").await;
+        scratch.set_blocklist_header("known", 1, "another").await;
 
         let written = a.block(&hash(2)).await;
         assert_eq!((written.version, written.epoch.as_str()), (2, "another"));
         assert_ne!(written.epoch, created.epoch);
-        assert_eq!(a.sync_failures(), 1);
-        assert_eq!(a.copy_version(), Some(1));
-        assert!(!a.copy_has(&hash(2)), "another list's write was merged");
+        assert_eq!(a.sync_failures().await, 1, "{backend}");
+        assert_eq!(a.copy_version(), Some(1), "{backend}");
+        assert!(
+            !a.copy_has(&hash(2)),
+            "{backend}: another list's write was merged"
+        );
         a.poll().await;
-        assert_eq!(a.sync_failures(), 2);
+        assert_eq!(a.sync_failures().await, 2, "{backend}");
     })
     .await;
 }

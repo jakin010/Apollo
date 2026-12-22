@@ -1,67 +1,125 @@
+//! Plan configs for the new engine's tests. Their models load from the tiny
+//! model folders [`TinyLive`](super::live::TinyLive) writes, which `{models}`
+//! names.
+
 use std::path::Path;
 
-use apollo_config::{Config, DatabaseConfig, SqliteConfig};
+use apollo_config::{Backend, Config, DatabaseConfig, SqliteConfig};
 
-/// An image model that is never loaded: an item fails before reaching it.
-pub(crate) const NSFW: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"test/nsfw\"\n";
+/// Where a config names the tiny models' folder.
+pub(crate) const MODELS: &str = "{models}";
 
-/// Redelivery every second, to a receiver at an address nothing listens on.
-pub(crate) const REDELIVERY: &str =
-    "[webhook]\nurl = \"http://127.0.0.1:9\"\nredelivery_secs = 1\n";
-
-pub(crate) const PIPELINE: &str = r#"
-    [models.nsfw]
+/// The plan `classify`: the tiny vit `vit` (0 = normal, 1 = nsfw) on the
+/// input.
+pub(crate) const CLASSIFY: &str = r#"
+    [models.vit]
     architecture = "vit"
-    repo = "test/nsfw"
-    [models.category]
-    architecture = "siglip"
-    repo = "test/siglip"
-    labels = ["food", "sports"]
-    trigger = { labels = [1], threshold = 0.7 }
-    video_strategy = "s"
-    [models.general]
-    architecture = "vit"
-    repo = "test/general"
-    enabled = false
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
 
-    [strategies.s]
-    [[strategies.s.sampling]]
-    step = 1
-    method = "uniform"
-    count = 4
-
-    [pipelines.moderation]
-    steps = [
-        { model = "nsfw", order = 1, stop_if = { labels = [1], threshold = 0.85 } },
-        { model = ["category"], order = 2 },
-    ]
+    [[plans.classify.stages]]
+    steps = [{ model = "vit" }]
 "#;
 
-pub(crate) const LIMITED: &str = r#"
-    [app]
-    max_pending = 4
+/// The tiny vits `zeta` and `alpha` in the plan `ordered`, `zeta` first:
+/// the plan's order is not its steps' names' order. `zeta` fires on both
+/// labels at any score.
+pub(crate) const ORDERED: &str = r#"
+    [models.zeta]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    trigger = { labels = [0, 1], threshold = 0.0 }
+    [models.alpha]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.ordered.stages]]
+    steps = [{ model = "zeta" }]
+    [[plans.ordered.stages]]
+    steps = [{ model = "alpha" }]
+"#;
+
+/// The plan `gated`: the tiny vit `first`, whose label 1 at 0.01 or more
+/// skips the second stage, the tiny vit `second`.
+pub(crate) const GATED: &str = r#"
+    [models.first]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    [models.second]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.gated.stages]]
+    steps = [{ model = "first", stop_if = { labels = [1], threshold = 0.01 } }]
+    [[plans.gated.stages]]
+    steps = [{ model = "second" }]
+"#;
+
+/// The plan `read_and_check`: the tiny paddleocr_vl `ocr` reads the input,
+/// then the tiny bert `toxicity` (0 = ok, 1 = toxic) classifies its text as
+/// step `tox_ocr`. The tiny OCR model is unsure of every token, so
+/// `min_confidence = 0.0` keeps what it reads.
+pub(crate) const OCR: &str = r#"
     [models.ocr]
-    architecture = "vit"
-    repo = "test/ocr"
-    max_pending = 2
-    [models.nsfw]
-    architecture = "vit"
-    repo = "test/nsfw"
+    architecture = "paddleocr_vl"
+    path = "{models}/ocr"
+    max_tokens = 6
+    min_confidence = 0.0
+    [models.toxicity]
+    architecture = "bert"
+    path = "{models}/bert"
+    id2label = { 0 = "ok", 1 = "toxic" }
+
+    [[plans.read_and_check.stages]]
+    steps = [{ model = "ocr" }]
+    [[plans.read_and_check.stages]]
+    steps = [{ name = "tox_ocr", model = "toxicity", from = "ocr" }]
 "#;
 
-/// `toml` with the database and cache directory in `dir`.
-pub(crate) fn config_in(dir: &tempfile::TempDir, toml: &str) -> Config {
+/// The plan `hash`: the pdq model `hash`, whose list names `ab…ab` as
+/// category 1 (1 = known, 2 = other), matching any image.
+pub(crate) const PDQ: &str = r#"
+    [models.hash]
+    architecture = "pdq"
+    hash_list = "{models}/pdq.txt"
+    categories = { 1 = "known", 2 = "other" }
+    max_distance = 256
+    min_quality = 0
+
+    [[plans.hash.stages]]
+    steps = [{ model = "hash" }]
+"#;
+
+/// `toml` with [`MODELS`] as `models`, and the database and cache directory
+/// in `dir`. The toml's other `[database]` settings (its lease, say) stay.
+pub(crate) fn config_in(dir: &Path, models: &Path, toml: &str) -> Config {
+    // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
+    apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
+    let toml = toml.replace(MODELS, &models.to_string_lossy());
     let mut config = toml.parse::<Config>().unwrap();
     config.validate().unwrap();
     config.database = DatabaseConfig {
+        backend: Backend::Sqlite,
         sqlite: Some(SqliteConfig {
-            path: dir.path().join("apollo.db").to_string_lossy().into_owned(),
+            path: dir.join("apollo.db").to_string_lossy().into_owned(),
             ..Default::default()
         }),
-        ..Default::default()
+        postgres: None,
+        surrealdb: None,
+        ..config.database
     };
-    config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
+    config.app.cache_dir = Some(dir.to_string_lossy().into_owned());
     config
+}
+
+/// `toml`, naming none of the tiny models, with the database and cache
+/// directory in `dir`.
+pub(crate) fn config_at(dir: &tempfile::TempDir, toml: &str) -> Config {
+    config_in(dir.path(), dir.path(), toml)
 }
 
 /// A `pdq` model `hash` whose block list (in `dir`) lists `ab…ab` as
@@ -86,27 +144,5 @@ pub(crate) fn pdq_db_config(max_distance: u32) -> String {
          categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = {max_distance}\n\
          min_quality = 0\nmax_concurrent = 1\nvideo_strategy = \"s\"\n\
          [strategies.s]\n[[strategies.s.sampling]]\nstep = 1\nmethod = \"uniform\"\ncount = 6\n"
-    )
-}
-
-/// Two `pdq` models, `first` and `second`, both matching any image as
-/// category 1, in the pipeline `p`: `first`'s gate stops it on category
-/// `gate`.
-pub(crate) fn gated_pipeline(dir: &Path, gate: u32) -> String {
-    let list = dir.join("list.txt");
-    std::fs::write(&list, format!("{} 1\n", "ab".repeat(32))).unwrap();
-    let model = |name: &str| {
-        format!(
-            "[models.{name}]\narchitecture = \"pdq\"\nhash_list = \"{}\"\n\
-             categories = {{ 1 = \"known\", 2 = \"other\" }}\nmax_distance = 256\nmin_quality = 0\n",
-            list.display()
-        )
-    };
-    format!(
-        "{}{}[pipelines.p]\nsteps = [\n\
-         {{ model = \"first\", order = 1, stop_if = {{ labels = [{gate}], threshold = 0.01 }} }},\n\
-         {{ model = \"second\", order = 2 }},\n]\n",
-        model("first"),
-        model("second"),
     )
 }

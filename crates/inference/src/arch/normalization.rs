@@ -6,7 +6,7 @@ use apollo_domain::DecodedImage;
 
 use crate::error::InferenceError;
 use crate::ext::DecodedImageExt;
-use crate::model::Hub;
+use crate::model::ModelSource;
 
 /// How a model wants its pixels: square resize target plus per-channel mean/std.
 #[derive(Debug, Clone)]
@@ -30,9 +30,11 @@ impl Normalization {
     /// (`image_mean` / `image_std` / `size`, each defaulting when absent), or the
     /// centered default at `fallback_size` (the model's `image_size`) when the repo
     /// has no such file. A failed fetch or an unreadable file is an error.
-    pub(crate) fn from_hub(hub: &Hub, fallback_size: usize) -> Result<Self, InferenceError> {
+    pub(crate) fn from_hub(
+        source: &ModelSource, fallback_size: usize,
+    ) -> Result<Self, InferenceError> {
         const NAME: &str = "preprocessor_config.json";
-        let Some(path) = hub.optional_file(NAME)? else {
+        let Some(path) = source.optional_file(NAME)? else {
             return Ok(Self::centered(fallback_size));
         };
         let bytes = std::fs::read(&path)
@@ -107,16 +109,16 @@ mod tests {
     #[test]
     fn a_repo_without_a_preprocessor_config_gets_the_centered_default() {
         let fake = FakeHub::new(&[], &[]);
-        let norm = Normalization::from_hub(fake.hub(), 224).unwrap();
+        let norm = Normalization::from_hub(fake.source(), 224).unwrap();
         assert_eq!((norm.size, norm.mean, norm.std), (224, [0.5; 3], [0.5; 3]));
     }
 
     #[test]
     fn a_repo_without_a_preprocessor_config_keeps_the_default_when_the_hub_is_down() {
         let fake = FakeHub::new(&[], &[]);
-        Normalization::from_hub(fake.hub(), 224).unwrap();
+        Normalization::from_hub(fake.source(), 224).unwrap();
         fake.answer(PREPROCESSOR, 500);
-        let norm = Normalization::from_hub(fake.hub(), 224).unwrap();
+        let norm = Normalization::from_hub(fake.source(), 224).unwrap();
         assert_eq!((norm.size, norm.mean, norm.std), (224, [0.5; 3], [0.5; 3]));
     }
 
@@ -125,7 +127,7 @@ mod tests {
         let json = br#"{"size": {"height": 384, "width": 384},
             "image_mean": [0.485, 0.456, 0.406], "image_std": [0.229, 0.224, 0.225]}"#;
         let fake = FakeHub::new(&[(PREPROCESSOR, json)], &[]);
-        let norm = Normalization::from_hub(fake.hub(), 224).unwrap();
+        let norm = Normalization::from_hub(fake.source(), 224).unwrap();
         assert_eq!(norm.size, 384);
         assert_eq!(norm.mean, [0.485, 0.456, 0.406]);
         assert_eq!(norm.std, [0.229, 0.224, 0.225]);
@@ -134,14 +136,14 @@ mod tests {
     #[test]
     fn keys_a_preprocessor_config_lacks_keep_their_defaults() {
         let fake = FakeHub::new(&[(PREPROCESSOR, br#"{"size": 256}"#)], &[]);
-        let norm = Normalization::from_hub(fake.hub(), 224).unwrap();
+        let norm = Normalization::from_hub(fake.source(), 224).unwrap();
         assert_eq!((norm.size, norm.mean, norm.std), (256, [0.5; 3], [0.5; 3]));
     }
 
     #[test]
     fn a_preprocessor_config_that_is_not_json_is_an_error() {
         let fake = FakeHub::new(&[(PREPROCESSOR, b"{ not json")], &[]);
-        let err = Normalization::from_hub(fake.hub(), 224)
+        let err = Normalization::from_hub(fake.source(), 224)
             .unwrap_err()
             .to_string();
         assert!(err.contains(PREPROCESSOR), "{err}");
@@ -150,7 +152,7 @@ mod tests {
     #[test]
     fn a_failed_preprocessor_config_fetch_is_an_error_not_the_default() {
         let fake = FakeHub::new(&[], &[(PREPROCESSOR, 500)]);
-        let err = Normalization::from_hub(fake.hub(), 224)
+        let err = Normalization::from_hub(fake.source(), 224)
             .unwrap_err()
             .to_string();
         assert!(err.contains(PREPROCESSOR), "{err}");

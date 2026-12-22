@@ -1,41 +1,62 @@
+//! URL downloads on the engine handle: a cancel ends one at once, and one
+//! that times out fails its task naming the setting.
+
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use apollo_domain::{Input, ItemState};
+use apollo_domain::plan::PlanChoice;
+use apollo_domain::task::RunProfile;
+use apollo_domain::{Input, TaskState, Url};
+use tokio::io::AsyncReadExt;
 
-use crate::testing::{Fixture, pdq_config, wait_terminal};
-use crate::{Run, Submission};
+use crate::lifecycle::Engine;
+use crate::submit::{ClassifySubmission, Content};
+use crate::testing::config::{PDQ, config_in};
+use crate::testing::fixture::Fixture;
+use crate::testing::live::{TinyFolders, TinyLive};
 
-/// Listens on 127.0.0.1 and answers nothing. The listener and an image URL on it.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Listens on 127.0.0.1 and answers nothing. The listener and an image URL
+/// on it.
 async fn silent_server() -> (tokio::net::TcpListener, Input) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let input = Input::Image(apollo_domain::Url {
+    let input = Input::Image(Url {
         main: format!("http://127.0.0.1:{port}/a.png"),
         fallback: None,
     });
     (listener, input)
 }
 
-#[tokio::test]
-async fn a_cancel_ends_a_download_at_once_and_frees_its_slot() {
-    use tokio::io::AsyncReadExt;
-    let (f, _gate) = Fixture::failing(|dir| {
-        format!(
-            "[limits]\nblock_private_ips = false\n{}",
-            pdq_config(dir, 1)
-        )
-    })
-    .await;
-    let (engine, storage) = (f.engine, f.storage);
-    let (listener, input) = silent_server().await;
-    let submission = Submission {
-        input,
-        run: Run::hash_only(),
-        metadata: Default::default(),
+/// The handle over [`PDQ`] with `limits` (lines of `[limits]`), private
+/// addresses allowed; the folders it reads.
+async fn engine(limits: &str) -> (Engine, TinyFolders) {
+    let folders = TinyLive::new("").into_shared().1;
+    let toml = format!("[limits]\nblock_private_ips = false\n{limits}\n{PDQ}");
+    let config = config_in(folders.dir(), folders.models(), &toml);
+    (Fixture::engine(config, None).await.unwrap(), folders)
+}
+
+/// Classify of `input` under the plan `hash`; the task's id.
+async fn classify(engine: &Engine, input: Input) -> String {
+    let submission = ClassifySubmission {
+        plan: PlanChoice::Named("hash".into()),
+        content: Content::Input(input),
+        profile: RunProfile::Normal,
         request_id: None,
-        content_hash: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
     };
-    let id = engine.submit(submission, None).await.unwrap().id;
+    engine.classify(submission, None).await.unwrap().id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_ends_a_download_at_once_and_frees_its_place() {
+    let (engine, _folders) = engine("").await;
+    let (listener, input) = silent_server().await;
+    let id = classify(&engine, input).await;
     let (mut socket, _) = listener.accept().await.unwrap();
 
     engine.cancel(&id).await.unwrap();
@@ -45,28 +66,26 @@ async fn a_cancel_ends_a_download_at_once_and_frees_its_slot() {
         .await
         .expect("the download stopped")
         .ok();
-    // The item counts as in flight until it is stored as cancelled.
-    engine.in_flight_drops_to_zero().await;
-    let task = wait_terminal(&storage, &id).await;
-    assert_eq!(task.items[0].state, ItemState::Cancelled, "{task:?}");
+    let inspect = engine.inspect();
+    inspect.in_flight_drops_to_zero().await;
+    let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Cancelled, "{task:?}");
+    inspect.idle().await;
+    engine.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_download_that_times_out_is_retried_then_fails_naming_the_setting() {
-    let (f, _gate) = Fixture::failing(|dir| {
-        format!(
-            "[app]\nmax_retries = 1\n\
-             [limits]\nblock_private_ips = false\nconnect_timeout = 0\nread_timeout = 1\n{}",
-            pdq_config(dir, 1)
-        )
-    })
-    .await;
-    let (engine, storage) = (f.engine, f.storage);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_times_out_fails_its_task_naming_the_setting() {
+    let (engine, _folders) = engine("connect_timeout = 0\nread_timeout = 1").await;
     let (_listener, input) = silent_server().await;
-    let task = engine.run_to_end(&storage, input, Run::hash_only()).await;
-    let item = &task.items[0];
-    assert_eq!(item.state, ItemState::Failed, "{task:?}");
-    assert_eq!(item.retries, 1, "{task:?}");
-    let message = &item.error.as_ref().unwrap().message;
+    let id = classify(&engine, input).await;
+
+    let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Failed, "{task:?}");
+    let message = &task.error.as_ref().unwrap().message;
     assert!(message.contains("[limits].read_timeout"), "{message}");
+    let inspect = engine.inspect();
+    inspect.in_flight_drops_to_zero().await;
+    inspect.idle().await;
+    engine.shutdown().await;
 }

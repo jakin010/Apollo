@@ -1,24 +1,29 @@
-//! Serving the `Inference` and `Blocklist` services with gRPC server
+//! Serving the `Tasks`, `Catalog` and `Blocklist` services with gRPC server
 //! reflection and health, optionally over TLS.
 
 use std::future::Future;
 use std::net::SocketAddr;
 
 use tokio::sync::{oneshot, watch};
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Server;
 
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
+use apollo_proto::blocklist_server::BlocklistServer;
+use apollo_proto::catalog_server::CatalogServer;
+use apollo_proto::tasks_server::TasksServer;
 
 use super::Health;
 use crate::auth::AuthInterceptor;
-use crate::blocklist::blocklist_service;
-use crate::inference::inference_service;
+use crate::blocklist::BlocklistService;
+use crate::catalog::CatalogService;
+use crate::tasks::TasksService;
 
 use super::aging::Aging;
 use super::stop;
 use super::tls::{TlsSettings, install_crypto_provider};
 
-/// Build the gRPC reflection service advertising the `Inference` and
+/// Build the gRPC reflection service advertising the `Tasks`, `Catalog` and
 /// `Blocklist` services (and the shared messages) plus the standard health
 /// service, so tools like grpcurl can call them without local `.proto` files.
 /// Panics only if a compiled-in descriptor is malformed.
@@ -26,7 +31,8 @@ fn reflection_service() -> tonic_reflection::server::v1::ServerReflectionServer<
     impl tonic_reflection::server::v1::ServerReflection,
 > {
     tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(apollo_proto::INFERENCE_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(apollo_proto::TASKS_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(apollo_proto::CATALOG_DESCRIPTOR_SET)
         .register_encoded_file_descriptor_set(apollo_proto::BLOCKLIST_DESCRIPTOR_SET)
         .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
         .build_v1()
@@ -45,8 +51,9 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// Serve the `Inference` and `Blocklist` APIs (plus reflection and health) on
-/// `addr` until the engine's lifecycle stops, over TLS when `tls` is given.
+/// Serve the `Tasks`, `Catalog` and `Blocklist` APIs (plus reflection and
+/// health) on `addr` until the engine's lifecycle stops, over TLS when `tls`
+/// is given.
 pub async fn serve(
     engine: Engine, addr: SocketAddr, auth: AuthInterceptor, tls: Option<TlsSettings>,
 ) -> Result<(), ServeError> {
@@ -128,7 +135,9 @@ pub(super) async fn serve_aging(
     Ok(())
 }
 
-/// The services, ready to serve on `addr`.
+/// The services, ready to serve on `addr`. Each refuses a request message
+/// larger than `[limits].max_request_bytes` with tonic's `OUT_OF_RANGE`; the
+/// key is restart-only, so the limit read here holds until the process ends.
 fn router(
     engine: Engine, addr: SocketAddr, health: &Health, auth: AuthInterceptor,
     tls: Option<&TlsSettings>,
@@ -142,11 +151,29 @@ fn router(
         %addr,
         tls = tls.is_some(),
         mutual_tls = tls.is_some_and(|t| t.client_ca_pem.is_some()),
-        "serving Inference and Blocklist gRPC (reflection + health enabled)"
+        "serving Tasks, Catalog and Blocklist gRPC (reflection + health enabled)"
     );
+    let max_request_bytes = engine
+        .config()
+        .limits
+        .request_bytes_limit()
+        .map_or(usize::MAX, |bytes| {
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        });
+    let tasks = TasksServer::new(TasksService::new(engine.clone()))
+        .max_decoding_message_size(max_request_bytes);
+    let catalog = CatalogServer::new(CatalogService::new(engine.clone()))
+        .max_decoding_message_size(max_request_bytes);
+    let blocklist = BlocklistServer::new(BlocklistService::new(engine))
+        .max_decoding_message_size(max_request_bytes);
     Ok(builder
-        .add_service(blocklist_service(engine.clone(), auth.clone()))
-        .add_service(inference_service(engine, auth))
-        .add_service(reflection_service())
-        .add_service(health.service()))
+        .add_service(InterceptedService::new(tasks, auth.clone()))
+        .add_service(InterceptedService::new(catalog, auth.clone()))
+        .add_service(InterceptedService::new(blocklist, auth))
+        .add_service(reflection_service().max_decoding_message_size(max_request_bytes))
+        .add_service(
+            health
+                .service()
+                .max_decoding_message_size(max_request_bytes),
+        ))
 }

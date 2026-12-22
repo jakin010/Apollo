@@ -8,7 +8,7 @@ use super::setup::{config_in, model_in, run_in, until};
 use crate::ext::LifecycleExt;
 #[cfg(unix)]
 use crate::status::Client;
-use crate::testing::{engine_in, get};
+use crate::testing::get;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -154,27 +154,54 @@ async fn a_second_signal_stops_at_once() {
 
 #[tokio::test]
 async fn a_stop_hands_back_the_tasks_still_running() {
-    use apollo_domain::{Input, Item, ItemState, Task, TaskState, Url};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use apollo_domain::plan::PlanChoice;
+    use apollo_domain::task::RunProfile;
+    use apollo_domain::{Input, Url};
+    use apollo_engine::submit::{ClassifySubmission, Content};
 
     let dir = tempfile::tempdir().unwrap();
     // An input whose download never gets an answer, so its run is still
     // going when the server stops.
     let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/a.png", source.local_addr().unwrap());
-    let app = "endpoint = \"127.0.0.1\"\nport = 0\n";
+    // The runs get a second of the stop to end.
+    let app = "endpoint = \"127.0.0.1\"\nport = 0\ndrain_timeout_secs = 1\n";
     let rest = format!("{}[limits]\nblock_private_ips = false\n", model_in(&dir));
     let config = config_in(&dir, app, &rest).parse::<Config>().unwrap();
-    // Left in flight by an earlier run, so the start takes it over.
-    let storage = apollo_storage::open(&config.database).await.unwrap();
-    let input = Input::Image(Url {
-        main: url,
-        fallback: None,
-    });
-    let mut item = Item::new(input, vec!["known".into()], None);
-    item.state = ItemState::Processing;
-    let mut task = Task::new("t", vec![item], None);
-    task.state = TaskState::Processing;
-    storage.create_task(&task, None, None).await.unwrap();
+    // Left in flight by an earlier start, which handed it back, so this
+    // start takes it over.
+    let storage = apollo_storage::store::open(&config.database).await.unwrap();
+    let earlier_lc = Lifecycle::new();
+    earlier_lc.serving();
+    let earlier = apollo_engine::testing::offline_engine::offline_engine_with_lifecycle(
+        Arc::new(config.clone()),
+        Arc::clone(&storage),
+        None,
+        "earlier".into(),
+        earlier_lc,
+    )
+    .unwrap();
+    let submission = ClassifySubmission {
+        plan: PlanChoice::Models(vec!["known".parse().unwrap()]),
+        content: Content::Input(Input::Image(Url {
+            main: url,
+            fallback: None,
+        })),
+        profile: RunProfile::Normal,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
+    };
+    let id = earlier.classify(submission, None).await.unwrap().id;
+    let _first = tokio::time::timeout(Duration::from_secs(5), source.accept())
+        .await
+        .expect("the task never ran")
+        .unwrap();
+    assert!(earlier.hand_back().await);
 
     let lc = Lifecycle::new();
     let (signal, signals) = mpsc::unbounded_channel();
@@ -193,15 +220,10 @@ async fn a_stop_hands_back_the_tasks_still_running() {
     assert!(ended.is_ok(), "{ended:?}");
     assert!(!lc.forced());
     // Handed back: the next claim counts no resume attempt.
-    let next = apollo_storage::Lease {
-        token: "next",
-        node: "other",
-        process: "p",
-        ttl: Duration::from_secs(30),
-    };
+    let next = apollo_storage::Lease::new("next", "other", "p", Duration::from_secs(30));
     assert_eq!(
         storage
-            .claim_task("t", &next, apollo_storage::ClaimMode::Force, Duration::ZERO)
+            .claim_task(&id, &next, apollo_storage::ClaimMode::Force, Duration::ZERO)
             .await
             .unwrap(),
         Some(0),
@@ -211,14 +233,59 @@ async fn a_stop_hands_back_the_tasks_still_running() {
 
 #[tokio::test]
 async fn a_second_signal_while_starting_skips_the_hand_back() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use apollo_domain::plan::PlanChoice;
+    use apollo_domain::task::RunProfile;
+    use apollo_domain::{Input, Url};
+    use apollo_engine::submit::{ClassifySubmission, Content};
+    use apollo_engine::testing::stalled::Stalled;
+
     let dir = tempfile::tempdir().unwrap();
+    // A run whose download never gets an answer, so the engine holds a
+    // claim to hand back.
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.png", source.local_addr().unwrap());
+    let rest = format!("{}[limits]\nblock_private_ips = false\n", model_in(&dir));
+    let config = config_in(&dir, "", &rest).parse::<Config>().unwrap();
+    let storage = apollo_storage::store::open(&config.database).await.unwrap();
+    let (stalled, gate) = Stalled::new(storage);
+    // The engine serves its run; the start it belongs to is still going.
+    let engine_lc = Lifecycle::new();
+    engine_lc.serving();
+    let engine = apollo_engine::testing::offline_engine::offline_engine_with_lifecycle(
+        Arc::new(config),
+        Arc::new(stalled),
+        None,
+        "n".into(),
+        engine_lc,
+    )
+    .unwrap();
+    let submission = ClassifySubmission {
+        plan: PlanChoice::Models(vec!["known".parse().unwrap()]),
+        content: Content::Input(Input::Image(Url {
+            main: url,
+            fallback: None,
+        })),
+        profile: RunProfile::Normal,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
+    };
+    engine.classify(submission, None).await.unwrap();
+    let _download = tokio::time::timeout(Duration::from_secs(5), source.accept())
+        .await
+        .expect("the task never ran")
+        .unwrap();
+
     let lc = Lifecycle::new();
-    let (engine, gate) = engine_in(&dir, &lc, false).await;
     let (signal, signals) = mpsc::unbounded_channel();
     lc.stop_on(signals);
     lc.starting(Step::RecoveringTasks);
 
-    // The first signal ends the start, which hands the tasks back to a
+    // The first signal ends the start, which hands the task back to a
     // store that doesn't answer...
     gate.shut();
     signal.send(()).unwrap();
@@ -227,7 +294,7 @@ async fn a_second_signal_while_starting_skips_the_hand_back() {
     })
     .await;
     let ended = tokio::spawn({
-        let lc = lc.clone();
+        let (lc, engine) = (lc.clone(), engine.clone());
         async move { lc.stopped_starting(Some(&engine)).await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -242,4 +309,7 @@ async fn a_second_signal_while_starting_skips_the_hand_back() {
         .unwrap();
     assert!(ended.is_ok(), "{ended:?}");
     assert!(lc.forced());
+    // The run ends before the database goes.
+    gate.open();
+    engine.hand_back().await;
 }

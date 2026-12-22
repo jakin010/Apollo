@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
 use apollo_config::MetricsConfig;
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -106,10 +106,10 @@ mod tests {
             dir.path().join("apollo.db").display()
         );
         let config = toml.parse::<Config>().unwrap();
-        let storage = apollo_storage::open(&config.database).await.unwrap();
-        let (stalled, gate) = apollo_engine::testing::Stalled::new(storage);
+        let storage = apollo_storage::store::open(&config.database).await.unwrap();
+        let (stalled, gate) = apollo_engine::testing::stalled::Stalled::new(storage);
         let sink = config.webhook_sink().unwrap();
-        let engine = apollo_engine::testing::offline_engine(
+        let engine = apollo_engine::testing::offline_engine::offline_engine(
             Arc::new(config.clone()),
             Arc::new(stalled),
             sink,

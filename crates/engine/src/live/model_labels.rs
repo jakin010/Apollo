@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use apollo_config::{Config, ModelConfig};
+use apollo_domain::model::ModelName;
 use apollo_domain::{Architecture, Label, ModelInput};
 use apollo_inference::{ModelConfigExt, ModelFiles};
+
+use crate::catalog::PlanCatalog;
 
 /// The labels state of every configured model, enabled or not, by label.
 /// Built from the same [`ModelFiles`] the workers load from, so a model's
@@ -14,6 +17,9 @@ use apollo_inference::{ModelConfigExt, ModelFiles};
 /// touches the disk or the network.
 pub(crate) struct ModelLabels {
     models: RwLock<HashMap<String, ModelLabel>>,
+    /// The catalog of the same snapshot, told of labels from the repo as
+    /// they are set.
+    catalog: Option<Arc<PlanCatalog>>,
 }
 
 struct ModelLabel {
@@ -42,13 +48,19 @@ pub(crate) enum LabelSource {
     /// The `id2label` of the repo's `config.json`, for a `vit` or text model
     /// with neither `id2label` nor `labels_file`.
     Repo,
+    /// The `id2label` of the folder's `config.json`, for a `vit` or text
+    /// `path` model with neither `id2label` nor `labels_file`. Read when the
+    /// config is applied; never downloaded.
+    Folder,
 }
 
 impl LabelSource {
     pub(crate) fn of(model: &ModelConfig) -> Self {
         let takes_label_map = model.architecture == Architecture::Vit
             || model.architecture.input() == ModelInput::Text;
-        if takes_label_map && model.id2label.is_none() && model.labels_file.is_none() {
+        if model.folder_labels_file().is_some() {
+            Self::Folder
+        } else if takes_label_map && model.id2label.is_none() && model.labels_file.is_none() {
             Self::Repo
         } else {
             Self::Config
@@ -60,6 +72,9 @@ impl LabelSource {
         match self {
             Self::Repo => "the repo's config.json is not cached, or has no usable id2label".into(),
             Self::Config => "a file the model's labels come from could not be read".into(),
+            Self::Folder => {
+                "the folder's config.json could not be read, or has no usable id2label".into()
+            }
         }
     }
 }
@@ -67,16 +82,6 @@ impl LabelSource {
 impl ModelLabel {
     fn takes_repo_labels(&self, repo: &str, revision: &str) -> bool {
         self.source == LabelSource::Repo && self.repo == repo && self.revision == revision
-    }
-}
-
-impl LabelState {
-    /// The labels `ListModels` lists: none while they aren't known.
-    pub(crate) fn listed(self) -> Vec<Label> {
-        match self {
-            Self::Known(labels) => labels,
-            Self::NotKnown { .. } => Vec::new(),
-        }
     }
 }
 
@@ -111,7 +116,7 @@ impl ModelLabels {
                             source == LabelSource::Repo
                                 && old.source == LabelSource::Repo
                                 && old.repo == model.repo
-                                && old.revision == model.revision
+                                && old.revision == model.revision()
                         })
                         .map(|old| old.state.clone());
                     kept.unwrap_or_else(|| LabelState::NotKnown {
@@ -126,7 +131,7 @@ impl ModelLabels {
                 label.clone(),
                 ModelLabel {
                     repo: model.repo.clone(),
-                    revision: model.revision.clone(),
+                    revision: model.revision().to_string(),
                     source,
                     state,
                 },
@@ -134,7 +139,15 @@ impl ModelLabels {
         }
         Self {
             models: RwLock::new(models),
+            catalog: None,
         }
+    }
+
+    /// These labels, telling `catalog` of each model's labels from the repo
+    /// that [`ModelLabels::set_repo_state`] makes known.
+    pub(crate) fn with_catalog(mut self, catalog: Arc<PlanCatalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
 
     /// The models whose labels come from `repo` at `revision` and aren't
@@ -157,17 +170,23 @@ impl ModelLabels {
     }
 
     /// Set the state of every model whose labels come from `repo` at
-    /// `revision`.
+    /// `revision`. Known labels go to the catalog too.
     pub(crate) fn set_repo_state(&self, repo: &str, revision: &str, state: &LabelState) {
         let mut models = self
             .models
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for model in models
-            .values_mut()
-            .filter(|m| m.takes_repo_labels(repo, revision))
+        let mut names = Vec::new();
+        for (label, model) in models
+            .iter_mut()
+            .filter(|(_, m)| m.takes_repo_labels(repo, revision))
         {
             model.state = state.clone();
+            names.extend(label.parse::<ModelName>().ok());
+        }
+        drop(models);
+        if let (LabelState::Known(labels), Some(catalog)) = (state, &self.catalog) {
+            catalog.labels_arrived(&names, labels);
         }
     }
 

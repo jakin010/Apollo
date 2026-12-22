@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::{Config, SqliteConfig};
-use apollo_engine::testing::{StallGate, Stalled};
-use apollo_engine::{Engine, Lifecycle};
-use apollo_storage::{SqliteStorage, Storage};
+use apollo_engine::lifecycle::{Engine, Lifecycle};
+use apollo_engine::testing::stalled::{StallGate, Stalled};
+use apollo_storage::backends::SqliteStorage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -110,12 +110,12 @@ pub(crate) async fn engine_in(
         dir.path().join("apollo.db").display()
     );
     let config = toml.parse::<Config>().unwrap();
-    let storage = apollo_storage::open(&config.database).await.unwrap();
+    let storage = apollo_storage::store::open(&config.database).await.unwrap();
     let (stalled, gate) = Stalled::new(storage);
     if stall {
         gate.shut();
     }
-    let engine = apollo_engine::testing::offline_engine_with_lifecycle(
+    let engine = apollo_engine::testing::offline_engine::offline_engine_with_lifecycle(
         Arc::new(config),
         Arc::new(stalled),
         None,

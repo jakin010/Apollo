@@ -1,487 +1,998 @@
-use std::time::{Duration, SystemTime};
+//! Claims, renewal, hand-back and takeover.
 
-use apollo_domain::{
-    Classification, ItemState, ModelOutput, ModelResult, ModelState, SystemTimeExt, TaskError,
-    TaskState,
-};
-use apollo_storage::{ClaimMode, Fence, Held, Lease, Renewal, Storage, TaskCursor};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::{OPEN, lease, sample_task};
+use apollo_domain::TaskState;
+use apollo_domain::task::{Input, RunProfile, Task, TaskKind, Url};
+use apollo_storage::backends::SurrealStorage;
+use apollo_storage::dto::TaskInput;
+use apollo_storage::store::Storage;
+use apollo_storage::testing::SurrealScratch;
+use apollo_storage::{ClaimMode, Claimable, Fence, Held, Lease, Renewal, TaskCursor};
 
-/// How claimable `id` is for `node`, per mode: (Force, Open, Expired), each
-/// `None` (not claimable) or `Some(abandoned pin)`.
-pub(super) async fn claimable(
+use super::{Backend, Raw, on_every_backend};
+
+const LONG: Duration = Duration::from_secs(60);
+const GRACE: Duration = Duration::from_secs(600);
+const NO_GRACE: Duration = Duration::ZERO;
+const MODES: [ClaimMode; 3] = [ClaimMode::Force, ClaimMode::Open, ClaimMode::Expired];
+
+fn task(id: &str) -> Task {
+    Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None)
+}
+
+fn input() -> TaskInput {
+    TaskInput::new(Input::Text("some text".into()))
+}
+
+fn lease<'a>(token: &'a str, node: &'a str) -> Lease<'a> {
+    Lease {
+        token,
+        node,
+        process: "p1",
+        ttl: LONG,
+    }
+}
+
+fn held(id: &str, token: &str) -> Held {
+    Held {
+        task_id: id.into(),
+        token: token.into(),
+    }
+}
+
+async fn create(store: &dyn Storage, id: &str, claim: Option<(&str, &str)>, pin: Option<&str>) {
+    let lease = claim.map(|(token, node)| lease(token, node));
+    store
+        .create_task(&task(id), &input(), lease.as_ref(), pin)
+        .await
+        .unwrap();
+}
+
+/// `id`'s row as `node` sees it in each of [`MODES`], `None` when it isn't
+/// claimable in that mode.
+async fn claimable(
     store: &dyn Storage, id: &str, node: &str, grace: Duration,
-) -> [Option<Option<String>>; 3] {
+) -> [Option<Claimable>; 3] {
     let mut out = [None, None, None];
-    for (i, mode) in [ClaimMode::Force, ClaimMode::Open, ClaimMode::Expired]
-        .into_iter()
-        .enumerate()
-    {
-        let rows = store
+    for (i, mode) in MODES.into_iter().enumerate() {
+        out[i] = store
             .claimable_tasks(mode, node, &[], grace, None, 100)
             .await
-            .unwrap();
-        out[i] = rows
+            .unwrap()
             .into_iter()
-            .find(|c| c.id == id)
-            .map(|c| c.abandoned_pin);
+            .find(|c| c.id == id);
     }
     out
 }
 
-/// The lease contract: claims on the database clock, fences, renewals,
-/// releases, attempts, pins.
-pub(super) async fn exercise_leases(store: &dyn Storage) {
-    const SHORT: Duration = Duration::from_millis(300);
-    const PAST_SHORT: Duration = Duration::from_millis(450);
-    const LONG: Duration = Duration::from_secs(60);
-    let none = Duration::ZERO;
-    let held = |id: &str, token: &str| Held {
-        task_id: id.into(),
-        token: token.into(),
-    };
-
-    // A claimed task: claimable by nobody while its lease lives, except by
-    // force; its runner's writes need its token.
-    store
-        .create_task(&sample_task("L1"), Some(&lease("a1", "A", LONG)), None)
+/// In which of [`MODES`] `id` is claimable for `node`.
+async fn claimable_in(store: &dyn Storage, id: &str, node: &str, grace: Duration) -> [bool; 3] {
+    claimable(store, id, node, grace)
         .await
-        .unwrap();
-    assert_eq!(
-        claimable(store, "L1", "B", none).await,
-        [Some(None), None, None]
-    );
-    assert_eq!(
-        store
-            .claim_task("L1", &lease("b1", "B", LONG), ClaimMode::Expired, none)
+        .map(|row| row.is_some())
+}
+
+/// Sets `id`'s lease to have ended `ago` before now on the database clock, as
+/// a holder that stopped renewing would leave it.
+async fn expire(backend: &Backend, id: &str, ago: Duration) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query(
+                "UPDATE tasks SET lease_until = CAST(unixepoch('subsec') * 1000 AS INTEGER) - ?
+                 WHERE id = ?",
+            )
+            .bind(ago.as_millis() as i64)
+            .bind(id)
+            .execute(pool)
             .await
-            .unwrap(),
-        None,
-        "a live lease isn't taken over"
-    );
-    assert!(
-        !store
-            .set_task_state("L1", TaskState::Processing, Fence::Claim("b1"))
-            .await
-            .unwrap(),
-        "fenced out"
-    );
-    assert!(
-        store
-            .set_task_state("L1", TaskState::Processing, Fence::Claim("a1"))
-            .await
-            .unwrap()
-    );
-    let err = TaskError::fetch("x");
-    let general = ["general".to_string()];
-    let done = ModelResult::done(ModelOutput::Classification(Classification::default()));
-    for fence in [Fence::Claim("b1"), Fence::Claim("a1")] {
-        let ours = fence == Fence::Claim("a1");
-        assert_eq!(
-            store
-                .set_item_state("L1", 0, ItemState::Processing, None, fence, OPEN)
+            .unwrap();
+        }
+        Raw::Surreal { client, .. } => {
+            client
+                .query("UPDATE type::record('tasks', $id) SET lease_until = time::now() - $ago")
+                .bind(("id", id.to_string()))
+                .bind(("ago", ago))
                 .await
-                .unwrap(),
-            ours,
-            "{fence:?}"
-        );
-        assert_eq!(
-            store
-                .upsert_model_result("L1", 0, "general", &done, fence)
-                .await
-                .unwrap(),
-            ours,
-            "{fence:?}"
-        );
-        assert_eq!(
-            store.set_item_retries("L1", 0, 1, fence).await.unwrap(),
-            ours,
-            "{fence:?}"
-        );
-        assert_eq!(
-            store
-                .set_item_content_hash("L1", 0, "cd34", fence)
-                .await
-                .unwrap(),
-            ours,
-            "{fence:?}"
-        );
-        assert_eq!(
-            store
-                .set_item_stopped_by("L1", 0, Some("general"), fence)
-                .await
-                .unwrap(),
-            ours,
-            "{fence:?}"
-        );
-        assert_eq!(
-            store
-                .set_item_pipeline_revision("L1", 0, "pl1:x", fence)
-                .await
-                .unwrap(),
-            ours,
-            "{fence:?}"
-        );
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+        }
     }
-    assert!(
-        !store
-            .set_item_failed("L1", 0, &err, &general, Fence::Claim("b1"), OPEN)
+}
+
+/// Plants a state under the store, as another writer would.
+async fn plant_state(backend: &Backend, id: &str, state: TaskState) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query("UPDATE tasks SET state = ? WHERE id = ?")
+                .bind(state.as_str())
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        Raw::Surreal { client, .. } => {
+            client
+                .query("UPDATE type::record('tasks', $id) SET state = $state")
+                .bind(("id", id.to_string()))
+                .bind(("state", state.as_str().to_string()))
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+        }
+    }
+}
+
+/// The stored `changes`, `updated_at` and claim of `id`, and how many ms its
+/// lease has left on the database clock (`None` without a lease).
+async fn stored(backend: &Backend, id: &str) -> (i64, i64, Option<String>, Option<i64>) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => sqlx::query_as(
+            "SELECT changes, updated_at, claim,
+                    lease_until - CAST(unixepoch('subsec') * 1000 AS INTEGER)
+             FROM tasks WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        Raw::Surreal { client, .. } => {
+            let mut resp = client
+                .query(
+                    "LET $t = (SELECT * FROM ONLY type::record('tasks', $id));
+                     RETURN [$t.changes, $t.updated_at, $t.claim,
+                             IF $t.lease_until = NONE THEN NONE
+                             ELSE time::millis($t.lease_until) - time::millis(time::now()) END]",
+                )
+                .bind(("id", id.to_string()))
+                .await
+                .unwrap();
+            let parts: Vec<surrealdb::types::Value> = resp.take(1).unwrap();
+            (
+                parts[0].clone().into_t::<i64>().unwrap(),
+                parts[1].clone().into_t::<i64>().unwrap(),
+                parts[2].clone().into_t::<Option<String>>().unwrap(),
+                parts[3].clone().into_t::<Option<i64>>().unwrap(),
+            )
+        }
+    }
+}
+
+/// How many `tasks` rows the backend holds.
+async fn task_count(backend: &Backend) -> i64 {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => sqlx::query_scalar("SELECT COUNT(*) FROM tasks")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        Raw::Surreal { client, .. } => client
+            .query("RETURN count(SELECT * FROM tasks)")
             .await
             .unwrap()
-    );
-    let l1 = store.get_task("L1").await.unwrap().unwrap();
-    assert_eq!(l1.items[0].state, ItemState::Processing);
-    assert_eq!(l1.items[0].results["general"].state, ModelState::Done);
-    assert_eq!(l1.items[0].retries, 1);
+            .take::<Option<i64>>(0)
+            .unwrap()
+            .unwrap(),
+    }
+}
 
-    // Renewing: by id and token only, and not a change to the task. Times
-    // are whole seconds: wait for the next one, so a touched `updated_at`
-    // would show.
-    let second = SystemTime::now().unix_secs();
-    while SystemTime::now().unix_secs() == second {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+#[tokio::test]
+async fn only_surrealdb_is_shared() {
+    on_every_backend(|backend| async move {
+        let expected = matches!(backend.raw, Raw::Surreal { .. });
+        assert_eq!(backend.store.shared(), expected, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_live_lease_is_taken_only_by_force() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), None).await;
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, false, false],
+            "{}",
+            backend.name
+        );
+        for mode in [ClaimMode::Open, ClaimMode::Expired] {
+            assert_eq!(
+                store
+                    .claim_task("t1", &lease("b1", "B"), mode, NO_GRACE)
+                    .await
+                    .unwrap(),
+                None,
+                "{} {mode:?}",
+                backend.name
+            );
+        }
+        // Force takes it and counts the claim it replaces.
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Force, NO_GRACE)
+                .await
+                .unwrap(),
+            Some(1),
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            stored(&backend, "t1").await.2.as_deref(),
+            Some("b1"),
+            "{}",
+            backend.name
+        );
+        assert!(
+            !store
+                .set_task_state("t1", TaskState::Processing, Fence::Claim("a1"))
+                .await
+                .unwrap(),
+            "{}: the forced-out runner is fenced out",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_expired_lease_is_taken_over_counting_an_attempt_and_fences_the_old_runner_out() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), None).await;
+        assert!(
+            store
+                .set_task_state("t1", TaskState::Processing, Fence::Claim("a1"))
+                .await
+                .unwrap()
+        );
+        expire(&backend, "t1", Duration::from_secs(1)).await;
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, false, true],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Open, NO_GRACE)
+                .await
+                .unwrap(),
+            None,
+            "{}: an expired claim isn't open",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, NO_GRACE)
+                .await
+                .unwrap(),
+            Some(1),
+            "{}: a takeover of a lapsed claim counts an attempt",
+            backend.name
+        );
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap().attempts,
+            1,
+            "{}",
+            backend.name
+        );
+        let (_, _, claim, left) = stored(&backend, "t1").await;
+        assert_eq!(claim.as_deref(), Some("b1"), "{}", backend.name);
+        assert!(left.unwrap() > 50_000, "{}: {left:?}", backend.name);
+
+        // The old runner: its writes, renewals and hand-backs are refused,
+        // and none of them touches the new claim.
+        assert!(
+            !store
+                .set_task_state("t1", TaskState::Queued, Fence::Claim("a1"))
+                .await
+                .unwrap(),
+            "{}: a stale fence is refused",
+            backend.name
+        );
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap().state,
+            TaskState::Processing,
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .renew_claims(&[held("t1", "a1"), held("t1", "b1")], LONG)
+                .await
+                .unwrap(),
+            [Renewal::Lost, Renewal::Held(TaskState::Processing)],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store.release_claims(&[held("t1", "a1")]).await.unwrap(),
+            0,
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            stored(&backend, "t1").await.2.as_deref(),
+            Some("b1"),
+            "{}",
+            backend.name
+        );
+        assert!(
+            store
+                .set_task_state("t1", TaskState::Queued, Fence::Claim("b1"))
+                .await
+                .unwrap(),
+            "{}: the new runner writes",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lease_ends_on_the_database_clock() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        let short = Lease {
+            ttl: Duration::from_millis(300),
+            ..lease("a1", "A")
+        };
+        store
+            .create_task(&task("t1"), &input(), Some(&short), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, false, false],
+            "{}",
+            backend.name
+        );
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, false, true],
+            "{}",
+            backend.name
+        );
+        // A renewal keeps a lease alive past its first end.
+        store
+            .claim_task("t1", &short, ClaimMode::Force, NO_GRACE)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            store.renew_claims(&[held("t1", "a1")], LONG).await.unwrap(),
+            [Renewal::Held(TaskState::Queued)],
+            "{}",
+            backend.name
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, false, false],
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_released_claim_is_open_at_once_and_the_next_claim_counts_no_attempt() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), None).await;
+        create(store, "t2", Some(("a2", "A")), None).await;
+        assert_eq!(
+            store
+                .release_claims(&[held("t1", "a1"), held("t1", "zz"), held("nope", "a1")])
+                .await
+                .unwrap(),
+            1,
+            "{}: only claims still held count",
+            backend.name
+        );
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, true, true],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            claimable_in(store, "t2", "B", NO_GRACE).await,
+            [true, false, false],
+            "{}: the other claim stays",
+            backend.name
+        );
+        let (_, _, claim, _) = stored(&backend, "t1").await;
+        assert_eq!(claim, None, "{}", backend.name);
+        assert_eq!(
+            store.renew_claims(&[held("t1", "a1")], LONG).await.unwrap(),
+            [Renewal::Lost],
+            "{}: a handed-back claim is no longer held",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Open, NO_GRACE)
+                .await
+                .unwrap(),
+            Some(0),
+            "{}: no attempt for a handed-back claim",
+            backend.name
+        );
+        // A crash after it does count.
+        expire(&backend, "t1", Duration::from_secs(1)).await;
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("c1", "C"), ClaimMode::Expired, NO_GRACE)
+                .await
+                .unwrap(),
+            Some(1),
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_never_claimed_is_open_stale_and_claimed_without_an_attempt() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", None, None).await;
+        let rows = claimable(store, "t1", "B", GRACE).await;
+        for (mode, row) in MODES.iter().zip(&rows) {
+            let row = row.as_ref().unwrap_or_else(|| panic!("{mode:?}"));
+            assert_eq!(
+                (
+                    row.state,
+                    row.abandoned_pin.as_deref(),
+                    row.pinned_here,
+                    row.stale
+                ),
+                (TaskState::Queued, None, false, true),
+                "{} {mode:?}",
+                backend.name
+            );
+        }
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Open, NO_GRACE)
+                .await
+                .unwrap(),
+            Some(0),
+            "{}",
+            backend.name
+        );
+        let row = claimable(store, "t1", "B", NO_GRACE).await[0]
+            .clone()
+            .unwrap();
+        assert!(!row.stale, "{}: held now", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pinned_task_waits_for_its_node_through_the_grace_then_is_abandoned() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), Some("A")).await;
+        expire(&backend, "t1", Duration::from_secs(5)).await;
+
+        // Within the grace: others leave it, except by force, which reports it
+        // abandoned; its own node may run it.
+        let other = claimable(store, "t1", "B", GRACE).await;
+        assert_eq!(
+            other.clone().map(|r| r.is_some()),
+            [true, false, false],
+            "{}: within the grace",
+            backend.name
+        );
+        let forced = other[0].clone().unwrap();
+        assert_eq!(
+            (
+                forced.abandoned_pin.as_deref(),
+                forced.pinned_here,
+                forced.stale
+            ),
+            (Some("A"), false, false),
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, GRACE)
+                .await
+                .unwrap(),
+            None,
+            "{}",
+            backend.name
+        );
+        let own = claimable(store, "t1", "A", GRACE).await;
+        assert_eq!(
+            own.clone().map(|r| r.is_some()),
+            [true, false, true],
+            "{}: its own node",
+            backend.name
+        );
+        let own = own[2].clone().unwrap();
+        assert_eq!(
+            (own.abandoned_pin, own.pinned_here, own.stale),
+            (None, true, false),
+            "{}",
+            backend.name
+        );
+
+        // Past the grace: others may take it, and only to fail it.
+        let past = Duration::from_secs(2);
+        let other = claimable(store, "t1", "B", past).await;
+        assert_eq!(
+            other.clone().map(|r| r.is_some()),
+            [true, false, true],
+            "{}: past the grace",
+            backend.name
+        );
+        let row = other[2].clone().unwrap();
+        assert_eq!(
+            (row.abandoned_pin.as_deref(), row.pinned_here, row.stale),
+            (Some("A"), false, true),
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, past)
+                .await
+                .unwrap(),
+            Some(1),
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn force_ignores_the_pin_and_its_grace() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), Some("A")).await;
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Force, GRACE)
+                .await
+                .unwrap(),
+            Some(1),
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_whose_cancel_was_requested_is_reported_cancelled_and_its_pin_holds_nothing_back() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), Some("A")).await;
+        assert!(store.request_cancel("t1").await.unwrap());
+        assert_eq!(
+            store.renew_claims(&[held("t1", "a1")], LONG).await.unwrap(),
+            [Renewal::Held(TaskState::Cancelled)],
+            "{}: its runner learns of the cancel",
+            backend.name
+        );
+        expire(&backend, "t1", Duration::from_secs(5)).await;
+        let rows = claimable(store, "t1", "B", GRACE).await;
+        assert_eq!(
+            rows.clone().map(|r| r.is_some()),
+            [true, false, true],
+            "{}: finishing it reads no input",
+            backend.name
+        );
+        let row = rows[2].clone().unwrap();
+        assert_eq!(
+            (row.state, row.abandoned_pin),
+            (TaskState::Cancelled, None),
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store
+                .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, GRACE)
+                .await
+                .unwrap(),
+            Some(1),
+            "{}",
+            backend.name
+        );
+        // The stored state is still the run's.
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap().state,
+            TaskState::Queued,
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_task_is_never_claimable_but_its_claim_still_renews() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        for (id, state) in [
+            ("t1", TaskState::Completed),
+            ("t2", TaskState::Failed),
+            ("t3", TaskState::Cancelled),
+            ("t4", TaskState::Deleted),
+        ] {
+            create(store, id, Some((id, "A")), None).await;
+            plant_state(&backend, id, state).await;
+            expire(&backend, id, Duration::from_secs(1)).await;
+            assert_eq!(
+                claimable_in(store, id, "B", NO_GRACE).await,
+                [false, false, false],
+                "{} {state:?}",
+                backend.name
+            );
+            for mode in MODES {
+                assert_eq!(
+                    store
+                        .claim_task(id, &lease("b", "B"), mode, NO_GRACE)
+                        .await
+                        .unwrap(),
+                    None,
+                    "{} {state:?} {mode:?}",
+                    backend.name
+                );
+            }
+            assert_eq!(
+                store.renew_claims(&[held(id, id)], LONG).await.unwrap(),
+                [Renewal::Held(state)],
+                "{} {state:?}",
+                backend.name
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn claiming_an_unknown_task_takes_nothing_and_creates_nothing() {
+    on_every_backend(|backend| async move {
+        for mode in MODES {
+            assert_eq!(
+                backend
+                    .store
+                    .claim_task("nope", &lease("b", "B"), mode, NO_GRACE)
+                    .await
+                    .unwrap(),
+                None,
+                "{} {mode:?}",
+                backend.name
+            );
+        }
+        assert_eq!(
+            backend.store.renew_claims(&[], LONG).await.unwrap(),
+            [],
+            "{}",
+            backend.name
+        );
+        assert_eq!(backend.store.release_claims(&[]).await.unwrap(), 0);
+        assert_eq!(task_count(&backend).await, 0, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn renewing_reports_each_claim_in_order_and_is_not_a_change() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        create(store, "t1", Some(("a1", "A")), None).await;
+        create(store, "t2", Some(("a2", "A")), None).await;
+        assert!(
+            store
+                .set_task_state("t2", TaskState::Processing, Fence::Claim("a2"))
+                .await
+                .unwrap()
+        );
+        expire(&backend, "t1", Duration::from_secs(1)).await;
+        let before = stored(&backend, "t1").await;
+        let task_before = store.get_task("t1").await.unwrap().unwrap();
+        // Whole seconds: wait for the next one, so a touched `updated_at`
+        // would show.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(
+            store
+                .renew_claims(
+                    &[
+                        held("t1", "a1"),
+                        held("t1", "b1"),
+                        held("nope", "a1"),
+                        held("t2", "a2"),
+                    ],
+                    LONG
+                )
+                .await
+                .unwrap(),
+            [
+                Renewal::Held(TaskState::Queued),
+                Renewal::Lost,
+                Renewal::Lost,
+                Renewal::Held(TaskState::Processing),
+            ],
+            "{}",
+            backend.name
+        );
+        let after = stored(&backend, "t1").await;
+        assert_eq!(
+            (after.0, after.1, after.2.as_deref()),
+            (before.0, before.1, Some("a1")),
+            "{}: `changes` and `updated_at` stay",
+            backend.name
+        );
+        assert!(after.3.unwrap() > 50_000, "{}: {after:?}", backend.name);
+        assert_eq!(
+            store.get_task("t1").await.unwrap().unwrap(),
+            task_before,
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            claimable_in(store, "t1", "B", NO_GRACE).await,
+            [true, false, false],
+            "{}: a renewed lease is live again",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn many_claims_renew_and_release_in_one_call() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        // More than one statement batch on SurrealDB.
+        let ids: Vec<String> = (0..70).map(|i| format!("t{i:02}")).collect();
+        for id in &ids {
+            create(store, id, Some((id, "A")), None).await;
+        }
+        let all: Vec<Held> = ids.iter().map(|id| held(id, id)).collect();
+        let renewed = store.renew_claims(&all, LONG).await.unwrap();
+        assert_eq!(
+            renewed,
+            vec![Renewal::Held(TaskState::Queued); 70],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store.release_claims(&all).await.unwrap(),
+            70,
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            store.renew_claims(&all, LONG).await.unwrap(),
+            vec![Renewal::Lost; 70],
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn claimable_tasks_go_oldest_first_page_and_skip() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        for id in ["t3", "t1", "t2", "t4"] {
+            create(store, id, None, None).await;
+        }
+        // Planted creation times: t2 and t3 share one, ordered by id.
+        for (id, created_at) in [("t1", 30), ("t2", 10), ("t3", 10), ("t4", 20)] {
+            match &backend.raw {
+                Raw::Sqlite { pool, .. } => {
+                    sqlx::query("UPDATE tasks SET created_at = ? WHERE id = ?")
+                        .bind(created_at)
+                        .bind(id)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                }
+                Raw::Surreal { client, .. } => {
+                    client
+                        .query("UPDATE type::record('tasks', $id) SET created_at = $at")
+                        .bind(("id", id.to_string()))
+                        .bind(("at", created_at))
+                        .await
+                        .and_then(surrealdb::IndexedResults::check)
+                        .unwrap();
+                }
+            }
+        }
+        let ids = |rows: Vec<Claimable>| rows.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        for mode in MODES {
+            assert_eq!(
+                ids(store
+                    .claimable_tasks(mode, "B", &[], NO_GRACE, None, 100)
+                    .await
+                    .unwrap()),
+                ["t2", "t3", "t4", "t1"],
+                "{} {mode:?}",
+                backend.name
+            );
+        }
+        let first = store
+            .claimable_tasks(ClaimMode::Expired, "B", &[], NO_GRACE, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(ids(first.clone()), ["t2", "t3"], "{}", backend.name);
+        let cursor = TaskCursor {
+            created_at: first[1].created_at,
+            id: first[1].id.clone(),
+        };
+        assert_eq!(
+            ids(store
+                .claimable_tasks(ClaimMode::Expired, "B", &[], NO_GRACE, Some(&cursor), 100)
+                .await
+                .unwrap()),
+            ["t4", "t1"],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            ids(store
+                .claimable_tasks(
+                    ClaimMode::Open,
+                    "B",
+                    &["t3".to_string(), "t1".to_string()],
+                    NO_GRACE,
+                    None,
+                    100
+                )
+                .await
+                .unwrap()),
+            ["t2", "t4"],
+            "{}",
+            backend.name
+        );
+        assert_eq!(
+            ids(store
+                .claimable_tasks(ClaimMode::Open, "B", &[], NO_GRACE, None, 0)
+                .await
+                .unwrap()),
+            ["t2"],
+            "{}: a limit of 0 reads one",
+            backend.name
+        );
+    })
+    .await;
+}
+
+/// Each of `stores` claims `id` at the same moment, each with its own token;
+/// asserts that exactly one wins and holds it.
+async fn claim_concurrently(backend: &Backend, stores: Vec<Arc<dyn Storage>>, id: &str) {
+    let claims = stores.into_iter().enumerate().map(|(i, store)| {
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let token = format!("r{i}");
+            let lease = Lease {
+                token: &token,
+                node: "R",
+                process: "p1",
+                ttl: LONG,
+            };
+            store
+                .claim_task(&id, &lease, ClaimMode::Expired, NO_GRACE)
+                .await
+                .map(|attempts| attempts.map(|_| token.clone()))
+        })
+    });
+    let results: Vec<_> = futures::future::join_all(claims)
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let winners: Vec<&String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().and_then(Option::as_ref))
+        .collect();
+    assert_eq!(winners.len(), 1, "{} {results:?}", backend.name);
+    for result in &results {
+        if let Err(e) = result {
+            panic!("{}: a claim failed: {e}", backend.name);
+        }
     }
     assert_eq!(
-        store
-            .renew_claims(
-                &[held("L1", "a1"), held("L1", "b1"), held("nope", "a1")],
-                LONG
-            )
-            .await
-            .unwrap(),
-        [
-            Renewal::Held(TaskState::Processing),
-            Renewal::Lost,
-            Renewal::Lost
-        ]
-    );
-    let renewed = store.get_task("L1").await.unwrap().unwrap();
-    assert_eq!(renewed.updated_at, l1.updated_at);
-    assert_eq!(renewed, l1);
-
-    // An expired lease: taken over, counting an attempt, and the old runner
-    // is fenced out.
-    store
-        .create_task(&sample_task("L2"), Some(&lease("a2", "A", SHORT)), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        claimable(store, "L2", "B", none).await,
-        [Some(None), None, None]
-    );
-    tokio::time::sleep(PAST_SHORT).await;
-    assert_eq!(
-        claimable(store, "L2", "B", none).await,
-        [Some(None), None, Some(None)]
+        stored(backend, id).await.2.as_ref(),
+        Some(winners[0]),
+        "{}",
+        backend.name
     );
     assert_eq!(
-        store
-            .claim_task("L2", &lease("b2", "B", LONG), ClaimMode::Open, none)
-            .await
-            .unwrap(),
-        None,
-        "an expired claim isn't open"
-    );
-    assert_eq!(
-        store
-            .claim_task("L2", &lease("b2", "B", LONG), ClaimMode::Expired, none)
-            .await
-            .unwrap(),
-        Some(1),
-        "a takeover of a lapsed claim counts an attempt"
-    );
-    assert_eq!(
-        store
-            .renew_claims(&[held("L2", "a2"), held("L2", "b2")], LONG)
-            .await
-            .unwrap(),
-        [Renewal::Lost, Renewal::Held(TaskState::Queued)]
-    );
-    assert!(
-        !store
-            .set_task_state("L2", TaskState::Failed, Fence::Claim("a2"))
-            .await
-            .unwrap()
-    );
-
-    // Released: open at once, and the next claim counts nothing.
-    assert_eq!(
-        store
-            .release_claims(&[held("L2", "b2"), held("L2", "a2")])
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        claimable(store, "L2", "C", none).await,
-        [Some(None), Some(None), Some(None)]
-    );
-    assert_eq!(
-        store
-            .claim_task("L2", &lease("c2", "C", LONG), ClaimMode::Open, none)
-            .await
-            .unwrap(),
-        Some(1),
-        "no attempt for a handed-back claim"
-    );
-    // Force takes even a live lease, and counts the claim it replaces.
-    assert_eq!(
-        store
-            .claim_task("L2", &lease("d2", "D", LONG), ClaimMode::Force, none)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-
-    // Never claimed (stored before leases): open, and no attempt.
-    store
-        .create_task(&sample_task("L3"), None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        claimable(store, "L3", "B", none).await,
-        [Some(None), Some(None), Some(None)]
-    );
-    assert_eq!(
-        store
-            .claim_task("L3", &lease("b3", "B", LONG), ClaimMode::Open, none)
-            .await
-            .unwrap(),
-        Some(0)
-    );
-
-    // Pinned to node A: others leave it until A's lease ended more than the
-    // grace ago, then may only fail it; A itself may run it.
-    store
-        .create_task(
-            &sample_task("L4"),
-            Some(&lease("a4", "A", SHORT)),
-            Some("A"),
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(PAST_SHORT).await;
-    assert_eq!(
-        claimable(store, "L4", "B", LONG).await,
-        [Some(Some("A".into())), None, None],
-        "within the grace"
-    );
-    assert_eq!(
-        claimable(store, "L4", "A", LONG).await,
-        [Some(None), None, Some(None)],
-        "its own node"
-    );
-    assert_eq!(
-        store
-            .claim_task("L4", &lease("b4", "B", LONG), ClaimMode::Expired, LONG)
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        claimable(store, "L4", "B", none).await,
-        [Some(Some("A".into())), None, Some(Some("A".into()))],
-        "past the grace"
-    );
-    let row = |rows: Vec<apollo_storage::Claimable>, id: &str| {
-        rows.into_iter().find(|c| c.id == id).expect("listed")
-    };
-    let own = row(
-        store
-            .claimable_tasks(ClaimMode::Force, "A", &[], LONG, None, 100)
-            .await
-            .unwrap(),
-        "L4",
-    );
-    assert_eq!(
-        (own.pinned_here, own.stale),
-        (true, false),
-        "its own, within the grace"
-    );
-    let other = row(
-        store
-            .claimable_tasks(ClaimMode::Force, "B", &[], none, None, 100)
-            .await
-            .unwrap(),
-        "L4",
-    );
-    assert_eq!(
-        (other.pinned_here, other.stale),
-        (false, true),
-        "another's, past the grace"
-    );
-    assert!(
-        store
-            .claim_task("L4", &lease("b4", "B", LONG), ClaimMode::Expired, none)
-            .await
-            .unwrap()
-            .is_some()
-    );
-
-    // Pinned and cancelled: finishing it reads no input, so the pin doesn't
-    // hold it back, and it isn't reported abandoned.
-    store
-        .create_task(
-            &sample_task("L7"),
-            Some(&lease("a7", "A", SHORT)),
-            Some("A"),
-        )
-        .await
-        .unwrap();
-    assert!(store.cancel_task_if_active("L7").await.unwrap());
-    tokio::time::sleep(PAST_SHORT).await;
-    assert_eq!(
-        claimable(store, "L7", "B", LONG).await,
-        [Some(None), None, Some(None)]
-    );
-    assert!(
-        store
-            .claim_task("L7", &lease("b7", "B", LONG), ClaimMode::Expired, LONG)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        store
-            .set_item_state(
-                "L7",
-                0,
-                ItemState::Cancelled,
-                None,
-                Fence::Claim("b7"),
-                OPEN
-            )
-            .await
-            .unwrap()
-    );
-
-    // Stored before leases: stale (nobody has held it since).
-    store
-        .create_task(&sample_task("L8"), None, None)
-        .await
-        .unwrap();
-    let legacy = row(
-        store
-            .claimable_tasks(ClaimMode::Force, "B", &[], LONG, None, 100)
-            .await
-            .unwrap(),
-        "L8",
-    );
-    assert_eq!((legacy.pinned_here, legacy.stale), (false, true));
-
-    // A cancelled task is claimable while it has unfinished items (to finish
-    // them), and not once they are.
-    store
-        .create_task(&sample_task("L5"), Some(&lease("a5", "A", SHORT)), None)
-        .await
-        .unwrap();
-    assert!(store.cancel_task_if_active("L5").await.unwrap());
-    tokio::time::sleep(PAST_SHORT).await;
-    assert_eq!(
-        claimable(store, "L5", "B", none).await,
-        [Some(None), None, Some(None)]
-    );
-    let rows = store
-        .claimable_tasks(ClaimMode::Expired, "B", &[], none, None, 100)
-        .await
-        .unwrap();
-    assert_eq!(
-        rows.iter().find(|c| c.id == "L5").map(|c| c.state),
-        Some(TaskState::Cancelled)
-    );
-    assert!(
-        store
-            .set_item_state(
-                "L5",
-                0,
-                ItemState::Cancelled,
-                None,
-                Fence::Claim("a5"),
-                OPEN
-            )
-            .await
-            .unwrap()
-    );
-    assert_eq!(claimable(store, "L5", "B", none).await, [None, None, None]);
-    assert_eq!(
-        store
-            .claim_task("L5", &lease("b5", "B", LONG), ClaimMode::Expired, none)
-            .await
-            .unwrap(),
-        None
-    );
-
-    // Skipped ids, oldest first, and paging.
-    let all = store
-        .claimable_tasks(ClaimMode::Force, "B", &[], none, None, 100)
-        .await
-        .unwrap();
-    let ids: Vec<&str> = all.iter().map(|c| c.id.as_str()).collect();
-    assert!(ids.windows(2).all(|w| {
-        let (a, b) = (
-            &all[ids.iter().position(|x| x == &w[0]).unwrap()],
-            &all[ids.iter().position(|x| x == &w[1]).unwrap()],
-        );
-        (a.created_at, &a.id) < (b.created_at, &b.id)
-    }));
-    let skipped = store
-        .claimable_tasks(ClaimMode::Force, "B", &["L1".to_string()], none, None, 100)
-        .await
-        .unwrap();
-    assert!(!skipped.iter().any(|c| c.id == "L1"));
-    assert_eq!(skipped.len() + 1, all.len());
-    let first = store
-        .claimable_tasks(ClaimMode::Force, "B", &[], none, None, 1)
-        .await
-        .unwrap();
-    let cursor = TaskCursor {
-        created_at: first[0].created_at,
-        id: first[0].id.clone(),
-    };
-    let rest = store
-        .claimable_tasks(ClaimMode::Force, "B", &[], none, Some(&cursor), 100)
-        .await
-        .unwrap();
-    assert_eq!(
-        std::iter::once(first[0].id.clone())
-            .chain(rest.iter().map(|c| c.id.clone()))
-            .collect::<Vec<_>>(),
-        all.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
-    );
-
-    // Racing claimers: exactly one wins.
-    store
-        .create_task(&sample_task("L6"), Some(&lease("a6", "A", SHORT)), None)
-        .await
-        .unwrap();
-    tokio::time::sleep(PAST_SHORT).await;
-    let tokens: Vec<String> = (0..6).map(|i| format!("r{i}")).collect();
-    let claims = futures_lite_join(store, &tokens).await;
-    assert_eq!(
-        claims.iter().filter(|c| c.is_some()).count(),
+        backend.store.get_task(id).await.unwrap().unwrap().attempts,
         1,
-        "{claims:?}"
+        "{}: one takeover, one attempt",
+        backend.name
     );
 }
 
-/// Each token tries to claim L6 at the same moment.
-async fn futures_lite_join(store: &dyn Storage, tokens: &[String]) -> Vec<Option<u32>> {
-    let leases: Vec<Lease<'_>> = tokens
-        .iter()
-        .map(|t| lease(t, "R", Duration::from_secs(60)))
-        .collect();
-    let mut claims = Vec::new();
-    for chunk in leases.chunks(3) {
-        let (x, y, z) = tokio::join!(
-            store.claim_task("L6", &chunk[0], ClaimMode::Expired, Duration::ZERO),
-            store.claim_task("L6", &chunk[1], ClaimMode::Expired, Duration::ZERO),
-            store.claim_task("L6", &chunk[2], ClaimMode::Expired, Duration::ZERO),
-        );
-        for r in [x, y, z] {
-            // A conflicting claim may fail outright: it didn't take the task.
-            claims.push(r.ok().flatten());
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_claims_of_one_task_have_exactly_one_winner() {
+    on_every_backend(|backend| async move {
+        for round in 0..3 {
+            let id = format!("t{round}");
+            create(&*backend.store, &id, Some(("a", "A")), None).await;
+            expire(&backend, &id, Duration::from_secs(1)).await;
+            let stores = (0..6).map(|_| backend.store.clone()).collect();
+            claim_concurrently(&backend, stores, &id).await;
         }
-    }
-    claims
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surreal_instances_claiming_one_task_together_have_exactly_one_winner() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let backend = super::Backend::surreal(&scratch);
+            let mut stores: Vec<Arc<dyn Storage>> = Vec::new();
+            for _ in 0..6 {
+                stores.push(Arc::new(
+                    SurrealStorage::connect(&scratch.config()).await.unwrap(),
+                ));
+            }
+            for round in 0..3 {
+                let id = format!("t{round}");
+                create(&*backend.store, &id, Some(("a", "A")), None).await;
+                expire(&backend, &id, Duration::from_secs(1)).await;
+                claim_concurrently(&backend, stores.clone(), &id).await;
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_claimer_reads_the_tasks_pinned_revision_and_input_after_a_takeover() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        let mut pinned = task("t1");
+        pinned.revision = "plan-hash-1".into();
+        let given = TaskInput {
+            input: Input::Image(Url {
+                main: "https://example.com/a.jpg".into(),
+                fallback: None,
+            }),
+            passthrough: BTreeMap::from([("trace".to_string(), "x-1".to_string())]),
+        };
+        store
+            .create_task(&pinned, &given, Some(&lease("a1", "A")), None)
+            .await
+            .unwrap();
+        expire(&backend, "t1", Duration::from_secs(1)).await;
+        store
+            .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, NO_GRACE)
+            .await
+            .unwrap()
+            .unwrap();
+        let read = store.get_task("t1").await.unwrap().unwrap();
+        assert_eq!(read.revision, "plan-hash-1", "{}", backend.name);
+        assert_eq!(read.attempts, 1, "{}", backend.name);
+        assert!(read.results.is_empty(), "{}", backend.name);
+        assert_eq!(
+            store.task_input("t1").await.unwrap(),
+            Some(given),
+            "{}",
+            backend.name
+        );
+    })
+    .await;
 }

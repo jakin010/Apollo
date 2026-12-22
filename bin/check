@@ -3,9 +3,20 @@
 # pushing. Works from any folder.
 #
 # Usage:
-#   bin/check          every check, SurrealDB tests included
-#   bin/check --fast   skips the SurrealDB tests (SQLite only)
-#   bin/check --help   prints this
+#   bin/check              every check, SurrealDB tests included
+#   bin/check --fast       skips the SurrealDB tests (SQLite only)
+#   bin/check --fixtures   fails on a missing golden fixture instead of
+#                          skipping it (APOLLO_TEST_REQUIRE_FIXTURES=1);
+#                          combines with --fast
+#   bin/check --metal      fails on a skipped Metal test or a missing Metal
+#                          golden fixture instead of skipping it
+#                          (APOLLO_TEST_REQUIRE_METAL=1, APOLLO_TEST_METAL
+#                          unset); combines with --fast and --fixtures
+#   bin/check --help       prints this
+#
+# Without --metal, APOLLO_TEST_METAL=0 in the environment skips the Metal
+# tests and makes test configs resolve `auto` to the CPU, and
+# APOLLO_TEST_REQUIRE_CUDA=1 fails on a skipped CUDA test.
 #
 # The SurrealDB tests need a running server, named by APOLLO_TEST_SURREAL_URL,
 # APOLLO_TEST_SURREAL_USER and APOLLO_TEST_SURREAL_PASS. Without a URL the full
@@ -13,22 +24,53 @@
 # launcher; the plain server binary and the Docker image take `start`):
 #   surreal db start --bind 127.0.0.1:8012 --username root --password root memory
 #
-# A failed check doesn't stop the others; the summary lists each one, and the
-# exit status is 1 if any failed.
+# The privacy check fails on home paths and IPv4, IPv6, MAC and email shapes
+# in crates/engine/tests/fixtures/, docs/ and config.example.toml, except the
+# exact placeholder values in its allowlist, and prints file:line: match for
+# each.
+#
+# The release features check fails when a release build of `apollo` (default
+# features, and `--features cuda`) turns on a `test-util` feature through its
+# normal dependencies. `cargo test` and `--all-targets` builds still unify the
+# dev-dependencies' `test-util` into the binary they make; release builds
+# never do.
+#
+# MACOSX_DEPLOYMENT_TARGET is unset, so builds keep the deployment target the
+# toolchain picks, as in the release builds.
+#
+# A failed check doesn't stop the others, and a failed test program doesn't stop
+# the ones after it; the summary lists each check, and the exit status is 1 if
+# any failed.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
 fast=0
+fixtures=0
+metal=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h | --help) usage; exit 0 ;;
     --fast) fast=1; shift ;;
+    --fixtures) fixtures=1; shift ;;
+    --metal) metal=1; shift ;;
     *) echo "bin/check: unknown argument $1; see bin/check --help" >&2; exit 1 ;;
   esac
 done
 cd "$root" || exit 1
+unset MACOSX_DEPLOYMENT_TARGET
+if [ "$fixtures" -eq 1 ]; then
+  export APOLLO_TEST_REQUIRE_FIXTURES=1
+else
+  unset APOLLO_TEST_REQUIRE_FIXTURES
+fi
+if [ "$metal" -eq 1 ]; then
+  export APOLLO_TEST_REQUIRE_METAL=1
+  unset APOLLO_TEST_METAL
+else
+  unset APOLLO_TEST_REQUIRE_METAL
+fi
 
 results=()
 failed=0
@@ -38,14 +80,95 @@ run() {
   if "$@"; then results+=("ok    $name"); else results+=("FAIL  $name"); failed=1; fi
 }
 
+# Exact values the checked files may hold; never a whole file. Each is a
+# placeholder (loopback, unspecified, link-local, RFC 1918 or RFC 5737
+# examples) or an address a provider publishes for its proxies or health
+# checks.
+privacy_allowlist=(
+  127.0.0.1 127.0.0.6 0.0.0.0 00:00:00:00:00:00 :: ::1 ::6
+  10.0.0.0 10.0.0.1 10.0.0.11 10.0.0.12 10.20.0.0 010.0.0.0 192.0.2.7
+  fe80:: fe80::1
+  35.191.0.0 209.85.152.0 209.85.204.0 136.124.104.0 136.124.108.0
+  2600:2d00:1:b029:: 2600:1901:8001:: 2600:1904:7:: 2600:1904:8::
+  169.254.169.254 168.63.129.16 fe80::1234:5678:9abc
+)
+privacy_paths=(crates/engine/tests/fixtures docs config.example.toml)
+
+# Prints file:line: match for every home path, IPv4, IPv6, MAC or email shape
+# in the checked files that isn't allowlisted, and fails if there is one. An
+# IPv4 shape ends at a word character only, so one that ends a sentence
+# (`10.1.2.3.`) is still matched, and a longer run (`1.2.3.4.5`) is matched
+# whole, never as an allowlisted prefix. MAC and IPv6 shapes are found in each
+# run of word, colon, dot and hyphen characters: the run, or its part after a
+# `:` or `-` (so `mac:aa:bb:cc:dd:ee:ff` finds the address), must be the whole
+# shape. An IPv6 shape is eight hex groups, or fewer with one `::`; times
+# (`12:30:45`) and Rust paths (`std::io`) are neither.
+privacy() {
+  local paths=() path found
+  for path in "${privacy_paths[@]}"; do [ -e "$path" ] && paths+=("$path"); done
+  [ "${#paths[@]}" -gt 0 ] || return 0
+  found=$(PRIVACY_ALLOWLIST="${privacy_allowlist[*]}" \
+    find "${paths[@]}" -type f -exec perl -ne '
+    BEGIN { %allowed = map { $_ => 1 } split / /, $ENV{PRIVACY_ALLOWLIST} }
+    BEGIN {
+      $h = qr/[0-9A-Fa-f]{1,4}/;
+      $mac = qr/^(?:[0-9A-Fa-f]{2}[:-]){5,}[0-9A-Fa-f]{2}$/;
+      $ipv6 = qr/^(?:(?:$h:){7}$h|(?:$h(?::$h)*)?::(?:$h(?::$h)*)?)$/;
+    }
+    sub report { print "$ARGV:$.: $_[0]\n" unless $allowed{$_[0]} }
+    while (m{
+      ( /(?:Users|home)/[^\s"'"'"',]*
+      | (?<!\w)(?<!\d\.)(?:\d{1,3}\.){3,}\d{1,3}(?!\w|\.\d)
+      | [\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}
+      )
+    }xg) { report($1) }
+    for my $run (/[\w:.-]+/g) {
+      $run =~ s/[:.-]+$//;
+      my @starts = (0);
+      push @starts, pos($run) while $run =~ /[:-]/g;
+      for my $start (@starts) {
+        my $part = substr($run, $start);
+        if ($part =~ $mac or ($part =~ /:/ and $part =~ $ipv6)) { report($part); last }
+      }
+    }
+    close ARGV if eof;
+  ' {} + 2>&1) || { echo "$found" >&2; return 1; }
+  if [ -n "$found" ]; then
+    echo "identifying data in the fixtures, docs or example config (nothing committed may identify a user or machine):" >&2
+    echo "$found" >&2
+    return 1
+  fi
+}
+
+# Prints each package a release build of apollo turns `test-util` on in, and
+# fails if there is one or cargo tree fails. `{f}` lists every feature a
+# package gets, also those set on the command line.
+release_features() {
+  local features tree found
+  local status=0
+  for features in "" cuda; do
+    tree=$(cargo tree --locked -p apollo --target all -e normal --prefix none \
+      -f '{p} [{f}]' ${features:+--features "$features"}) || return 1
+    found=$(grep -E '[[,]test-util[],]' <<<"$tree" | sed -E 's/ [([].*//' | sort -u)
+    if [ -n "$found" ]; then
+      echo "the release build of apollo${features:+ with --features $features} turns on test-util in:" >&2
+      echo "$found" >&2
+      status=1
+    fi
+  done
+  return "$status"
+}
+
+run "privacy" privacy
+run "release features" release_features
 run "format" cargo fmt --all -- --check
 run "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$fast" -eq 1 ]; then
   run "tests (SQLite)" env -u APOLLO_TEST_SURREAL_URL -u APOLLO_TEST_REQUIRE_SURREAL \
-    cargo test --workspace --all-targets
+    cargo test --workspace --all-targets --no-fail-fast
 else
   run "tests (SQLite + SurrealDB)" env APOLLO_TEST_REQUIRE_SURREAL=1 \
-    cargo test --workspace --all-targets
+    cargo test --workspace --all-targets --no-fail-fast
 fi
 
 echo

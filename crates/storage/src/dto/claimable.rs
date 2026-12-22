@@ -1,8 +1,8 @@
 use apollo_domain::TaskState;
 
-/// A task a claim may take (see [`Storage::claimable_tasks`]).
+/// A task a claim may take (see [`LeaseStore::claimable_tasks`]).
 ///
-/// [`Storage::claimable_tasks`]: crate::Storage::claimable_tasks
+/// [`LeaseStore::claimable_tasks`]: crate::LeaseStore::claimable_tasks
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claimable {
     pub id: String,

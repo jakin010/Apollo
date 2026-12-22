@@ -1,74 +1,87 @@
 # Project context
-Last updated: 2026-12-03
+Last updated: 2026-12-21
 
 <!-- Filled in by the one-time setup in feature-workflow.md (section 3).
 Describe only what is actually there. -->
 
 ## What this project is
 Apollo is a gRPC service that runs classification models over images, video
-and text. A client submits an input and the models (or a pipeline) to run on
-it; Apollo returns a task at once and does the work in the background. The
-caller waits, watches, polls, or gets a webhook. It runs as a long-lived
-daemon, with tasks kept in SQLite or SurrealDB so work survives restarts.
-[docs/README.md](../README.md) has the full picture.
+and text. A client submits an input and the plan to run on it (a configured
+one or a list of models); Apollo returns a task at once and does the work in
+the background. The caller waits, watches, polls, or gets a webhook. It runs
+as a long-lived daemon, with tasks kept in SQLite or SurrealDB so work
+survives restarts. [docs/README.md](../README.md) has the full picture.
 
 ## Tech stack
 - **Language:** Rust, edition 2024, stable toolchain (`rust-toolchain.toml`).
   A Cargo workspace of ten crates.
 - **gRPC:** tonic 0.14 and prost 0.14, with reflection and gRPC health. The
-  schema is in `proto/`; `apollo-proto`'s `build.rs` runs `protoc`.
-- **Inference:** candle 0.11 from the fork `jakin010/candle`, branch `apollo`,
-  and `gemm-common` from `jakin010/gemm`, branch `apollo` (both in
-  `[patch.crates-io]` in `Cargo.toml`). Models come from Hugging Face
-  (`hf-hub`), tokenizers from `tokenizers`. Metal is on by default on macOS;
-  CUDA is the `cuda` feature. `accelerate`, `avx512` and `fast-gelu` change
-  scores and are off by default.
+  schema is in `proto/` (package `apollo.v1`: `Tasks`, `Catalog`,
+  `Blocklist`, `Webhook`); `apollo-proto`'s `build.rs` runs `protoc`.
+- **Inference:** candle 0.11 and `gemm-common`, each from the project's fork,
+  branch `apollo` (git dependencies in `Cargo.toml`). Models come from
+  Hugging Face (`hf-hub`) or a local folder, tokenizers from `tokenizers`.
+  Each model runs on its own device: Metal is compiled in on macOS, CUDA is
+  the `cuda` feature. `accelerate`, `avx512` and `fast-gelu` change scores
+  and are off by default.
 - **Media:** `image` for stills, the system `ffmpeg`/`ffprobe` for video,
   `reqwest` (rustls) for downloads.
-- **Storage:** `sqlx` (SQLite) and the `surrealdb` 4.0 SDK. A Postgres backend
-  is declared but not built.
+- **Storage:** `sqlx` 0.9 (SQLite) and the `surrealdb` 4.0 SDK. A Postgres
+  backend is declared but not built.
 - **Other:** tokio, thiserror (library crates), anyhow and clap (the `apollo`
   binary), pasetors (PASETO auth tokens), axum and hyper (metrics and health
-  listeners), mimalloc on Linux, blake3 and sha2 for hashing.
-- **CI:** GitHub Actions, `.github/workflows/ci.yml`, on Ubuntu: fmt check,
-  clippy with `-D warnings`, then `cargo test --workspace --all-targets`
-  against SurrealDB `v4.0.2` in Docker. It runs only when `crates/`, `proto/`,
-  `Cargo.*`, `rust-toolchain.toml`, `config.example.toml` or the workflow
-  changes.
+  listeners), mimalloc as the global allocator on Linux and macOS, blake3 and
+  sha2 for hashing.
+- **CI:** GitHub Actions.
+  - `.github/workflows/ci.yml` has two jobs. Ubuntu: fmt check, clippy with
+    `-D warnings`, then `cargo test --workspace --all-targets` against
+    SurrealDB `v4.0.2` in Docker. macOS (Apple silicon, `APOLLO_TEST_METAL=0`,
+    no SurrealDB): build, the binary's minimum OS checked with
+    `vtool -show-build`, clippy, then the CPU tests. Both run only when
+    `crates/`, `proto/`, `Cargo.*`, `rust-toolchain.toml`,
+    `config.example.toml` or the workflow changes.
+  - `.github/workflows/record-fixtures.yml`, started by hand only: records or
+    checks the golden fixtures on ubuntu x86 (see Commands).
+  - `.github/workflows/release.yml`, on a `v*` tag: macOS arm64 and x86_64
+    (each checked with `vtool -show-build`), Linux x86_64 CPU and CUDA.
 - **Hosting:** none in the repo. The binary runs as a daemon
-  (`apollo start --daemon`); [docs/operations.md](../operations.md) covers
-  metrics, health checks and load balancers.
+  (`apollo start --daemon`, or in the foreground under a process manager);
+  [docs/operations.md](../operations.md) covers metrics, health checks and
+  load balancers, [docs/mac.md](../mac.md) launchd and the Mac.
 
 ## Folder structure
 ```
 apollo/
 ├── crates/                 # the workspace; one folder per crate (table in docs/README.md)
-│   ├── domain/             # apollo-domain: wire-free runtime types (Task, Item, results)
-│   ├── config/             # apollo-config: TOML schema, defaults, validation, edits
+│   ├── domain/             # apollo-domain: wire-free runtime types: task/, plan/, slot/, value/, model/
+│   ├── config/             # apollo-config: TOML schema (sections/, model/, plan/, strategy/), defaults, validation, edits, plan compiling
 │   ├── proto/              # apollo-proto: generated gRPC types, webhook signing
-│   ├── storage/            # apollo-storage: Storage trait, SQLite and SurrealDB backends
-│   ├── inference/          # apollo-inference: candle models; src/arch/ holds one file or folder per model family
-│   ├── media/              # apollo-media: fetch, decode, probe, frame sampling (src/sampling/)
-│   ├── engine/             # apollo-engine: queue, scheduler, workers, leases, webhook, metrics
-│   ├── server/             # apollo-server: Inference and Blocklist services, auth, proto conversion
-│   ├── client/             # apollo-client: Rust client SDK and webhook receiver
+│   ├── storage/            # apollo-storage: store/ (one trait per concern, combined by Storage), backends/{sqlite,surreal}/<concern>.rs
+│   ├── inference/          # apollo-inference: candle models; arch/ (one file or folder per family), device/, model/, testing/
+│   ├── media/              # apollo-media: fetch, decode, probe, frame sampling (sampling/) and scan order (strategy/)
+│   ├── engine/             # apollo-engine: lifecycle/ (the Engine handle), submit/, admission/, scheduler/, runner/, workers/, tasks/, watch/, webhook/, …
+│   │   └── tests/          # golden.rs and golden/ (the golden harness), fixtures/<numerics>/<family>.json
+│   ├── server/             # apollo-server: the Tasks, Catalog and Blocklist services, auth and scopes, proto conversion (convert/)
+│   ├── client/             # apollo-client: Rust client for Tasks, Catalog and Blocklist, and the webhook receiver
 │   └── app/                # apollo: the binary; src/cli/ has a file or folder per subcommand or group (keys/: keygen, token, revoke, publish-key)
-├── proto/                  # .proto files: inference, blocklist, webhook, common
-├── docs/                   # user and operator docs; docs/README.md indexes them
-│   ├── develop/            # notes for working on the code
+├── proto/                  # .proto files: tasks, catalog, blocklist, webhook, common
+├── docs/                   # user and operator docs; docs/README.md indexes them; mac.md for the Mac
+│   ├── develop/            # notes for working on the code: cleaning target/, the release checklist
 │   └── workflow/           # feature workflow, ticket workflow, this file
 ├── bin/                    # bin/check, the same checks as CI
-├── ai/                     # lessons for agents: README.md, pitfalls.md, lessons/ (empty so far)
+├── ai/                     # lessons for agents: README.md, pitfalls.md, lessons/
 ├── .claude/                # tracked: settings.json, hooks/, skills/; worktrees/ is git-ignored
+├── .github/workflows/      # ci.yml, record-fixtures.yml, release.yml
 ├── __local/                # git-ignored, main checkout only: scratch, notes, fork clones
-├── __features/             # git-ignored, main checkout only: feature specs, plans, tickets (not created yet)
-├── config.example.toml     # best value per setting; parsed by apollo-config's tests
+├── __features/             # git-ignored, main checkout only: feature specs, plans, tickets
+├── config.example.toml     # best value per setting, with a commented Mac block; parsed by apollo-config's tests
 └── taxonomy.example.toml   # example siglip taxonomy
 ```
 
 Directly in a crate's `src/` sit only `lib.rs` or `main.rs`, `error.rs` and
 `testing.rs` (and `descriptor.rs` in `apollo-proto`). The top of `lib.rs` or
-`main.rs` says what each folder holds.
+`main.rs` says what each folder holds. [docs/README.md](../README.md#where-each-concept-lives)
+maps each concept to its crate and folder.
 
 Where new files go:
 - A new type and its methods: a file named after the type, in the crate that
@@ -80,19 +93,31 @@ Where new files go:
 - A new frame sampling method: `crates/media/src/sampling/<name>.rs`.
 - A new CLI subcommand: `crates/app/src/cli/<name>.rs`, or the file of its
   group.
-- A new gRPC method or message: `proto/<service>.proto`, converted in
-  `crates/server/src/convert/`.
-- A new storage operation: a method on the `Storage` trait in
-  `crates/storage/src/storage/storage.rs`, implemented in both `backends/sqlite/`
-  and `backends/surreal/`, in the file of its concern (`task.rs`, `lease.rs`).
-- A new config key: on its section's type in `crates/config/src/sections/`
-  (`model/`, `pipeline/` and `strategy/` for theirs), its default in
-  `config/defaults.rs`, its check
-  in `config/validate.rs` or its section's `validate.rs`, its best value in
-  `config.example.toml`, and its row in `docs/configuration.md`.
+- A new gRPC method or message: `proto/<service>.proto`, its service in
+  `crates/server/src/{tasks,catalog,blocklist}/`, converted in
+  `crates/server/src/convert/` (one file per message), reaching the engine
+  through its handle (`crates/engine/src/lifecycle/`).
+- A new step behaviour or plan rule: the plan types in
+  `crates/domain/src/plan/`, compiling in `crates/config/src/plan/`, running
+  in `crates/engine/src/runner/` (`step/`, `scan/`, `stop_if.rs`).
+- A new storage operation: a method on its concern's trait in
+  `crates/storage/src/store/<concern>.rs` (`task.rs`, `result.rs`,
+  `outbox.rs`, …), implemented in `backends/sqlite/<concern>.rs` and
+  `backends/surreal/<concern>.rs`, and tested on both backends in
+  `crates/storage/tests/backends/` (one file per concern). A new concern gets a trait of
+  its own, added to `Storage` in `store/storage.rs`.
+- A new config key: on its section's type in `crates/config/src/sections/`,
+  or in `model/`, `plan/` or `strategy/` for theirs, its default in
+  `config/defaults.rs`, its check in `config/validate.rs` or its section's
+  validation, its best value in `config.example.toml`, and its row in
+  `docs/configuration.md`.
 - Unit tests: the module's `tests` submodule. Crate tests:
   `crates/<crate>/tests/`. Test helpers for other crates: the crate's
-  `testing` module (`testing.rs` or `testing/`), behind its `test-util` feature.
+  `testing` module (`testing.rs` or `testing/`; inference, engine and storage
+  have a `testing/` folder), behind its `test-util` feature. The tiny test
+  models live in `crates/inference/src/testing/`.
+- A new golden case: `crates/engine/tests/golden/<family>.rs`; its fixtures
+  are recorded, never written by hand (see Commands).
 - Docs for users and operators: `docs/<topic>.md`, listed in `docs/README.md`.
 - Agent lessons: `ai/lessons/YYYY-MM-DD-topic.md` (format in `ai/README.md`).
 
@@ -104,28 +129,35 @@ Where new files go:
     `crates/engine/src/tests/`, one file per area, with the tests of several
     instances on one database in `tests/multi_instance/`.
   - Crate tests: `crates/storage/tests/backends/` (one contract run on each
-    backend), `crates/storage/tests/surreal_outage.rs`,
-    `crates/proto/tests/schema.rs`.
+    backend, `surreal_outage.rs` among them), `crates/proto/tests/schema.rs`,
+    `crates/engine/tests/golden.rs` (the golden fixtures),
+    `crates/inference/tests/metal_consistency.rs` and `metal_memory.rs` (Metal
+    only; the memory test reads process-wide counters and runs alone), and
+    `crates/app/tests/exit_codes.rs` (the built binary's exit codes).
   - SurrealDB tests skip without `APOLLO_TEST_SURREAL_URL` (rules in
     `CLAUDE.md`, Tests). Video tests need `ffmpeg` on the `PATH` and skip
-    without it (`apollo_media::testing::have_ffmpeg`). No test needs model
-    weights.
+    without it (`APOLLO_TEST_REQUIRE_FFMPEG=1` fails instead). Metal tests
+    skip without a Metal device or under `APOLLO_TEST_METAL=0`, which also
+    makes test configs resolve `auto` to the CPU. No test needs model
+    weights: tests run the tiny models of `apollo_inference::testing`.
 - Where existing code uses two patterns, new work follows `CLAUDE.md`, and
   existing code stays as it is:
   - **Free functions over a type.** `crates/server/src/convert/` converts
-    mostly with free functions (`task_to_proto`, `catalog_to_proto`), and
-    with `TryFrom` in `task_hashes_write.rs`. `crates/media/src/ffmpeg/` and
-    `sampling/` are mostly free functions.
+    mostly with free functions (`task_to_proto`), and with `TryFrom` in
+    `task_hashes_write.rs`. `crates/media/src/ffmpeg/` is mostly free
+    functions.
   - **A few small types beside the main one.** Files such as
-    `crates/engine/src/live/registry.rs` and `crates/engine/src/limits/priority_gate.rs`
-    hold the helper types their main type needs.
+    `crates/engine/src/models/memory_budget.rs` and
+    `crates/engine/src/live/model_labels.rs` hold the helper types their main
+    type needs.
   - **Error types.** `apollo-client`, `-config`, `-engine`, `-inference`,
     `-media` and `-storage` have an `error.rs`. Errors of one type or call sit
     beside it: `AuthError` (server, `auth/interceptor.rs`), `ServeError`
     (server, `serve/serve.rs`), `SignatureError` (proto,
-    `webhook/webhook_signature.rs`), `DurationError` (config, `values/duration.rs`),
-    `WebhookError` (engine, `engine/webhook/webhook_sink.rs`) and the parse errors in
-    domain. The `apollo` binary uses `anyhow`.
+    `webhook/webhook_signature.rs`), `PlanError` (config,
+    `plan/plan_error.rs`), `DurationError` (config, `values/duration.rs`),
+    `WebhookError` (engine, `webhook/webhook_sink.rs`), `TaskError` and the
+    parse errors in domain. The `apollo` binary uses `anyhow`.
 - Branches and commits: agents commit only when the user asks and never
   push; the user pushes, and opens and merges pull requests (`CLAUDE.md`,
   Working rules). Branches are `feature/<topic>`, cut from `main`.
@@ -134,6 +166,9 @@ Where new files go:
     the task"). Review fixes get their own commit ("Fix what review found in
     the blocklist changes"). Each feature lands as one pull request, merged
     with a merge commit.
+  - Nothing committed identifies a user or a machine: no home path, host or
+    user name, serial, UUID, IP or MAC address, or email. The dev Mac is
+    "M1 Max, 32 GB".
 - Before code changes, read `ai/pitfalls.md`; before a plan, `ai/README.md`.
 
 ## Commands
@@ -147,21 +182,42 @@ Where new files go:
   subcommands: `stop`, `status`, `reload`, `drain`, `config`, `calibrate`,
   `hash`, `keygen`, `token`, `revoke`, `publish-key`
   (`cargo run -p apollo -- --help`).
-- Test: `bin/check` (format, clippy, every test with SurrealDB) or
-  `bin/check --fast` (without SurrealDB). One crate:
-  `cargo test -p apollo-<crate>` (the binary is `-p apollo`). The multi-instance tests:
-  `cargo test -p apollo-engine multi_instance -- --include-ignored` with the
+- Exit codes: `apollo start` exits 78 (`EX_CONFIG`) on a config error, before
+  any model loads, and 1 on any other fatal error; `apollo status` exits 3
+  when no server runs; 75 is reserved
+  ([operations.md → Exit codes](../operations.md#exit-codes)).
+- Test: `bin/check` (fixture privacy, release features, format, clippy, every
+  test with SurrealDB) or `bin/check --fast` (without SurrealDB). The flags
+  combine (`bin/check --help`):
+  - `--fixtures` fails on a missing golden fixture instead of skipping it
+    (`APOLLO_TEST_REQUIRE_FIXTURES=1`).
+  - `--metal` fails on a skipped Metal test or a missing Metal fixture
+    (`APOLLO_TEST_REQUIRE_METAL=1`). It is the Mac gate of
+    [docs/develop/release-checklist.md](../develop/release-checklist.md).
+
+  One crate: `cargo test -p apollo-<crate>` (the binary is `-p apollo`). The
+  multi-instance tests: `cargo test -p apollo-engine multi_instance` with the
   `APOLLO_TEST_SURREAL_*` variables set.
+- Golden fixtures (`crates/engine/tests/fixtures/<numerics>/<family>.json`,
+  [docs/mac.md → Golden fixtures](../mac.md#golden-fixtures)):
+  - Record this machine's CPU and Metal files:
+    `APOLLO_RECORD_FIXTURES=1 cargo test -p apollo-engine --test golden`
+    (`APOLLO_FIXTURES_DIR=<folder>` writes them elsewhere). The dev Mac's
+    files are recorded this way.
+  - The x86 and CI-runner files come from `record-fixtures.yml`, dispatched
+    by hand on `main` (GitHub offers it once the file is on the default
+    branch): `mode: record` records and uploads them as the artifact
+    `fixtures`, which the user downloads and commits; `mode: check` runs
+    `bin/check --fast --fixtures` on any ref.
 - Lint / format one file: `rustfmt --edition 2024 <file>`; clippy:
   `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ## Known issues
 Each entry is removed when it is fixed.
-- **No `#[ignore]`d tests right now.** `crates/engine/src/tests/multi_instance/mod.rs`
-  describes `#[ignore]`d tests that reproduce multi-instance problems, but
-  none carry the attribute today. Open multi-instance problems are tracked in
-  `__local/testing/multi-instance.md` (main checkout), among them auth-off or
-  different `admin_subjects` instances on a shared database.
+- **No `#[ignore]`d tests right now.** Open multi-instance problems are
+  tracked in `__local/testing/multi-instance.md` (main checkout), among them
+  instances with auth off, or with different `[auth.scopes]`, on a shared
+  database.
 - **Postgres is not built.** `[database.postgres]` exists in the config, but
   there is no backend for it and `open` returns `UnsupportedBackend`.
 - **Disk:** `target/` grows to tens of GB per worktree;
@@ -171,41 +227,58 @@ Each entry is removed when it is fixed.
 
 ## Glossary
 Terms marked "two meanings" mean different things in different places.
+[docs/README.md](../README.md#glossary) has the user-facing glossary.
 
-- **Task**: one submission: one input, the models or pipeline to run on it,
-  and their results. Created by `Classify` or `ClassifyStream`.
-- **Item** (two meanings): inside a task, the input with its per-model
-  progress (`apollo_domain::Item`; a task holds one). Log messages and the gate's docs also say "item" for a task being processed.
-- **Model**: a `[models.<label>]` entry: an architecture, a Hugging Face repo
-  and options.
-- **Label** (two meanings): the name of a model, the key in
-  `[models.<label>]`, used in requests and results. Also one of a model's
-  output classes: `Prediction.label` is an integer id, and
-  `apollo_domain::Label` is that id with its readable name.
+- **Task**: one submission: one input, the plan run over it, and one result
+  per step. Created by `Tasks.Classify` or `Tasks.ClassifyStream`.
+- **Model**: a `[models.<name>]` entry: an architecture, its weights from a
+  Hugging Face repo (`repo`, `revision`) or a local folder (`path`), a
+  device and options.
+- **Label** (two meanings): one of a model's output classes, an integer id
+  with a readable name (`apollo_domain::Label`). `docs/configuration.md`
+  also writes a model's name as its label (`[models.<label>]`).
 - **Architecture**: the model family: `vit`, `siglip`, `pdq`, `bert`,
   `distilbert`, `xlm_roberta`, `modernbert`, `deberta_v2`, `paddleocr_vl`.
+- **Catalog**: the configured models with their labels and devices; plans
+  are compiled against it, and `Catalog.Get` returns it.
+- **Plan**: what a task runs: ordered stages of steps over one unit. A
+  configured `[plans.<name>]`, or a list of models (one stage). Compiled when
+  the config loads (`apollo_domain::plan`, compiled in
+  `crates/config/src/plan/`).
+- **Step**: one model in a plan, with a name, reading the input or an
+  earlier step's value (`from`), and an optional `stop_if`. A stage's steps
+  run concurrently.
+- **stop_if**: a step's gate: when the step fires on its labels, the unit's
+  later stages are skipped and the task names the step in `stopped_by`.
+- **Unit**: the part of a task a step runs over; a Classify task has one,
+  part 0. A **slot** is one step over one unit, where one result lives.
+- **Value**: what a step gives: a classification, a scan (over a video's
+  frames or text segments), a text output, or a `pdq` model's hashes.
+- **Revision** (two meanings): a plan's revision is the hash of the compiled
+  plan, stored once (`revisions`); a task stores only its revision, so any
+  instance that takes it over runs the same plan. A model's `revision` is
+  the branch, tag or commit of its `repo`; its settings and model revisions
+  are `sr1` (the result cache's key) and `mr1` (reported with each result).
 - **Prediction**: a `(label, name, score)` triple.
 - **Strategy**: a `[strategies.<name>]` recipe for running an image model on
   video: which frames, how scores roll up (`max`/`mean`), early exit.
+- **Trigger**: a model's labels and threshold at which it fires.
 - **Segment**: a stretch of video where a trigger label scored at or above
   its threshold on consecutive sampled frames.
-- **Pipeline**: a `[pipelines.<name>]` list of steps run in order, a step's
-  models at once, with optional gates.
-- **Gate** (two meanings): a pipeline step's stop condition
-  (`stop_if`, `apollo_engine::Gate`). Also the priority admission gate in
-  `crates/engine/src/limits/priority_gate.rs` that caps work in progress
-  (`max_concurrent`).
-- **Run**: what to run on an input: a set of models or a pipeline
-  (`apollo_engine::Run`).
-- **Hash** (two meanings): the BLAKE3 content hash of an input
-  (`apollo_domain::Item.content_hash`, sent as `Task.content_hash` on the
-  wire; with the model and its revision it keys the result cache). Also a PDQ perceptual hash,
-  which `pdq` models return and match against a blocklist.
+- **Numerics**: the string naming what computes a model's numbers on a
+  device (`cpu-aarch64`, `metal-…-macos<build>-msl4.0-fastmath`); it keys the
+  golden fixtures and goes into `sr1`.
+- **Hash** (two meanings): the BLAKE3 content hash of an input (sent as
+  `Task.content_hash`; with the model's `sr1` it keys the result cache). Also
+  a PDQ perceptual hash, which `pdq` models return and match against a
+  blocklist.
 - **Blocklist / list**: a named set of PDQ hashes, from a file or the
   database, edited through the `Blocklist` service.
 - **Taxonomy**: a tree of categories a `siglip` model scores against.
-- **Lease**: an instance's time-limited claim on a task in a shared
-  database; renewed while the task runs.
+- **Claim / lease**: an instance's time-limited claim on a task in a shared
+  database, renewed while the task runs; writes land only while it holds.
+- **Scope**: a group of token subjects in `[auth.scopes]` that may do more
+  (`admin`, `blocklist`, `calibrator`).
 - **Owner**: the caller (token subject) a task belongs to.
 - **Instance / node**: one running Apollo server; several may share one
   SurrealDB database (`node_id`).

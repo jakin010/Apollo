@@ -1,65 +1,125 @@
-use super::SqliteStorage;
-use crate::error::Result;
+//! The fresh schema. Times are unix seconds, except lease and claim expiries,
+//! which are milliseconds on the database clock.
 
-const SCHEMA: &[&str] = &[
+/// Tables of the item-era store. A database that holds one was written by the
+/// legacy store, which this schema does not migrate.
+pub(super) const LEGACY_TABLES: &[&str] = &["items", "model_results", "frames"];
+
+pub(super) const SCHEMA: &[&str] = &[
+    // `revision` is the hash of the compiled plan the task runs (a
+    // `revisions` row). `changes` counts the writes a watcher is told about.
+    // Lease: the claim token, who holds it, until when, and the node a
+    // node-local input pins the task to.
     "CREATE TABLE IF NOT EXISTS tasks (
-        id          TEXT PRIMARY KEY,
-        state       TEXT NOT NULL,
-        attempts    INTEGER NOT NULL DEFAULT 0,
-        created_at  INTEGER NOT NULL,
-        updated_at  INTEGER NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS items (
-        task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        idx               INTEGER NOT NULL,
-        input_json        TEXT NOT NULL,
-        models_json       TEXT NOT NULL,
-        pipeline          TEXT,
+        id                TEXT PRIMARY KEY,
+        kind              TEXT NOT NULL,
+        owner             TEXT,
+        request_id        TEXT,
+        request_hash      TEXT,
         state             TEXT NOT NULL,
+        revision          TEXT NOT NULL,
+        profile           TEXT NOT NULL,
+        metadata_json     TEXT,
+        deadline_at       INTEGER,
+        cancel_requested  INTEGER NOT NULL DEFAULT 0,
+        attempts          INTEGER NOT NULL DEFAULT 0,
         error             TEXT,
-        webhook_delivered INTEGER NOT NULL DEFAULT 0,
-        retries           INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (task_id, idx)
+        threshold_version INTEGER,
+        claim             TEXT,
+        claimed_by        TEXT,
+        lease_until       INTEGER,
+        pin               TEXT,
+        changes           INTEGER NOT NULL DEFAULT 0,
+        created_at        INTEGER NOT NULL,
+        updated_at        INTEGER NOT NULL,
+        finished_at       INTEGER
     )",
-    "CREATE TABLE IF NOT EXISTS model_results (
-        task_id         TEXT NOT NULL,
-        item_idx        INTEGER NOT NULL,
-        label           TEXT NOT NULL,
-        state           TEXT NOT NULL,
-        output_json     TEXT,
-        error           TEXT,
-        steps_completed INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (task_id, item_idx, label),
-        FOREIGN KEY (task_id, item_idx) REFERENCES items(task_id, idx) ON DELETE CASCADE
-    )",
-    "CREATE TABLE IF NOT EXISTS frames (
-        task_id     TEXT NOT NULL,
-        item_idx    INTEGER NOT NULL,
-        label       TEXT NOT NULL,
-        frame_index INTEGER NOT NULL,
-        timestamp   REAL NOT NULL,
-        class_json  TEXT NOT NULL,
-        PRIMARY KEY (task_id, item_idx, label, frame_index),
-        FOREIGN KEY (task_id, item_idx, label)
-            REFERENCES model_results(task_id, item_idx, label) ON DELETE CASCADE
-    )",
+    // One request id per owner. SQLite counts NULLs as distinct in a unique
+    // index, so tasks without an owner get an index of their own.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_owner_request
+        ON tasks(owner, request_id) WHERE owner IS NOT NULL AND request_id IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_anonymous_request
+        ON tasks(request_id) WHERE owner IS NULL AND request_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
+    "CREATE TABLE IF NOT EXISTS task_inputs (
+        task_id          TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        spec_json        TEXT NOT NULL,
+        passthrough_json TEXT
+    )",
+    // Shared by every task that runs the plan, so never removed with one.
+    "CREATE TABLE IF NOT EXISTS revisions (
+        hash       TEXT PRIMARY KEY,
+        plan       BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+    )",
+    // `unit` and `step` name the slot. `triggered` is a JSON array of label
+    // ids; `steps_completed` is how far a scan got.
+    "CREATE TABLE IF NOT EXISTS results (
+        task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        unit            TEXT NOT NULL,
+        step            TEXT NOT NULL,
+        model           TEXT NOT NULL,
+        from_model      TEXT,
+        state           TEXT NOT NULL,
+        skip_reason     TEXT,
+        error           TEXT,
+        output_json     TEXT,
+        triggered       TEXT,
+        content_hash    TEXT,
+        low_quality     INTEGER NOT NULL DEFAULT 0,
+        mr1             TEXT,
+        complete        INTEGER NOT NULL DEFAULT 0,
+        basis           TEXT,
+        retries         INTEGER NOT NULL DEFAULT 0,
+        steps_completed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (task_id, unit, step)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_results_content ON results(content_hash)",
+    // `start_secs` and `end_secs` are seconds into the media (`end` is an SQL
+    // keyword).
+    "CREATE TABLE IF NOT EXISTS samples (
+        task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        unit        TEXT NOT NULL,
+        step        TEXT NOT NULL,
+        idx         INTEGER NOT NULL,
+        start_secs  REAL NOT NULL,
+        end_secs    REAL NOT NULL,
+        output_json TEXT NOT NULL,
+        mr1         TEXT,
+        PRIMARY KEY (task_id, unit, step, idx)
+    )",
+    // The task's one FINISHED event: the receiver it is for (`NULL` = any),
+    // who delivers it, until when.
+    "CREATE TABLE IF NOT EXISTS outbox (
+        task_id     TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        state       TEXT NOT NULL,
+        target      TEXT,
+        claim       TEXT,
+        claim_until INTEGER,
+        delivered   INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(delivered, created_at)",
     "CREATE TABLE IF NOT EXISTS cache (
         content_hash TEXT NOT NULL,
         model        TEXT NOT NULL,
-        revision     TEXT NOT NULL,
+        sr1          TEXT NOT NULL,
         output_json  TEXT NOT NULL,
         created_at   INTEGER NOT NULL,
-        PRIMARY KEY (content_hash, model, revision)
+        PRIMARY KEY (content_hash, model, sr1)
     )",
     "CREATE TABLE IF NOT EXISTS url_cache (
         url_hash     TEXT NOT NULL,
         model        TEXT NOT NULL,
-        revision     TEXT NOT NULL,
+        sr1          TEXT NOT NULL,
         content_hash TEXT NOT NULL,
         created_at   INTEGER NOT NULL,
-        PRIMARY KEY (url_hash, model, revision)
+        PRIMARY KEY (url_hash, model, sr1)
     )",
+    // URL hints by the content they point at (removed with a deleted task's
+    // content).
+    "CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash)",
     // Shared auth (used only where instances share the database, which
     // SQLite never is): the public key, and token revocations.
     "CREATE TABLE IF NOT EXISTS auth_key (
@@ -97,103 +157,5 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (list, hash)
     )",
     "CREATE INDEX IF NOT EXISTS idx_pdq_entry_version ON pdq_entry(list, version, hash)",
+    "CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)",
 ];
-
-impl SqliteStorage {
-    pub(super) async fn sqlite_migrate(&self) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        for stmt in SCHEMA {
-            sqlx::query(*stmt).execute(&mut *tx).await?;
-        }
-        // Columns added after the first release.
-        for (column, decl) in [
-            ("owner", "TEXT"),
-            ("metadata_json", "TEXT"),
-            ("request_id", "TEXT"),
-            ("finished_at", "INTEGER"),
-            // Leases: the claim token, who holds it, until when (ms on the
-            // database clock), and the node a node-local input pins it to.
-            ("claim", "TEXT"),
-            ("claimed_by", "TEXT"),
-            ("lease_until", "INTEGER"),
-            ("pin", "TEXT"),
-        ] {
-            Self::add_column_if_missing(&mut tx, "tasks", column, decl).await?;
-        }
-        // Finished-webhook delivery claims: the receiver it is for (`NULL` =
-        // any), who delivers it, until when (ms on the database clock).
-        for (column, decl) in [
-            ("webhook_target", "TEXT"),
-            ("webhook_claim", "TEXT"),
-            ("webhook_claim_until", "INTEGER"),
-            ("content_hash", "TEXT"),
-            ("stopped_by", "TEXT"),
-            ("pipeline_revision", "TEXT"),
-        ] {
-            Self::add_column_if_missing(&mut tx, "items", column, decl).await?;
-        }
-        // What fired, worked out when the model ran: a JSON array of label
-        // ids (`NULL` when none did), and whether a pdq model had no usable
-        // hash of the input; and the model's config revision in that run.
-        for (column, decl) in [
-            ("triggered_labels", "TEXT"),
-            ("low_quality", "INTEGER NOT NULL DEFAULT 0"),
-            ("config_revision", "TEXT"),
-        ] {
-            Self::add_column_if_missing(&mut tx, "model_results", column, decl).await?;
-        }
-        // Tombstones written before removals dropped their reference, cleared
-        // once: the reference index came with that change, so a database
-        // without it has not been through it. Both happen in this
-        // transaction, so the index is there only once they are cleared, and
-        // later starts don't read the whole table again.
-        let referenced: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master
-             WHERE type = 'index' AND name = 'idx_pdq_entry_reference')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !referenced {
-            sqlx::query(
-                "UPDATE pdq_entry SET reference = NULL WHERE removed = 1 AND reference IS NOT NULL",
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
-        for stmt in [
-            "CREATE INDEX IF NOT EXISTS idx_tasks_request ON tasks(request_id)",
-            "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
-            "CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)",
-            // URL hints by the content they point at (removed with a deleted
-            // task's content).
-            "CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash)",
-        ] {
-            sqlx::query(stmt).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Add `column` (with SQL type `decl`) to `table` when an older database lacks
-    /// it: `CREATE TABLE IF NOT EXISTS` does not extend an existing table.
-    async fn add_column_if_missing(
-        tx: &mut sqlx::SqliteConnection, table: &'static str, column: &'static str,
-        decl: &'static str,
-    ) -> Result<()> {
-        let present: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
-                .bind(table)
-                .bind(column)
-                .fetch_one(&mut *tx)
-                .await?;
-        if present == 0 {
-            // Built only from the `'static` names passed above, never from input.
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "ALTER TABLE {table} ADD COLUMN {column} {decl}"
-            )))
-            .execute(&mut *tx)
-            .await?;
-        }
-        Ok(())
-    }
-}

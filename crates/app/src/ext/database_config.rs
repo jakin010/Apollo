@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use apollo_config::DatabaseConfig;
-use apollo_storage::Storage;
+use apollo_storage::store::Storage;
 
 pub(crate) trait DatabaseConfigExt {
     /// The database, without credentials.
@@ -61,7 +61,7 @@ impl DatabaseConfigExt for DatabaseConfig {
             .context("starting a runtime")?;
         runtime.block_on(async {
             let connect = async {
-                apollo_storage::connect_shared(self)
+                apollo_storage::store::connect_shared(self)
                     .await
                     .context("connecting to the database")
             };

@@ -1,13 +1,14 @@
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
-use apollo_engine::Engine;
-use apollo_proto::Task;
+use apollo_engine::lifecycle::Engine;
+use apollo_proto::tasks_client::TasksClient;
 use tokio::sync::oneshot;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 
 use crate::auth::AuthInterceptor;
-use crate::serve::{TlsSettings, serve_with_shutdown};
-use crate::testing::{fixture, fixture_with};
+use crate::serve::{TlsSettings, install_crypto_provider, serve_with_shutdown};
+use crate::testing::{get_task, tasks_fixture};
 
 struct Pki {
     ca_pem: String,
@@ -74,22 +75,61 @@ async fn serve_tls(engine: Engine, tls: TlsSettings) -> (String, oneshot::Sender
     (format!("https://{addr}"), stop)
 }
 
-/// GetTask for an unknown id: `NOT_FOUND` proves the TLS session and the RPC
-/// both worked. A rejected handshake surfaces as a connection error or (with
-/// TLS 1.3, where the client certificate is checked after the client's side
-/// of the handshake) as a status other than `NOT_FOUND`.
-async fn probe(builder: apollo_client::ClientBuilder) -> Result<tonic::Code, String> {
-    let client = builder.build().await.map_err(|e| e.to_string())?;
-    match client.get_task("no-such-task").await {
-        Err(apollo_client::ClientError::Status(s)) => Ok(s.code()),
-        Err(e) => Err(e.to_string()),
+/// How a probe connects: the CA it trusts (none: plaintext) and its client
+/// certificate.
+#[derive(Clone, Default)]
+struct Dial {
+    ca_pem: Option<String>,
+    identity: Option<(String, String)>,
+}
+
+impl Dial {
+    fn trusting(ca_pem: &str) -> Self {
+        Self {
+            ca_pem: Some(ca_pem.to_string()),
+            identity: None,
+        }
+    }
+
+    fn with_identity(mut self, (cert, key): (String, String)) -> Self {
+        self.identity = Some((cert, key));
+        self
+    }
+
+    /// A `Tasks` client of `url`, over TLS when the url is `https`.
+    async fn client(&self, url: &str) -> Result<TasksClient<Channel>, String> {
+        install_crypto_provider();
+        let mut endpoint = Channel::from_shared(url.to_string()).map_err(|e| e.to_string())?;
+        if url.starts_with("https://") {
+            let mut tls = ClientTlsConfig::new();
+            if let Some(ca) = &self.ca_pem {
+                tls = tls.ca_certificate(Certificate::from_pem(ca));
+            }
+            if let Some((cert, key)) = &self.identity {
+                tls = tls.identity(Identity::from_pem(cert, key));
+            }
+            endpoint = endpoint.tls_config(tls).map_err(|e| e.to_string())?;
+        }
+        let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
+        Ok(TasksClient::new(channel))
+    }
+}
+
+/// `Tasks.Get` for an unknown id: `NOT_FOUND` proves the TLS session and the
+/// RPC both worked. A rejected handshake surfaces as a connection error or
+/// (with TLS 1.3, where the client certificate is checked after the client's
+/// side of the handshake) as a status other than `NOT_FOUND`.
+async fn probe(url: &str, dial: &Dial) -> Result<tonic::Code, String> {
+    let mut client = dial.client(url).await?;
+    match get_task(&mut client, "no-such-task").await {
+        Err(s) => Ok(s.code()),
         Ok(_) => Ok(tonic::Code::Ok),
     }
 }
 
 #[tokio::test]
 async fn serves_tls() {
-    let f = fixture().await;
+    let f = tasks_fixture("").await;
     let pki = make_pki();
     let (url, stop) = serve_tls(
         f.engine.clone(),
@@ -101,20 +141,27 @@ async fn serves_tls() {
     )
     .await;
 
-    let trusted = apollo_client::Client::builder(&url).ca_certificate(pki.ca_pem.clone());
-    assert_eq!(probe(trusted).await, Ok(tonic::Code::NotFound));
+    let trusted = Dial::trusting(&pki.ca_pem);
+    assert_eq!(probe(&url, &trusted).await, Ok(tonic::Code::NotFound));
     // A client that does not trust the CA refuses the connection.
-    assert!(probe(apollo_client::Client::builder(&url)).await.is_err());
+    let stranger = make_pki();
+    let untrusted = Dial::trusting(&stranger.ca_pem);
+    assert_ne!(
+        probe(&url, &untrusted).await,
+        Ok(tonic::Code::NotFound),
+        "another CA"
+    );
     // Plaintext against a TLS port fails too.
     let plain = url.replace("https://", "http://");
-    let outcome = probe(apollo_client::Client::builder(&plain)).await;
+    let outcome = probe(&plain, &Dial::default()).await;
     assert_ne!(outcome, Ok(tonic::Code::NotFound));
     let _ = stop.send(());
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn mutual_tls_requires_a_client_certificate() {
-    let f = fixture().await;
+    let f = tasks_fixture("").await;
     let pki = make_pki();
     let (url, stop) = serve_tls(
         f.engine.clone(),
@@ -126,26 +173,27 @@ async fn mutual_tls_requires_a_client_certificate() {
     )
     .await;
 
-    let base = || apollo_client::Client::builder(&url).ca_certificate(pki.ca_pem.clone());
-    let outcome = probe(base()).await;
+    let base = Dial::trusting(&pki.ca_pem);
+    let outcome = probe(&url, &base).await;
     assert_ne!(outcome, Ok(tonic::Code::NotFound), "no client certificate");
-    let with_cert = base().client_identity(pki.client.0.clone(), pki.client.1.clone());
-    assert_eq!(probe(with_cert).await, Ok(tonic::Code::NotFound));
+    let with_cert = base.clone().with_identity(pki.client.clone());
+    assert_eq!(probe(&url, &with_cert).await, Ok(tonic::Code::NotFound));
     // A certificate from a different CA is rejected.
     let stranger = make_pki();
-    let wrong = base().client_identity(stranger.client.0, stranger.client.1);
-    let outcome = probe(wrong).await;
+    let wrong = base.with_identity(stranger.client);
+    let outcome = probe(&url, &wrong).await;
     assert_ne!(
         outcome,
         Ok(tonic::Code::NotFound),
         "foreign client certificate"
     );
     let _ = stop.send(());
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn mutual_tls_holds_with_connection_age() {
-    let f = fixture_with("[app]\nmax_connection_age_secs = 1\n").await;
+    let f = tasks_fixture("[app]\nmax_connection_age_secs = 1\n").await;
     let pki = make_pki();
     let (url, stop) = serve_tls(
         f.engine.clone(),
@@ -157,27 +205,28 @@ async fn mutual_tls_holds_with_connection_age() {
     )
     .await;
 
-    let base = || apollo_client::Client::builder(&url).ca_certificate(pki.ca_pem.clone());
-    let outcome = probe(base()).await;
+    let base = Dial::trusting(&pki.ca_pem);
+    let outcome = probe(&url, &base).await;
     assert_ne!(outcome, Ok(tonic::Code::NotFound), "no client certificate");
-    let client = base()
-        .client_identity(pki.client.0.clone(), pki.client.1.clone())
-        .build()
+    let mut client = base
+        .with_identity(pki.client.clone())
+        .client(&url)
         .await
         .unwrap();
-    let unknown = |r: Result<Task, apollo_client::ClientError>| match r {
-        Err(apollo_client::ClientError::Status(s)) => s.code(),
+    let unknown = |r: Result<apollo_proto::Task, tonic::Status>| match r {
+        Err(s) => s.code(),
         other => panic!("expected a status, got {other:?}"),
     };
     assert_eq!(
-        unknown(client.get_task("no-such-task").await),
+        unknown(get_task(&mut client, "no-such-task").await),
         tonic::Code::NotFound
     );
     // Past the age, the client reconnects over TLS by itself.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
-        unknown(client.get_task("no-such-task").await),
+        unknown(get_task(&mut client, "no-such-task").await),
         tonic::Code::NotFound
     );
     let _ = stop.send(());
+    f.idle().await;
 }

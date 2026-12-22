@@ -3,6 +3,7 @@ use std::path::Path;
 use candle_core::Device;
 
 use apollo_config::{LabelMap, ModelConfig};
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::{Architecture, DecodedImage, Label};
 
 use super::{ImageClassifier, ImageToText, ModelFiles, TextClassifier};
@@ -12,7 +13,7 @@ use crate::arch::pdq::PdqClassifier;
 use crate::arch::siglip::SiglipClassifier;
 use crate::arch::text::TextModel;
 use crate::arch::vit::VitClassifier;
-use crate::model::Hub;
+use crate::model::ModelSource;
 
 /// A loaded model, by what it takes and gives.
 pub enum LoadedModel {
@@ -23,9 +24,10 @@ pub enum LoadedModel {
 }
 
 impl LoadedModel {
-    /// Download (if not cached) and load the model named by `cfg` onto `device`,
-    /// with its `files` as read by [`ModelFiles::read`]. `cache_dir` overrides the
-    /// Hugging Face cache location when set.
+    /// Load the model named by `cfg` onto `device`, with its `files` as read by
+    /// [`ModelFiles::read`]: from its `path` folder, else from its `repo`,
+    /// downloaded if not cached. `cache_dir` overrides the Hugging Face cache
+    /// location when set.
     pub fn load(
         cfg: &ModelConfig, files: &ModelFiles, device: &Device, cache_dir: Option<&Path>,
     ) -> Result<Self, InferenceError> {
@@ -33,17 +35,19 @@ impl LoadedModel {
         match cfg.architecture {
             Architecture::Vit => {
                 let configured = Self::configured_labels(cfg, files)?;
-                let hub = Hub::open(cfg, cache_dir)?;
+                let source = ModelSource::open(cfg, cache_dir)?;
                 image(Box::new(VitClassifier::load(
-                    &hub,
+                    &source,
                     cfg,
                     configured.as_ref(),
                     device,
                 )?))
             }
             Architecture::Siglip => {
-                let hub = Hub::open(cfg, cache_dir)?;
-                image(Box::new(SiglipClassifier::load(&hub, cfg, files, device)?))
+                let source = ModelSource::open(cfg, cache_dir)?;
+                image(Box::new(SiglipClassifier::load(
+                    &source, cfg, files, device,
+                )?))
             }
             // Runs on the CPU, with no weights to fetch.
             Architecture::Pdq => image(Box::new(PdqClassifier::load(cfg, files)?)),
@@ -53,26 +57,27 @@ impl LoadedModel {
             | Architecture::Modernbert
             | Architecture::DebertaV2 => {
                 let configured = Self::configured_labels(cfg, files)?;
-                let hub = Hub::open(cfg, cache_dir)?;
+                let source = ModelSource::open(cfg, cache_dir)?;
                 Ok(Self::Text(Box::new(TextModel::load(
-                    &hub,
+                    &source,
                     cfg,
                     configured.as_ref(),
                     device,
                 )?)))
             }
             Architecture::PaddleocrVl => {
-                let hub = Hub::open(cfg, cache_dir)?;
+                let source = ModelSource::open(cfg, cache_dir)?;
                 Ok(Self::ImageToText(Box::new(PaddleOcrVl::load(
-                    &hub, cfg, device,
+                    &source, cfg, device,
                 )?)))
             }
         }
     }
 
-    /// The labels of a vit or text model `cfg` sets itself: inline `id2label`,
-    /// else its `labels_file` as read into `files`. `None` when it sets neither,
-    /// and the model takes the repo's `config.json` `id2label`.
+    /// The labels of a vit or text model the config gives: inline `id2label`,
+    /// else its `labels_file`, else its `path` folder's `config.json`, the
+    /// last two as read into `files`. `None` for a `repo` model that sets
+    /// neither, which takes the repo's `config.json` `id2label`.
     pub(crate) fn configured_labels(
         cfg: &ModelConfig, files: &ModelFiles,
     ) -> Result<Option<LabelMap>, InferenceError> {
@@ -81,14 +86,20 @@ impl LoadedModel {
                 .map(Some)
                 .map_err(|e| InferenceError::Config(format!("`id2label` {e}")));
         }
-        let Some(path) = cfg.labels_file.as_deref() else {
-            return Ok(None);
+        let (file, shown) = match (&cfg.labels_file, cfg.folder_labels_file()) {
+            (Some(path), _) => (path.clone(), format!("`labels_file` '{path}'")),
+            (None, Some(file)) => {
+                let file = file.display().to_string();
+                let shown = format!("the folder's `config.json` '{file}'");
+                (file, shown)
+            }
+            (None, None) => return Ok(None),
         };
         match &files.labels {
             Some(labels) => Ok(Some(labels.clone())),
             None => Err(InferenceError::Config(format!(
-                "`labels_file` '{path}' could not be read{}",
-                files.reason(path)
+                "{shown} could not be read{}",
+                files.reason(&file)
             ))),
         }
     }
@@ -100,6 +111,18 @@ impl LoadedModel {
             LoadedModel::Text(m) => m.labels(),
             LoadedModel::ImageToText(_) => &[],
         }
+    }
+
+    /// [`Self::labels`] when they are the model's labels, which a client
+    /// looks up by name; `None` for a model whose repo `config.json` repeats
+    /// a name in its `id2label`, which runs under those names all the same.
+    pub fn known_labels(&self) -> Option<&[Label]> {
+        let known = match self {
+            LoadedModel::Image(m) => m.labels_known(),
+            LoadedModel::Text(m) => m.labels_known(),
+            LoadedModel::ImageToText(_) => true,
+        };
+        known.then(|| self.labels())
     }
 
     /// Run a tiny input through the model: the first run compiles GPU kernels
@@ -115,7 +138,9 @@ impl LoadedModel {
                 };
                 m.classify(&[&warm]).map(drop)
             }
-            LoadedModel::Text(m) => m.classify(&["warm up"]).map(drop),
+            LoadedModel::Text(m) => m
+                .classify_cancellable(&["warm up"], &CancelToken::new())
+                .map(drop),
             LoadedModel::ImageToText(m) => m.warm_up(),
         }
     }

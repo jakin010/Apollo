@@ -1,0 +1,172 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use tempfile::TempDir;
+
+use apollo_config::SqliteConfig;
+
+use crate::backends::SqliteStorage;
+
+/// Now on the database's clock, in milliseconds, as the store keeps lease and
+/// claim expiries.
+macro_rules! now_ms {
+    () => {
+        "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+    };
+}
+
+/// A fresh database for one test on the new store's schema, in a temp file
+/// that is removed on drop.
+pub struct SqliteScratch {
+    store: Arc<SqliteStorage>,
+    pool: SqlitePool,
+    path: PathBuf,
+    // Dropped last, after the pools that hold the file open.
+    _dir: TempDir,
+}
+
+impl SqliteScratch {
+    /// A migrated database.
+    pub async fn create() -> Self {
+        let scratch = Self::create_empty().await;
+        scratch
+            .store
+            .migrate()
+            .await
+            .expect("migrating the test database");
+        scratch
+    }
+
+    /// Like [`SqliteScratch::create`], without the schema: as a new database
+    /// is before the first instance starts on it.
+    pub async fn create_empty() -> Self {
+        let dir = tempfile::tempdir().expect("creating the test database's folder");
+        let path = dir.path().join("store.db");
+        let config = SqliteConfig {
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let store = SqliteStorage::connect(&config)
+            .await
+            .expect("opening the test database");
+        let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path))
+            .await
+            .expect("opening the test database");
+        Self {
+            store: Arc::new(store),
+            pool,
+            path,
+            _dir: dir,
+        }
+    }
+
+    /// The `[database.sqlite]` section for this database.
+    pub fn config(&self) -> SqliteConfig {
+        SqliteConfig {
+            path: self.path.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The new store, on this database.
+    pub fn store(&self) -> Arc<SqliteStorage> {
+        self.store.clone()
+    }
+
+    /// A pool of its own on this database, for planting and reading rows.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// A task's attempts.
+    pub async fn attempts(&self, task_id: &str) -> u32 {
+        let attempts: Option<i64> = sqlx::query_scalar("SELECT attempts FROM tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("reading a task's attempts");
+        u32::try_from(attempts.expect("the task row")).expect("a task's attempts as a u32")
+    }
+
+    /// Who holds a task's claim (`<node>/<process>`), if anyone, and whether
+    /// its lease is still running on the database clock.
+    pub async fn lease(&self, task_id: &str) -> (Option<String>, bool) {
+        let lease: Option<(Option<String>, bool)> = sqlx::query_as(concat!(
+            "SELECT claimed_by, COALESCE(lease_until > ",
+            now_ms!(),
+            ", 0) FROM tasks WHERE id = ?"
+        ))
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .expect("reading a lease");
+        lease.expect("the task row")
+    }
+
+    /// End a task's lease `ago` ago on the database clock, as if its holder
+    /// had stopped renewing it then (its claim stays).
+    pub async fn expire_lease(&self, task_id: &str, ago: Duration) {
+        let expired = sqlx::query(concat!(
+            "UPDATE tasks SET lease_until = ",
+            now_ms!(),
+            " - ? WHERE id = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .expect("expiring a lease");
+        assert_eq!(expired.rows_affected(), 1, "the task row");
+    }
+
+    /// Who holds a task's FINISHED-event delivery claim, if anyone, and
+    /// whether it is still running on the database clock.
+    pub async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {
+        let claim: Option<(Option<String>, bool)> = sqlx::query_as(concat!(
+            "SELECT claim, COALESCE(claim_until > ",
+            now_ms!(),
+            ", 0) FROM outbox WHERE task_id = ?"
+        ))
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .expect("reading a delivery claim");
+        claim.expect("the task's outbox row")
+    }
+
+    /// End a task's delivery claim `ago` ago on the database clock, as if its
+    /// holder had stopped renewing it then (the claim stays).
+    pub async fn expire_outbox_claim(&self, task_id: &str, ago: Duration) {
+        let expired = sqlx::query(concat!(
+            "UPDATE outbox SET claim_until = ",
+            now_ms!(),
+            " - ? WHERE task_id = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .expect("expiring a delivery claim");
+        assert_eq!(expired.rows_affected(), 1, "the task's outbox row");
+    }
+
+    /// Set blocklist `list`'s row to `version` and `epoch` by hand, as a
+    /// restored database or a list made again would have them.
+    pub async fn set_blocklist_header(&self, list: &str, version: u64, epoch: &str) {
+        sqlx::query("UPDATE pdq_list SET version = ?, epoch = ? WHERE list = ?")
+            .bind(version as i64)
+            .bind(epoch)
+            .bind(list)
+            .execute(&self.pool)
+            .await
+            .expect("editing a blocklist's row");
+    }
+}

@@ -1,0 +1,210 @@
+syntax = "proto3";
+
+package apollo.v1;
+
+import "common.proto";
+import "google/protobuf/timestamp.proto";
+
+// =============================================================================
+// Tasks service — implemented by the apollo server.
+//
+// A Classify task runs one plan over one input: a configured plan (by name),
+// or a list of models that run together as one stage. Each step of the plan
+// gives one StepResult. Requests the server can check at once (an unknown
+// plan or model, a model that cannot take the input's kind, bad metadata) are
+// refused with INVALID_ARGUMENT before anything is queued. Failures while the
+// task runs (an unfetchable URL, an inference error) are reported on the task
+// and its results instead.
+//
+// With authentication enabled, a task belongs to the token subject that
+// submitted it; other callers (except admins) get NOT_FOUND for it, exactly as
+// for an unknown id.
+// =============================================================================
+
+service Tasks {
+  // Submit one input. Returns the queued task at once, or, with
+  // `wait_seconds`, the finished task if it finishes within that time.
+  rpc Classify (ClassifyRequest) returns (Task);
+
+  // Submit one input as a stream of raw bytes. The first message MUST be
+  // `init`; every following one carries `data` in order. Returns like
+  // Classify.
+  rpc ClassifyStream (stream ClassifyChunk) returns (Task);
+
+  // A task's state and results.
+  rpc Get (GetTaskRequest) returns (Task);
+
+  // The task's progress each time it changes, then the task itself once it
+  // is COMPLETED, FAILED, CANCELLED or DELETED, which ends the stream.
+  rpc Watch (WatchTaskRequest) returns (stream WatchEvent);
+
+  // Your tasks, newest first, a page at a time.
+  rpc List (ListTasksRequest) returns (ListTasksReply);
+
+  // Request cooperative cancellation. Returns the task's state afterwards
+  // (CANCELLED unless it had already finished).
+  rpc Cancel (CancelTaskRequest) returns (Task);
+
+  // Remove a task's data now instead of at retention. What remains is a
+  // tombstone (state DELETED, no results) keeping the task id and
+  // request_id. Deleting a deleted task returns the tombstone again.
+  rpc Delete (DeleteTaskRequest) returns (Task);
+}
+
+// ---------------------------------- enums ------------------------------------
+
+// How a Classify task runs its plan.
+enum RunProfile {
+  // Same as NORMAL.
+  RUN_PROFILE_UNSPECIFIED = 0;
+  RUN_PROFILE_NORMAL = 1;
+  // For fitting thresholds: no early exit, no result cache, and every score
+  // kept (no score threshold, result limit or taxonomy child thresholds).
+  // Needs the `calibrator` scope.
+  RUN_PROFILE_CALIBRATION = 2;
+}
+
+// How much of a task Get and Watch return.
+enum TaskView {
+  // Same as DEFAULT.
+  TASK_VIEW_UNSPECIFIED = 0;
+  // Every result, a scan's per-sample results left out.
+  TASK_VIEW_DEFAULT = 1;
+  // Everything, including every classified sample.
+  TASK_VIEW_FULL = 2;
+  // As DEFAULT, with `triggered` and `segments` worked out again against the
+  // thresholds in force now instead of those the task finished under.
+  TASK_VIEW_CURRENT_THRESHOLDS = 3;
+}
+
+// --------------------------------- requests ----------------------------------
+
+message ClassifyRequest {
+  // What to run: a configured plan, or models that run together as one
+  // stage.
+  oneof plan {
+    string plan_name = 1;
+    ModelList models = 2;
+  }
+  // What to classify.
+  Source source = 3;
+  RunProfile profile = 4;
+  // Idempotency key: submitting again with the same request_id (as the same
+  // caller) and the same request returns the existing task instead of
+  // creating a new one. A repeat with other content is refused with
+  // FAILED_PRECONDITION, and so is a repeat whose task was deleted, until
+  // retention removes the tombstone.
+  string request_id = 5;
+  // Wait up to this many seconds (at most 300) for the task to finish before
+  // returning. 0 returns the queued task at once.
+  uint32 wait_seconds = 6;
+  // Echoed back unchanged on the task and in webhooks, e.g. your own record
+  // id. At most 16 entries; keys up to 64 bytes, values up to 512.
+  map<string, string> metadata = 7;
+}
+
+// One input: what kind it is, and where its content comes from. Text cannot
+// come from a `url`.
+message Source {
+  MediaKind kind = 1;
+  oneof content {
+    // Local path, `file://`, or `http(s)://`.
+    string url = 2;
+    // The content itself, up to the server's request size limit; stream
+    // larger files with ClassifyStream.
+    bytes data = 3;
+    // UTF-8 text, up to the server's [limits].max_text.
+    string text = 4;
+  }
+  // Tried only if `url` cannot be fetched or decoded.
+  string fallback_url = 5;
+  // The BLAKE3 hash of the content (32 bytes), checked before the task is
+  // created: content that hashes differently is refused with
+  // INVALID_ARGUMENT. Empty = not checked.
+  bytes expected_blake3 = 6;
+  // The content's size in bytes, checked the same way; above the server's
+  // upload cap the request is refused with RESOURCE_EXHAUSTED. 0 = not
+  // checked.
+  uint64 expected_size = 7;
+}
+
+// Opening message of ClassifyStream: everything a ClassifyRequest carries
+// except the content, which follows as `data` messages.
+message ClassifyStreamInit {
+  oneof plan {
+    string plan_name = 1;
+    ModelList models = 2;
+  }
+  MediaKind kind = 3;
+  RunProfile profile = 4;
+  string request_id = 5;
+  uint32 wait_seconds = 6;
+  map<string, string> metadata = 7;
+  // The BLAKE3 hash of the streamed content (32 bytes). The server hashes
+  // the bytes as they arrive and refuses the upload with INVALID_ARGUMENT
+  // when the hash differs. Empty = not checked.
+  bytes expected_blake3 = 8;
+  // The streamed content's size in bytes. Above the server's upload cap the
+  // stream is refused before any content is read; more bytes than this, or
+  // fewer once the stream ends, refuse it with INVALID_ARGUMENT. 0 = not
+  // checked.
+  uint64 expected_size = 9;
+}
+
+// One message of a ClassifyStream: `init` first, then `data` chunks in order.
+message ClassifyChunk {
+  oneof payload {
+    ClassifyStreamInit init = 1;
+    bytes data = 2;
+  }
+}
+
+message GetTaskRequest {
+  string task_id = 1;
+  TaskView view = 2;
+}
+
+message WatchTaskRequest {
+  string task_id = 1;
+  // The view of the task the stream ends with.
+  TaskView view = 2;
+}
+
+message ListTasksRequest {
+  // Only tasks in these states (all but DELETED when empty: deleted tasks are
+  // listed only when DELETED is named).
+  repeated TaskState states = 1;
+  // Only tasks created at or after / before these times.
+  google.protobuf.Timestamp created_after = 2;
+  google.protobuf.Timestamp created_before = 3;
+  // Tasks per page: default 50, at most 500.
+  uint32 page_size = 4;
+  // `next_page_token` from the previous page; empty for the first page.
+  string page_token = 5;
+}
+
+message CancelTaskRequest {
+  string task_id = 1;
+}
+
+message DeleteTaskRequest {
+  string task_id = 1;
+}
+
+// --------------------------------- replies -----------------------------------
+
+message ListTasksReply {
+  // Newest first, in the DEFAULT view.
+  repeated Task tasks = 1;
+  // Pass as `page_token` for the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// One message of a Watch stream.
+message WatchEvent {
+  oneof event {
+    Progress progress = 1;
+    // The finished task; the last message of the stream.
+    Task task = 2;
+  }
+}

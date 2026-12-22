@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
-use apollo_config::{Config, ModelConfig};
+use apollo_config::{AuthConfig, Config, ModelConfig};
+use apollo_domain::model::DeviceSpec;
+use apollo_inference::DeviceKind;
 
 use super::ModelConfigExt;
 use crate::EngineError;
@@ -15,6 +18,18 @@ pub(crate) trait ConfigExt: Sized {
 
     /// `[app].idle_timeout` in milliseconds.
     fn idle_ms(&self) -> u64;
+
+    /// `[app].device` resolved once, with its backend: `auto` to the device
+    /// it opens, any other device as named, checked by opening it for the
+    /// first enabled model, which inherits it. Nothing falls back: a device
+    /// that can't open is a config error. With no enabled model a named
+    /// device stays unchecked until a worker opens it.
+    fn app_device(&self) -> Result<(DeviceSpec, DeviceKind), EngineError>;
+
+    /// The base folder of the engine's local files (the upload dir and the
+    /// path hash cache): `[app].cache_dir` when set, else the per-user cache
+    /// folder, or the temp folder when there is none, joined with `apollo`.
+    fn cache_base(&self) -> PathBuf;
 
     /// `self` with every restart-only setting set back to its value in `running`,
     /// and the names of those that differed.
@@ -53,6 +68,39 @@ impl ConfigExt for Config {
         u64::from(self.app.idle_timeout) * 1000
     }
 
+    fn app_device(&self) -> Result<(DeviceSpec, DeviceKind), EngineError> {
+        let configured = self.app.device;
+        let first_enabled = self.models.iter().find(|(_, model)| model.enabled);
+        let model = match (first_enabled, configured) {
+            (Some((label, _)), _) => label.as_str(),
+            // `auto` always opens; the name only labels its warnings.
+            (None, DeviceSpec::Auto) => "",
+            (None, DeviceSpec::Cpu) => return Ok((configured, DeviceKind::Cpu)),
+            (None, DeviceSpec::Metal(_)) => return Ok((configured, DeviceKind::Metal)),
+            (None, DeviceSpec::Cuda(_)) => return Ok((configured, DeviceKind::Cuda)),
+        };
+        let opened = apollo_inference::open_device(model, configured)
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+        let kind = DeviceKind::from(&opened);
+        // `auto` tries ordinal 0 of each backend.
+        let resolved = match (configured, kind) {
+            (DeviceSpec::Auto, DeviceKind::Cpu) => DeviceSpec::Cpu,
+            (DeviceSpec::Auto, DeviceKind::Metal) => DeviceSpec::Metal(0),
+            (DeviceSpec::Auto, DeviceKind::Cuda) => DeviceSpec::Cuda(0),
+            (named, _) => named,
+        };
+        Ok((resolved, kind))
+    }
+
+    fn cache_base(&self) -> PathBuf {
+        match &self.app.cache_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("apollo"),
+        }
+    }
+
     fn keep_restart_only(mut self, running: &Self) -> (Self, Vec<String>) {
         let mut changed = Vec::new();
         macro_rules! keep {
@@ -75,8 +123,18 @@ impl ConfigExt for Config {
             app.max_connection_age_grace_secs,
             "app.max_connection_age_grace_secs"
         );
+        keep!(inference.cpu_threads, "inference.cpu_threads");
+        keep!(limits.max_request_bytes, "limits.max_request_bytes");
         keep!(tls, "tls");
-        keep!(auth, "auth");
+        // `[auth.scopes]` applies on reload; the rest of `[auth]` waits.
+        let auth = AuthConfig {
+            scopes: self.auth.scopes.clone(),
+            ..running.auth.clone()
+        };
+        if self.auth != auth {
+            changed.push("auth".to_string());
+            self.auth = auth;
+        }
         keep!(database.backend, "database.backend");
         keep!(database.lease_secs, "database.lease_secs");
         keep!(database.sqlite, "database.sqlite");
@@ -99,6 +157,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cache_base_is_the_cache_dir_when_set_and_the_user_cache_folder_otherwise() {
+        let set: Config = "[app]\ncache_dir = \"/srv/apollo-cache\"\n"
+            .parse::<Config>()
+            .unwrap();
+        assert_eq!(set.cache_base(), PathBuf::from("/srv/apollo-cache"));
+        let unset: Config = "".parse::<Config>().unwrap();
+        let platform = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("apollo");
+        assert_eq!(unset.cache_base(), platform);
+    }
+
+    #[test]
     fn restart_only_settings_keep_their_running_values() {
         let running: Config = "[app]\nport = 8080\n".parse::<Config>().unwrap();
         let mut new = running.clone();
@@ -111,6 +182,140 @@ mod tests {
         assert_eq!(applied.app.max_concurrent, running.app.max_concurrent);
         // Live settings are applied.
         assert_eq!(applied.app.max_retries, running.app.max_retries + 1);
+    }
+
+    #[test]
+    fn auth_scopes_apply_on_reload_and_the_rest_of_auth_waits() {
+        let running: Config = "[auth]\npublic_key = \"k4.public.a\"\n\
+                               [auth.scopes]\nblocklist = [\"lists\"]\n"
+            .parse::<Config>()
+            .unwrap();
+        let mut scopes = running.clone();
+        scopes.auth.scopes.blocklist = vec!["ops".into()];
+        scopes.auth.scopes.admin = vec!["ops".into()];
+        scopes.auth.scopes.calibrator = vec!["tuner".into()];
+        let (applied, changed) = scopes.clone().keep_restart_only(&running);
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(applied.auth, scopes.auth);
+
+        // Another `[auth]` key is kept and reported, as today; the scopes
+        // beside it still apply.
+        let mut both = scopes.clone();
+        both.auth.public_key = Some("k4.public.b".into());
+        both.auth.enabled = false;
+        let (applied, changed) = both.keep_restart_only(&running);
+        assert_eq!(changed, ["auth"]);
+        assert_eq!(applied.auth.public_key, running.auth.public_key);
+        assert!(applied.auth.enabled);
+        assert_eq!(applied.auth.scopes, scopes.auth.scopes);
+    }
+
+    #[test]
+    fn app_device_waits_for_a_restart() {
+        let running: Config = "".parse::<Config>().unwrap();
+        let mut new = running.clone();
+        new.app.device = DeviceSpec::Metal(1);
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(changed, ["app.device"]);
+        assert_eq!(applied.app.device, DeviceSpec::Auto);
+    }
+
+    #[test]
+    fn the_cpu_threads_and_the_request_size_wait_for_a_restart_with_the_app_device() {
+        let running: Config =
+            "[inference]\ncpu_threads = 4\n[limits]\nmax_request_bytes = \"8mb\"\n"
+                .parse::<Config>()
+                .unwrap();
+        let mut new = running.clone();
+        new.app.device = DeviceSpec::Cpu;
+        new.inference.cpu_threads = Some(8);
+        new.limits.max_request_bytes = "16mb".into();
+        new.limits.max_text = "1mb".into();
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(
+            changed,
+            [
+                "app.device",
+                "inference.cpu_threads",
+                "limits.max_request_bytes"
+            ]
+        );
+        assert_eq!(applied.app.device, running.app.device);
+        assert_eq!(applied.inference.cpu_threads, Some(4));
+        assert_eq!(applied.limits.max_request_bytes, "8mb");
+        // The other limits apply.
+        assert_eq!(applied.limits.max_text, "1mb");
+    }
+
+    #[test]
+    fn setting_or_unsetting_cpu_threads_waits_for_a_restart() {
+        let unset: Config = "".parse::<Config>().unwrap();
+        let mut set = unset.clone();
+        set.inference.cpu_threads = Some(2);
+        let (applied, changed) = set.clone().keep_restart_only(&unset);
+        assert_eq!(
+            (changed, applied.inference.cpu_threads),
+            (vec!["inference.cpu_threads".to_string()], None)
+        );
+        let (applied, changed) = unset.keep_restart_only(&set);
+        assert_eq!(
+            (changed, applied.inference.cpu_threads),
+            (vec!["inference.cpu_threads".to_string()], Some(2))
+        );
+    }
+
+    fn with_app_device(device: &str, models: &str) -> Config {
+        format!("[app]\ndevice = \"{device}\"\n{models}")
+            .parse::<Config>()
+            .unwrap()
+    }
+
+    const NSFW: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n";
+
+    #[test]
+    fn app_device_resolves_auto_to_the_device_it_opens() {
+        for models in ["", NSFW] {
+            let (device, kind) = with_app_device("auto", models).app_device().unwrap();
+            let expected = match kind {
+                DeviceKind::Cpu => DeviceSpec::Cpu,
+                DeviceKind::Metal => DeviceSpec::Metal(0),
+                DeviceKind::Cuda => DeviceSpec::Cuda(0),
+            };
+            assert_eq!(device, expected, "{models}");
+        }
+    }
+
+    #[test]
+    fn app_device_cpu_resolves_to_the_cpu() {
+        for models in ["", NSFW] {
+            let resolved = with_app_device("cpu", models).app_device().unwrap();
+            assert_eq!(resolved, (DeviceSpec::Cpu, DeviceKind::Cpu), "{models}");
+        }
+    }
+
+    #[test]
+    fn an_app_device_that_cannot_open_is_a_config_error_naming_it_and_never_falls_back() {
+        let error = with_app_device("metal:64", NSFW).app_device().unwrap_err();
+        let EngineError::Config(message) = &error else {
+            panic!("expected a config error, got {error}");
+        };
+        assert!(
+            message.starts_with("model `nsfw`: device `metal:64` from `[app].device` "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_named_app_device_no_enabled_model_uses_is_not_opened() {
+        let disabled = format!("{NSFW}enabled = false\n");
+        for models in ["", disabled.as_str()] {
+            let resolved = with_app_device("metal:64", models).app_device().unwrap();
+            assert_eq!(
+                resolved,
+                (DeviceSpec::Metal(64), DeviceKind::Metal),
+                "{models}"
+            );
+        }
     }
 
     #[test]

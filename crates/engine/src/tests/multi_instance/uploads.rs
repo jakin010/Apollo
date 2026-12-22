@@ -1,137 +1,142 @@
-//! Uploads, which sit on one server's disk while their tasks are in the shared
-//! database: only their own node reads them, and no node touches other files.
+//! Uploads, which sit on one server's disk while their tasks are in the
+//! shared database: a task is pinned to the node its upload is on, only that
+//! node reads it, a dead node's upload fails elsewhere once its grace has
+//! passed, and no node reads or removes other files.
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
-use apollo_domain::{ErrorKind, Input, Item, ItemState, MediaKind, Task, TaskState};
+use apollo_domain::TaskState;
+use apollo_domain::task::{ErrorKind, Input, MediaKind, RunProfile, Task, TaskKind};
+use apollo_storage::dto::TaskInput;
 
-use super::{
-    Fleet, Instance, LEASE, Origin, Reply, SHORT_LEASE, fleet_test, hash_names, pdq_model,
-    wait_until,
-};
-use crate::Submission;
-use crate::testing::{NSFW, ppm};
+use super::{Call, LEASE, Origin, Reply, SHORT_LEASE, fleet_test, shared_fleet_test, wait_until};
+use crate::testing::config::CLASSIFY;
+use crate::testing::ppm;
+
+/// The files in `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_starting_instance_keeps_an_upload_in_progress() {
-    fleet_test(|fleet| async move {
-        // Both servers use one cache directory (e.g. shared storage for the
-        // model weights).
+async fn a_first_maintenance_pass_keeps_another_instances_upload_in_progress() {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
+        // Both servers use one cache directory (shared storage for the model
+        // weights, say).
         let shared = tempfile::tempdir().unwrap();
-        let a = fleet.start_in("a", NSFW, shared.path()).await;
-        // An upload is arriving at A when B starts; another, two hours old,
-        // is an orphan.
-        let path = a.stage(b"not an image");
-        let orphan = a.stage(b"orphan");
+        let uploads = shared.path().join("uploads");
+        let a = fleet.start_in("a", CLASSIFY, shared.path()).await;
+        let b = fleet.start_in("b", CLASSIFY, shared.path()).await;
+        // An orphan two hours old.
+        std::fs::create_dir_all(&uploads).unwrap();
+        let orphan = uploads.join("orphan.bin");
+        std::fs::write(&orphan, b"orphan").unwrap();
         std::fs::File::options()
             .write(true)
             .open(&orphan)
             .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
             .unwrap();
-        let b = fleet.start_in("b", NSFW, shared.path()).await;
-        b.recover().await;
-        let (kept, swept) = (path.exists(), !orphan.exists());
+        // An upload has arrived at A, whose task isn't stored yet.
+        let create = a.hold_storage(1, |c| matches!(c, Call::CreateTask(_)));
+        let submit = a.spawn(|f| async move {
+            f.classify(
+                apollo_domain::plan::PlanChoice::Named("classify".into()),
+                apollo_domain::MediaKind::Image,
+                ppm(8, 8, 1),
+            )
+            .await
+            .unwrap()
+        });
+        create.entered("a stores the task").await;
+        let staged: Vec<PathBuf> = files(&uploads)
+            .into_iter()
+            .filter(|path| *path != orphan)
+            .collect();
+        assert_eq!(staged.len(), 1, "{backend}: A's upload: {staged:?}");
 
-        let t = a.submit(Submission::uploaded(&path)).await.id;
-        a.wait_idle().await;
-        fleet.log.delivered("a", &t).await;
-        let error = fleet.task(&t).await.items[0].error.clone().unwrap();
+        // B's first maintenance pass, as at its start.
+        b.on(|f| async move { f.maintenance_pass(true).await })
+            .await;
+        let (kept, swept) = (staged[0].exists(), !orphan.exists());
+        create.release();
+        let id = submit.await.unwrap();
+        let task = fleet.finished(&id).await;
+        a.idle().await;
+        b.idle().await;
 
         assert_eq!(
-            (kept, swept, error.kind),
-            (true, true, ErrorKind::Decode),
-            "B's start deleted A's upload in progress: (kept, the old orphan \
-             swept, A's item error kind); A's error: {}",
-            error.message
+            (kept, swept, task.state),
+            (true, true, TaskState::Completed),
+            "{backend}: (A's upload kept, the old orphan swept, A's task read \
+             its upload): {task:?}"
         );
     })
     .await;
 }
 
-/// A dead instance A with an upload task `t` and a plain one `c` (an http
-/// input, unpinned), both waiting for A's only slot when A crashed; B running.
-async fn dead_with_an_upload(
-    fleet: &Fleet, origin: &Origin,
-) -> (Instance, String, String, Option<tempfile::TempDir>) {
-    let toml = format!("{SHORT_LEASE}{NSFW}");
-    let b = fleet.start("b", &toml).await;
-    b.recover().await;
-    let a = fleet
-        .start("a", &format!("[app]\nmax_concurrent = 1\n{toml}"))
-        .await;
-    let slot = a.engine.inner.gate.clone().acquire(0).await;
-    let t = a
-        .submit(Submission::uploaded(&a.stage(b"not an image")))
-        .await
-        .id;
-    let c = a
-        .submit(Submission::image_at(&origin.url("/c.png")))
-        .await
-        .id;
-    wait_until("a's items wait for a slot", || a.slots_waiting() == 2).await;
-    let disk = a.crash();
-    drop(slot);
-    (b, t, c, disk)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_upload_to_a_dead_instance_fails_elsewhere_at_once() {
-    fleet_test(|fleet| async move {
+async fn a_dead_instances_upload_is_left_within_its_grace_and_failed_after_it() {
+    shared_fleet_test(async |fleet| {
         let origin = Origin::start();
-        let (b, t, c, _disk) = dead_with_an_upload(&fleet, &origin).await;
-        // Both leases lapsed, within the upload's grace.
-        fleet.db.expire_lease(&t, LEASE).await;
-        fleet.db.expire_lease(&c, LEASE).await;
+        let toml = format!("{SHORT_LEASE}{CLASSIFY}");
+        let b = fleet.start("b", &toml).await;
+        b.recover().await;
+        // A dies with an upload task `t` and a plain one `c` (a URL input,
+        // unpinned) unfinished.
+        let a = fleet.start("a", &toml).await;
+        let node = a.fixture.node().to_string();
+        let start = a.hold_processing();
+        let t = a.classify(ppm(8, 8, 1)).await;
+        start.entered("a starts the upload task").await;
+        let c = a.classify_url(&origin.url("/c.ppm")).await;
+        let _download = origin.next("a downloads the plain task's input").await;
+        a.crash();
+        let crashed = Instant::now();
 
-        // B takes the plain task over...
+        // B takes the plain task over once A's lease lapsed...
         let download = origin.next("b takes the plain task over").await;
-        assert_eq!(download.path, "/c.png");
-        download.reply(Reply::Garbage);
-        b.wait_idle().await;
-        fleet.log.settled("b", &c).await;
-        // ...and, a few passes on, has left the upload alone.
+        assert_eq!(download.path, "/c.ppm");
+        download.reply(Reply::Body(ppm(8, 8, 2)));
+        assert_eq!(fleet.finished(&c).await.state, TaskState::Completed);
+        // ...and, a lease on, has left the upload alone. A fixed wait, for
+        // something that must not happen.
         tokio::time::sleep(LEASE).await;
         let task = fleet.task(&t).await;
-        let claims = fleet.log.claims("b", &t);
-
         assert!(
-            !task.state.is_terminal() && claims == 0,
-            "B took over a task uploaded to A within its grace: {:?}, B's claims {claims}",
-            task.items[0].error
+            !task.state.is_terminal() && fleet.log.claims("b", &t) == 0,
+            "B took over a task uploaded to A within its grace: {task:?}"
         );
-    })
-    .await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dead_instances_upload_fails_after_its_grace() {
-    fleet_test(|fleet| async move {
-        let origin = Origin::start();
-        let (b, t, c, _disk) = dead_with_an_upload(&fleet, &origin).await;
-        // A has been gone longer than the grace (ten leases).
-        fleet.db.expire_lease(&t, 20 * LEASE).await;
-        fleet.db.expire_lease(&c, LEASE).await;
-        origin
-            .next("b takes the plain task over")
-            .await
-            .reply(Reply::Garbage);
-        fleet.log.delivered("b", &t).await;
-        b.wait_idle().await;
-        fleet.log.settled("b", &c).await;
-        let task = fleet.task(&t).await;
-        let error = task.items[0].error.clone().unwrap();
-
+        // Past the grace (ten leases), B fails it without reading it: no
+        // sooner than nine leases after the crash, a lease of slack for when
+        // A last renewed.
+        let task = fleet.finished(&t).await;
+        let failed_after = crashed.elapsed();
+        assert!(
+            failed_after >= 9 * LEASE,
+            "B failed the upload task {failed_after:?} after A's crash, within its grace"
+        );
+        b.idle().await;
+        let error = task.error.clone().expect("the task's error");
         assert_eq!(
             (task.state, error.kind, fleet.log.finished(&t)),
             (
                 TaskState::Failed,
                 ErrorKind::Fetch,
                 vec![("b", TaskState::Failed)]
-            )
+            ),
+            "{error:?}"
         );
         assert!(
-            error.message.contains("uploaded to node a"),
+            error
+                .message
+                .contains(&format!("was uploaded to node {node}")),
             "{}",
             error.message
         );
@@ -141,113 +146,93 @@ async fn a_dead_instances_upload_fails_after_its_grace() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_upload_whose_node_died_is_finished_as_cancelled() {
-    fleet_test(|fleet| async move {
-        let origin = Origin::start();
-        let (b, t, c, _disk) = dead_with_an_upload(&fleet, &origin).await;
-        // Cancelled through B; A's lease lapses, well within the upload's
-        // grace: finishing it as cancelled reads no input, so B does it.
-        b.cancel(&t).await;
-        fleet.db.expire_lease(&t, LEASE).await;
-        fleet.log.delivered("b", &t).await;
-        let task = fleet.task(&t).await;
-        fleet.db.expire_lease(&c, LEASE).await;
-        origin
-            .next("b takes the plain task over")
-            .await
-            .reply(Reply::Garbage);
-        b.wait_idle().await;
-        fleet.log.settled("b", &c).await;
-
-        assert_eq!(
-            (task.state, task.items[0].state, fleet.log.finished(&t)),
-            (
-                TaskState::Cancelled,
-                ItemState::Cancelled,
-                vec![("b", TaskState::Cancelled)]
-            )
-        );
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_node_takes_its_own_pinned_task_back_even_when_full() {
-    fleet_test(|fleet| async move {
-        let origin = Origin::start();
-        let toml = format!("[app]\nmax_concurrent = 1\nmax_pending = 1\n{SHORT_LEASE}{NSFW}");
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
+        let toml = format!("{SHORT_LEASE}{CLASSIFY}");
         let a = fleet.start("a", &toml).await;
-        let slot = a.engine.inner.gate.clone().acquire(0).await;
-        let t = a
-            .submit(Submission::uploaded(&a.stage(b"not an image")))
-            .await
-            .id;
-        wait_until("a's item waits for a slot", || a.slots_waiting() == 1).await;
-        let disk = a.crash().unwrap();
-        drop(slot);
-        fleet.db.expire_lease(&t, LEASE).await;
+        let start = a.hold_processing();
+        let t = a.classify(ppm(8, 8, 1)).await;
+        start.entered("a starts the upload task").await;
+        a.crash();
 
-        // A comes back (same node, same disk), and is full at once: no room
-        // for new work, though a slot is free.
-        let full = format!("[app]\nmax_concurrent = 2\nmax_pending = 1\n{SHORT_LEASE}{NSFW}");
-        let back = fleet.start_in("a", &full, disk.path()).await;
-        back.submit(Submission::image_at(&origin.url("/busy.png")))
-            .await;
-        let busy = origin.next("a downloads its new work").await;
-        let room = back
-            .on(|e| async move {
-                let probe = Submission::local_file();
-                e.check_submission(&probe.input, &probe.run).is_ok()
-            })
-            .await;
-        assert!(!room, "full");
-        back.recover().await;
-        fleet.log.delivered("a", &t).await;
-        let error = fleet.task(&t).await.items[0].error.clone().unwrap();
-        busy.reply(Reply::Garbage);
-        back.wait_idle().await;
+        // Cancelled through B, well within the upload's grace: finishing it
+        // as cancelled reads no input, so B does it (at its start on SQLite,
+        // once A's lease lapsed on a shared database).
+        let b = fleet.start("b", &toml).await;
+        b.cancel(&t).await;
+        b.recover().await;
+        let task = fleet.finished(&t).await;
+        b.idle().await;
 
-        // It ran it: its upload was read (and isn't an image).
-        assert_eq!(error.kind, ErrorKind::Decode, "{}", error.message);
+        assert_eq!(task.state, TaskState::Cancelled, "{backend}: {task:?}");
+        assert_eq!(
+            fleet.log.finished(&t),
+            [("b", TaskState::Cancelled)],
+            "{backend}: the task's FINISHED webhooks"
+        );
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_row_cannot_name_a_file_outside_the_uploads() {
-    fleet_test(|fleet| async move {
-        let lists = tempfile::tempdir().unwrap();
-        let b = fleet
-            .start("b", &pdq_model(lists.path(), "ab", 1, "known"))
-            .await;
-        // An image, so a result for it shows B read it.
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
+        let b = fleet.start("b", CLASSIFY).await;
+        // The revision of `classify`, stored by a task B ran.
+        let earlier = b.classify(ppm(8, 8, 1)).await;
+        let revision = fleet.finished(&earlier).await.revision;
+        b.idle().await;
+        // An image, so a result for it would show B read it.
         let elsewhere = tempfile::tempdir().unwrap();
         let file = elsewhere.path().join("private.ppm");
-        std::fs::write(&file, ppm(32, 32, 3)).unwrap();
+        std::fs::write(&file, ppm(8, 8, 3)).unwrap();
         // Whoever can write to the shared database adds a task pointing there.
         let task = Task::new(
             uuid::Uuid::new_v4().to_string(),
-            vec![Item::new(
-                Input::Bytes {
-                    path: file.clone(),
-                    kind: MediaKind::Image,
-                },
-                vec!["hash".into()],
-                None,
-            )],
+            TaskKind::Classify,
+            revision,
+            RunProfile::Normal,
             None,
         );
-        fleet.store.create_task(&task, None, None).await.unwrap();
+        let input = TaskInput::new(Input::Bytes {
+            path: file.clone(),
+            kind: MediaKind::Image,
+        });
+        fleet
+            .store
+            .create_task(&task, &input, None, None)
+            .await
+            .unwrap();
 
-        assert_eq!(b.recover().await, 1);
-        b.wait_idle().await;
-        fleet.log.delivered("b", &task.id).await;
-        let task = fleet.task(&task.id).await;
+        assert_eq!(b.recover().await, 1, "{backend}: B resumed the task");
+        let finished = fleet.finished(&task.id).await;
+        wait_until("b delivers the task's FINISHED webhook", async || {
+            !fleet.log.finished(&task.id).is_empty()
+        })
+        .await;
+        b.idle().await;
+        let results = fleet.store.results(&task.id).await.unwrap();
+        let read = results.iter().any(|(_, update)| update.value.is_some());
+        let refused = finished
+            .error
+            .iter()
+            .chain(
+                results
+                    .iter()
+                    .filter_map(|(_, update)| update.error.as_ref()),
+            )
+            .any(|error| {
+                error
+                    .message
+                    .contains("is not an upload this server staged")
+            });
 
         assert_eq!(
-            (file.exists(), hash_names(&task)),
-            (true, None),
-            "B read a file outside its upload directory, classified it and \
-             deleted it: (file kept, B's result for it)"
+            (file.exists(), read, refused),
+            (true, false, true),
+            "{backend}: B read a file outside its upload folder or removed it \
+             (file kept, a value for it, refused): {finished:?}, {results:?}"
         );
     })
     .await;

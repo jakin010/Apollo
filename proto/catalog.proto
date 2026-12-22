@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package apollo.v1;
+
+import "common.proto";
+
+// =============================================================================
+// Catalog service — implemented by the apollo server.
+//
+// The models this instance has configured, as plans and Classify requests
+// name them.
+// =============================================================================
+
+service Catalog {
+  rpc Get (CatalogRequest) returns (CatalogReply);
+}
+
+message CatalogRequest {}
+
+message CatalogReply {
+  repeated CatalogModel models = 1;
+}
+
+message CatalogModel {
+  // The model's name, as configured.
+  string name = 1;
+  // e.g. "vit", "siglip", "pdq", "bert".
+  string architecture = 2;
+  // The kind of input the model reads: IMAGE (also run over a video's
+  // sampled frames) or TEXT.
+  MediaKind modality = 3;
+  // The model's labels, when they are known.
+  repeated Label labels = 4;
+  // The labels are not known yet (the repo's config.json is not downloaded
+  // yet, say); `labels` is empty until they are. A model that gives text
+  // (OCR) has no labels and is never pending.
+  bool labels_pending = 5;
+  // The Hugging Face repo the weights come from; empty for a model loaded
+  // from a local `path`.
+  string repo = 6;
+  // The repo revision the weights come from; empty for a `path` model.
+  string revision = 7;
+  // The device the model runs on, as resolved at load: e.g. "cpu",
+  // "metal", "cuda:1" (ordinal 0 has no suffix); empty for a disabled
+  // model.
+  string device = 8;
+}
+
+message Label {
+  uint32 id = 1;
+  string name = 2;
+}

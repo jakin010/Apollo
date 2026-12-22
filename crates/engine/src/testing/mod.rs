@@ -1,45 +1,58 @@
-//! Test helpers for code that drives an [`Engine`](crate::Engine), compiled for
-//! this crate's tests and with the `test-util` feature (enabled only by other
-//! crates' dev-dependencies).
+//! Test helpers, compiled for this crate's tests and with the `test-util`
+//! feature (enabled only by other crates' dev-dependencies).
+//!
+//! - `config`      — Plan configs over the tiny models, and `pdq` model
+//!   configs
+//! - `store`       — the new store on a throwaway SQLite file or SurrealDB
+//!   database
+//! - `live`        — a `Live` snapshot with the new workers over the tiny models
+//! - `fixture`     — the new path composed: store, `Live`, submit, scheduler,
+//!   runner and webhooks
+//! - `fail_finish` — the new store failing finishes, hash writes and deletes
+//! - `recorder`    — a webhook receiver of the new sink that records events
+//! - `held_create` — the new store holding task creates
+//! - `stalled`     — the new store waiting while the database is unreachable
+//! - `offline_engine` — the engine handle with label downloads that never
+//!   leave the machine
+//! - `held_load`   — the engine handle whose workers call a hook before each
+//!   load, and the hook that holds a model's loads
+//! - `input`       — test images
+//! - `hash`        — the PDQ hashes and distances of test images
+//! - `wait`        — waiting for a condition within a limit
 
 #[cfg(test)]
-mod config;
-mod fail_finish;
-#[cfg(test)]
-mod fixture;
+pub(crate) mod config;
+pub mod fail_finish;
+pub mod fixture;
 #[cfg(test)]
 mod hash;
-mod held_create;
-mod held_load;
+pub mod held_create;
+pub mod held_load;
 #[cfg(test)]
 mod input;
-mod offline_engine;
 #[cfg(test)]
-mod recorder;
-mod stalled;
+pub(crate) mod live;
+pub mod offline_engine;
+pub mod recorder;
+pub mod stalled;
 #[cfg(test)]
-mod task;
+pub(crate) mod store;
 #[cfg(test)]
 mod wait;
 
 #[cfg(test)]
-pub(crate) use config::{
-    LIMITED, NSFW, PIPELINE, REDELIVERY, config_in, gated_pipeline, pdq_config, pdq_db_config,
-};
-pub use fail_finish::FailFinish;
+mod tests;
+
 #[cfg(test)]
-pub(crate) use fixture::Fixture;
+pub(crate) use config::{config_at, pdq_config, pdq_db_config};
+pub use fail_finish::FailFinish;
 #[cfg(test)]
 pub(crate) use hash::{pdq_distance, pdq_hex};
 pub use held_create::HeldCreate;
 pub use held_load::{HeldLoad, engine_with_load_hook};
 #[cfg(test)]
-pub(crate) use input::{image, ppm};
+pub(crate) use input::ppm;
 pub use offline_engine::{offline_engine, offline_engine_with_lifecycle};
-#[cfg(test)]
-pub(crate) use recorder::Recorder;
 pub use stalled::{StallGate, Stalled};
 #[cfg(test)]
-pub(crate) use task::{PLANTED, crashed_claim, task};
-#[cfg(test)]
-pub(crate) use wait::{WAIT, wait_terminal, wait_within};
+pub(crate) use wait::{WAIT, wait_within};

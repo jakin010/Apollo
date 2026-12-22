@@ -1,5 +1,7 @@
 //! Engine error type.
 
+use std::time::Duration;
+
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_media::MediaError;
 
@@ -101,9 +103,40 @@ pub enum EngineError {
     /// was written (say, a blocklist write from a task that hasn't finished).
     #[error("{0}")]
     Precondition(String),
+
+    #[error("plan `{0}` is not configured")]
+    UnknownPlan(String),
+
+    /// A plan a `stop_if` check disabled when its model's labels arrived.
+    #[error("plan `{}` is disabled: {}", .0.plan, .0.problem)]
+    PlanDisabled(apollo_config::PlanError),
+
+    /// A repeat of a `request_id` whose task was made from another request.
+    #[error("request_id `{0}` belongs to a classify task with other content")]
+    RequestConflict(String),
+
+    /// An upload whose size or BLAKE3 is not what the request expected.
+    #[error("{0}")]
+    UploadMismatch(String),
+
+    /// Staging an upload failed: the folder or the file.
+    #[error("upload: {0}")]
+    Upload(String),
 }
 
 impl EngineError {
+    pub(crate) fn audio_unsupported() -> Self {
+        Self::Incompatible("audio inputs are not supported yet".into())
+    }
+
+    /// Model `label`'s weights did not load within `limit`.
+    pub(crate) fn load_timed_out(label: &str, limit: Duration) -> Self {
+        Self::ModelUnavailable(format!(
+            "model '{label}' did not load within {}s",
+            limit.as_secs()
+        ))
+    }
+
     /// The error for a list that isn't in the database.
     pub(crate) fn missing_list(name: &str) -> Self {
         Self::Blocklist(format!(
@@ -143,6 +176,7 @@ impl EngineError {
             | EngineError::Timeout(_)
             | EngineError::WorkerGone
             | EngineError::Blocklist(_)
+            | EngineError::Upload(_)
             | EngineError::Join(_) => true,
             EngineError::UnknownModel(_)
             | EngineError::Incompatible(_)
@@ -154,6 +188,10 @@ impl EngineError {
             | EngineError::ListFull(_)
             | EngineError::Invalid(_)
             | EngineError::Precondition(_)
+            | EngineError::UnknownPlan(_)
+            | EngineError::PlanDisabled(_)
+            | EngineError::RequestConflict(_)
+            | EngineError::UploadMismatch(_)
             | EngineError::ShuttingDown => false,
         }
     }

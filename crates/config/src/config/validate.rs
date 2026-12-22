@@ -27,8 +27,11 @@ impl Config {
         }
         let labels = self.check_models(&mut errs);
         self.check_shared_lists(&mut errs);
-        for (name, pipeline) in &self.pipelines {
-            pipeline.validate(name, &self.models, &labels, &mut errs);
+        let catalog = self.catalog_with(&labels, &mut errs);
+        for (name, plan) in &self.plans {
+            if let Err(e) = plan.compile(name, &catalog) {
+                errs.push(e.to_string());
+            }
         }
 
         if let Some(tls) = &self.tls {
@@ -46,15 +49,12 @@ impl Config {
             }
         }
 
-        if self
-            .auth
-            .blocklist_subjects
-            .iter()
-            .any(std::string::String::is_empty)
-        {
-            errs.push(
-                "auth.blocklist_subjects: a subject can't be empty (tokens always have one)".into(),
-            );
+        for (scope, subjects) in self.auth.scopes.named() {
+            if subjects.iter().any(String::is_empty) {
+                errs.push(format!(
+                    "auth.scopes.{scope}: a subject can't be empty (tokens always have one)"
+                ));
+            }
         }
 
         if !(1..=3600).contains(&self.database.lease_secs) {
@@ -107,6 +107,12 @@ impl Config {
             ));
         }
 
+        if self.inference.cpu_threads == Some(0) {
+            errs.push(
+                "inference.cpu_threads must be at least 1; leave it out for the default count"
+                    .into(),
+            );
+        }
         if self.app.max_concurrent == 0 {
             errs.push("app.max_concurrent must be at least 1".into());
         }
@@ -128,6 +134,7 @@ impl Config {
             ("app.max_memory", &self.app.max_memory),
             ("limits.max_download", &self.limits.max_download),
             ("limits.max_text", &self.limits.max_text),
+            ("limits.max_request_bytes", &self.limits.max_request_bytes),
         ] {
             if let Err(e) = crate::values::parse_size(value) {
                 errs.push(format!("{key}: {e}"));
@@ -165,9 +172,9 @@ impl Config {
     }
 
     /// Each model: how it fits the strategy it names, then its own checks.
-    /// Returns the labels each model configures in `id2label` or
-    /// `labels_file`, for the pipeline checks.
-    fn check_models(&self, errs: &mut Vec<String>) -> BTreeMap<String, LabelMap> {
+    /// Returns the labels each model configures in `id2label`, `labels_file`
+    /// or its `path` folder's `config.json`, for the plan checks.
+    pub(super) fn check_models(&self, errs: &mut Vec<String>) -> BTreeMap<String, LabelMap> {
         let mut labels = BTreeMap::new();
         for (label, model) in &self.models {
             if let Some(vs) = &model.video_strategy

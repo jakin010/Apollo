@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 apollo-domain = { path = "../domain" }
 apollo-config = { path = "../config" }
+# A `path` model's files by content (F-004/R-43).
+blake3 = "1.8"
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
@@ -22,12 +24,15 @@ tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 ureq = { version = "3", default-features = false }
 
 # Metal ships with macOS, so compile it in automatically there — no feature flag
-# required. The runtime device selector still falls back to CPU if Metal can't
-# initialize. (This dependency entry is inert on non-macOS targets.)
+# required. `auto` skips Metal when it can't open; a named Metal device that
+# can't open is a config error. (This dependency entry is inert on non-macOS
+# targets.)
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11", features = ["metal"] }
 candle-nn = { version = "0.11", features = ["metal"] }
 candle-transformers = { version = "0.11", features = ["metal"] }
+# The Metal device count, so `metal:N` past it is a clear config error.
+candle-metal-kernels = "0.11"
 
 [features]
 # CUDA is opt-in: it needs the NVIDIA toolkit and only builds on Linux/Windows.
@@ -53,6 +58,18 @@ test-util = ["dep:tempfile"]
 
 [dev-dependencies]
 tempfile = "3"
+# `apollo_inference::testing` for this crate's own tests in `tests/`.
+apollo-inference = { path = ".", features = ["test-util"] }
+
+# `metal_memory` reads the process's `phys_footprint` with `proc_pid_rusage`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"
+
+# Reads process-wide memory counters, so it runs alone on the main thread,
+# without the test harness's threads (F-004/R-36).
+[[test]]
+name = "metal_memory"
+harness = false
 
 [lints]
 workspace = true

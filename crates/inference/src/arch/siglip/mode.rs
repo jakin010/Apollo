@@ -36,7 +36,17 @@ impl Mode {
                 threshold,
                 max_results,
                 children,
-            } => Self::taxonomy(row, *threshold, *max_results, children),
+            } => Self::taxonomy(row, *threshold, *max_results, children, true),
+        }
+    }
+
+    /// Every label's score of one image, whatever the mode's threshold,
+    /// `max_results` and taxonomy child thresholds: what a calibration run
+    /// reads.
+    pub(super) fn every_score(&self, row: &[f32], labels: &[Label]) -> Classification {
+        match self {
+            Self::Flat { .. } => Self::flat(row, labels, 0.0, None),
+            Self::Taxonomy { children, .. } => Self::taxonomy(row, 0.0, None, children, false),
         }
     }
 
@@ -63,9 +73,11 @@ impl Mode {
     /// `threshold` (or the model's `threshold` when they set none), and return them
     /// flat in `predictions` (highest first, capped by `max_results`; `label` is the
     /// child id). The per-parent grouping is left to the caller, who can
-    /// reconstruct it from the taxonomy.
+    /// reconstruct it from the taxonomy. Without `child_thresholds` every
+    /// child is held to `threshold`.
     fn taxonomy(
         row: &[f32], threshold: f32, max_results: Option<usize>, children: &[TaxonChild],
+        child_thresholds: bool,
     ) -> Classification {
         let mut predictions = children
             .iter()
@@ -74,8 +86,11 @@ impl Mode {
                 let score = child.aggregation.pool(slice, slice.len());
                 let score = calibrated(score);
                 // A child's own threshold replaces the model's.
-                (score >= child.threshold.unwrap_or(threshold))
-                    .then(|| Prediction::new(child.id, child.name.clone(), score))
+                let threshold = child
+                    .threshold
+                    .filter(|_| child_thresholds)
+                    .unwrap_or(threshold);
+                (score >= threshold).then(|| Prediction::new(child.id, child.name.clone(), score))
             })
             .collect::<Vec<_>>();
         predictions.sort_by(Prediction::by_score);

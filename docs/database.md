@@ -1,10 +1,8 @@
 # Database & persistence
 
-Apollo persists the **entire task lifecycle**, so work survives restarts and interrupted video scans resume from where they stopped. Persistence is tracked at **per‑`(item, model)`** granularity — a crash mid‑task doesn't redo already‑completed pieces — with individual classified video frames checkpointed for fine‑grained resume. The same storage layer also holds the optional result cache and the webhook delivery flag.
+Apollo stores the **whole task lifecycle**, so work survives restarts and interrupted video scans resume from where they stopped. A task's results are stored per **slot**, one step over one unit (a Classify task has one unit, part 0), so a run that stops part-way doesn't redo the steps it finished, and the classified samples of a video scan are checkpointed as they come, so a resumed scan doesn't classify them again. The same store holds the compiled plans tasks run, the FINISHED webhook events still to send, the optional result cache, the PDQ blocklists and the shared auth tables.
 
-> **Storage keeps an item layer; the wire API does not.** Each request submits a single input, so the gRPC/webhook `Task` reports one result directly (`Task → Models → Model`, see [grpc-api.md](./grpc-api.md#result-messages)). Internally the engine still models that input as an *item* — the unit of fetch, retry (`RETRYING`), and resume — which is why the schema below is `(item, model)`-grained.
-
-All of this sits behind one `Storage` trait; the `[database].backend` setting selects the implementation at startup, and `open()` runs schema migrations before the server begins serving.
+The store is the `Storage` trait of `apollo-storage`, which combines one trait per concern (`TaskStore`, `TaskInputStore`, `RevisionStore`, `ResultStore`, `SampleStore`, `LeaseStore`, `OutboxStore`, `CacheStore`, `BlocklistStore`, `AuthStore`; `crates/storage/src/store/`). Each backend implements every concern in a file of its own (`crates/storage/src/backends/{sqlite,surreal}/<concern>.rs`), with its schema in `schema.rs`. The `[database].backend` setting selects the backend at startup, and opening it creates the schema before the server begins serving.
 
 ---
 
@@ -13,7 +11,7 @@ All of this sits behind one `Storage` trait; the `[database].backend` setting se
 | Backend | Status | Notes |
 |---------|--------|-------|
 | **`sqlite`** | Implemented (default) | Embedded file database. Best for single‑node deployments. |
-| **`surrealdb`** | Implemented | Remote SurrealDB 4.x (tested with 4.0.2) over `ws(s)://` / `http(s)://`. |
+| **`surrealdb`** | Implemented | Remote SurrealDB 4.x (tested with 4.0.2) over `ws(s)://` / `http(s)://`. Instances can share one. |
 | **`postgres`** | Future seam | Config shape exists; selecting it is refused when the config is checked, as not supported yet. |
 
 Selection and per‑backend settings live under `[database]` — see [configuration.md → Database](./configuration.md#database--persistence). Choosing `surrealdb` requires its matching sub‑section.
@@ -32,113 +30,160 @@ max_connections = 5
 
 ---
 
-## Migrations
+## Schema creation
 
-Migrations are **idempotent** and run automatically inside `open()` at startup, in one transaction, before the gRPC server starts. There is no separate migrate command and no schema‑version table — the schema is created with `IF NOT EXISTS` guards, so starting against an up‑to‑date database changes nothing. A migration that rewrites data runs once: clearing the reference of tombstones written before removals dropped it (see [`pdq_list` and `pdq_entry`](#pdq_list-and-pdq_entry)).
+Opening the store creates the schema with `IF NOT EXISTS` guards, in one transaction on SQLite, before the gRPC server starts. There is no separate migrate command and no schema‑version table: starting against a database that has the schema changes nothing.
+
+The schema is fresh: it does not read or migrate the tables of earlier Apollo versions. A database that holds one of the item-era tables (`items`, `model_results` or `frames` on SQLite; `item`, `model_result` or `frame` on SurrealDB) is refused at startup (``the database holds the item-era table `items`; the store needs a new database``). Point `[database.sqlite].path`, or the SurrealDB namespace or database, at a new one; the old one can be kept for its results, or removed.
 
 ---
 
 ## What is stored, and how
 
-Values are stored in backend‑native columns where it helps queries (ids, states, timestamps, flags) and as **JSON** where the shape is rich:
+Values are stored in backend‑native columns where queries need them (ids, states, timestamps, flags) and as **JSON** where the shape is rich:
 
-- **Lifecycle states** (`TaskState`, `ItemState`, `ModelState`) are stored as their lowercase string tokens (`queued`, `processing`, `completed`, `retrying`, `done`, `skipped`, `failed`, `cancelled`, and for a task `deleted`).
-- **Model outputs** (`Classification` / `Scan` / `Text`) and **cache entries** are stored as serialized JSON. Outputs stored before the API redesign (`FrameScan` with `frames`) still read back.
-- **Errors** (the typed `TaskError`: a category + message) are stored as JSON; a value that doesn't parse is read back as an uncategorized error carrying the raw text.
-- **Timestamps** (`created_at` / `updated_at`) are UNIX seconds.
+- **States** are stored as lowercase tokens: a task's `queued`, `processing`, `completed`, `failed`, `cancelled` or `deleted`; a step's `queued`, `running`, `done`, `failed`, `skipped` or `cancelled`. A skipped step's reason is `gated:<step>`, the step whose `stop_if` gate fired.
+- **Values** (`Classification`, `Scan`, `Text`) are stored as JSON, a scan without its samples (they have their own table).
+- **Errors** (a category and a message) are stored as JSON; a value that doesn't parse is read back as an uncategorized error carrying the raw text.
+- **Times** are unix seconds, except lease and claim expiries: milliseconds on the database's clock in SQLite, datetimes on the database's clock in SurrealDB.
 
 ---
 
-## SQLite schema
+## Tables
 
-Ten tables. `tasks → items → model_results → frames` form a cascade (removing a task's row removes everything under it); `cache` and `url_cache`, `auth_key` and `revocations`, and `pdq_list` and `pdq_entry` are independent.
+The tables are the same in both backends, with the same columns (SurrealDB's are schemaless records whose fields are the columns below; see [SurrealDB](#surrealdb)) and the same names, but one: the revocations table is `revocations` on SQLite and `revocation` on SurrealDB.
+
+| Table | Holds | Concern |
+|-------|-------|---------|
+| [`tasks`](#tasks) | One row per task: who submitted it, its request, its state, the plan revision it runs, its lease. | task, lease |
+| [`task_inputs`](#task_inputs) | The task's input: a URL, inline text, or a staged upload's path. | task_input |
+| [`revisions`](#revisions) | Compiled plans, by hash. | revision |
+| [`results`](#results) | One row per slot: a step's state, value, what fired, its model revision. | result |
+| [`samples`](#samples) | The classified samples of a scan, its checkpoint. | sample |
+| [`outbox`](#outbox) | The task's one FINISHED webhook event, with its delivery claim. | outbox |
+| [`cache`, `url_cache`](#cache-and-url_cache) | The result cache, and URL hints. | cache |
+| [`auth_key`, `revocations`](#auth_key-and-revocations) (`revocation` on SurrealDB) | The shared public key and token revocations. | auth |
+| [`pdq_list`, `pdq_entry`](#pdq_list-and-pdq_entry) | The PDQ blocklists. | blocklist |
+
+On SQLite, `task_inputs`, `results`, `samples` and `outbox` reference `tasks(id)` with `ON DELETE CASCADE`; SurrealDB has no foreign keys, so removing a task removes those records itself. `revisions`, the caches, the auth tables and the blocklists are independent of any task.
 
 ### `tasks`
 
-One row per submission.
-
 | Column | Type | Notes |
 |--------|------|-------|
-| `id` | TEXT | Primary key (the task id). |
-| `state` | TEXT | `TaskState` token. `deleted` marks a [tombstone](#deleted-tasks). |
-| `owner` | TEXT | Subject of the token that submitted the task (`NULL` when auth was disabled). Only that subject or an admin can read / cancel / delete / list it. |
-| `attempts` | INTEGER | Crash‑interrupted resume count; a task is failed once this exceeds the cap (poison‑task guard). A takeover counts one only when the claim it replaces was never handed back (its runner crashed); a graceful stop hands claims back (within 5 s), so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
-| `claim` | TEXT | The current runner's token. Its writes apply only while this is still its token. `NULL` when handed back, or for a task stored before leases. |
-| `claimed_by` | TEXT | Who holds the claim: `<node>/<process>`. |
-| `lease_until` | INTEGER | When the claim lapses unless renewed (milliseconds, on the database's clock). |
-| `pin` | TEXT | The node whose upload or local file the task reads, if any: only it may run the task. |
+| `id` | TEXT | Primary key (the task id, a random UUID). |
+| `kind` | TEXT | `classify`. |
+| `owner` | TEXT | Subject of the token that submitted the task (`NULL` when auth was disabled). Only that subject or an `admin`-scope caller can read, cancel, delete or list it. |
+| `request_id` | TEXT | The client's idempotency key, if any. Unique per owner (`idx_tasks_owner_request`; tasks without an owner have `idx_tasks_anonymous_request`), so two submissions with one key store one task. |
+| `request_hash` | TEXT | Lowercase-hex BLAKE3 of the canonical request, which tells a repeat of the `request_id` from a request with other content ([grpc-api.md → Idempotency](./grpc-api.md#idempotency)). |
+| `state` | TEXT | The task's state token. `deleted` marks a [tombstone](#deleted-tasks). |
+| `revision` | TEXT | The hash of the compiled plan the task runs, a [`revisions`](#revisions) row. |
+| `profile` | TEXT | `normal` or `calibration`. |
 | `metadata_json` | TEXT | The client's `metadata` as a JSON object (`NULL` when empty). |
-| `request_id` | TEXT | The client's idempotency key, if any. |
-| `created_at` / `updated_at` | INTEGER | UNIX seconds. |
-| `finished_at` | INTEGER | UNIX seconds when the task first reached a terminal state; `NULL` until then, and on a tombstone (its `updated_at` is when it was deleted). |
+| `deadline_at` | INTEGER | Reserved; not written yet. |
+| `cancel_requested` | INTEGER | 0/1 — `Cancel` asked for it; a run stops at its next check, and an instance that claims it finishes it cancelled. |
+| `attempts` | INTEGER | Takeovers of a claim that was never handed back (its runner crashed). A task whose holders crashed more than 3 times is failed as poison (`task interrupted by 3 crashes; giving up`). A graceful stop hands claims back, so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
+| `error` | TEXT | Why the task failed, as JSON, when `failed`. |
+| `threshold_version` | INTEGER | The version of the thresholds `triggered` was worked out with at the finish (0: the config's triggers). |
+| `claim` | TEXT | The current runner's claim token. Its writes apply only while this is still its token. `NULL` when handed back. |
+| `claimed_by` | TEXT | Who holds the claim: `<node>/<process>`. |
+| `lease_until` | INTEGER | When the claim lapses unless renewed. |
+| `pin` | TEXT | The node whose upload or local file the task reads, if any: only it may run the task. |
+| `changes` | INTEGER | Counts the writes a watcher is told about; a watch on another instance reads it to see that the task moved on. |
+| `created_at` / `updated_at` | INTEGER | Unix seconds. |
+| `finished_at` | INTEGER | When the task finished; `NULL` until then, and on a tombstone (its `updated_at` is when it was deleted). |
 
-Indexed on `state` (`idx_tasks_state`) for fast recovery scans, on `request_id` (`idx_tasks_request`) for idempotent resubmission, and on `(created_at, id)` (`idx_tasks_created`) for `ListTasks`. The `owner`, `metadata_json`, `request_id` and `finished_at` columns are added to existing databases automatically.
+Also indexed on `state` (`idx_tasks_state`), for recovery and takeover passes, and on `(created_at, id)` (`idx_tasks_created`), for `List`.
 
-### `items`
-
-One row per input within a task. `PRIMARY KEY (task_id, idx)`.
-
-| Column | Type | Notes |
-|--------|------|-------|
-| `task_id` | TEXT | → `tasks(id)`, `ON DELETE CASCADE`. |
-| `idx` | INTEGER | Item index within the task. |
-| `input_json` | TEXT | The serialized input (URL / bytes reference). |
-| `models_json` | TEXT | The model labels to run. |
-| `pipeline` | TEXT | Pipeline name, if the item runs a pipeline. |
-| `state` | TEXT | `ItemState` token. |
-| `error` | TEXT | Item‑level error as JSON, if failed. |
-| `webhook_delivered` | INTEGER | 0/1 — whether the `FINISHED` webhook event was delivered. |
-| `webhook_target` | TEXT | The receiver its finishing instance's webhook sends to (`scheme://host:port`); `NULL` = any. |
-| `webhook_claim` | TEXT | Who is delivering the `FINISHED` event (`<node>/<process>`), if anyone. |
-| `webhook_claim_until` | INTEGER | Until when (ms, on the database clock) that delivery claim lasts unless renewed. |
-| `retries` | INTEGER | Retry count, compared against `[app].max_retries`. |
-| `content_hash` | TEXT | Lowercase-hex BLAKE3 of the input (`Task.content_hash`): for uploaded content (`media.data` or `ClassifyStream`), hashed by the server as it arrived, written with the item; for a URL or text, once the worker has read it. |
-| `stopped_by` | TEXT | For a pipeline: the model whose `stop_if` gate fired, skipping the later steps (`Task.stopped_by`); `NULL` otherwise. |
-| `pipeline_revision` | TEXT | For a pipeline: the revision of its definition the last run followed (`pl1:<sha-256 hex>`, `Task.pipeline_revision`), stored as the run starts; `NULL` for a plain set of models, and before a run. |
-
-### `model_results`
-
-One row per `(item, model)`. `PRIMARY KEY (task_id, item_idx, label)`, cascading from `items`.
+### `task_inputs`
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `task_id`, `item_idx` | TEXT/INTEGER | → `items(task_id, idx)`. |
-| `label` | TEXT | Model label. |
-| `state` | TEXT | `ModelState` token. |
-| `output_json` | TEXT | Serialized `ModelOutput` (`Classification`/`Scan`, or `Text` for a model that reads text), when done. A `pdq` model's classification also holds the list entries it matched (`matches`, left out when none; a scan's `aggregated` holds them rolled up), and its emitted `hashes` and `list_version` when it has them. |
-| `error` | TEXT | Model‑level error as JSON, if failed. |
-| `triggered_labels` | TEXT | When done: the label ids the model fired on, as a JSON array (`ModelResult.triggered_labels`), worked out when it ran, with its config of then; `NULL` when it fired on none. |
-| `low_quality` | INTEGER | When done, 0/1: a `pdq` model could make no usable hash of the input (`ModelResult.low_quality`). |
-| `config_revision` | TEXT | When done, or failed in the model's own run: the model's config revision in the config the result was given under (`cfg1:<sha-256 hex>`, `ModelResult.config_revision`; see [grpc-api.md → Config revisions](./grpc-api.md#config-revisions)); `NULL` otherwise, for a video scan resumed from frames an interrupted run saved (they may come from another config), and for results stored before it was recorded. |
-| `steps_completed` | INTEGER | Reserved for skipping finished sampling steps on resume; not used yet (resume relies on the `frames` rows). |
+| `task_id` | TEXT | Primary key, → `tasks(id)`. |
+| `spec_json` | TEXT | The input as JSON: its kind and URL (with its fallback), its text, or the path of its staged upload. An upload is read, and removed, only from the server's own upload directory (`[app].cache_dir/uploads`), whatever path the row holds. |
+| `passthrough_json` | TEXT | Reserved; `NULL` for a Classify task. |
 
-### `frames`
+The input is not sent back to clients.
 
-The **video‑scan checkpoint**: one row per classified frame, written one batch (one transaction) at a time so an interrupted scan resumes without re‑classifying frames. `PRIMARY KEY (task_id, item_idx, label, frame_index)`, cascading from `model_results`.
+### `revisions`
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `task_id`, `item_idx`, `label` | — | The owning `(item, model)`. |
-| `frame_index` | INTEGER | Ordinal among sampled frames. |
-| `timestamp` | REAL | Seconds into the video. |
-| `class_json` | TEXT | That frame's `Classification`. |
+| `hash` | TEXT | Primary key: the lowercase-hex BLAKE3 of the plan as stored (`Task.revision`). |
+| `plan` | BLOB | The compiled plan (JSON): its stages, and each step's name, model, what it reads (`from`) and its `stop_if`. |
+| `created_at` | INTEGER | Unix seconds. |
+
+Each plan is stored once, when the first task that runs it is submitted, written create-if-absent: a row already under the hash counts as success, as the same hash is the same plan. A task stores only the hash. After a restart or a takeover, any instance runs the task by its stored plan, whatever its own config says now. Rows are shared by every task that runs the plan, so neither a delete nor retention removes them.
+
+### `results`
+
+One row per slot. `PRIMARY KEY (task_id, unit, step)`.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `task_id` | TEXT | → `tasks(id)`. |
+| `unit` | TEXT | The unit the step ran over: `part:0` for a Classify task. |
+| `step` | TEXT | The step's name in the plan. |
+| `model` | TEXT | The model it ran. |
+| `from_model` | TEXT | The model of the step whose value it read; `NULL` when it read the task's input. |
+| `state` | TEXT | The step's state token. |
+| `skip_reason` | TEXT | `gated:<step>` when skipped. |
+| `error` | TEXT | Why it failed, as JSON. |
+| `output_json` | TEXT | Its value, when done: a `Classification`, a `Scan` (without its samples) or a `Text`. A `pdq` model's value also holds its emitted hashes, the list versions it was matched against and the entries it matched, when it has them. |
+| `triggered` | TEXT | The label ids it fired on, as a JSON array, as worked out at the finish. |
+| `content_hash` | TEXT | Lowercase-hex BLAKE3 of what the step classified: the input's bytes (or its text as UTF-8), or the earlier step's text it read. The result cache keys the value under it. Indexed (`idx_results_content`), so a delete finds a task's content. |
+| `low_quality` | INTEGER | 0/1 — a `pdq` model could make no usable hash of the input. |
+| `mr1` | TEXT | The model revision the value was made under (`mr1:<sha-256 hex>`, [grpc-api.md → Revisions](./grpc-api.md#revisions)). |
+| `complete` | INTEGER | 0/1 — a scan was not stopped early. |
+| `basis` | TEXT | `dataset` for a result of the calibration profile; `NULL` otherwise. |
+| `retries` | INTEGER | Retries of the step after transient failures, counted against `[app].max_retries`. |
+| `steps_completed` | INTEGER | Reserved; not written yet. |
+
+A step's `segments` are not stored: they are built again from its samples when the task is read.
+
+### `samples`
+
+The **scan checkpoint**: one row per classified sample (a sampled video frame, or a part of a video's text), written as the scan goes, so an interrupted scan resumes without classifying them again. `PRIMARY KEY (task_id, unit, step, idx)`.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `task_id`, `unit`, `step` | TEXT | The slot. |
+| `idx` | INTEGER | The sample's index in processing order. |
+| `start_secs` / `end_secs` | REAL | Seconds into the media (equal for a frame). |
+| `output_json` | TEXT | The sample's `Classification`. |
+| `mr1` | TEXT | The model revision the sample was classified under. A resumed scan discards the samples of another `mr1` (the model's settings changed meanwhile). |
+
+The `FULL` view returns them; `CURRENT_THRESHOLDS` re-assembles `triggered` and the segments from them.
+
+### `outbox`
+
+The task's one FINISHED webhook event ([webhooks.md](./webhooks.md)). The row is written in the same transaction that finishes the task, and only the first finish writes one, so a task has at most one. With webhooks off it is written as delivered, so nothing is pending. `PRIMARY KEY (task_id)`, indexed on `(delivered, created_at)` (`idx_outbox_pending`).
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `task_id` | TEXT | → `tasks(id)`. |
+| `state` | TEXT | The state the task finished in. |
+| `target` | TEXT | The receiver the finishing instance's webhook sends to (`scheme://host:port`); `NULL` = any. |
+| `claim` | TEXT | Who is delivering it (`<node>/<process>`), if anyone. |
+| `claim_until` | INTEGER | Until when that delivery claim lasts unless renewed. |
+| `delivered` | INTEGER | 0/1 — the receiver took it (or none is owed). |
+| `created_at` | INTEGER | Unix seconds. |
+
+PROGRESS events are not stored: they are sent best-effort as the task moves on.
 
 ### `cache` and `url_cache`
 
-The optional result cache (see below).
+The optional [result cache](#result-cache).
 
 | `cache` column | Type | | `url_cache` column | Type |
 |----------------|------|---|--------------------|------|
 | `content_hash` | TEXT | | `url_hash` | TEXT |
 | `model` | TEXT | | `model` | TEXT |
-| `revision` | TEXT | | `revision` | TEXT |
+| `sr1` | TEXT | | `sr1` | TEXT |
 | `output_json` | TEXT | | `content_hash` | TEXT |
 | `created_at` | INTEGER | | `created_at` | INTEGER |
 
-`cache` is keyed by `(content_hash, model, revision)`; `url_cache` by `(url_hash, model, revision)`, and indexed on `content_hash` (`idx_url_cache_content`), so that [deleting a task](#deleted-tasks) finds its content's hints. Despite its name, `revision` holds the model's output fingerprint (`fp1:<sha-256>`, see below). Rows from before the fingerprint (keyed `main` or a commit) are never matched again; they expire with `[cache].ttl_secs`, or can be removed once every instance runs a version with fingerprints:
-
-- SQLite: `DELETE FROM cache WHERE revision NOT LIKE 'fp1:%'; DELETE FROM url_cache WHERE revision NOT LIKE 'fp1:%';`
-- SurrealDB: `DELETE cache WHERE !string::starts_with(revision, 'fp1:'); DELETE url_cache WHERE !string::starts_with(revision, 'fp1:');`
+`cache` is keyed by `(content_hash, model, sr1)`; `url_cache` by `(url_hash, model, sr1)`, and indexed on `content_hash` (`idx_url_cache_content`), so that [deleting a task](#deleted-tasks) finds its content's hints.
 
 ### `auth_key` and `revocations`
 
@@ -151,11 +196,11 @@ Where instances share the database (SurrealDB), the public key they all verify t
 | `created_by` | TEXT | | `revoked_at` | INTEGER |
 | `created_at` | INTEGER | | | |
 
-`auth_key` holds one row (`slot = 'current'`); `revocations` is keyed by `(kind, value)`.
+`auth_key` holds one row (`slot = 'current'`); `revocations` (`revocation` on SurrealDB) is keyed by `(kind, value)`.
 
 ### `pdq_list` and `pdq_entry`
 
-Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_list` file, so every instance matches against the same entries. A list exists only once it has been created explicitly; a list that is missing (a wrong database, or a renamed list) is never read as an empty one. Each write to a list that changes something gets the list's next `version`, and stamps every entry it changed with it, so an instance that has read the list up to some version reads only the entries changed after it. A removed entry stays as a tombstone (`removed = 1`) for that reason; it keeps its hash and category but not its reference, which is cleared when it is removed. Tombstones written before that are cleared by a migration that runs once, on the first start of a version with `RemoveByReference`, and reads every `pdq_entry` row. On SQLite it runs in the migration's transaction, and the `idx_pdq_entry_reference` index, created in the same transaction, records that it ran; for SurrealDB see [below](#surrealdb-schema). An instance of an older version still writing to a shared database leaves its tombstones' references in place. A write that changes nothing (adding entries that are there already, removing ones that aren't) leaves the version alone. Hashes are stored as 64 lowercase hex digits, so `ABC…` and `abc…` are one entry. Rows of the wrong shape (written by hand) are left out when the list is read. Each instance keeps a copy of the lists its models name, loaded in full at startup and kept up to date by reading the list's version every `[blocklist].poll_secs` (see [configuration.md → Lists in the database](./configuration.md#lists-in-the-database)).
+Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_list` file, so every instance matches against the same entries. A list exists only once it has been created explicitly; a list that is missing (a wrong database, or a renamed list) is never read as an empty one. Each write to a list that changes something gets the list's next `version`, and stamps every entry it changed with it, so an instance that has read the list up to some version reads only the entries changed after it. A removed entry stays as a tombstone (`removed = 1`) for that reason; it keeps its hash and category but not its reference, which is cleared when it is removed. A write that changes nothing (adding entries that are there already, removing ones that aren't) leaves the version alone. Hashes are stored as 64 lowercase hex digits, so `ABC…` and `abc…` are one entry. Rows of the wrong shape (written by hand) are left out when the list is read. Each instance keeps a copy of the lists its models name, loaded in full at startup and kept up to date by reading the list's version every `[blocklist].poll_secs` (see [configuration.md → Lists in the database](./configuration.md#lists-in-the-database)).
 
 | `pdq_list` column | Type | Notes |
 |-------------------|------|-------|
@@ -164,7 +209,7 @@ Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_li
 | `epoch` | TEXT | Random, set when the list is created. A different epoch means a different list, whatever its version. A restored backup keeps the epoch but may take the version back: restart the instances after restoring one (see [configuration.md → Lists in the database](./configuration.md#lists-in-the-database)). |
 | `count` | INTEGER | Active (not removed) entries. |
 | `purged_version` | INTEGER | Reserved for purging old tombstones (removals up to it may be gone); always 0 for now. |
-| `created_at` | INTEGER | UNIX seconds. |
+| `created_at` | INTEGER | Unix seconds. |
 
 | `pdq_entry` column | Type | Notes |
 |--------------------|------|-------|
@@ -175,20 +220,22 @@ Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_li
 | `removed` | INTEGER | 0/1 — removed (a tombstone). |
 | `version` | INTEGER | The list version that last changed it. |
 | `updated_by` | TEXT | Who made that change (the token's subject). |
-| `updated_at` | INTEGER | UNIX seconds. |
+| `updated_at` | INTEGER | Unix seconds. |
 
 `pdq_entry` is keyed by `(list, hash)`, which is how `GetHash` reads one entry, and indexed on `(list, version, hash)` (`idx_pdq_entry_version`) for reading the changes after a version, and on `(list, reference)` (`idx_pdq_entry_reference`) for `RemoveByReference`, which removes a list's active entries with a reference in one transaction.
 
 ---
 
-## SurrealDB schema
+## SurrealDB
 
-The SurrealDB backend models the same data with `SCHEMALESS` tables and explicit indexes:
+The SurrealDB backend has the same tables, `SCHEMALESS`, whose fields are the SQLite columns with the same names. Flags are bools, and lease and claim expiries are datetimes on the database's clock.
 
-- **Tables:** `task`, `item`, `model_result`, `frame`, `cache`, `url_cache`, `auth_key` (one record, `auth_key:current`), `revocation` (records `revocation:[kind, value]`), `pdq_list` (records `pdq_list:⟨list⟩`), `pdq_entry` (records `pdq_entry:[list, hash]`), `migration` (records `migration:⟨name⟩` with `done = true` for each data migration that has run: `migration:tombstone_references`).
-- **Indexes:** `task(state)`, `task(created_at)`, `task(request_id)`, `item(task_id)`, `item(webhook_delivered, state)`, `model_result(task_id, item_idx)`, `frame(task_id, item_idx, label)`, `cache(content_hash)`, `url_cache(content_hash)`, `pdq_entry(list, version, hash)`, `pdq_entry(list, reference)`.
+- **Record ids** are the tables' keys, so a record is read by its id without an index: `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`, `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`, `outbox:⟨task_id⟩`, `cache:[content_hash, model, sr1]`, `url_cache:[url_hash, model, sr1]`, `auth_key:current`, `revocation:[kind, value]`, `pdq_list:⟨list⟩` and `pdq_entry:[list, hash]`. The key's parts are stored as fields too.
+- **Indexes:** `tasks(owner, request_id)` unique, and `tasks(anonymous_request)` unique (a field that holds the `request_id` of a task without an owner, since a unique index skips records with a missing field), `tasks(state)`, `tasks(created_at)`, `results(task_id)`, `results(content_hash)`, `samples(task_id, unit, step)`, `outbox(delivered, created_at)`, `cache(content_hash)`, `url_cache(content_hash)`, `pdq_entry(list, version, hash)`, `pdq_entry(list, reference)`.
 
-Records use composite record ids (e.g. `item:[task_id, idx]`, `model_result:[task_id, item_idx, label]`) mirroring the SQLite primary keys, so the same lifecycle, checkpointing, and cache semantics apply. A `task` record also has a `touch` (a random UUID), set by each write of the run that has claimed it, frames and cache entries included, and read by nothing: writing it makes the write conflict with a takeover or a delete of the task, so none lands after one. (It is random because SurrealDB leaves out an update that changes nothing, such as the same `updated_at` again within a second.) Item records carry the same delivery-claim fields (`webhook_target`, `webhook_claim`, `webhook_claim_until`, the last a datetime), `stopped_by` and `pipeline_revision`. A `model_result` record's `triggered_labels` is an array of integers and its `low_quality` a bool; both are left out when empty or false (and on records from before they existed), which reads back as nothing fired. Its `config_revision` is a string, left out when there is none. A blocklist write is one transaction that bumps its list's record, so writes to one list from several instances at once conflict: SurrealDB refuses all but one, and the others are retried a little later (up to 8 times) and get the following versions. A tombstone has no `reference` field (removal sets it to `NONE`; the migration clears it on tombstones written before that, reading every `pdq_entry` record, once: `migration:tombstone_references` records that it ran, and it runs again only if an instance stopped between the two). `RemoveByReference` is one transaction like a write, retried the same way. Only a conflict is retried: a write that fails for any other reason (say, a list record edited by hand) fails at once with SurrealDB's own error. Reading the changes after `(version, hash)` is two ranges of the `pdq_entry(list, version, hash)` index (the rest of that version, then the later versions), each read in index order only as far as the limit, so an instance polling a list that hasn't changed reads nothing; a single `version > … OR …` condition would read and sort every entry of the list. Reading a list's active entries in hash order is a range of `pdq_entry` record ids, for the same reason.
+A `tasks` record also has a `touch` (a random UUID), set by the sample and cache writes of the run that has claimed it, and read by nothing: writing it makes those writes conflict with a takeover or a delete of the task, so none lands after one. (It is random because SurrealDB leaves out an update that changes nothing.) A blocklist write is one transaction that bumps its list's record, so writes to one list from several instances at once conflict: SurrealDB refuses all but one, and the others are retried a little later (up to 8 times) and get the following versions. `RemoveByReference` is one transaction like a write, retried the same way. Only a conflict is retried: a write that fails for any other reason (say, a list record edited by hand) fails at once with SurrealDB's own error. Reading the changes after `(version, hash)` is two ranges of the `pdq_entry(list, version, hash)` index (the rest of that version, then the later versions), each read in index order only as far as the limit, so an instance polling a list that hasn't changed reads nothing. Reading a list's active entries in hash order is a range of `pdq_entry` record ids, for the same reason.
+
+Instances that start together on a new database define the schema at the same moment; SurrealDB refuses some of them with a write conflict, and they try again a little later.
 
 ### SurrealDB versions and upgrades
 
@@ -202,29 +249,31 @@ Upgrading a 3.x server to 4.0 (see SurrealDB's [3.x to 4.x guide](https://surrea
 1. **Deploy this Apollo build first.** Builds on the 3.x client refuse 4.x servers at startup; this one accepts the 3.x server meanwhile.
 2. **Export the data, check the file, and keep it.** For example `surreal export --endpoint … --username … --password … --namespace <ns> --database <db> backup.surql`, run with the 3.x CLI. Before 4.0 an export can stop part-way without an error, so make sure the file is complete, e.g. by importing it into a scratch 3.x server. Also keep a copy of the data directory, and rehearse the upgrade on a copy first. The upgrade is one-way: 3.x can't open the datastore again afterwards.
 3. **Start 4.0 on the same datastore, opting in to the upgrade.** In 4.0 the in-place upgrade is experimental: by default 4.0 refuses a 3.x datastore at startup and leaves it unchanged. Set `SURREAL_EXPERIMENTAL_UPGRADE_FROM_3X=true` for the first start (e.g. `SURREAL_EXPERIMENTAL_UPGRADE_FROM_3X=true surreal start …`, or the same variable in the container's environment; with the newer `surreal` launcher the command is `surreal db start …`, while the server binary and the Docker image take only `start`). That start converts the data, with no separate migration command. Keep the variable set until it finishes: an interrupted start resumes the conversion on the next start, which needs the variable again. Once the conversion is done the variable does nothing. A RocksDB or SurrealKV datastore is rewritten, so leave free disk for a second copy. `/health` doesn't answer until the conversion finishes, so give health checks time, and don't let a liveness probe restart the server meanwhile. On a datastore several nodes share (e.g. TiKV), first move every node to the latest 3.3 and follow the guide's cluster steps. From 4.0.0, TiKV needs the separate server built from [surrealdb-tikv](https://github.com/surrealdb/surrealdb-tikv): the standard `surreal` binary and images refuse `tikv://`.
-4. **Optionally, once every node runs 4.0,** run `REBUILD INDEX task_created ON task;` on its own (outside a transaction). Results are correct without it; it only speeds up task listings filtered by creation time.
 
 ---
 
 ## Resume & recovery
 
-Every task is claimed by the instance that runs it, with a lease it renews every third of `[database].lease_secs`. On startup the engine takes over unfinished tasks, fully reconstructed from these tables, and re‑queues them: on SQLite (one process per file) every one; on SurrealDB the ones nobody holds (stored before leases, or handed back by a graceful stop), and, every third of the lease from then on, also the ones whose lease lapsed (their runner stopped), but only once it has itself been in touch with the database for a whole lease, and only up to its free room and for tasks whose models it has (a task whose input is local to it, it takes back whatever its room). A task cancelled while its runner was gone is taken over too, to finish its items as cancelled. A task that no instance has held for ten leases and that the instance looking at it can't run (its model or pipeline is gone) is failed, saying why. Recovery relies on:
+Every task is run under a **claim** held by the instance that runs it, with a lease it renews every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own. On startup the engine resumes the unfinished tasks: on SQLite (one process per file) every one; on SurrealDB the ones nobody holds (handed back by a graceful stop), and, every third of the lease from then on, also the ones whose lease lapsed (their runner stopped), but only once it has itself been in touch with the database for a whole lease, and only up to its free room and for tasks whose models it has (a task whose input is local to it, it takes back whatever its room). A task cancelled while its runner was gone is taken over too, and finished as cancelled without running.
 
-- `tasks.state` (indexed) to find incomplete work,
+A resumed task runs its stored plan revision, and reads back the slots an earlier run finished: those steps are not run again, and later steps read their values. A scan resumes from its stored samples whose `mr1` is the model's current one. Recovery relies on:
+
+- `tasks.state` (indexed) to find unfinished work,
 - `tasks.claim` and `lease_until` to tell held tasks from lapsed ones,
-- `model_results.state` + `frames` to skip already‑finished models and frames,
-- `tasks.attempts` (bumped by a takeover of a claim never handed back) to **fail a poison task** once it exceeds its cap instead of crash‑looping — its items are marked failed, its webhook fires, and its staged upload is removed,
-- `items.webhook_delivered` to redeliver any `FINISHED` webhook event that a crash left un‑acknowledged, and `webhook_claim` / `webhook_claim_until` so only one instance at a time delivers it (the one that finished the item, until its claim lapses or it gives up).
+- `tasks.revision` and `revisions` for the plan to run,
+- `results` and `samples` to skip finished steps and classified samples,
+- `tasks.attempts` (bumped by a takeover of a claim never handed back) to **fail a poison task** instead of crash‑looping: its FINISHED event is written, and its staged upload removed,
+- `outbox.delivered` to send any FINISHED event a crash left unsent, and `outbox.claim` / `claim_until` so only one instance at a time sends it.
 
-A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next checkpoint and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once its lease has lapsed for ten leases. Cancelling one needs no input, so any instance finishes a cancelled one. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving. The hourly one after it looks only at uploads of this process's tasks (those it stored, or found unfinished when it started), and leaves every other file alone.
+A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once its lease has lapsed for ten leases. A task that no instance has held for ten leases and that the instance looking at it can't run is failed too, saying why. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving; the hourly ones after it look only at this node's uploads.
 
-State writes only apply to an unfinished task or item: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or start an item another runner finished (one already partway through it can still overwrite its model results). An upload is read, and removed, only from the server's own upload directory (`[app].cache_dir/uploads`), whatever path a task's row holds; anything else fails the item.
+The finish is a write that applies only to a task still `queued` or `processing`, under its claim, and writes the outbox row in the same transaction: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or write a second FINISHED event.
 
 ### Health checks and the database
 
-A database outage while serving doesn't change `/readyz` or the gRPC `readiness` names ([operations.md → Health checks and load balancers](./operations.md#health-checks-and-load-balancers)), and `/livez` never looks at the database. Every instance sharing a database loses it at once, so a readiness that followed it would take the whole fleet out of the load balancer together. Meanwhile calls that need the database fail with `UNAVAILABLE` after `[database].timeout`, and running tasks behave as described above. At startup it's different: until the database opens (and its migration finishes), `/readyz` answers `503 not ready: starting (opening database, …)`.
+A database outage while serving doesn't change `/readyz` or the gRPC `readiness` names ([operations.md → Health checks and load balancers](./operations.md#health-checks-and-load-balancers)), and `/livez` never looks at the database. Every instance sharing a database loses it at once, so a readiness that followed it would take the whole fleet out of the load balancer together. Meanwhile calls that need the database fail with `UNAVAILABLE` after `[database].timeout`, and running tasks behave as described above. At startup it's different: until the database opens (and its schema is created), `/readyz` answers `503 not ready: starting (opening database, …)`.
 
-On a shared database (SurrealDB) each instance also tracks its own contact with it, from the calls it already makes (renewing leases, looking for lapsed tasks, redelivering webhooks); no health check queries the database. While drained or draining it takes nothing over from other instances, but still looks for lapsed tasks, so the contact stays current. Contact goes **stale** 5 seconds after one of those calls fails or times out, or once none has succeeded for two leases (`2 × [database].lease_secs`). It's **ok** again once the connection has been back for a third of a lease (and no call has failed since). How soon a lost database shows depends on those calls: an idle instance reads every third of a lease and waits up to a lease for the answer, and one with running tasks also renews them every third of a lease, waiting up to a third. A database that stops answering, or refuses connections (the client keeps reconnecting while the calls wait), shows as stale after about 35–45 s on an idle instance and 15–25 s on a busy one, with the default 30 s lease. While contact is stale:
+On a shared database (SurrealDB) each instance also tracks its own contact with it, from the calls it already makes (renewing leases, looking for lapsed tasks, delivering webhooks); no health check queries the database. While drained or draining it takes nothing over from other instances, but still looks for lapsed tasks, so the contact stays current. Contact goes **stale** 5 seconds after one of those calls fails or times out, or once none has succeeded for two leases (`2 × [database].lease_secs`). It's **ok** again once the connection has been back for a third of a lease (and no call has failed since). How soon a lost database shows depends on those calls: an idle instance reads every third of a lease and waits up to a lease for the answer, and one with running tasks also renews them every third of a lease, waiting up to a third. A database that stops answering, or refuses connections (the client keeps reconnecting while the calls wait), shows as stale after about 35–45 s on an idle instance and 15–25 s on a busy one, with the default 30 s lease. While contact is stale:
 
 - `/readyz` stays `200`, now `ok degraded: database` with the header `x-envoy-degraded: 1`, and the gRPC `readiness` names stay `SERVING`;
 - `/readyz/strict` answers `503 not ready: database (no contact 47s)` and the gRPC `readiness-strict` name turns `NOT_SERVING`;
@@ -236,35 +285,37 @@ So an instance that alone has lost the database gets almost no new work, while a
 
 ## Retention
 
-If `[database].retention` is set (e.g. `"30d"`), a background timer periodically deletes **finished** tasks whose `updated_at` is older than the cutoff, returning the number removed. The cascade removes their items, model results, and frames in one step. Omit `retention` to keep finished tasks forever. The cache is governed separately by its own TTL.
+If `[database].retention` is set (e.g. `"30d"`), an hourly pass deletes **finished** tasks whose `updated_at` is older than the cutoff, with their input, results, samples and outbox rows. Omit `retention` to keep finished tasks forever. Plan revisions stay, and the cache is governed separately by its own TTL.
 
 The [tombstones](#deleted-tasks) of deleted tasks go the same way, counted from when they were deleted. Until then their `request_id` is refused; from then on it makes a new task. With no `retention`, tombstones stay forever.
 
 ### Deleted tasks
 
-`DeleteTask` removes one task's data without waiting for retention:
+`Delete` removes one task's data without waiting for retention:
 
-- its `items`, `model_results` and `frames` rows (with any pending webhook delivery);
-- every `cache` row under its items' `content_hash`, and the `url_cache` rows pointing to that content. Other tasks with the same content keep their own results.
+- its `task_inputs`, `results`, `samples` and `outbox` rows (so a pending FINISHED event is never sent);
+- every `cache` row under the content hashes of its results, and the `url_cache` rows pointing to that content. Other tasks with the same content keep their own results.
 
-The `tasks` row stays as a **tombstone**: state `deleted`, with its `id`, `owner`, `request_id`, `created_at` and `attempts`; `metadata_json`, `claim`, `claimed_by`, `lease_until`, `pin` and `finished_at` are cleared, and `updated_at` is when it was deleted. Its `request_id` still finds it, so a resend never runs the task again. A tombstone can't be claimed, resumed or taken over, and reads as having no items.
+The `tasks` row stays as a **tombstone**: state `deleted`, keeping its other columns (`id`, `owner`, `request_id`, `request_hash`, `revision`, `created_at`, `attempts`, and a finished task's `error` and `threshold_version`); `metadata_json`, `claim`, `claimed_by`, `lease_until`, `pin` and `finished_at` are cleared, and `updated_at` is when it was deleted. Its `request_id` still finds it, so a resend never runs the task again. A tombstone can't be claimed, resumed or taken over, and reads as having no results.
 
-SQLite does all of it in one transaction. SurrealDB takes two steps. The first only turns the `task` record into the tombstone: a write small enough to land between a running scan's checkpoints, which also write that record. The second removes the data and the cache entries in one transaction. Either is tried again on a write conflict (up to 8 times). If the second can't finish, the call answers `UNAVAILABLE`; sending it again removes the rest. A task is always read at one moment (SQLite: one read transaction; SurrealDB: one statement), so a read during a delete gets the whole task or the tombstone.
+SQLite does all of it in one transaction. SurrealDB takes two steps. The first only turns the `tasks` record into the tombstone: a write small enough to land between a running scan's writes, which also write that record. The second removes the data and the cache entries in one transaction. Either is tried again on a write conflict (up to 8 times). If the second can't finish, the call answers `UNAVAILABLE`; sending it again removes the rest.
 
-Clearing the claim fences out a runner: none of its writes land, checkpointed frames included, and neither do its cache entries: a result is cached only once it is stored under the claim, by a write that checks the claim too. Content is cached only under a hash that was stored with its item, so a delete finds every entry. (On SurrealDB the cache write sets the task record's `touch` as well.) The runner stops at once on the instance that did the delete, otherwise at its next renewal. Its upload is removed by the instance that has the file: when its run ends, or by the upload sweep (hourly) if it wasn't running.
+Clearing the claim fences out a runner: none of its writes land, samples included, and neither do its cache entries: a result is cached only once it is stored under the claim. The runner stops at once on the instance that did the delete, otherwise at its next renewal. Its upload is removed by the instance that has the file: by the delete when it is that instance, otherwise by its upload sweep.
 
 ---
 
 ## Result cache
 
-When `[cache]` is enabled, model outputs are cached so identical inputs skip inference:
+When `[cache]` is enabled, step values are cached so identical content skips inference:
 
-- **Content cache** (`cache` table): keyed by the input's **content hash** + model + the model's **output fingerprint**. A hit returns the stored `ModelOutput` directly, unless it is not the kind of output the model gives now (its label was repointed at a model that reads text, or back). A pipeline step with an `input` is keyed by the text it classifies instead, and not cached when that text is empty. What the model fired on (`triggered_labels`) isn't part of the cached output: a hit works it out again, with the trigger of the run that reuses it, which is the trigger it was cached under (it is part of the fingerprint).
-- **Hashes** are lowercase-hex BLAKE3: the content hash of the input's bytes (or its UTF-8 text), the URL hash of its `url`. Entries written before the switch from SHA-256 are never matched again and expire with `[cache].ttl_secs`.
-- **URL→content hint** (`url_cache` table): maps a URL's hash to the content hash it last resolved to, so a repeated URL can reach the content cache without re‑downloading. Local files (`file://` or a bare path) get no hint: they are read each time, so a file replaced at the same path gets its own result.
+- **Content cache** (`cache` table): keyed by the **content hash** of what the step classified, the model, and the model's settings revision **`sr1`**. A hit returns the stored value directly, unless it is not the kind of value the step gives now. A step that reads an earlier step's text is keyed by that text's hash instead (for a video, each `TimedText` part's), and not cached when the text is empty. What the model fired on isn't part of the cached value, nor is the trigger part of the key (beyond the scan labels and threshold `sr1` holds, below): a hit's `triggered` and segments are worked out again with the trigger in force for the task that reuses it.
+- **Hashes** are lowercase-hex BLAKE3: the content hash of the input's bytes (or its UTF-8 text), the URL hash of its `url`.
+- **URL→content hint** (`url_cache` table): maps a URL's hash to the content hash it last resolved to, so a repeated URL can reach the content cache without re‑downloading. Local files (`file://` or a bare path) get no hint: they are read each time, so a file replaced at the same path gets its own result. The URL fast path takes every unfinished step's value from the cache through the hint, all or nothing, and only for a plan without a `stop_if` (a gate must see its step's value before the later stages run).
 
-A `pdq` model whose list is in the database (`hash_source = "database"`) is never cached, neither looked up nor stored: the list changes under it, and a cached answer would miss that. An input such a model runs on also skips the URL hint, and is downloaded each time.
+A `pdq` model whose list is in the database (`hash_source = "database"`) is never cached, neither looked up nor stored: the list changes under it, and a cached answer would miss that. The calibration profile uses no cache. A scan that stopped early or resumed from stored samples is not cached.
 
-The **output fingerprint** covers what a model's output depends on: its output settings (`architecture`, `repo`, `revision`, `labels`, `prompt_template`, thresholds, `max_results`, the pdq and text and OCR settings, `trigger`, still under its old name `early_exit` in the fingerprint so the rename kept every key), the contents of its `taxonomy_file` and `hash_list` (not their paths), the contents of its `video_strategy` (and its `max_concurrent` when the strategy confirms triggers, which then depends on the batch size), the device and the CPU speed features in use (except for `pdq`), and the version of Apollo's own output code (and, for `pdq`, of its own output: its results now say when an image could not be hashed and which list entries matched, so its entries from before either are not matched again). Scheduling settings (`timeout`, `priority`, `max_pending`, `max_concurrent` otherwise, `keep_in_memory`), paths, `[limits]` and pipelines are left out. Results for videos are kept apart from those for images of the same bytes (an animated image sent both ways), and a video scan that resumed from frames an earlier run saved isn't cached (those frames may come from another config). Changing any of the covered settings starts new entries; a restart with the same config keeps hitting the old ones. Instances sharing a database share results only where these match, and each logs its models' fingerprints (`result cache key`) at startup and on reload, for comparing them. A `revision` such as `main` can move between downloads without the cache noticing: pin a commit for instances that share a database.
+**`sr1`** (`sr1:<sha-256 hex>`) covers what a model's values depend on: its architecture, its source (`repo` and `revision`, through the revision's default `main` when unset; or for a `path` model each of its files by name and BLAKE3, never the folder's path), its labels, `prompt_template`, thresholds, `max_results` and the other output settings, the contents of its `taxonomy_file` and `hash_list` (not their paths), the contents of its video strategy (and its `max_concurrent` when the strategy confirms triggers), the labels and threshold its scan acts on (`[models.<name>.scan]`, by default the `trigger`'s), the `numerics` of the device it runs on (left out for `pdq`, plain integer code wherever it runs), and the version of Apollo's own output code. Scheduling settings (`timeout`, `max_pending`, `max_concurrent` otherwise, `keep_in_memory`), file paths, `[limits]`, plans and the `trigger` (other than as the scan's default) are left out. A model whose files can't be read, or a `path` model whose folder isn't hashed, has no `sr1` and is not cached. Changing any of the covered settings starts new entries; a restart with the same config keeps hitting the old ones. Instances sharing a database share values only where their `sr1` match. A `revision` such as `main` can move between downloads without the cache noticing: pin a commit for instances that share a database.
 
-Freshness is controlled by `[cache].ttl_secs`: a lookup passes a lower bound on `created_at`, so entries older than the TTL are ignored, and an hourly job deletes them. Omit `ttl_secs` for entries that never expire.
+`mr1`, the model revision sent with each result, is `sr1` without the `numerics`, so instances on other devices agree on it; a scan checkpoint whose `mr1` differs from the current one is discarded.
+
+Freshness is controlled by `[cache].ttl_secs`: a lookup ignores entries older than the TTL, and the hourly pass deletes them. Omit `ttl_secs` for entries that never expire.

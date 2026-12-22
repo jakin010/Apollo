@@ -5,11 +5,12 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail};
 use apollo_config::Config;
 use apollo_domain::OutputKind;
-use apollo_engine::Engine;
+use apollo_engine::lifecycle::Engine;
 use clap::Args;
 
 use super::dto::LabelReport;
 use super::{CalibrationConfig, Curve, Dataset, Example, Labels, Report, Scratch, Search};
+use crate::ext::{InferenceConfigExt, RuntimeBuilderExt};
 
 #[derive(Args)]
 pub(in crate::cli) struct CalibrateArgs {
@@ -44,16 +45,20 @@ pub(in crate::cli) struct CalibrateArgs {
 impl CalibrateArgs {
     pub(in crate::cli) fn run(self) -> anyhow::Result<()> {
         init_logging();
+        let config = Config::load(self.config.as_deref()).context("loading config")?;
+        config.validate().context("config is invalid")?;
+        // Before the runtime, so no other thread exists yet.
+        config.inference.init_cpu_threads();
+        config.inference.log_cpu_threads();
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .user_interactive_qos()
             .enable_all()
             .build()
             .context("building the Tokio runtime")?;
-        runtime.block_on(self.calibrate())
+        runtime.block_on(self.calibrate(config))
     }
 
-    async fn calibrate(self) -> anyhow::Result<()> {
-        let config = Config::load(self.config.as_deref()).context("loading config")?;
-        config.validate().context("config is invalid")?;
+    async fn calibrate(self, config: Config) -> anyhow::Result<()> {
         let model_cfg = config
             .models
             .get(&self.model)
@@ -81,7 +86,7 @@ impl CalibrateArgs {
             roots.into_iter().collect(),
         )?;
 
-        let storage = apollo_storage::open(&cfg.0.database)
+        let storage = apollo_storage::store::open(&cfg.0.database)
             .await
             .context("opening the calibration database")?;
         let engine = Engine::new(Arc::new(cfg.0), storage, None)?;

@@ -1,29 +1,38 @@
-use super::{BlocklistStatus, ModelStatus, StoredCounts};
+use std::collections::BTreeMap;
 
-/// Live engine state.
+use apollo_domain::model::DeviceSpec;
+
+use super::budget_status::BudgetStatus;
+use super::model_status::ModelStatus;
+use super::{BlocklistStatus, StoredCounts};
+
+/// The new path's engine state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineStatus {
-    /// Compute backend the model workers use (`cuda`, `metal`, `cpu`).
-    pub device: String,
-    /// Items accepted and not yet finished (queued, fetching, or running).
-    pub items_in_flight: usize,
-    /// Backpressure limit on `items_in_flight` (`0` = unlimited).
+    /// The configured `[app].device`: the default of models without their
+    /// own (each model's resolved device is in [`ModelStatus::device`]).
+    pub device: DeviceSpec,
+    /// Tasks admitted and not finished.
+    pub in_flight: usize,
+    /// Backpressure limit on `in_flight` (`0` = unlimited).
     pub max_pending: usize,
-    /// Concurrency slots (`[app].max_concurrent`).
-    pub slots_total: usize,
-    /// Slots held by items being processed.
-    pub slots_busy: usize,
-    /// Items waiting for a slot.
-    pub slots_waiting: usize,
-    /// Memory the process is using (`phys_footprint` on macOS, which includes
-    /// Metal buffers; resident set size elsewhere), when the platform reports it.
+    /// Memory the process is using (`phys_footprint` on macOS, the resident
+    /// set size elsewhere), when the platform reports it.
     pub memory_bytes: Option<u64>,
-    /// Soft memory cap (`[app].max_memory`), when set.
+    /// Soft memory cap (`[app].max_memory`), when set: the runtime gate.
     pub max_memory_bytes: Option<u64>,
     pub models: Vec<ModelStatus>,
-    /// The blocklists in the database the models match against.
+    /// One per memory pool.
+    pub budgets: Vec<BudgetStatus>,
+    /// One per list the models match against, in name order.
     pub blocklists: Vec<BlocklistStatus>,
-    /// What was read from the database; `None` when it failed or did not
-    /// answer in time.
+    /// The plans a failed `stop_if` check disabled, by name, each with the
+    /// reason.
+    pub disabled_plans: BTreeMap<String, String>,
+    /// Settings the last reload kept at their running values until a
+    /// restart.
+    pub restart_required: Vec<String>,
+    /// The task counts and undelivered FINISHED events in the database;
+    /// `None` when they weren't read, or not in time.
     pub stored: Option<StoredCounts>,
 }

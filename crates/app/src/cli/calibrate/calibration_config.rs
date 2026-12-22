@@ -2,15 +2,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, anyhow, bail};
-use apollo_config::{Config, ConfigDocument};
-use apollo_domain::Architecture;
+use apollo_config::Config;
 
-/// The config the calibration engine runs.
+/// The config of the CLI's in-process calibration engine. What a calibration
+/// run changes in how a model scores (no early exit, no cache, every label
+/// kept) is the engine's calibration profile, not this config.
 pub(super) struct CalibrationConfig(pub(super) Config);
 
 impl CalibrationConfig {
-    /// Only `model`, nothing that stops a scan or hides a score early, and a
-    /// database in `scratch`.
+    /// Only `model`, with nothing else in the process that could refuse or
+    /// report its examples, and a database in `scratch`.
     pub(super) fn new(
         config: &Config, model: &str, scratch: &Path, roots: Vec<String>,
     ) -> anyhow::Result<Self> {
@@ -31,25 +32,9 @@ impl CalibrationConfig {
         // Every example is submitted before any is waited for, so the model's own
         // admission limit must not refuse one (`[app].max_pending` is lifted below).
         m.max_pending = 0;
-        if m.architecture == Architecture::Siglip {
-            m.score_threshold = Some(0.0);
-            m.max_results = None;
-            if let Some(file) = &m.taxonomy_file {
-                let copy = scratch.join("taxonomy.toml");
-                std::fs::write(&copy, without_thresholds(Path::new(file))?)
-                    .context("writing the calibration taxonomy")?;
-                m.taxonomy_file = Some(copy.to_string_lossy().into_owned());
-            }
-        }
-        if let Some(name) = &m.video_strategy
-            && let Some(strategy) = cfg.strategies.get_mut(name)
-        {
-            strategy.early_exit = false;
-        }
         cfg.models = BTreeMap::from([(model.to_string(), m)]);
-        cfg.pipelines.clear();
+        cfg.plans.clear();
         cfg.webhook = None;
-        cfg.cache = None;
         cfg.metrics.enabled = false;
         cfg.app.max_pending = 0;
         // Nor may the memory cap refuse one partway (this run is the only work).
@@ -67,11 +52,4 @@ impl CalibrationConfig {
             .context("the calibration config is invalid")?;
         Ok(Self(cfg))
     }
-}
-
-/// A taxonomy file's text with every category `threshold` removed.
-pub(super) fn without_thresholds(path: &Path) -> anyhow::Result<String> {
-    let mut doc = ConfigDocument::load(path)?;
-    doc.remove_thresholds();
-    Ok(doc.to_string())
 }

@@ -1,0 +1,165 @@
+{
+  "numerics": "cpu-aarch64",
+  "family": "vit",
+  "cases": [
+    {
+      "name": "image",
+      "models": [
+        {
+          "model": "vit",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 0 (normal)",
+              "value": "0.5088891",
+              "bits": "3f02468e"
+            },
+            {
+              "at": "label 1 (nsfw)",
+              "value": "0.49111095",
+              "bits": "3efb72e5"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "video",
+      "models": [
+        {
+          "model": "vit",
+          "triggered_labels": [],
+          "scores": [
+            {
+              "at": "aggregated label 5 (label 5)",
+              "value": "0.1661835",
+              "bits": "3e2a2c02"
+            },
+            {
+              "at": "aggregated label 6 (label 6)",
+              "value": "0.14673567",
+              "bits": "3e1641e0"
+            },
+            {
+              "at": "aggregated label 3 (label 3)",
+              "value": "0.13758472",
+              "bits": "3e0ce302"
+            },
+            {
+              "at": "aggregated label 2 (label 2)",
+              "value": "0.12916994",
+              "bits": "3e044520"
+            },
+            {
+              "at": "aggregated label 4 (label 4)",
+              "value": "0.12521896",
+              "bits": "3e003966"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 5 (label 5)",
+              "value": "0.1629918",
+              "bits": "3e26e753"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 6 (label 6)",
+              "value": "0.14363253",
+              "bits": "3e131468"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 3 (label 3)",
+              "value": "0.13758472",
+              "bits": "3e0ce302"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 2 (label 2)",
+              "value": "0.12499469",
+              "bits": "3dfffd37"
+            },
+            {
+              "at": "sample 0 at 0.4875s label 4 (label 4)",
+              "value": "0.12291042",
+              "bits": "3dfbb875"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 5 (label 5)",
+              "value": "0.16244225",
+              "bits": "3e265743"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 6 (label 6)",
+              "value": "0.14277342",
+              "bits": "3e123332"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 3 (label 3)",
+              "value": "0.13477258",
+              "bits": "3e0a01d3"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 2 (label 2)",
+              "value": "0.12664913",
+              "bits": "3e01b04f"
+            },
+            {
+              "at": "sample 1 at 1.4625s label 4 (label 4)",
+              "value": "0.124366775",
+              "bits": "3dfeb402"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 5 (label 5)",
+              "value": "0.1639552",
+              "bits": "3e27e3df"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 6 (label 6)",
+              "value": "0.14529616",
+              "bits": "3e14c884"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 3 (label 3)",
+              "value": "0.13096075",
+              "bits": "3e061a93"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 2 (label 2)",
+              "value": "0.12840024",
+              "bits": "3e037b5a"
+            },
+            {
+              "at": "sample 2 at 2.4375s label 4 (label 4)",
+              "value": "0.12521896",
+              "bits": "3e003966"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 5 (label 5)",
+              "value": "0.1661835",
+              "bits": "3e2a2c02"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 6 (label 6)",
+              "value": "0.14673567",
+              "bits": "3e1641e0"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 3 (label 3)",
+              "value": "0.12990302",
+              "bits": "3e05054c"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 2 (label 2)",
+              "value": "0.12916994",
+              "bits": "3e044520"
+            },
+            {
+              "at": "sample 3 at 3.4125s label 4 (label 4)",
+              "value": "0.1243185",
+              "bits": "3dfe9ab3"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

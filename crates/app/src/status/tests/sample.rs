@@ -1,4 +1,4 @@
-use crate::status::dto::{Load, Memory, Model, Queue, Tasks, Webhook};
+use crate::status::dto::{Budget, DisabledPlan, Load, Memory, Model, Queue, Tasks, Webhook};
 use crate::status::{ReloadOutcome, StatusReport};
 
 pub(super) fn sample() -> StatusReport {
@@ -22,6 +22,7 @@ pub(super) fn sample() -> StatusReport {
         memory: Memory {
             used_bytes: Some(3 * 1024 * 1024 * 1024 / 2),
             limit_bytes: Some(4 * 1024 * 1024 * 1024),
+            budgets: Vec::new(),
         },
         queue: Queue {
             items_in_flight: 3,
@@ -52,8 +53,10 @@ pub(super) fn sample() -> StatusReport {
         models: vec![Model {
             label: "general".into(),
             repo: "google/vit-base-patch16-224".into(),
+            path: None,
             architecture: "vit".into(),
             enabled: true,
+            device: None,
             loaded: true,
             keep_in_memory: true,
             batch: 8,
@@ -63,7 +66,102 @@ pub(super) fn sample() -> StatusReport {
             classified: 12_402,
             last_used: Some(1_000_000 + 7_997),
         }],
+        disabled_plans: Vec::new(),
     }
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// A report without slots (an older server's), and models on their own
+/// devices.
+fn new_engine(device: &str, budgets: Vec<Budget>, models: Vec<Model>) -> StatusReport {
+    let base = sample();
+    StatusReport {
+        device: device.into(),
+        memory: Memory {
+            budgets,
+            ..base.memory.clone()
+        },
+        queue: Queue {
+            slots_total: 0,
+            slots_busy: 0,
+            slots_waiting: 0,
+            ..base.queue.clone()
+        },
+        models,
+        ..base
+    }
+}
+
+fn model(label: &str, device: Option<&str>) -> Model {
+    Model {
+        label: label.into(),
+        device: device.map(String::from),
+        ..sample().models[0].clone()
+    }
+}
+
+/// Apple Silicon: `auto` by default, one unified budget with its Metal part,
+/// a `path` model on the CPU and a plan a `stop_if` check disabled.
+pub(super) fn mac_sample() -> StatusReport {
+    let nsfw = Model {
+        repo: String::new(),
+        path: Some("/models/nsfw".into()),
+        ..model("nsfw", Some("cpu"))
+    };
+    StatusReport {
+        disabled_plans: vec![DisabledPlan {
+            name: "gated".into(),
+            reason: "stop_if `nsfw.porn > 2` names no score".into(),
+        }],
+        ..new_engine(
+            "auto",
+            vec![Budget {
+                name: "unified".into(),
+                limit_bytes: Some(32 * GIB),
+                footprint_bytes: Some(3 * GIB / 2),
+                metal_bytes: Some(GIB),
+                metal_limit_bytes: Some(21 * GIB),
+                models: vec!["general".into(), "nsfw".into()],
+            }],
+            vec![model("general", Some("metal")), nsfw],
+        )
+    }
+}
+
+/// Linux: the CPU budget and one CUDA ordinal, and a disabled model.
+pub(super) fn linux_sample() -> StatusReport {
+    let off = Model {
+        enabled: false,
+        loaded: false,
+        ..model("off", None)
+    };
+    new_engine(
+        "cuda:1",
+        vec![
+            Budget {
+                name: "cpu".into(),
+                limit_bytes: Some(16 * GIB),
+                footprint_bytes: Some(2 * GIB),
+                metal_bytes: None,
+                metal_limit_bytes: None,
+                models: vec!["ocr".into()],
+            },
+            Budget {
+                name: "cuda:1".into(),
+                limit_bytes: Some(24 * GIB),
+                footprint_bytes: Some(6 * GIB),
+                metal_bytes: None,
+                metal_limit_bytes: None,
+                models: vec!["general".into()],
+            },
+        ],
+        vec![
+            model("general", Some("cuda:1")),
+            model("ocr", Some("cpu")),
+            off,
+        ],
+    )
 }
 
 pub(super) fn outcome() -> ReloadOutcome {

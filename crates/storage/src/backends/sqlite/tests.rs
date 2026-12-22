@@ -1,147 +1,237 @@
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use apollo_config::SqliteConfig;
-use apollo_domain::{
-    Classification, Input, Item, ItemState, ModelOutput, ModelResult, ModelState, Prediction,
-    Sample, SystemTimeExt, Task, TaskState, Url,
-};
+use apollo_domain::SystemTimeExt;
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, Url};
+use apollo_domain::value::{Classification, Prediction, Sample, Value};
+use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
-use crate::{ClaimMode, Delivery, Fence, PendingWebhook, Storage};
+use crate::dto::{Held, TaskInput, Update};
+use crate::store::{
+    BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
+    TaskStore,
+};
+use crate::{ClaimMode, Delivery, Fence, Lease};
 
 /// A database file, removed with the returned directory.
-fn temp_cfg() -> (tempfile::TempDir, SqliteConfig) {
+fn temp_config() -> (tempfile::TempDir, SqliteConfig) {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = SqliteConfig {
+    let config = SqliteConfig {
         path: dir.path().join("test.db").to_string_lossy().into_owned(),
         wal: true,
         busy_timeout: 5000,
         max_connections: 1,
     };
-    (dir, cfg)
+    (dir, config)
 }
 
-fn sample_task() -> Task {
-    let item = Item {
-        input: Input::Image(Url {
-            main: "http://x/a.jpg".into(),
-            fallback: Some("http://y/a.jpg".into()),
-        }),
-        models: vec!["general".into(), "nsfw".into()],
-        pipeline: None,
-        state: ItemState::Queued,
-        results: BTreeMap::new(),
+async fn migrated(config: &SqliteConfig) -> SqliteStorage {
+    let store = SqliteStorage::connect(config).await.unwrap();
+    store.migrate().await.unwrap();
+    store
+}
+
+fn lease(token: &str) -> Lease<'_> {
+    Lease {
+        token,
+        node: "n",
+        process: "p",
+        ttl: Duration::from_secs(60),
+    }
+}
+
+fn image_input() -> TaskInput {
+    TaskInput::new(Input::Image(Url {
+        main: "http://x/a.jpg".into(),
+        fallback: Some("http://y/a.jpg".into()),
+    }))
+}
+
+/// Creates the queued task `id`, claimed with `token`.
+async fn create(store: &SqliteStorage, id: &str, token: &str) {
+    let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    store
+        .create_task(&task, &image_input(), Some(&lease(token)), None)
+        .await
+        .unwrap();
+}
+
+async fn state(store: &SqliteStorage, id: &str) -> TaskState {
+    store.get_task(id).await.unwrap().unwrap().state
+}
+
+fn slot(step: &str) -> Slot {
+    Slot::Unit {
+        unit: Unit::Part(0),
+        step: step.parse().unwrap(),
+    }
+}
+
+fn classification(score: f32) -> Classification {
+    Classification::new(vec![Prediction::new(7, "seven", score)])
+}
+
+fn done(score: f32) -> Update {
+    Update {
+        model: "general".parse().unwrap(),
+        from_model: None,
+        state: StepState::Done,
+        value: Some(Value::Classification(classification(score))),
+        triggered: vec![7],
+        content_hash: Some("c".repeat(64)),
+        low_quality: false,
+        mr1: Some("mr1-a".into()),
+        complete: true,
+        basis: None,
         error: None,
         retries: 0,
-        content_hash: None,
-        stopped_by: None,
-        pipeline_revision: None,
-    };
-    Task::new("task-1", vec![item], None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stores_opened_together_on_a_new_file_all_open_and_migrate() {
+    // A race, so it takes a few rounds to show.
+    for _ in 0..10 {
+        let (_dir, config) = temp_config();
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let config = config.clone();
+                tokio::spawn(async move {
+                    let store = SqliteStorage::connect(&config).await?;
+                    store.migrate().await
+                })
+            })
+            .collect();
+        let mut failed = Vec::new();
+        for open in opens {
+            if let Err(e) = open.await.unwrap() {
+                failed.push(e.to_string());
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} of 8 opens failed: {failed:?}",
+            failed.len()
+        );
+    }
 }
 
 #[tokio::test]
-async fn lifecycle_and_resume() {
-    let (_dir, cfg) = temp_cfg();
-    let store = SqliteStorage::connect(&cfg).await.unwrap();
+async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
     store.migrate().await.unwrap();
-    store.migrate().await.unwrap(); // idempotent
+    create(&store, "task-1", "first").await;
 
-    store.create_task(&sample_task(), None, None).await.unwrap();
+    // Round-trips, with the fallback URL; no results until a run writes them.
+    let task = store.get_task("task-1").await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Queued);
+    assert!(task.results.is_empty());
+    assert_eq!(
+        store.task_input("task-1").await.unwrap(),
+        Some(image_input())
+    );
 
-    // Round-trips; unstarted models read back as queued; fallback survived.
-    let t = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(t.state, TaskState::Queued);
-    assert_eq!(t.items.len(), 1);
-    assert_eq!(t.items[0].results.len(), 2);
-    assert_eq!(t.items[0].results["general"].state, ModelState::Queued);
-    match &t.items[0].input {
-        Input::Image(u) => assert_eq!(u.fallback.as_deref(), Some("http://y/a.jpg")),
-        other => panic!("unexpected input: {other:?}"),
-    }
+    // A finished step and a scan checkpoint, under the claim.
+    let general = slot("general");
+    assert!(
+        store
+            .write_batch(
+                "task-1",
+                Fence::Claim("first"),
+                &[(general.clone(), done(0.99))]
+            )
+            .await
+            .unwrap()
+    );
+    let scan = slot("nsfw");
+    let sample = Sample {
+        index: 0,
+        start: 1.5,
+        end: 1.5,
+        classification: classification(0.8),
+    };
+    assert!(
+        store
+            .append_samples(
+                "task-1",
+                &scan,
+                "mr1-s",
+                std::slice::from_ref(&sample),
+                Fence::Claim("first")
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_task_state("task-1", TaskState::Processing, Fence::Claim("first"))
+            .await
+            .unwrap()
+    );
 
-    // A completed result with output.
-    let out =
-        ModelOutput::Classification(Classification::new(vec![Prediction::new(7, "seven", 0.99)]));
-    store
-        .upsert_model_result(
-            "task-1",
-            0,
-            "general",
-            &ModelResult::done(out),
-            Fence::Unchecked,
-        )
+    // The process stops without handing its claim back; the next one opens
+    // the same file and takes the task over, counting an attempt.
+    drop(store);
+    let store = migrated(&config).await;
+    let claimable = store
+        .claimable_tasks(ClaimMode::Force, "n", &[], Duration::ZERO, None, 100)
         .await
         .unwrap();
-    let t = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(t.items[0].results["general"].state, ModelState::Done);
-    assert!(t.items[0].results["general"].output.is_some());
+    assert_eq!(
+        claimable
+            .iter()
+            .map(|c| (c.id.as_str(), c.state))
+            .collect::<Vec<_>>(),
+        [("task-1", TaskState::Processing)]
+    );
+    assert_eq!(
+        store
+            .claim_task("task-1", &lease("second"), ClaimMode::Force, Duration::ZERO)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    // The run before the restart is read back.
+    assert_eq!(
+        store.results("task-1").await.unwrap(),
+        [(general, done(0.99))]
+    );
+    assert_eq!(
+        store.load_samples("task-1", &scan).await.unwrap(),
+        [(sample, Some("mr1-s".into()))]
+    );
 
-    // Frame checkpoint + steps marker.
-    store
-        .set_steps_completed("task-1", 0, "nsfw", 1, Fence::Unchecked)
-        .await
-        .unwrap();
-    store
-        .append_samples(
-            "task-1",
-            0,
-            "nsfw",
-            &[Sample::frame(
-                0,
-                1.5,
-                Classification::new(vec![Prediction::new(0, "normal", 0.8)]),
-            )],
-            Fence::Unchecked,
-        )
-        .await
-        .unwrap();
-    let samples = store.load_samples("task-1", 0, "nsfw").await.unwrap();
-    assert_eq!(samples.len(), 1);
-    assert_eq!((samples[0].start, samples[0].end()), (1.5, 1.5));
-    assert_eq!(store.steps_completed("task-1", 0, "nsfw").await.unwrap(), 1);
-
-    // Resume sees the in-flight task; attempts increment.
-    store
-        .set_task_state("task-1", TaskState::Processing, Fence::Unchecked)
-        .await
-        .unwrap();
-    assert_eq!(store.load_incomplete_tasks().await.unwrap().len(), 1);
-    assert_eq!(store.increment_attempts("task-1").await.unwrap(), 1);
-    assert_eq!(store.increment_attempts("task-1").await.unwrap(), 2);
-
-    // Webhook delivery bookkeeping.
-    let claim = Delivery::Claim {
+    // The finish writes its pending event, which its holder delivers.
+    let delivery = Delivery::Claim {
         holder: "n/p",
         target: "t://x",
         ttl: Duration::from_secs(30),
     };
-    store
-        .set_item_state(
-            "task-1",
-            0,
-            ItemState::Completed,
-            None,
-            Fence::Unchecked,
-            claim,
-        )
-        .await
-        .unwrap();
-    assert_eq!(store.items_pending_webhook().await.unwrap().len(), 1);
     assert!(
         store
-            .mark_webhook_delivered("task-1", 0, "n/p")
+            .finish_task(
+                "task-1",
+                TaskState::Completed,
+                None,
+                Some(3),
+                Fence::Claim("second"),
+                delivery
+            )
             .await
             .unwrap()
     );
-    assert!(store.items_pending_webhook().await.unwrap().is_empty());
+    let task = store.get_task("task-1").await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Completed);
+    assert_eq!(task.threshold_version, Some(3));
+    assert!(task.finished_at.is_some());
+    assert_eq!(store.pending_events().await.unwrap().len(), 1);
+    assert!(store.mark_event_delivered("task-1", "n/p").await.unwrap());
+    assert!(store.pending_events().await.unwrap().is_empty());
 
-    // Retention purges finished tasks (and cascades).
-    store
-        .set_task_state("task-1", TaskState::Completed, Fence::Unchecked)
-        .await
-        .unwrap();
+    // Retention removes the finished task with everything it owns.
     assert_eq!(
         store
             .purge_finished_before(SystemTime::now().unix_secs() + 10)
@@ -150,159 +240,83 @@ async fn lifecycle_and_resume() {
         1
     );
     assert!(store.get_task("task-1").await.unwrap().is_none());
+    assert!(store.task_input("task-1").await.unwrap().is_none());
+    assert!(store.results("task-1").await.unwrap().is_empty());
+    assert!(
+        store
+            .load_samples("task-1", &scan)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
-#[tokio::test]
-async fn new_columns_are_added_to_existing_databases() {
-    let (_dir, cfg) = temp_cfg();
-    // A database created before the `owner` column existed.
-    {
-        let store = SqliteStorage::connect(&cfg).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE tasks (id TEXT PRIMARY KEY, state TEXT NOT NULL,
-             attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL)",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO tasks VALUES ('old', 'completed', 0, 1, 1)")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        // And items from before delivery claims, one finished and pending.
-        sqlx::query(
-            "CREATE TABLE items (task_id TEXT NOT NULL, idx INTEGER NOT NULL,
-             input_json TEXT NOT NULL, models_json TEXT NOT NULL, pipeline TEXT,
-             state TEXT NOT NULL, error TEXT,
-             webhook_delivered INTEGER NOT NULL DEFAULT 0,
-             retries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, idx))",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO items VALUES ('old', 0, '{\"Text\":\"x\"}', '[\"m\"]', NULL, 'completed',
-             NULL, 0, 0)",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        // And a result from before triggers were stored.
-        sqlx::query(
-            "CREATE TABLE model_results (task_id TEXT NOT NULL, item_idx INTEGER NOT NULL,
-             label TEXT NOT NULL, state TEXT NOT NULL, output_json TEXT, error TEXT,
-             steps_completed INTEGER NOT NULL DEFAULT 0,
-             PRIMARY KEY (task_id, item_idx, label))",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO model_results (task_id, item_idx, label, state, output_json)
-             VALUES ('old', 0, 'm', 'done', '{\"Classification\":{\"predictions\":[]}}')",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
+fn blocked(digit: char, reference: Option<&str>) -> BlockedHash {
+    BlockedHash {
+        hash: digit.to_string().repeat(64),
+        category: 1,
+        reference: reference.map(str::to_string),
     }
-    let store = SqliteStorage::connect(&cfg).await.unwrap();
-    store.migrate().await.unwrap();
-    store.migrate().await.unwrap(); // still idempotent
-    let old = store.get_task("old").await.unwrap().unwrap();
-    assert_eq!(old.owner, None);
-    assert!(old.metadata.is_empty());
-    assert_eq!((old.request_id, old.finished_at), (None, None));
-    // Nothing fired or stopped it, as far as anyone knows.
-    let r = &old.items[0].results["m"];
-    assert_eq!(r.state, ModelState::Done);
-    assert!(r.triggered_labels.is_empty() && !r.low_quality);
-    assert_eq!(old.items[0].stopped_by, None);
-    // Nor which config it was given under.
-    assert_eq!(r.config_revision, None);
-    assert_eq!(old.items[0].pipeline_revision, None);
-    // Its pending event is for any receiver, and nobody's to deliver.
-    let ttl = Duration::from_secs(30);
-    let claimed = store
-        .claim_pending_webhooks("n/p", Some("t://x"), ClaimMode::Open, ttl, 1000)
-        .await
-        .unwrap();
-    assert_eq!(
-        claimed,
-        [PendingWebhook {
-            task_id: "old".into(),
-            item_index: 0
-        }]
-    );
-
-    let mut t = sample_task();
-    t.owner = Some("alice".into());
-    store.create_task(&t, None, None).await.unwrap();
-    let t = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(t.owner.as_deref(), Some("alice"));
 }
 
 #[tokio::test]
 async fn blocklist_tombstones_lose_their_reference_and_references_are_indexed() {
-    let (_dir, cfg) = temp_cfg();
-    let (gone, kept) = ("a".repeat(64), "b".repeat(64));
-    // Blocklist tables from before the reference index, with a
-    // tombstone that kept its reference.
-    {
-        let store = SqliteStorage::connect(&cfg).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE pdq_entry (list TEXT NOT NULL, hash TEXT NOT NULL,
-             category INTEGER NOT NULL, reference TEXT, removed INTEGER NOT NULL DEFAULT 0,
-             version INTEGER NOT NULL, updated_by TEXT, updated_at INTEGER NOT NULL,
-             PRIMARY KEY (list, hash))",
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let (gone, kept, later) = (
+        blocked('a', Some("case-1")),
+        blocked('b', Some("case-1")),
+        blocked('c', Some("case-2")),
+    );
+    store.blocklist_create("bl").await.unwrap();
+    store
+        .blocklist_apply(
+            "bl",
+            &[gone.clone(), kept.clone(), later.clone()],
+            &[],
+            "admin",
         )
-        .execute(&store.pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO pdq_entry VALUES ('bl', ?, 1, 'case-1', 1, 2, 'admin', 0),
-             ('bl', ?, 1, 'case-1', 0, 1, 'admin', 0)",
-        )
-        .bind(&gone)
-        .bind(&kept)
-        .execute(&store.pool)
-        .await
-        .unwrap();
-    }
-    let store = SqliteStorage::connect(&cfg).await.unwrap();
-    store.migrate().await.unwrap();
-    store.migrate().await.unwrap(); // still idempotent
-    let indexed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master
-         WHERE type = 'index' AND name = 'idx_pdq_entry_reference'",
-    )
-    .fetch_one(&store.pool)
-    .await
-    .unwrap();
-    assert_eq!(indexed, 1);
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT hash, reference FROM pdq_entry ORDER BY hash")
+    let references = async || -> Vec<(String, Option<String>, bool)> {
+        sqlx::query_as("SELECT hash, reference, removed FROM pdq_entry ORDER BY hash")
             .fetch_all(&store.pool)
             .await
-            .unwrap();
-    assert_eq!(rows, [(gone, None), (kept.clone(), Some("case-1".into()))]);
-    // Once: with the index there, later starts leave the table alone.
-    sqlx::query("UPDATE pdq_entry SET removed = 1")
-        .execute(&store.pool)
+            .unwrap()
+    };
+
+    // Removed by hash: the tombstone drops its reference.
+    store
+        .blocklist_apply("bl", &[], std::slice::from_ref(&gone.hash), "admin")
         .await
         .unwrap();
-    store.migrate().await.unwrap();
-    let kept_reference: Option<String> =
-        sqlx::query_scalar("SELECT reference FROM pdq_entry WHERE hash = ?")
-            .bind(&kept)
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
-    assert_eq!(kept_reference.as_deref(), Some("case-1"));
+    assert_eq!(
+        references().await,
+        [
+            (gone.hash.clone(), None, true),
+            (kept.hash.clone(), Some("case-1".into()), false),
+            (later.hash.clone(), Some("case-2".into()), false),
+        ]
+    );
+    // Removed by reference: so does every entry removed with it.
+    let (_, removed) = store
+        .blocklist_remove_reference("bl", "case-1", "admin")
+        .await
+        .unwrap();
+    assert_eq!(removed, std::slice::from_ref(&kept.hash));
+    assert_eq!(
+        references().await,
+        [
+            (gone.hash, None, true),
+            (kept.hash, None, true),
+            (later.hash, Some("case-2".into()), false),
+        ]
+    );
+
     // Removal by reference reads the index.
     let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
         "EXPLAIN QUERY PLAN SELECT hash FROM pdq_entry
-         WHERE list = 'bl' AND reference = 'case-1' AND removed = 0",
+         WHERE list = 'bl' AND reference = 'case-2' AND removed = 0",
     )
     .fetch_all(&store.pool)
     .await
@@ -314,103 +328,133 @@ async fn blocklist_tombstones_lose_their_reference_and_references_are_indexed() 
 }
 
 #[tokio::test]
-async fn cancel_only_applies_to_active_tasks() {
-    let (_dir, cfg) = temp_cfg();
-    let store = SqliteStorage::connect(&cfg).await.unwrap();
-    store.migrate().await.unwrap();
-    store.create_task(&sample_task(), None, None).await.unwrap();
+async fn a_cancel_applies_only_to_an_active_task() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    create(&store, "task-1", "t1").await;
 
-    assert!(store.cancel_task_if_active("task-1").await.unwrap());
-    let t = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(t.state, TaskState::Cancelled);
-
-    // A finished task is never flipped to cancelled.
-    let mut done = sample_task();
-    done.id = "task-2".into();
-    store.create_task(&done, None, None).await.unwrap();
+    // Requested on an unfinished task: its run sees it and finishes it.
+    assert!(store.request_cancel("task-1").await.unwrap());
+    assert!(store.request_cancel("task-1").await.unwrap());
+    let claimable = store
+        .claimable_tasks(ClaimMode::Force, "n", &[], Duration::ZERO, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(claimable[0].state, TaskState::Cancelled);
     assert!(
         store
-            .set_task_state("task-2", TaskState::Completed, Fence::Unchecked)
+            .finish_task(
+                "task-1",
+                TaskState::Cancelled,
+                None,
+                None,
+                Fence::Claim("t1"),
+                Delivery::Off
+            )
             .await
             .unwrap()
     );
-    assert!(!store.cancel_task_if_active("task-2").await.unwrap());
-    let t = store.get_task("task-2").await.unwrap().unwrap();
-    assert_eq!(t.state, TaskState::Completed);
-    assert!(!store.cancel_task_if_active("missing").await.unwrap());
-    // Nor is a cancelled one finished otherwise.
+    assert_eq!(state(&store, "task-1").await, TaskState::Cancelled);
+    // Nor is a cancelled task finished otherwise.
     assert!(
         !store
-            .set_task_state("task-1", TaskState::Completed, Fence::Unchecked)
+            .finish_task(
+                "task-1",
+                TaskState::Completed,
+                None,
+                None,
+                Fence::Claim("t1"),
+                Delivery::Off
+            )
             .await
             .unwrap()
     );
-    let t = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(t.state, TaskState::Cancelled);
+    assert_eq!(state(&store, "task-1").await, TaskState::Cancelled);
+
+    // A finished task is never marked.
+    create(&store, "task-2", "t2").await;
+    assert!(
+        store
+            .finish_task(
+                "task-2",
+                TaskState::Completed,
+                None,
+                None,
+                Fence::Claim("t2"),
+                Delivery::Off
+            )
+            .await
+            .unwrap()
+    );
+    assert!(!store.request_cancel("task-2").await.unwrap());
+    assert_eq!(state(&store, "task-2").await, TaskState::Completed);
+    assert!(
+        !store
+            .set_task_state("task-2", TaskState::Processing, Fence::Unchecked)
+            .await
+            .unwrap()
+    );
+    assert!(!store.request_cancel("missing").await.unwrap());
 }
 
 #[tokio::test]
 async fn only_a_claim_never_handed_back_counts_an_attempt() {
-    let (_dir, cfg) = temp_cfg();
-    let store = SqliteStorage::connect(&cfg).await.unwrap();
-    store.migrate().await.unwrap();
-    let lease = |token| crate::Lease {
-        token,
-        node: "n",
-        process: "p",
-        ttl: std::time::Duration::from_secs(60),
-    };
-    store
-        .create_task(&sample_task(), Some(&lease("first")), None)
-        .await
-        .unwrap();
-    let claim = |token| {
-        let store = &store;
-        async move {
-            store
-                .claim_task(
-                    "task-1",
-                    &lease(token),
-                    crate::ClaimMode::Force,
-                    std::time::Duration::ZERO,
-                )
-                .await
-                .unwrap()
-        }
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    create(&store, "task-1", "first").await;
+    let claim = async |token| {
+        store
+            .claim_task("task-1", &lease(token), ClaimMode::Force, Duration::ZERO)
+            .await
+            .unwrap()
     };
 
     // The first run crashed: its claim was never handed back.
     assert_eq!(claim("second").await, Some(1));
     // A graceful stop hands it back: the next claim counts nothing.
-    let held = crate::Held {
+    let held = Held {
         task_id: "task-1".into(),
         token: "second".into(),
     };
     assert_eq!(store.release_claims(&[held]).await.unwrap(), 1);
     assert_eq!(claim("third").await, Some(1));
+    assert_eq!(store.get_task("task-1").await.unwrap().unwrap().attempts, 1);
 
     // A finished task isn't claimed.
-    store
-        .set_task_state("task-1", TaskState::Completed, Fence::Unchecked)
-        .await
-        .unwrap();
+    assert!(
+        store
+            .finish_task(
+                "task-1",
+                TaskState::Completed,
+                None,
+                None,
+                Fence::Claim("third"),
+                Delivery::Off
+            )
+            .await
+            .unwrap()
+    );
     assert_eq!(claim("fourth").await, None);
 }
 
 #[tokio::test]
 async fn cache_purge_drops_only_stale_entries() {
-    let (_dir, cfg) = temp_cfg();
-    let store = SqliteStorage::connect(&cfg).await.unwrap();
-    store.migrate().await.unwrap();
-    let out = ModelOutput::Classification(Classification::default());
-    store
-        .cache_store("t", "h", "m", "main", &out, Fence::Unchecked)
-        .await
-        .unwrap();
-    store
-        .url_cache_store("t", "u", "m", "main", "h", Fence::Unchecked)
-        .await
-        .unwrap();
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    create(&store, "t", "t").await;
+    let output = Value::Classification(Classification::default());
+    assert!(
+        store
+            .cache_store("t", "h", "m", "main", &output, Fence::Claim("t"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .url_cache_store("t", "u", "m", "main", "h", Fence::Claim("t"))
+            .await
+            .unwrap()
+    );
 
     // Nothing is older than an hour ago.
     assert_eq!(
@@ -420,12 +464,17 @@ async fn cache_purge_drops_only_stale_entries() {
             .unwrap(),
         0
     );
-    assert!(
+    assert_eq!(
+        store.cache_lookup("h", "m", "main", 0).await.unwrap(),
+        Some(output)
+    );
+    assert_eq!(
         store
-            .cache_lookup("h", "m", "main", 0)
+            .url_cache_lookup("u", "m", "main", 0)
             .await
             .unwrap()
-            .is_some()
+            .as_deref(),
+        Some("h")
     );
 
     assert_eq!(

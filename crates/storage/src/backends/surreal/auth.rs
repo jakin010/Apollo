@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use apollo_domain::Revocation;
 
 use super::SurrealStorage;
@@ -7,9 +9,11 @@ use super::conflict::{jitter_ms, retry_conflicts};
 use super::dto::{AuthKeyRow, RevocationRow};
 use crate::SharedKey;
 use crate::error::Result;
+use crate::store::AuthStore;
 
-impl SurrealStorage {
-    pub(super) async fn surreal_auth_key(&self) -> Result<Option<SharedKey>> {
+#[async_trait]
+impl AuthStore for SurrealStorage {
+    async fn auth_key(&self) -> Result<Option<SharedKey>> {
         let mut resp = self
             .db
             .query("SELECT public_key, created_by FROM ONLY type::record('auth_key', 'current')")
@@ -21,9 +25,7 @@ impl SurrealStorage {
         }))
     }
 
-    pub(super) async fn surreal_publish_auth_key(
-        &self, public_key: &str, node: &str,
-    ) -> Result<SharedKey> {
+    async fn publish_auth_key(&self, public_key: &str, node: &str) -> Result<SharedKey> {
         // CREATE on the one record id is the set-if-absent.
         let mut tries = 0;
         loop {
@@ -47,7 +49,7 @@ impl SurrealStorage {
             // Stored first by another ("already exists", or a failed commit
             // when the two overlapped), or ours went through and its answer
             // was lost: look.
-            if let Some(stored) = self.surreal_auth_key().await? {
+            if let Some(stored) = self.auth_key().await? {
                 return Ok(stored);
             }
             tries += 1;
@@ -58,9 +60,7 @@ impl SurrealStorage {
         }
     }
 
-    pub(super) async fn surreal_replace_auth_key(
-        &self, public_key: &str, node: &str,
-    ) -> Result<()> {
+    async fn replace_auth_key(&self, public_key: &str, node: &str) -> Result<()> {
         retry_conflicts(|| async {
             self.db
                 .query(
@@ -77,7 +77,7 @@ impl SurrealStorage {
         Ok(())
     }
 
-    pub(super) async fn surreal_add_revocation(&self, revocation: &Revocation) -> Result<()> {
+    async fn add_revocation(&self, revocation: &Revocation) -> Result<()> {
         retry_conflicts(|| async {
             self.db
                 .query(
@@ -94,7 +94,7 @@ impl SurrealStorage {
         Ok(())
     }
 
-    pub(super) async fn surreal_remove_revocation(&self, revocation: &Revocation) -> Result<bool> {
+    async fn remove_revocation(&self, revocation: &Revocation) -> Result<bool> {
         let mut resp = self
             .db
             .query("DELETE type::record('revocation', [$kind, $value]) RETURN BEFORE")
@@ -105,7 +105,7 @@ impl SurrealStorage {
         Ok(!removed.is_empty())
     }
 
-    pub(super) async fn surreal_revocations(&self) -> Result<Vec<Revocation>> {
+    async fn revocations(&self) -> Result<Vec<Revocation>> {
         // A row of the wrong shape (written by hand) is left out, not a
         // failure of every read.
         let mut resp = self

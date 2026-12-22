@@ -4,15 +4,17 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use apollo_config::{Config, TlsConfig};
-use apollo_engine::{Engine, Lifecycle, Step};
-use apollo_server::AuthInterceptor;
+use apollo_engine::lifecycle::{Engine, Lifecycle, Step};
+use apollo_server::{AuthInterceptor, ScopeSubjects};
 use tokio::sync::watch;
 
+#[cfg(target_os = "macos")]
+use super::PowerSource;
 use super::start_args::DAEMON_LOG_ENV;
 use super::{ConfigSource, LogFilter, Reloader, StatusSocket};
 use crate::ext::{
-    AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, LifecycleExt,
-    MetricsConfigExt, TlsConfigExt,
+    AppConfigExt, AuthInterceptorExt, ConfigExt, DatabaseConfigExt, EngineExt, InferenceConfigExt,
+    LifecycleExt, MetricsConfigExt, TlsConfigExt,
 };
 use crate::monitoring::allow::{Bound, Published};
 use crate::monitoring::metrics;
@@ -44,6 +46,9 @@ impl Run {
         config: Config, config_file: Option<PathBuf>, source: ConfigSource,
     ) -> anyhow::Result<()> {
         let log_filter = LogFilter::init(&config.app.log_level);
+        config.inference.log_cpu_threads();
+        #[cfg(target_os = "macos")]
+        PowerSource::read().warn_on_battery();
         let lc = Lifecycle::new();
         lc.stop_on_signals();
         // First, so probes answer while the steps below run.
@@ -74,7 +79,7 @@ impl Run {
 
         // open() runs migrations internally.
         let Some(storage) = lc
-            .unless_stopped(apollo_storage::open(&config.database))
+            .unless_stopped(apollo_storage::store::open(&config.database))
             .await
         else {
             return lc.stopped_starting(None).await;
@@ -96,6 +101,14 @@ impl Run {
             metrics: metrics_allow,
         });
         let metrics = metrics::start(&config.metrics, engine.clone(), rules).await?;
+        // Shared by the auth interceptor and the reloads that replace them.
+        let named = &config.auth.scopes;
+        let scopes = ScopeSubjects::new(
+            engine.config_generation().0,
+            &named.admin,
+            &named.blocklist,
+            &named.calibrator,
+        );
         let reloader = Reloader {
             engine: engine.clone(),
             source: self.source,
@@ -103,6 +116,7 @@ impl Run {
             published,
             metrics,
             health: self.health,
+            scopes: scopes.clone(),
         };
         if self.hangup {
             reloader.clone().reload_on_hangup();
@@ -110,7 +124,12 @@ impl Run {
 
         lc.starting(Step::ConfiguringAuth);
         let Some(auth) = lc
-            .unless_stopped(AuthInterceptor::configure(&config, &db, engine.node()))
+            .unless_stopped(AuthInterceptor::configure(
+                &config,
+                &db,
+                engine.node(),
+                scopes,
+            ))
             .await
         else {
             return lc.stopped_starting(Some(&engine)).await;
@@ -191,6 +210,7 @@ impl Run {
         let _status_socket = self.status_socket.start(&engine, &info, &reloader);
 
         engine.stop_after_drain_delay();
+        let runs = engine.drain_runs_at_stop();
         lc.starting(Step::LoadingModels);
         engine.ready_after_preloads();
         let health = apollo_server::Health::new(&lc).await;
@@ -209,6 +229,8 @@ impl Run {
         .await;
         // Also when serving failed: probes say so while the tasks go back.
         lc.stopping();
+        // The runs had the drain timeout to end, beside the open calls.
+        let _ = runs.await;
 
         // Hand unfinished tasks back, also when serving failed: a clean stop must
         // not count toward the poison-task cap for whatever was still in flight,

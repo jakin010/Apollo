@@ -9,6 +9,8 @@ apollo-config    = { path = "../config" }
 apollo-storage   = { path = "../storage" }
 apollo-inference = { path = "../inference" }
 apollo-media     = { path = "../media" }
+# The device a worker opens and hands its loader.
+candle-core = "0.11"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 async-trait = "0.1"
 crossbeam-channel = "0.5"
@@ -19,6 +21,8 @@ blake3 = "1.8"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
+# A task's compiled plan, stored as JSON in its revision.
+serde_json = "1"
 
 # Process memory for the soft cap: `phys_footprint` via mach `task_info` on
 # macOS (counts Metal buffers, which RSS misses), resident set size elsewhere.
@@ -40,12 +44,28 @@ apollo-inference = { path = "../inference", features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # Paused time, for the load sampler's tests.
 tokio = { workspace = true, features = ["test-util"] }
+# `apollo_engine::testing`, for the golden fixture test (tests/golden.rs).
+apollo-engine = { path = ".", features = ["test-util"] }
+# The golden fixture files, and whether candle runs on Accelerate (their key).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+candle-core = "0.11"
+
+# The default Metal device's architecture and language version, for the
+# golden fixtures' key.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal = "0.3.2"
 
 [features]
 # Forward GPU backends to the inference crate.
 cuda = ["apollo-inference/cuda"]
+# Forward the CPU speed features, so the golden fixture test keys its
+# fixtures by them (`cargo test -p apollo-engine --features avx512`).
+accelerate = ["apollo-inference/accelerate"]
+avx512 = ["apollo-inference/avx512"]
+fast-gelu = ["apollo-inference/fast-gelu"]
 # `apollo_engine::testing`, for other crates' tests only.
-test-util = []
+test-util = ["apollo-inference/test-util"]
 
 [lints]
 workspace = true

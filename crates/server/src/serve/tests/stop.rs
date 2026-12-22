@@ -1,11 +1,11 @@
 use std::time::Duration;
 
-use apollo_proto::ClassifyRequest;
+use apollo_proto::{TaskState, WatchTaskRequest, watch_event};
 use tonic_health::pb::health_check_response::ServingStatus as Wire;
 
 use crate::testing::{
-    NSFW, classify_data, ends_within, fixture, fixture_with, held_upload, serve_stoppable, staged,
-    stored_task,
+    HELD, NSFW, classify_bytes, ends_within, get_task, held_fixture, held_upload, ppm,
+    serve_stoppable, tasks_client, tasks_fixture,
 };
 
 async fn health_client(
@@ -27,7 +27,7 @@ fn health_request(name: &str) -> tonic_health::pb::HealthCheckRequest {
 
 #[tokio::test]
 async fn an_open_health_watch_does_not_hold_the_drain() {
-    let f = fixture().await;
+    let f = tasks_fixture("").await;
     // No drain timeout: only the connections ending can end it.
     let (url, _, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
     let mut health = health_client(&url).await;
@@ -50,25 +50,27 @@ async fn an_open_health_watch_does_not_hold_the_drain() {
         .expect("the watch ends at the stop");
     assert!(end.unwrap().is_none());
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn calls_during_the_drain_delay_are_served() {
-    let f = fixture_with(NSFW).await;
-    f.storage
-        .create_task(&stored_task("t", None), None, None)
-        .await
-        .unwrap();
+    let f = tasks_fixture(NSFW).await;
     let (url, _, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
-    let open = apollo_client::Client::connect(url.clone()).await.unwrap();
+    let mut open = tasks_client(&url).await;
+    let id = f.classify(&["nsfw"], &[1, 2, 3]).await.id;
     let health = health_client(&url).await;
 
     assert!(f.engine.lifecycle().drain());
     // Calls on an open connection and on a new one are served.
-    assert_eq!(open.get_task("t").await.unwrap().id, "t");
-    let fresh = apollo_client::Client::connect(url.clone()).await.unwrap();
-    assert_eq!(fresh.get_task("t").await.unwrap().id, "t");
-    let task = fresh.classify(classify_data(&["nsfw"], "")).await.unwrap();
+    assert_eq!(get_task(&mut open, &id).await.unwrap().id, id);
+    let mut fresh = tasks_client(&url).await;
+    assert_eq!(get_task(&mut fresh, &id).await.unwrap().id, id);
+    let task = fresh
+        .classify(classify_bytes(&["nsfw"], "", &[4, 5, 6]))
+        .await
+        .unwrap()
+        .into_inner();
     assert!(!task.id.is_empty(), "a submission is accepted");
     // Health says not ready, but alive.
     let status = |name: &'static str| {
@@ -90,15 +92,16 @@ async fn calls_during_the_drain_delay_are_served() {
 
     f.engine.lifecycle().stopping();
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn the_grpc_port_refuses_connections_once_stopping() {
-    let f = fixture_with(NSFW).await;
+    let f = tasks_fixture(NSFW).await;
     let (url, addr, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
     // A held upload keeps the server waiting past the stop.
-    let upload = held_upload(apollo_client::Client::connect(url).await.unwrap());
-    staged(&f.engine, 1).await;
+    let upload = held_upload(tasks_client(&url).await);
+    f.staged(1).await;
     tokio::net::TcpStream::connect(addr)
         .await
         .expect("open before the stop");
@@ -128,62 +131,64 @@ async fn the_grpc_port_refuses_connections_once_stopping() {
         .expect("the upload is cut")
         .unwrap();
     assert!(cut.is_err(), "{cut:?}");
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn watch_task_ends_unavailable_at_stop() {
-    use futures::StreamExt;
-    let f = fixture().await;
-    f.storage
-        .create_task(&stored_task("w", None), None, None)
-        .await
-        .unwrap();
+    let f = held_fixture("").await;
+    let id = f.classify(&[HELD], &ppm()).await.id;
+    f.loading().await;
     let (url, _, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
-    let client = apollo_client::Client::connect(url).await.unwrap();
+    let mut client = tasks_client(&url).await;
     let mut watch = client
-        .watch_task("w", apollo_proto::ResultView::Summary)
+        .watch(WatchTaskRequest {
+            task_id: id,
+            view: 0,
+        })
         .await
-        .unwrap();
-    let first = watch.next().await.unwrap().unwrap();
-    assert_eq!(first.state(), apollo_proto::TaskState::Queued);
+        .unwrap()
+        .into_inner();
+    let first = watch.message().await.unwrap().unwrap();
+    let Some(watch_event::Event::Progress(progress)) = first.event else {
+        panic!("a progress first: {first:?}");
+    };
+    assert_eq!(progress.state(), TaskState::Processing);
 
     let lc = f.engine.lifecycle();
     assert!(lc.drain());
-    let quiet = tokio::time::timeout(Duration::from_millis(100), watch.next()).await;
+    let quiet = tokio::time::timeout(Duration::from_millis(100), watch.message()).await;
     assert!(quiet.is_err(), "a drain doesn't end the watch");
     lc.stopping();
-    let ended = tokio::time::timeout(Duration::from_secs(1), watch.next())
+    let ended = tokio::time::timeout(Duration::from_secs(1), watch.message())
         .await
-        .expect("the watch ends at the stop")
-        .unwrap();
+        .expect("the watch ends at the stop");
     match ended {
-        Err(apollo_client::ClientError::Status(s)) => {
+        Err(s) => {
             assert_eq!(s.code(), tonic::Code::Unavailable);
             assert_eq!(s.message(), "server stopping; watch again");
         }
         other => panic!("expected UNAVAILABLE, got {other:?}"),
     }
-    assert!(watch.next().await.is_none());
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn a_waiting_classify_returns_early_at_stop() {
-    let f = fixture().await;
-    let mut earlier = stored_task("earlier", None);
-    earlier.request_id = Some("r".into());
-    f.storage.create_task(&earlier, None, None).await.unwrap();
+    let f = held_fixture("").await;
     let (url, _, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
-    let client = apollo_client::Client::connect(url).await.unwrap();
+    let mut client = tasks_client(&url).await;
     let waiting = tokio::spawn(async move {
-        let request = ClassifyRequest {
+        let request = apollo_proto::ClassifyRequest {
             wait_seconds: 60,
-            ..classify_data(&["m"], "r")
+            ..classify_bytes(&[HELD], "r", &ppm())
         };
         client.classify(request).await
     });
+    // Its run waits at the load, so the task doesn't finish.
+    f.loading().await;
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let lc = f.engine.lifecycle();
     assert!(lc.drain());
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -193,19 +198,21 @@ async fn a_waiting_classify_returns_early_at_stop() {
         .await
         .expect("the wait ends at the stop")
         .unwrap()
-        .unwrap();
-    assert_eq!(task.id, "earlier");
-    assert_eq!(task.state(), apollo_proto::TaskState::Queued);
+        .unwrap()
+        .into_inner();
+    assert_eq!(task.request_id, "r");
+    assert_eq!(task.state(), TaskState::Processing);
     ends_within(served, Duration::from_secs(2)).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn the_drain_timeout_cuts_a_held_upload() {
-    let f = fixture_with(NSFW).await;
+    let f = tasks_fixture(NSFW).await;
     let timeout = Duration::from_millis(500);
     let (url, _, served) = serve_stoppable(&f.engine, timeout).await;
-    let upload = held_upload(apollo_client::Client::connect(url).await.unwrap());
-    staged(&f.engine, 1).await;
+    let upload = held_upload(tasks_client(&url).await);
+    f.staged(1).await;
 
     let lc = f.engine.lifecycle();
     lc.drain();
@@ -219,16 +226,17 @@ async fn the_drain_timeout_cuts_a_held_upload() {
         .unwrap();
     assert!(cut.is_err(), "{cut:?}");
     // Its handler ended too, and removed what it staged.
-    staged(&f.engine, 0).await;
+    f.staged(0).await;
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn a_second_signal_skips_the_drain() {
-    let f = fixture_with(NSFW).await;
+    let f = tasks_fixture(NSFW).await;
     // No drain timeout: without the second signal it would wait.
     let (url, _, served) = serve_stoppable(&f.engine, Duration::ZERO).await;
-    let upload = held_upload(apollo_client::Client::connect(url).await.unwrap());
-    staged(&f.engine, 1).await;
+    let upload = held_upload(tasks_client(&url).await);
+    f.staged(1).await;
 
     let lc = f.engine.lifecycle();
     assert!(lc.drain());
@@ -243,24 +251,26 @@ async fn a_second_signal_skips_the_drain() {
         .expect("the upload is cut")
         .unwrap();
     assert!(cut.is_err(), "{cut:?}");
+    f.idle().await;
 }
 
 #[tokio::test]
 async fn a_stop_with_watches_open_exits_within_the_budget() {
-    use futures::StreamExt;
-    let f = fixture().await;
-    f.storage
-        .create_task(&stored_task("w", None), None, None)
-        .await
-        .unwrap();
+    let f = held_fixture("").await;
+    let id = f.classify(&[HELD], &ppm()).await.id;
+    f.loading().await;
     let (delay, timeout) = (Duration::from_millis(200), Duration::from_secs(15));
     let (url, _, served) = serve_stoppable(&f.engine, timeout).await;
-    let client = apollo_client::Client::connect(url.clone()).await.unwrap();
+    let mut client = tasks_client(&url).await;
     let mut task_watch = client
-        .watch_task("w", apollo_proto::ResultView::Summary)
+        .watch(WatchTaskRequest {
+            task_id: id,
+            view: 0,
+        })
         .await
-        .unwrap();
-    task_watch.next().await.unwrap().unwrap();
+        .unwrap()
+        .into_inner();
+    task_watch.message().await.unwrap().unwrap();
     let mut health = health_client(&url).await;
     let mut health_watches = Vec::new();
     for name in ["", "readiness", "liveness"] {
@@ -290,10 +300,8 @@ async fn a_stop_with_watches_open_exits_within_the_budget() {
         started.elapsed()
     );
 
-    match task_watch.next().await.unwrap() {
-        Err(apollo_client::ClientError::Status(s)) => {
-            assert_eq!(s.code(), tonic::Code::Unavailable);
-        }
+    match task_watch.message().await {
+        Err(s) => assert_eq!(s.code(), tonic::Code::Unavailable),
         other => panic!("expected UNAVAILABLE, got {other:?}"),
     }
     for mut w in health_watches {
@@ -302,4 +310,5 @@ async fn a_stop_with_watches_open_exits_within_the_budget() {
             assert_eq!(update.status(), Wire::NotServing);
         }
     }
+    f.idle().await;
 }

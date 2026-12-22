@@ -1,0 +1,336 @@
+//! The hourly pass: retention and cache purges on the new store, and the
+//! upload sweeps.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use apollo_config::{CacheConfig, Config};
+use apollo_domain::SystemTimeExt;
+use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
+use apollo_domain::value::{TextOutput, Value};
+use apollo_domain::{Input, MediaKind};
+use apollo_storage::dto::TaskInput;
+use apollo_storage::store::Storage;
+use apollo_storage::{Delivery, Fence};
+
+use super::maintenance::cutoff_before;
+use super::{Maintenance, UploadSweep};
+use crate::testing::store::Scratch;
+use crate::uploads::Uploads;
+
+const HOUR: i64 = 3600;
+
+fn now() -> i64 {
+    SystemTime::now().unix_secs()
+}
+
+/// A maintenance of `store` under `config`, sweeping `uploads`.
+fn maintenance(store: Arc<dyn Storage>, config: Config, uploads: &Path) -> Maintenance {
+    let config = Arc::new(config);
+    Maintenance::new(
+        store,
+        move || Arc::clone(&config),
+        UploadSweep::new(Uploads::new(uploads.to_path_buf())),
+    )
+}
+
+fn config(edit: impl FnOnce(&mut Config)) -> Config {
+    let mut config: Config = "".parse().unwrap();
+    edit(&mut config);
+    config
+}
+
+/// Stores the unfinished task `id` reading `input`.
+async fn create(store: &dyn Storage, id: &str, input: Input) {
+    let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
+    store
+        .create_task(&task, &TaskInput::new(input), None, None)
+        .await
+        .unwrap();
+}
+
+async fn finish(store: &dyn Storage, id: &str) {
+    assert!(
+        store
+            .finish_task(
+                id,
+                TaskState::Completed,
+                None,
+                Some(0),
+                Fence::Unchecked,
+                Delivery::Off
+            )
+            .await
+            .unwrap()
+    );
+}
+
+/// An upload file `name` in `dir`, last written `age` ago.
+fn upload(dir: &Path, name: &str, age: Duration) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, b"bytes").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(SystemTime::now() - age)
+        .unwrap();
+    path
+}
+
+fn bytes(path: &Path) -> Input {
+    Input::Bytes {
+        path: path.to_path_buf(),
+        kind: MediaKind::Image,
+    }
+}
+
+const OLD: Duration = Duration::from_secs(2 * 3600);
+const YOUNG: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn a_pass_purges_the_tasks_finished_longer_than_the_retention_ago() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let uploads = tempfile::tempdir().unwrap();
+        create(store.as_ref(), "finished", Input::Text("a".into())).await;
+        finish(store.as_ref(), "finished").await;
+        create(store.as_ref(), "unfinished", Input::Text("b".into())).await;
+
+        // Without a retention nothing goes, however old.
+        let keeping = maintenance(Arc::clone(&store), config(|_| {}), uploads.path());
+        keeping.pass(now() + 1000 * HOUR, false).await;
+        assert!(store.get_task("finished").await.unwrap().is_some());
+
+        let config = config(|c| c.database.retention = Some("1h".into()));
+        let purging = maintenance(Arc::clone(&store), config, uploads.path());
+        // Within the window: kept.
+        purging.pass(now(), false).await;
+        assert!(
+            store.get_task("finished").await.unwrap().is_some(),
+            "{}",
+            scratch.name()
+        );
+
+        // Past it: purged, and the unfinished task stays.
+        purging.pass(now() + 2 * HOUR, false).await;
+        assert!(store.get_task("finished").await.unwrap().is_none());
+        assert!(store.get_task("unfinished").await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_retention_that_does_not_parse_purges_nothing() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let uploads = tempfile::tempdir().unwrap();
+    create(store.as_ref(), "finished", Input::Text("a".into())).await;
+    finish(store.as_ref(), "finished").await;
+    let config = config(|c| c.database.retention = Some("a while".into()));
+
+    maintenance(Arc::clone(&store), config, uploads.path())
+        .pass(now() + 1000 * HOUR, false)
+        .await;
+    assert!(store.get_task("finished").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_pass_purges_the_cache_past_its_ttl_only_while_the_cache_is_on() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let uploads = tempfile::tempdir().unwrap();
+        let output = Value::Text(TextOutput::still("cached"));
+        store
+            .cache_store("t", "content", "ocr", "sr1", &output, Fence::Unchecked)
+            .await
+            .unwrap();
+        let cached = async || {
+            store
+                .cache_lookup("content", "ocr", "sr1", 0)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        let cache =
+            |enabled, ttl_secs| config(|c| c.cache = Some(CacheConfig { enabled, ttl_secs }));
+
+        // Off, or on without a TTL: kept.
+        for config in [cache(false, Some(60)), cache(true, None)] {
+            maintenance(Arc::clone(&store), config, uploads.path())
+                .pass(now() + HOUR, false)
+                .await;
+            assert!(cached().await, "{}", scratch.name());
+        }
+        // Within the TTL: kept; past it: purged.
+        let purging = maintenance(Arc::clone(&store), cache(true, Some(60)), uploads.path());
+        purging.pass(now(), false).await;
+        assert!(cached().await);
+        purging.pass(now() + HOUR, false).await;
+        assert!(!cached().await, "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_first_pass_removes_the_old_uploads_no_unfinished_task_reads() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let dir = tempfile::tempdir().unwrap();
+        let read = upload(dir.path(), "read", OLD);
+        let done = upload(dir.path(), "done", OLD);
+        let orphan = upload(dir.path(), "orphan", OLD);
+        let arriving = upload(dir.path(), "arriving", YOUNG);
+        create(store.as_ref(), "running", bytes(&read)).await;
+        create(store.as_ref(), "finished", bytes(&done)).await;
+        finish(store.as_ref(), "finished").await;
+
+        maintenance(Arc::clone(&store), config(|_| {}), dir.path())
+            .pass(now(), true)
+            .await;
+        assert!(
+            read.exists(),
+            "{}: an unfinished task reads it",
+            scratch.name()
+        );
+        assert!(arriving.exists(), "a young one may still be arriving");
+        assert!(!done.exists(), "its task finished");
+        assert!(!orphan.exists(), "no task reads it");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_later_pass_removes_only_the_uploads_it_saw_a_task_of_its_database_read() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let dir = tempfile::tempdir().unwrap();
+        let ending = upload(dir.path(), "ending", OLD);
+        let running = upload(dir.path(), "running", OLD);
+        create(store.as_ref(), "ending", bytes(&ending)).await;
+        create(store.as_ref(), "running", bytes(&running)).await;
+        let maintenance = maintenance(Arc::clone(&store), config(|_| {}), dir.path());
+        maintenance.pass(now(), true).await;
+
+        // A task stored since: its upload is noted at the next pass.
+        let later = upload(dir.path(), "later", OLD);
+        create(store.as_ref(), "later", bytes(&later)).await;
+        maintenance.pass(now(), false).await;
+        // An old file of a server with another database sharing the folder.
+        let foreign = upload(dir.path(), "foreign", OLD);
+        finish(store.as_ref(), "ending").await;
+        finish(store.as_ref(), "later").await;
+
+        maintenance.pass(now(), false).await;
+        assert!(!ending.exists(), "{}: its task finished", scratch.name());
+        assert!(!later.exists(), "its task finished");
+        assert!(running.exists(), "an unfinished task reads it");
+        assert!(foreign.exists(), "never read by a task of this database");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_later_pass_forgets_the_uploads_it_removed_or_found_gone_and_keeps_the_young_ones() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let dir = tempfile::tempdir().unwrap();
+    let removed = upload(dir.path(), "removed", OLD);
+    let young = upload(dir.path(), "young", YOUNG);
+    let vanished = upload(dir.path(), "vanished", OLD);
+    let running = upload(dir.path(), "running", OLD);
+    for (id, path) in [
+        ("removed", &removed),
+        ("young", &young),
+        ("vanished", &vanished),
+        ("running", &running),
+    ] {
+        create(store.as_ref(), id, bytes(path)).await;
+    }
+    let maintenance = maintenance(Arc::clone(&store), config(|_| {}), dir.path());
+    maintenance.pass(now(), true).await;
+    for id in ["removed", "young", "vanished"] {
+        finish(store.as_ref(), id).await;
+    }
+    std::fs::remove_file(&vanished).unwrap();
+
+    maintenance.pass(now(), false).await;
+    assert!(!removed.exists());
+    assert!(young.exists(), "too young to sweep");
+    assert!(running.exists(), "an unfinished task reads it");
+
+    // Files at the forgotten paths are another's now; the young one is
+    // still this node's, and old by now.
+    upload(dir.path(), "removed", OLD);
+    upload(dir.path(), "vanished", OLD);
+    upload(dir.path(), "young", OLD);
+    maintenance.pass(now(), false).await;
+    assert!(removed.exists(), "forgotten once removed");
+    assert!(vanished.exists(), "forgotten once found gone");
+    assert!(!young.exists(), "still known, and old now");
+    assert!(running.exists());
+}
+
+#[tokio::test]
+async fn an_upload_outside_the_folder_is_never_removed() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = upload(elsewhere.path(), "outside", OLD);
+    create(store.as_ref(), "outside", bytes(&outside)).await;
+    let maintenance = maintenance(Arc::clone(&store), config(|_| {}), dir.path());
+    maintenance.pass(now(), true).await;
+    finish(store.as_ref(), "outside").await;
+
+    maintenance.pass(now(), false).await;
+    assert!(outside.exists());
+}
+
+#[tokio::test]
+async fn a_spawned_maintenance_runs_its_first_pass_at_once() {
+    let scratch = Scratch::sqlite().await;
+    let dir = tempfile::tempdir().unwrap();
+    let orphan = upload(dir.path(), "orphan", OLD);
+    let maintenance = maintenance(scratch.store(), config(|_| {}), dir.path());
+
+    let running = maintenance.spawn();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while orphan.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first pass never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    running.abort();
+}
+
+#[test]
+fn a_cutoff_lies_the_age_before_now() {
+    assert_eq!(cutoff_before(1_000_000, 0), 1_000_000);
+    assert_eq!(cutoff_before(1_000_000, 3_600), 996_400);
+}
+
+#[test]
+fn an_age_of_u64_max_puts_the_cutoff_in_the_past_not_the_future() {
+    let now = 1_800_000_000;
+    assert_eq!(cutoff_before(now, u64::MAX), now - i64::MAX);
+    assert!(cutoff_before(now, u64::MAX) < now);
+}
+
+#[test]
+fn an_age_just_past_i64_max_is_clamped_like_i64_max() {
+    let now = 1_800_000_000;
+    let first_too_long = i64::MAX.unsigned_abs() + 1;
+    assert_eq!(
+        cutoff_before(now, first_too_long),
+        cutoff_before(now, i64::MAX.unsigned_abs())
+    );
+}
+
+#[test]
+fn a_cutoff_before_a_negative_now_saturates_instead_of_overflowing() {
+    assert_eq!(cutoff_before(-10, u64::MAX), i64::MIN);
+}

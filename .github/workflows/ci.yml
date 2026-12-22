@@ -102,3 +102,60 @@ jobs:
       - name: SurrealDB logs
         if: failure()
         run: docker logs surrealdb || true
+
+  # The CPU tests on Apple silicon. The runner has no usable Metal, so
+  # APOLLO_TEST_METAL=0 skips the Metal tests and resolves `auto` to the CPU.
+  # No SurrealDB here: those tests skip without a URL. An unseen CPU numerics
+  # string skips its golden fixtures with a warning.
+  macos:
+    name: clippy, test (macOS arm64, CPU, SQLite)
+    runs-on: macos-latest
+    env:
+      APOLLO_TEST_METAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install protoc
+        run: brew install protobuf
+
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-apple-darwin
+
+      # Every cargo step unsets MACOSX_DEPLOYMENT_TARGET, so builds keep the
+      # deployment target the toolchain picks, as in the release builds.
+      - name: cargo build
+        run: |
+          unset MACOSX_DEPLOYMENT_TARGET
+          cargo build --locked -p apollo
+
+      # The binary keeps main's minimum OS, Rust's default for the target. A
+      # target of 27 or later makes the OS pick a Metal language version that
+      # breaks candle's gemm and sdpa shaders.
+      - name: Check the minimum macOS
+        run: |
+          minos=$(vtool -show-build target/debug/apollo | awk '
+            $1 == "cmd" { cmd = $2 }
+            cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+            cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }
+          ' | sort -u)
+          echo "apollo's minimum macOS: $minos"
+          if [ "$minos" != "11.0" ]; then
+            echo "::error::apollo's minimum macOS is '$minos', not 11.0"
+            exit 1
+          fi
+
+      - name: cargo clippy
+        run: |
+          unset MACOSX_DEPLOYMENT_TARGET
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: |
+          unset MACOSX_DEPLOYMENT_TARGET APOLLO_TEST_SURREAL_URL APOLLO_TEST_REQUIRE_SURREAL
+          cargo test --workspace --all-targets

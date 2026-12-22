@@ -1,4 +1,5 @@
-use apollo_storage::{SharedKey, Storage};
+use apollo_storage::SharedKey;
+use apollo_storage::store::AuthStore;
 use pasetors::claims::Claims;
 
 use super::publish_key::KeyPublished;

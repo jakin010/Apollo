@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -14,12 +13,12 @@ use tonic::Status;
 use super::caller::Caller;
 use super::interceptor::AuthError;
 use super::revocations::{RevocationSource, Revocations};
+use super::scope_subjects::ScopeSubjects;
 use super::settings::AuthSettings;
 
 pub(super) struct Verifier {
     key: AsymmetricPublicKey<V4>,
-    admins: HashSet<String>,
-    blocklist_writers: HashSet<String>,
+    scopes: ScopeSubjects,
     /// In force: the file's and the database's.
     revocations: RwLock<Revocations>,
     file: Option<PathBuf>,
@@ -39,8 +38,7 @@ impl Verifier {
             .map_err(|e| AuthError::Key(e.to_string()))?;
         let verifier = Self {
             key,
-            admins: settings.admin_subjects.into_iter().collect(),
-            blocklist_writers: settings.blocklist_subjects.into_iter().collect(),
+            scopes: settings.scopes,
             revocations: RwLock::new(Revocations::default()),
             file: settings.revocation_file,
             loaded: Mutex::new(None),
@@ -239,8 +237,7 @@ impl Verifier {
         }
         Ok(Caller {
             subject: subject.to_string(),
-            admin: self.admins.contains(subject),
-            blocklist_writer: self.blocklist_writers.contains(subject),
+            scopes: self.scopes.of(subject),
         })
     }
 }

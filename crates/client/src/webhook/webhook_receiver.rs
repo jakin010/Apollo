@@ -89,7 +89,7 @@ impl<H: WebhookHandler> WebhookReceiver<H> {
 
     /// Build the v1 server-reflection service for a webhook receiver. Present only
     /// with the `reflection` feature; advertises the `Webhook` service (and the
-    /// shared messages) — not `Inference`.
+    /// shared messages) — not `Tasks`, `Catalog` or `Blocklist`.
     #[cfg(feature = "reflection")]
     fn reflection() -> tonic_reflection::server::v1::ServerReflectionServer<
         impl tonic_reflection::server::v1::ServerReflection,

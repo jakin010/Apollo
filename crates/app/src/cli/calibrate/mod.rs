@@ -3,14 +3,11 @@
 //!
 //! The examples run through an in-process engine with a throwaway database,
 //! so images, videos and texts (`.txt` files) are classified exactly as the
-//! server would (a video
-//! through the model's strategy, its score the scan's aggregated result). A
-//! few settings change for the run so every score is seen:
-//! - the strategy's `early_exit` is off, so a scan does not stop at the
-//!   current threshold;
-//! - SigLIP models keep every label (`score_threshold = 0`, no `max_results`),
-//!   and a taxonomy's per-category thresholds are left out;
-//! - only this model runs, with the cache and webhook off.
+//! server would (a video through the model's strategy, its score the scan's
+//! aggregated result). Each is a Classify with the calibration profile, so
+//! every score is seen: a scan does not stop early, SigLIP models keep every
+//! label with no taxonomy child thresholds, and no cache is read or written.
+//! Only this model runs in the engine, with the webhook and metrics off.
 //!
 //! A label a model does not return for an example (a ViT label outside its top
 //! five) counts as scoring 0.

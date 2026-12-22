@@ -1,0 +1,236 @@
+{
+  "numerics": "cpu-x86_64",
+  "family": "text",
+  "cases": [
+    {
+      "name": "bert_short",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.50893193",
+              "bits": "3f02495d"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.49106804",
+              "bits": "3efb6d45"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "bert_long",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.50870454",
+              "bits": "3f023a76"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.49133357",
+              "bits": "3efb9013"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "distilbert_short",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.5211984",
+              "bits": "3f056d42"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.4788016",
+              "bits": "3ef5257c"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "distilbert_long",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.52119005",
+              "bits": "3f056cb6"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.478825",
+              "bits": "3ef5288d"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "xlm_roberta_short",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.51158726",
+              "bits": "3f02f762"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.48841274",
+              "bits": "3efa113c"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "xlm_roberta_long",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.51169944",
+              "bits": "3f02febc"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.48832694",
+              "bits": "3efa05fd"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "modernbert_short",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.59956986",
+              "bits": "3f197d69"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.4004301",
+              "bits": "3ecd052d"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "modernbert_long",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.60122263",
+              "bits": "3f19e9ba"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.39887685",
+              "bits": "3ecc3996"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "deberta_v2_short",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.53345823",
+              "bits": "3f0890b8"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.46654177",
+              "bits": "3eeede90"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "deberta_v2_long",
+      "models": [
+        {
+          "model": "text",
+          "triggered_labels": [
+            1
+          ],
+          "scores": [
+            {
+              "at": "label 1 (toxic)",
+              "value": "0.53338116",
+              "bits": "3f088bab"
+            },
+            {
+              "at": "label 0 (ok)",
+              "value": "0.46662232",
+              "bits": "3eeee91f"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

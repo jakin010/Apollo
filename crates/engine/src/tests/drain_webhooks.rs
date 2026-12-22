@@ -1,217 +1,215 @@
+//! FINISHED webhooks on a drained or draining engine handle: it claims none,
+//! hands back what a round was claiming as the drain began, and sends again
+//! once undrained.
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::{ItemState, TaskState};
-use apollo_storage::{Fence, Storage};
+use apollo_config::Config;
+use apollo_domain::TaskState;
+use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
+use apollo_storage::dto::TaskInput;
+use apollo_storage::store::Storage;
+use apollo_storage::{Delivery, Fence, Lease};
 
-use crate::Engine;
-use crate::testing::{Fixture, NSFW, PLANTED, Recorder, config_in, task, wait_within};
+use crate::lifecycle::{Engine, Lifecycle};
+use crate::testing::config::{CLASSIFY, config_in};
+use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::recorder::{RECORDER_TARGET, Recorder};
+use crate::testing::stalled::{StallGate, Stalled};
+use crate::testing::store::Scratch;
+use crate::testing::wait_within;
 
-#[tokio::test]
-async fn a_drained_engine_redelivers_no_webhooks_until_undrained() {
-    let sink = Arc::new(Recorder::default());
-    let f = Fixture::with_sink("", sink.clone()).await;
-    let (engine, sqlite) = (f.engine, f.storage);
-    // A finished item whose webhook is still to send.
-    sqlite
-        .create_task(
-            &task("t", TaskState::Processing, ItemState::Processing, None),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(
-        sqlite
-            .set_item_state(
-                "t",
-                0,
-                ItemState::Completed,
-                None,
-                Fence::Unchecked,
-                PLANTED
-            )
-            .await
-            .unwrap()
-    );
+const TOKEN: &str = "claim-1";
+const WEBHOOK: &str = "[webhook]\nurl = \"http://127.0.0.1:1\"\nredelivery_secs = 1\n";
 
-    assert!(engine.lifecycle().set_drained(true));
-    assert!(!engine.redeliver_pending().await);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(sink.finished("t").is_empty());
-    assert_eq!(sqlite.items_pending_webhook().await.unwrap().len(), 1);
+/// How long a test that expects nothing to be sent watches: past two
+/// redelivery rounds, or a one-second lease and its settling.
+const QUIET: Duration = Duration::from_millis(2500);
 
-    // Undrained, the next pass sends it.
-    assert!(engine.lifecycle().set_drained(false));
-    engine.redeliver_pending().await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !sqlite.items_pending_webhook().await.unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "still pending after the undrain");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(sink.finished("t").len(), 1);
+fn folders() -> TinyFolders {
+    TinyLive::new("").into_shared().1
 }
 
-#[tokio::test]
-async fn a_draining_engine_redelivers_no_webhooks() {
-    let sink = Arc::new(Recorder::default());
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir, NSFW);
-    let sqlite = apollo_storage::open(&config.database).await.unwrap();
-    let (stalled, gate) = crate::testing::Stalled::new(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink.clone())).unwrap();
-    // A finished item whose webhook is still to send.
-    sqlite
-        .create_task(
-            &task("t", TaskState::Processing, ItemState::Processing, None),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(
-        sqlite
-            .set_item_state(
-                "t",
-                0,
-                ItemState::Completed,
-                None,
-                Fence::Unchecked,
-                PLANTED
-            )
-            .await
-            .unwrap()
-    );
-
-    // A pass claiming deliveries as the drain begins gives them back.
-    gate.shut();
-    let pass = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.redeliver_pending().await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(engine.lifecycle().drain());
-    gate.open();
-    assert!(!pass.await.unwrap());
-    // And later passes claim nothing.
-    assert!(!engine.redeliver_pending().await);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(sink.finished("t").is_empty());
-
-    // Still to send, and nobody's: another instance may send it.
-    let open = sqlite
-        .claim_pending_webhooks(
-            "other/p",
-            None,
-            apollo_storage::ClaimMode::Open,
-            Duration::from_secs(60),
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(open.len(), 1, "{open:?}");
+/// `toml` over the tiny models in `folders`, on `scratch`'s database.
+fn config(folders: &TinyFolders, scratch: &Scratch, toml: &str) -> Config {
+    let mut config = config_in(folders.dir(), folders.models(), toml);
+    config.database = scratch.database();
+    config
 }
 
-/// An engine sharing its database (a one-second lease), with webhooks to
-/// `sink` and no periodic redelivery, and a finished webhook whose delivery
-/// a crash left claimed, now lapsed: only a settled instance takes it.
-async fn crashed_delivery_engine(
-    sink: Arc<Recorder>,
-) -> (
-    Engine,
-    Arc<dyn Storage>,
-    crate::testing::StallGate,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = config_in(&dir, NSFW);
-    config.database.lease_secs = 1;
-    let sqlite = apollo_storage::open(&config.database).await.unwrap();
-    sqlite
-        .create_task(
-            &task("t", TaskState::Processing, ItemState::Processing, None),
+/// The handle over `config` on `store`, its webhooks to `sink`, in
+/// `lifecycle`.
+fn engine(
+    config: Config, store: Arc<dyn Storage>, sink: &Arc<Recorder>, lifecycle: Lifecycle,
+) -> Engine {
+    let node = uuid::Uuid::new_v4().to_string();
+    Engine::with_lifecycle(Arc::new(config), store, Some(sink.clone()), node, lifecycle).unwrap()
+}
+
+/// A task `t` the last process finished, its FINISHED event stored as
+/// `delivery` says.
+async fn finished_before(store: &dyn Storage, delivery: Delivery<'_>) {
+    store.put_revision("rev-1", b"{}").await.unwrap();
+    let task = Task::new("t", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    let lease = Lease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
+    let input = TaskInput::new(Input::Text("some text".into()));
+    store
+        .create_task(&task, &input, Some(&lease), None)
+        .await
+        .unwrap();
+    let finished = store
+        .finish_task(
+            "t",
+            TaskState::Completed,
             None,
-            None,
+            Some(0),
+            Fence::Claim(TOKEN),
+            delivery,
         )
         .await
         .unwrap();
-    let crashed = apollo_storage::Delivery::Claim {
-        holder: "gone/proc",
-        target: "test://recorder",
-        ttl: Duration::from_millis(1),
-    };
-    assert!(
-        sqlite
-            .set_item_state(
-                "t",
-                0,
-                ItemState::Completed,
-                None,
-                Fence::Unchecked,
-                crashed
-            )
-            .await
-            .unwrap()
-    );
-    assert!(
-        sqlite
-            .set_task_state("t", TaskState::Completed, Fence::Unchecked)
-            .await
-            .unwrap()
-    );
-    let (stalled, gate) = crate::testing::Stalled::new_shared(sqlite.clone());
-    let engine = Engine::new(Arc::new(config), Arc::new(stalled), Some(sink)).unwrap();
-    (engine, sqlite, gate, dir)
+    assert!(finished);
 }
 
-/// Wait until no webhook is pending.
-async fn wait_none_pending(storage: &Arc<dyn Storage>, limit: Duration) {
-    let deadline = Instant::now() + limit;
-    while !storage.items_pending_webhook().await.unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "still pending");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+/// Waits until nobody holds the claim on `t`'s FINISHED event.
+async fn claim_handed_back(scratch: &Scratch) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scratch.outbox_claim("t").await.0.is_some() {
+        assert!(Instant::now() < deadline, "the claim wasn't handed back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
-#[tokio::test]
-async fn a_drain_by_hand_in_the_first_lease_waits_to_send_a_crashs_webhooks() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_drained_by_hand_sends_no_webhooks_until_undrained() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    finished_before(scratch.store().as_ref(), Delivery::Open { target: None }).await;
     let sink = Arc::new(Recorder::default());
-    let (engine, sqlite, _gate, _dir) = crashed_delivery_engine(sink.clone()).await;
-    // The start's first pass isn't settled, so it leaves the crash's claim;
-    // drained right after it.
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    assert!(lifecycle.set_drained(true));
+    let toml = format!("{CLASSIFY}\n{WEBHOOK}");
+    let engine = engine(
+        config(&folders, &scratch, &toml),
+        scratch.store(),
+        &sink,
+        lifecycle.clone(),
+    );
+
+    // Nothing to wait on when nothing should happen: watch a while.
     engine.recover().await.unwrap();
-    assert!(engine.lifecycle().set_drained(true));
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert!(sink.finished("t").is_empty(), "sent while drained");
-    assert_eq!(sqlite.items_pending_webhook().await.unwrap().len(), 1);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(sink.attempts(), 0, "sent while drained");
+    assert_eq!(scratch.outbox_claim("t").await.0, None);
+    assert_eq!(scratch.store().count_pending_events().await.unwrap(), 1);
 
-    // Undrained, the start's own loop sends it.
-    assert!(engine.lifecycle().set_drained(false));
-    wait_none_pending(&sqlite, Duration::from_secs(3)).await;
+    // Undrained, the next round sends it.
+    assert!(lifecycle.set_drained(false));
+    engine.inspect().idle().await;
     assert_eq!(sink.finished("t"), [TaskState::Completed]);
 }
 
-#[tokio::test]
-async fn a_drain_by_hand_during_the_settled_redelivery_waits_for_the_undrain() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_claiming_as_the_drain_begins_hands_its_claims_back() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    finished_before(scratch.store().as_ref(), Delivery::Open { target: None }).await;
     let sink = Arc::new(Recorder::default());
-    let (engine, sqlite, gate, _dir) = crashed_delivery_engine(sink.clone()).await;
-    engine.recover().await.unwrap();
-    // Once settled, the start's loop claims the delivery; the drain comes
-    // before it hears back.
-    gate.shut_after("claim_pending_webhooks", true);
-    assert!(
-        wait_within(Duration::from_secs(3), || gate.is_shut()).await,
-        "no settled pass"
+    let (stalled, gate) = Stalled::new(scratch.store());
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    let toml = format!("{CLASSIFY}\n{WEBHOOK}");
+    let engine = engine(
+        config(&folders, &scratch, &toml),
+        Arc::new(stalled),
+        &sink,
+        lifecycle.clone(),
     );
-    assert!(engine.lifecycle().set_drained(true));
+
+    // The first round claims the event; the drain comes before it hears
+    // back.
+    gate.shut_after("claim_pending_events", true);
+    assert!(
+        wait_within(Duration::from_secs(10), || gate.is_shut()).await,
+        "no round claimed"
+    );
+    assert!(scratch.outbox_claim("t").await.0.is_some());
+    assert!(lifecycle.drain());
+    gate.open();
+    claim_handed_back(&scratch).await;
+
+    // Nothing sent, and nobody's: another instance may send it.
+    assert_eq!(sink.attempts(), 0);
+    assert_eq!(scratch.store().count_pending_events().await.unwrap(), 1);
+    drop(engine);
+}
+
+/// The handle on a database it shares (a one-second lease), with webhooks
+/// to `sink` and no periodic rounds, after a crash left `t`'s FINISHED event
+/// claimed, the claim now lapsed: only a settled instance takes it.
+async fn after_a_crashed_delivery(
+    folders: &TinyFolders, scratch: &Scratch, sink: &Arc<Recorder>,
+) -> (Engine, Lifecycle, StallGate) {
+    let crashed = Delivery::Claim {
+        holder: "gone/proc",
+        target: RECORDER_TARGET,
+        ttl: Duration::from_millis(1),
+    };
+    finished_before(scratch.store().as_ref(), crashed).await;
+    let mut config = config(folders, scratch, CLASSIFY);
+    config.database.lease_secs = 1;
+    let (stalled, gate) = Stalled::new_shared(scratch.store());
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    let engine = engine(config, Arc::new(stalled), sink, lifecycle.clone());
+    (engine, lifecycle, gate)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_by_hand_in_the_first_lease_waits_to_send_a_crashs_webhooks() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let sink = Arc::new(Recorder::default());
+    let (engine, lifecycle, _gate) = after_a_crashed_delivery(&folders, &scratch, &sink).await;
+    // The start's first round isn't settled, so it leaves the crash's
+    // claim; drained right after it.
+    engine.recover().await.unwrap();
+    assert!(lifecycle.set_drained(true));
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(sink.attempts(), 0, "sent while drained");
+    assert_eq!(scratch.store().count_pending_events().await.unwrap(), 1);
+
+    // Undrained, the start's own redelivery sends it.
+    assert!(lifecycle.set_drained(false));
+    engine.inspect().idle().await;
+    assert_eq!(sink.finished("t"), [TaskState::Completed]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_by_hand_during_the_settled_redelivery_waits_for_the_undrain() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let sink = Arc::new(Recorder::default());
+    let (engine, lifecycle, gate) = after_a_crashed_delivery(&folders, &scratch, &sink).await;
+    engine.recover().await.unwrap();
+    // Once settled, the start's redelivery claims the event; the drain comes
+    // before it hears back.
+    gate.shut_after("claim_pending_events", true);
+    assert!(
+        wait_within(Duration::from_secs(10), || gate.is_shut()).await,
+        "no settled round"
+    );
+    assert!(lifecycle.set_drained(true));
     gate.open();
     // It hands the claim back and sends nothing...
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(sink.finished("t").is_empty(), "sent while drained");
-    assert_eq!(sqlite.items_pending_webhook().await.unwrap().len(), 1);
+    claim_handed_back(&scratch).await;
+    assert_eq!(sink.attempts(), 0, "sent while drained");
+    assert_eq!(scratch.store().count_pending_events().await.unwrap(), 1);
 
     // ...until undrained.
-    assert!(engine.lifecycle().set_drained(false));
-    wait_none_pending(&sqlite, Duration::from_secs(3)).await;
+    assert!(lifecycle.set_drained(false));
+    engine.inspect().idle().await;
     assert_eq!(sink.finished("t"), [TaskState::Completed]);
 }

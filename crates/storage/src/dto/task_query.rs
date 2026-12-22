@@ -2,7 +2,7 @@ use apollo_domain::TaskState;
 
 use super::TaskCursor;
 
-/// Which tasks [`Storage::list_tasks`](crate::Storage::list_tasks) returns.
+/// Which tasks [`TaskStore::list_tasks`](crate::TaskStore::list_tasks) returns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskQuery {
     /// `Some(owner)`: only that owner's tasks (`Some(None)` = tasks submitted
@@ -17,12 +17,4 @@ pub struct TaskQuery {
     pub limit: usize,
     /// Continue after this task (the last one of the previous page).
     pub after: Option<TaskCursor>,
-}
-
-impl TaskQuery {
-    /// Whether a task read in `state` is listed: a tombstone only when asked
-    /// for by name (a task may be deleted after its row matched the query).
-    pub(crate) fn lists(&self, state: TaskState) -> bool {
-        state != TaskState::Deleted || self.states.contains(&TaskState::Deleted)
-    }
 }
