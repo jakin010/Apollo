@@ -1,6 +1,7 @@
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Serialize};
 
 use super::{AbstainReason, DecidingEvidence};
+use crate::ExactF64;
 
 /// One label of a set, as the judge decided it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,37 +25,29 @@ pub struct JudgedLabel {
     pub audited: bool,
     /// How far the deciding evidence is towards its trigger, 1 at the trigger.
     /// Stored only: no reply shows it. `None` without deciding evidence.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "write_exact",
-        deserialize_with = "read_exact"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ExactF64")]
     pub margin: Option<f64>,
     /// The probability the label had of being audited, whether it was or not.
     /// Stored only: no reply shows it, since it would tell where a trigger
     /// lies. `None` until the audit sample is drawn.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "write_exact",
-        deserialize_with = "read_exact"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ExactF64")]
     pub audit_probability: Option<f64>,
 }
 
-/// Writes the number as text. `serde_json` reads some `f64` numbers back with
-/// another last bit, and its `float_roundtrip` feature would also change how
-/// every other crate of the build reads numbers, model files included.
-#[expect(clippy::ref_option, reason = "serde passes a reference to the field")]
-fn write_exact<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => serializer.collect_str(value),
-        None => serializer.serialize_none(),
+impl JudgedLabel {
+    pub fn abstained(id: String, reason: AbstainReason) -> Self {
+        Self {
+            id,
+            score: None,
+            triggered: false,
+            provisional: false,
+            abstained: Some(reason),
+            floor_hit: false,
+            partial: false,
+            evidence: None,
+            audited: false,
+            margin: None,
+            audit_probability: None,
+        }
     }
-}
-
-fn read_exact<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    text.parse().map(Some).map_err(de::Error::custom)
 }

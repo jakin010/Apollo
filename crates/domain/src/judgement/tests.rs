@@ -219,6 +219,40 @@ fn a_judgement_reads_back_as_it_was_stored() {
 }
 
 #[test]
+fn only_a_single_set_whose_labels_share_a_reason_abstains_as_a_whole() {
+    let abstained = |reason| JudgedLabel::abstained("a".into(), reason);
+    let no_signal = || abstained(AbstainReason::NoSignal);
+    let needs_model = || abstained(AbstainReason::NeedsModel);
+    for (kind, labels, expected) in [
+        (
+            SetKind::Single,
+            vec![no_signal(), no_signal()],
+            Some(AbstainReason::NoSignal),
+        ),
+        (SetKind::Single, vec![no_signal(), needs_model()], None),
+        (SetKind::Single, vec![no_signal(), scored_label()], None),
+        (SetKind::Single, vec![scored_label(), no_signal()], None),
+        (SetKind::Single, vec![], None),
+        (SetKind::Multi, vec![no_signal(), no_signal()], None),
+    ] {
+        let mut set = JudgedSet {
+            kind,
+            ..bare_set("set", labels)
+        };
+        set.abstain_as_a_whole();
+        assert_eq!(set.abstained, expected, "{set:?}");
+    }
+
+    let mut scored = JudgedSet {
+        kind: SetKind::Single,
+        abstained: Some(AbstainReason::NeedsModel),
+        ..bare_set("set", vec![scored_label()])
+    };
+    scored.abstain_as_a_whole();
+    assert_eq!(scored.abstained, None);
+}
+
+#[test]
 fn unset_optional_fields_are_left_out_of_the_json() {
     let json = serde_json::to_string(&bare_judgement()).unwrap();
     assert!(!json.contains("null"), "{json}");

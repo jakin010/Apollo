@@ -16,6 +16,17 @@ pub struct JudgedSet {
     pub abstained: Option<AbstainReason>,
 }
 
+impl JudgedSet {
+    /// A single set abstains when all its labels do for one reason.
+    pub fn abstain_as_a_whole(&mut self) {
+        if self.kind == SetKind::Single {
+            let reason = self.labels.first().and_then(|label| label.abstained);
+            let is_shared = self.labels.iter().all(|label| label.abstained == reason);
+            self.abstained = reason.filter(|_| is_shared);
+        }
+    }
+}
+
 /// How many labels of a set can hold at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -1,9 +1,10 @@
 use apollo_domain::model::ModelName;
-use apollo_domain::subject::{AttributeType, FieldName};
-use apollo_domain::{MediaKind, Plan};
+use apollo_domain::subject::{AttributeType, CopiedResult, FieldName, SourceCopy};
+use apollo_domain::{ExactF64, MediaKind, Plan};
 use serde::{Deserialize, Serialize};
 
-use super::{CompiledSet, ModelProbes, Probe, ProbeRef, RequiredResult, exact};
+use super::{CompiledSet, ModelProbes, Probe, ProbeRef, RequiredResult};
+use crate::evaluation::{Evaluation, JudgeInput};
 use crate::file::{AuditTable, OnMissing};
 
 const REVISION_PREFIX: &[u8] = b"apollo policy 1\0";
@@ -73,16 +74,35 @@ pub struct CompiledTier {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AuditRates {
     /// For a label without a band.
-    #[serde(with = "exact")]
+    #[serde(with = "ExactF64")]
     pub base_rate: f64,
-    #[serde(with = "exact")]
+    #[serde(with = "ExactF64")]
     pub below_review: f64,
-    #[serde(with = "exact")]
+    #[serde(with = "ExactF64")]
     pub review: f64,
-    #[serde(with = "exact")]
+    #[serde(with = "ExactF64")]
     pub triggered: f64,
-    #[serde(with = "exact")]
+    #[serde(with = "ExactF64")]
     pub high: f64,
+}
+
+impl AuditRates {
+    /// Where the highest band starts, unless the trigger lies above it.
+    const HIGH_FROM: f32 = 0.95;
+
+    /// The rate of the band `score` is in. Each band includes its lower edge;
+    /// `review_from` is below `trigger`.
+    pub(crate) fn of_score(&self, score: f32, review_from: f32, trigger: f32) -> f64 {
+        if score >= trigger.max(Self::HIGH_FROM) {
+            self.high
+        } else if score >= trigger {
+            self.triggered
+        } else if score >= review_from {
+            self.review
+        } else {
+            self.below_review
+        }
+    }
 }
 
 impl From<AuditTable> for AuditRates {
@@ -125,6 +145,17 @@ impl Policy {
         }
     }
 
+    /// The results in `copy` that the policy requires, in the policy's order.
+    pub(crate) fn required_results<'a>(
+        &'a self, copy: &'a SourceCopy,
+    ) -> impl Iterator<Item = &'a CopiedResult> {
+        let required = self.required(copy.kind).unwrap_or_default();
+        required.iter().flat_map(|needed| {
+            let results = copy.results.iter();
+            results.filter(|result| result.model == needed.model && result.from == needed.from)
+        })
+    }
+
     /// Every model the policy uses, each once: the screens', the required ones
     /// with those they read from, and the probes'.
     pub fn models(&self) -> Vec<&ModelName> {
@@ -140,6 +171,11 @@ impl Policy {
             }
         }
         models
+    }
+
+    /// Judges `input` by its stored results alone.
+    pub fn evaluate(&self, input: &JudgeInput<'_>) -> Evaluation<'_> {
+        Evaluation::new(self, input)
     }
 
     /// The bytes a task's revision holds.
