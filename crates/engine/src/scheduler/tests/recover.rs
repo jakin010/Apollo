@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use apollo_domain::task::TaskState;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, scheduler, shared_store, stalled, tiny,
@@ -129,7 +129,8 @@ async fn a_drain_before_recovery_takes_nothing_and_leaves_the_crash_to_count() {
             store
                 .claim_task("left", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1)
         );
     })
@@ -180,7 +181,7 @@ async fn recovery_sends_the_finished_events_a_crash_stranded() {
         // Finished, its event written, and the node crashed before sending
         // it.
         plant(store.as_ref(), &live, &folders, "stranded", None, None).await;
-        assert!(
+        assert_eq!(
             store
                 .finish_plain(
                     "stranded",
@@ -191,7 +192,8 @@ async fn recovery_sends_the_finished_events_a_crash_stranded() {
                         target: Some(RECORDER_TARGET)
                     }
                 )
-                .await
+                .await,
+            Finished::Written
         );
         let sink = Arc::new(Recorder::default());
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
@@ -266,7 +268,8 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
         inner
             .claim_task("t", &next, ClaimMode::Force, GRACE)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|claim| claim.attempts),
         Some(1),
         "{}: only the crash counts an attempt",
         scratch.name()

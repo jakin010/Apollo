@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::dto::{Claimable, Held, Renewal, TaskCursor};
+use crate::dto::{Claim, ClaimQuery, Claimable, Held, Renewal};
 use crate::error::Result;
 use crate::{ClaimMode, Lease};
 
@@ -25,25 +25,33 @@ pub trait LeaseStore: Send + Sync {
     /// leases decide who runs what. SQLite is one process's file.
     fn shared(&self) -> bool;
 
-    /// Tasks a claim in `mode` may take, oldest first (creation time, then
-    /// id), after `after`: those still `Queued` or `Processing`, including
-    /// those whose cancel was requested (to finish them, as cancelled). Leaves
-    /// out the ids in `skip`, and (except in [`ClaimMode::Force`]) tasks
-    /// pinned to a node other than `node` whose lease ended less than `grace`
-    /// ago, unless their cancel was requested (finishing them reads no input).
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>>;
+    /// Tasks a claim in the query's mode may take, oldest first (creation
+    /// time, then id): those still `Queued` or `Processing`, including those
+    /// whose cancel was requested (to finish them, as cancelled), but none of
+    /// the ids the query leaves out.
+    ///
+    /// Except in [`ClaimMode::Force`], tasks pinned to another node whose
+    /// lease ended less than the grace ago are left out, unless their cancel
+    /// was requested (finishing them reads no input), and the rest are
+    /// returned only when one of these holds:
+    ///
+    /// - it is a Classify task of a class with room;
+    /// - its judge has room here;
+    /// - its judge is configured here, and nobody has held it for half the
+    ///   grace;
+    /// - its judge isn't configured here, and nobody has held it for the
+    ///   grace;
+    /// - its cancel was requested;
+    /// - its deadline has passed.
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>>;
 
-    /// Claims the task `id` with `lease`, if it is still claimable as for
-    /// [`claimable_tasks`](Self::claimable_tasks). Bumps its attempts when the
+    /// Claims the task `id` with `lease`, if it is still unfinished and `mode`
+    /// and its pin allow it; its class and judge don't matter. Bumps its attempts when the
     /// claim it replaces was never handed back (its holder stopped: a crash),
-    /// not when it was released or never claimed. Returns the attempts after
-    /// the claim, or `None` when it wasn't claimable any more.
+    /// not when it was released or never claimed. Returns `None` when it wasn't claimable any more.
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>>;
+    ) -> Result<Option<Claim>>;
 
     /// Renews each held claim for `ttl`, whatever its task's state, and says
     /// for each (in order) whether it is still held. Doesn't count as a change

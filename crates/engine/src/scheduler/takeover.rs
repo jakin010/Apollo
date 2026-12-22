@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use apollo_domain::task::Task;
 use apollo_domain::{ErrorKind, Input, TaskError};
-use apollo_storage::dto::{Claimable, TaskCursor};
-use apollo_storage::{ClaimMode, StorageError};
+use apollo_storage::dto::{ClaimQuery, Claimable};
+use apollo_storage::{ClaimMode, StorageError, TaskSpec};
 
 use super::{Contact, Registered, Scheduler};
 use crate::error::EngineError;
@@ -111,18 +111,14 @@ impl Scheduler {
         self.shared.takeover.contact.connected_since(since);
     }
 
-    /// Reads a page of candidates for a pass in `mode`, after `after`,
-    /// leaving out `skip`. On a shared database the read waits a lease at
+    /// Reads the page of candidates `query` asks for. On a shared database the read waits a lease at
     /// most; one that fails or times out leaves this node unsettled.
     pub(super) async fn candidates(
-        &self, mode: ClaimMode, skip: &[String], after: Option<&TaskCursor>, limit: usize,
+        &self, query: &ClaimQuery,
     ) -> Result<Vec<Claimable>, EngineError> {
         let shared = &self.shared;
-        let read =
-            shared
-                .store
-                .claimable_tasks(mode, &shared.node, skip, self.pin_grace(), after, limit);
-        let read = if mode == ClaimMode::Force {
+        let read = shared.store.claimable_tasks(query);
+        let read = if query.mode == ClaimMode::Force {
             read.await
         } else {
             let limit = shared.lease_ttl;
@@ -135,7 +131,7 @@ impl Scheduler {
     }
 
     /// The tasks this node found it can't run, not long ago: a pass leaves
-    /// them out. Forgets those found longer ago.
+    /// them out while they still have to run. Forgets those found longer ago.
     pub(super) fn unrunnable_tasks(&self) -> Vec<String> {
         let forget_after = self.shared.lease_ttl * UNRUNNABLE_LEASES;
         let mut unrunnable = self.shared.takeover.unrunnable();
@@ -162,7 +158,11 @@ impl Scheduler {
         if let Some(node) = abandoned_pin {
             let input = self.shared.store.task_input(&task.id).await;
             let what = match input {
-                Ok(Some(input)) if matches!(input.input, Input::Bytes { .. }) => "was uploaded to",
+                Ok(Some(stored))
+                    if matches!(stored.input, TaskSpec::Input(Input::Bytes { .. })) =>
+                {
+                    "was uploaded to"
+                }
                 Ok(Some(_)) => "is a local file on",
                 _ => "is local to",
             };

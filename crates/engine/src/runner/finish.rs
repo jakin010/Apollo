@@ -1,5 +1,5 @@
 use apollo_domain::{Input, TaskState};
-use apollo_storage::Delivery;
+use apollo_storage::{Delivery, Finish, Finished, TaskSpec};
 
 use super::plan_run::{PlanRun, RunEnd};
 use crate::admission::Admission;
@@ -50,7 +50,7 @@ impl PlanRun<'_> {
         let task_id = self.task.id.as_str();
         match self.store.task_input(task_id).await {
             Ok(Some(stored)) => {
-                if let Input::Bytes { path, .. } = &stored.input {
+                if let TaskSpec::Input(Input::Bytes { path, .. }) = &stored.input {
                     Uploads::new(self.uploads.to_path_buf()).remove(task_id, path);
                 }
             }
@@ -71,17 +71,16 @@ impl PlanRun<'_> {
             RunEnd::Lost => return Ok(None),
         };
         let task_id = self.task.id.as_str();
-        let written = self
+        let finish = Finish {
+            error,
+            threshold_version: Some(THRESHOLD_VERSION),
+            ..Finish::new(state)
+        };
+        let finished = self
             .store
-            .finish_task(
-                task_id,
-                state,
-                error.as_ref(),
-                Some(THRESHOLD_VERSION),
-                self.fence,
-                delivery,
-            )
+            .finish_task(task_id, self.fence, delivery, &finish)
             .await?;
+        let written = finished == Finished::Written;
         if !written {
             tracing::info!(
                 task = %task_id, state = state.as_str(),

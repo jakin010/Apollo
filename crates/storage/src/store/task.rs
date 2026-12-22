@@ -1,8 +1,10 @@
+use apollo_domain::TaskState;
 use apollo_domain::task::Task;
-use apollo_domain::{TaskError, TaskState};
 use async_trait::async_trait;
 
-use crate::dto::{DeletedTask, RequestMatch, TaskInput, TaskPage, TaskQuery};
+use crate::dto::{
+    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskInput, TaskPage, TaskQuery,
+};
 use crate::error::Result;
 use crate::{Delivery, Fence, Lease};
 
@@ -21,8 +23,15 @@ pub trait TaskStore: Send + Sync {
     /// [`StorageError::RequestExists`](crate::StorageError::RequestExists)
     /// when its owner already has a task with its `request_id`; a create that
     /// fails leaves the `request_id` free.
+    ///
+    /// `judge` is given for a Judge task only. Its deadline counts from now on
+    /// the database's clock; `task.deadline_at` isn't read. Its refs are
+    /// stored in the same transaction: one whose source is deleted by then
+    /// without its copy, and one whose source is gone (purged) with it. The
+    /// sources' `updated_at` stays.
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<()>;
 
     /// The task without its results (`results` is empty).
@@ -57,20 +66,20 @@ pub trait TaskStore: Send + Sync {
     async fn request_cancel(&self, id: &str) -> Result<bool>;
 
     /// Finishes a task that is still `Queued` or `Processing`, while it is
-    /// claimed as `fence` says: sets `state` (`Completed`, `Failed` or
-    /// `Cancelled`), `error`, `threshold_version` and `finished_at`, counts
-    /// one change for its watchers, and writes its one FINISHED outbox row as
-    /// `delivery` says, all in one transaction. With [`Delivery::Off`] the
-    /// row is stored as delivered, so nothing is pending. The first finish
-    /// wins: a task that has finished keeps its state and its row, so a later
-    /// finish (a stale runner, another instance, a cancel) writes nothing.
-    /// Returns whether it was written. Any other `state` is refused with
-    /// [`StorageError::Invalid`](crate::StorageError::Invalid). The claim
-    /// stays until its holder hands it back.
+    /// claimed as `fence` says and the conditions of `finish` hold: sets its
+    /// state, error, threshold version and `finished_at`, stores its
+    /// judgement, counts one change for its watchers, and writes its one
+    /// FINISHED outbox row as `delivery` says, all in one transaction. With
+    /// [`Delivery::Off`] the row is stored as delivered, so nothing is
+    /// pending. The first finish wins: a task that has finished keeps its
+    /// state, judgement and row, so a later finish (a stale runner, another
+    /// instance, a cancel) writes nothing. Anything but
+    /// [`Finished::Written`] wrote nothing. A state a task doesn't finish in
+    /// is refused with [`StorageError::Invalid`](crate::StorageError::Invalid).
+    /// The claim stays until its holder hands it back.
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool>;
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished>;
 
     /// Deletes a task: removes its input, results, samples and outbox row,
     /// and the cache entries (content entries and URL hints) of its results'

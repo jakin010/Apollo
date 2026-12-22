@@ -10,7 +10,7 @@ use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::dto::{DeletedTask, TaskInput, TaskQuery, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
-use apollo_storage::{ClaimMode, Delivery, Fence, Held, Renewal};
+use apollo_storage::{ClaimMode, ClaimQuery, Delivery, Fence, Finish, Finished, Held, Renewal};
 
 use super::results::{TOKEN, claimed_task, lease, slot};
 use super::{Backend, Raw, on_every_backend};
@@ -239,7 +239,7 @@ async fn url_hint(backend: &Backend, url_hash: &str) -> Option<String> {
 async fn claimable(store: &dyn Storage, id: &str) -> bool {
     for mode in [ClaimMode::Open, ClaimMode::Expired, ClaimMode::Force] {
         let found = store
-            .claimable_tasks(mode, "node-a", &[], Duration::ZERO, None, 100)
+            .claimable_tasks(&ClaimQuery::new(mode, "node-a", Duration::ZERO, 100))
             .await
             .unwrap();
         if found.iter().any(|c| c.id == id) {
@@ -277,7 +277,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             kind: MediaKind::Image,
         });
         store
-            .create_task(&task, &input, Some(&lease(TOKEN)), Some("node-a"))
+            .create_task(&task, &input, None, Some(&lease(TOKEN)), Some("node-a"))
             .await
             .unwrap();
         let batch = [
@@ -374,7 +374,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             let finished = store
                 .finish_plain("d1", TaskState::Completed, None, finish, OPEN)
                 .await;
-            assert!(!finished, "{name}");
+            assert_eq!(finished, Finished::NotHeld, "{name}");
         }
         for state in [TaskState::Queued, TaskState::Processing] {
             assert!(!store.set_task_state("d1", state, fence).await.unwrap());
@@ -425,10 +425,19 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
                 .create_plain(&task, Input::Text("t".into()), None)
                 .await;
             let finished = store
-                .finish_task(id, state, error, Some(7), Fence::Unchecked, OPEN)
+                .finish_task(
+                    id,
+                    Fence::Unchecked,
+                    OPEN,
+                    &Finish {
+                        error: error.cloned(),
+                        threshold_version: Some(7),
+                        ..Finish::new(state)
+                    },
+                )
                 .await
                 .unwrap();
-            assert!(finished, "{name}: {id}");
+            assert_eq!(finished, Finished::Written, "{name}: {id}");
             let before = store.get_task(id).await.unwrap().unwrap();
             assert_eq!(before.request_hash, task.request_hash, "{name}: {id}");
             assert_eq!(before.error.as_ref(), error, "{name}: {id}");
@@ -495,7 +504,7 @@ async fn a_delete_removes_the_cache_entries_of_the_texts_a_task_read() {
         let finished = store
             .finish_plain("v1", TaskState::Completed, None, unchecked, OPEN)
             .await;
-        assert!(finished, "{name}");
+        assert_eq!(finished, Finished::Written, "{name}");
 
         // The whole text, its two distinct parts, the still, and `c1`.
         let mut hashes = video.content_hashes();
@@ -605,7 +614,13 @@ async fn a_task_that_never_ran_is_deleted_and_tombstones_are_listed_only_by_name
         );
         again.request_id = Some("req-d1".into());
         let taken = store
-            .create_task(&again, &TaskInput::new(Input::Text("t".into())), None, None)
+            .create_task(
+                &again,
+                &TaskInput::new(Input::Text("t".into())),
+                None,
+                None,
+                None,
+            )
             .await;
         assert!(taken.is_err(), "{name}");
     })
@@ -622,7 +637,7 @@ async fn a_delete_removes_the_pending_finished_event_of_the_task() {
             let finished = store
                 .finish_plain(id, TaskState::Completed, None, Fence::Unchecked, OPEN)
                 .await;
-            assert!(finished, "{name}");
+            assert_eq!(finished, Finished::Written, "{name}");
         }
         assert_eq!(store.count_pending_events().await.unwrap(), 2, "{name}");
         let deleted = store.delete_task("f1").await.unwrap().unwrap();
@@ -638,7 +653,7 @@ async fn a_delete_removes_the_pending_finished_event_of_the_task() {
         let again = store
             .finish_plain("f1", TaskState::Failed, None, Fence::Unchecked, OPEN)
             .await;
-        assert!(!again, "{name}");
+        assert_eq!(again, Finished::NotHeld, "{name}");
         assert_eq!(store.count_pending_events().await.unwrap(), 1, "{name}");
     })
     .await;
@@ -667,7 +682,7 @@ async fn retention_removes_finished_tasks_and_old_tombstones_with_every_row_they
         let finished = store
             .finish_plain("done", TaskState::Completed, None, Fence::Unchecked, OPEN)
             .await;
-        assert!(finished, "{name}");
+        assert_eq!(finished, Finished::Written, "{name}");
         assert!(
             store
                 .delete_task("gone")
@@ -771,7 +786,7 @@ async fn a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
         let finished = store
             .finish_plain("half", TaskState::Completed, None, unchecked, OPEN)
             .await;
-        assert!(finished, "{name}");
+        assert_eq!(finished, Finished::Written, "{name}");
         plant_state(&backend, "half", "deleted").await;
         assert_eq!(rows_of(&backend, "half").await, [1, 1, 2, 1], "{name}");
 

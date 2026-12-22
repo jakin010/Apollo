@@ -10,7 +10,7 @@ use apollo_domain::{Input, MediaKind};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
 
 use crate::lifecycle::Engine;
 use crate::testing::config::{CLASSIFY, config_in};
@@ -90,7 +90,7 @@ async fn a_late_run_leaves_its_task_and_results_as_the_node_that_took_it_over_fi
                 .await
                 .unwrap()
         );
-        assert!(
+        assert_eq!(
             inner
                 .finish_plain(
                     "late",
@@ -99,7 +99,8 @@ async fn a_late_run_leaves_its_task_and_results_as_the_node_that_took_it_over_fi
                     Fence::Claim("other"),
                     Delivery::Off
                 )
-                .await
+                .await,
+            Finished::Written
         );
         let finished = inner.get_task("late").await.unwrap().unwrap();
 

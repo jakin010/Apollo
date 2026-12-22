@@ -251,7 +251,7 @@ impl TasksFixture {
         use apollo_domain::task::{RunProfile, Task, TaskKind};
         use apollo_storage::dto::Update;
         use apollo_storage::testing::StorageTestExt;
-        use apollo_storage::{Delivery, Fence, Lease};
+        use apollo_storage::{Delivery, Fence, Finished, Lease};
         // The plan's revision, stored by a Classify whose task goes at once.
         let revision = self.classify(models, &[1, 2, 3]).await;
         self.engine.delete_task(&revision.id).await.unwrap();
@@ -288,7 +288,7 @@ impl TasksFixture {
                 .store
                 .finish_plain(id, state, Some(0), Fence::Unchecked, Delivery::Off)
                 .await;
-            assert!(finished, "the task is finished");
+            assert_eq!(finished, Finished::Written, "the task is finished");
         }
     }
 

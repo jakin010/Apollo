@@ -10,7 +10,7 @@ use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Lease};
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::testing::config::{CLASSIFY, config_in};
@@ -64,7 +64,7 @@ async fn finished_before(store: &dyn Storage, delivery: Delivery<'_>) {
             delivery,
         )
         .await;
-    assert!(finished);
+    assert_eq!(finished, Finished::Written);
 }
 
 /// Waits until nobody holds the claim on `t`'s FINISHED event.

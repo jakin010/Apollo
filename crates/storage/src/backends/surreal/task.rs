@@ -9,21 +9,31 @@ use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SurrealStorage;
 use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
-use super::dto::{CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRow};
-use crate::dto::{DeletedTask, RequestMatch, TaskCursor, TaskInput, TaskPage, TaskQuery};
+use super::dto::{
+    CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRefInsert, TaskRow,
+};
+use crate::dto::{
+    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
+    TaskQuery,
+};
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease};
 
-/// A task and its input, in one transaction. The schema computes
-/// `anonymous_request`.
+/// A task, its input and its refs to sources (`$refs`, none for a Classify),
+/// in one transaction. The schema computes `anonymous_request`.
+///
+/// It writes the record of every source that is still stored, so a delete of
+/// one at the same moment conflicts with it instead of leaving a copy behind.
 const CREATE_TASK: &str = "
     BEGIN TRANSACTION;
     CREATE type::record('tasks', $id) SET
         key = $id, kind = $kind, owner = $owner, request_id = $request_id,
         request_hash = $request_hash, state = $state, revision = $revision,
-        profile = $profile, metadata_json = $metadata, deadline_at = NONE,
+        profile = $profile, metadata_json = $metadata, judge = $judge,
+        class = $class, subject_key_hash = $subject_key_hash, secret_id = $secret_id,
+        deadline_at = IF $deadline = NONE THEN NONE ELSE time::now() + $deadline END,
         cancel_requested = false, attempts = $attempts, error = $error,
         threshold_version = $threshold_version, claim = $claim, claimed_by = $holder,
         lease_until = IF $claim = NONE THEN NONE ELSE time::now() + $ttl END,
@@ -33,26 +43,51 @@ const CREATE_TASK: &str = "
     CREATE type::record('task_inputs', $id) SET
         task_id = $id, spec_json = $spec, passthrough_json = $passthrough
         RETURN NONE;
+    IF array::len($refs) > 0 {
+        LET $sources = array::distinct($refs.source_id).map(|$s| type::record('tasks', $s));
+        UPDATE $sources SET touch = rand::uuid() WHERE state != NONE RETURN NONE;
+        LET $deleted = (SELECT VALUE key FROM $sources WHERE state = 'deleted');
+        INSERT INTO task_refs (
+            SELECT [$id, part] AS id, $id AS task_id, part, source_id,
+                (IF source_id IN $deleted THEN NONE ELSE copy_json END) AS copy_json
+            FROM $refs
+        ) RETURN NONE;
+    };
     COMMIT TRANSACTION;
 ";
 
-/// Finishes the task `$id` if it is unfinished and its claim is `$fence`, and
-/// writes its FINISHED outbox record; returns whether it did. One statement,
-/// so the check and the writes are one transaction.
-const FINISH_TASK: &str = "
-    IF type::record('tasks', $id).state IN ['queued', 'processing']
-        AND ($fence = NONE OR type::record('tasks', $id).claim = $fence) {
-        UPDATE type::record('tasks', $id) SET state = $state, error = $error, threshold_version = $threshold_version,
-            finished_at = $ts, updated_at = $ts, changes += 1
+/// Finishes the task `$id` if it is unfinished, its claim is `$fence` and the
+/// finish's conditions hold, and writes its judgement and its FINISHED outbox
+/// record. Returns the [`Finished`] it came to, by name. One statement, so the
+/// checks and the writes are one transaction.
+///
+/// It writes the refs whose copies it counted: a delete of a source at the same
+/// moment writes them too, so the two conflict and one of them runs again.
+const FINISH_TASK: &str = "{
+    LET $task = type::record('tasks', $id);
+    IF $task.state NOT IN ['queued', 'processing']
+        OR ($fence != NONE AND $task.claim != $fence) { RETURN 'not_held' };
+    IF $unless_cancelled AND $task.cancel_requested { RETURN 'cancel_requested' };
+    IF $copies != NONE {
+        LET $kept = (SELECT VALUE id FROM task_refs WHERE task_id = $id AND copy_json != NONE);
+        IF array::len($kept) != $copies { RETURN 'copy_gone' };
+        UPDATE $kept SET touch = rand::uuid() RETURN NONE;
+    };
+    UPDATE $task SET state = $state, error = $error, threshold_version = $threshold_version,
+        finished_at = $ts, updated_at = $ts, changes += 1
+        RETURN NONE;
+    IF $judgement != NONE {
+        CREATE type::record('judgements', $id) SET
+            task_id = $id, judgement_json = $judgement, created_at = $ts
             RETURN NONE;
-        CREATE type::record('outbox', $id) SET
-            task_id = $id, state = $state, target = $target, claim = $holder,
-            claim_until = IF $holder = NONE THEN NONE ELSE time::now() + $ttl END,
-            delivered = $delivered, created_at = $ts
-            RETURN NONE;
-        true
-    } ELSE { false }
-";
+    };
+    CREATE type::record('outbox', $id) SET
+        task_id = $id, state = $state, target = $target, claim = $holder,
+        claim_until = IF $holder = NONE THEN NONE ELSE time::now() + $ttl END,
+        delivered = $delivered, created_at = $ts
+        RETURN NONE;
+    RETURN 'written';
+}";
 
 /// The first step of a delete: make the task `$id` a tombstone, touching
 /// nothing but its record, so it is quick enough to land between a run's
@@ -149,7 +184,8 @@ const CREATE_TRIES: u64 = 6;
 #[async_trait]
 impl TaskStore for SurrealStorage {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<()> {
         let ts = SystemTime::now().unix_secs();
         let metadata = task.metadata_json()?;
@@ -157,6 +193,11 @@ impl TaskStore for SurrealStorage {
         let threshold_version = task.threshold_version_column()?;
         let spec = input.spec_json()?;
         let passthrough = input.passthrough_json()?;
+        let refs: Vec<TaskRefInsert> = judge
+            .map_or(&[][..], |j| &j.refs)
+            .iter()
+            .map(TaskRefInsert::try_from)
+            .collect::<Result<_>>()?;
         // Tells this call's record from another writer's when its answer
         // is lost.
         let nonce = create_nonce();
@@ -186,6 +227,18 @@ impl TaskStore for SurrealStorage {
                 .bind(("finished", task.state.is_terminal().then_some(ts)))
                 .bind(("spec", spec.clone()))
                 .bind(("passthrough", passthrough.clone()))
+                .bind((
+                    "judge",
+                    task.judge.as_ref().map(|name| name.as_str().to_string()),
+                ))
+                .bind(("class", task.class.as_str().to_string()))
+                .bind((
+                    "subject_key_hash",
+                    judge.map(|j| j.subject_key_hash.as_str().to_string()),
+                ))
+                .bind(("secret_id", judge.map(|j| j.secret_id.as_str().to_string())))
+                .bind(("deadline", judge.map(|j| j.deadline)))
+                .bind(("refs", refs.clone()))
                 .await;
             let e = match created {
                 Ok(mut resp) => match transaction_error(resp.take_errors()) {
@@ -376,21 +429,22 @@ impl TaskStore for SurrealStorage {
     }
 
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool> {
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished> {
+        let state = finish.state;
         if !matches!(
             state,
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled
         ) {
             return Err(StorageError::not_a_finish(state));
         }
-        let error = error.map(TaskError::to_json).transpose()?;
-        let threshold_version = Task::threshold_version_to_column(threshold_version)?;
+        let error = finish.error_json()?;
+        let threshold_version = Task::threshold_version_to_column(finish.threshold_version)?;
+        let judgement = finish.judgement_json()?;
         let (delivered, target, holder, ttl) = delivery.parts();
         let ts = SystemTime::now().unix_secs();
-        // A conflict means another write to the task (a finish, a claim)
-        // committed first: the rerun reads what it left.
+        // A conflict means another write to the task (a finish, a claim, a
+        // cancel) or to its refs committed first: the rerun reads what it left.
         let finished = retry_conflicts(|| async {
             self.db
                 .query(FINISH_TASK)
@@ -404,11 +458,22 @@ impl TaskStore for SurrealStorage {
                 .bind(("ttl", ttl))
                 .bind(("delivered", delivered))
                 .bind(("ts", ts))
+                .bind(("judgement", judgement.clone()))
+                .bind(("copies", finish.copies.map(i64::from)))
+                .bind(("unless_cancelled", finish.unless_cancelled))
                 .await?
-                .take::<Option<bool>>(0)
+                .take::<Option<String>>(0)
         })
         .await?;
-        Ok(finished == Some(true))
+        match finished.as_deref() {
+            Some("written") => Ok(Finished::Written),
+            Some("not_held") => Ok(Finished::NotHeld),
+            Some("cancel_requested") => Ok(Finished::CancelRequested),
+            Some("copy_gone") => Ok(Finished::CopyGone),
+            other => Err(StorageError::Corrupt(format!(
+                "the finish of task '{id}' returned {other:?}"
+            ))),
+        }
     }
 
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {

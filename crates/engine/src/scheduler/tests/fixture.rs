@@ -95,7 +95,7 @@ pub(super) async fn plant_revision(
     };
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
     store
-        .create_task(&task, &TaskInput::new(input), lease, pin)
+        .create_task(&task, &TaskInput::new(input), None, lease, pin)
         .await
         .unwrap();
     task

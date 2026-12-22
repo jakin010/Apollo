@@ -5,7 +5,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use apollo_config::SqliteConfig;
 
-use super::schema::{LEGACY_TABLES, SCHEMA};
+use super::schema::{ADDED_COLUMNS, CLEAR_OLD_TOMBSTONES, INDEXES, LEGACY_TABLES, TABLES};
 use crate::error::{Result, StorageError};
 use crate::ext::SqlxErrorExt;
 
@@ -38,7 +38,9 @@ impl SqliteStorage {
             .journal_mode(journal)
             .synchronous(synchronous)
             .busy_timeout(busy_timeout)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            // Deleted content is overwritten, not left in the file's free pages.
+            .pragma("secure_delete", "ON");
         // Turning a new file to WAL takes an exclusive lock that SQLite's busy
         // timeout doesn't wait for: an open racing another open of the same
         // new file fails at once with "database is locked". It tries again
@@ -59,9 +61,10 @@ impl SqliteStorage {
         }
     }
 
-    /// Create the schema where it is missing, in one transaction. Idempotent.
-    /// Fails with [`StorageError::Corrupt`], creating nothing, on a database
-    /// the item-era store wrote: there is no migration from it.
+    /// Create the schema where it is missing and bring an older database up to
+    /// it, in one transaction. Idempotent. Fails with
+    /// [`StorageError::Corrupt`], creating nothing, on a database the item-era
+    /// store wrote: there is no migration from it.
     pub async fn migrate(&self) -> Result<()> {
         // `BEGIN IMMEDIATE`: a deferred transaction that reads first and then
         // writes fails at once with "database is locked" when another process
@@ -81,9 +84,22 @@ impl SqliteStorage {
                 )));
             }
         }
-        for statement in SCHEMA {
-            sqlx::query(*statement).execute(&mut *tx).await?;
+        for table in TABLES {
+            sqlx::query(*table).execute(&mut *tx).await?;
         }
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (column, add) in ADDED_COLUMNS {
+            if !columns.iter().any(|c| c == column) {
+                sqlx::query(*add).execute(&mut *tx).await?;
+            }
+        }
+        for index in INDEXES {
+            sqlx::query(*index).execute(&mut *tx).await?;
+        }
+        sqlx::query(CLEAR_OLD_TOMBSTONES).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

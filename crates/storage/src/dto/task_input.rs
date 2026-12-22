@@ -1,22 +1,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use apollo_domain::Input;
-
+use super::TaskSpec;
 use crate::error::{Result, StorageError};
 
-/// What a task runs over: its input, and the client's passthrough, which is
+/// What a task runs over: its input or subject, and the client's passthrough, which is
 /// echoed in webhooks only.
 #[derive(Clone, PartialEq)]
 pub struct TaskInput {
-    pub input: Input,
+    pub input: TaskSpec,
     pub passthrough: BTreeMap<String, String>,
 }
 
 impl TaskInput {
-    pub fn new(input: Input) -> Self {
+    pub fn new(input: impl Into<TaskSpec>) -> Self {
         Self {
-            input,
+            input: input.into(),
             passthrough: BTreeMap::new(),
         }
     }
@@ -27,8 +26,7 @@ impl TaskInput {
         task_id: &str, spec_json: &str, passthrough_json: Option<&str>,
     ) -> Result<Self> {
         Ok(Self {
-            input: serde_json::from_str(spec_json)
-                .map_err(|_| StorageError::unreadable(task_id, "input"))?,
+            input: TaskSpec::from_stored(task_id, spec_json)?,
             passthrough: match passthrough_json {
                 Some(json) => serde_json::from_str(json)
                     .map_err(|_| StorageError::unreadable(task_id, "passthrough"))?,
@@ -38,7 +36,7 @@ impl TaskInput {
     }
 
     pub(crate) fn spec_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self.input)?)
+        self.input.to_json()
     }
 
     /// The stored passthrough (`None` when empty).
@@ -65,6 +63,8 @@ impl fmt::Debug for TaskInput {
 
 #[cfg(test)]
 mod tests {
+    use apollo_domain::Input;
+
     use super::*;
 
     #[test]

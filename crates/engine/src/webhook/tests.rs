@@ -10,7 +10,7 @@ use apollo_domain::task::{Input, RunProfile, StepResult, StepState, Task, TaskKi
 use apollo_storage::dto::{PendingEvent, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Lease};
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 use tokio::sync::broadcast;
 
 use super::{OutboxDelivery, ProgressPush};
@@ -53,7 +53,7 @@ async fn finish(store: &dyn Storage, id: &str, delivery: Delivery<'_>) {
             delivery,
         )
         .await;
-    assert!(written);
+    assert_eq!(written, Finished::Written);
 }
 
 /// The FINISHED event of `id`, claimed by `holder` for `ttl`.

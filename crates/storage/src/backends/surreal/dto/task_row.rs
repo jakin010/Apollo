@@ -1,5 +1,6 @@
-use surrealdb::types::SurrealValue;
+use surrealdb::types::{Datetime, SurrealValue};
 
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_domain::{TaskError, TaskState};
 
@@ -25,13 +26,17 @@ pub(in crate::backends::surreal) struct TaskRow {
     pub(in crate::backends::surreal) created_at: i64,
     pub(in crate::backends::surreal) updated_at: i64,
     pub(in crate::backends::surreal) finished_at: Option<i64>,
+    pub(in crate::backends::surreal) judge: Option<String>,
+    /// `None` in records older than the field.
+    pub(in crate::backends::surreal) class: Option<String>,
+    pub(in crate::backends::surreal) deadline_at: Option<Datetime>,
 }
 
 impl TaskRow {
     /// The fields to select, in SurrealQL.
     pub(in crate::backends::surreal) const FIELDS: &str = "key, kind, owner, request_id,
         request_hash, state, revision, profile, metadata_json, attempts, error,
-        threshold_version, created_at, updated_at, finished_at";
+        threshold_version, created_at, updated_at, finished_at, judge, class, deadline_at";
 }
 
 /// The task without its results.
@@ -40,22 +45,21 @@ impl TryFrom<TaskRow> for Task {
 
     fn try_from(row: TaskRow) -> Result<Self> {
         Ok(Self {
-            kind: row
-                .kind
-                .parse::<TaskKind>()
-                .map_err(|e| StorageError::Corrupt(e.to_string()))?,
+            kind: row.kind.parse::<TaskKind>()?,
             state: row.state.parse::<TaskState>()?,
             owner: row.owner,
             request_id: row.request_id,
             request_hash: row.request_hash,
             revision: row.revision,
-            profile: row
-                .profile
-                .parse::<RunProfile>()
-                .map_err(|e| StorageError::Corrupt(e.to_string()))?,
-            class: WorkClass::Interactive,
-            judge: None,
-            deadline_at: None,
+            profile: row.profile.parse::<RunProfile>()?,
+            class: match row.class {
+                Some(class) => class.parse()?,
+                None => WorkClass::Interactive,
+            },
+            judge: row.judge.map(JudgeName::try_from).transpose()?,
+            deadline_at: row
+                .deadline_at
+                .map(|at| Task::deadline_from_stored(at.timestamp_millis())),
             metadata: Task::metadata_from_stored(&row.key, row.metadata_json.as_deref())?,
             results: Vec::new(),
             field_names: Vec::new(),

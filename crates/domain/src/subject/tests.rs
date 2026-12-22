@@ -262,6 +262,10 @@ fn the_stored_tokens_of_the_subject_types_are_fixed() {
         let stored = serde_json::to_value(&value).unwrap();
         assert!(stored.get(token).is_some(), "{stored}");
     }
+    assert_eq!(
+        serde_json::to_value(AttributeValue::Number(0.1 + 0.2)).unwrap(),
+        json!({"number": "0.30000000000000004"})
+    );
     for (state, token) in [
         (ReadState::Fresh, "fresh"),
         (ReadState::Stopped, "stopped"),

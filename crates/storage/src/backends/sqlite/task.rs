@@ -5,13 +5,17 @@ use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
-use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
+use apollo_domain::subject::JudgeName;
+use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SqliteStorage;
 use super::bind::Bind;
 use super::clock::now_ms;
-use crate::dto::{DeletedTask, RequestMatch, TaskCursor, TaskInput, TaskPage, TaskQuery};
+use crate::dto::{
+    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
+    TaskQuery,
+};
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
@@ -19,25 +23,33 @@ use crate::{Delivery, Fence, Lease};
 
 /// The columns [`task_from`] reads.
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
-    metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at";
+    metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at,
+    judge, class, deadline_at";
 
 #[async_trait]
 impl TaskStore for SqliteStorage {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<()> {
         let ts = SystemTime::now().unix_secs();
         let finished = task.state.is_terminal().then_some(ts);
-        let mut tx = self.pool.begin().await?;
+        // `BEGIN IMMEDIATE`: no delete of a source lands between the reads of
+        // its state and the commit.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(concat!(
             "INSERT INTO tasks
                 (id, kind, owner, request_id, request_hash, state, revision, profile,
                  metadata_json, attempts, error, threshold_version, claim, claimed_by,
-                 lease_until, pin, created_at, updated_at, finished_at)
+                 lease_until, pin, created_at, updated_at, finished_at, judge, class,
+                 subject_key_hash, secret_id, deadline_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                      CASE WHEN ? IS NULL THEN NULL ELSE ",
             now_ms!(),
-            " + ? END, ?, ?, ?, ?)"
+            " + ? END, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            // `NULL` without a deadline.
+            now_ms!(),
+            " + ?)"
         ))
         .bind(&task.id)
         .bind(task.kind.as_str())
@@ -59,6 +71,11 @@ impl TaskStore for SqliteStorage {
         .bind(ts)
         .bind(ts)
         .bind(finished)
+        .bind(task.judge.as_ref().map(JudgeName::as_str))
+        .bind(task.class.as_str())
+        .bind(judge.map(|j| j.subject_key_hash.as_str()))
+        .bind(judge.map(|j| j.secret_id.as_str()))
+        .bind(judge.map(NewJudge::deadline_ms))
         .execute(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -81,6 +98,21 @@ impl TaskStore for SqliteStorage {
         .bind(input.passthrough_json()?)
         .execute(&mut *tx)
         .await?;
+        for source in judge.map_or(&[][..], |j| &j.refs) {
+            sqlx::query(
+                "INSERT INTO task_refs (task_id, part, source_id, copy_json)
+                 VALUES (?, ?, ?, CASE
+                     WHEN EXISTS (SELECT 1 FROM tasks WHERE id = ? AND state = 'deleted')
+                     THEN NULL ELSE ? END)",
+            )
+            .bind(&task.id)
+            .bind(i64::from(source.part))
+            .bind(&source.source_id)
+            .bind(&source.source_id)
+            .bind(source.copy_json()?)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -225,26 +257,31 @@ impl TaskStore for SqliteStorage {
     }
 
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool> {
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished> {
+        let state = finish.state;
         if !matches!(
             state,
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled
         ) {
             return Err(StorageError::not_a_finish(state));
         }
-        let error = error.map(TaskError::to_json).transpose()?;
-        let threshold_version = Task::threshold_version_to_column(threshold_version)?;
+        let error = finish.error_json()?;
+        let threshold_version = Task::threshold_version_to_column(finish.threshold_version)?;
+        let judgement = finish.judgement_json()?;
         let (delivered, target, holder, ttl) = delivery.parts();
         let ts = SystemTime::now().unix_secs();
         let mut tx = self.pool.begin().await?;
-        // The state check first: it takes the write lock, so no other finish
-        // or claim lands before the commit.
+        // The conditional update first: it takes the write lock also when it
+        // changes nothing, so no other finish, claim, cancel or delete lands
+        // before the commit, nor before the reason is read.
         let finished = sqlx::query(
             "UPDATE tasks SET state = ?, error = ?, threshold_version = ?, finished_at = ?,
                  updated_at = ?, changes = changes + 1
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
+             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)
+                 AND (NOT ? OR cancel_requested = 0)
+                 AND (? IS NULL OR ? = (SELECT COUNT(*) FROM task_refs
+                     WHERE task_id = tasks.id AND copy_json IS NOT NULL))",
         )
         .bind(state.as_str())
         .bind(error)
@@ -254,10 +291,38 @@ impl TaskStore for SqliteStorage {
         .bind(id)
         .bind(fence.token())
         .bind(fence.token())
+        .bind(finish.unless_cancelled)
+        .bind(finish.copies)
+        .bind(finish.copies)
         .execute(&mut *tx)
         .await?;
         if finished.rows_affected() == 0 {
-            return Ok(false); // dropping `tx` rolls it back
+            // `None` when the task isn't held.
+            let cancel_requested: Option<bool> = sqlx::query_scalar(
+                "SELECT cancel_requested FROM tasks
+                 WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
+            )
+            .bind(id)
+            .bind(fence.token())
+            .bind(fence.token())
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.rollback().await?;
+            return Ok(match cancel_requested {
+                None => Finished::NotHeld,
+                Some(true) if finish.unless_cancelled => Finished::CancelRequested,
+                Some(_) => Finished::CopyGone,
+            });
+        }
+        if let Some(judgement) = judgement {
+            sqlx::query(
+                "INSERT INTO judgements (task_id, judgement_json, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(id)
+            .bind(judgement)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query(concat!(
             "INSERT INTO outbox (task_id, state, target, claim, claim_until, delivered, created_at)
@@ -276,7 +341,7 @@ impl TaskStore for SqliteStorage {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Finished::Written)
     }
 
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
@@ -389,22 +454,21 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
     let metadata: Option<String> = row.try_get("metadata_json")?;
     let error: Option<String> = row.try_get("error")?;
     let threshold_version: Option<i64> = row.try_get("threshold_version")?;
+    let judge: Option<String> = row.try_get("judge")?;
+    let class: String = row.try_get("class")?;
+    let deadline_at: Option<i64> = row.try_get("deadline_at")?;
     let attempts: i64 = row.try_get("attempts")?;
     Ok(Task {
-        kind: kind
-            .parse::<TaskKind>()
-            .map_err(|e| StorageError::Corrupt(e.to_string()))?,
+        kind: kind.parse::<TaskKind>()?,
         state: row.try_get::<String, _>("state")?.parse()?,
         owner: row.try_get("owner")?,
         request_id: row.try_get("request_id")?,
         request_hash: row.try_get("request_hash")?,
         revision: row.try_get("revision")?,
-        profile: profile
-            .parse::<RunProfile>()
-            .map_err(|e| StorageError::Corrupt(e.to_string()))?,
-        class: WorkClass::Interactive,
-        judge: None,
-        deadline_at: None,
+        profile: profile.parse::<RunProfile>()?,
+        class: class.parse()?,
+        judge: judge.map(JudgeName::try_from).transpose()?,
+        deadline_at: deadline_at.map(Task::deadline_from_stored),
         metadata: Task::metadata_from_stored(&id, metadata.as_deref())?,
         results: Vec::new(),
         field_names: Vec::new(),

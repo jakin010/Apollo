@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::task::TaskState;
-use apollo_storage::{ClaimMode, Lease};
+use apollo_storage::{ClaimMode, ClaimQuery, Lease};
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, scheduler, shared_store, stalled, tiny,
@@ -27,7 +27,7 @@ const GRACE: Duration = Duration::from_secs(600);
 /// Whether a claim of the tasks nobody holds, by another node, finds `id`.
 async fn nobodys(store: &dyn apollo_storage::store::Storage, id: &str) -> bool {
     store
-        .claimable_tasks(ClaimMode::Open, OTHER_NODE, &[], GRACE, None, 10)
+        .claimable_tasks(&ClaimQuery::new(ClaimMode::Open, OTHER_NODE, GRACE, 10))
         .await
         .unwrap()
         .iter()
@@ -503,7 +503,8 @@ async fn a_drain_gives_up_waiting_after_its_limit_or_at_a_forced_stop() {
             inner
                 .claim_task("slow", &next, ClaimMode::Open, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "a hand-back is no crash"
         );
@@ -589,7 +590,8 @@ async fn a_stop_hands_back_only_its_own_claims_and_those_waiting_for_it() {
                 store
                     .claim_task(id, &later, ClaimMode::Force, GRACE)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .map(|claim| claim.attempts),
                 Some(0),
                 "{}: {id}",
                 scratch.name()
@@ -601,7 +603,8 @@ async fn a_stop_hands_back_only_its_own_claims_and_those_waiting_for_it() {
             store
                 .claim_task("theirs", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1)
         );
     })
@@ -637,7 +640,8 @@ async fn a_stop_on_a_stalled_database_gives_up_after_its_limit() {
             inner
                 .claim_task("mine", &later, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1)
         );
     })

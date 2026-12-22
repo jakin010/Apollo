@@ -18,7 +18,7 @@ use apollo_proto::{self as pb, CancelTaskRequest};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
-use apollo_storage::{Delivery, Fence, Lease};
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 use tonic::{Request, Response, Status};
 
 use crate::tasks::TasksService;
@@ -264,7 +264,7 @@ impl Node {
                 .store
                 .finish_plain(id, state, Some(0), Fence::Unchecked, Delivery::Off)
                 .await;
-            assert!(finished, "the task is finished");
+            assert_eq!(finished, Finished::Written, "the task is finished");
         }
     }
 

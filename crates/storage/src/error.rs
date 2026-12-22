@@ -99,6 +99,30 @@ impl From<apollo_domain::BlocklistWriteError> for StorageError {
     }
 }
 
+impl From<apollo_domain::task::ParseTaskKindError> for StorageError {
+    fn from(e: apollo_domain::task::ParseTaskKindError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::task::ParseWorkClassError> for StorageError {
+    fn from(e: apollo_domain::task::ParseWorkClassError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::task::ParseRunProfileError> for StorageError {
+    fn from(e: apollo_domain::task::ParseRunProfileError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::subject::ParseJudgeNameError> for StorageError {
+    fn from(e: apollo_domain::subject::ParseJudgeNameError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
 impl From<surrealdb::Error> for StorageError {
     fn from(e: surrealdb::Error) -> Self {
         Self::Surreal(e.to_string())

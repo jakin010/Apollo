@@ -85,7 +85,8 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
             store
                 .claim_task("left", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{name}"
         );

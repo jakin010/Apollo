@@ -99,21 +99,24 @@ impl<'a> PlanRun<'a> {
     pub(crate) async fn run(&self) -> Result<RunEnd, EngineError> {
         let plan = self.plan().await?;
         let task_id = self.task.id.as_str();
-        let input = self.store.task_input(task_id).await?.ok_or_else(|| {
-            EngineError::Precondition(format!("task `{task_id}` has no stored input"))
-        })?;
+        let stored = self.store.task_input(task_id).await?;
+        let input = stored
+            .as_ref()
+            .and_then(|stored| stored.input.as_input())
+            .ok_or_else(|| {
+                EngineError::Precondition(format!("task `{task_id}` has no stored input"))
+            })?;
         let mut part = PartRun::new(
             task_id,
             Unit::Part(0),
-            &input.input,
+            input,
             self.live,
             self.uploads,
             self.cancel,
             self.services,
         );
         part.resume(&plan, self.store.results(task_id).await?);
-        let cache =
-            ContentCache::for_part(self.store, self.live, self.task, self.fence, &input.input);
+        let cache = ContentCache::for_part(self.store, self.live, self.task, self.fence, input);
         if let Some(cache) = &cache
             && let Some(end) = self.url_fast_path(&plan, &part, cache).await?
         {

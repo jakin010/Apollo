@@ -2,12 +2,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use apollo_domain::subject::JudgeName;
+
 use super::SurrealStorage;
 use super::conflict::{jitter_ms, retry_conflicts};
-use super::dto::ClaimableRow;
-use crate::dto::{Claimable, Held, Renewal, TaskCursor};
+use super::dto::{ClaimRow, ClaimableRow};
+use crate::dto::{Claim, ClaimQuery, Claimable, Held, Renewal};
 use crate::error::{Result, StorageError};
-use crate::ext::{StoredIntExt, SurrealErrorExt};
+use crate::ext::SurrealErrorExt;
 use crate::store::LeaseStore;
 use crate::{ClaimMode, Lease};
 
@@ -45,6 +47,40 @@ fn pin_open(mode: ClaimMode) -> &'static str {
     }
 }
 
+/// The deadline has passed. A missing one is guarded explicitly, as in
+/// [`lease_open`].
+const PAST_DEADLINE: &str = "(deadline_at != NONE AND deadline_at < time::now())";
+
+/// Nobody has held the task for the bound duration `grace` names, or ever.
+fn unheld(grace: &str) -> String {
+    format!(
+        "((claim = NONE AND lease_until = NONE)
+          OR (lease_until != NONE AND lease_until < time::now() - {grace}))"
+    )
+}
+
+/// A task stored before classes is interactive.
+const CLASS: &str = "(class ?? 'interactive')";
+
+/// Whether there is room for the task here, or it is due whatever the room;
+/// not asked for [`ClaimMode::Force`].
+fn room_open(mode: ClaimMode) -> String {
+    match mode {
+        ClaimMode::Force => "true".into(),
+        ClaimMode::Open | ClaimMode::Expired => format!(
+            "(cancel_requested = true OR {PAST_DEADLINE}
+              OR (kind = 'classify'
+                  AND (({CLASS} = 'interactive' AND $interactive) OR ({CLASS} = 'bulk' AND $bulk)))
+              OR (kind = 'judge'
+                  AND (judge INSIDE $judges_with_room
+                       OR (judge INSIDE $judges_here AND {})
+                       OR (judge NOTINSIDE $judges_here AND {}))))",
+            unheld("$half_grace"),
+            unheld("$grace")
+        ),
+    }
+}
+
 /// Tries of a hand-back that keeps failing.
 const RELEASE_TRIES: u64 = 5;
 
@@ -54,39 +90,54 @@ impl LeaseStore for SurrealStorage {
         true
     }
 
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>> {
-        let cursor = if after.is_some() {
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>> {
+        let cursor = if query.after.is_some() {
             " AND (created_at > $cur_ts OR (created_at = $cur_ts AND key > $cur_id))"
         } else {
             ""
         };
         let sql = format!(
-            "SELECT key, created_at,
+            "SELECT key, created_at, kind, judge, {CLASS} AS class,
                 (IF cancel_requested = true THEN 'cancelled' ELSE state END) AS state,
                 (IF cancel_requested != true AND pin != NONE AND pin != $node THEN pin ELSE NONE END)
                     AS abandoned_pin,
                 (pin = $node) AS pinned_here,
-                ((claim = NONE AND lease_until = NONE)
-                    OR (lease_until != NONE AND lease_until < time::now() - $grace)) AS stale
+                {PAST_DEADLINE} AS past_deadline,
+                {} AS half_grace,
+                {} AS stale
              FROM tasks
-             WHERE {CLAIMABLE_STATE} AND {} AND {} AND key NOTINSIDE $skip{cursor}
+             WHERE {CLAIMABLE_STATE} AND {} AND {} AND {}
+                AND key NOTINSIDE $running
+                AND (cancel_requested = true OR {PAST_DEADLINE} OR key NOTINSIDE $unrunnable){cursor}
              ORDER BY created_at, key LIMIT $limit",
-            lease_open(mode),
-            pin_open(mode)
+            unheld("$half_grace"),
+            unheld("$grace"),
+            lease_open(query.mode),
+            pin_open(query.mode),
+            room_open(query.mode)
         );
-        let (cur_ts, cur_id) = after.map_or((0, String::new()), |c| (c.created_at, c.id.clone()));
+        let names = |judges: &[JudgeName]| -> Vec<String> {
+            judges.iter().map(ToString::to_string).collect()
+        };
+        let (cur_ts, cur_id) = query
+            .after
+            .as_ref()
+            .map_or((0, String::new()), |c| (c.created_at, c.id.clone()));
         let rows: Vec<ClaimableRow> = self
             .db
             .query(sql)
-            .bind(("node", node.to_string()))
-            .bind(("skip", skip.to_vec()))
-            .bind(("grace", grace))
+            .bind(("node", query.node.clone()))
+            .bind(("running", query.running.clone()))
+            .bind(("unrunnable", query.unrunnable.clone()))
+            .bind(("grace", query.grace))
+            .bind(("half_grace", query.grace / 2))
+            .bind(("interactive", query.interactive))
+            .bind(("bulk", query.bulk))
+            .bind(("judges_with_room", names(&query.judges_with_room)))
+            .bind(("judges_here", names(&query.judges_here)))
             .bind(("cur_ts", cur_ts))
             .bind(("cur_id", cur_id))
-            .bind(("limit", limit.max(1) as i64))
+            .bind(("limit", query.limit.max(1) as i64))
             .await?
             .take(0)?;
         rows.into_iter().map(Claimable::try_from).collect()
@@ -94,7 +145,7 @@ impl LeaseStore for SurrealStorage {
 
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<Claim>> {
         // SET's right-hand sides see the record as it was: `claim` is the one
         // being replaced. A claim that conflicts with another runs again and
         // then finds the task claimed.
@@ -103,11 +154,13 @@ impl LeaseStore for SurrealStorage {
                 attempts += IF claim != NONE THEN 1 ELSE 0 END,
                 claim = $claim, claimed_by = $holder, lease_until = time::now() + $ttl
              WHERE {CLAIMABLE_STATE} AND {} AND {}
-             RETURN VALUE attempts",
+             RETURN attempts,
+                (IF deadline_at = NONE THEN NONE
+                 ELSE time::millis(deadline_at) - time::millis(time::now()) END) AS deadline_in",
             lease_open(mode),
             pin_open(mode)
         );
-        let attempts: Vec<i64> = retry_conflicts(|| async {
+        let claimed: Option<ClaimRow> = retry_conflicts(|| async {
             self.db
                 .query(sql.as_str())
                 .bind(("id", id.to_string()))
@@ -120,7 +173,7 @@ impl LeaseStore for SurrealStorage {
                 .take(0)
         })
         .await?;
-        attempts.first().map(|&n| n.stored()).transpose()
+        claimed.map(Claim::try_from).transpose()
     }
 
     async fn renew_claims(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewal>> {

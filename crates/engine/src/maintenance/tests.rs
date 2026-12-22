@@ -12,7 +12,7 @@ use apollo_domain::value::{TextOutput, Value};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence};
+use apollo_storage::{Delivery, Fence, Finished};
 
 use super::maintenance::cutoff_before;
 use super::{Maintenance, UploadSweep};
@@ -48,7 +48,7 @@ async fn create(store: &dyn Storage, id: &str, input: Input) {
 }
 
 async fn finish(store: &dyn Storage, id: &str) {
-    assert!(
+    assert_eq!(
         store
             .finish_plain(
                 id,
@@ -57,7 +57,8 @@ async fn finish(store: &dyn Storage, id: &str) {
                 Fence::Unchecked,
                 Delivery::Off
             )
-            .await
+            .await,
+        Finished::Written
     );
 }
 

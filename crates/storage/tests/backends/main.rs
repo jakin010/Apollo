@@ -14,7 +14,9 @@ mod auth;
 mod blocklist;
 mod cache;
 mod deletes;
+mod judges;
 mod leases;
+mod migration;
 mod open;
 mod outbox;
 mod results;
@@ -154,16 +156,16 @@ where
         .await;
 }
 
-/// The M1 tables, and blocklist and auth as before (SurrealDB's revocations
-/// table has always been `revocation`).
-fn m1_tables(backend: &Backend) -> BTreeSet<String> {
+/// Every table of the schema (SurrealDB's revocations table is `revocation`).
+fn schema_tables(backend: &Backend) -> BTreeSet<String> {
     let revocations = match backend.raw {
         Raw::Sqlite { .. } => "revocations",
         Raw::Surreal { .. } => "revocation",
     };
     [
-        "tasks", "task_inputs", "revisions", "results", "samples", "outbox", "cache", "url_cache",
-        "auth_key", revocations, "pdq_list", "pdq_entry",
+        "tasks", "task_inputs", "revisions", "results", "samples", "outbox", "judgements",
+        "task_refs", "subject_secret", "cache", "url_cache", "auth_key", revocations, "pdq_list",
+        "pdq_entry",
     ]
     .iter()
     .map(ToString::to_string)
@@ -171,9 +173,9 @@ fn m1_tables(backend: &Backend) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-async fn migrate_creates_exactly_the_m1_tables_and_can_run_again() {
+async fn migrate_creates_exactly_the_schemas_tables_and_can_run_again() {
     on_every_backend(|backend| async move {
-        let expected = m1_tables(&backend);
+        let expected = schema_tables(&backend);
         assert_eq!(backend.tables().await, expected, "{}", backend.name);
         backend.migrate().await;
         backend.migrate().await;
@@ -192,7 +194,7 @@ async fn the_store_can_be_shared_across_threads() {
 }
 
 #[tokio::test]
-async fn sqlite_tables_have_the_m1_keys_and_no_m2_columns() {
+async fn sqlite_tables_have_their_keys_and_tasks_has_the_judge_columns() {
     on_every_backend(|backend| async move {
         let Raw::Sqlite { pool, .. } = &backend.raw else {
             return;
@@ -204,6 +206,9 @@ async fn sqlite_tables_have_the_m1_keys_and_no_m2_columns() {
             ("results", &["task_id", "unit", "step"]),
             ("samples", &["task_id", "unit", "step", "idx"]),
             ("outbox", &["task_id"]),
+            ("judgements", &["task_id"]),
+            ("task_refs", &["task_id", "part"]),
+            ("subject_secret", &["slot"]),
             ("cache", &["content_hash", "model", "sr1"]),
             ("url_cache", &["url_hash", "model", "sr1"]),
         ] {
@@ -216,16 +221,20 @@ async fn sqlite_tables_have_the_m1_keys_and_no_m2_columns() {
             .unwrap();
             assert_eq!(columns, key, "primary key of `{table}`");
         }
-        let columns: Vec<String> = sqlx::query_scalar(
-            "SELECT p.name FROM sqlite_master m, pragma_table_info(m.name) p
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
              WHERE m.type = 'table'",
         )
         .fetch_all(pool)
         .await
         .unwrap();
-        for m2 in ["judge", "judge_revision", "class", "subject_key_hash"] {
-            assert!(!columns.iter().any(|c| c == m2), "column `{m2}` is M2");
+        for column in ["judge", "class", "subject_key_hash", "secret_id"] {
+            assert!(
+                columns.iter().any(|(t, c)| t == "tasks" && c == column),
+                "`tasks` has no column `{column}`"
+            );
         }
+        assert!(!columns.iter().any(|(_, c)| c == "judge_revision"));
     })
     .await;
 }
@@ -282,7 +291,7 @@ async fn sqlite_migrate_refuses_a_database_the_item_era_store_wrote() {
 }
 
 #[tokio::test]
-async fn surreal_record_ids_have_the_shape_of_the_m1_keys() {
+async fn surreal_record_ids_have_the_shape_of_the_tables_keys() {
     on_every_backend(|backend| async move {
         let Raw::Surreal { client, .. } = &backend.raw else {
             return;
@@ -294,6 +303,9 @@ async fn surreal_record_ids_have_the_shape_of_the_m1_keys() {
             ("results", "['t1', 'u', 's']", "['t1', 'u']"),
             ("samples", "['t1', 'u', 's', 0]", "['t1', 'u', 's', '0']"),
             ("outbox", "'t1'", "['t1']"),
+            ("judgements", "'t1'", "['t1']"),
+            ("task_refs", "['t1', 0]", "['t1', '0']"),
+            ("subject_secret", "'current'", "'other'"),
             ("cache", "['c', 'm', 'r']", "'c'"),
             ("url_cache", "['u', 'm', 'r']", "['u', 'm', 'r', 'x']"),
         ] {

@@ -12,7 +12,7 @@ use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_plan, result_states, scheduler,
@@ -270,18 +270,21 @@ async fn a_task_its_old_holder_finishes_after_a_takeover_gets_one_finished_event
         idle(&old).await;
         assert_eq!(old.admission().in_flight(), 0);
         let late = TaskError::internal("finished late");
-        assert!(
-            !inner
+        assert_eq!(
+            inner
                 .finish_task(
                     "twice",
-                    TaskState::Failed,
-                    Some(&late),
-                    Some(0),
                     Fence::Claim(&old_token),
                     Delivery::Open { target: None },
+                    &Finish {
+                        error: Some(late.clone()),
+                        threshold_version: Some(0),
+                        ..Finish::new(TaskState::Failed)
+                    }
                 )
                 .await
-                .unwrap()
+                .unwrap(),
+            Finished::NotHeld
         );
         let task = inner.get_task("twice").await.unwrap().unwrap();
         assert_eq!(task.state, TaskState::Completed);
@@ -468,6 +471,38 @@ async fn a_task_needing_a_model_this_node_lacks_is_left_to_others_until_nobody_h
             "no instance sharing the database can run the task: model `vit` is not configured on this one"
         );
         assert_eq!(next.admission().in_flight(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_task_this_node_found_it_cannot_run_ends_cancelled_at_its_next_pass() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (theirs, _their_folders) = tiny("");
+        let (ours, folders) = TinyLive::new(WITHOUT_VIT).into_shared();
+        let (store, _gate) = shared_store(scratch);
+        plant(
+            store.as_ref(),
+            &theirs,
+            &folders,
+            "needs-vit",
+            Some(&crashed()),
+            None,
+        )
+        .await;
+        scratch
+            .expire_lease("needs-vit", Duration::from_secs(1))
+            .await;
+        let scheduler = settled(Arc::clone(&store), &ours, &folders, NODE);
+        assert!(scheduler.claim_pass().await.unwrap().is_empty());
+        assert_eq!(scheduler.unrunnable_tasks(), ["needs-vit"]);
+
+        assert!(store.request_cancel("needs-vit").await.unwrap());
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["needs-vit"]);
+        let task = finished(store.as_ref(), "needs-vit").await;
+        assert_eq!(task.state, TaskState::Cancelled, "{}", scratch.name());
+        idle(&scheduler).await;
+        assert_eq!(scheduler.admission().in_flight(), 0);
     })
     .await;
 }

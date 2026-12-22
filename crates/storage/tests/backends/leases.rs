@@ -10,7 +10,7 @@ use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{StorageTestExt, SurrealScratch};
-use apollo_storage::{ClaimMode, Claimable, Fence, Held, Lease, Renewal, TaskCursor};
+use apollo_storage::{ClaimMode, ClaimQuery, Claimable, Fence, Held, Lease, Renewal, TaskCursor};
 
 use super::{Backend, Raw, on_every_backend};
 
@@ -46,7 +46,7 @@ fn held(id: &str, token: &str) -> Held {
 async fn create(store: &dyn Storage, id: &str, claim: Option<(&str, &str)>, pin: Option<&str>) {
     let lease = claim.map(|(token, node)| lease(token, node));
     store
-        .create_task(&task(id), &input(), lease.as_ref(), pin)
+        .create_task(&task(id), &input(), None, lease.as_ref(), pin)
         .await
         .unwrap();
 }
@@ -59,7 +59,7 @@ async fn claimable(
     let mut out = [None, None, None];
     for (i, mode) in MODES.into_iter().enumerate() {
         out[i] = store
-            .claimable_tasks(mode, node, &[], grace, None, 100)
+            .claimable_tasks(&ClaimQuery::new(mode, node, grace, 100))
             .await
             .unwrap()
             .into_iter()
@@ -77,7 +77,7 @@ async fn claimable_in(store: &dyn Storage, id: &str, node: &str, grace: Duration
 
 /// Sets `id`'s lease to have ended `ago` before now on the database clock, as
 /// a holder that stopped renewing would leave it.
-async fn expire(backend: &Backend, id: &str, ago: Duration) {
+pub(super) async fn expire(backend: &Backend, id: &str, ago: Duration) {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
             sqlx::query(
@@ -213,7 +213,8 @@ async fn a_live_lease_is_taken_only_by_force() {
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Force, NO_GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{}",
             backend.name
@@ -267,7 +268,8 @@ async fn an_expired_lease_is_taken_over_counting_an_attempt_and_fences_the_old_r
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, NO_GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{}: a takeover of a lapsed claim counts an attempt",
             backend.name
@@ -418,7 +420,8 @@ async fn a_released_claim_is_open_at_once_and_the_next_claim_counts_no_attempt()
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Open, NO_GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "{}: no attempt for a handed-back claim",
             backend.name
@@ -429,7 +432,8 @@ async fn a_released_claim_is_open_at_once_and_the_next_claim_counts_no_attempt()
             store
                 .claim_task("t1", &lease("c1", "C"), ClaimMode::Expired, NO_GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{}",
             backend.name
@@ -462,7 +466,8 @@ async fn a_task_never_claimed_is_open_stale_and_claimed_without_an_attempt() {
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Open, NO_GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "{}",
             backend.name
@@ -546,7 +551,8 @@ async fn a_pinned_task_waits_for_its_node_through_the_grace_then_is_abandoned() 
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, past)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{}",
             backend.name
@@ -564,7 +570,8 @@ async fn force_ignores_the_pin_and_its_grace() {
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{}",
             backend.name
@@ -604,7 +611,8 @@ async fn a_task_whose_cancel_was_requested_is_reported_cancelled_and_its_pin_hol
             store
                 .claim_task("t1", &lease("b1", "B"), ClaimMode::Expired, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{}",
             backend.name
@@ -818,7 +826,7 @@ async fn claimable_tasks_go_oldest_first_page_and_skip() {
         for mode in MODES {
             assert_eq!(
                 ids(store
-                    .claimable_tasks(mode, "B", &[], NO_GRACE, None, 100)
+                    .claimable_tasks(&ClaimQuery::new(mode, "B", NO_GRACE, 100))
                     .await
                     .unwrap()),
                 ["t2", "t3", "t4", "t1"],
@@ -827,7 +835,7 @@ async fn claimable_tasks_go_oldest_first_page_and_skip() {
             );
         }
         let first = store
-            .claimable_tasks(ClaimMode::Expired, "B", &[], NO_GRACE, None, 2)
+            .claimable_tasks(&ClaimQuery::new(ClaimMode::Expired, "B", NO_GRACE, 2))
             .await
             .unwrap();
         assert_eq!(ids(first.clone()), ["t2", "t3"], "{}", backend.name);
@@ -837,7 +845,10 @@ async fn claimable_tasks_go_oldest_first_page_and_skip() {
         };
         assert_eq!(
             ids(store
-                .claimable_tasks(ClaimMode::Expired, "B", &[], NO_GRACE, Some(&cursor), 100)
+                .claimable_tasks(&ClaimQuery {
+                    after: Some(cursor),
+                    ..ClaimQuery::new(ClaimMode::Expired, "B", NO_GRACE, 100)
+                })
                 .await
                 .unwrap()),
             ["t4", "t1"],
@@ -846,14 +857,10 @@ async fn claimable_tasks_go_oldest_first_page_and_skip() {
         );
         assert_eq!(
             ids(store
-                .claimable_tasks(
-                    ClaimMode::Open,
-                    "B",
-                    &["t3".to_string(), "t1".to_string()],
-                    NO_GRACE,
-                    None,
-                    100
-                )
+                .claimable_tasks(&ClaimQuery {
+                    unrunnable: vec!["t3".to_string(), "t1".to_string()],
+                    ..ClaimQuery::new(ClaimMode::Open, "B", NO_GRACE, 100)
+                })
                 .await
                 .unwrap()),
             ["t2", "t4"],
@@ -862,7 +869,7 @@ async fn claimable_tasks_go_oldest_first_page_and_skip() {
         );
         assert_eq!(
             ids(store
-                .claimable_tasks(ClaimMode::Open, "B", &[], NO_GRACE, None, 0)
+                .claimable_tasks(&ClaimQuery::new(ClaimMode::Open, "B", NO_GRACE, 0))
                 .await
                 .unwrap()),
             ["t2"],
@@ -969,11 +976,12 @@ async fn a_claimer_reads_the_tasks_pinned_revision_and_input_after_a_takeover() 
             input: Input::Image(Url {
                 main: "https://example.com/a.jpg".into(),
                 fallback: None,
-            }),
+            })
+            .into(),
             passthrough: BTreeMap::from([("trace".to_string(), "x-1".to_string())]),
         };
         store
-            .create_task(&pinned, &given, Some(&lease("a1", "A")), None)
+            .create_task(&pinned, &given, None, Some(&lease("a1", "A")), None)
             .await
             .unwrap();
         expire(&backend, "t1", Duration::from_secs(1)).await;

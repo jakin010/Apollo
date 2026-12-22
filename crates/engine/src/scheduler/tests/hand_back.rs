@@ -45,7 +45,8 @@ async fn a_hand_back_frees_the_task_for_another_instance_without_counting_an_att
             inner
                 .claim_task("handed", &next, ClaimMode::Open, Duration::from_secs(600))
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "a hand-back is no crash"
         );

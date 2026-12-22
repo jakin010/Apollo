@@ -8,10 +8,10 @@ use std::time::Duration;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
-use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskError, TaskState};
+use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claimable, DeletedTask, Held, ListVersion, PendingEvent, Renewal, RequestMatch, SharedKey,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
+    PendingEvent, Renewal, RequestMatch, SharedKey, TaskInput, TaskPage, TaskQuery, Update,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
@@ -50,9 +50,10 @@ fn fails(left: &AtomicU32) -> bool {
 #[async_trait::async_trait]
 impl TaskStore for FailFinish {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<(), StorageError> {
-        self.inner.create_task(task, input, lease, pin).await
+        self.inner.create_task(task, input, judge, lease, pin).await
     }
     async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {
         self.inner.get_task(id).await
@@ -77,15 +78,12 @@ impl TaskStore for FailFinish {
         self.inner.request_cancel(id).await
     }
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool, StorageError> {
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished, StorageError> {
         if fails(&self.failures) {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
-        self.inner
-            .finish_task(id, state, error, threshold_version, fence, delivery)
-            .await
+        self.inner.finish_task(id, fence, delivery, finish).await
     }
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
         let deleted = self.inner.delete_task(id).await;
@@ -155,17 +153,12 @@ impl LeaseStore for FailFinish {
     fn shared(&self) -> bool {
         self.inner.shared()
     }
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>, StorageError> {
-        self.inner
-            .claimable_tasks(mode, node, skip, grace, after, limit)
-            .await
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
+        self.inner.claimable_tasks(query).await
     }
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>, StorageError> {
+    ) -> Result<Option<Claim>, StorageError> {
         self.inner.claim_task(id, lease, mode, grace).await
     }
     async fn renew_claims(

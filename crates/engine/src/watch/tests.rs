@@ -10,7 +10,7 @@ use apollo_domain::task::{Input, Progress, RunProfile, StepResult, StepState, Ta
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence};
+use apollo_storage::{Delivery, Fence, Finished};
 
 use super::progress_watch::{ProgressWatch, WatchBump};
 use crate::testing::stalled::{StallGate, Stalled};
@@ -239,7 +239,7 @@ async fn the_watch_ends_after_yielding_the_task_finished() {
 
         write(&*store, &bumps, &[update(0, "a", StepState::Done)]).await;
         next_soon(&mut watch).await;
-        assert!(
+        assert_eq!(
             store
                 .finish_plain(
                     ID,
@@ -248,7 +248,8 @@ async fn the_watch_ends_after_yielding_the_task_finished() {
                     Fence::Unchecked,
                     Delivery::Off
                 )
-                .await
+                .await,
+            Finished::Written
         );
         bumps.send(WatchBump::task(ID)).unwrap();
         assert_eq!(

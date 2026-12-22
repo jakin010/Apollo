@@ -14,7 +14,7 @@ use apollo_domain::{Classification, Input, MediaKind, TextOutput, Url, Value};
 use apollo_storage::dto::{TaskQuery, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, StorageError};
+use apollo_storage::{Delivery, Fence, Finished, StorageError};
 
 use crate::error::EngineError;
 use crate::lifecycle::Engine;
@@ -232,10 +232,11 @@ async fn deleting_a_video_task_leaves_no_cached_result_of_its_frame_texts() {
             );
         }
         let off = Delivery::Off;
-        assert!(
+        assert_eq!(
             store
                 .finish_plain("clip", TaskState::Completed, None, unchecked, off)
-                .await
+                .await,
+            Finished::Written
         );
 
         let tomb = engine.delete_task("clip").await.unwrap();

@@ -2,13 +2,15 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ExactF64;
+
 /// A typed fact about a subject.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributeValue {
     Integer(i64),
-    /// Finite: JSON has no form for any other number.
-    Number(f64),
+    /// Finite: a judge refuses a subject with any other number.
+    Number(#[serde(with = "ExactF64")] f64),
     Boolean(bool),
     Text(String),
 }

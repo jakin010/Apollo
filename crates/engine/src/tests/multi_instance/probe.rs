@@ -4,10 +4,10 @@ use std::time::Duration;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
-use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskError, TaskState};
+use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claimable, DeletedTask, Held, ListVersion, PendingEvent, Renewal, RequestMatch, SharedKey,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
+    PendingEvent, Renewal, RequestMatch, SharedKey, TaskInput, TaskPage, TaskQuery, Update,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
@@ -38,11 +38,12 @@ impl Probe {
 #[async_trait::async_trait]
 impl TaskStore for Probe {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<(), StorageError> {
         let call = Call::CreateTask(task.id.clone());
         self.holds.pass(&call).await;
-        let r = self.inner.create_task(task, input, lease, pin).await;
+        let r = self.inner.create_task(task, input, judge, lease, pin).await;
         if r.is_ok() {
             self.done(call);
         }
@@ -83,17 +84,13 @@ impl TaskStore for Probe {
         r
     }
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool, StorageError> {
-        let call = |written| Call::FinishTask(id.into(), state, written);
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished, StorageError> {
+        let call = |written| Call::FinishTask(id.into(), finish.state, written);
         self.holds.pass(&call(false)).await;
-        let r = self
-            .inner
-            .finish_task(id, state, error, threshold_version, fence, delivery)
-            .await;
-        if let Ok(written) = r {
-            self.done(call(written));
+        let r = self.inner.finish_task(id, fence, delivery, finish).await;
+        if let Ok(finished) = r {
+            self.done(call(finished == Finished::Written));
         }
         r
     }
@@ -167,23 +164,18 @@ impl LeaseStore for Probe {
     fn shared(&self) -> bool {
         self.inner.shared()
     }
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>, StorageError> {
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
         self.holds.pass(&Call::Claimable).await;
-        self.inner
-            .claimable_tasks(mode, node, skip, grace, after, limit)
-            .await
+        self.inner.claimable_tasks(query).await
     }
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>, StorageError> {
+    ) -> Result<Option<Claim>, StorageError> {
         let call = |attempts| Call::Claim(id.into(), attempts);
         self.holds.pass(&call(None)).await;
         let r = self.inner.claim_task(id, lease, mode, grace).await;
-        if let Ok(attempts) = r {
-            self.done(call(attempts));
+        if let Ok(claim) = r {
+            self.done(call(claim.map(|claim| claim.attempts)));
         }
         r
     }

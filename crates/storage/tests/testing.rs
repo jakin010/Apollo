@@ -15,7 +15,7 @@ use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{NAMESPACE, StorageTestExt};
 use apollo_storage::testing::{SqliteScratch, SurrealScratch};
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
 
 const TTL: Duration = Duration::from_secs(60);
 const AGO: Duration = Duration::from_secs(5);
@@ -42,6 +42,7 @@ async fn take_over(store: &dyn Storage, id: &str) -> Option<u32> {
         .claim_task(id, &lease("n2"), ClaimMode::Expired, Duration::ZERO)
         .await
         .unwrap()
+        .map(|claim| claim.attempts)
 }
 
 /// Creates the task `id` and finishes it, its event claimed by `n1/p1`.
@@ -61,7 +62,7 @@ async fn finished_task(store: &dyn Storage, id: &str) {
             delivery,
         )
         .await;
-    assert!(finished);
+    assert_eq!(finished, Finished::Written);
 }
 
 /// Creates and finishes a task with [`StorageTestExt`] and reads it back.
@@ -83,9 +84,18 @@ async fn exercise_plain_create_and_finish(store: &dyn Storage) {
             .finish_plain("p1", state, Some(3), fence, Delivery::Off)
             .await
     };
-    assert!(!finish(TaskState::Completed, Fence::Claim("n2")).await);
-    assert!(finish(TaskState::Completed, Fence::Claim("n1")).await);
-    assert!(!finish(TaskState::Cancelled, Fence::Unchecked).await);
+    assert_eq!(
+        finish(TaskState::Completed, Fence::Claim("n2")).await,
+        Finished::NotHeld
+    );
+    assert_eq!(
+        finish(TaskState::Completed, Fence::Claim("n1")).await,
+        Finished::Written
+    );
+    assert_eq!(
+        finish(TaskState::Cancelled, Fence::Unchecked).await,
+        Finished::NotHeld
+    );
     let finished = store.get_task("p1").await.unwrap().unwrap();
     assert_eq!(finished.state, TaskState::Completed);
     assert_eq!(finished.threshold_version, Some(3));

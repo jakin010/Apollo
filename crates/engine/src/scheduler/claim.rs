@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use apollo_domain::task::{Task, TaskState};
 use apollo_domain::{ErrorKind, TaskError};
-use apollo_storage::dto::{Claimable, PendingEvent, TaskCursor};
+use apollo_storage::dto::{Claim, ClaimQuery, Claimable, PendingEvent, TaskCursor};
 use apollo_storage::{ClaimMode, Delivery, Fence, StorageError};
 use tokio::task::JoinHandle;
 
@@ -59,7 +59,8 @@ impl Scheduler {
     /// it crashed its holders more than [`MAX_RESUME_ATTEMPTS`] times, or
     /// when nobody has held it for that long and this node lacks a model it
     /// needs; a task this node lacks a model for is otherwise left out of
-    /// its passes for a while, for an instance that has it.
+    /// its passes for a while, for an instance that has it, unless its cancel
+    /// is requested meanwhile.
     ///
     /// A node that drains or stops takes nothing, and one drained by hand
     /// only its own pinned tasks, reading every page for them: nobody else
@@ -86,12 +87,16 @@ impl Scheduler {
             if (!all_pages && pages == PASS_PAGES) || !self.taking(scope) {
                 break;
             }
-            let mut skip = self.unrunnable_tasks();
-            skip.extend(self.runs().iter().map(|r| r.task_id.clone()));
+            let query = ClaimQuery {
+                running: self.runs().iter().map(|r| r.task_id.clone()).collect(),
+                unrunnable: self.unrunnable_tasks(),
+                after: after.clone(),
+                ..ClaimQuery::new(mode, &self.shared.node, self.pin_grace(), PAGE)
+            };
             let sent = Instant::now();
             // Only a read, so a drain may drop it.
             let page = tokio::select! {
-                page = self.candidates(mode, &skip, after.as_ref(), PAGE) => page?,
+                page = self.candidates(&query) => page?,
                 () = self.until_not_taking(scope) => return Ok(taken),
             };
             // A read that took this long may have waited out an outage, and a
@@ -230,12 +235,12 @@ impl Scheduler {
         }
         let token = uuid::Uuid::new_v4().to_string();
         let sent = Instant::now();
-        let attempts = match shared
+        let Claim { attempts, .. } = match shared
             .store
             .claim_task(&task.id, &self.lease(&token), mode, self.pin_grace())
             .await
         {
-            Ok(Some(attempts)) => attempts,
+            Ok(Some(claim)) => claim,
             // Claimed by another first, or changed meanwhile.
             Ok(None) => return Taken::No,
             Err(e) => {

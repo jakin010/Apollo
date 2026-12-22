@@ -13,7 +13,7 @@ use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Lease};
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 
 use crate::dto::EventKind;
 use crate::lifecycle::Engine;
@@ -90,7 +90,7 @@ async fn finished_before(store: &dyn Storage, id: &str, delivery: Delivery<'_>) 
             delivery,
         )
         .await;
-    assert!(finished);
+    assert_eq!(finished, Finished::Written);
 }
 
 #[tokio::test(flavor = "multi_thread")]

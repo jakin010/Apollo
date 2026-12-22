@@ -82,7 +82,8 @@ async fn shutdown_hands_back_only_its_own_claims() {
             inner
                 .claim_task("mine", &later(), ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "{name}"
         );
@@ -91,7 +92,8 @@ async fn shutdown_hands_back_only_its_own_claims() {
             inner
                 .claim_task("theirs", &later(), ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{name}"
         );
@@ -166,7 +168,8 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
             inner
                 .claim_task("t", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "only the crash counts an attempt (answer held: {hold_answer})"
         );

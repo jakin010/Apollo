@@ -16,7 +16,7 @@ use apollo_domain::{Input, MediaKind};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease};
+use apollo_storage::{Fence, Lease, TaskSpec};
 
 use crate::error::EngineError;
 use crate::runner::{PlanRun, RunEnd, RunServices};
@@ -79,13 +79,16 @@ pub(super) fn upload(tiny: &TinyLive, file: &str, bytes: &[u8], kind: MediaKind)
 
 /// Stores `plan` as a revision, and a task `id` running it over `input`,
 /// claimed as [`TOKEN`].
-pub(super) async fn planted(store: &dyn Storage, id: &str, plan: &Plan, input: Input) -> Task {
+pub(super) async fn planted(
+    store: &dyn Storage, id: &str, plan: &Plan, input: impl Into<TaskSpec> + Send,
+) -> Task {
     planted_as(store, id, plan, input, RunProfile::Normal).await
 }
 
 /// [`planted`] with the run profile `profile`.
 pub(super) async fn planted_as(
-    store: &dyn Storage, id: &str, plan: &Plan, input: Input, profile: RunProfile,
+    store: &dyn Storage, id: &str, plan: &Plan, input: impl Into<TaskSpec> + Send,
+    profile: RunProfile,
 ) -> Task {
     let bytes = serde_json::to_vec(plan).unwrap();
     let revision = blake3::hash(&bytes).to_hex().to_string();

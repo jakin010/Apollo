@@ -281,13 +281,14 @@ async fn a_created_task_and_its_input_read_back_whole() {
             input: Input::Image(Url {
                 main: "https://example.com/a.jpg".into(),
                 fallback: Some("https://backup.example.com/a.jpg".into()),
-            }),
+            })
+            .into(),
             passthrough: BTreeMap::from([("trace".to_string(), "x-1".to_string())]),
         };
         let before = now_secs();
         backend
             .store
-            .create_task(&stored, &input, None, None)
+            .create_task(&stored, &input, None, None, None)
             .await
             .unwrap();
         let read = backend.store.get_task("t1").await.unwrap().unwrap();
@@ -363,7 +364,7 @@ async fn stored_task_json_that_cant_be_read_is_named_without_its_text() {
         let mut input = text_input();
         input.passthrough = BTreeMap::from([("k".into(), "v".into())]);
         store
-            .create_task(&stored, &input, None, None)
+            .create_task(&stored, &input, None, None, None)
             .await
             .unwrap();
 
@@ -461,6 +462,7 @@ async fn a_create_stamps_its_lease_and_pin_and_without_them_none() {
             .create_task(
                 &task("t1", None, None),
                 &text_input(),
+                None,
                 Some(&held),
                 Some("node-a"),
             )
@@ -508,6 +510,7 @@ async fn a_create_of_a_stored_id_fails_and_changes_nothing() {
             .create_task(
                 &second,
                 &TaskInput::new(Input::Text("other".into())),
+                None,
                 Some(&lease("c")),
                 None,
             )
@@ -545,7 +548,13 @@ async fn a_request_id_is_taken_once_per_owner_also_without_an_owner() {
         let create = async |id: &str, owner: Option<&str>, request_id: Option<&str>| {
             backend
                 .store
-                .create_task(&task(id, owner, request_id), &text_input(), None, None)
+                .create_task(
+                    &task(id, owner, request_id),
+                    &text_input(),
+                    None,
+                    None,
+                    None,
+                )
                 .await
         };
         create("a1", Some("alice"), Some("r1")).await.unwrap();
@@ -630,7 +639,13 @@ async fn a_tombstone_keeps_its_request_id_taken() {
         plant(&backend, "t1", TaskState::Deleted, None).await;
         let error = backend
             .store
-            .create_task(&task("t2", None, Some("r1")), &text_input(), None, None)
+            .create_task(
+                &task("t2", None, Some("r1")),
+                &text_input(),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -655,7 +670,7 @@ async fn create_concurrently(
         let stored = task(&format!("t{round}-{i}"), owner, Some(&request_id));
         tokio::spawn(async move {
             store
-                .create_task(&stored, &text_input(), None, None)
+                .create_task(&stored, &text_input(), None, None, None)
                 .await
                 .map(|()| stored.id)
         })
@@ -727,7 +742,11 @@ async fn concurrent_creates_of_one_id_store_it_once() {
         let creates = (0..8).map(|i| {
             let store = backend.store.clone();
             let stored = task("t1", None, Some(&format!("r{i}")));
-            tokio::spawn(async move { store.create_task(&stored, &text_input(), None, None).await })
+            tokio::spawn(async move {
+                store
+                    .create_task(&stored, &text_input(), None, None, None)
+                    .await
+            })
         });
         let results: Vec<_> = futures::future::join_all(creates)
             .await
@@ -779,7 +798,7 @@ async fn a_create_whose_input_write_fails_leaves_no_row_and_its_request_id_free(
         let stored = task("t1", Some("alice"), Some("r1"));
         let error = backend
             .store
-            .create_task(&stored, &text_input(), Some(&lease("c")), None)
+            .create_task(&stored, &text_input(), None, Some(&lease("c")), None)
             .await
             .unwrap_err();
         assert!(

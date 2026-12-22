@@ -4,12 +4,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::Row;
 
+use apollo_domain::subject::JudgeName;
+
 use super::SqliteStorage;
 use super::bind::Bind;
 use super::clock::now_ms;
-use crate::dto::{Claimable, Held, Renewal, TaskCursor};
+use crate::dto::{Claim, ClaimQuery, Claimable, Held, Renewal};
 use crate::error::Result;
-use crate::ext::StoredIntExt;
 use crate::store::LeaseStore;
 use crate::{ClaimMode, Lease};
 
@@ -44,18 +45,26 @@ const PIN_CLAUSE: &str = concat!(
     " - ?))"
 );
 
-/// What [`Claimable`] reports beyond the row. Binds: this node (twice), the
-/// grace in ms.
-const CLAIMABLE_FIELDS: &str = concat!(
-    "id, created_at,
-     CASE WHEN cancel_requested != 0 THEN 'cancelled' ELSE state END AS state,
-     CASE WHEN cancel_requested = 0 AND pin IS NOT NULL AND pin != ? THEN pin END AS abandoned_pin,
-     COALESCE(pin = ?, 0) AS pinned_here,
-     ((claim IS NULL AND lease_until IS NULL)
+/// Nobody has held the task for some time, or ever. Binds: that time in ms.
+const UNHELD: &str = concat!(
+    "((claim IS NULL AND lease_until IS NULL)
         OR (lease_until IS NOT NULL AND lease_until < ",
     now_ms!(),
-    " - ?)) AS stale"
+    " - ?))"
 );
+
+const PAST_DEADLINE: &str = concat!("COALESCE(deadline_at < ", now_ms!(), ", 0)");
+
+/// There is room for the task here, or it is due whatever the room. Reads
+/// columns `claimable_tasks` selects. Binds: room for interactive and for bulk
+/// tasks, the judges with room, the judges configured here.
+const ROOM_CLAUSE: &str = "(cancel_requested != 0 OR past_deadline
+      OR (kind = 'classify'
+          AND ((class = 'interactive' AND ?) OR (class = 'bulk' AND ?)))
+      OR (kind = 'judge'
+          AND (judge IN (SELECT value FROM json_each(?))
+               OR CASE WHEN judge IN (SELECT value FROM json_each(?))
+                       THEN half_grace ELSE stale END)))";
 
 #[async_trait]
 impl LeaseStore for SqliteStorage {
@@ -63,37 +72,56 @@ impl LeaseStore for SqliteStorage {
         false
     }
 
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>> {
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>> {
+        // SQLite's WHERE may name the selected columns `past_deadline`,
+        // `half_grace` and `stale`.
         let mut sql = format!(
-            "SELECT {CLAIMABLE_FIELDS}
+            "SELECT id, created_at, kind, judge, class,
+                CASE WHEN cancel_requested != 0 THEN 'cancelled' ELSE state END AS state,
+                CASE WHEN cancel_requested = 0 AND pin IS NOT NULL AND pin != ? THEN pin END
+                    AS abandoned_pin,
+                COALESCE(pin = ?, 0) AS pinned_here,
+                {PAST_DEADLINE} AS past_deadline,
+                {UNHELD} AS half_grace,
+                {UNHELD} AS stale
              FROM tasks
-             WHERE {CLAIMABLE_STATE} AND {} AND id NOT IN (SELECT value FROM json_each(?))",
-            lease_clause(mode)
+             WHERE {CLAIMABLE_STATE} AND {}
+                AND id NOT IN (SELECT value FROM json_each(?))
+                AND (cancel_requested != 0 OR past_deadline
+                     OR id NOT IN (SELECT value FROM json_each(?)))",
+            lease_clause(query.mode)
         );
-        let grace_ms = grace.as_millis() as i64;
+        let node = || Bind::Text(Some(query.node.clone()));
+        let grace_ms = query.grace.as_millis() as i64;
         let mut binds = vec![
-            Bind::Text(Some(node.into())),
-            Bind::Text(Some(node.into())),
+            node(),
+            node(),
+            Bind::Int(grace_ms / 2),
             Bind::Int(grace_ms),
-            Bind::Text(Some(serde_json::to_string(skip)?)),
+            Bind::Text(Some(serde_json::to_string(&query.running)?)),
+            Bind::Text(Some(serde_json::to_string(&query.unrunnable)?)),
         ];
-        if mode != ClaimMode::Force {
+        if query.mode != ClaimMode::Force {
             sql.push_str(" AND ");
             sql.push_str(PIN_CLAUSE);
-            binds.push(Bind::Text(Some(node.into())));
-            binds.push(Bind::Int(grace_ms));
+            binds.extend([node(), Bind::Int(grace_ms)]);
+            sql.push_str(" AND ");
+            sql.push_str(ROOM_CLAUSE);
+            binds.extend([
+                Bind::Int(i64::from(query.interactive)),
+                Bind::Int(i64::from(query.bulk)),
+                Bind::Text(Some(serde_json::to_string(&query.judges_with_room)?)),
+                Bind::Text(Some(serde_json::to_string(&query.judges_here)?)),
+            ]);
         }
-        if let Some(c) = after {
+        if let Some(c) = &query.after {
             sql.push_str(" AND (created_at > ? OR (created_at = ? AND id > ?))");
             binds.push(Bind::Int(c.created_at));
             binds.push(Bind::Int(c.created_at));
             binds.push(Bind::Text(Some(c.id.clone())));
         }
         // Writing to a String cannot fail.
-        let _ = write!(sql, " ORDER BY created_at, id LIMIT {}", limit.max(1));
+        let _ = write!(sql, " ORDER BY created_at, id LIMIT {}", query.limit.max(1));
         // Assembled from fixed fragments and `?` placeholders only.
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for b in binds {
@@ -110,8 +138,16 @@ impl LeaseStore for SqliteStorage {
                     id: r.try_get("id")?,
                     state: r.try_get::<String, _>("state")?.parse()?,
                     created_at: r.try_get("created_at")?,
+                    kind: r.try_get::<String, _>("kind")?.parse()?,
+                    judge: r
+                        .try_get::<Option<String>, _>("judge")?
+                        .map(JudgeName::try_from)
+                        .transpose()?,
+                    class: r.try_get::<String, _>("class")?.parse()?,
                     abandoned_pin: r.try_get("abandoned_pin")?,
                     pinned_here: r.try_get("pinned_here")?,
+                    past_deadline: r.try_get("past_deadline")?,
+                    half_grace: r.try_get("half_grace")?,
                     stale: r.try_get("stale")?,
                 })
             })
@@ -120,7 +156,7 @@ impl LeaseStore for SqliteStorage {
 
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<Claim>> {
         // SET's right-hand sides see the row as it was: `claim` is the one
         // being replaced.
         let mut sql = format!(
@@ -134,8 +170,8 @@ impl LeaseStore for SqliteStorage {
             sql.push_str(" AND ");
             sql.push_str(PIN_CLAUSE);
         }
-        sql.push_str(" RETURNING attempts");
-        let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+        sql.push_str(concat!(" RETURNING attempts, deadline_at - ", now_ms!()));
+        let mut q = sqlx::query_as::<_, (i64, Option<i64>)>(sqlx::AssertSqlSafe(sql))
             .bind(lease.token)
             .bind(lease.holder())
             .bind(lease.ttl_ms())
@@ -145,7 +181,7 @@ impl LeaseStore for SqliteStorage {
         }
         q.fetch_optional(&self.pool)
             .await?
-            .map(i64::stored)
+            .map(|(attempts, deadline_in_ms)| Claim::from_stored(attempts, deadline_in_ms))
             .transpose()
     }
 

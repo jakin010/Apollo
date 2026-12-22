@@ -7,6 +7,7 @@ use apollo_domain::plan::{Plan, PlanChoice};
 use apollo_domain::task::{RunProfile, TaskKind, TaskState};
 use apollo_domain::{Architecture, Input, Label, MediaKind, Url};
 use apollo_storage::Fence;
+use apollo_storage::dto::TaskSpec;
 use apollo_storage::store::Storage;
 
 use super::{Claim, Classified, ClassifySubmission, Content, RunsSubmitted, Submit};
@@ -206,7 +207,10 @@ async fn a_named_plan_stores_its_revision_and_a_queued_task_this_node_claims_wit
         let plan = tiny.live.catalog.plan("classify").unwrap().unwrap();
         assert_eq!(stored_plan(&*store, &task.revision).await, plan);
         let input = store.task_input(&id).await.unwrap().unwrap();
-        assert_eq!(input.input, Input::Image(url("https://example.com/a.png")));
+        assert_eq!(
+            input.input,
+            Input::Image(url("https://example.com/a.png")).into()
+        );
 
         let other = store
             .set_task_state(&id, TaskState::Processing, Fence::Claim("another"))
@@ -822,7 +826,7 @@ async fn a_stored_upload_stays_for_its_task_which_is_pinned_and_a_repeat_s_copy_
         first.expected_blake3 = Some(hash(b"bytes"));
         let stored = submit.classify(&tiny.live, first, None).await.unwrap();
         let input = store.task_input(&stored.id).await.unwrap().unwrap().input;
-        let Input::Bytes { path, kind } = input else {
+        let TaskSpec::Input(Input::Bytes { path, kind }) = input else {
             panic!("{}: {input:?}", scratch.name());
         };
         assert_eq!(kind, MediaKind::Image);
@@ -835,14 +839,12 @@ async fn a_stored_upload_stays_for_its_task_which_is_pinned_and_a_repeat_s_copy_
             .expire_lease(&stored.id, std::time::Duration::from_secs(1))
             .await;
         let claimable = store
-            .claimable_tasks(
+            .claimable_tasks(&apollo_storage::ClaimQuery::new(
                 apollo_storage::ClaimMode::Expired,
                 NODE,
-                &[],
                 std::time::Duration::from_secs(3600),
-                None,
                 10,
-            )
+            ))
             .await
             .unwrap();
         let task = claimable.iter().find(|task| task.id == stored.id).unwrap();

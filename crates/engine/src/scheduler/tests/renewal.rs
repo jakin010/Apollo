@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::task::TaskState;
-use apollo_storage::{ClaimMode, Lease};
+use apollo_storage::{ClaimMode, ClaimQuery, Lease};
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, result_states, scheduler, stalled,
@@ -223,7 +223,7 @@ async fn a_run_without_confirmed_renewals_lapses_within_its_lease_and_is_handed_
     let grace = Duration::from_secs(10);
     let open = async || {
         inner
-            .claimable_tasks(ClaimMode::Open, NODE, &[], grace, None, 10)
+            .claimable_tasks(&ClaimQuery::new(ClaimMode::Open, NODE, grace, 10))
             .await
             .unwrap()
             .iter()
@@ -243,7 +243,8 @@ async fn a_run_without_confirmed_renewals_lapses_within_its_lease_and_is_handed_
         inner
             .claim_task("outage", &next, ClaimMode::Open, grace)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|claim| claim.attempts),
         Some(0)
     );
     renewal.abort();

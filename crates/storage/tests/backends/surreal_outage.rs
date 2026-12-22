@@ -206,7 +206,7 @@ async fn opening_times_out_and_calls_wait_out_an_outage() {
             }));
             let write = tokio::spawn({
                 let (store, task, input) = (store.clone(), task.clone(), input.clone());
-                async move { store.create_task(&task, &input, None, None).await }
+                async move { store.create_task(&task, &input, None, None, None).await }
             });
             tokio::time::sleep(LIMIT * 2).await;
             assert!(!write.is_finished(), "the write didn't wait for the server");

@@ -4,7 +4,7 @@ use std::time::Duration;
 use apollo_domain::task::Input;
 use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{ClassifyRequest, RunProfile, TaskKind, TaskState, classify_request};
-use apollo_storage::dto::TaskInput;
+use apollo_storage::dto::{TaskInput, TaskSpec};
 use tonic::{Code, Request, Status};
 
 use crate::auth::Scopes;
@@ -199,7 +199,7 @@ async fn unstored_uploads(f: &TasksFixture) -> Vec<String> {
     let mut inputs = Vec::new();
     for task in f.tasks().await {
         if let Some(TaskInput {
-            input: Input::Bytes { path, .. },
+            input: TaskSpec::Input(Input::Bytes { path, .. }),
             ..
         }) = f.store.task_input(&task.id).await.unwrap()
         {

@@ -144,7 +144,7 @@ impl Submit {
         let created = Submit::within(config, async {
             Ok(self
                 .store
-                .create_task(&task, &input, Some(&lease), pin)
+                .create_task(&task, &input, None, Some(&lease), pin)
                 .await)
         })
         .await;

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_storage::ClaimMode;
-use apollo_storage::dto::Held;
+use apollo_storage::dto::{ClaimQuery, Held};
 use tokio::task::JoinHandle;
 
 use super::Scheduler;
@@ -86,7 +86,8 @@ impl Scheduler {
     /// this node reports stays current while it takes no work over.
     pub(super) async fn keep_in_touch(&self) {
         // The read notes the contact itself; its answer isn't needed.
-        let _ = self.candidates(ClaimMode::Open, &[], None, 1).await;
+        let query = ClaimQuery::new(ClaimMode::Open, &self.shared.node, self.pin_grace(), 1);
+        let _ = self.candidates(&query).await;
     }
 
     /// A stop's drain, once the lifecycle drains (its claim passes take

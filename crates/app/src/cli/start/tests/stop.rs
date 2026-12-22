@@ -225,7 +225,8 @@ async fn a_stop_hands_back_the_tasks_still_running() {
         storage
             .claim_task(&id, &next, apollo_storage::ClaimMode::Force, Duration::ZERO)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|claim| claim.attempts),
         Some(0),
         "the stop left its claim to lapse"
     );
