@@ -61,15 +61,19 @@ mod engine_metrics {
     use std::time::Duration;
 
     use apollo_domain::model::DeviceSpec;
+    use apollo_domain::task::WorkClass;
     use apollo_inference::PdqHashIndex;
     use apollo_storage::store::Storage;
 
     use crate::Lifecycle;
+    use crate::admission::Admission;
     use crate::blocklist::Blocklists;
     use crate::dto::budget_status::BudgetStatus;
     use crate::dto::engine_status::EngineStatus;
     use crate::dto::model_status::ModelStatus;
+    use crate::error::EngineError;
     use crate::metrics::EngineMetrics;
+    use crate::status::StatusReader;
     use crate::testing::live::TinyLive;
     use crate::testing::stalled::Stalled;
     use crate::testing::store::Scratch;
@@ -342,6 +346,40 @@ mod engine_metrics {
             after.contains("apollo_listener_refused_total{listener=\"agent\"} 0\n"),
             "{after}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_bulk_refusal_has_its_reason_and_bulk_work_is_not_in_flight() {
+        let scratch = Scratch::sqlite().await;
+        let mut tiny = TinyLive::new(MODELS);
+        tiny.live.max_pending_bulk = 1;
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let blocklists = Blocklists::default();
+        let admission = Admission::default();
+        let vit = ["vit".to_string()];
+        let _interactive = admission
+            .admit(&tiny.live, WorkClass::Interactive, &vit)
+            .unwrap();
+        let _bulk = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
+        let Err(EngineError::Overloaded { reason, .. }) =
+            admission.admit(&tiny.live, WorkClass::Bulk, &vit)
+        else {
+            panic!("a second bulk task was admitted");
+        };
+        metrics.counters().overloaded(reason);
+
+        let status =
+            StatusReader::new(&tiny.live, &admission, &blocklists, metrics.counters()).read();
+        let text = metrics
+            .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
+            .await;
+        for sample in [
+            "apollo_submissions_overloaded_total{reason=\"bulk\"} 1\n",
+            "apollo_items_in_flight 1\n",
+            "apollo_model_items_admitted{model=\"vit\"} 1\n",
+        ] {
+            assert!(text.contains(sample), "{sample:?} in {text}");
+        }
     }
 
     #[tokio::test]

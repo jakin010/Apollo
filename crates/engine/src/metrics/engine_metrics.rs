@@ -232,7 +232,7 @@ impl EngineMetrics {
         );
         out.counter_vec(
             "apollo_submissions_overloaded_total",
-            "Overloaded submissions, by the limit that refused them (queue, memory, model).",
+            "Overloaded submissions, by the limit that refused them (queue, memory, model, bulk, judge).",
             &["reason"],
             &m.overloaded,
         );
@@ -263,12 +263,12 @@ impl EngineMetrics {
 
         out.gauge(
             "apollo_items_in_flight",
-            "Tasks accepted and not finished.",
+            "Interactive tasks accepted and not finished.",
             status.in_flight as f64,
         );
         out.gauge(
             "apollo_max_pending",
-            "Limit on tasks in flight before submissions are rejected (0 = none).",
+            "Limit on interactive tasks in flight before submissions are rejected (0 = none).",
             status.max_pending as f64,
         );
         if let Some(used) = status.memory_bytes {
@@ -375,7 +375,7 @@ impl EngineMetrics {
         out.family(
             "apollo_model_items_admitted",
             "gauge",
-            "Tasks accepted and not finished that run the model (checked against its max_pending).",
+            "Interactive tasks accepted and not finished that run the model (checked against its max_pending).",
         );
         for s in &status.models {
             let v = s.admitted as f64;
@@ -384,7 +384,7 @@ impl EngineMetrics {
         out.family(
             "apollo_model_utilization",
             "gauge",
-            "Tasks admitted over the model's max_pending (models with one).",
+            "Interactive tasks admitted over the model's max_pending (models with one).",
         );
         for s in status.models.iter().filter(|s| s.enabled) {
             let limit = live

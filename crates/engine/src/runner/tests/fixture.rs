@@ -19,7 +19,8 @@ use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease, TaskSpec};
 
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::runner::plan_run::PlanRun;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
 

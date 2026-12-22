@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apollo_domain::task::TaskState;
+use apollo_domain::task::{TaskState, WorkClass};
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
 
@@ -50,7 +50,9 @@ async fn recovery_resumes_every_unfinished_task_with_a_resumed_place_held_until_
     // The one place for new work is taken.
     admission.hold(
         "busy",
-        admission.admit(&live, &["vit".to_string()]).unwrap(),
+        admission
+            .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+            .unwrap(),
     );
 
     gate.hold_call("write_batch");

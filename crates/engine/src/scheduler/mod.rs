@@ -11,7 +11,7 @@
 //!
 //! - `scheduler` — [`Scheduler`]: what it runs on, and the runs it holds
 //! - `claim`     — the claim pass, and running a claimed task as a
-//!   `PlanRun` under its stored revision and claim, once it has one of the
+//!   `TaskRun` under its stored revision and claim, once it has one of the
 //!   `[app].max_concurrent` run slots
 //! - `contact`   — [`Contact`]: whether this node is in touch with the
 //!   database, shared with the outbox delivery
@@ -23,7 +23,8 @@
 //! - `recover`   — startup recovery: the tasks and FINISHED events a stop or
 //!   crash left
 //! - `lease`     — [`RunLease`]: one run's claim, and whether it still holds
-//! - `run_slots` — [`RunSlots`]: the `[app].max_concurrent` run slots
+//! - `run_slots` — [`RunSlots`]: the `[app].max_concurrent` run slots,
+//!   and the line of each work class waiting for one
 //! - `renewal`   — renewing the claims, and the deadlines of runs whose
 //!   renewals aren't confirmed
 
@@ -43,5 +44,5 @@ mod tests;
 
 pub(crate) use contact::Contact;
 pub(crate) use lease::{Registered, RunLease};
-pub(crate) use run_slots::RunSlots;
+pub(crate) use run_slots::{RunSlot, RunSlots};
 pub(crate) use scheduler::Scheduler;

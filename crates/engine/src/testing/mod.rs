@@ -17,6 +17,7 @@
 //! - `held_load`   — the engine handle whose workers call a hook before each
 //!   load, and the hook that holds a model's loads
 //! - `input`       — test images
+//! - `judge`       — stored judge tasks
 //! - `hash`        — the PDQ hashes and distances of test images
 //! - `wait`        — waiting for a condition within a limit
 
@@ -30,6 +31,8 @@ pub mod held_create;
 pub mod held_load;
 #[cfg(test)]
 mod input;
+#[cfg(test)]
+mod judge;
 #[cfg(test)]
 pub(crate) mod live;
 pub mod offline_engine;
@@ -52,6 +55,8 @@ pub use held_create::HeldCreate;
 pub use held_load::{HeldLoad, engine_with_load_hook};
 #[cfg(test)]
 pub(crate) use input::ppm;
+#[cfg(test)]
+pub(crate) use judge::plant_judge;
 pub use offline_engine::{offline_engine, offline_engine_with_lifecycle};
 pub use stalled::{StallGate, Stalled};
 #[cfg(test)]

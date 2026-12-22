@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use apollo_domain::plan::Plan;
-use apollo_domain::task::Task;
+use apollo_domain::task::{Task, TaskKind};
+use apollo_policy::Policy;
 use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 
 use super::stored_results::StoredResults;
 use crate::error::EngineError;
 
-/// The plans read so far, by revision, so a page of tasks reads each once.
+/// The plans read so far, by revision, so a page of tasks reads each once. A
+/// judge's is its policy's text screens; a plan and a policy never share a
+/// revision.
 pub(super) type Plans = HashMap<String, Arc<Plan>>;
 
 /// Gives a task read from the store its results as
@@ -50,19 +53,28 @@ impl<'a> ResultReader<'a> {
         Ok(())
     }
 
-    /// The compiled plan stored under `task`'s revision.
+    /// The plan stored under `task`'s revision: a Classify's compiled plan, or
+    /// the text screens of a judge's policy.
     async fn plan(&self, task: &Task) -> Result<Plan, EngineError> {
         let revision = task.revision.as_str();
+        let what = match task.kind {
+            TaskKind::Classify => "plan",
+            TaskKind::Judge => "policy",
+        };
         let bytes = self.store.revision(revision).await?.ok_or_else(|| {
             EngineError::Precondition(format!(
-                "task `{}` runs the plan revision `{revision}`, which is not stored",
+                "task `{}` runs the {what} revision `{revision}`, which is not stored",
                 task.id
             ))
         })?;
-        serde_json::from_slice(&bytes).map_err(|e| {
-            EngineError::Storage(StorageError::Corrupt(format!(
-                "the plan revision `{revision}`: {e}"
-            )))
-        })
+        let plan = match task.kind {
+            TaskKind::Classify => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("the {what} revision `{revision}`: {e}")),
+            // Serde's error is left out, as it can quote the policy.
+            TaskKind::Judge => serde_json::from_slice(&bytes)
+                .map(|policy: Policy| policy.screens)
+                .map_err(|_| format!("the {what} revision `{revision}` can't be read")),
+        };
+        plan.map_err(|problem| EngineError::Storage(StorageError::Corrupt(problem)))
     }
 }

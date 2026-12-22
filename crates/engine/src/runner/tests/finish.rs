@@ -1,10 +1,10 @@
 //! Finishing a task as its run ended: its state, `threshold_version`, its
 //! one FINISHED event, and the admission places it gives back.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use apollo_domain::cancel::CancelToken;
-use apollo_domain::task::Task;
+use apollo_domain::task::{Task, WorkClass};
 use apollo_domain::{MediaKind, TaskError, TaskState};
 use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
@@ -13,7 +13,8 @@ use apollo_storage::{Delivery, Fence};
 use super::fixture::{TOKEN, configured, planted, ppm, run, stored, upload, uploads};
 use crate::admission::Admission;
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::live::Live;
+use crate::runner::{RunEnd, RunServices, TaskRun};
 use crate::testing::fail_finish::FailFinish;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
@@ -33,6 +34,10 @@ const TRIGGERED: &str = r#"
 
 const OPEN: Delivery<'static> = Delivery::Open { target: None };
 
+/// The snapshot of the runs finished here. A finish reads nothing of it, and
+/// building one is slow, so they share it.
+static SNAPSHOT: LazyLock<Arc<Live>> = LazyLock::new(|| TinyLive::new(TRIGGERED).into_shared().0);
+
 /// A task `id` running `classify` over a tiny image, claimed as [`TOKEN`].
 async fn queued(store: &dyn Storage, tiny: &TinyLive, id: &str) -> Task {
     let input = upload(tiny, &format!("{id}.ppm"), &ppm(8, 8, 0), MediaKind::Image);
@@ -42,7 +47,10 @@ async fn queued(store: &dyn Storage, tiny: &TinyLive, id: &str) -> Task {
 /// An admission holding one place for `task`, as submit leaves it.
 fn admitted(task: &Task) -> Admission {
     let admission = Admission::default();
-    admission.hold(&task.id, admission.admit_resumed(&["vit".to_string()]));
+    admission.hold(
+        &task.id,
+        admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+    );
     assert_eq!(admission.in_flight(), 1);
     admission
 }
@@ -54,9 +62,9 @@ async fn finish(
 ) -> Result<Option<TaskState>, EngineError> {
     let cancel = CancelToken::new();
     let uploads = uploads(tiny);
-    PlanRun::new(
+    TaskRun::new(
         store,
-        &tiny.live,
+        Arc::clone(&SNAPSHOT),
         task,
         fence,
         &cancel,

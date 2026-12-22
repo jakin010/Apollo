@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::StepState;
+use apollo_domain::task::{StepState, WorkClass};
 use apollo_storage::{ClaimMode, Lease};
 
 use super::fixture::{
@@ -121,7 +121,10 @@ async fn a_lapsed_run_gives_back_its_places_and_stops_once_its_claim_is_handed_b
         plant(store.as_ref(), &live, &folders, "lapsed", Some(&held), None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         let admission = scheduler.admission().clone();
-        admission.hold("lapsed", admission.admit_resumed(&["vit".to_string()]));
+        admission.hold(
+            "lapsed",
+            admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+        );
         let run = scheduler.register("lapsed", "held".into(), Instant::now(), false);
 
         // Its renewals went unconfirmed for too long.

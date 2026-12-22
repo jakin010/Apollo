@@ -66,6 +66,7 @@ impl EngineErrorExt for EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apollo_engine::Overload;
     use std::time::Duration;
 
     #[test]
@@ -119,6 +120,25 @@ mod tests {
         );
         assert_eq!(full.metadata().get("grpc-retry-pushback-ms").unwrap(), "-1");
         assert!(full.metadata().get(OVERLOADED_HEADER).is_none());
+    }
+
+    #[test]
+    fn an_overloaded_refusal_is_resource_exhausted_and_names_its_limit() {
+        for (reason, name) in [
+            (Overload::Queue, "queue"),
+            (Overload::Memory, "memory"),
+            (Overload::Model, "model"),
+            (Overload::Bulk, "bulk"),
+            (Overload::Judge, "judge"),
+        ] {
+            let error = EngineError::Overloaded {
+                reason,
+                message: "limit 1".into(),
+            };
+            let status = error.into_status();
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{name}");
+            assert_eq!(status.metadata().get(OVERLOADED_HEADER).unwrap(), name);
+        }
     }
 
     #[test]

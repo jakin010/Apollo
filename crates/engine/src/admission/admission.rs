@@ -1,30 +1,34 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use apollo_domain::task::WorkClass;
+
 use super::Reservation;
 use crate::error::{EngineError, Overload};
 use crate::limits::memory;
 use crate::live::Live;
 
-/// The new path's admission: how many tasks are in flight, overall and per
-/// model, and the reservations of the stored tasks that hold those places
-/// until they finish. Clones share the counters.
+/// The new path's admission: how many tasks are in flight, interactive ones
+/// overall and per model and bulk ones apart, and the reservations of the
+/// stored tasks that hold those places until they finish. Clones share the
+/// counters.
 #[derive(Clone, Default)]
 pub(crate) struct Admission {
     counters: Arc<Counters>,
     held: Arc<Mutex<HashMap<String, Reservation>>>,
 }
 
-/// The places taken: tasks in flight, and per model the tasks that run it.
+/// The places taken, all behind one lock.
 #[derive(Default)]
 pub(super) struct Counters(Mutex<Taken>);
 
-/// The counts of one moment: the tasks in flight, and per model that runs
-/// any, the tasks that run it.
+/// The counts of one moment: the interactive tasks in flight, per model that
+/// runs any, those that run it, and the bulk tasks in flight.
 #[derive(Clone, Default)]
 pub(crate) struct Taken {
     pub(crate) in_flight: usize,
     pub(crate) models: HashMap<String, usize>,
+    pub(crate) bulk: usize,
 }
 
 impl Counters {
@@ -32,58 +36,80 @@ impl Counters {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take(&self, models: &[String]) {
-        let mut taken = self.lock();
-        taken.take(models);
-    }
-
-    pub(super) fn give_back(&self, models: &[String]) {
-        let mut taken = self.lock();
-        taken.in_flight = taken.in_flight.saturating_sub(1);
-        for label in models {
-            if let Some(n) = taken.models.get_mut(label) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    taken.models.remove(label);
-                }
-            }
-        }
+    pub(super) fn give_back(&self, class: WorkClass, models: &[String]) {
+        self.lock().give_back(class, models);
     }
 }
 
 impl Taken {
-    fn take(&mut self, models: &[String]) {
-        self.in_flight += 1;
-        for label in models {
-            *self.models.entry(label.clone()).or_default() += 1;
+    fn take(&mut self, class: WorkClass, models: &[String]) {
+        match class {
+            WorkClass::Interactive => {
+                self.in_flight += 1;
+                for label in models {
+                    *self.models.entry(label.clone()).or_default() += 1;
+                }
+            }
+            WorkClass::Bulk => self.bulk += 1,
+        }
+    }
+
+    fn give_back(&mut self, class: WorkClass, models: &[String]) {
+        match class {
+            WorkClass::Interactive => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                for label in models {
+                    if let Some(n) = self.models.get_mut(label) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            self.models.remove(label);
+                        }
+                    }
+                }
+            }
+            WorkClass::Bulk => self.bulk = self.bulk.saturating_sub(1),
         }
     }
 }
 
 impl Admission {
-    /// A place for one more task that runs `models` (each named once):
-    /// refused while memory in use is over `[app].max_memory`, while
-    /// `[app].max_pending` tasks are in flight, or while one of the models
-    /// has its own `max_pending` in flight. A refusal takes nothing.
-    pub(crate) fn admit(&self, live: &Live, models: &[String]) -> Result<Reservation, EngineError> {
+    /// A place for one more task of `class` that runs `models` (each named
+    /// once): refused while memory in use is over `[app].max_memory`.
+    /// Interactive work is also refused while `[app].max_pending` such tasks
+    /// are in flight, or while one of the models has its own `max_pending`
+    /// in flight; bulk work only while `max_pending_bulk` bulk tasks are. A
+    /// refusal takes nothing.
+    pub(crate) fn admit(
+        &self, live: &Live, class: WorkClass, models: &[String],
+    ) -> Result<Reservation, EngineError> {
         Self::check_memory(live)?;
         // Held across the checks and the increments, so concurrent
         // submissions can't both take the last place.
         let mut taken = self.counters.lock();
-        live.check_models(&taken.models, models)?;
-        let max_pending = live.max_pending;
-        if max_pending > 0 && taken.in_flight >= max_pending {
-            return Err(EngineError::queue_full(taken.in_flight, max_pending));
+        match class {
+            WorkClass::Interactive => {
+                live.check_models(&taken.models, models)?;
+                let limit = live.max_pending;
+                if limit > 0 && taken.in_flight >= limit {
+                    return Err(EngineError::queue_full(taken.in_flight, limit));
+                }
+            }
+            WorkClass::Bulk => {
+                let limit = live.max_pending_bulk;
+                if limit > 0 && taken.bulk >= limit {
+                    return Err(EngineError::bulk_queue_full(taken.bulk, limit));
+                }
+            }
         }
-        taken.take(models);
-        Ok(self.reservation(models))
+        taken.take(class, models);
+        Ok(self.reservation(class, models))
     }
 
-    /// A place for a task admitted before (resumed after a restart or taken
-    /// over), whatever the limits say now.
-    pub(crate) fn admit_resumed(&self, models: &[String]) -> Reservation {
-        self.counters.take(models);
-        self.reservation(models)
+    /// A place for a task of `class` admitted before (resumed after a restart
+    /// or taken over), whatever the limits say now.
+    pub(crate) fn admit_resumed(&self, class: WorkClass, models: &[String]) -> Reservation {
+        self.counters.lock().take(class, models);
+        self.reservation(class, models)
     }
 
     /// Keeps `reservation` for the stored task `task_id` until
@@ -107,7 +133,7 @@ impl Admission {
         self.counters.lock().clone()
     }
 
-    /// Tasks in flight.
+    /// Interactive tasks in flight.
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.counters.lock().in_flight
@@ -117,9 +143,10 @@ impl Admission {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn reservation(&self, models: &[String]) -> Reservation {
+    fn reservation(&self, class: WorkClass, models: &[String]) -> Reservation {
         Reservation {
             counters: Arc::clone(&self.counters),
+            class,
             models: models.to_vec(),
         }
     }

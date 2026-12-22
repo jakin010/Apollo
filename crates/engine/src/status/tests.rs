@@ -6,6 +6,7 @@ use apollo_config::Config;
 use apollo_domain::Label;
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::model::DeviceSpec;
+use apollo_domain::task::WorkClass;
 
 use super::StatusReader;
 use crate::Lifecycle;
@@ -191,7 +192,9 @@ async fn max_memory_stays_the_runtime_gate_and_a_budget_refuses_no_load() {
     assert_eq!(loaded.loads, 1);
 
     // Submissions are what `max_memory` refuses.
-    let refused = admission.admit(&tiny.live, &["vit".to_string()]).err();
+    let refused = admission
+        .admit(&tiny.live, WorkClass::Interactive, &["vit".to_string()])
+        .err();
     assert!(
         matches!(
             refused,
@@ -208,7 +211,9 @@ async fn max_memory_stays_the_runtime_gate_and_a_budget_refuses_no_load() {
 fn status_counts_the_tasks_admitted_overall_and_per_model() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
-    let reservation = admission.admit(&tiny.live, &["vit".to_string()]).unwrap();
+    let reservation = admission
+        .admit(&tiny.live, WorkClass::Interactive, &["vit".to_string()])
+        .unwrap();
     admission.hold("t1", reservation);
     let status = status(&tiny, &admission);
     assert_eq!(status.in_flight, 1);

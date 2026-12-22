@@ -6,8 +6,9 @@
 //!   uploads, metrics, load, reload, shutdown and the blocklists
 //! - `submit`    — submissions: the plan resolved and stored as a revision,
 //!   the `request_id` checked, the task stored with its input
-//! - `admission` — the places a task takes under `max_pending`, overall and
-//!   per model, until it finishes
+//! - `admission` — the place a task takes until it finishes: interactive work
+//!   under `max_pending`, overall and per model, bulk work under a limit of
+//!   its own
 //! - `uploads`   — uploads: staged to a private folder, hashed and checked
 //!   against what the request expected
 //! - `scheduler` — which tasks this node runs, each under its claim, renewed

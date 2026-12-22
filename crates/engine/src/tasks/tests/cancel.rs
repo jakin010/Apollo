@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use apollo_domain::task::TaskState;
+use apollo_domain::task::{TaskState, WorkClass};
 use apollo_storage::Lease;
 
 use super::fixture::{
@@ -197,7 +197,10 @@ async fn a_cancel_or_delete_gives_back_the_places_of_a_task_held_here_that_is_no
         );
         let admission = scheduler.admission();
         for id in ["to-cancel", "to-delete"] {
-            admission.hold(id, admission.admit_resumed(&["vit".to_string()]));
+            admission.hold(
+                id,
+                admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+            );
         }
         assert_eq!(admission.in_flight(), 2);
 

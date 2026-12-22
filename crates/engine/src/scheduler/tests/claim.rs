@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, StepState, TaskState};
-use apollo_domain::{ErrorKind, MediaKind};
+use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState, WorkClass};
+use apollo_domain::{ErrorKind, Input, MediaKind};
 use apollo_storage::Lease;
-use apollo_storage::dto::PendingEvent;
+use apollo_storage::dto::{PendingEvent, TaskInput};
 use apollo_storage::store::Storage;
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_revision, ppm, result_states,
-    scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until,
+    scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until, uploads,
 };
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
@@ -21,6 +22,9 @@ use crate::live::Live;
 use crate::metrics::Metrics;
 use crate::scheduler::Scheduler;
 use crate::submit::{ClassifySubmission, Content, Submit};
+use crate::testing::config::CLASSIFY;
+use crate::testing::live::TinyLive;
+use crate::testing::plant_judge;
 use crate::testing::recorder::Recorder;
 use crate::testing::store::Scratch;
 use crate::uploads::Uploads;
@@ -422,9 +426,15 @@ async fn a_task_claimed_after_a_restart_takes_a_resumed_place_until_it_finishes(
     let scheduler = scheduler(store, &live, &folders, NODE, LONG);
     let admission = scheduler.admission().clone();
     // The one place for new work is taken.
-    let busy = admission.admit(&live, &["vit".to_string()]).unwrap();
+    let busy = admission
+        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+        .unwrap();
     admission.hold("busy", busy);
-    assert!(admission.admit(&live, &["vit".to_string()]).is_err());
+    assert!(
+        admission
+            .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+            .is_err()
+    );
 
     gate.hold_call("write_batch");
     assert_eq!(scheduler.claim_pass().await.unwrap(), ["resumed"]);
@@ -452,7 +462,9 @@ async fn a_claim_on_a_shared_database_waits_for_room_for_new_work() {
     plant(store.as_ref(), &live, &folders, "waiting", None, None).await;
     let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
     let admission = scheduler.admission().clone();
-    let busy = admission.admit(&live, &["vit".to_string()]).unwrap();
+    let busy = admission
+        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+        .unwrap();
     admission.hold("busy", busy);
 
     assert!(scheduler.claim_pass().await.unwrap().is_empty());
@@ -469,4 +481,100 @@ async fn a_claim_on_a_shared_database_waits_for_room_for_new_work() {
     assert_eq!(task.state, TaskState::Completed);
     idle(&scheduler).await;
     assert_eq!(admission.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_bulk_task_without_room_is_left_and_the_pass_goes_on() {
+    let scratch = Scratch::sqlite().await;
+    let mut tiny = TinyLive::new(CLASSIFY);
+    tiny.live.max_pending_bulk = 1;
+    let (live, folders) = tiny.into_shared();
+    let (store, _gate) = shared_store(&scratch);
+    let first = plant(store.as_ref(), &live, &folders, "a-first", None, None).await;
+    let path = uploads(&folders).join("b-bulk.ppm");
+    std::fs::write(&path, ppm(1)).unwrap();
+    let bulk = Task {
+        class: WorkClass::Bulk,
+        ..Task::new(
+            "b-bulk",
+            TaskKind::Classify,
+            first.revision,
+            RunProfile::Normal,
+            None,
+        )
+    };
+    let input = TaskInput::new(Input::Bytes {
+        path,
+        kind: MediaKind::Image,
+    });
+    store
+        .create_task(&bulk, &input, None, None, None)
+        .await
+        .unwrap();
+    plant(store.as_ref(), &live, &folders, "c-last", None, None).await;
+    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
+    let admission = scheduler.admission().clone();
+    admission.hold(
+        "busy",
+        admission.admit(&live, WorkClass::Bulk, &[]).unwrap(),
+    );
+
+    assert_eq!(scheduler.claim_pass().await.unwrap(), ["a-first", "c-last"]);
+    assert_eq!(
+        scratch.lease("b-bulk").await.0,
+        None,
+        "claimed without room"
+    );
+    assert_eq!(admission.taken().bulk, 1, "a refused claim takes no place");
+
+    assert!(admission.release("busy"));
+    assert_eq!(scheduler.claim_pass().await.unwrap(), ["b-bulk"]);
+    let task = finished(store.as_ref(), "b-bulk").await;
+    assert_eq!(task.state, TaskState::Completed);
+    idle(&scheduler).await;
+    assert_eq!(admission.taken().bulk, 0);
+}
+
+#[tokio::test]
+async fn a_run_waits_for_its_slot_in_the_line_of_its_tasks_class() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny("");
+    let store = scratch.store();
+    let ours = Lease::new("submitted", NODE, PROCESS, LONG);
+    plant_judge(
+        store.as_ref(),
+        "bulk",
+        Some("gone"),
+        "policy-1",
+        Some(&ours),
+    )
+    .await;
+    plant(
+        store.as_ref(),
+        &live,
+        &folders,
+        "interactive",
+        Some(&ours),
+        None,
+    )
+    .await;
+    let scheduler =
+        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1);
+    let slots = scheduler.run_slots();
+    let held = slots
+        .acquire(WorkClass::Interactive, &CancelToken::new())
+        .await;
+
+    // The bulk task asks first and still runs last.
+    let register = |id: &str| scheduler.register(id, ours.token.into(), Instant::now(), false);
+    let bulk = scheduler.spawn_run(register("bulk"));
+    assert!(until(LONG, || slots.snapshot() == (1, 1, 1)).await);
+    let interactive = scheduler.spawn_run(register("interactive"));
+    assert!(until(LONG, || slots.snapshot() == (1, 1, 2)).await);
+    drop(held);
+    bulk.await.unwrap();
+    let first = store.get_task("interactive").await.unwrap().unwrap();
+    assert_eq!(first.state, TaskState::Completed);
+    interactive.await.unwrap();
+    assert_eq!(slots.snapshot(), (1, 0, 0));
 }

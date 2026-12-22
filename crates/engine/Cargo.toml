@@ -35,6 +35,8 @@ memory-stats = { version = "1", features = ["always_use_statm"] }
 
 [dev-dependencies]
 tempfile = "3"
+# A compiled policy, for the tests of judge tasks.
+apollo-policy = { path = "../policy", features = ["test-util"] }
 # The multi-instance tests run on a throwaway SurrealDB database.
 apollo-storage = { path = "../storage", features = ["test-util"] }
 # Videos made with ffmpeg, for the scan tests.

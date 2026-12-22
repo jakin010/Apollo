@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::slot::Unit;
-use apollo_domain::task::{StepResult, StepState, TaskState};
+use apollo_domain::task::{StepResult, StepState, TaskState, WorkClass};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{ErrorKind, TaskError};
-use apollo_storage::dto::Update;
+use apollo_storage::dto::{PendingEvent, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
 
@@ -22,6 +22,7 @@ use crate::live::Live;
 use crate::scheduler::Scheduler;
 use crate::testing::config::GATED;
 use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::plant_judge;
 use crate::testing::store::Scratch;
 
 /// The claim of an instance that crashed while running the task.
@@ -551,6 +552,165 @@ async fn a_task_whose_missing_model_already_ran_is_taken_over() {
     .await;
 }
 
+/// The task `id` failed as one of the judge `gone`, which no instance has.
+async fn failed_without_its_judge(store: &dyn Storage, id: &str) {
+    let task = store.get_task(id).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+    assert_eq!(
+        task.error,
+        Some(TaskError::new(
+            ErrorKind::ModelUnavailable,
+            "judge `gone` is not configured on any instance sharing the database"
+        ))
+    );
+    assert_eq!(task.threshold_version, None);
+    assert_eq!(
+        store.pending_events().await.unwrap(),
+        [PendingEvent {
+            task_id: id.into(),
+            state: TaskState::Failed,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_task_whose_judge_no_instance_has_waits_out_the_grace_and_fails_naming_the_judge() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny_with_webhooks();
+        let (store, gate) = shared_store(scratch);
+        plant_judge(
+            store.as_ref(),
+            "judged",
+            Some("gone"),
+            "policy-1",
+            Some(&crashed()),
+        )
+        .await;
+        scratch.expire_lease("judged", Duration::from_secs(1)).await;
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        // A pass that read the policy as a plan would wait here for good.
+        gate.hold_call("revision");
+        let pass = async || {
+            tokio::time::timeout(Duration::from_secs(30), scheduler.claim_pass())
+                .await
+                .expect("the pass read the judge task's revision")
+                .unwrap()
+        };
+
+        assert!(pass().await.is_empty());
+        let task = store.get_task("judged").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Queued, "{}", scratch.name());
+        assert_eq!(scratch.attempts("judged").await, 0);
+        assert_eq!(
+            scratch.lease("judged").await.0.as_deref(),
+            Some("node-b/process-0")
+        );
+
+        scratch.expire_lease("judged", PAST_THE_GRACE).await;
+        assert!(pass().await.is_empty(), "failed, not run");
+        failed_without_its_judge(store.as_ref(), "judged").await;
+        assert!(scheduler.runs().is_empty());
+        assert_eq!(scheduler.admission().in_flight(), 0);
+
+        assert!(pass().await.is_empty());
+        assert_eq!(store.count_pending_events().await.unwrap(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restart_fails_a_task_whose_judge_is_gone_at_once() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny_with_webhooks();
+    let (store, gate) = stalled(scratch.store(), false);
+    // Its lease has not even lapsed.
+    plant_judge(
+        store.as_ref(),
+        "judged",
+        Some("gone"),
+        "policy-1",
+        Some(&crashed()),
+    )
+    .await;
+    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
+    gate.hold_call("revision");
+
+    let pass = tokio::time::timeout(Duration::from_secs(30), scheduler.claim_pass()).await;
+    assert!(pass.expect("read the revision").unwrap().is_empty());
+    failed_without_its_judge(store.as_ref(), "judged").await;
+    assert_eq!(scheduler.admission().in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_judge_task_whose_cancel_was_requested_finishes_cancelled() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny_with_webhooks();
+        let (store, gate) = shared_store(scratch);
+        plant_judge(
+            store.as_ref(),
+            "judged",
+            Some("gone"),
+            "policy-1",
+            Some(&crashed()),
+        )
+        .await;
+        scratch.expire_lease("judged", Duration::from_secs(1)).await;
+        assert!(store.request_cancel("judged").await.unwrap());
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        gate.hold_call("revision");
+
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["judged"]);
+        let task = finished(store.as_ref(), "judged").await;
+        assert_eq!(task.state, TaskState::Cancelled, "{}", scratch.name());
+        assert_eq!(task.error, None);
+        assert_eq!(task.threshold_version, None);
+        idle(&scheduler).await;
+        assert_eq!(store.count_pending_events().await.unwrap(), 1);
+        assert_eq!(scheduler.admission().in_flight(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_judge_task_that_names_no_judge_is_failed_rather_than_left_forever() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny("");
+    let store = scratch.store();
+    plant_judge(store.as_ref(), "nameless", None, "policy-1", None).await;
+    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
+
+    assert_eq!(scheduler.claim_pass().await.unwrap(), ["nameless"]);
+    let task = finished(store.as_ref(), "nameless").await;
+    assert_eq!(task.state, TaskState::Failed);
+    let error = task.error.expect("the task's error");
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.message.contains("`nameless`"), "{}", error.message);
+    idle(&scheduler).await;
+}
+
+#[tokio::test]
+async fn a_judge_task_that_reaches_its_run_fails_there_and_gives_its_slot_back() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny_with_webhooks();
+    let store = scratch.store();
+    let ours = Lease::new("submitted", NODE, PROCESS, LONG);
+    plant_judge(
+        store.as_ref(),
+        "judged",
+        Some("gone"),
+        "policy-1",
+        Some(&ours),
+    )
+    .await;
+    let scheduler =
+        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1);
+
+    let registered = scheduler.register("judged", ours.token.into(), Instant::now(), false);
+    scheduler.spawn_run(registered).await.unwrap();
+    failed_without_its_judge(store.as_ref(), "judged").await;
+    assert_eq!(scheduler.run_slots().snapshot(), (1, 0, 0));
+}
+
 #[tokio::test]
 async fn a_takeover_waits_for_room_for_new_work_unless_the_input_is_local_here() {
     let scratch = Scratch::sqlite().await;
@@ -585,7 +745,9 @@ async fn a_takeover_waits_for_room_for_new_work_unless_the_input_is_local_here()
         .await;
     let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
     let admission = scheduler.admission().clone();
-    let busy = admission.admit(&live, &["vit".to_string()]).unwrap();
+    let busy = admission
+        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+        .unwrap();
     admission.hold("busy", busy);
 
     // Its own upload was admitted here before; another's waits for room.

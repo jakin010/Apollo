@@ -1,3 +1,5 @@
+use apollo_domain::task::WorkClass;
+
 use super::{Admission, Reservation};
 use crate::error::{EngineError, Overload};
 use crate::testing::live::TinyLive;
@@ -43,10 +45,16 @@ fn a_task_takes_one_place_overall_and_one_per_model_until_its_reservation_drops(
     let tiny = TinyLive::new(LIMITS);
     let admission = Admission::default();
     let both = admission
-        .admit(&tiny.live, &labels(&["vit", "bert"]))
+        .admit(
+            &tiny.live,
+            WorkClass::Interactive,
+            &labels(&["vit", "bert"]),
+        )
         .unwrap();
     assert_eq!(counts(&admission), (1, 1, 1));
-    let bert = admission.admit(&tiny.live, &labels(&["bert"])).unwrap();
+    let bert = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))
+        .unwrap();
     assert_eq!(counts(&admission), (2, 1, 2));
     drop(both);
     assert_eq!(counts(&admission), (1, 0, 1));
@@ -62,10 +70,14 @@ fn a_task_takes_one_place_overall_and_one_per_model_until_its_reservation_drops(
 fn past_max_pending_a_task_is_refused_as_a_full_queue_and_takes_nothing() {
     let tiny = TinyLive::new(LIMITS);
     let admission = Admission::default();
-    let _first = admission.admit(&tiny.live, &labels(&["bert"])).unwrap();
-    let _second = admission.admit(&tiny.live, &labels(&["bert"])).unwrap();
+    let _first = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))
+        .unwrap();
+    let _second = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))
+        .unwrap();
     assert_eq!(
-        refusal(admission.admit(&tiny.live, &labels(&["bert"]))),
+        refusal(admission.admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))),
         (
             Overload::Queue,
             "queue full (2 items in flight, limit 2)".to_string()
@@ -78,9 +90,15 @@ fn past_max_pending_a_task_is_refused_as_a_full_queue_and_takes_nothing() {
 fn past_a_model_s_own_max_pending_a_task_is_refused_naming_the_model_and_takes_nothing() {
     let tiny = TinyLive::new(LIMITS);
     let admission = Admission::default();
-    let vit = admission.admit(&tiny.live, &labels(&["vit"])).unwrap();
+    let vit = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["vit"]))
+        .unwrap();
     assert_eq!(
-        refusal(admission.admit(&tiny.live, &labels(&["bert", "vit"]))),
+        refusal(admission.admit(
+            &tiny.live,
+            WorkClass::Interactive,
+            &labels(&["bert", "vit"])
+        )),
         (
             Overload::Model,
             "model 'vit' has 1 inputs in flight, limit 1".to_string()
@@ -88,9 +106,13 @@ fn past_a_model_s_own_max_pending_a_task_is_refused_naming_the_model_and_takes_n
     );
     assert_eq!(counts(&admission), (1, 1, 0));
     // Another model still has room, and vit has once its task is done.
-    let _bert = admission.admit(&tiny.live, &labels(&["bert"])).unwrap();
+    let _bert = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))
+        .unwrap();
     drop(vit);
-    let _vit = admission.admit(&tiny.live, &labels(&["vit"])).unwrap();
+    let _vit = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["vit"]))
+        .unwrap();
     assert_eq!(counts(&admission), (2, 1, 1));
 }
 
@@ -100,7 +122,11 @@ fn without_limits_every_task_is_admitted() {
     tiny.live.max_pending = 0;
     let admission = Admission::default();
     let held: Vec<_> = (0..5)
-        .map(|_| admission.admit(&tiny.live, &labels(&["bert"])).unwrap())
+        .map(|_| {
+            admission
+                .admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))
+                .unwrap()
+        })
         .collect();
     assert_eq!(counts(&admission), (5, 0, 5));
     drop(held);
@@ -112,11 +138,11 @@ fn a_resumed_task_takes_its_places_whatever_the_limits_say() {
     let tiny = TinyLive::new(LIMITS);
     let admission = Admission::default();
     let held: Vec<_> = (0..3)
-        .map(|_| admission.admit_resumed(&labels(&["vit"])))
+        .map(|_| admission.admit_resumed(WorkClass::Interactive, &labels(&["vit"])))
         .collect();
     assert_eq!(counts(&admission), (3, 3, 0));
     assert_eq!(
-        refusal(admission.admit(&tiny.live, &labels(&["bert"]))).0,
+        refusal(admission.admit(&tiny.live, WorkClass::Interactive, &labels(&["bert"]))).0,
         Overload::Queue
     );
     drop(held);
@@ -127,7 +153,9 @@ fn a_resumed_task_takes_its_places_whatever_the_limits_say() {
 fn a_held_reservation_is_given_back_once_when_its_task_is_released() {
     let tiny = TinyLive::new(LIMITS);
     let admission = Admission::default();
-    let reservation = admission.admit(&tiny.live, &labels(&["vit"])).unwrap();
+    let reservation = admission
+        .admit(&tiny.live, WorkClass::Interactive, &labels(&["vit"]))
+        .unwrap();
     admission.hold("t1", reservation);
     assert_eq!(counts(&admission), (1, 1, 0));
     // A clone shares the counters and the held reservations.
@@ -149,7 +177,11 @@ fn concurrent_admissions_never_take_more_than_the_last_place() {
         let tries: Vec<_> = (0..8)
             .map(|_| {
                 let admission = admission.clone();
-                scope.spawn(move || admission.admit(live, &labels(&["vit"])).ok())
+                scope.spawn(move || {
+                    admission
+                        .admit(live, WorkClass::Interactive, &labels(&["vit"]))
+                        .ok()
+                })
             })
             .collect();
         tries
@@ -159,4 +191,140 @@ fn concurrent_admissions_never_take_more_than_the_last_place() {
     });
     assert_eq!(admitted.len(), 1, "vit has one place");
     assert_eq!(counts(&admission), (1, 1, 0));
+}
+
+/// The tiny snapshot of [`LIMITS`] with room for `max_pending_bulk` bulk
+/// tasks.
+fn with_bulk_limit(max_pending_bulk: usize) -> TinyLive {
+    let mut tiny = TinyLive::new(LIMITS);
+    tiny.live.max_pending_bulk = max_pending_bulk;
+    tiny
+}
+
+#[test]
+fn past_the_bulk_limit_only_bulk_work_is_refused_until_a_place_is_given_back() {
+    let tiny = with_bulk_limit(1);
+    let admission = Admission::default();
+    let vit = labels(&["vit"]);
+    let bulk = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
+    assert_eq!(
+        refusal(admission.admit(&tiny.live, WorkClass::Bulk, &vit)),
+        (
+            Overload::Bulk,
+            "bulk queue full (1 bulk tasks in flight, limit 1)".to_string()
+        )
+    );
+    assert_eq!(admission.taken().bulk, 1, "a refusal takes nothing");
+    // The bulk task holds no place of vit, which has one.
+    let _interactive = admission
+        .admit(&tiny.live, WorkClass::Interactive, &vit)
+        .unwrap();
+    assert_eq!(counts(&admission), (1, 1, 0));
+    drop(bulk);
+    assert_eq!(counts(&admission), (1, 1, 0));
+    assert_eq!(admission.taken().bulk, 0);
+    admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
+}
+
+#[test]
+fn full_interactive_limits_refuse_no_bulk_work() {
+    let tiny = with_bulk_limit(2);
+    let admission = Admission::default();
+    let vit = labels(&["vit"]);
+    let bert = labels(&["bert"]);
+    let _vit = admission
+        .admit(&tiny.live, WorkClass::Interactive, &vit)
+        .unwrap();
+    assert_eq!(
+        refusal(admission.admit(&tiny.live, WorkClass::Interactive, &vit)).0,
+        Overload::Model
+    );
+    let _at_the_model_limit = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
+    let _bert = admission
+        .admit(&tiny.live, WorkClass::Interactive, &bert)
+        .unwrap();
+    assert_eq!(
+        refusal(admission.admit(&tiny.live, WorkClass::Interactive, &bert)).0,
+        Overload::Queue
+    );
+    let _at_the_overall_limit = admission.admit(&tiny.live, WorkClass::Bulk, &bert).unwrap();
+    assert_eq!(counts(&admission), (2, 1, 1));
+    assert_eq!(admission.taken().bulk, 2);
+}
+
+#[test]
+fn without_a_bulk_limit_every_bulk_task_is_admitted() {
+    let tiny = with_bulk_limit(0);
+    let admission = Admission::default();
+    let held: Vec<_> = (0..5)
+        .map(|_| {
+            admission
+                .admit(&tiny.live, WorkClass::Bulk, &labels(&["vit"]))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(admission.taken().bulk, 5);
+    drop(held);
+    assert_eq!(admission.taken().bulk, 0);
+}
+
+#[test]
+fn a_resumed_bulk_task_takes_a_bulk_place_past_the_limit_and_gives_it_back_once() {
+    let tiny = with_bulk_limit(1);
+    let admission = Admission::default();
+    let vit = labels(&["vit"]);
+    let _first = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
+    admission.hold("t1", admission.admit_resumed(WorkClass::Bulk, &vit));
+    assert_eq!(admission.taken().bulk, 2);
+    assert_eq!(counts(&admission), (0, 0, 0));
+    assert!(admission.release("t1"));
+    assert!(!admission.release("t1"), "released once");
+    assert_eq!(admission.taken().bulk, 1);
+    assert_eq!(
+        refusal(admission.admit(&tiny.live, WorkClass::Bulk, &vit)).0,
+        Overload::Bulk
+    );
+}
+
+#[test]
+fn over_max_memory_both_classes_are_refused() {
+    let mut tiny = with_bulk_limit(1);
+    tiny.live.max_memory_bytes = Some(1);
+    let admission = Admission::default();
+    for class in [WorkClass::Interactive, WorkClass::Bulk] {
+        let refused = refusal(admission.admit(&tiny.live, class, &labels(&["vit"])));
+        assert_eq!(refused.0, Overload::Memory, "{class:?}");
+    }
+    assert_eq!(counts(&admission), (0, 0, 0));
+    assert_eq!(admission.taken().bulk, 0);
+}
+
+#[test]
+fn concurrent_admissions_of_both_classes_pass_neither_limit() {
+    let tiny = with_bulk_limit(3);
+    let live = &tiny.live;
+    let admission = Admission::default();
+    let admitted: Vec<_> = std::thread::scope(|scope| {
+        let tries: Vec<_> = (0..16)
+            .map(|i| {
+                let admission = admission.clone();
+                let class = if i % 2 == 0 {
+                    WorkClass::Interactive
+                } else {
+                    WorkClass::Bulk
+                };
+                scope.spawn(move || admission.admit(live, class, &labels(&["bert"])).ok())
+            })
+            .collect();
+        tries
+            .into_iter()
+            .filter_map(|t| t.join().unwrap())
+            .collect()
+    });
+    assert_eq!(admitted.len(), 5);
+    assert_eq!(counts(&admission), (2, 0, 2));
+    assert_eq!(admission.taken().bulk, 3);
+    drop(admitted);
+    assert_eq!(counts(&admission), (0, 0, 0));
+    assert_eq!(admission.taken().bulk, 0);
 }

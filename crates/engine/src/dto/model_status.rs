@@ -25,8 +25,8 @@ pub struct ModelStatus {
     pub input_size: Option<u32>,
     /// Requests waiting for the worker.
     pub queued_jobs: usize,
-    /// Tasks in flight that run this model (what its `max_pending` is
-    /// checked against).
+    /// Interactive tasks in flight that run this model (what its
+    /// `max_pending` is checked against).
     pub admitted: usize,
     /// Times the weights were loaded (idle unloads make this grow).
     pub loads: u64,

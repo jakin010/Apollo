@@ -4,10 +4,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use apollo_domain::MediaKind;
+use apollo_domain::slot::Unit;
 use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState};
 use apollo_storage::dto::TaskQuery;
 
-use super::fixture::{NODE, finished, idle, node, plant, plant_task, ppm, tiny};
+use super::fixture::{
+    NODE, finished, idle, node, plant, plant_judge, plant_policy, plant_task, ppm, screened,
+    stalled, tiny,
+};
 use crate::tasks::TaskView;
 use crate::testing::store::Scratch;
 
@@ -143,6 +147,57 @@ async fn a_list_keeps_to_the_querys_owner_and_states_and_names_tombstones_only_w
             ..query(10)
         };
         assert_eq!(ids(deleted).await, BTreeSet::from(["theirs".into()]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_of_classify_and_judge_tasks_reads_each_revision_once() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let store = scratch.store();
+        for id in ["c1", "c2"] {
+            plant(store.as_ref(), &live, &folders, id, None).await;
+        }
+        let (counted, gate) = stalled(Arc::clone(&store), false);
+        let (scheduler, tasks) = node(Arc::clone(&store), counted, &live, &folders, NODE);
+        assert_eq!(scheduler.claim_pass().await.unwrap().len(), 2);
+        for id in ["c1", "c2"] {
+            finished(store.as_ref(), id).await;
+        }
+        idle(&scheduler).await;
+        // Planted after the runs, so no pass claims them.
+        let revision = plant_policy(store.as_ref()).await;
+        for (id, unit) in [("j1", Unit::Field(0)), ("j2", Unit::Part(3))] {
+            let results = [screened(unit, "spam"), screened(unit, "injection")];
+            plant_judge(store.as_ref(), id, &revision, &results).await;
+        }
+
+        let before = gate.calls();
+        let page = tasks.list(&live, query(10)).await.unwrap();
+        assert_eq!(
+            gate.calls() - before,
+            1 + 4 + 2,
+            "{}: the page, each task's results, the plan and the policy",
+            scratch.name()
+        );
+        assert_eq!(page.tasks.len(), 4, "{}", scratch.name());
+        for task in &page.tasks {
+            let read: Vec<(&str, Unit)> = task
+                .results
+                .iter()
+                .map(|result| (result.step.as_str(), result.unit))
+                .collect();
+            let expected = match task.id.as_str() {
+                "j1" => vec![("injection", Unit::Field(0)), ("spam", Unit::Field(0))],
+                "j2" => vec![("injection", Unit::Part(3)), ("spam", Unit::Part(3))],
+                _ => vec![("vit", Unit::Part(0))],
+            };
+            assert_eq!(read, expected, "{}: {}", scratch.name(), task.id);
+            // As the default view reads it.
+            let read = tasks.get(&live, &task.id, TaskView::Default).await;
+            assert_eq!(&read.unwrap().unwrap().task, task);
+        }
     })
     .await;
 }

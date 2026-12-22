@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use apollo_config::Config;
+use apollo_domain::task::TaskKind;
 
 use super::current_thresholds::CurrentThresholds;
 use super::result_reader::ResultReader;
@@ -33,7 +34,8 @@ impl Tasks {
         ResultReader::new(self.store.as_ref())
             .fill(&mut task)
             .await?;
-        if view == TaskView::CurrentThresholds {
+        // A judge's thresholds are in its pinned policy.
+        if view == TaskView::CurrentThresholds && task.kind == TaskKind::Classify {
             CurrentThresholds::new(config).apply(&mut task);
         }
         let input = match view {

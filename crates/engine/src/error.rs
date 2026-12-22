@@ -8,21 +8,28 @@ use apollo_media::MediaError;
 /// Which limit refused a submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overload {
-    /// `[app].max_pending` inputs are already in flight.
+    /// `[app].max_pending` interactive tasks are already in flight.
     Queue,
     /// The process is over `[app].max_memory`.
     Memory,
-    /// A model's `max_pending` inputs are already in flight.
+    /// A model's `max_pending` interactive tasks are already in flight.
     Model,
+    /// The limit on bulk tasks in flight is reached.
+    Bulk,
+    /// A judge's `max_queued` tasks are already unfinished here.
+    Judge,
 }
 
 impl Overload {
-    /// The name clients and metrics see (`queue`, `memory`, `model`).
+    /// The name clients and metrics see (`queue`, `memory`, `model`,
+    /// `bulk`, `judge`).
     pub fn as_str(self) -> &'static str {
         match self {
             Overload::Queue => "queue",
             Overload::Memory => "memory",
             Overload::Model => "model",
+            Overload::Bulk => "bulk",
+            Overload::Judge => "judge",
         }
     }
 }
@@ -149,6 +156,14 @@ impl EngineError {
         Self::Overloaded {
             reason: Overload::Queue,
             message: format!("queue full ({in_flight} items in flight, limit {limit})"),
+        }
+    }
+
+    /// Refused: `limit` bulk tasks are in flight.
+    pub(crate) fn bulk_queue_full(in_flight: usize, limit: usize) -> Self {
+        Self::Overloaded {
+            reason: Overload::Bulk,
+            message: format!("bulk queue full ({in_flight} bulk tasks in flight, limit {limit})"),
         }
     }
 

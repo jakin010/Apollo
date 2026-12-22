@@ -34,19 +34,19 @@ pub(super) const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// the task's stored revision, run stage by stage on `live`'s workers, the
 /// steps of a stage at the same time. Every result is written under `fence`;
 /// once a write finds the claim gone, the run stops without writing more.
-pub(crate) struct PlanRun<'a> {
-    pub(super) store: &'a dyn Storage,
+pub(super) struct PlanRun<'a> {
+    store: &'a dyn Storage,
     live: &'a Live,
-    pub(super) task: &'a Task,
-    pub(super) fence: Fence<'a>,
+    task: &'a Task,
+    fence: Fence<'a>,
     cancel: &'a CancelToken,
     /// Where the server stages uploads.
-    pub(super) uploads: &'a Path,
-    pub(super) services: &'a RunServices,
+    uploads: &'a Path,
+    services: &'a RunServices,
 }
 
-/// How a [`PlanRun`] ended. The task itself is not finished here:
-/// [`PlanRun::finish`] does that.
+/// How a run ended. The task itself is not finished here:
+/// [`TaskRun::finish`](super::TaskRun::finish) does that.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RunEnd {
     /// Every stage ran, or the `stop_if` of step `stopped_by` skipped the
@@ -63,7 +63,7 @@ pub(crate) enum RunEnd {
 }
 
 impl<'a> PlanRun<'a> {
-    pub(crate) fn new(
+    pub(super) fn new(
         store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
         cancel: &'a CancelToken, uploads: &'a Path, services: &'a RunServices,
     ) -> Self {
@@ -96,7 +96,7 @@ impl<'a> PlanRun<'a> {
     /// A step whose store failed under it (a frame scan's checkpoint that
     /// can't be read) ends the run with that error, its stage's results
     /// unwritten, so the scheduler tries the run again.
-    pub(crate) async fn run(&self) -> Result<RunEnd, EngineError> {
+    pub(super) async fn run(&self) -> Result<RunEnd, EngineError> {
         let plan = self.plan().await?;
         let task_id = self.task.id.as_str();
         let stored = self.store.task_input(task_id).await?;
@@ -220,7 +220,7 @@ impl<'a> PlanRun<'a> {
     }
 
     /// The compiled plan stored under the task's revision.
-    pub(crate) async fn plan(&self) -> Result<Plan, EngineError> {
+    pub(super) async fn plan(&self) -> Result<Plan, EngineError> {
         let revision = self.task.revision.as_str();
         let bytes = self.store.revision(revision).await?.ok_or_else(|| {
             EngineError::Precondition(format!(
@@ -239,7 +239,7 @@ impl<'a> PlanRun<'a> {
     /// snapshot lacks: the run would fail that step here, though an instance
     /// configured with it could run it. `None` when every such model is
     /// here. The stored results are read only when a model is missing.
-    pub(crate) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
+    pub(super) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
         let missing: Vec<&Step> = plan
             .steps()
             .filter(|step| self.worker(step.model.as_str()).is_err())

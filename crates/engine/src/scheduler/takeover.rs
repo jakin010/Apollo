@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use apollo_domain::task::Task;
-use apollo_domain::{ErrorKind, Input, TaskError};
+use apollo_domain::{Input, TaskError};
 use apollo_storage::dto::{ClaimQuery, Claimable};
 use apollo_storage::{ClaimMode, StorageError, TaskSpec};
 
 use super::{Contact, Registered, Scheduler};
 use crate::error::EngineError;
-use crate::runner::RunEnd;
+use crate::runner::{Missing, RunEnd};
 
 /// Claims a task may take after crashes before it is failed as poison: the
 /// claim that counts one more attempt fails it.
@@ -29,8 +29,8 @@ pub(super) struct Takeover {
     /// Held through a pass, so two never run at once, and a hand-back of
     /// every claim waits for the one going on.
     pub(super) pass: tokio::sync::Mutex<()>,
-    /// Tasks this node can't run (a model of theirs it lacks), and when that
-    /// was found.
+    /// Tasks this node can't run (it lacks a model or judge of theirs), and
+    /// when that was found.
     unrunnable: Mutex<HashMap<String, Instant>>,
     /// Whether this node is in touch with the database, shared with the
     /// outbox delivery.
@@ -150,10 +150,10 @@ impl Scheduler {
 
     /// Why a takeover of `task`, just claimed with its `attempts`, fails it
     /// instead of running it: its input is local to a node that is gone
-    /// (`abandoned_pin`), no instance that looked has the model `unrunnable`,
+    /// (`abandoned_pin`), no instance that looked has what is `missing` here,
     /// or it crashed its holders too often. `None`: it runs.
     pub(super) async fn takeover_failure(
-        &self, task: &Task, abandoned_pin: Option<&str>, unrunnable: Option<&str>, attempts: u32,
+        &self, task: &Task, abandoned_pin: Option<&str>, missing: Option<Missing>, attempts: u32,
     ) -> Option<TaskError> {
         if let Some(node) = abandoned_pin {
             let input = self.shared.store.task_input(&task.id).await;
@@ -170,13 +170,8 @@ impl Scheduler {
                 "the input {what} node {node}, which stopped before finishing the task; submit it again"
             )));
         }
-        if let Some(model) = unrunnable {
-            return Some(TaskError::new(
-                ErrorKind::ModelUnavailable,
-                format!(
-                    "no instance sharing the database can run the task: model `{model}` is not configured on this one"
-                ),
-            ));
+        if let Some(missing) = missing {
+            return Some(missing.into());
         }
         (attempts > MAX_RESUME_ATTEMPTS).then(|| {
             TaskError::internal(format!(

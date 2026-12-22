@@ -1,0 +1,261 @@
+//! The line of each work class for a run slot.
+
+use std::sync::{Arc, Barrier};
+
+use apollo_domain::cancel::CancelToken;
+use apollo_domain::task::WorkClass::{self, Bulk, Interactive};
+
+use crate::scheduler::run_slots::{RunSlot, RunSlots, Waiter};
+
+impl RunSlots {
+    /// A slot that is free at once.
+    fn take(&self, class: WorkClass) -> RunSlot {
+        self.join(class).slot.try_recv().expect("a slot is free")
+    }
+}
+
+impl Waiter {
+    /// Its slot, if it was handed one.
+    fn handed(&mut self) -> Option<RunSlot> {
+        self.slot.try_recv().ok()
+    }
+}
+
+#[tokio::test]
+async fn a_run_past_the_slots_waits_counted_until_one_is_given_back() {
+    let slots = RunSlots::new(1, 1);
+    let cancel = CancelToken::new();
+    let first = slots.acquire(Interactive, &cancel).await.unwrap();
+    assert_eq!(slots.snapshot(), (1, 1, 0));
+
+    let waiter = {
+        let slots = slots.clone();
+        tokio::spawn(async move {
+            let slot = slots.acquire(Interactive, &CancelToken::new()).await;
+            slot.is_some()
+        })
+    };
+    while slots.snapshot() != (1, 1, 1) {
+        tokio::task::yield_now().await;
+    }
+    drop(first);
+    assert!(waiter.await.unwrap());
+    assert_eq!(slots.snapshot(), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_cancel_ends_the_wait_for_a_slot_and_leaves_the_slot_free() {
+    for class in [Interactive, Bulk] {
+        let slots = RunSlots::new(1, 1);
+        let held = slots.acquire(class, &CancelToken::new()).await.unwrap();
+        let cancel = CancelToken::new();
+        let waiter = {
+            let (slots, cancel) = (slots.clone(), cancel.clone());
+            tokio::spawn(async move { slots.acquire(class, &cancel).await.is_none() })
+        };
+        while slots.snapshot() != (1, 1, 1) {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        assert!(waiter.await.unwrap());
+        assert_eq!(slots.snapshot(), (1, 1, 0));
+        drop(held);
+        assert_eq!(slots.snapshot(), (1, 0, 0));
+    }
+}
+
+#[test]
+fn the_next_slot_goes_to_the_class_the_table_says() {
+    // Slots, their bulk cap, the bulk runs left when one slot comes
+    // free, and who gets it when only interactive work, only bulk work
+    // and both wait.
+    let table = [
+        (1, 1, 0, [Some(Interactive), Some(Bulk), Some(Interactive)]),
+        (2, 1, 0, [Some(Interactive), Some(Bulk), Some(Bulk)]),
+        (2, 1, 1, [Some(Interactive), None, Some(Interactive)]),
+        (20, 10, 0, [Some(Interactive), Some(Bulk), Some(Bulk)]),
+        (
+            20,
+            10,
+            1,
+            [Some(Interactive), Some(Bulk), Some(Interactive)],
+        ),
+        (
+            20,
+            10,
+            9,
+            [Some(Interactive), Some(Bulk), Some(Interactive)],
+        ),
+        (20, 10, 10, [Some(Interactive), None, Some(Interactive)]),
+    ];
+    for (total, cap, bulk_running, [interactive, bulk, both]) in table {
+        for (waiting, expected) in [
+            (&[][..], None),
+            (&[Interactive][..], interactive),
+            (&[Bulk][..], bulk),
+            (&[Bulk, Interactive][..], both),
+        ] {
+            let case = format!("{total} slots, {bulk_running} bulk, waiting {waiting:?}");
+            let slots = RunSlots::new(total, cap);
+            let _bulk: Vec<_> = (0..bulk_running).map(|_| slots.take(Bulk)).collect();
+            let mut others: Vec<_> = (bulk_running..total)
+                .map(|_| slots.take(Interactive))
+                .collect();
+            let mut waiters: Vec<_> = waiting.iter().map(|&class| slots.join(class)).collect();
+            // Every slot is held: nobody gets one yet.
+            assert!(waiters.iter_mut().all(|w| w.handed().is_none()), "{case}");
+
+            others.pop();
+            let handed: Vec<_> = waiters.iter_mut().filter_map(Waiter::handed).collect();
+            let classes: Vec<_> = handed.iter().map(|slot| slot.class).collect();
+            assert_eq!(classes, Vec::from_iter(expected), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_single_slot_that_bulk_gives_back_goes_to_interactive_first() {
+    let slots = RunSlots::new(1, 1);
+    let running = slots.take(Bulk);
+    let mut bulk = slots.join(Bulk);
+    let mut interactive = [slots.join(Interactive), slots.join(Interactive)];
+    drop(running);
+    for waiter in &mut interactive {
+        assert!(bulk.handed().is_none());
+        drop(waiter.handed().unwrap());
+    }
+    assert!(bulk.handed().is_some());
+}
+
+#[test]
+fn bulk_gets_the_next_of_two_slots_while_interactive_work_always_waits() {
+    let slots = RunSlots::new(2, 1);
+    let running = slots.take(Interactive);
+    let _other = slots.take(Interactive);
+    let mut interactive = slots.join(Interactive);
+    let mut bulk = [slots.join(Bulk), slots.join(Bulk)];
+
+    drop(running);
+    let first = bulk[0].handed().expect("bulk goes next");
+    assert!(interactive.handed().is_none());
+    // It gave the slot back, so again no bulk runs and one waits.
+    drop(first);
+    assert!(bulk[1].handed().is_some());
+    // With no bulk waiting, the slot is interactive's.
+    assert!(interactive.handed().is_some());
+}
+
+#[test]
+fn bulk_never_holds_more_than_its_cap_and_takes_no_slot_from_interactive_work() {
+    let slots = RunSlots::new(20, 10);
+    let mut bulk: Vec<_> = (0..30).map(|_| slots.join(Bulk)).collect();
+    let mut held: Vec<_> = bulk.iter_mut().filter_map(Waiter::handed).collect();
+    assert_eq!(held.len(), 10);
+    assert_eq!(slots.snapshot(), (20, 10, 20));
+
+    let _interactive: Vec<_> = (0..10).map(|_| slots.take(Interactive)).collect();
+    assert_eq!(slots.snapshot(), (20, 20, 20));
+    held.pop();
+    held.extend(bulk.iter_mut().filter_map(Waiter::handed));
+    assert_eq!(held.len(), 10);
+    assert_eq!(slots.snapshot(), (20, 20, 19));
+}
+
+#[test]
+fn a_class_gets_its_slots_in_the_order_it_asked_leaving_out_who_left() {
+    for class in [Interactive, Bulk] {
+        let slots = RunSlots::new(1, 1);
+        let mut held = slots.take(class);
+        let mut waiters: Vec<_> = (0..5).map(|_| slots.join(class)).collect();
+        assert_eq!(slots.snapshot(), (1, 1, 5));
+        // One leaves from the middle, one from the front.
+        waiters.remove(2);
+        waiters.remove(0);
+        assert_eq!(slots.snapshot(), (1, 1, 3));
+        while !waiters.is_empty() {
+            drop(held);
+            held = waiters.remove(0).handed().expect("the first in line");
+            assert!(waiters.iter_mut().all(|w| w.handed().is_none()));
+        }
+        drop(held);
+        assert_eq!(slots.snapshot(), (1, 0, 0));
+    }
+}
+
+#[test]
+fn a_slot_given_to_a_waiter_that_went_away_goes_to_the_next() {
+    // Gone before the slot is sent: the send fails.
+    let slots = RunSlots::new(1, 1);
+    let held = slots.take(Interactive);
+    let mut gone = slots.join(Interactive);
+    let mut next = slots.join(Bulk);
+    gone.slot.close();
+    drop(held);
+    assert!(next.handed().is_some());
+    assert_eq!(slots.snapshot(), (1, 0, 0));
+
+    // Gone after it was sent, before it was taken.
+    let held = slots.take(Interactive);
+    let gone = slots.join(Interactive);
+    let mut next = slots.join(Bulk);
+    drop(held);
+    assert!(next.handed().is_none());
+    drop(gone);
+    assert!(next.handed().is_some());
+    assert_eq!(slots.snapshot(), (1, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiter_dropped_as_its_slot_is_granted_loses_no_slot() {
+    let slots = RunSlots::new(1, 1);
+    for round in 0..2000 {
+        let class = if round % 2 == 0 { Interactive } else { Bulk };
+        let held = slots.take(class);
+        let mut leaving = Box::pin({
+            let slots = slots.clone();
+            async move { slots.acquire(class, &CancelToken::new()).await }
+        });
+        assert!(futures::poll!(&mut leaving).is_pending());
+        let mut staying = slots.join(class);
+
+        let together = Arc::new(Barrier::new(2));
+        let other = Arc::clone(&together);
+        let left = tokio::task::spawn_blocking(move || {
+            other.wait();
+            drop(leaving);
+        });
+        let given = tokio::task::spawn_blocking(move || {
+            together.wait();
+            drop(held);
+        });
+        left.await.unwrap();
+        given.await.unwrap();
+        assert!(staying.handed().is_some(), "round {round}");
+        assert_eq!(slots.snapshot(), (1, 0, 0), "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_panics_gives_its_slot_back() {
+    let slots = RunSlots::new(2, 1);
+    for class in [Interactive, Bulk] {
+        let slot = slots.take(class);
+        let run = tokio::spawn(async move {
+            let _slot = slot;
+            panic!("the run fails");
+        });
+        assert!(run.await.unwrap_err().is_panic());
+        assert_eq!(slots.snapshot(), (2, 0, 0));
+    }
+    // The bulk count came back too.
+    drop(slots.take(Bulk));
+}
+
+#[test]
+fn unlimited_slots_cap_neither_class() {
+    let slots = RunSlots::unlimited();
+    let _held: Vec<_> = (0..500)
+        .flat_map(|_| [slots.take(Bulk), slots.take(Interactive)])
+        .collect();
+    assert_eq!(slots.snapshot().1, 1000);
+}

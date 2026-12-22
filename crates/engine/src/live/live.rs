@@ -25,6 +25,9 @@ use crate::live::ModelLabels;
 use crate::workers::{self, WorkerEnv};
 use crate::{EngineError, Overload};
 
+/// The limit on bulk tasks in flight.
+const MAX_PENDING_BULK: usize = 1024;
+
 /// One config and everything derived from it.
 pub(crate) struct Live {
     pub(crate) config: Arc<Config>,
@@ -44,8 +47,10 @@ pub(crate) struct Live {
     pub(crate) max_pixels: Option<u64>,
     /// Soft memory cap in bytes (see [`crate::limits::memory`]); `None` disables it.
     pub(crate) max_memory_bytes: Option<u64>,
-    /// Max items queued or in flight before submissions are rejected; `0` = off.
+    /// Max interactive tasks in flight before submissions are rejected; `0` = off.
     pub(crate) max_pending: usize,
+    /// Max bulk tasks in flight before bulk work is rejected; `0` = off.
+    pub(crate) max_pending_bulk: usize,
     /// 1 for the startup config, then one more per reload.
     pub(crate) generation: u64,
     pub(crate) loaded_at: SystemTime,
@@ -145,6 +150,7 @@ impl Live {
             max_pixels: (limits.max_pixels != 0).then_some(limits.max_pixels),
             max_memory_bytes: config.app.max_memory_bytes(),
             max_pending: config.app.max_pending as usize,
+            max_pending_bulk: MAX_PENDING_BULK,
             workers,
             labels,
             catalog,
@@ -156,8 +162,8 @@ impl Live {
         }
     }
 
-    /// Refuse an item when one of its `models` already has its own `max_pending`
-    /// items admitted.
+    /// Refuse an interactive task when one of its `models` already has its
+    /// own `max_pending` such tasks admitted.
     pub(crate) fn check_models(
         &self, admitted: &HashMap<String, usize>, models: &[String],
     ) -> Result<(), EngineError> {

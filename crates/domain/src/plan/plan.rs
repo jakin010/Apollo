@@ -29,6 +29,11 @@ impl Plan {
         models
     }
 
+    /// The names of [`Plan::models`], which a task is admitted under.
+    pub fn model_labels(&self) -> Vec<String> {
+        self.models().into_iter().map(ToString::to_string).collect()
+    }
+
     pub fn step(&self, name: &StepName) -> Option<&Step> {
         self.steps().find(|step| &step.name == name)
     }

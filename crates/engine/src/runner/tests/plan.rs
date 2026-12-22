@@ -19,7 +19,8 @@ use super::fixture::{
     run_with, stored, unreachable_image, upload, uploads,
 };
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::runner::plan_run::PlanRun;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::{GATED, OCR};
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::Stalled;

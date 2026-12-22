@@ -1,7 +1,9 @@
+use apollo_domain::task::TaskKind;
 use apollo_domain::{Input, TaskState};
 use apollo_storage::{Delivery, Finish, Finished, TaskSpec};
 
-use super::plan_run::{PlanRun, RunEnd};
+use super::plan_run::RunEnd;
+use super::task_run::TaskRun;
 use crate::admission::Admission;
 use crate::error::EngineError;
 use crate::uploads::Uploads;
@@ -11,14 +13,15 @@ use crate::uploads::Uploads;
 /// stored thresholds and their versions come with M4.
 pub(crate) const THRESHOLD_VERSION: u64 = 0;
 
-impl PlanRun<'_> {
+impl TaskRun<'_> {
     /// Finishes the task as its run `end`ed, under the run's fence, and gives
     /// back the places it holds in `admission` on this node, whatever the
     /// outcome: the run here is over.
     ///
     /// `Done` finishes it `Completed`, `Failed` as `Failed` with the error of
     /// the step that failed, `Cancelled` as `Cancelled`; a `Lost` run writes
-    /// nothing. The finish stores [`THRESHOLD_VERSION`] and the task's one
+    /// nothing. The finish stores a Classify's [`THRESHOLD_VERSION`] (a judge's
+    /// thresholds are in its policy) and the task's one
     /// FINISHED event, as `delivery` says, in the same transaction. Its
     /// results' `triggered` were worked out from the run's `Live`, the
     /// ThresholdSet that version names, as each was written; a finished slot
@@ -73,7 +76,10 @@ impl PlanRun<'_> {
         let task_id = self.task.id.as_str();
         let finish = Finish {
             error,
-            threshold_version: Some(THRESHOLD_VERSION),
+            threshold_version: match self.task.kind {
+                TaskKind::Classify => Some(THRESHOLD_VERSION),
+                TaskKind::Judge => None,
+            },
             ..Finish::new(state)
         };
         let finished = self

@@ -1,7 +1,9 @@
 //! Claiming the tasks nobody holds, and running a claimed task.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apollo_domain::cancel::CancelToken;
 use apollo_domain::task::{Task, TaskState};
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_storage::dto::{Claim, ClaimQuery, Claimable, PendingEvent, TaskCursor};
@@ -12,7 +14,7 @@ use super::drain::Scope;
 use super::{Registered, Scheduler};
 use crate::error::{EngineError, Overload};
 use crate::live::Live;
-use crate::runner::{PlanRun, RunEnd};
+use crate::runner::{RunEnd, TaskRun};
 
 /// Candidates read per page of a claim pass.
 pub(super) const PAGE: usize = 64;
@@ -58,9 +60,10 @@ impl Scheduler {
     /// input is local to a node gone for longer than the pin's grace, when
     /// it crashed its holders more than [`MAX_RESUME_ATTEMPTS`] times, or
     /// when nobody has held it for that long and this node lacks a model it
-    /// needs; a task this node lacks a model for is otherwise left out of
-    /// its passes for a while, for an instance that has it, unless its cancel
-    /// is requested meanwhile.
+    /// needs or its judge; a task this node lacks one for is otherwise left
+    /// out of its passes for a while, for an instance that has it, unless its
+    /// cancel is requested meanwhile. Where no other instance exists, a task
+    /// whose judge is missing fails at once.
     ///
     /// A node that drains or stops takes nothing, and one drained by hand
     /// only its own pinned tasks, reading every page for them: nobody else
@@ -166,64 +169,50 @@ impl Scheduler {
                 return Taken::No;
             }
         };
-        let cancel = apollo_domain::cancel::CancelToken::new();
+        let cancel = CancelToken::new();
         let live = self.live();
-        let reading = PlanRun::new(
-            shared.store.as_ref(),
-            &live,
-            &task,
-            Fence::Unchecked,
-            &cancel,
-            &shared.uploads,
-            &self.services,
-        );
+        let reading = self.task_run(Arc::clone(&live), &task, Fence::Unchecked, &cancel);
+        // Only ended, whatever it needs.
+        let ending = finishing || abandoned.is_some();
         // A plan that can't be read takes a place for the task alone, and
         // its run fails the task.
-        let plan = if finishing || abandoned.is_some() {
+        let plan = if ending {
             None
         } else {
-            match reading.plan().await {
-                Ok(plan) => Some(plan),
-                Err(e) => {
-                    tracing::warn!(task = %task.id, error = %e, "could not read a task's plan");
-                    None
-                }
-            }
+            reading.plan().await.unwrap_or_else(|e| {
+                tracing::warn!(task = %task.id, error = %e, "could not read a task's plan");
+                None
+            })
         };
-        // A task nobody can run here: left for an instance that can, unless
-        // nobody has held it for longer than the grace (none can, then).
-        let mut unrunnable = None;
-        if let Some(plan) = plan.as_ref().filter(|_| !force) {
-            match reading.missing_model(plan).await {
-                Ok(None) => {}
-                Ok(Some(model)) if !candidate.stale => {
-                    tracing::info!(task = %task.id, model, "a model the task needs is not configured here; leaving it for another instance");
-                    self.leave_unrunnable(&task.id);
-                    return Taken::No;
-                }
-                Ok(Some(model)) => unrunnable = Some(model),
+        // Something the task needs is not here: left for an instance that has
+        // it, unless nobody has held it for longer than the grace (none has,
+        // then) or there is no other instance. With no other instance a
+        // Classify runs up to the model that is missing.
+        let missing = if ending {
+            None
+        } else {
+            match reading.missing(plan.as_ref().filter(|_| !force)).await {
+                Ok(missing) => missing,
                 Err(e) => {
                     tracing::warn!(task = %task.id, error = %e, "could not read a task's results to claim it");
                     return Taken::No;
                 }
             }
+        };
+        if let Some(missing) = missing.as_ref().filter(|_| !force && !candidate.stale) {
+            tracing::info!(task = %task.id, %missing, "what the task needs is not configured here; leaving it for another instance");
+            self.leave_unrunnable(&task.id);
+            return Taken::No;
         }
-        let models: Vec<String> = plan
-            .as_ref()
-            .map(|plan| plan.models().into_iter().map(ToString::to_string).collect())
-            .unwrap_or_default();
-        let resumed = force
-            || finishing
-            || abandoned.is_some()
-            || unrunnable.is_some()
-            || candidate.pinned_here;
+        let models = reading.models(plan.as_ref());
+        let resumed = force || ending || missing.is_some() || candidate.pinned_here;
         let reservation = if resumed {
-            shared.admission.admit_resumed(&models)
+            shared.admission.admit_resumed(task.class, &models)
         } else {
-            match shared.admission.admit(&live, &models) {
+            match shared.admission.admit(&live, task.class, &models) {
                 Ok(reservation) => reservation,
                 Err(EngineError::Overloaded {
-                    reason: Overload::Model,
+                    reason: Overload::Model | Overload::Bulk,
                     ..
                 }) => return Taken::No,
                 Err(_) => return Taken::Full,
@@ -253,7 +242,7 @@ impl Scheduler {
         if finishing {
             registered.lease.cancel.cancel();
         } else if let Some(error) = self
-            .takeover_failure(&task, abandoned, unrunnable.as_deref(), attempts)
+            .takeover_failure(&task, abandoned, missing, attempts)
             .await
         {
             if !self.taking(scope) {
@@ -275,7 +264,7 @@ impl Scheduler {
         tokio::spawn(async move { scheduler.run(registered).await })
     }
 
-    /// Runs the claimed task as a [`PlanRun`] of its stored revision under
+    /// Runs the claimed task as a [`TaskRun`] of its stored revision under
     /// its claim, and finishes it as the run ended. Its places in the
     /// admission are given back however the run ends.
     ///
@@ -331,11 +320,11 @@ impl Scheduler {
     async fn run_task(&self, registered: &Registered, task: &Task) -> Result<(), EngineError> {
         let shared = &self.shared;
         let lease = &registered.lease;
-        // One of the `[app].max_concurrent` slots, held until the task is
-        // finished; a run cancelled (or whose claim is lost) while it waits
-        // needs none. The task stays queued meanwhile, its claim renewed, so
-        // a drain hands it back as a run that hasn't begun.
-        let _slot = self.run_slots.acquire(&lease.cancel).await;
+        // One of the `[app].max_concurrent` slots, which the run holds until
+        // its task is finished; a run cancelled (or whose claim is lost)
+        // while it waits needs none. The task stays queued meanwhile, its
+        // claim renewed, so a drain hands it back as a run that hasn't begun.
+        let slot = self.run_slots.acquire(task.class, &lease.cancel).await;
         if !lease.cancel.is_cancelled()
             && !shared
                 .store
@@ -349,16 +338,9 @@ impl Scheduler {
         lease.start();
         // The run starts and finishes on one snapshot, whatever a reload
         // swaps in meanwhile.
-        let live = self.live();
-        let run = PlanRun::new(
-            shared.store.as_ref(),
-            &live,
-            task,
-            lease.fence(),
-            &lease.cancel,
-            &shared.uploads,
-            &self.services,
-        );
+        let run = self
+            .task_run(self.live(), task, lease.fence(), &lease.cancel)
+            .with_slot(slot);
         // A task cancelled before its run is finished as cancelled without
         // reading its plan or input.
         let outcome = if lease.cancel.is_cancelled() {
@@ -377,41 +359,46 @@ impl Scheduler {
             }
             Err(e) => return Err(e),
         };
-        self.finish(registered, task, end, &live).await
+        self.finish(&run, end).await
+    }
+
+    /// A run of `task` on `live`, without a slot.
+    fn task_run<'a>(
+        &'a self, live: Arc<Live>, task: &'a Task, fence: Fence<'a>, cancel: &'a CancelToken,
+    ) -> TaskRun<'a> {
+        let shared = &self.shared;
+        TaskRun::new(
+            shared.store.as_ref(),
+            live,
+            task,
+            fence,
+            cancel,
+            &shared.uploads,
+            &self.services,
+        )
     }
 
     /// Finishes `task`, claimed under `registered`, as its run `end`ed, and
     /// delivers its FINISHED event from here when this node claimed it. A
     /// finish that fails hands the claim back.
     pub(super) async fn finish_run(&self, registered: &Registered, task: &Task, end: RunEnd) {
-        if let Err(e) = self.finish(registered, task, end, &self.live()).await {
+        let lease = &registered.lease;
+        let run = self.task_run(self.live(), task, lease.fence(), &lease.cancel);
+        if let Err(e) = self.finish(&run, end).await {
             tracing::warn!(task = %task.id, error = %e, "could not finish a task; handing it back");
             self.give_up(registered);
         }
     }
 
-    /// [`Scheduler::finish_run`] on `live`, the error left to the caller.
-    async fn finish(
-        &self, registered: &Registered, task: &Task, end: RunEnd, live: &Live,
-    ) -> Result<(), EngineError> {
-        let shared = &self.shared;
-        let lease = &registered.lease;
-        let run = PlanRun::new(
-            shared.store.as_ref(),
-            live,
-            task,
-            lease.fence(),
-            &lease.cancel,
-            &shared.uploads,
-            &self.services,
-        );
-        let delivery = self.delivery(live);
-        let finished = run.finish(end, &shared.admission, delivery).await?;
+    /// [`Scheduler::finish_run`] on `run`, the error left to the caller.
+    async fn finish(&self, run: &TaskRun<'_>, end: RunEnd) -> Result<(), EngineError> {
+        let delivery = self.delivery(run.live());
+        let finished = run.finish(end, &self.shared.admission, delivery).await?;
         if let (Some(state), Some(outbox), Delivery::Claim { .. }) =
             (finished, &self.outbox, delivery)
         {
             drop(outbox.deliver(PendingEvent {
-                task_id: task.id.clone(),
+                task_id: run.task().id.clone(),
                 state,
             }));
         }

@@ -12,7 +12,7 @@ pub struct EngineStatus {
     /// The configured `[app].device`: the default of models without their
     /// own (each model's resolved device is in [`ModelStatus::device`]).
     pub device: DeviceSpec,
-    /// Tasks admitted and not finished.
+    /// Interactive tasks admitted and not finished.
     pub in_flight: usize,
     /// Backpressure limit on `in_flight` (`0` = unlimited).
     pub max_pending: usize,

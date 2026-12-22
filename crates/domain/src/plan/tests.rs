@@ -197,6 +197,7 @@ fn a_plan_names_each_of_its_models_once_in_step_order() {
     });
     let models: Vec<&str> = plan.models().into_iter().map(ModelName::as_str).collect();
     assert_eq!(models, ["ocr", "toxicity", "nsfw", "general"]);
+    assert_eq!(plan.model_labels(), models);
 }
 
 #[test]

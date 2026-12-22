@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use apollo_domain::TaskState;
+use apollo_domain::task::WorkClass;
 use tokio::time::Instant;
 
 use super::fixture::{Tiny, classify};
@@ -104,10 +105,10 @@ async fn the_sampled_load_counts_each_admitted_task_overall_and_for_each_of_its_
     let config = Arc::new(tiny.config(&scratch, &toml));
     let engine = Engine::new(config, scratch.store(), None).unwrap();
     let admission = &engine.inner.admission;
-    let vit_only = admission.admit_resumed(&["vit".into()]);
-    let _both = admission.admit_resumed(&["vit".into(), "zeta".into()]);
+    let vit_only = admission.admit_resumed(WorkClass::Interactive, &["vit".into()]);
+    let _both = admission.admit_resumed(WorkClass::Interactive, &["vit".into(), "zeta".into()]);
     // A model a reload removed while one of its tasks still runs.
-    let _gone = admission.admit_resumed(&["gone".into()]);
+    let _gone = admission.admit_resumed(WorkClass::Interactive, &["gone".into()]);
     let started = std::time::Instant::now();
     let counts = |load: &LoadSnapshot| {
         let mut counts: Vec<(String, usize)> = load
@@ -156,7 +157,12 @@ async fn the_load_and_the_status_never_count_a_task_overall_but_not_for_its_mode
     let torn = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
-                drop(engine.inner.admission.admit_resumed(&["vit".into()]));
+                drop(
+                    engine
+                        .inner
+                        .admission
+                        .admit_resumed(WorkClass::Interactive, &["vit".into()]),
+                );
             }
         });
         let torn = (0..2_000).find_map(|_| {

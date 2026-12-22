@@ -5,16 +5,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
+use apollo_domain::plan::ValueRef;
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{
+    RunProfile, SkipReason, StepResult, StepState, Task, TaskKind, TaskState,
+};
+use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::Lease;
+use apollo_policy::testing::full_policy;
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Fence, Lease};
 
 use crate::admission::Admission;
 use crate::live::Live;
 use crate::scheduler::Scheduler;
 use crate::tasks::Tasks;
+use crate::testing;
 use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::stalled::{StallGate, Stalled};
@@ -104,6 +112,66 @@ pub(super) async fn plant_task(
     task.revision = revision;
     store.create_plain(&task, input, lease).await;
     path
+}
+
+/// Stores the policy that uses every key and returns its revision. Its text
+/// screens are `injection` and `toxicity`, then `spam`.
+pub(super) async fn plant_policy(store: &dyn Storage) -> String {
+    let policy = full_policy();
+    let revision = policy.revision();
+    store
+        .put_revision(&revision, policy.to_json().as_bytes())
+        .await
+        .unwrap();
+    revision
+}
+
+/// Stores the judge task `id` of `revision`, which nobody holds, with
+/// `results`. The revision isn't stored here.
+pub(super) async fn plant_judge(
+    store: &dyn Storage, id: &str, revision: &str, results: &[(Slot, Update)],
+) {
+    testing::plant_judge(store, id, Some("spam"), revision, None).await;
+    if !results.is_empty() {
+        let wrote = store.write_batch(id, Fence::Unchecked, results).await;
+        assert!(wrote.unwrap(), "the results of `{id}` were not written");
+    }
+}
+
+/// A done result of the screen `step` over `unit`, scoring label 1 at 0.9
+/// and firing on nothing.
+pub(super) fn screened(unit: Unit, step: &str) -> (Slot, Update) {
+    let scores = Classification::new(vec![Prediction::new(1, "fires", 0.9)]);
+    screen(
+        unit,
+        step,
+        StepState::Done,
+        Some(Value::Classification(scores)),
+    )
+}
+
+/// A result of the screen `step` over `unit`, skipped by the gate of `by`.
+pub(super) fn gated(unit: Unit, step: &str, by: &str) -> (Slot, Update) {
+    let by = by.parse().unwrap();
+    screen(
+        unit,
+        step,
+        StepState::Skipped(SkipReason::Gated { by }),
+        None,
+    )
+}
+
+/// A screen is named after its model.
+fn screen(unit: Unit, step: &str, state: StepState, value: Option<Value>) -> (Slot, Update) {
+    let name = step.parse().unwrap();
+    let mut result = StepResult::queued(unit, name, step.parse().unwrap(), ValueRef::Input);
+    result.state = state;
+    result.value = value;
+    let slot = Slot::Unit {
+        unit,
+        step: result.step.clone(),
+    };
+    (slot, Update::new(&result, None))
 }
 
 /// `inner` behind a [`Stalled`] store, reported as shared when `shared`.

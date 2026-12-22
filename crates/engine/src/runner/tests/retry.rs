@@ -11,7 +11,8 @@ use apollo_storage::Fence;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::fixture::{TOKEN, TWO_VITS, models_plan, planted, ppm, run_with, stored, uploads};
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::runner::plan_run::PlanRun;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
 

@@ -5,10 +5,17 @@ use std::sync::Arc;
 
 use apollo_domain::MediaKind;
 use apollo_domain::plan::ValueRef;
+use apollo_domain::slot::Unit;
 use apollo_domain::task::{RunProfile, SkipReason, StepState, Task, TaskKind, TaskState};
 use apollo_domain::value::Value;
+use apollo_policy::testing::full_policy;
+use apollo_storage::StorageError;
 
-use super::fixture::{NODE, finished, idle, node, plant, plant_task, ppm};
+use super::fixture::{
+    NODE, finished, gated, idle, node, plant, plant_judge, plant_policy, plant_task, ppm, screened,
+    stalled, tiny,
+};
+use crate::error::EngineError;
 use crate::live::Live;
 use crate::tasks::{TaskRead, TaskView, Tasks};
 use crate::testing::config::{GATED, ORDERED};
@@ -282,6 +289,139 @@ async fn an_unknown_task_reads_as_none_and_a_deleted_one_as_its_tombstone() {
             assert!(gone.task.results.is_empty());
             assert_eq!(gone.input, None, "its input is removed");
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_judge_task_reads_its_screens_in_the_policys_order_fields_before_parts() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let store = scratch.store();
+        let revision = plant_policy(store.as_ref()).await;
+        // `toxicity` stopped the part 0 before `spam`, the last screen.
+        let results = [
+            gated(Unit::Part(0), "spam", "toxicity"),
+            screened(Unit::Part(2), "spam"),
+            screened(Unit::Field(1), "spam"),
+            screened(Unit::Part(2), "toxicity"),
+            screened(Unit::Part(0), "toxicity"),
+            screened(Unit::Field(1), "toxicity"),
+            screened(Unit::Part(2), "injection"),
+            screened(Unit::Part(0), "injection"),
+            screened(Unit::Field(1), "injection"),
+        ];
+        plant_judge(store.as_ref(), "judged", &revision, &results).await;
+        let (_scheduler, tasks) = node(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            &live,
+            &folders,
+            NODE,
+        );
+
+        let task = get(&tasks, &live, "judged", TaskView::Default).await.task;
+        let read: Vec<(&str, Unit)> = task
+            .results
+            .iter()
+            .map(|result| (result.step.as_str(), result.unit))
+            .collect();
+        let units = [Unit::Field(1), Unit::Part(0), Unit::Part(2)];
+        let expected: Vec<(&str, Unit)> = ["injection", "toxicity", "spam"]
+            .into_iter()
+            .flat_map(|step| units.map(|unit| (step, unit)))
+            .collect();
+        assert_eq!(read, expected, "{}", scratch.name());
+        for result in &task.results {
+            assert_eq!(result.from, ValueRef::Input);
+            assert_eq!(result.model.as_str(), result.step.as_str());
+            if (result.step.as_str(), result.unit) == ("spam", Unit::Part(0)) {
+                let by = "toxicity".parse().unwrap();
+                assert_eq!(result.state, StepState::Skipped(SkipReason::Gated { by }));
+                assert_eq!(result.value, None);
+            } else {
+                assert_eq!(result.state, StepState::Done);
+                assert!(matches!(result.value, Some(Value::Classification(_))));
+            }
+        }
+        assert_eq!(task.stopped_by, None, "the gate stopped one part only");
+
+        let full = get(&tasks, &live, "judged", TaskView::Full).await;
+        assert_eq!(full.task, task, "{}", scratch.name());
+        assert!(full.input.is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_judge_task_without_results_reads_back_without_reading_its_revision() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let store = scratch.store();
+        plant_judge(store.as_ref(), "queued", "not-stored", &[]).await;
+        let (counted, gate) = stalled(Arc::clone(&store), false);
+        let (_scheduler, tasks) = node(store, counted, &live, &folders, NODE);
+
+        let task = get(&tasks, &live, "queued", TaskView::Default).await.task;
+        assert_eq!(task.state, TaskState::Queued);
+        assert!(task.results.is_empty());
+        assert_eq!(gate.calls(), 2, "the task and its results");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_judge_task_whose_policy_is_missing_or_unreadable_names_the_revision_and_no_content() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let store = scratch.store();
+        let wrong_type = full_policy()
+            .to_json()
+            .replacen("\"max_cut\":0", "\"max_cut\":\"s3cret\"", 1);
+        assert!(wrong_type.contains("s3cret"));
+        let unreadable = [
+            ("wrong-type", wrong_type.as_str()),
+            ("other-format", r#"{"format":"s3cret"}"#),
+            ("no-json", "s3cret"),
+            ("a-plan", r#"{"stages":[],"s3cret":1}"#),
+        ];
+        for (revision, stored) in unreadable {
+            store
+                .put_revision(revision, stored.as_bytes())
+                .await
+                .unwrap();
+        }
+        let results = [screened(Unit::Field(0), "spam")];
+        let revisions = unreadable.map(|(revision, _)| revision);
+        for revision in revisions.into_iter().chain(["missing"]) {
+            plant_judge(store.as_ref(), revision, revision, &results).await;
+        }
+        let (_scheduler, tasks) = node(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            &live,
+            &folders,
+            NODE,
+        );
+
+        for revision in revisions {
+            let read = tasks.get(&live, revision, TaskView::Default).await;
+            let error = read.unwrap_err();
+            assert!(
+                matches!(&error, EngineError::Storage(StorageError::Corrupt(problem))
+                    if *problem == format!("the policy revision `{revision}` can't be read")),
+                "{}: {error:?}",
+                scratch.name()
+            );
+        }
+        let read = tasks.get(&live, "missing", TaskView::Default).await;
+        let error = read.unwrap_err();
+        assert!(
+            matches!(&error, EngineError::Precondition(problem)
+                if problem == "task `missing` runs the policy revision `missing`, which is not stored"),
+            "{}: {error:?}",
+            scratch.name()
+        );
     })
     .await;
 }

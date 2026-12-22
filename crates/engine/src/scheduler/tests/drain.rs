@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::TaskState;
+use apollo_domain::task::{TaskState, WorkClass};
 use apollo_storage::{ClaimMode, ClaimQuery, Lease};
 
 use super::fixture::{
@@ -290,7 +290,10 @@ async fn submitted(
     let pin = pinned.then_some(NODE);
     plant(store, live, folders, id, Some(&lease), pin).await;
     let admission = scheduler.admission();
-    admission.hold(id, admission.admit_resumed(&["vit".to_string()]));
+    admission.hold(
+        id,
+        admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+    );
     Claim {
         token,
         claimed_at,
@@ -352,7 +355,10 @@ async fn a_drain_hands_back_the_runs_not_started_and_waits_for_the_started_ones(
             None,
         )
         .await;
-        admission.hold("unstarted", admission.admit_resumed(&["vit".to_string()]));
+        admission.hold(
+            "unstarted",
+            admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+        );
         let unstarted = scheduler.register("unstarted", "waiting".into(), Instant::now(), false);
         assert_eq!(admission.in_flight(), 2);
 

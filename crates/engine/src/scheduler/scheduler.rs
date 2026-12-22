@@ -40,7 +40,7 @@ pub(crate) struct Scheduler {
     pub(super) services: RunServices,
     /// The `[app].max_concurrent` run slots: a run waits for one before it
     /// begins its task.
-    pub(super) run_slots: Arc<RunSlots>,
+    pub(super) run_slots: RunSlots,
 }
 
 pub(super) struct Shared {
@@ -109,7 +109,7 @@ impl Scheduler {
             outbox: None,
             lifecycle: Lifecycle::new(),
             services: RunServices::default(),
-            run_slots: Arc::new(RunSlots::unlimited()),
+            run_slots: RunSlots::unlimited(),
         }
     }
 
@@ -139,10 +139,11 @@ impl Scheduler {
     }
 
     /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`);
-    /// the others wait for a slot, their claims renewed. Without it as many
-    /// run as are claimed. Set it before handing out clones.
+    /// the others wait for a slot, their claims renewed. Bulk work gets half
+    /// of the slots at most, and at least one. Without it as many run as are
+    /// claimed. Set it before handing out clones.
     pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
-        self.run_slots = Arc::new(RunSlots::new(max_concurrent));
+        self.run_slots = RunSlots::new(max_concurrent, max_concurrent / 2);
         self
     }
 

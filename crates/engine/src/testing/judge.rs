@@ -1,0 +1,41 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use apollo_domain::privacy::SubjectSecret;
+use apollo_domain::subject::{Subject, SubjectField};
+use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
+use apollo_storage::Lease;
+use apollo_storage::dto::{NewJudge, TaskInput};
+use apollo_storage::store::Storage;
+
+/// Stores the task `id` of the judge `judge` (none: a row that names no
+/// judge) over one field, claimed with `lease` (none: nobody holds it). Its
+/// policy `revision` is not stored.
+pub(crate) async fn plant_judge(
+    store: &dyn Storage, id: &str, judge: Option<&str>, revision: &str, lease: Option<&Lease<'_>>,
+) {
+    let task = Task {
+        judge: judge.map(|name| name.parse().unwrap()),
+        class: WorkClass::Bulk,
+        ..Task::new(id, TaskKind::Judge, revision, RunProfile::Normal, None)
+    };
+    let subject = Subject {
+        fields: vec![SubjectField {
+            name: "bio".parse().unwrap(),
+            text: "a bio".into(),
+        }],
+        parts: Vec::new(),
+        attributes: BTreeMap::new(),
+    };
+    let secret = SubjectSecret::for_try();
+    let new = NewJudge {
+        subject_key_hash: secret.subject_key_hash("user-1"),
+        secret_id: secret.id().clone(),
+        deadline: Duration::from_secs(3600),
+        refs: Vec::new(),
+    };
+    store
+        .create_task(&task, &TaskInput::new(subject), Some(&new), lease, None)
+        .await
+        .unwrap();
+}
