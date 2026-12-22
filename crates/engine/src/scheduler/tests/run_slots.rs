@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, Barrier};
 
-use apollo_domain::cancel::CancelToken;
 use apollo_domain::task::WorkClass::{self, Bulk, Interactive};
+use tokio::sync::oneshot;
 
 use crate::scheduler::run_slots::{RunSlot, RunSlots, Waiter};
 
@@ -24,22 +24,20 @@ impl Waiter {
 #[tokio::test]
 async fn a_run_past_the_slots_waits_counted_until_one_is_given_back() {
     let slots = RunSlots::new(1, 1);
-    let cancel = CancelToken::new();
-    let first = slots.acquire(Interactive, &cancel).await.unwrap();
+    let first = slots.acquire(Interactive).await;
     assert_eq!(slots.snapshot(), (1, 1, 0));
 
     let waiter = {
         let slots = slots.clone();
         tokio::spawn(async move {
-            let slot = slots.acquire(Interactive, &CancelToken::new()).await;
-            slot.is_some()
+            drop(slots.acquire(Interactive).await);
         })
     };
     while slots.snapshot() != (1, 1, 1) {
         tokio::task::yield_now().await;
     }
     drop(first);
-    assert!(waiter.await.unwrap());
+    waiter.await.unwrap();
     assert_eq!(slots.snapshot(), (1, 0, 0));
 }
 
@@ -47,16 +45,21 @@ async fn a_run_past_the_slots_waits_counted_until_one_is_given_back() {
 async fn a_cancel_ends_the_wait_for_a_slot_and_leaves_the_slot_free() {
     for class in [Interactive, Bulk] {
         let slots = RunSlots::new(1, 1);
-        let held = slots.acquire(class, &CancelToken::new()).await.unwrap();
-        let cancel = CancelToken::new();
+        let held = slots.acquire(class).await;
+        let (cancel, cancelled) = oneshot::channel::<()>();
         let waiter = {
-            let (slots, cancel) = (slots.clone(), cancel.clone());
-            tokio::spawn(async move { slots.acquire(class, &cancel).await.is_none() })
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancelled => true,
+                    _ = slots.acquire(class) => false,
+                }
+            })
         };
         while slots.snapshot() != (1, 1, 1) {
             tokio::task::yield_now().await;
         }
-        cancel.cancel();
+        cancel.send(()).unwrap();
         assert!(waiter.await.unwrap());
         assert_eq!(slots.snapshot(), (1, 1, 0));
         drop(held);
@@ -213,7 +216,7 @@ async fn a_waiter_dropped_as_its_slot_is_granted_loses_no_slot() {
         let held = slots.take(class);
         let mut leaving = Box::pin({
             let slots = slots.clone();
-            async move { slots.acquire(class, &CancelToken::new()).await }
+            async move { slots.acquire(class).await }
         });
         assert!(futures::poll!(&mut leaving).is_pending());
         let mut staying = slots.join(class);

@@ -1,13 +1,11 @@
 use std::time::Duration;
 
 use apollo_domain::cancel::CancelToken;
-use tokio::time::Instant;
+
+use crate::ext::CancelTokenExt;
 
 /// The longest wait before a try.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-
-/// How often a wait looks at its run's cancel token.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// The tries of a fetch or a step after a transient failure: at most `max`
 /// of them (`[app].max_retries`), the Nth after a wait of 2^(N−1) seconds,
@@ -49,7 +47,8 @@ impl<'a> Retry<'a> {
             return false;
         }
         self.made += 1;
-        self.wait(Self::backoff(self.made)).await
+        let wait = tokio::time::sleep(Self::backoff(self.made));
+        self.cancel.unless_fired(wait).await.is_ok()
     }
 
     fn backoff(attempt: u32) -> Duration {
@@ -57,21 +56,6 @@ impl<'a> Retry<'a> {
             .checked_shl(attempt.saturating_sub(1))
             .unwrap_or(u64::MAX);
         Duration::from_secs(secs).min(MAX_BACKOFF)
-    }
-
-    /// Waits `backoff`; false when a cancel ended the wait.
-    async fn wait(&self, backoff: Duration) -> bool {
-        let deadline = Instant::now() + backoff;
-        loop {
-            if self.cancel.is_cancelled() {
-                return false;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return true;
-            }
-            tokio::time::sleep((deadline - now).min(CANCEL_POLL)).await;
-        }
     }
 }
 

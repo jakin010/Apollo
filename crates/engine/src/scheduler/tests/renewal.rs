@@ -1,16 +1,59 @@
-//! Renewing claims, losing them, and runs whose renewals aren't confirmed.
+//! Renewing claims, losing them, why a run was stopped, and runs whose
+//! renewals aren't confirmed.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::TaskState;
+use apollo_domain::task::{StepState, TaskState, WorkClass};
 use apollo_storage::{ClaimMode, ClaimQuery, Lease};
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, result_states, scheduler, stalled,
-    tiny, until,
+    take_over, tiny, until, waiting_for_slot,
 };
+use crate::scheduler::{RunLease, StopCause};
+use crate::testing::HeldLoad;
+use crate::testing::config::CLASSIFY;
+use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
+use crate::workers::LoadHook;
+
+#[test]
+fn a_run_keeps_its_first_stop_cause_and_each_stop_fires_its_token() {
+    use StopCause::{Cancelled, Lost};
+    for (first, second) in [
+        (Cancelled, Lost),
+        (Lost, Cancelled),
+        (Cancelled, Cancelled),
+        (Lost, Lost),
+    ] {
+        let run = RunLease::new("1", "t".into(), Instant::now(), false);
+        assert_eq!(run.stop_cause(), None);
+        assert!(!run.cancel.is_cancelled());
+        assert!(run.stop(first));
+        assert!(run.cancel.is_cancelled());
+        assert!(!run.stop(second), "{second:?} after {first:?}");
+        assert_eq!(run.stop_cause(), Some(first));
+    }
+    // A claim lost after a cancel is lost all the same.
+    let run = RunLease::new("1", "t".into(), Instant::now(), false);
+    run.stop(Cancelled);
+    assert!(run.lose());
+    assert!(run.lost());
+    assert_eq!(run.stop_cause(), Some(Cancelled));
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_waits_for_it_begun_before_and_after() {
+    let run = RunLease::new("1", "t".into(), Instant::now(), false);
+    let mut before = std::pin::pin!(run.stopped());
+    assert!(futures::poll!(&mut before).is_pending());
+    run.stop(StopCause::Cancelled);
+    tokio::time::timeout(LONG, before)
+        .await
+        .expect("the stop wakes the wait");
+    assert!(futures::poll!(std::pin::pin!(run.stopped())).is_ready());
+}
 
 #[tokio::test]
 async fn renewal_extends_held_leases() {
@@ -106,6 +149,119 @@ async fn a_lost_lease_stops_its_run_and_no_further_write_lands() {
             scheduler.to_hand_back().is_empty(),
             "a lost claim is not handed back"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_cancelled_and_then_lost_ends_as_lost_and_writes_nothing() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), true);
+        let scheduler = scheduler(store, &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+        let _busy = scheduler.run_slots().acquire(WorkClass::Interactive).await;
+        // A run that finishes its task never goes idle.
+        gate.hold_call("finish_task");
+
+        // Lost before the run sees that it was cancelled: no finish is tried.
+        plant(inner.as_ref(), &live, &folders, "at-once", None, None).await;
+        let run = waiting_for_slot(&scheduler, "at-once").await;
+        take_over(inner.as_ref(), "at-once").await;
+        assert!(run.stop(StopCause::Cancelled));
+        assert!(run.lose());
+        idle(&scheduler).await;
+
+        // Lost while the cancelled run finishes its task: the finish doesn't
+        // land.
+        plant(inner.as_ref(), &live, &folders, "finishing", None, None).await;
+        let run = waiting_for_slot(&scheduler, "finishing").await;
+        let calls = gate.calls();
+        assert!(run.stop(StopCause::Cancelled));
+        assert!(
+            until(Duration::from_secs(30), || gate.calls() > calls).await,
+            "the cancelled run never finished its task"
+        );
+        take_over(inner.as_ref(), "finishing").await;
+        scheduler.renew().await;
+        assert!(run.lost());
+        assert_eq!(run.stop_cause(), Some(StopCause::Cancelled));
+        gate.release_call();
+        idle(&scheduler).await;
+
+        for id in ["at-once", "finishing"] {
+            let task = inner.get_task(id).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Queued, "{id} on {}", scratch.name());
+            assert!(result_states(inner.as_ref(), id).await.is_empty());
+            assert_eq!(
+                scratch.lease(id).await.0.as_deref(),
+                Some("node-b/process-1")
+            );
+        }
+        assert!(scheduler.to_hand_back().is_empty());
+        assert_eq!(scheduler.admission().in_flight(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_claim_lost_while_the_run_waits_for_a_slot_ends_the_run() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), false);
+        plant(inner.as_ref(), &live, &folders, "queued", None, None).await;
+        let scheduler = scheduler(store, &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+        let _busy = scheduler.run_slots().acquire(WorkClass::Interactive).await;
+        let run = waiting_for_slot(&scheduler, "queued").await;
+
+        take_over(inner.as_ref(), "queued").await;
+        // A run that finishes its task never goes idle.
+        gate.hold_call("finish_task");
+        scheduler.renew().await;
+        assert_eq!(run.stop_cause(), Some(StopCause::Lost));
+        idle(&scheduler).await;
+        assert_eq!(scheduler.run_slots().snapshot(), (1, 1, 0));
+        let task = inner.get_task("queued").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Queued, "{}", scratch.name());
+        assert!(result_states(inner.as_ref(), "queued").await.is_empty());
+        assert_eq!(scheduler.admission().in_flight(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_claim_lost_while_the_run_waits_for_a_load_ends_the_run_before_the_load() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let held = HeldLoad::new("vit");
+        let hook: LoadHook = Arc::new(held.hook());
+        let (live, folders) = TinyLive::with_load_hook(CLASSIFY, &hook).into_shared();
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), false);
+        plant(inner.as_ref(), &live, &folders, "loading", None, None).await;
+        let scheduler = scheduler(store, &live, &folders, NODE, LONG);
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["loading"]);
+        assert!(
+            until(Duration::from_secs(30), || held.held() == 1).await,
+            "the run never waited for the load"
+        );
+
+        take_over(inner.as_ref(), "loading").await;
+        // A run that finishes its task never goes idle.
+        gate.hold_call("finish_task");
+        scheduler.renew().await;
+        idle(&scheduler).await;
+        held.release();
+        // The running mark, written while the claim held, is the last write.
+        assert_eq!(
+            result_states(inner.as_ref(), "loading").await,
+            [("vit".to_string(), StepState::Running)].into(),
+            "{}",
+            scratch.name()
+        );
+        let task = inner.get_task("loading").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Processing);
+        assert_eq!(scheduler.admission().in_flight(), 0);
     })
     .await;
 }

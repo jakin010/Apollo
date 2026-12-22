@@ -11,6 +11,7 @@ use apollo_inference::testing::{
 use tempfile::TempDir;
 
 use super::config::config_in;
+use super::recorder::RECORDER_TARGET;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::live::Live;
@@ -40,6 +41,13 @@ impl TinyLive {
     /// each load starts.
     pub(crate) fn with_load_hook(toml: &str, hook: &LoadHook) -> Self {
         Self::build(toml, Some(hook)).unwrap_or_else(|e| panic!("building the snapshot: {e}"))
+    }
+
+    /// The snapshot with webhooks on, going to the
+    /// [`Recorder`](super::recorder::Recorder)'s receiver.
+    pub(crate) fn with_webhooks(mut self) -> Self {
+        self.live.webhook_target = Some(RECORDER_TARGET.to_string());
+        self
     }
 
     fn build(toml: &str, load_hook: Option<&LoadHook>) -> Result<Self, EngineError> {

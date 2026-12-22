@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::{Plan, Stage, Step, StepName};
@@ -18,10 +18,8 @@ use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
 use crate::error::EngineError;
+use crate::ext::CancelTokenExt;
 use crate::live::Live;
-
-/// How often a download looks at its run's cancel token.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// One media part of a task: its input, fetched once when the first step
 /// that reads it starts, and the results of its steps (its slots).
@@ -302,31 +300,11 @@ impl<'a> PartRun<'a> {
     /// had stored.
     async fn download(&self, url: &Url) -> Result<LocalMedia, EngineError> {
         let started = Instant::now();
-        let media = self.download_until_cancelled(url).await?;
+        let download = LocalMedia::fetch(url, &self.live.fetch_limits);
+        let media = self.cancel.unless_fired(download).await??;
         let bytes = std::fs::metadata(media.path()).map_or(0, |meta| meta.len());
         self.services.fetched(bytes, started.elapsed());
         Ok(media)
-    }
-
-    async fn download_until_cancelled(&self, url: &Url) -> Result<LocalMedia, EngineError> {
-        let download = LocalMedia::fetch(url, &self.live.fetch_limits);
-        tokio::pin!(download);
-        let mut poll = tokio::time::interval(CANCEL_POLL);
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            tokio::select! {
-                // Both can land together; the cancel wins.
-                media = &mut download => {
-                    if self.cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    return Ok(media?);
-                }
-                _ = poll.tick() => {}
-            }
-        }
     }
 
     /// `media` decoded as an image, and the hash of its bytes.

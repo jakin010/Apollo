@@ -5,6 +5,7 @@
 use apollo_domain::TaskState;
 
 use super::{Call, LEASE, Origin, SHORT_LEASE, fleet_test, wait_until};
+use crate::scheduler::StopCause;
 use crate::testing::config::CLASSIFY;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -34,6 +35,38 @@ async fn a_cancel_through_another_instance_stops_the_run_at_its_next_renewal() {
             fleet.log.count(|who, c| who == "b" && c.changed(&id)),
             1,
             "{backend}: B wrote more than the cancel"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_through_another_instance_wins_over_a_deadline_that_passes_before_the_renewal() {
+    fleet_test(async |fleet| {
+        let origin = Origin::start();
+        let backend = fleet.backend;
+        // The default lease: no renewal is due while the test runs.
+        let a = fleet.start("a", CLASSIFY).await;
+        let b = fleet.start("b", CLASSIFY).await;
+        let id = a.classify_url(&origin.url("/t.ppm")).await;
+        let _download = origin.next("a downloads the input").await;
+        let run = a.fixture.run_of(&id).expect("a's run");
+
+        b.cancel(&id).await;
+        assert!(
+            run.stop(StopCause::Expired),
+            "{backend}: A learnt of the cancel before its deadline"
+        );
+        let task = fleet.finished(&id).await;
+        a.idle().await;
+        b.idle().await;
+
+        assert_eq!(task.state, TaskState::Cancelled, "{backend}: {task:?}");
+        assert_eq!(task.error, None, "{backend}");
+        assert_eq!(
+            fleet.log.finished(&id),
+            [("a", TaskState::Cancelled)],
+            "{backend}: the task's FINISHED webhooks"
         );
     })
     .await;

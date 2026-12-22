@@ -58,6 +58,8 @@ pub(crate) enum RunEnd {
     /// not written.
     Failed(TaskError),
     Cancelled,
+    /// The task's deadline passed, which the error names.
+    Expired(TaskError),
     /// A write found the run's claim gone: it wrote nothing.
     Lost,
 }

@@ -11,7 +11,7 @@ use surrealdb::engine::any::Any;
 
 use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
-use apollo_storage::dto::TaskInput;
+use apollo_storage::dto::{ClaimQuery, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{NAMESPACE, StorageTestExt};
 use apollo_storage::testing::{SqliteScratch, SurrealScratch};
@@ -446,6 +446,36 @@ async fn an_expired_surreal_outbox_claim_lets_another_holder_claim_the_event() {
                 scratch.outbox_claim("t1").await,
                 (Some("n2/p1".into()), true)
             );
+        })
+        .await;
+}
+
+/// The task `t1`, stored without a deadline, is overdue once `pass` gave it
+/// one.
+async fn exercise_a_passed_deadline(store: &dyn Storage, pass: impl Future<Output = ()>) {
+    claimed_task(store, "t1").await;
+    let overdue = async || {
+        let query = ClaimQuery::new(ClaimMode::Force, "n2", Duration::ZERO, 10);
+        let page = store.claimable_tasks(&query).await.unwrap();
+        page.iter().map(|c| c.past_deadline).collect::<Vec<_>>()
+    };
+    assert_eq!(overdue().await, [false]);
+    pass.await;
+    assert_eq!(overdue().await, [true]);
+}
+
+#[tokio::test]
+async fn a_scratch_passes_the_deadline_of_a_task_on_every_backend() {
+    let sqlite = SqliteScratch::create().await;
+    exercise_a_passed_deadline(sqlite.store().as_ref(), sqlite.pass_deadline("t1", AGO)).await;
+
+    let Some(surreal) = SurrealScratch::create().await else {
+        return;
+    };
+    surreal
+        .remove_after(async {
+            let store = surreal.store();
+            exercise_a_passed_deadline(store.as_ref(), surreal.pass_deadline("t1", AGO)).await;
         })
         .await;
 }

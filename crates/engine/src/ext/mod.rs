@@ -1,4 +1,5 @@
 mod any;
+mod cancel_token;
 mod classification;
 mod config;
 mod join_handle;
@@ -7,6 +8,7 @@ mod model_config;
 mod pdq_hash_index;
 
 pub(crate) use any::AnyExt;
+pub(crate) use cancel_token::CancelTokenExt;
 pub(crate) use classification::ClassificationExt;
 pub(crate) use config::ConfigExt;
 pub(crate) use join_handle::JoinHandleExt;

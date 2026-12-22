@@ -1,13 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
-use apollo_domain::cancel::CancelToken;
 use apollo_domain::task::WorkClass;
 use tokio::sync::oneshot;
-
-/// How often a run waiting for its slot checks for a cancel.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// The `[app].max_concurrent` run slots: at most that many of this node's
 /// tasks run at once, whatever their models. The others wait in a line per
@@ -43,24 +38,15 @@ impl RunSlots {
         Self::new(u32::MAX, u32::MAX)
     }
 
-    /// A slot for work of `class`, held until it drops; `None` once `cancel`
-    /// fires first.
-    pub(crate) async fn acquire(&self, class: WorkClass, cancel: &CancelToken) -> Option<RunSlot> {
+    /// A slot for work of `class`, held until it drops. Dropping the future
+    /// leaves the line.
+    pub(crate) async fn acquire(&self, class: WorkClass) -> RunSlot {
         let mut waiter = self.join(class);
-        if let Ok(slot) = waiter.slot.try_recv() {
-            return Some(slot);
-        }
-        let mut poll = tokio::time::interval(CANCEL_POLL);
-        loop {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            tokio::select! {
-                biased;
-                // A waiter in line is never dropped by the line.
-                slot = &mut waiter.slot => return slot.ok(),
-                _ = poll.tick() => {}
-            }
+        match (&mut waiter.slot).await {
+            Ok(slot) => slot,
+            // A line keeps its waiters until they have a slot. Were one
+            // dropped, its run must not start without a slot.
+            Err(_) => std::future::pending().await,
         }
     }
 

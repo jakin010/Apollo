@@ -11,7 +11,7 @@ use apollo_domain::{Input, TaskError};
 use apollo_storage::dto::{ClaimQuery, Claimable};
 use apollo_storage::{ClaimMode, StorageError, TaskSpec};
 
-use super::{Contact, Registered, Scheduler};
+use super::{Contact, Registered, RunLease, Scheduler, StopCause};
 use crate::error::EngineError;
 use crate::runner::{Missing, RunEnd};
 
@@ -22,6 +22,15 @@ pub(crate) const MAX_RESUME_ATTEMPTS: u32 = 3;
 /// How long a task this node can't run is left out of its passes, in lease
 /// periods.
 const UNRUNNABLE_LEASES: u32 = 10;
+
+/// When a claim pass runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PassTime {
+    /// At the start, before this process holds any claim.
+    Start,
+    /// While this process may hold claims, also ones it hasn't registered yet.
+    Later,
+}
 
 /// What the takeover passes keep between passes.
 #[derive(Default)]
@@ -46,10 +55,11 @@ impl Takeover {
 }
 
 impl Scheduler {
-    /// Runs a claim pass every [`Scheduler::renew_every`], taking over the
-    /// tasks of instances that stopped (a shared database): every one this
-    /// node may take while it takes work over, its own pinned ones while it
-    /// is drained by hand. While it drains or stops it takes nothing, but
+    /// Runs a [`Scheduler::later_pass`] every [`Scheduler::renew_every`]. It
+    /// takes the tasks whose claim was handed back or given up, and on a
+    /// shared database those of instances that stopped: every one this node
+    /// may take while it takes work over, its own pinned ones while it is
+    /// drained by hand. While it drains or stops it takes nothing, but
     /// keeps reading, so its contact with the database stays current. Ends
     /// once the scheduler stops (see [`Scheduler::hand_back_within`]).
     pub(crate) fn spawn_takeover(&self) -> tokio::task::JoinHandle<()> {
@@ -67,25 +77,33 @@ impl Scheduler {
                     scheduler.keep_in_touch().await;
                     continue;
                 }
-                if let Err(e) = scheduler.claim_pass().await {
+                if let Err(e) = scheduler.later_pass().await {
                     tracing::warn!(error = %e, "could not look for tasks to take over");
                 }
             }
         })
     }
 
-    /// The claims a pass may take: every unfinished task on a database only
-    /// this process uses; on a shared one those nobody holds, and also those
-    /// whose lease lapsed once this node has been in touch with the database
-    /// for a whole lease (a lease that lapsed while the database was out of
-    /// reach for everyone hasn't lapsed for want of its holder).
-    pub(super) fn claim_mode(&self) -> ClaimMode {
-        if !self.shared.store.shared() {
-            ClaimMode::Force
-        } else if self.settled() {
-            ClaimMode::Expired
+    /// The claims a pass at `time` may take. On a database only this process
+    /// uses: at the start those of every unfinished task, since their holder
+    /// is gone; later none, only the tasks nobody holds, since every claim is
+    /// this process's own, lapsed or not. On a shared one the tasks nobody
+    /// holds, and also those whose lease lapsed once this node has been in
+    /// touch with the database for a whole lease (a lease that lapsed while
+    /// the database was out of reach for everyone hasn't lapsed for want of
+    /// its holder).
+    pub(super) fn claim_mode(&self, time: PassTime) -> ClaimMode {
+        if self.shared.store.shared() {
+            if self.settled() {
+                ClaimMode::Expired
+            } else {
+                ClaimMode::Open
+            }
         } else {
-            ClaimMode::Open
+            match time {
+                PassTime::Start => ClaimMode::Force,
+                PassTime::Later => ClaimMode::Open,
+            }
         }
     }
 
@@ -111,8 +129,9 @@ impl Scheduler {
         self.shared.takeover.contact.connected_since(since);
     }
 
-    /// Reads the page of candidates `query` asks for. On a shared database the read waits a lease at
-    /// most; one that fails or times out leaves this node unsettled.
+    /// Reads the page of candidates `query` asks for. The read waits a lease
+    /// at most, unless it is a start's forced one; one that fails or times
+    /// out leaves this node unsettled.
     pub(super) async fn candidates(
         &self, query: &ClaimQuery,
     ) -> Result<Vec<Claimable>, EngineError> {
@@ -131,7 +150,8 @@ impl Scheduler {
     }
 
     /// The tasks this node found it can't run, not long ago: a pass leaves
-    /// them out while they still have to run. Forgets those found longer ago.
+    /// them out while they still have to run (not cancelled, not overdue).
+    /// Forgets those found longer ago.
     pub(super) fn unrunnable_tasks(&self) -> Vec<String> {
         let forget_after = self.shared.lease_ttl * UNRUNNABLE_LEASES;
         let mut unrunnable = self.shared.takeover.unrunnable();
@@ -148,13 +168,18 @@ impl Scheduler {
             .insert(task_id.to_string(), Instant::now());
     }
 
-    /// Why a takeover of `task`, just claimed with its `attempts`, fails it
-    /// instead of running it: its input is local to a node that is gone
+    /// Why a takeover of `task`, just claimed under `lease` with its
+    /// `attempts`, fails it instead of running it, the first that holds: its
+    /// deadline has passed, its input is local to a node that is gone
     /// (`abandoned_pin`), no instance that looked has what is `missing` here,
     /// or it crashed its holders too often. `None`: it runs.
     pub(super) async fn takeover_failure(
-        &self, task: &Task, abandoned_pin: Option<&str>, missing: Option<Missing>, attempts: u32,
+        &self, lease: &RunLease, task: &Task, abandoned_pin: Option<&str>,
+        missing: Option<Missing>, attempts: u32,
     ) -> Option<TaskError> {
+        if lease.stop_cause() == Some(StopCause::Expired) {
+            return Some(task.deadline_error());
+        }
         if let Some(node) = abandoned_pin {
             let input = self.shared.store.task_input(&task.id).await;
             let what = match input {

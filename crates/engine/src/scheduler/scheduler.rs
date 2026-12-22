@@ -221,9 +221,15 @@ impl Scheduler {
     }
 
     /// How long another node's pinned task waits before it counts as
-    /// abandoned.
+    /// abandoned, and a task this node can't run before it counts as one no
+    /// instance can. No time at all on a database only this process uses:
+    /// there is no other instance to wait for.
     pub(super) fn pin_grace(&self) -> Duration {
-        self.shared.lease_ttl * PIN_GRACE_LEASES
+        if self.shared.store.shared() {
+            self.shared.lease_ttl * PIN_GRACE_LEASES
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// What a finish of this node records about its FINISHED event: claimed
@@ -288,6 +294,7 @@ impl Scheduler {
         Registered {
             shared: Arc::clone(&self.shared),
             lease,
+            deadline_timer: None,
         }
     }
 

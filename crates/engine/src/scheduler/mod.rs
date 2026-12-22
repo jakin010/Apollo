@@ -6,7 +6,9 @@
 //! run, and a run with no renewal confirmed for 5/6 of the lease hands its
 //! claim back once the database answers. A lease that lapsed is taken over
 //! by a claim pass, and its task reruns under its stored revision, keeping
-//! the steps an earlier run finished. A node that drains takes no work over;
+//! the steps an earlier run finished. A claim given up is taken again by a
+//! later pass, also on SQLite, where a pass after the start's takes no other
+//! claim. A node that drains takes no work over;
 //! a stop hands its claims back, and a start resumes what a crash left.
 //!
 //! - `scheduler` — [`Scheduler`]: what it runs on, and the runs it holds
@@ -22,7 +24,8 @@
 //!   handed back at once, waiting for the runs, and the stop's hand-back
 //! - `recover`   — startup recovery: the tasks and FINISHED events a stop or
 //!   crash left
-//! - `lease`     — [`RunLease`]: one run's claim, and whether it still holds
+//! - `lease`     — [`RunLease`]: one run's claim, whether it still holds,
+//!   why the run was stopped, and the timer of its task's deadline
 //! - `run_slots` — [`RunSlots`]: the `[app].max_concurrent` run slots,
 //!   and the line of each work class waiting for one
 //! - `renewal`   — renewing the claims, and the deadlines of runs whose
@@ -43,6 +46,6 @@ mod takeover;
 mod tests;
 
 pub(crate) use contact::Contact;
-pub(crate) use lease::{Registered, RunLease};
+pub(crate) use lease::{Registered, RunLease, StopCause};
 pub(crate) use run_slots::{RunSlot, RunSlots};
 pub(crate) use scheduler::Scheduler;

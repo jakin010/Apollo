@@ -346,10 +346,17 @@ impl Fixture {
         self.scheduler.runs().len()
     }
 
+    /// The run of task `id` going on here, if any.
+    #[cfg(test)]
+    pub(crate) fn run_of(&self, id: &str) -> Option<Arc<crate::scheduler::RunLease>> {
+        self.scheduler.run_of(id)
+    }
+
     /// Startup recovery, as a server runs it once before serving: sends the
     /// FINISHED events a crash stranded, resumes the unfinished tasks this
-    /// node may take (on SQLite every one) and, on a shared database, starts
-    /// the takeover loop, which runs until [`Fixture::stop`] or the end of
+    /// node may take (on SQLite every one), then starts the takeover loop,
+    /// which keeps looking for tasks nobody holds (on a shared database also
+    /// for those whose lease lapsed) until [`Fixture::stop`] or the end of
     /// the runtime. Returns how many tasks it resumed.
     pub async fn recover(&self) -> Result<usize, EngineError> {
         self.scheduler.recover().await

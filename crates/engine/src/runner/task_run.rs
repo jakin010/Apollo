@@ -49,7 +49,7 @@ impl<'a> TaskRun<'a> {
         }
     }
 
-    /// Holds `slot` until the run is dropped; `None` for a run cancelled
+    /// Holds `slot` until the run is dropped; `None` for a run stopped
     /// before it got one.
     pub(crate) fn with_slot(mut self, slot: Option<RunSlot>) -> Self {
         self._slot = slot;

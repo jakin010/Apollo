@@ -3,7 +3,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{RequestKey, RunProfile, StepResult, TaskError, TaskKind, TaskState, WorkClass};
+use super::{
+    ErrorKind, RequestKey, RunProfile, StepResult, TaskError, TaskKind, TaskState, WorkClass,
+};
 use crate::judgement::Judgement;
 use crate::plan::StepName;
 use crate::subject::{FieldName, JudgeName};
@@ -102,6 +104,27 @@ impl Task {
         self.request_id
             .as_ref()
             .map(|request_id| RequestKey::new(self.owner.clone(), request_id.clone()))
+    }
+
+    /// Why the task failed once its deadline passed: every instance gives the
+    /// same text. The seconds it names are counted from `created_at`, which
+    /// the submitting process's clock set, to `deadline_at`, which the
+    /// database's did, so they can be off by a second and by the difference
+    /// between the clocks.
+    pub fn deadline_error(&self) -> TaskError {
+        let length = self
+            .deadline_at
+            .map(|at| format!(" of {} s", at.saturating_sub(self.created_at).max(1)))
+            .unwrap_or_default();
+        let judge = self
+            .judge
+            .as_ref()
+            .map(|judge| format!(" for judge `{judge}`"))
+            .unwrap_or_default();
+        TaskError::new(
+            ErrorKind::Timeout,
+            format!("the deadline{length}{judge} passed"),
+        )
     }
 }
 

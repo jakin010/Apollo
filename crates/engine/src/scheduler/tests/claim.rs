@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, StepState, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, MediaKind};
@@ -38,22 +37,27 @@ fn submit_and_scheduler(store: &Arc<dyn Storage>, live: &Arc<Live>) -> (Submit, 
     let scheduler = Scheduler::new(
         Arc::clone(store),
         Arc::clone(live),
-        admission.clone(),
+        admission,
         uploads.dir().to_path_buf(),
         NODE,
         PROCESS,
         LONG,
     );
-    let submit = Submit::new(
+    (submit_to(store, live, &scheduler), scheduler)
+}
+
+/// A submission that stores its tasks through `store` and hands them to
+/// `scheduler`, sharing its admission.
+fn submit_to(store: &Arc<dyn Storage>, live: &Live, scheduler: &Scheduler) -> Submit {
+    Submit::new(
         Arc::clone(store),
-        uploads,
-        admission,
+        Uploads::from_config(&live.config),
+        scheduler.admission().clone(),
         NODE,
         PROCESS,
         LONG,
         Arc::new(scheduler.clone()),
-    );
-    (submit, scheduler)
+    )
 }
 
 async fn image_submission(submit: &Submit) -> ClassifySubmission {
@@ -97,6 +101,40 @@ async fn a_submitted_task_runs_under_the_claim_its_submission_took() {
             "its place is given back"
         );
         assert_eq!(scratch.attempts(&classified.id).await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pass_leaves_a_submission_that_is_stored_and_not_registered_yet() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, _folders) = tiny("");
+        let inner = scratch.store();
+        let (_, scheduler) = submit_and_scheduler(&inner, &live);
+        // The create lands, and its answer is late.
+        let (store, gate) = stalled(Arc::clone(&inner), false);
+        let submit = submit_to(&store, &live, &scheduler);
+        let submission = image_submission(&submit).await;
+        gate.shut_after("create_task", true);
+        let classifying = tokio::spawn({
+            let live = Arc::clone(&live);
+            async move { submit.classify(&live, submission, None).await }
+        });
+        assert!(until(Duration::from_secs(30), || gate.is_shut()).await);
+        let states = inner.count_tasks_by_state().await.unwrap();
+        assert!(states.contains(&(TaskState::Queued, 1)), "{states:?}");
+        assert!(scheduler.runs().is_empty());
+
+        assert!(scheduler.later_pass().await.unwrap().is_empty());
+        assert!(scheduler.runs().is_empty(), "{}", scratch.name());
+
+        gate.open();
+        let classified = classifying.await.unwrap().unwrap();
+        let task = finished(inner.as_ref(), &classified.id).await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        assert_eq!(scratch.attempts(&classified.id).await, 0);
+        idle(&scheduler).await;
+        assert_eq!(scheduler.admission().in_flight(), 0);
     })
     .await;
 }
@@ -543,9 +581,7 @@ async fn a_run_waits_for_its_slot_in_the_line_of_its_tasks_class() {
     let scheduler =
         scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
     let slots = scheduler.run_slots();
-    let held = slots
-        .acquire(WorkClass::Interactive, &CancelToken::new())
-        .await;
+    let held = slots.acquire(WorkClass::Interactive).await;
 
     // The bulk task asks first and still runs last.
     let register = |id: &str| scheduler.register(id, ours.token.into(), Instant::now(), false);

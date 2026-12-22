@@ -176,6 +176,24 @@ impl SurrealScratch {
         assert_eq!(expired.len(), 1, "the task record");
     }
 
+    /// Set a task's deadline to `ago` ago on the database clock, whether it
+    /// had one or not.
+    pub async fn pass_deadline(&self, task_id: &str, ago: Duration) {
+        let passed: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET deadline_at = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("passing a deadline")
+            .take(0)
+            .expect("passing a deadline");
+        assert_eq!(passed.len(), 1, "the task record");
+    }
+
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and
     /// whether it is still running on the database clock.
     pub async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {

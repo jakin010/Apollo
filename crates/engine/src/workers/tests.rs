@@ -476,6 +476,45 @@ async fn a_fired_token_is_answered_as_cancelled_without_loading_or_running() {
     );
 }
 
+#[tokio::test]
+async fn a_cancel_ends_the_wait_for_a_load_that_goes_on_for_the_next_caller() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (gate, gate_rx) = mpsc::channel::<()>();
+    let h = Arc::new(
+        ModelHandle::spawn(
+            spec("test", 4, false),
+            Box::new(move |_: &Device| {
+                entered_tx.send(()).unwrap();
+                gate_rx.recv().unwrap();
+                Ok(LoadedModel::ImageToText(Box::new(SlowReader {
+                    ms_per_image: 0,
+                })))
+            }),
+        )
+        .unwrap(),
+    );
+    let cancel = go();
+    let waiting = {
+        let (h, cancel) = (Arc::clone(&h), cancel.clone());
+        tokio::spawn(async move { h.ensure_loaded(&cancel).await })
+    };
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the cancel ends the wait")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Cancelled), "{err:?}");
+    assert_eq!(h.snapshot().loads, 0, "the load is still held");
+
+    gate.send(()).unwrap();
+    h.ensure_loaded(&go()).await.unwrap();
+    assert_eq!(h.snapshot().loads, 1);
+}
+
 /// Classifies like [`FakeText`], but tells `entered` how many texts each
 /// call got and waits for `gate` before answering. A cancellable call then
 /// stops if the token it was handed fired while it waited.

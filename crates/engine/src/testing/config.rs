@@ -21,6 +21,17 @@ pub(crate) const CLASSIFY: &str = r#"
     steps = [{ model = "vit" }]
 "#;
 
+/// A config whose `classify` runs `other`, and that has no `vit`.
+pub(crate) const WITHOUT_VIT: &str = r#"
+    [models.other]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.classify.stages]]
+    steps = [{ model = "other" }]
+"#;
+
 /// The tiny vits `zeta` and `alpha` in the plan `ordered`, `zeta` first:
 /// the plan's order is not its steps' names' order. `zeta` fires on both
 /// labels at any score.

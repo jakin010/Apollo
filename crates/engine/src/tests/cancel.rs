@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, WorkClass};
+use apollo_domain::task::{RunProfile, StepState, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
+use apollo_storage::store::Storage;
 
 use crate::error::{EngineError, Overload};
 use crate::lifecycle::{Engine, Lifecycle};
@@ -20,6 +21,7 @@ use crate::testing::config::{CLASSIFY, config_in};
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::ppm;
+use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -49,9 +51,25 @@ async fn held_engine(
 ) -> Engine {
     let config = Arc::new(config(folders, scratch, toml));
     let store = apollo_storage::store::open(&config.database).await.unwrap();
+    engine_on(config, store, held)
+}
+
+/// The handle over `config` on `store`, `vit`'s loads waiting for `held`.
+fn engine_on(config: Arc<Config>, store: Arc<dyn Storage>, held: &HeldLoad) -> Engine {
     let lifecycle = Lifecycle::new();
     lifecycle.serving();
     engine_with_load_hook(config, store, None, "node".into(), lifecycle, held.hook())
+}
+
+/// Waits until a run waits at the held load.
+async fn reached(held: &HeldLoad) {
+    tokio::time::timeout(WAIT, async {
+        while held.held() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run waits at the load");
 }
 
 /// Classify of a tiny image under the plan `classify`; the task's id.
@@ -89,13 +107,7 @@ async fn cancel_ends_a_running_task_and_never_overwrites_a_finished_one() {
         let held = HeldLoad::new("vit");
         let engine = held_engine(&folders, scratch, CLASSIFY, &held).await;
         let running = classify(&engine).await.unwrap();
-        tokio::time::timeout(WAIT, async {
-            while held.held() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the run waits at the load");
+        reached(&held).await;
 
         engine.cancel(&running).await.unwrap();
         held.release();
@@ -127,6 +139,41 @@ async fn cancel_ends_a_running_task_and_never_overwrites_a_finished_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_ends_the_wait_for_a_load_and_the_next_task_runs_once_it_ends() {
+    let folders = folders();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let held = HeldLoad::new("vit");
+        let engine = held_engine(&folders, scratch, CLASSIFY, &held).await;
+        let inspect = engine.inspect();
+        let waiting = classify(&engine).await.unwrap();
+        reached(&held).await;
+
+        engine.cancel(&waiting).await.unwrap();
+        // The load is still held.
+        let task = engine.wait_for(&waiting, WAIT).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Cancelled, "{name}");
+        let states: Vec<StepState> = inspect
+            .results(&waiting)
+            .await
+            .into_iter()
+            .map(|(_, update)| update.state)
+            .collect();
+        assert_eq!(states, [StepState::Cancelled], "{name}");
+        inspect.idle().await;
+
+        let next = classify(&engine).await.unwrap();
+        held.release();
+        let task = engine.wait_for(&next, WAIT).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Completed, "{name}");
+        assert_eq!(held.held(), 1, "{name}: the load went on for the next task");
+        inspect.idle().await;
+        engine.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_task_cancelled_while_its_model_load_waits_ends_cancelled_when_the_load_then_fails() {
     let folders = folders();
     Scratch::on_every_backend(async |scratch: &Scratch| {
@@ -136,13 +183,7 @@ async fn a_task_cancelled_while_its_model_load_waits_ends_cancelled_when_the_loa
         let weights = folders.models().join("vit").join("model.safetensors");
         let kept = std::fs::read(&weights).unwrap();
         let waiting = classify(&engine).await.unwrap();
-        tokio::time::timeout(WAIT, async {
-            while held.held() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the run waits at the load");
+        reached(&held).await;
 
         // The cancel comes first; the load fails after it.
         engine.cancel(&waiting).await.unwrap();
@@ -202,7 +243,9 @@ async fn a_task_s_upload_is_removed_once_its_run_ends_cancelled_completed_or_fai
     let folders = folders();
     let scratch = Scratch::sqlite().await;
     let held = HeldLoad::new("vit");
-    let engine = held_engine(&folders, &scratch, CLASSIFY, &held).await;
+    let (store, gate) = Stalled::new(scratch.store());
+    let config = Arc::new(config(&folders, &scratch, CLASSIFY));
+    let engine = engine_on(config, Arc::new(store), &held);
     let inspect = engine.inspect();
     let finished = |id: String, upload: PathBuf| {
         let (engine, inspect) = (engine.clone(), &inspect);
@@ -216,15 +259,11 @@ async fn a_task_s_upload_is_removed_once_its_run_ends_cancelled_completed_or_fai
     // Cancelled while its run waits at the load: the upload stays until the
     // run ends.
     let (id, upload) = staged(&engine, ppm(8, 8, 1)).await.unwrap();
-    tokio::time::timeout(WAIT, async {
-        while held.held() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the run waits at the load");
+    reached(&held).await;
+    gate.hold_call("finish_task");
     engine.cancel(&id).await.unwrap();
     assert!(upload.exists());
+    gate.release_call();
     held.release();
     assert_eq!(finished(id, upload).await, (TaskState::Cancelled, false));
 

@@ -5,19 +5,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::Lease;
-use apollo_storage::dto::TaskInput;
+use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::store::Storage;
+use apollo_storage::{ClaimMode, Lease};
 
 use crate::admission::Admission;
 use crate::live::Live;
-use crate::scheduler::Scheduler;
+use crate::scheduler::takeover::MAX_RESUME_ATTEMPTS;
+use crate::scheduler::{RunLease, Scheduler};
 use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::recorder::RECORDER_TARGET;
 use crate::testing::stalled::{StallGate, Stalled};
 use crate::testing::store::Scratch;
 
@@ -88,7 +89,7 @@ pub(super) async fn plant_bulk(
         class: WorkClass::Bulk,
         ..Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None)
     };
-    plant_task(store, folders, task, lease, None).await
+    plant_task(store, folders, task, None, lease, None).await
 }
 
 /// Stores the plan `plan` of `live` and returns its revision.
@@ -106,13 +107,34 @@ pub(super) async fn plant_revision(
     lease: Option<&Lease<'_>>, pin: Option<&str>,
 ) -> Task {
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    plant_task(store, folders, task, lease, pin).await
+    plant_task(store, folders, task, None, lease, pin).await
 }
 
-/// Stores `task` over an upload.
+/// [`plant_plan`] for a task nobody holds that has to finish within
+/// `deadline` of now; as stored.
+pub(super) async fn plant_due(
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, plan: &str,
+    deadline: Duration,
+) -> Task {
+    let revision = put_plan(store, live, plan).await;
+    let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
+    let secret = SubjectSecret::for_try();
+    let due = NewJudge {
+        subject_key_hash: secret.subject_key_hash("user-1"),
+        secret_id: secret.id().clone(),
+        deadline,
+        refs: Vec::new(),
+    };
+    plant_task(store, folders, task, Some(&due), None, None).await;
+    let task = store.get_task(id).await.unwrap().unwrap();
+    assert!(task.deadline_at.is_some(), "{id} has no deadline");
+    task
+}
+
+/// Stores `task` over an upload, with the deadline of `judge`.
 async fn plant_task(
-    store: &dyn Storage, folders: &TinyFolders, task: Task, lease: Option<&Lease<'_>>,
-    pin: Option<&str>,
+    store: &dyn Storage, folders: &TinyFolders, task: Task, judge: Option<&NewJudge>,
+    lease: Option<&Lease<'_>>, pin: Option<&str>,
 ) -> Task {
     let path = uploads(folders).join(format!("{}.ppm", task.id));
     std::fs::write(&path, ppm(task.id.len() as u32)).unwrap();
@@ -121,10 +143,45 @@ async fn plant_task(
         kind: MediaKind::Image,
     };
     store
-        .create_task(&task, &TaskInput::new(input), None, lease, pin)
+        .create_task(&task, &TaskInput::new(input), judge, lease, pin)
         .await
         .unwrap();
     task
+}
+
+/// Another node takes the claim on `id` over.
+pub(super) async fn take_over(store: &dyn Storage, id: &str) {
+    let other = Lease::new("other", OTHER_NODE, PROCESS, LONG);
+    let claim = store
+        .claim_task(id, &other, ClaimMode::Force, Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(claim.is_some(), "{id} can't be taken over");
+}
+
+/// Holders crash after claiming `id`, one after the other, until the next
+/// claim is one too many.
+pub(super) async fn crash_too_often(store: &dyn Storage, id: &str) {
+    for n in 1..=MAX_RESUME_ATTEMPTS {
+        let token = format!("crash-{n}");
+        let lease = Lease::new(&token, OTHER_NODE, PROCESS, LONG);
+        let claim = store
+            .claim_task(id, &lease, ClaimMode::Force, Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(claim.expect("the claim").attempts, n);
+    }
+}
+
+/// The run of `id`, once it waits for the slot another run holds.
+pub(super) async fn waiting_for_slot(scheduler: &Scheduler, id: &str) -> Arc<RunLease> {
+    assert_eq!(scheduler.claim_pass().await.unwrap(), [id]);
+    let slots = scheduler.run_slots();
+    assert!(
+        until(Duration::from_secs(30), || slots.snapshot() == (1, 1, 1)).await,
+        "the run never waited for a slot"
+    );
+    scheduler.run_of(id).expect("the run")
 }
 
 /// Waits up to `limit` for `done`.
@@ -188,10 +245,61 @@ pub(super) fn shared_store(scratch: &Scratch) -> (Arc<dyn Storage>, StallGate) {
     stalled(scratch.store(), true)
 }
 
-/// The tiny vit's snapshot with the plan `classify`, webhooks going to the
-/// [`Recorder`]'s receiver, shared, and its folders.
+/// The tiny vit's snapshot with the plan `classify`, webhooks on,
+/// shared, and its folders.
 pub(super) fn tiny_with_webhooks() -> (Arc<Live>, TinyFolders) {
-    let mut tiny = TinyLive::new(CLASSIFY);
-    tiny.live.webhook_target = Some(RECORDER_TARGET.to_string());
+    TinyLive::new(CLASSIFY).with_webhooks().into_shared()
+}
+
+/// The claim of an instance that crashed while running the task.
+pub(super) const CRASHED: &str = "crashed";
+
+/// Another node's process that held its tasks and stopped renewing them.
+pub(super) fn crashed() -> Lease<'static> {
+    Lease::new(CRASHED, OTHER_NODE, "process-0", LONG)
+}
+
+/// The pin's grace of a scheduler with a [`LONG`] lease, and a minute.
+pub(super) const PAST_THE_GRACE: Duration = Duration::from_secs(60 * 10 + 60);
+
+/// A scheduler for `node` that has been in touch with the database for a
+/// whole lease: its passes take lapsed leases over.
+pub(super) fn settled(
+    store: Arc<dyn Storage>, live: &Arc<Live>, folders: &TinyFolders, node: &str,
+) -> Scheduler {
+    let scheduler = scheduler(store, live, folders, node, LONG);
+    scheduler.connected_since(Instant::now() - LONG);
+    assert!(scheduler.settled());
+    scheduler
+}
+
+/// Takes the only place for work of each of `classes`, as the running tasks
+/// `interactive` and `bulk`.
+pub(super) fn fill(admission: &Admission, live: &Live, classes: &[WorkClass]) {
+    for &class in classes {
+        let place = admission.admit(live, class, &[]).unwrap();
+        admission.hold(class.as_str(), place);
+    }
+}
+
+/// A snapshot of `config` with one place for each class of work.
+pub(super) fn one_place_each(config: &str) -> (Arc<Live>, TinyFolders) {
+    let mut tiny = TinyLive::new(&format!("[app]\nmax_pending = 1\n{config}"));
+    tiny.live.max_pending_bulk = 1;
     tiny.into_shared()
+}
+
+/// Stores the task `id` of `class`, running `live`'s plan `classify`, whose
+/// holder crashed and whose lease lapsed a second ago: within the grace.
+pub(super) async fn plant_lapsed(
+    scratch: &Scratch, live: &Live, folders: &TinyFolders, id: &str, class: WorkClass,
+) {
+    let store = scratch.store();
+    match class {
+        WorkClass::Interactive => {
+            plant(store.as_ref(), live, folders, id, Some(&crashed()), None).await
+        }
+        WorkClass::Bulk => plant_bulk(store.as_ref(), live, folders, id, Some(&crashed())).await,
+    };
+    scratch.expire_lease(id, Duration::from_secs(1)).await;
 }

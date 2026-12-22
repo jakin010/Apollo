@@ -15,6 +15,7 @@ use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, WorkerSpec};
 use crate::dto::WorkerSnapshot;
 use crate::error::EngineError;
+use crate::ext::CancelTokenExt;
 use crate::metrics::ModelDevice;
 
 /// Async-side handle to a model worker.
@@ -90,7 +91,8 @@ impl ModelHandle {
     }
 
     /// Wait until the model's weights are loaded and return its input shape.
-    /// Cheap when already resident.
+    /// Cheap when already resident. A cancel ends the wait; a load already
+    /// begun goes on in the worker.
     pub(crate) async fn ensure_loaded(
         &self, cancel: &CancelToken,
     ) -> Result<InputShape, EngineError> {
@@ -101,7 +103,10 @@ impl ModelHandle {
                 reply,
             })
             .map_err(|_| EngineError::WorkerGone)?;
-        rx.await.map_err(|_| EngineError::WorkerGone)?
+        cancel
+            .unless_fired(rx)
+            .await?
+            .map_err(|_| EngineError::WorkerGone)?
     }
 
     #[cfg(test)]

@@ -106,6 +106,15 @@ impl Scratch {
         }
     }
 
+    /// Sets the task's deadline to `ago` before the database's now, whether
+    /// it had one or not.
+    pub(crate) async fn pass_deadline(&self, task_id: &str, ago: Duration) {
+        match self {
+            Self::Sqlite(scratch) => scratch.pass_deadline(task_id, ago).await,
+            Self::Surreal(scratch) => scratch.pass_deadline(task_id, ago).await,
+        }
+    }
+
     /// The holder of the task's outbox row, and whether its claim is still
     /// ahead of the database clock.
     pub(crate) async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {

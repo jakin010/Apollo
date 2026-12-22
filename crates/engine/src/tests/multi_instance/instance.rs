@@ -105,8 +105,8 @@ impl<N: Send + Sync + 'static> Instance<N> {
 }
 
 impl Instance {
-    /// The startup step that resumes unfinished tasks (and on a shared
-    /// database starts the takeover loop); how many it resumed.
+    /// The startup step that resumes unfinished tasks and starts the
+    /// takeover loop; how many it resumed.
     pub(super) async fn recover(&self) -> usize {
         self.on(|f| async move { f.recover().await.unwrap() }).await
     }
@@ -215,8 +215,8 @@ impl Instance<Engine> {
         &self.fixture
     }
 
-    /// The startup step that resumes unfinished tasks (and on a shared
-    /// database starts the takeover loop); how many it resumed.
+    /// The startup step that resumes unfinished tasks and starts the
+    /// takeover loop; how many it resumed.
     pub(super) async fn recover(&self) -> usize {
         self.on(|e| async move { e.recover().await.unwrap() }).await
     }

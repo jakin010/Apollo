@@ -1,6 +1,6 @@
 use super::{
-    Basis, Input, MediaKind, Progress, RedactedSource, RequestKey, RunProfile, SkipReason,
-    StepResult, StepState, Task, TaskError, TaskKind, TaskState, Url, WorkClass,
+    Basis, ErrorKind, Input, MediaKind, Progress, RedactedSource, RequestKey, RunProfile,
+    SkipReason, StepResult, StepState, Task, TaskError, TaskKind, TaskState, Url, WorkClass,
 };
 use crate::judgement::{Coverage, JudgedLabel, JudgedSet, Judgement, SetAbout, SetKind};
 use crate::plan::{StepName, ValueRef};
@@ -636,5 +636,32 @@ fn debug_of_a_judge_task_shows_its_judge_class_and_deadline_but_no_score() {
         ] {
             assert!(shown.contains(part), "no `{part}` in {shown}");
         }
+    }
+}
+
+#[test]
+fn a_deadline_error_names_the_seconds_and_the_judge() {
+    let mut task = judge_task();
+    task.created_at = 1_700_000_000;
+    let error = task.deadline_error();
+    assert_eq!(error.kind, ErrorKind::Timeout);
+    assert_eq!(
+        error.message,
+        "the deadline of 600 s for judge `profiles` passed"
+    );
+    task.judge = None;
+    assert_eq!(
+        task.deadline_error(),
+        TaskError::new(ErrorKind::Timeout, "the deadline of 600 s passed")
+    );
+}
+
+#[test]
+fn a_deadline_error_names_at_least_one_second() {
+    let mut task = classify_task();
+    task.created_at = 1_700_000_000;
+    for deadline_at in [1_700_000_001, 1_700_000_000, 1_699_999_990] {
+        task.deadline_at = Some(deadline_at);
+        assert_eq!(task.deadline_error().message, "the deadline of 1 s passed");
     }
 }

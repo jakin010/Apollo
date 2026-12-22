@@ -11,7 +11,8 @@ use apollo_storage::{ClaimMode, Delivery, Fence, StorageError};
 use tokio::task::JoinHandle;
 
 use super::drain::Scope;
-use super::{Registered, Scheduler};
+use super::takeover::PassTime;
+use super::{Registered, RunLease, Scheduler, StopCause};
 use crate::error::{EngineError, Overload};
 use crate::live::Live;
 use crate::runner::{RunEnd, TaskRun};
@@ -19,8 +20,8 @@ use crate::runner::{RunEnd, TaskRun};
 /// Candidates read per page of a claim pass.
 pub(super) const PAGE: usize = 64;
 
-/// Pages a claim pass reads at most on a shared database (a forced one reads
-/// them all).
+/// Pages a claim pass reads at most (a forced one, at a start on SQLite,
+/// reads them all).
 pub(super) const PASS_PAGES: usize = 4;
 
 /// How often a run whose store failed is tried, its claim kept, before its
@@ -41,21 +42,24 @@ enum Taken {
 }
 
 impl Scheduler {
-    /// One claim pass: claims and starts the tasks this node may take,
-    /// oldest first, up to its room, and returns the ids taken. On a shared
-    /// database those are the tasks never claimed or handed back and, once
-    /// this node is settled (see [`Scheduler::claim_mode`]), those whose
-    /// lease lapsed: a takeover. Such a pass reads [`PASS_PAGES`] pages at
-    /// most, each read waiting a lease at most, and leaves another node's
-    /// pinned task to its node for the pin's grace. On a database only this
-    /// process uses (SQLite, at startup) every unfinished task is taken,
-    /// whoever held it. One pass runs at a time.
+    /// The claim pass of a start: claims and starts the tasks this node may
+    /// take, oldest first, up to its room, and returns the ids taken. On a
+    /// database only this process uses (SQLite) those are all the unfinished
+    /// ones, whoever held them, so no claim may be this process's own yet.
+    /// On a shared one it is a [`Scheduler::later_pass`].
+    ///
+    /// A later pass takes the tasks never claimed or handed back and, on a
+    /// shared database once this node is settled (see
+    /// [`Scheduler::claim_mode`]), those whose lease lapsed: a takeover. It
+    /// reads [`PASS_PAGES`] pages at most, each read waiting a lease at most,
+    /// and leaves another node's pinned task to its node for the pin's grace
+    /// ([`Scheduler::pin_grace`]). One pass runs at a time.
     ///
     /// A task this node takes that it didn't admit takes a place in its
-    /// admission: under the limits for new work on a shared database, unless
-    /// its input is local here (it was admitted here before), its cancel was
-    /// requested, or the takeover fails it; as resumed, whatever the limits,
-    /// after a restart.
+    /// admission: under the limits for new work, unless its input is local
+    /// here (it was admitted here before), its cancel was requested, or the
+    /// takeover fails it; as resumed, whatever the limits, at a start on a
+    /// database only this process uses.
     ///
     /// Every pass starts out asking for both classes of work. At the first
     /// refusal by a class's limit it stops asking for that class: later pages
@@ -72,8 +76,12 @@ impl Scheduler {
     /// when nobody has held it for that long and this node lacks a model it
     /// needs or its judge; a task this node lacks one for is otherwise left
     /// out of its passes for a while, for an instance that has it, unless its
-    /// cancel is requested meanwhile. Where no other instance exists, a task
-    /// whose judge is missing fails at once.
+    /// cancel is requested or its deadline passes meanwhile. A passed deadline
+    /// fails the task before any of these is looked at, and a requested cancel
+    /// comes before the deadline. Where no other instance exists, a task
+    /// whose judge is missing fails at once, one that lacks a model runs up to
+    /// it, and an input pinned to another node is read like any other: it is
+    /// this machine's, under an earlier name.
     ///
     /// A node that drains or stops takes nothing, and one drained by hand
     /// only its own pinned tasks, reading every page for them: nobody else
@@ -84,12 +92,22 @@ impl Scheduler {
     ///
     /// [`MAX_RESUME_ATTEMPTS`]: super::takeover::MAX_RESUME_ATTEMPTS
     pub(crate) async fn claim_pass(&self) -> Result<Vec<String>, EngineError> {
+        self.pass(PassTime::Start).await
+    }
+
+    /// A claim pass at any time after the start's
+    /// ([`Scheduler::claim_pass`]): it takes no claim this process may hold.
+    pub(super) async fn later_pass(&self) -> Result<Vec<String>, EngineError> {
+        self.pass(PassTime::Later).await
+    }
+
+    async fn pass(&self, time: PassTime) -> Result<Vec<String>, EngineError> {
         let _pass = self.shared.takeover.pass.lock().await;
         let mut taken = Vec::new();
         let Some(scope) = self.scope() else {
             return Ok(taken);
         };
-        let mode = self.claim_mode();
+        let mode = self.claim_mode(time);
         let mut after: Option<TaskCursor> = None;
         let mut looked_again = false;
         let mut pages = 0;
@@ -142,7 +160,7 @@ impl Scheduler {
                 if scope == Scope::Pinned && !candidate.pinned_here {
                     continue;
                 }
-                if full.contains(&candidate.class) && Self::needs_room(&candidate) {
+                if full.contains(&candidate.class) && self.needs_room(&candidate) {
                     continue;
                 }
                 match self.claim(&candidate, mode, scope).await {
@@ -160,15 +178,18 @@ impl Scheduler {
     }
 
     /// Whether `candidate` is only taken with room for its class, as far as
-    /// its row tells: a Classify to run, not to end, that wasn't admitted
-    /// here before. One nobody has held for the grace may lack a model
-    /// everywhere, and is then failed without room.
-    fn needs_room(candidate: &Claimable) -> bool {
+    /// its row tells: a Classify to run, not to end (cancelled, overdue), that
+    /// wasn't admitted here before. On a shared database one nobody has held
+    /// for the grace may need none: its input may be gone, or its model
+    /// missing everywhere, and it is then failed.
+    fn needs_room(&self, candidate: &Claimable) -> bool {
+        let may_only_fail =
+            self.shared.store.shared() && (candidate.stale || candidate.abandoned_pin.is_some());
         candidate.kind == TaskKind::Classify
             && candidate.state != TaskState::Cancelled
-            && candidate.abandoned_pin.is_none()
+            && !candidate.past_deadline
             && !candidate.pinned_here
-            && !candidate.stale
+            && !may_only_fail
     }
 
     /// Claims and starts one candidate, if this node may, or fails it if a
@@ -177,6 +198,8 @@ impl Scheduler {
     async fn claim(&self, candidate: &Claimable, mode: ClaimMode, scope: Scope) -> Taken {
         let shared = &self.shared;
         let force = mode == ClaimMode::Force;
+        // Whether another instance may have what this one lacks.
+        let others = shared.store.shared();
         // A cancelled task only needs finishing, as cancelled: no plan, input
         // or room needed.
         let finishing = candidate.state == TaskState::Cancelled;
@@ -184,7 +207,7 @@ impl Scheduler {
         let abandoned = candidate
             .abandoned_pin
             .as_deref()
-            .filter(|_| !force && !finishing);
+            .filter(|_| others && !finishing);
         // Only a read, so a drain may drop it.
         let read = tokio::select! {
             read = shared.store.get_task(&candidate.id) => read,
@@ -202,7 +225,7 @@ impl Scheduler {
         let live = self.live();
         let reading = self.task_run(Arc::clone(&live), &task, Fence::Unchecked, &cancel);
         // Only ended, whatever it needs.
-        let ending = finishing || abandoned.is_some();
+        let ending = finishing || candidate.past_deadline || abandoned.is_some();
         // A plan that can't be read takes a place for the task alone, and
         // its run fails the task.
         let plan = if ending {
@@ -220,7 +243,7 @@ impl Scheduler {
         let missing = if ending {
             None
         } else {
-            match reading.missing(plan.as_ref().filter(|_| !force)).await {
+            match reading.missing(plan.as_ref().filter(|_| others)).await {
                 Ok(missing) => missing,
                 Err(e) => {
                     tracing::warn!(task = %task.id, error = %e, "could not read a task's results to claim it");
@@ -228,7 +251,7 @@ impl Scheduler {
                 }
             }
         };
-        if let Some(missing) = missing.as_ref().filter(|_| !force && !candidate.stale) {
+        if let Some(missing) = missing.as_ref().filter(|_| others && !candidate.stale) {
             tracing::info!(task = %task.id, %missing, "what the task needs is not configured here; leaving it for another instance");
             self.leave_unrunnable(&task.id);
             return Taken::No;
@@ -260,7 +283,10 @@ impl Scheduler {
         }
         let token = uuid::Uuid::new_v4().to_string();
         let sent = Instant::now();
-        let Claim { attempts, .. } = match shared
+        let Claim {
+            attempts,
+            deadline_in,
+        } = match shared
             .store
             .claim_task(&task.id, &self.lease(&token), mode, self.pin_grace())
             .await
@@ -274,12 +300,18 @@ impl Scheduler {
             }
         };
         shared.admission.hold(&task.id, reservation);
-        let registered = self.register(&task.id, token, sent, candidate.pinned_here);
+        let mut registered = self.register(&task.id, token, sent, candidate.pinned_here);
+        // The cancel comes before the deadline: the first cause stays.
         if finishing {
-            registered.lease.cancel.cancel();
-        } else if let Some(error) = self
-            .takeover_failure(&task, abandoned, missing, attempts)
-            .await
+            registered.lease.stop(StopCause::Cancelled);
+        }
+        if let Some(left) = deadline_in {
+            registered.arm_deadline(left);
+        }
+        if !finishing
+            && let Some(error) = self
+                .takeover_failure(&registered.lease, &task, abandoned, missing, attempts)
+                .await
         {
             if !self.taking(scope) {
                 // Failing it takes a few writes: once draining, it is handed
@@ -357,11 +389,15 @@ impl Scheduler {
         let shared = &self.shared;
         let lease = &registered.lease;
         // One of the `[app].max_concurrent` slots, which the run holds until
-        // its task is finished; a run cancelled (or whose claim is lost)
-        // while it waits needs none. The task stays queued meanwhile, its
-        // claim renewed, so a drain hands it back as a run that hasn't begun.
-        let slot = self.run_slots.acquire(task.class, &lease.cancel).await;
-        if !lease.cancel.is_cancelled()
+        // its task is finished; a run stopped while it waits leaves its line
+        // and needs none. The task stays queued meanwhile, its claim renewed,
+        // so a drain hands it back as a run that hasn't begun.
+        let slot = tokio::select! {
+            biased;
+            () = lease.stopped() => None,
+            slot = self.run_slots.acquire(task.class) => Some(slot),
+        };
+        if lease.stop_cause().is_none()
             && !shared
                 .store
                 .set_task_state(&task.id, TaskState::Processing, lease.fence())
@@ -377,17 +413,14 @@ impl Scheduler {
         let run = self
             .task_run(self.live(), task, lease.fence(), &lease.cancel)
             .with_slot(slot);
-        // A task cancelled before its run is finished as cancelled without
+        // A task cancelled or overdue before its run is finished without
         // reading its plan or input.
-        let outcome = if lease.cancel.is_cancelled() {
+        let outcome = if lease.stop_cause().is_some() {
             Ok(RunEnd::Cancelled)
         } else {
             run.run().await
         };
         let end = match outcome {
-            // Stopped because the claim is gone: whatever it ended as, it
-            // has nothing to finish.
-            Ok(_) if lease.lost() => RunEnd::Lost,
             Ok(end) => end,
             Err(e) if Self::fails_the_task(&e) => {
                 tracing::warn!(task = %task.id, error = %e, "the task can't run anywhere; failing it");
@@ -395,7 +428,7 @@ impl Scheduler {
             }
             Err(e) => return Err(e),
         };
-        self.finish(&run, end).await
+        self.finish(lease, &run, end).await
     }
 
     /// A run of `task` on `live`, without a slot.
@@ -420,14 +453,19 @@ impl Scheduler {
     pub(super) async fn finish_run(&self, registered: &Registered, task: &Task, end: RunEnd) {
         let lease = &registered.lease;
         let run = self.task_run(self.live(), task, lease.fence(), &lease.cancel);
-        if let Err(e) = self.finish(&run, end).await {
+        if let Err(e) = self.finish(lease, &run, end).await {
             tracing::warn!(task = %task.id, error = %e, "could not finish a task; handing it back");
             self.give_up(registered);
         }
     }
 
-    /// [`Scheduler::finish_run`] on `run`, the error left to the caller.
-    async fn finish(&self, run: &TaskRun<'_>, end: RunEnd) -> Result<(), EngineError> {
+    /// [`Scheduler::finish_run`] on `run`, held under `lease`, the error left
+    /// to the caller. Every end of a run goes through here, so a lost claim
+    /// and a passed deadline ([`RunLease::end`]) hold for all of them.
+    async fn finish(
+        &self, lease: &RunLease, run: &TaskRun<'_>, end: RunEnd,
+    ) -> Result<(), EngineError> {
+        let end = lease.end(run.task(), end);
         let delivery = self.delivery(run.live());
         let finished = run.finish(end, &self.shared.admission, delivery).await?;
         if let (Some(state), Some(outbox), Delivery::Claim { .. }) =
