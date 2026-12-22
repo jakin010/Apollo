@@ -1,6 +1,7 @@
 //! clap command tree: `start` / `stop` / `status` / `reload` / `drain` /
-//! `config` / `policy` / keys.
+//! `config` / `policy` / keys / `accept-secret`.
 
+mod accept_secret;
 mod calibrate;
 mod cli;
 mod config;

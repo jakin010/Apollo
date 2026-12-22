@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 
-use super::{calibrate, config, drain, hash, keys, policy, reload, start, status, stop};
+use super::{
+    accept_secret, calibrate, config, drain, hash, keys, policy, reload, start, status, stop,
+};
 
 /// Apollo — a gRPC service that runs ML classification models over images and video.
 #[derive(Parser)]
@@ -45,6 +47,9 @@ pub(super) enum Command {
     /// Store this host's public key as the shared key of a shared database (or
     /// rotate it with --replace).
     PublishKey(keys::PublishKeyArgs),
+    /// Make the database accept the subject secret of the config after it was
+    /// changed on purpose.
+    AcceptSecret(accept_secret::AcceptSecretArgs),
 }
 
 impl Cli {
@@ -63,6 +68,7 @@ impl Cli {
             Command::Token(args) => args.run(),
             Command::Revoke(args) => args.run(),
             Command::PublishKey(args) => args.run(),
+            Command::AcceptSecret(args) => args.run(),
         }
     }
 }

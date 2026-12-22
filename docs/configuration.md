@@ -675,7 +675,7 @@ The name is 1 to 64 letters, digits, `.`, `_` or `-`.
 
 ## `[privacy]` — the secret for subject hashes
 
-Apollo stores the key of a subject, and the content of a judge request, only as hashes. The hashes are keyed with a secret from a file, so someone who reads the database can't test guesses against them. Judges don't run yet, so nothing uses the secret so far.
+Apollo stores the key of a subject, and the content of a judge request, only as hashes. The hashes are keyed with a secret from a file, so someone who reads the database can't test guesses against them. Judges don't run yet, so only [`apollo accept-secret`](#cli-reference) uses the secret so far.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
@@ -696,7 +696,22 @@ subject_key_secret_file = "subject-key.secret"
 - **Content:** the file's bytes are the secret, exactly as they are; hex is not decoded. One final newline doesn't count. At least 32 bytes must be left without it.
 - **Several instances on one database** need the same secret, so copy the file to each of them.
 - **Keep a backup.** Without the secret, subjects stored with it can't be found by their key any more, and a new secret doesn't bring them back.
+- **Permissions:** `apollo accept-secret` warns when the file's group or everyone can read it.
 - Validating the config doesn't open the file. When the file is read, one that is missing, unreadable or too short is a config error (exit status 78) that names the key and the path, never the content.
+
+The database remembers which secret it accepts, by a key id that doesn't reveal the secret. After you change the secret on purpose, tell the database:
+
+1. Put the new file on every instance.
+2. Restart them.
+3. Run `apollo accept-secret` once, on any of them.
+
+The subjects of earlier judge tasks can then not be found by their key any more. To go back:
+
+1. Restore the old file on every instance.
+2. Restart them.
+3. Run `apollo accept-secret` again.
+
+Each task keeps the key id of the secret it was made with. So after going back the tasks made with the old secret are found again, and those made with the new one no longer are.
 
 ---
 
@@ -928,6 +943,7 @@ apollo hash PATH... [--category ID] [--min-quality 50] [--as-stored]   # PDQ has
 apollo keygen                            # print a PASETO v4 keypair (PASERK)
 apollo token --subject NAME [--expires 30d] [--secret-key-file PATH]
 apollo revoke (--id ID | --token TOKEN | --subject NAME) [--config PATH]
+apollo accept-secret [--config PATH]     # accept the changed subject secret
 ```
 
 - **`start`** loads the config, applies **run‑only** overrides (`--endpoint`/`--port`/`--webhook-url`/`--health-port`/`--metrics-port` do **not** persist to the file), validates, and serves. `--webhook-url` replaces `[webhook].url` and turns delivery on (also over `enabled = false`), or enables delivery to that URL when the section is absent. `--health-port` and `--metrics-port` replace `[health].port` and `[metrics].port`; they don't turn those listeners on. The first `SIGTERM` or Ctrl-C drains and stops the server (see [operations.md → Stopping](./operations.md#stopping)); a second one stops it at once. `--daemon` re‑executes the binary detached, writing `apollo.pid` and logging to `apollo.log` in a private per‑user state directory (`~/.local/state/apollo` on Linux, `~/Library/Application Support/apollo` on macOS).
@@ -960,3 +976,4 @@ apollo revoke (--id ID | --token TOKEN | --subject NAME) [--config PATH]
 - **`keygen`** prints a fresh public/secret PASERK keypair.
 - **`token`** signs an API token with the secret key. The key is read from `--secret-key-file` (a bare PASERK or `keygen` output), else the `APOLLO_SECRET_KEY` env var, else the server's local keypair file (`auth.key` in the state directory). `--expires` accepts `s`/`m`/`h`/`d`/`w` suffixes; omit it for a non‑expiring key. The token goes to stdout (it goes in the client's `authorization` metadata) and its id to stderr.
 - **`revoke`** adds a token id or a subject to the revocation file (see [Authentication](#auth--authentication)); running servers apply it within ~10 s.
+- **`accept-secret`** makes the database accept the secret in the file of `[privacy].subject_key_secret_file`, after you changed it on purpose (see [`[privacy]`](#privacy--the-secret-for-subject-hashes) for the steps). It opens the configured database, SQLite or SurrealDB, and brings its schema up to date as a start does. It prints the key id accepted before and the new one, and how many judge tasks of all owners were made under other secrets. It never prints the secret. When the database accepts the secret already, it says so and changes nothing. The exit status is `78` when the config gives no usable secret, and `1` on another failure, such as a SQLite file that doesn't exist: the command never makes one.

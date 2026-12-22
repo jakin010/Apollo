@@ -104,6 +104,23 @@ fn parses_policy_check() {
 }
 
 #[test]
+fn parses_accept_secret() {
+    let parse = |args: &[&str]| {
+        let cli = Cli::try_parse_from([&["apollo", "accept-secret"], args].concat())?;
+        let Command::AcceptSecret(args) = cli.command else {
+            panic!("not accept-secret");
+        };
+        Ok::<_, clap::Error>(args.config)
+    };
+    assert_eq!(parse(&[]).unwrap(), None);
+    assert_eq!(
+        parse(&["--config", "c.toml"]).unwrap(),
+        Some("c.toml".into())
+    );
+    assert!(parse(&["c.toml"]).is_err());
+}
+
+#[test]
 fn config_requires_a_subcommand() {
     assert!(Cli::try_parse_from(["apollo", "config"]).is_err());
 }
