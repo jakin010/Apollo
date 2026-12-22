@@ -118,7 +118,7 @@ async fn a_repeated_request_gets_its_task_and_other_content_under_its_key_confli
         for submission in [other_bytes, other_plan] {
             let error = engine.classify(submission, alice()).await.unwrap_err();
             assert!(
-                matches!(error, EngineError::RequestConflict(_)),
+                matches!(error, EngineError::RequestConflict { .. }),
                 "{name}: {error}"
             );
             assert_eq!(

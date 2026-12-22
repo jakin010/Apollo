@@ -2,19 +2,23 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use apollo_domain::task::StepState;
-use apollo_domain::value::Value;
-use apollo_domain::{ErrorKind, MediaKind};
+use apollo_domain::task::{RunProfile, StepState, Task};
+use apollo_domain::value::{TextOutput, Value};
+use apollo_domain::{ErrorKind, Input, MediaKind};
 use apollo_storage::Fence;
 use apollo_storage::store::Storage;
+use tracing::Level;
 
 use super::fixture::{
     TOKEN, TWO_VITS, blake3_hex, cached, clip, configured, models_plan, ocr_on_video, planted,
-    planted_value, ppm, run, run_with, scan, sr1, stored, upload, vit_scan,
+    planted_as, planted_value, ppm, run, run_with, scan, sr1, stored, upload, vit_scan,
 };
 use crate::error::EngineError;
+use crate::runner::cache::ContentCache;
 use crate::runner::{RunEnd, RunServices};
+use crate::testing::Logs;
 use crate::testing::config::{CLASSIFY, OCR};
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::Stalled;
@@ -301,4 +305,183 @@ async fn a_video_scan_is_cached_apart_from_a_still_of_the_same_bytes_and_only_wh
             assert_eq!(as_video, None, "a scan that stopped early was cached");
         }
     }
+}
+
+/// The cache of `task`'s texts, under its claim.
+fn texts<'a>(store: &'a dyn Storage, tiny: &'a TinyLive, task: &'a Task) -> ContentCache<'a> {
+    ContentCache::for_texts(store, &tiny.live, task, Fence::Claim(TOKEN)).unwrap()
+}
+
+fn hashes<const N: usize>(texts: [&str; N]) -> [String; N] {
+    texts.map(|text| blake3_hex(text.as_bytes()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_of_several_texts_gives_the_cached_ones_by_hash_in_one_store_call() {
+    let tiny = TinyLive::new(&cached(OCR));
+    let plan = models_plan(&tiny, &["toxicity"]);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (store, gate) = Stalled::new(scratch.store());
+        let input = Input::Text("unread".into());
+        let task = planted(&store, "t-many", &plan, input).await;
+        let cache = texts(&store, &tiny, &task);
+        let [a, b, missing] = hashes(["first text", "second text", "never seen"]);
+        let other = Value::Classification(Default::default());
+        cache.store_text("toxicity", &a, &planted_value()).await;
+        cache.store_text("toxicity", &b, &other).await;
+
+        let before = gate.calls();
+        let wanted = [missing, b.clone(), a.clone(), a.clone()];
+        let hits = cache.lookup_texts("toxicity", &wanted).await;
+        assert_eq!(gate.calls(), before + 1, "{}", scratch.name());
+        let expected = [(a.clone(), planted_value()), (b.clone(), other)];
+        assert_eq!(hits, expected.into(), "{}", scratch.name());
+
+        let hits = cache
+            .lookup_texts("toxicity", std::slice::from_ref(&a))
+            .await;
+        assert_eq!(hits, [(a, planted_value())].into(), "{}", scratch.name());
+
+        let before = gate.calls();
+        assert!(cache.lookup_texts("toxicity", &[]).await.is_empty());
+        assert_eq!(gate.calls(), before, "an empty list read the store");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classify_of_a_text_and_the_lookup_of_texts_share_one_entry() {
+    let tiny = TinyLive::new(&cached(OCR));
+    let plan = models_plan(&tiny, &["toxicity"]);
+    let text = |text: &str| Input::Text(text.into());
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let [classified, screened] = hashes(["hello", "world"]);
+
+        let task = planted(store.as_ref(), "t-made", &plan, text("hello")).await;
+        run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN))
+            .await
+            .unwrap();
+        let made = stored(store.as_ref(), "t-made").await["toxicity"].clone();
+        let cache = texts(store.as_ref(), &tiny, &task);
+        let wanted = [classified.clone(), screened.clone()];
+        let hits = cache.lookup_texts("toxicity", &wanted).await;
+        let expected = [(classified, made.value.unwrap())];
+        assert_eq!(hits, expected.into(), "{}", scratch.name());
+
+        cache
+            .store_text("toxicity", &screened, &planted_value())
+            .await;
+        let before = classified_by(&tiny, "toxicity");
+        let services = RunServices::default();
+        let task = planted(store.as_ref(), "t-hit", &plan, text("world")).await;
+        run_with(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN), &services)
+            .await
+            .unwrap();
+        let hit = &stored(store.as_ref(), "t-hit").await["toxicity"];
+        assert_eq!(hit.value, Some(planted_value()), "{}", scratch.name());
+        assert_eq!(services.metrics().cache_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(classified_by(&tiny, "toxicity"), before);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_of_texts_gives_no_stale_entry() {
+    let mut tiny = TinyLive::new(&cached(OCR));
+    let plan = models_plan(&tiny, &["toxicity"]);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let input = Input::Text("unread".into());
+    let task = planted(store.as_ref(), "t-stale", &plan, input).await;
+    let wanted = hashes(["old"]);
+    texts(store.as_ref(), &tiny, &task)
+        .store_text("toxicity", &wanted[0], &planted_value())
+        .await;
+    // Ages are whole seconds: the entry is now older than 0.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for (ttl_secs, found) in [(None, 1), (Some(3600), 1), (Some(0), 0)] {
+        let config = Arc::make_mut(&mut tiny.live.config);
+        config.cache.as_mut().unwrap().ttl_secs = ttl_secs;
+        let cache = texts(store.as_ref(), &tiny, &task);
+        let hits = cache.lookup_texts("toxicity", &wanted).await;
+        assert_eq!(hits.len(), found, "{ttl_secs:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_of_texts_gives_no_value_of_another_kind_and_none_for_a_model_without_an_sr1() {
+    let toml = cached(OCR)
+        + "[models.listed]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
+           list = \"known\"\ncategories = { 1 = \"known\" }\n";
+    let tiny = TinyLive::new(&toml);
+    assert_eq!(tiny.live.workers.sr1("listed"), None);
+    let plan = models_plan(&tiny, &["toxicity"]);
+    let scratch = Scratch::sqlite().await;
+    let (store, gate) = Stalled::new(scratch.store());
+    let input = Input::Text("unread".into());
+    let task = planted(&store, "t-kinds", &plan, input).await;
+    let cache = texts(&store, &tiny, &task);
+    let [text, scan, fits] = hashes(["a", "b", "c"]);
+    let read = Value::Text(TextOutput::still("hello".to_string()));
+    cache.store_text("toxicity", &text, &read).await;
+    cache
+        .store_text("toxicity", &scan, &Value::Scan(Default::default()))
+        .await;
+    cache.store_text("toxicity", &fits, &planted_value()).await;
+    let all = [text, scan, fits.clone()];
+    let hits = cache.lookup_texts("toxicity", &all).await;
+    assert_eq!(hits, [(fits, planted_value())].into());
+
+    let before = gate.calls();
+    for unkeyed in ["listed", "unknown"] {
+        cache.store_text(unkeyed, &all[2], &planted_value()).await;
+        assert!(cache.lookup_texts(unkeyed, &all).await.is_empty());
+    }
+    assert_eq!(gate.calls(), before, "a model without a key was looked up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn texts_have_no_cache_when_it_is_off_or_the_profile_uses_none() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let input = || Input::Text("unread".into());
+    let on = cached(OCR);
+    let off = format!("{on}enabled = false\n");
+    for (id, toml, profile, expected) in [
+        ("t-on", on.as_str(), RunProfile::Normal, true),
+        ("t-off", off.as_str(), RunProfile::Normal, false),
+        ("t-none", OCR, RunProfile::Normal, false),
+        ("t-profile", on.as_str(), RunProfile::Calibration, false),
+    ] {
+        let tiny = TinyLive::new(toml);
+        let plan = models_plan(&tiny, &["toxicity"]);
+        let task = planted_as(store.as_ref(), id, &plan, input(), profile).await;
+        let cache = ContentCache::for_texts(store.as_ref(), &tiny.live, &task, Fence::Unchecked);
+        assert_eq!(cache.is_some(), expected, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_lookup_of_texts_gives_no_hit_and_no_log_line_holds_a_text_or_its_hash() {
+    let (logs, _guard) = Logs::capture(Level::TRACE);
+    let tiny = TinyLive::new(&cached(OCR));
+    let plan = models_plan(&tiny, &["toxicity"]);
+    let scratch = Scratch::sqlite().await;
+    let (store, gate) = Stalled::new(scratch.store());
+    let input = Input::Text("unread".into());
+    let task = planted(&store, "t-logs", &plan, input).await;
+    let cache = texts(&store, &tiny, &task);
+    let [hash] = hashes(["a private text"]);
+    cache.store_text("toxicity", &hash, &planted_value()).await;
+    let wanted = [hash.clone()];
+
+    gate.fail_call("cache_lookup_many", 0, 1);
+    assert!(cache.lookup_texts("toxicity", &wanted).await.is_empty());
+    assert_eq!(logs.lines("cache lookup failed").len(), 1);
+    assert_eq!(cache.lookup_texts("toxicity", &wanted).await.len(), 1);
+    assert_eq!(logs.lines("cache read for texts").len(), 1);
+
+    assert_eq!(logs.lines(&hash), Vec::<String>::new());
+    assert_eq!(logs.lines("a private text"), Vec::<String>::new());
 }

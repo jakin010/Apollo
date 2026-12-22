@@ -14,13 +14,18 @@ use apollo_storage::store::Storage;
 use apollo_storage::{ClaimMode, Lease};
 
 use crate::admission::Admission;
+use crate::judge::SecretWatch;
 use crate::live::Live;
+use crate::runner::RunServices;
 use crate::scheduler::takeover::MAX_RESUME_ATTEMPTS;
 use crate::scheduler::{RunLease, Scheduler};
-use crate::testing::config::CLASSIFY;
+use crate::submit::Submit;
+use crate::testing::config::{CLASSIFY, JUDGED};
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::stalled::{StallGate, Stalled};
 use crate::testing::store::Scratch;
+use crate::testing::{plant_judge, secret};
+use crate::uploads::Uploads;
 
 pub(super) const NODE: &str = "node-a";
 pub(super) const OTHER_NODE: &str = "node-b";
@@ -50,6 +55,20 @@ pub(super) fn scheduler(
         node,
         PROCESS,
         ttl,
+    )
+}
+
+/// A submission that stores its tasks through `store` and hands them to
+/// `scheduler`, sharing its admission.
+pub(super) fn submit_to(store: &Arc<dyn Storage>, live: &Live, scheduler: &Scheduler) -> Submit {
+    Submit::new(
+        Arc::clone(store),
+        Uploads::from_config(&live.config),
+        scheduler.admission().clone(),
+        NODE,
+        PROCESS,
+        LONG,
+        Arc::new(scheduler.clone()),
     )
 }
 
@@ -302,4 +321,48 @@ pub(super) async fn plant_lapsed(
         WorkClass::Bulk => plant_bulk(store.as_ref(), live, folders, id, Some(&crashed())).await,
     };
     scratch.expire_lease(id, Duration::from_secs(1)).await;
+}
+
+/// The revision a [`plant_lapsed_judge`] task names, which isn't stored.
+const POLICY: &str = "policy-1";
+
+/// A snapshot whose judge `profiles` has one place, and whose plan `classify`
+/// runs the tiny vit.
+pub(super) fn one_judge_place() -> (Arc<Live>, TinyFolders) {
+    TinyLive::new(&format!("{JUDGED}\nmax_queued = 1\n")).into_shared()
+}
+
+/// Stores the task `id` of `judge`, whose holder crashed and whose lease
+/// lapsed `ago`.
+pub(super) async fn plant_lapsed_judge(scratch: &Scratch, id: &str, judge: &str, ago: Duration) {
+    let store = scratch.store();
+    plant_judge(store.as_ref(), id, Some(judge), POLICY, Some(&crashed())).await;
+    scratch.expire_lease(id, ago).await;
+}
+
+/// The watch of an instance whose subject secret is `secret(fill)`, after its
+/// first read. The first one on a database has the accepted secret.
+pub(super) async fn secret_watch(store: Arc<dyn Storage>, fill: &str) -> Arc<SecretWatch> {
+    let watch = SecretWatch::new(secret(fill).id().clone(), store, NODE, LONG);
+    watch.refresh().await.unwrap();
+    Arc::new(watch)
+}
+
+/// `scheduler`, running judges under `watch`.
+pub(super) fn judging(scheduler: Scheduler, watch: Arc<SecretWatch>) -> Scheduler {
+    scheduler.with_services(RunServices::default().with_secret_watch(Some(watch)))
+}
+
+/// Takes one place of the judge `profiles`, as the running task `judge`.
+pub(super) fn fill_judge(admission: &Admission, live: &Live) {
+    let name = "profiles".parse().unwrap();
+    let judge = live.judges.get(&name).unwrap();
+    admission.hold("judge", admission.admit_judge(live, &name, &judge).unwrap());
+}
+
+/// The unfinished tasks of the judge `profiles`.
+pub(super) fn judged(scheduler: &Scheduler) -> usize {
+    let taken = scheduler.admission().taken();
+    let count = taken.judges.get(&"profiles".parse().unwrap());
+    count.copied().unwrap_or(0)
 }

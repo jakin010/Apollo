@@ -110,9 +110,9 @@ impl StallGate {
             .held_calls
             .send_modify(|held| held.retain(|h| *h != call));
     }
-    /// Let the next `pass` calls of `call` (`write_batch` or `load_samples`)
-    /// through, then fail the `fail` after them, as when the database drops
-    /// the connection.
+    /// Let the next `pass` calls of `call` (`write_batch`, `load_samples` or
+    /// `cache_lookup_many`) through, then fail the `fail` after them, as when
+    /// the database drops the connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
         *self.0.failing.lock().unwrap() = Some(Failing {
             call,
@@ -528,8 +528,9 @@ impl CacheStore for Stalled {
     async fn cache_lookup_many(
         &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
     ) -> Result<BTreeMap<String, Value>, StorageError> {
-        self.call(
+        self.failable(
             "cache_lookup_many",
+            &[model],
             self.inner
                 .cache_lookup_many(content_hashes, model, sr1, fresh_after),
         )

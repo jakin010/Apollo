@@ -26,10 +26,12 @@ impl EngineErrorExt for EngineError {
             | EngineError::UploadMismatch(_) => Status::invalid_argument(self.to_string()),
             // A `request_id` whose task was made from another request: it
             // stays so, wherever it is sent.
-            EngineError::RequestConflict(_) => Status::failed_precondition(self.to_string()),
+            EngineError::RequestConflict { .. } => Status::failed_precondition(self.to_string()),
             EngineError::UnknownTask(_) | EngineError::UnknownSource(_) => {
                 Status::not_found(self.to_string())
             }
+            // An instance with another config may have it.
+            EngineError::UnknownJudge(_) => Status::failed_precondition(self.to_string()),
             EngineError::JudgeUnavailable(_) => Status::unavailable(self.to_string()),
             // Blocklists: a list no model here matches against, one not created
             // yet, a write refused before anything was written, and one that kept
@@ -81,10 +83,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_source_is_not_found_and_an_unavailable_judge_unavailable() {
+    fn an_unknown_source_or_judge_and_an_unavailable_judge_map_to_their_codes() {
         let source = EngineError::UnknownSource("parts[0] (`p1`): task not found".into());
         let judge = EngineError::JudgeUnavailable("blocklist `x` isn't loaded".into());
+        let unknown = EngineError::UnknownJudge("profiles".parse().unwrap());
         for (error, code, message) in [
+            (
+                unknown,
+                tonic::Code::FailedPrecondition,
+                "judge `profiles` is not configured",
+            ),
             (
                 source,
                 tonic::Code::NotFound,

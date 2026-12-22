@@ -13,13 +13,14 @@ use apollo_storage::store::Storage;
 use super::part_run::{PartRun, blake3_hex};
 use crate::live::Live;
 
-/// The content cache of one part of a task's run: model outputs by
-/// `(content_hash, model, sr1)`, and the content a URL last resolved to.
-/// `sr1` is the model's settings revision in the run's registry; a model
-/// without one (a `pdq` model whose list is in the database, or one whose
-/// files couldn't be read) is never looked up or stored. A value made from a
-/// video part's own content is a scan or timed text, not what a still of the
-/// same bytes gives, so it is kept under its own key, as before.
+/// The content cache of a task's run, for one part of its input or for a
+/// judge's texts: model outputs by `(content_hash, model, sr1)`, and the
+/// content a URL last resolved to. `sr1` is the model's settings revision in
+/// the run's registry; a model without one (a `pdq` model whose list is in the
+/// database, or one whose files couldn't be read) is never looked up or
+/// stored. A value made from a video part's own content is a scan or timed
+/// text, not what a still of the same bytes gives, so it is kept under its own
+/// key, as before.
 pub(super) struct ContentCache<'a> {
     store: &'a dyn Storage,
     live: &'a Live,
@@ -59,6 +60,25 @@ impl<'a> ContentCache<'a> {
     pub(super) fn for_part(
         store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>, input: &Input,
     ) -> Option<Self> {
+        let texts = Self::for_texts(store, live, task, fence)?;
+        let url_hash = match input {
+            Input::Image(url) | Input::Video(url) if !LocalMedia::is_local_source(&url.main) => {
+                Some(blake3_hex(url.main.as_bytes()))
+            }
+            _ => None,
+        };
+        Some(Self {
+            url_hash,
+            video: input.modality() == Modality::Video,
+            ..texts
+        })
+    }
+
+    /// The cache of the texts `task` screens, which have no media input:
+    /// `None` as for [`ContentCache::for_part`].
+    pub(super) fn for_texts(
+        store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
+    ) -> Option<Self> {
         let config = live.config.cache.as_ref().filter(|cache| cache.enabled)?;
         if !task.profile.uses_cache() {
             return None;
@@ -68,20 +88,14 @@ impl<'a> ContentCache<'a> {
                 .unix_secs()
                 .saturating_sub(i64::try_from(ttl).unwrap_or(i64::MAX))
         });
-        let url_hash = match input {
-            Input::Image(url) | Input::Video(url) if !LocalMedia::is_local_source(&url.main) => {
-                Some(blake3_hex(url.main.as_bytes()))
-            }
-            _ => None,
-        };
         Some(Self {
             store,
             live,
             task_id: &task.id,
             fence,
             fresh_after,
-            url_hash,
-            video: input.modality() == Modality::Video,
+            url_hash: None,
+            video: false,
         })
     }
 
@@ -123,8 +137,44 @@ impl<'a> ContentCache<'a> {
         }
     }
 
-    /// Stores `value` as `label`'s on text hashed `content_hash` that an
-    /// earlier step read, under the run's fence. Best-effort.
+    /// The hits of [`ContentCache::lookup`] for each text hashed in
+    /// `content_hashes`, by content hash, in one read. One entry that can't
+    /// be read leaves the whole read without hits.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the judge's text screens call it")
+    )]
+    pub(super) async fn lookup_texts(
+        &self, label: &str, content_hashes: &[String],
+    ) -> BTreeMap<String, Value> {
+        let (Some(key), Some(model)) = (self.key(label, false), self.live.config.models.get(label))
+        else {
+            return BTreeMap::new();
+        };
+        if content_hashes.is_empty() {
+            return BTreeMap::new();
+        }
+        match self
+            .store
+            .cache_lookup_many(content_hashes, label, &key, self.fresh_after)
+            .await
+        {
+            Ok(mut hits) => {
+                hits.retain(|_, value| self.fits(model, false, value));
+                tracing::debug!(
+                    task = %self.task_id, model = %label, hits = hits.len(), "cache read for texts"
+                );
+                hits
+            }
+            Err(error) => {
+                tracing::warn!(task = %self.task_id, model = %label, %error, "cache lookup failed");
+                BTreeMap::new()
+            }
+        }
+    }
+
+    /// Stores `value` as `label`'s on text hashed `content_hash` (one an
+    /// earlier step read, or one a judge screens), under the run's fence. Best-effort.
     pub(super) async fn store_text(&self, label: &str, content_hash: &str, value: &Value) {
         if let Some(key) = self.key(label, false) {
             self.store_value(label, &key, content_hash, value).await;

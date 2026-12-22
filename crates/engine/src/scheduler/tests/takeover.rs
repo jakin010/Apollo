@@ -17,15 +17,16 @@ use apollo_storage::{Delivery, Fence, Finish, Finished, Lease};
 
 use super::fixture::{
     CRASHED, LONG, NODE, OTHER_NODE, PAST_THE_GRACE, PROCESS, crash_too_often, crashed, fill,
-    finished, idle, one_place_each, plant, plant_bulk, plant_lapsed, plant_plan, result_states,
-    scheduler, settled, shared_store, stalled, tiny, tiny_with_webhooks, until,
+    fill_judge, finished, idle, judged, judging, one_judge_place, one_place_each, plant,
+    plant_bulk, plant_lapsed, plant_lapsed_judge, plant_plan, result_states, scheduler,
+    secret_watch, settled, shared_store, stalled, tiny, tiny_with_webhooks, until,
 };
 use crate::error::{EngineError, Overload};
 use crate::scheduler::claim::{PAGE, PASS_PAGES};
-use crate::testing::config::{CLASSIFY, GATED, WITHOUT_VIT};
+use crate::testing::config::{CLASSIFY, GATED, JUDGED, WITHOUT_VIT};
 use crate::testing::live::TinyLive;
-use crate::testing::plant_judge;
 use crate::testing::store::Scratch;
+use crate::testing::{plant_judge, secret};
 
 #[tokio::test]
 async fn a_lapsed_lease_is_taken_over_only_once_this_node_is_settled_and_counts_an_attempt() {
@@ -1113,4 +1114,257 @@ async fn on_sqlite_a_later_pass_leaves_the_rest_of_a_full_class_unread() {
     let pin = Some(OTHER_NODE);
     plant(inner.as_ref(), &live, &folders, "c-renamed", None, pin).await;
     assert_eq!(calls_of_a_pass().await, first_only);
+}
+
+#[tokio::test]
+async fn more_tasks_of_a_full_judge_than_a_pass_reads_do_not_hide_an_interactive_one() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_judge_place();
+        let (store, _gate) = shared_store(scratch);
+        for i in 0..=PAGE * PASS_PAGES {
+            let id = format!("a{i:03}");
+            plant_lapsed_judge(scratch, &id, "profiles", Duration::from_secs(1)).await;
+        }
+        plant_lapsed(scratch, &live, &folders, "interactive", Interactive).await;
+        let watch = secret_watch(scratch.store(), "1").await;
+        let scheduler = judging(settled(store, &live, &folders, NODE), watch);
+        fill_judge(scheduler.admission(), &live);
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["interactive"],
+            "{}",
+            scratch.name()
+        );
+        idle(&scheduler).await;
+        assert_eq!(judged(&scheduler), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn on_sqlite_a_later_pass_looks_behind_the_tasks_of_a_full_judge_and_reads_none_of_them() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = one_judge_place();
+    let (store, gate) = stalled(scratch.store(), false);
+    let inner = scratch.store();
+    let planted = PAGE * PASS_PAGES + 1;
+    for i in 0..planted {
+        let id = format!("a{i:03}");
+        plant_judge(inner.as_ref(), &id, Some("profiles"), "policy-1", None).await;
+    }
+    plant(inner.as_ref(), &live, &folders, "z-interactive", None, None).await;
+    let watch = secret_watch(scratch.store(), "1").await;
+    let scheduler = judging(scheduler(store, &live, &folders, NODE, LONG), watch);
+    fill_judge(scheduler.admission(), &live);
+
+    let before = gate.calls();
+    assert_eq!(scheduler.later_pass().await.unwrap(), ["z-interactive"]);
+    idle(&scheduler).await;
+    assert!(
+        gate.calls() - before < planted,
+        "the judge's tasks were read"
+    );
+    assert_eq!(judged(&scheduler), 1);
+
+    // It takes one as soon as the judge has room.
+    assert!(scheduler.admission().release("judge"));
+    gate.hold_call("set_task_state");
+    assert_eq!(scheduler.later_pass().await.unwrap(), ["a000"]);
+    assert_eq!(judged(&scheduler), 1);
+    gate.release_call();
+    idle(&scheduler).await;
+}
+
+#[tokio::test]
+async fn a_pass_takes_a_judges_tasks_up_to_its_limit_and_goes_on_with_other_work() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_judge_place();
+        let (store, gate) = shared_store(scratch);
+        for id in ["a-first", "b-second"] {
+            plant_lapsed_judge(scratch, id, "profiles", Duration::from_secs(1)).await;
+        }
+        plant_lapsed(scratch, &live, &folders, "c-interactive", Interactive).await;
+        let watch = secret_watch(scratch.store(), "1").await;
+        let scheduler = judging(settled(store, &live, &folders, NODE), watch);
+        gate.hold_call("set_task_state");
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["a-first", "c-interactive"],
+            "{}",
+            scratch.name()
+        );
+        assert_eq!(judged(&scheduler), 1);
+        assert_eq!(scheduler.admission().taken().bulk, 0);
+        assert!(scheduler.claim_pass().await.unwrap().is_empty());
+        assert_eq!(scratch.attempts("b-second").await, 0);
+
+        gate.release_call();
+        idle(&scheduler).await;
+        assert_eq!(judged(&scheduler), 0);
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["b-second"]);
+        idle(&scheduler).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_takes_its_judges_task_past_every_limit_after_half_the_grace_and_not_before() {
+    // Half the grace is five leases.
+    let (before, after) = (LONG * 5 - LONG / 2, LONG * 5 + LONG / 2);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_judge_place();
+        let accepted = secret_watch(scratch.store(), "1").await;
+        let other = secret_watch(scratch.store(), "2").await;
+        assert!(other.problem().is_some());
+        for (id, watch) in [("full", accepted), ("other-secret", other)] {
+            let (store, gate) = shared_store(scratch);
+            let scheduler = judging(settled(store, &live, &folders, NODE), watch);
+            fill_judge(scheduler.admission(), &live);
+            plant_lapsed_judge(scratch, id, "profiles", before).await;
+            assert!(scheduler.claim_pass().await.unwrap().is_empty(), "{id}");
+            assert_eq!(scratch.attempts(id).await, 0, "{id}");
+
+            scratch.expire_lease(id, after).await;
+            gate.hold_call("set_task_state");
+            assert_eq!(
+                scheduler.claim_pass().await.unwrap(),
+                [id],
+                "{}",
+                scratch.name()
+            );
+            assert_eq!(judged(&scheduler), 2, "{id}");
+            gate.release_call();
+            idle(&scheduler).await;
+            assert_eq!(judged(&scheduler), 1, "{id}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_takes_a_judges_task_with_room_only_once_its_secret_is_the_accepted_one() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_judge_place();
+        secret_watch(scratch.store(), "1").await;
+        let watch = secret_watch(scratch.store(), "2").await;
+        plant_lapsed_judge(scratch, "judged", "profiles", Duration::from_secs(1)).await;
+        let (store, _gate) = shared_store(scratch);
+        let without = settled(Arc::clone(&store), &live, &folders, NODE);
+        assert!(without.claim_pass().await.unwrap().is_empty());
+        let scheduler = judging(settled(store, &live, &folders, NODE), Arc::clone(&watch));
+        assert!(scheduler.claim_pass().await.unwrap().is_empty());
+        assert_eq!(scratch.attempts("judged").await, 0, "{}", scratch.name());
+
+        let store = scratch.store();
+        store
+            .replace_secret_id(secret("2").id(), NODE)
+            .await
+            .unwrap();
+        assert!(watch.refresh().await.unwrap());
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["judged"]);
+        idle(&scheduler).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_with_other_judges_fails_a_task_of_a_removed_one_only_after_the_whole_grace() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let live = TinyLive::new(JUDGED).with_webhooks();
+        let (live, folders) = live.into_shared();
+        let (store, _gate) = shared_store(scratch);
+        let watch = secret_watch(scratch.store(), "1").await;
+        let scheduler = judging(settled(store, &live, &folders, NODE), watch);
+        // Past half the grace, not past the grace.
+        plant_lapsed_judge(scratch, "judged", "gone", LONG * 9).await;
+        assert!(scheduler.claim_pass().await.unwrap().is_empty());
+        let store = scratch.store();
+        let task = store.get_task("judged").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Queued, "{}", scratch.name());
+
+        scratch.expire_lease("judged", PAST_THE_GRACE).await;
+        assert!(scheduler.claim_pass().await.unwrap().is_empty());
+        failed_without_its_judge(store.as_ref(), "judged").await;
+        assert!(scheduler.admission().taken().judges.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelled_and_overdue_tasks_of_a_full_judge_are_ended() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_judge_place();
+        let (store, _gate) = shared_store(scratch);
+        for id in ["a-cancelled", "b-overdue", "c-waiting"] {
+            plant_lapsed_judge(scratch, id, "profiles", Duration::from_secs(1)).await;
+        }
+        assert!(store.request_cancel("a-cancelled").await.unwrap());
+        scratch
+            .pass_deadline("b-overdue", Duration::from_secs(1))
+            .await;
+        let watch = secret_watch(scratch.store(), "1").await;
+        let scheduler = judging(settled(store, &live, &folders, NODE), watch);
+        fill_judge(scheduler.admission(), &live);
+
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["a-cancelled"]);
+        idle(&scheduler).await;
+        let state = async |id: &str| {
+            let task = scratch.store().get_task(id).await.unwrap();
+            task.unwrap().state
+        };
+        assert_eq!(state("a-cancelled").await, TaskState::Cancelled);
+        assert_eq!(state("b-overdue").await, TaskState::Failed);
+        assert_eq!(state("c-waiting").await, TaskState::Queued);
+        assert_eq!(judged(&scheduler), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_judges_task_for_memory_ends_the_pass() {
+    let scratch = Scratch::sqlite().await;
+    let mut tiny = TinyLive::new(JUDGED);
+    tiny.live.max_memory_bytes = Some(1);
+    let (live, folders) = tiny.into_shared();
+    let (store, _gate) = shared_store(&scratch);
+    plant_lapsed_judge(&scratch, "a-refused", "profiles", Duration::from_secs(1)).await;
+    // Finishing it takes no room, so only the end of the pass leaves it.
+    plant_lapsed(&scratch, &live, &folders, "b-cancelled", Interactive).await;
+    assert!(store.request_cancel("b-cancelled").await.unwrap());
+    let watch = secret_watch(scratch.store(), "1").await;
+    let scheduler = judging(settled(store, &live, &folders, NODE), watch);
+
+    assert!(scheduler.claim_pass().await.unwrap().is_empty());
+    assert_eq!(scratch.attempts("b-cancelled").await, 0);
+    assert_eq!(judged(&scheduler), 0);
+}
+
+#[tokio::test]
+async fn a_restart_takes_over_every_task_of_a_judge_whatever_its_limit_and_secret() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = one_judge_place();
+    let (store, gate) = stalled(scratch.store(), false);
+    // Their leases have not even lapsed.
+    for id in ["a-first", "b-second"] {
+        plant_judge(
+            store.as_ref(),
+            id,
+            Some("profiles"),
+            "policy-1",
+            Some(&crashed()),
+        )
+        .await;
+    }
+    let scheduler = scheduler(store, &live, &folders, NODE, LONG);
+    gate.hold_call("set_task_state");
+    assert_eq!(
+        scheduler.claim_pass().await.unwrap(),
+        ["a-first", "b-second"]
+    );
+    assert_eq!(judged(&scheduler), 2);
+    gate.release_call();
+    idle(&scheduler).await;
+    assert_eq!(judged(&scheduler), 0);
 }

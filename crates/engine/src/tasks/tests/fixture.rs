@@ -5,7 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apollo_domain::judgement::{
+    Coverage, JudgedLabel, JudgedSet, Judgement, ReviewEntry, ReviewLabel, SetAbout, SetKind,
+    UnitRef,
+};
 use apollo_domain::plan::ValueRef;
+use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{
     RunProfile, SkipReason, StepResult, StepState, Task, TaskKind, TaskState,
@@ -13,10 +18,10 @@ use apollo_domain::task::{
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
 use apollo_policy::testing::full_policy;
-use apollo_storage::dto::Update;
+use apollo_storage::dto::{Finish, Finished, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease};
+use apollo_storage::{Delivery, Fence, Lease};
 
 use crate::admission::Admission;
 use crate::live::Live;
@@ -135,6 +140,81 @@ pub(super) async fn plant_judge(
     if !results.is_empty() {
         let wrote = store.write_batch(id, Fence::Unchecked, results).await;
         assert!(wrote.unwrap(), "the results of `{id}` were not written");
+    }
+}
+
+/// [`plant_judge`], completed with [`judgement`].
+pub(super) async fn plant_judged(
+    store: &dyn Storage, id: &str, revision: &str, results: &[(Slot, Update)],
+) {
+    plant_judge(store, id, revision, results).await;
+    let finish = Finish {
+        judgement: Some(judgement(id)),
+        ..Finish::new(TaskState::Completed)
+    };
+    finish_judge(store, id, &finish).await;
+}
+
+/// Ends the task `id`, which nobody holds, with `finish`.
+pub(super) async fn finish_judge(store: &dyn Storage, id: &str, finish: &Finish) {
+    let finished = store
+        .finish_task(id, Fence::Unchecked, Delivery::Off, finish)
+        .await
+        .unwrap();
+    assert_eq!(finished, Finished::Written, "{id}");
+}
+
+/// A judgement that reached `tier`, with one label and one unit to review.
+pub(super) fn judgement(tier: &str) -> Judgement {
+    let bio = UnitRef::Field("bio".parse().unwrap());
+    Judgement {
+        sets: vec![JudgedSet {
+            id: "harm".into(),
+            kind: SetKind::Multi,
+            about: SetAbout::Content,
+            labels: vec![JudgedLabel {
+                id: "spam".into(),
+                score: Some(0.75),
+                triggered: true,
+                provisional: false,
+                abstained: None,
+                floor_hit: false,
+                partial: false,
+                evidence: None,
+                audited: false,
+                margin: None,
+                audit_probability: None,
+            }],
+            abstained: None,
+        }],
+        review: vec![ReviewEntry {
+            unit: bio,
+            ranked: true,
+            blocklist_hit: false,
+            floor_hit: false,
+            labels: vec![ReviewLabel {
+                set: Some("harm".into()),
+                label: "spam".into(),
+                score: 0.75,
+                triggered: true,
+                partial: false,
+                start: None,
+                end: None,
+            }],
+            injection: None,
+        }],
+        tier: Some(tier.into()),
+        low_coverage: false,
+        coverage: Coverage {
+            total: 2,
+            read: 1,
+            stopped: 1,
+            ..Coverage::default()
+        },
+        policy_revision: "policy-1".into(),
+        model_revision: None,
+        judge_revision: None,
+        secret_id: SubjectSecret::for_try().id().clone(),
     }
 }
 

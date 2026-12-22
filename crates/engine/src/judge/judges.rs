@@ -88,7 +88,6 @@ impl Judges {
 
     /// The judge `name` as it is now: labels that arrive later don't change
     /// what this returned.
-    #[cfg_attr(not(test), expect(dead_code, reason = "submitting a judge calls it"))]
     pub(crate) fn get(&self, name: &JudgeName) -> Option<Arc<Judge>> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         state.judges.get(name).cloned()

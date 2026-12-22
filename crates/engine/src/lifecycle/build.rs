@@ -163,11 +163,19 @@ impl Engine {
             Arc::clone(&preloaded),
         );
         let blocklists = Arc::new(Blocklists::default());
-        scheduler = scheduler.with_services(RunServices::new(
-            Arc::clone(&blocklists),
-            label_fetch.clone(),
-            Arc::clone(metrics.counters()),
-        ));
+        let secret_watch = secret.as_ref().map(|secret| {
+            let every = scheduler.renew_every();
+            let id = secret.id().clone();
+            Arc::new(SecretWatch::new(id, Arc::clone(&store), &node, every))
+        });
+        scheduler = scheduler.with_services(
+            RunServices::new(
+                Arc::clone(&blocklists),
+                label_fetch.clone(),
+                Arc::clone(metrics.counters()),
+            )
+            .with_secret_watch(secret_watch.clone()),
+        );
         let mut background = Vec::new();
         if let Some(sink) = &webhook {
             let outbox = OutboxDelivery::new(
@@ -187,11 +195,6 @@ impl Engine {
             scheduler = scheduler.with_outbox(outbox);
         }
         background.push(scheduler.spawn_renewal());
-        let secret_watch = secret.map(|secret| {
-            let every = scheduler.renew_every();
-            let id = secret.id().clone();
-            Arc::new(SecretWatch::new(id, Arc::clone(&store), &node, every))
-        });
         background.extend(secret_watch.as_ref().map(SecretWatch::spawn));
         let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone());
         let current = scheduler.clone();
@@ -209,7 +212,8 @@ impl Engine {
             process,
             lease_ttl,
             Arc::new(scheduler.clone()),
-        );
+        )
+        .with_judges(secret, secret_watch.clone(), Arc::clone(&blocklists));
         let preloads = Preloads::default();
         preloads.start(&live, &label_fetch);
         let engine = Engine {

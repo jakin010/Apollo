@@ -1,8 +1,8 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::Submitted;
 
-/// What a Classify submission gave: its task, and the claim this node took
+/// What a submission gave: its task, and the claim this node took
 /// on it when this call stored it (the task runs under it already).
 #[derive(Debug)]
 pub(crate) struct Classified {
@@ -25,6 +25,8 @@ pub(crate) struct Claim {
     /// The submission staged its input on this node: the task is pinned
     /// here.
     pub(crate) pinned_here: bool,
+    /// How long the task may take from its create on; `None` for a Classify.
+    pub(crate) deadline_in: Option<Duration>,
 }
 
 impl Classified {

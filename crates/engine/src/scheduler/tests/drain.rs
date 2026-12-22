@@ -298,6 +298,7 @@ async fn submitted(
         token,
         claimed_at,
         pinned_here: pinned,
+        deadline_in: None,
     }
 }
 

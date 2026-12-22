@@ -17,7 +17,7 @@
 //! - `held_load`   — the engine handle whose workers call a hook before each
 //!   load, and the hook that holds a model's loads
 //! - `input`       — test images
-//! - `judge`       — stored judge tasks, subjects over sources, subject
+//! - `judge`       — stored judge tasks and sources, subjects over sources, subject
 //!   secrets, and the engine handle with one
 //! - `logs`        — the log lines of a test
 //! - `hash`        — the PDQ hashes and distances of test images
@@ -63,7 +63,7 @@ pub use held_load::{HeldLoad, engine_with_load_hook};
 #[cfg(test)]
 pub(crate) use input::ppm;
 #[cfg(test)]
-pub(crate) use judge::{judging, plant_judge, secret, subject_of};
+pub(crate) use judge::{judging, plant_judge, plant_source, secret, subject_of};
 #[cfg(test)]
 pub(crate) use logs::Logs;
 pub use offline_engine::{

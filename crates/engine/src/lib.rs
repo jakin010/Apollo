@@ -4,11 +4,11 @@
 //! - `lifecycle` — starting, serving, draining and stopping, and the engine's
 //!   handle ([`Engine`]): build, submit, tasks, watch, catalog, status,
 //!   uploads, metrics, load, reload, shutdown and the blocklists
-//! - `submit`    — submissions: the plan resolved and stored as a revision,
-//!   the `request_id` checked, the task stored with its input
-//! - `admission` — the place a task takes until it finishes: interactive work
-//!   under `max_pending`, overall and per model, bulk work under a limit of
-//!   its own
+//! - `submit`    — submissions: the `request_id` checked, the plan or policy
+//!   stored as a revision, the task stored with its input
+//! - `admission` — the place a task takes until it finishes: an interactive
+//!   Classify under `max_pending`, overall and per model, a bulk one under a
+//!   limit of its own, a judge's task only under its judge's `max_queued`
 //! - `uploads`   — uploads: staged to a private folder, hashed and checked
 //!   against what the request expected
 //! - `scheduler` — which tasks this node runs, each under its claim, renewed
@@ -75,7 +75,7 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
-pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskQuery};
+pub use apollo_storage::{ListVersion, OwnerScope, StorageError, TaskCursor, TaskQuery};
 pub use dto::{
     BlocklistStatus, BudgetStatus, CatalogEntry, CatalogJudge, CatalogSet, Database, EngineStatus,
     EventKind, JudgeStatus, ModelLoad, ModelStatus, Preload, RegistryChanges, ReloadReport,

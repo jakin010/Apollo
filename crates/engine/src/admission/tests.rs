@@ -1,3 +1,4 @@
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::WorkClass;
 
 use super::{Admission, Reservation};
@@ -327,4 +328,163 @@ fn concurrent_admissions_of_both_classes_pass_neither_limit() {
     drop(admitted);
     assert_eq!(counts(&admission), (0, 0, 0));
     assert_eq!(admission.taken().bulk, 0);
+}
+
+/// [`LIMITS`] with the judges `profiles`, which may have two unfinished tasks,
+/// and `other`, which may have one, and room for one bulk Classify.
+fn with_judges() -> TinyLive {
+    let judges = "[judges.profiles]\npolicy = \"p.toml\"\nmax_queued = 2\n\
+                  [judges.other]\npolicy = \"o.toml\"\nmax_queued = 1\n";
+    let mut tiny = TinyLive::new(&format!("{LIMITS}\n{judges}"));
+    tiny.live.max_pending_bulk = 1;
+    tiny
+}
+
+fn judge(name: &str) -> JudgeName {
+    name.parse().unwrap()
+}
+
+/// A new task of the judge `name`.
+fn admit_judge(
+    admission: &Admission, tiny: &TinyLive, name: &str,
+) -> Result<Reservation, EngineError> {
+    let name = judge(name);
+    let configured = tiny.live.judges.get(&name).unwrap();
+    admission.admit_judge(&tiny.live, &name, &configured)
+}
+
+/// The unfinished tasks of `profiles` and `other`.
+fn judged(admission: &Admission) -> (usize, usize) {
+    let taken = admission.taken();
+    let of = |name: &str| taken.judges.get(&judge(name)).copied().unwrap_or(0);
+    (of("profiles"), of("other"))
+}
+
+#[test]
+fn past_a_judges_max_queued_only_its_own_tasks_are_refused_until_a_place_is_given_back() {
+    let tiny = with_judges();
+    let admission = Admission::default();
+    let first = admit_judge(&admission, &tiny, "profiles").unwrap();
+    let _second = admit_judge(&admission, &tiny, "profiles").unwrap();
+    assert_eq!(
+        refusal(admit_judge(&admission, &tiny, "profiles")),
+        (
+            Overload::Judge,
+            "judge `profiles` is full (2 tasks unfinished, limit 2)".to_string()
+        )
+    );
+    assert_eq!(judged(&admission), (2, 0), "a refusal takes nothing");
+    assert_eq!(counts(&admission), (0, 0, 0));
+    assert_eq!(admission.taken().bulk, 0);
+
+    let vit = labels(&["vit"]);
+    let _interactive = admission
+        .admit(&tiny.live, WorkClass::Interactive, &vit)
+        .unwrap();
+    let _bulk = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
+    let other = admit_judge(&admission, &tiny, "other").unwrap();
+    assert_eq!(judged(&admission), (2, 1));
+    assert_eq!(
+        refusal(admit_judge(&admission, &tiny, "other")).1,
+        "judge `other` is full (1 tasks unfinished, limit 1)"
+    );
+
+    drop(other);
+    assert_eq!(judged(&admission), (2, 0));
+    drop(first);
+    assert_eq!(judged(&admission), (1, 0));
+    let _third = admit_judge(&admission, &tiny, "profiles").unwrap();
+    assert_eq!(counts(&admission), (1, 1, 0));
+    assert_eq!(admission.taken().bulk, 1);
+}
+
+#[test]
+fn full_limits_for_other_work_refuse_no_judge() {
+    let tiny = with_judges();
+    let admission = Admission::default();
+    let bert = labels(&["bert"]);
+    let _interactive = [(); 2].map(|()| {
+        admission
+            .admit(&tiny.live, WorkClass::Interactive, &bert)
+            .unwrap()
+    });
+    let _bulk = admission.admit(&tiny.live, WorkClass::Bulk, &bert).unwrap();
+    for (class, reason) in [
+        (WorkClass::Interactive, Overload::Queue),
+        (WorkClass::Bulk, Overload::Bulk),
+    ] {
+        let refused = refusal(admission.admit(&tiny.live, class, &bert));
+        assert_eq!(refused.0, reason);
+    }
+    let _judge = admit_judge(&admission, &tiny, "profiles").unwrap();
+    assert_eq!(judged(&admission), (1, 0));
+    assert_eq!(counts(&admission), (2, 0, 2));
+    assert_eq!(admission.taken().bulk, 1);
+}
+
+#[test]
+fn a_resumed_judge_task_passes_a_full_limit_and_new_ones_wait_until_it_is_below() {
+    let tiny = with_judges();
+    let admission = Admission::default();
+    let name = judge("profiles");
+    let _new = admit_judge(&admission, &tiny, "profiles").unwrap();
+    for id in ["t1", "t2"] {
+        admission.hold(id, admission.admit_resumed_judge(&name));
+    }
+    assert_eq!(
+        refusal(admit_judge(&admission, &tiny, "profiles")).1,
+        "judge `profiles` is full (3 tasks unfinished, limit 2)"
+    );
+    assert!(admission.release("t1"));
+    assert!(!admission.release("t1"), "released once");
+    assert_eq!(judged(&admission), (2, 0));
+    assert_eq!(
+        refusal(admit_judge(&admission, &tiny, "profiles")).0,
+        Overload::Judge
+    );
+    assert!(admission.release("t2"));
+    admit_judge(&admission, &tiny, "profiles").unwrap();
+}
+
+#[test]
+fn a_judge_without_tasks_is_not_listed() {
+    let admission = Admission::default();
+    let gone = admission.admit_resumed_judge(&judge("gone"));
+    assert_eq!(admission.taken().judges.get(&judge("gone")), Some(&1));
+    drop(gone);
+    assert!(admission.taken().judges.is_empty());
+}
+
+#[test]
+fn over_max_memory_a_judge_is_refused() {
+    let mut tiny = with_judges();
+    tiny.live.max_memory_bytes = Some(1);
+    let admission = Admission::default();
+    let refused = refusal(admit_judge(&admission, &tiny, "profiles"));
+    assert_eq!(refused.0, Overload::Memory);
+    assert!(admission.taken().judges.is_empty());
+}
+
+#[test]
+fn concurrent_admissions_never_take_more_than_a_judges_last_place() {
+    let tiny = with_judges();
+    let admission = Admission::default();
+    let _first = admit_judge(&admission, &tiny, "profiles").unwrap();
+    let start = std::sync::Barrier::new(8);
+    let admitted: Vec<_> = std::thread::scope(|scope| {
+        let tries: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    admit_judge(&admission, &tiny, "profiles").ok()
+                })
+            })
+            .collect();
+        tries
+            .into_iter()
+            .filter_map(|t| t.join().unwrap())
+            .collect()
+    });
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(judged(&admission), (2, 0));
 }

@@ -28,12 +28,9 @@ pub(crate) struct Judge {
     /// What is likely wrong in the policy; empty unless it is ready.
     warnings: Vec<PolicyWarning>,
     /// The most unfinished tasks the judge may have on this instance.
-    #[cfg_attr(not(test), expect(dead_code, reason = "submitting a judge reads it"))]
     pub(crate) max_queued: u32,
     /// How long a request may take when it names no deadline.
-    #[cfg_attr(not(test), expect(dead_code, reason = "submitting a judge reads it"))]
     pub(crate) default_deadline: Duration,
-    #[cfg_attr(not(test), expect(dead_code, reason = "submitting a judge reads it"))]
     pub(crate) max_deadline: Duration,
 }
 
@@ -72,6 +69,25 @@ impl Judge {
             default_deadline: Duration::from_secs(judge.default_deadline_seconds.into()),
             max_deadline: Duration::from_secs(judge.max_deadline_seconds.into()),
         })
+    }
+
+    /// How long a task may take whose request asks for `seconds`; `None` and 0
+    /// ask for the default. More than the maximum is refused, not lowered.
+    /// `name` is the judge's.
+    pub(crate) fn deadline(
+        &self, name: &JudgeName, seconds: Option<u32>,
+    ) -> Result<Duration, EngineError> {
+        let Some(seconds) = seconds.filter(|&seconds| seconds > 0) else {
+            return Ok(self.default_deadline);
+        };
+        let deadline = Duration::from_secs(seconds.into());
+        if deadline > self.max_deadline {
+            return Err(EngineError::Invalid(format!(
+                "`deadline_seconds` is {seconds}, over the maximum of {} of judge `{name}`",
+                self.max_deadline.as_secs()
+            )));
+        }
+        Ok(deadline)
     }
 
     /// Its state under `secret`; without one, no judge is ready.

@@ -13,7 +13,7 @@ use apollo_storage::store::Storage;
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_bulk, plant_revision, ppm,
-    result_states, scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until,
+    result_states, scheduler, shared_store, stalled, submit_to, tiny, tiny_with_webhooks, until,
 };
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
@@ -44,20 +44,6 @@ fn submit_and_scheduler(store: &Arc<dyn Storage>, live: &Arc<Live>) -> (Submit, 
         LONG,
     );
     (submit_to(store, live, &scheduler), scheduler)
-}
-
-/// A submission that stores its tasks through `store` and hands them to
-/// `scheduler`, sharing its admission.
-fn submit_to(store: &Arc<dyn Storage>, live: &Live, scheduler: &Scheduler) -> Submit {
-    Submit::new(
-        Arc::clone(store),
-        Uploads::from_config(&live.config),
-        scheduler.admission().clone(),
-        NODE,
-        PROCESS,
-        LONG,
-        Arc::new(scheduler.clone()),
-    )
 }
 
 async fn image_submission(submit: &Submit) -> ClassifySubmission {

@@ -22,7 +22,9 @@ use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::{CLASSIFY, JUDGED, config_in};
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::store::Scratch;
-use crate::testing::{Logs, Stalled, WAIT, offline_engine_with_secret, ppm, secret, wait_within};
+use crate::testing::{
+    Logs, Stalled, WAIT, offline_engine_with_secret, plant_judge, ppm, secret, wait_within,
+};
 
 const NEEDS_SECRET: &str =
     "judge `profiles` needs a subject secret: set `[privacy].subject_key_secret_file`";
@@ -136,17 +138,22 @@ async fn a_secret_without_judges_is_published_and_watched_until_the_engine_stops
         let stored = scratch.store().secret_id().await.unwrap();
         assert_eq!(stored.as_ref(), Some(secret("1").id()));
 
-        // The engine and its loop hold the watch.
-        assert_eq!(watch.strong_count(), 2, "{end}");
-        let left = if end == "shutdown" {
+        if end == "shutdown" {
             engine.shutdown().await;
-            1
-        } else {
-            drop(engine);
-            0
-        };
-        let ended = wait_within(WAIT, || watch.strong_count() == left).await;
-        assert!(ended, "{end}: the loop goes on");
+            let other = secret("2");
+            let store = scratch.store();
+            store.replace_secret_id(other.id(), "n").await.unwrap();
+            // Longer than the loop waits between two reads.
+            tokio::time::sleep(Duration::from_secs(LEASE.into()) / 2).await;
+            assert!(compared(), "{end}: the loop goes on");
+            store
+                .replace_secret_id(secret("1").id(), "n")
+                .await
+                .unwrap();
+        }
+        drop(engine);
+        let ended = wait_within(WAIT, || watch.strong_count() == 0).await;
+        assert!(ended, "{end}: something still holds the watch");
     }
 }
 
@@ -343,4 +350,24 @@ async fn no_log_line_error_or_debug_output_holds_the_secret() {
     );
     assert_eq!(logs.lines(MARKER), Vec::<String>::new());
     assert!(!shown.concat().contains(MARKER), "{shown:?}");
+}
+
+#[tokio::test]
+async fn an_engine_takes_a_judges_task_over_once_the_database_accepts_its_secret() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let (old, new) = (secret("1"), secret("2"));
+    store.publish_secret_id(old.id(), "n").await.unwrap();
+    let judged = config(&folders, &scratch, JUDGED);
+    let engine = start(judged, scratch.store(), "node", Some(new.clone())).unwrap();
+    assert_eq!(engine.recover().await.unwrap(), 0);
+    plant_judge(&*store, "judged", Some("profiles"), "policy-1", None).await;
+
+    // Longer than between two passes.
+    tokio::time::sleep(Duration::from_secs(LEASE.into()) / 2).await;
+    assert_eq!(scratch.lease("judged").await.0, None);
+    store.replace_secret_id(new.id(), "n").await.unwrap();
+    engine.inspect().finished("judged").await;
+    engine.shutdown().await;
 }

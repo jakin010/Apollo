@@ -31,7 +31,6 @@ impl Submit {
     /// subject when a source can't be used, a blocklist it needs isn't loaded,
     /// it is too large with the copied text, or the policy's `on_missing`
     /// doesn't take what a source lacks.
-    #[cfg_attr(not(test), expect(dead_code, reason = "submitting a judge calls it"))]
     pub(crate) async fn resolve(
         &self, live: &Live, policy: &Policy, subject: &Subject, scope: &OwnerScope,
         blocklists: &Blocklists,
@@ -114,8 +113,10 @@ impl Submit {
     }
 
     /// Refuses a subject that is over `[limits].max_subject_bytes` with the
-    /// text copied from its sources.
-    fn check_size(config: &Config, subject: &Subject, refs: &[TaskRef]) -> Result<(), EngineError> {
+    /// text copied from its sources, if any was.
+    pub(super) fn check_size(
+        config: &Config, subject: &Subject, refs: &[TaskRef],
+    ) -> Result<(), EngineError> {
         let copies = refs.iter().filter_map(|source| source.copy.as_ref());
         let copied: usize = copies
             .filter_map(|copy| copy.text.as_ref())
@@ -124,9 +125,13 @@ impl Submit {
         let size = (subject.size() + copied) as u64;
         let max = config.limits.max_subject_bytes();
         if size > max {
+            let with_copies = match copied {
+                0 => "",
+                _ => " with the text copied from its sources",
+            };
             return Err(EngineError::Invalid(format!(
-                "the subject is {size} bytes with the text copied from its sources, over the \
-                 {max}-byte limit ([limits].max_subject_bytes)"
+                "the subject is {size} bytes{with_copies}, over the {max}-byte limit \
+                 ([limits].max_subject_bytes)"
             )));
         }
         Ok(())
@@ -225,16 +230,14 @@ impl CheckedSource {
 mod tests {
 
     use apollo_domain::subject::{CopiedText, SourceCopy};
-    use apollo_domain::task::Task;
     use apollo_domain::{Input, Url};
     use apollo_policy::testing::full_policy;
+    use apollo_storage::StorageError;
     use apollo_storage::store::Storage;
-    use apollo_storage::testing::StorageTestExt;
-    use apollo_storage::{Delivery, Fence, Finished, StorageError};
 
     use super::*;
     use crate::testing::store::Scratch;
-    use crate::testing::{Stalled, Unrun, config_at, plant_judge, subject_of};
+    use crate::testing::{Stalled, Unrun, config_at, plant_judge, plant_source, subject_of};
 
     fn config(toml: &str) -> Config {
         config_at(&tempfile::tempdir().unwrap(), toml)
@@ -255,35 +258,9 @@ mod tests {
         Input::Image(url())
     }
 
-    /// A Classify over `input`, in `state`.
-    async fn plant(
-        store: &dyn Storage, id: &str, owner: Option<&str>, profile: RunProfile, input: Input,
-        state: TaskState,
-    ) {
-        let owner = owner.map(str::to_string);
-        let task = Task::new(id, TaskKind::Classify, "revision", profile, owner);
-        store.create_plain(&task, input, None).await;
-        match state {
-            TaskState::Queued => {}
-            TaskState::Processing => {
-                let moved = store.set_task_state(id, state, Fence::Unchecked).await;
-                assert!(moved.unwrap());
-            }
-            TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
-                let finished = store
-                    .finish_plain(id, state, None, Fence::Unchecked, Delivery::Off)
-                    .await;
-                assert_eq!(finished, Finished::Written);
-            }
-            TaskState::Deleted => {
-                store.delete_task(id).await.unwrap().unwrap();
-            }
-        }
-    }
-
     /// `alice`'s Classify under the normal profile.
     async fn plant_alices(store: &dyn Storage, id: &str, input: Input, state: TaskState) {
-        plant(store, id, Some("alice"), RunProfile::Normal, input, state).await;
+        plant_source(store, id, Some("alice"), RunProfile::Normal, input, state).await;
     }
 
     fn checked(sources: Vec<CheckedSource>) -> Vec<(u32, String)> {
@@ -358,7 +335,7 @@ mod tests {
                     TaskState::Deleted,
                 ),
             ] {
-                plant(&*store, id, owner, profile, input, state).await;
+                plant_source(&*store, id, owner, profile, input, state).await;
             }
             plant_judge(&*store, "nobodys-judge", Some("profiles"), "revision", None).await;
             plant_judge(&*store, "deleted-judge", Some("profiles"), "revision", None).await;
@@ -446,7 +423,7 @@ mod tests {
         let scratch = Scratch::sqlite().await;
         let store = scratch.store();
         plant_judge(&*store, "judge", Some("profiles"), "revision", None).await;
-        plant(
+        plant_source(
             &*store,
             "calibration",
             Some("alice"),

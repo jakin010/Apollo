@@ -185,23 +185,26 @@ const PURGE_CANDIDATES: &str = "
 /// Removes the records of the tasks `$ids`, then the tasks themselves,
 /// checked again: a task deleted meanwhile is a fresh tombstone, which stays
 /// (with nothing left to lose). Children go first, so a purge that stops
-/// part-way leaves a task to purge next time, never an orphaned record.
-/// The copies judges have of a purged task stay. Statement [`PURGED_KEYS`]
-/// returns the keys of the tasks removed.
+/// part-way leaves a task to purge next time, never an orphaned record. A
+/// judgement goes in the one statement that removes its task, so no read finds
+/// a completed judge without one. The copies judges have of a purged task
+/// stay. Statement [`PURGED_KEYS`] returns the keys of the tasks removed.
 const PURGE_TASKS: &str = "
     DELETE samples WHERE task_id IN $ids RETURN NONE;
     DELETE results WHERE task_id IN $ids RETURN NONE;
     DELETE $ids.map(|$id| type::record('task_inputs', $id)) RETURN NONE;
     DELETE $ids.map(|$id| type::record('outbox', $id)) RETURN NONE;
-    DELETE $ids.map(|$id| type::record('judgements', $id)) RETURN NONE;
     DELETE task_refs WHERE task_id IN $ids RETURN NONE;
-    DELETE $ids.map(|$id| type::record('tasks', $id))
-        WHERE state IN ['completed', 'failed', 'cancelled', 'deleted'] AND updated_at < $cutoff
-        RETURN VALUE $before.key;
+    {
+        DELETE $ids.map(|$id| type::record('judgements', $id)) RETURN NONE;
+        RETURN DELETE $ids.map(|$id| type::record('tasks', $id))
+            WHERE state IN ['completed', 'failed', 'cancelled', 'deleted'] AND updated_at < $cutoff
+            RETURN VALUE $before.key;
+    };
 ";
 
 /// The statement of [`PURGE_TASKS`] that removes the tasks.
-const PURGED_KEYS: usize = 6;
+const PURGED_KEYS: usize = 5;
 
 /// Tasks removed per purge round.
 const PURGE_BATCH: usize = 500;

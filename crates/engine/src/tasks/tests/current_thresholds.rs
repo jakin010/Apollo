@@ -12,7 +12,7 @@ use apollo_media::ConfirmExt;
 use crate::ext::ModelConfigExt;
 use crate::runner::{ScanAssembly, ScanView};
 
-use super::fixture::{NODE, node, plant_judge, plant_policy, screened};
+use super::fixture::{NODE, judgement, node, plant_judged, plant_policy, screened};
 use crate::tasks::TaskView;
 use crate::tasks::current_thresholds::CurrentThresholds;
 use crate::testing::live::TinyLive;
@@ -315,7 +315,7 @@ async fn a_judge_task_reads_as_in_the_default_view_whatever_its_models_trigger_i
         let store = scratch.store();
         let revision = plant_policy(store.as_ref()).await;
         let results = [screened(Unit::Field(0), "spam")];
-        plant_judge(store.as_ref(), "judged", &revision, &results).await;
+        plant_judged(store.as_ref(), "judged", &revision, &results).await;
         let (_scheduler, tasks) = node(
             Arc::clone(&store),
             Arc::clone(&store),
@@ -328,6 +328,8 @@ async fn a_judge_task_reads_as_in_the_default_view_whatever_its_models_trigger_i
         let given = given.unwrap().unwrap();
         assert!(given.task.results[0].triggered.is_empty());
         assert_eq!(given.task.threshold_version, None);
+        assert!(given.task.judgement == Some(judgement("judged")));
+        assert!(!given.task.field_names.is_empty());
         let now = tasks
             .get(&live, "judged", TaskView::CurrentThresholds)
             .await;

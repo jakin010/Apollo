@@ -1,30 +1,16 @@
-use std::sync::Arc;
-use std::time::Instant;
-
 use apollo_config::{Config, PlanConfig, PlanProblem};
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::{Plan, PlanChoice, ValueRef};
 use apollo_domain::task::{Task, TaskKind};
 use apollo_domain::{Input, Modality, ModelInput};
+use apollo_storage::StorageError;
 use apollo_storage::dto::TaskInput;
-use apollo_storage::{Lease, StorageError};
 
-use super::{Claim, Classified, ClassifySubmission, Content, Submit};
-use crate::admission::Reservation;
+use super::persist::Stored;
+use super::{Classified, ClassifySubmission, Content, Submit};
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::live::Live;
-use crate::uploads::StagedUpload;
-
-/// What a new task's store takes and owns while it runs: the task, its
-/// encoded plan and its input, its staged upload and its place in admission.
-struct Stored {
-    task: Task,
-    plan: Vec<u8>,
-    input: TaskInput,
-    upload: Option<StagedUpload>,
-    reservation: Reservation,
-}
 
 impl Submit {
     /// Stores a Classify task owned by `owner` (the submitting token's
@@ -81,7 +67,12 @@ impl Submit {
         if let Some(request_id) = &request_id {
             let earlier = Submit::within(
                 config,
-                self.repeat_of(owner.as_deref(), request_id, &request_hash),
+                self.repeat_of(
+                    TaskKind::Classify,
+                    owner.as_deref(),
+                    Some(request_id),
+                    &request_hash,
+                ),
             )
             .await?;
             if let Some(id) = earlier {
@@ -108,116 +99,13 @@ impl Submit {
         task.metadata = metadata;
         let stored = Stored {
             task,
-            plan: encoded,
+            revision: encoded,
             input: TaskInput::new(input),
+            judge: None,
             upload,
             reservation,
         };
-        let submit = self.clone();
-        let config = Arc::clone(config);
-        tokio::spawn(async move { submit.persist(&config, stored).await })
-            .await
-            .unwrap_or_else(|e| Err(EngineError::Join(format!("storing a classify task: {e}"))))
-    }
-
-    /// Stores the revision and the task of `stored`, each within
-    /// `[database].timeout` of `config`, the task with a lease for this node.
-    async fn persist(self, config: &Config, stored: Stored) -> Result<Classified, EngineError> {
-        let Stored {
-            task,
-            plan,
-            input,
-            upload,
-            reservation,
-        } = stored;
-        // A failure here drops the upload and the place: no task was stored.
-        Submit::within(config, async {
-            Ok(self.store.put_revision(&task.revision, &plan).await?)
-        })
-        .await?;
-
-        let token = uuid::Uuid::new_v4().to_string();
-        let lease = Lease::new(&token, &self.node, &self.process, self.lease_ttl);
-        // An upload is on this node's disk: only this node can run the task.
-        let pinned_here = upload.is_some();
-        let pin = pinned_here.then_some(self.node.as_str());
-        let claimed_at = Instant::now();
-        let created = Submit::within(config, async {
-            Ok(self
-                .store
-                .create_task(&task, &input, None, Some(&lease), pin)
-                .await)
-        })
-        .await;
-        match created {
-            Ok(Ok(())) => {
-                if let Some(upload) = upload {
-                    upload.keep();
-                }
-                self.admission.hold(&task.id, reservation);
-                tracing::info!(task = %task.id, revision = %task.revision, "task submitted");
-                let claim = Claim {
-                    token,
-                    claimed_at,
-                    pinned_here,
-                };
-                self.runs.run_submitted(&task.id, claim.clone());
-                Ok(Classified {
-                    id: task.id,
-                    existing: false,
-                    claim: Some(claim),
-                })
-            }
-            Ok(Err(StorageError::RequestExists(request_id))) => {
-                // A concurrent submission of the request stored its task
-                // first: this one's was not stored, whatever the re-read says.
-                drop(upload);
-                drop(reservation);
-                let request_hash = task.request_hash.as_deref().unwrap_or_default();
-                let earlier = Submit::within(
-                    config,
-                    self.repeat_of(task.owner.as_deref(), &request_id, request_hash),
-                )
-                .await?;
-                match earlier {
-                    Some(id) => Ok(Classified::existing(id)),
-                    // Deleted and purged since: a retry stores a new task.
-                    None => Err(StorageError::RequestExists(request_id).into()),
-                }
-            }
-            Ok(Err(e)) => Err(e.into()),
-            Err(e) => {
-                // The task may still land: its upload stays for it.
-                if e.is_storage_timeout()
-                    && let Some(upload) = upload
-                {
-                    upload.keep();
-                }
-                Err(e)
-            }
-        }
-    }
-
-    /// The task `owner` stored with `request_id`, when it was made from the
-    /// request `request_hash`; [`EngineError::RequestConflict`] when it was
-    /// made from another. A deleted one is refused whatever the request is,
-    /// until retention forgets it, so deleted content never runs again.
-    async fn repeat_of(
-        &self, owner: Option<&str>, request_id: &str, request_hash: &str,
-    ) -> Result<Option<String>, EngineError> {
-        let Some(found) = self.store.task_by_request(owner, request_id).await? else {
-            return Ok(None);
-        };
-        if found.deleted {
-            return Err(EngineError::Precondition(format!(
-                "task `{}` was deleted; use a new request_id",
-                found.task_id
-            )));
-        }
-        if found.request_hash.as_deref() != Some(request_hash) {
-            return Err(EngineError::RequestConflict(request_id.to_string()));
-        }
-        Ok(Some(found.task_id))
+        self.persist(config, stored).await
     }
 
     /// The plan `choice` names: a configured plan that is enabled, or one

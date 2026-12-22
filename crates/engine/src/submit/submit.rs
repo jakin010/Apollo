@@ -3,12 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::privacy::SubjectSecret;
 use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 
 use super::RunsSubmitted;
 use crate::admission::Admission;
+use crate::blocklist::Blocklists;
 use crate::error::EngineError;
+use crate::judge::SecretWatch;
 use crate::uploads::Uploads;
 
 /// Where submissions go: the store their tasks are written to, the folder
@@ -29,6 +32,10 @@ pub(crate) struct Submit {
     pub(super) process: String,
     pub(super) lease_ttl: Duration,
     pub(super) runs: Arc<dyn RunsSubmitted>,
+    /// The subject secret and the watch on it; `None` on an instance without
+    /// one, which has no judges.
+    pub(super) secret: Option<(SubjectSecret, Arc<SecretWatch>)>,
+    pub(super) blocklists: Arc<Blocklists>,
 }
 
 impl Submit {
@@ -44,7 +51,21 @@ impl Submit {
             process: process.into(),
             lease_ttl,
             runs,
+            secret: None,
+            blocklists: Arc::default(),
         }
+    }
+
+    /// Takes judge requests too: their hashes keyed with `secret`, which
+    /// `watch` compares with the database's, and their sources' hashes matched
+    /// against `blocklists`. Without a secret every judge is unknown.
+    pub(crate) fn with_judges(
+        mut self, secret: Option<SubjectSecret>, watch: Option<Arc<SecretWatch>>,
+        blocklists: Arc<Blocklists>,
+    ) -> Self {
+        self.secret = secret.zip(watch);
+        self.blocklists = blocklists;
+        self
     }
 
     #[cfg_attr(

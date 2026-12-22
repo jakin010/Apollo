@@ -267,7 +267,8 @@ impl Scheduler {
 
     /// [`Scheduler::register`], unless the scheduler is stopping: `None`
     /// then. Checked under the lock a hand-back of every run reads the runs
-    /// under, so a run is either among those it hands back, or refused.
+    /// under, so a run is either among those it hands back, or refused. The
+    /// run stops once the claim's deadline has gone by from now.
     pub(super) fn register_unless_closing(
         &self, task_id: &str, claim: Claim,
     ) -> Option<Registered> {
@@ -281,7 +282,11 @@ impl Scheduler {
             }
             runs.insert(task_id.to_string(), Arc::clone(&lease))
         };
-        Some(self.registered(lease, earlier))
+        let mut registered = self.registered(lease, earlier);
+        if let Some(left) = claim.deadline_in {
+            registered.arm_deadline(left);
+        }
+        Some(registered)
     }
 
     fn registered(&self, lease: Arc<RunLease>, earlier: Option<Arc<RunLease>>) -> Registered {

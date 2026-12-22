@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use apollo_domain::subject::JudgeName;
+use apollo_domain::task::TaskKind;
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_media::MediaError;
 
@@ -68,6 +70,9 @@ pub enum EngineError {
     #[error("{0}")]
     UnknownSource(String),
 
+    #[error("judge `{0}` is not configured")]
+    UnknownJudge(JudgeName),
+
     /// A judge can't judge for now (say, a blocklist it needs isn't loaded).
     #[error("judge unavailable: {0}")]
     JudgeUnavailable(String),
@@ -127,9 +132,10 @@ pub enum EngineError {
     #[error("plan `{}` is disabled: {}", .0.plan, .0.problem)]
     PlanDisabled(apollo_config::PlanError),
 
-    /// A repeat of a `request_id` whose task was made from another request.
-    #[error("request_id `{0}` belongs to a classify task with other content")]
-    RequestConflict(String),
+    /// A repeat of a `request_id` whose task, of `kind`, was made from another
+    /// request.
+    #[error("request_id `{request_id}` belongs to a {} task with other content", .kind.as_str())]
+    RequestConflict { request_id: String, kind: TaskKind },
 
     /// An upload whose size or BLAKE3 is not what the request expected.
     #[error("{0}")]
@@ -176,6 +182,16 @@ impl EngineError {
         }
     }
 
+    /// Refused: the judge has `limit` tasks unfinished here, or more.
+    pub(crate) fn judge_full(judge: &JudgeName, unfinished: usize, limit: usize) -> Self {
+        Self::Overloaded {
+            reason: Overload::Judge,
+            message: format!(
+                "judge `{judge}` is full ({unfinished} tasks unfinished, limit {limit})"
+            ),
+        }
+    }
+
     /// Whether the database didn't answer in time (it may be unreachable).
     pub fn is_storage_timeout(&self) -> bool {
         matches!(
@@ -206,6 +222,7 @@ impl EngineError {
             | EngineError::Incompatible(_)
             | EngineError::UnknownTask(_)
             | EngineError::UnknownSource(_)
+            | EngineError::UnknownJudge(_)
             | EngineError::JudgeUnavailable(_)
             | EngineError::Overloaded { .. }
             | EngineError::Cancelled
@@ -216,7 +233,7 @@ impl EngineError {
             | EngineError::Precondition(_)
             | EngineError::UnknownPlan(_)
             | EngineError::PlanDisabled(_)
-            | EngineError::RequestConflict(_)
+            | EngineError::RequestConflict { .. }
             | EngineError::UploadMismatch(_)
             | EngineError::ShuttingDown => false,
         }

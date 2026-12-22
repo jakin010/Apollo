@@ -6,18 +6,21 @@ use apollo_config::ModelConfig;
 
 use crate::blocklist::{Blocklists, RunList};
 use crate::error::EngineError;
+use crate::judge::SecretWatch;
 use crate::metrics::{Metrics, ModelMetrics};
 use crate::models::LabelFetch;
 use crate::workers::ModelHandle;
 
 /// What the runs on a node share besides their snapshot: the node's copies
 /// of the database blocklists, the label downloads a run's model load
-/// publishes its labels to, and the node's counters. Cheap to clone.
+/// publishes its labels to, the node's counters, and whether the database
+/// accepts its subject secret. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct RunServices {
     blocklists: Arc<Blocklists>,
     labels: Option<LabelFetch>,
     metrics: Arc<Metrics>,
+    secret_watch: Option<Arc<SecretWatch>>,
 }
 
 impl RunServices {
@@ -28,7 +31,20 @@ impl RunServices {
             blocklists,
             labels: Some(labels),
             metrics,
+            secret_watch: None,
         }
+    }
+
+    /// With the watch on this node's subject secret; `None` when it has none.
+    pub(crate) fn with_secret_watch(mut self, secret_watch: Option<Arc<SecretWatch>>) -> Self {
+        self.secret_watch = secret_watch;
+        self
+    }
+
+    /// Whether this node has a subject secret and the database accepts it.
+    pub(crate) fn secret_accepted(&self) -> bool {
+        let watch = self.secret_watch.as_ref();
+        watch.is_some_and(|watch| watch.problem().is_none())
     }
 
     /// The copy of the database list `model` (named `label`) matches
@@ -79,7 +95,7 @@ impl RunServices {
     }
 }
 
-/// No lists loaded, no label downloads, and counters of its own: a
+/// No lists loaded, no label downloads, no secret, and counters of its own: a
 /// scheduler or run without an engine handle.
 impl Default for RunServices {
     fn default() -> Self {
@@ -87,6 +103,7 @@ impl Default for RunServices {
             blocklists: Arc::new(Blocklists::default()),
             labels: None,
             metrics: Arc::new(Metrics::new()),
+            secret_watch: None,
         }
     }
 }

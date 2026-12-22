@@ -10,11 +10,11 @@ use apollo_storage::Fence;
 use apollo_storage::dto::TaskSpec;
 use apollo_storage::store::Storage;
 
-use super::{Claim, Classified, ClassifySubmission, Content, RunsSubmitted, Submit};
 use crate::StorageError;
 use crate::admission::Admission;
 use crate::catalog::PlanCatalog;
 use crate::error::{EngineError, Overload};
+use crate::submit::{Claim, Classified, ClassifySubmission, Content, RunsSubmitted, Submit};
 use crate::testing::held_create::HeldCreate;
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::{StallGate, Stalled};
@@ -341,7 +341,7 @@ async fn an_identical_repeat_returns_the_task_and_other_content_is_a_named_confl
             )
             .await
             .unwrap_err();
-        assert!(matches!(other, EngineError::RequestConflict(_)));
+        assert!(matches!(other, EngineError::RequestConflict { .. }));
         assert_eq!(
             other.to_string(),
             "request_id `r1` belongs to a classify task with other content"
@@ -466,7 +466,7 @@ async fn of_concurrent_submits_of_one_request_id_with_other_content_one_conflict
         };
         assert!(!stored.existing);
         assert!(
-            matches!(refused, EngineError::RequestConflict(ref r) if r == "r"),
+            matches!(refused, EngineError::RequestConflict { ref request_id, .. } if request_id == "r"),
             "{refused:?}"
         );
         // The conflict came from the create's request_id check, then its
@@ -893,7 +893,7 @@ async fn a_stream_repeat_is_told_by_its_init_and_inline_data_by_its_bytes() {
         other_hash.expected_blake3 = Some(hash(b"two"));
         assert!(matches!(
             submit.classify(&tiny.live, other_hash, None).await,
-            Err(EngineError::RequestConflict(_))
+            Err(EngineError::RequestConflict { .. })
         ));
 
         let data = |upload| ClassifySubmission {
@@ -908,7 +908,7 @@ async fn a_stream_repeat_is_told_by_its_init_and_inline_data_by_its_bytes() {
             .classify(&tiny.live, data(staged(&submit, b"two").await), None)
             .await;
         assert!(
-            matches!(other_bytes, Err(EngineError::RequestConflict(_))),
+            matches!(other_bytes, Err(EngineError::RequestConflict { .. })),
             "{other_bytes:?}"
         );
     })
@@ -1169,7 +1169,7 @@ async fn a_repeat_with_another_class_is_a_conflict_and_one_with_the_same_returns
             assert_eq!(repeat.id, first.id, "{}", scratch.name());
             let refused = submit.classify(&tiny.live, other, None).await;
             assert!(
-                matches!(refused, Err(EngineError::RequestConflict(_))),
+                matches!(refused, Err(EngineError::RequestConflict { .. })),
                 "{}: {refused:?}",
                 scratch.name()
             );

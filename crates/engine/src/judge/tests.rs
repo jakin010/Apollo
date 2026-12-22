@@ -1,6 +1,4 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use apollo_config::{Config, JudgeConfig};
@@ -16,12 +14,10 @@ use super::{JudgeState, SecretWatch};
 use crate::EngineError;
 use crate::blocklist::Blocklists;
 use crate::live::{LabelState, Live};
-use crate::metrics::Metrics;
 use crate::testing::config::{CLASSIFY, JUDGED, PROFILES_POLICY, policy_with};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
 use crate::testing::{Logs, WAIT, secret};
-use crate::workers::WorkerEnv;
 
 /// Added to [`JUDGED`]: a plan that can stop before `vit` runs.
 const STOPPING_PLAN: &str = r#"
@@ -74,34 +70,9 @@ const HASHES: &str = r#"
     max_distance = 31
 "#;
 
-/// The snapshot of `tiny`'s config after `change`, which nothing validates
-/// again.
-fn rebuilt(tiny: &TinyLive, change: impl FnOnce(&mut Config)) -> Result<Live, EngineError> {
-    reloaded(&tiny.live, tiny.dir(), change)
-}
-
-/// The snapshot after `previous`, of its config after `change`, with the Hub
-/// cache in `cache_dir`.
-fn reloaded(
-    previous: &Live, cache_dir: &Path, change: impl FnOnce(&mut Config),
-) -> Result<Live, EngineError> {
-    let mut config = Config::clone(&previous.config);
-    change(&mut config);
-    let cache_dir = PathBuf::from(cache_dir);
-    let env = WorkerEnv {
-        cache_dir: Some(&cache_dir),
-        idle_ms: &Arc::new(AtomicU64::new(0)),
-        metrics: &Metrics::new(),
-        preloaded: &Arc::default(),
-        load_hook: None,
-    };
-    let generation = previous.generation + 1;
-    Live::build(Arc::new(config), &env, Some(previous), generation).map(|(live, _)| live)
-}
-
-/// [`rebuilt`], which must refuse the config: the message of its error.
+/// [`TinyLive::rebuilt`], which must refuse the config: the message of its error.
 fn refusal(tiny: &TinyLive, change: impl FnOnce(&mut Config)) -> String {
-    match rebuilt(tiny, change) {
+    match tiny.rebuilt(change) {
         Err(EngineError::Config(message)) => message,
         Err(other) => panic!("not a config error: {other}"),
         Ok(_) => panic!("the config was not refused"),
@@ -136,7 +107,7 @@ fn requiring(models: &[&str]) -> String {
 
 /// The snapshot of [`JUDGED`] with [`HASHES`], its judge under `policy`.
 fn hashing(tiny: &TinyLive, policy: &str) -> Live {
-    rebuilt(tiny, |config| {
+    tiny.rebuilt(|config| {
         judge_config(config, "profiles").set_policy_text(policy);
     })
     .unwrap()
@@ -203,10 +174,11 @@ fn warnings(live: &Live, name: &str) -> Vec<String> {
 async fn every_judge_of_the_config_is_ready_with_its_own_policy() {
     let tiny = TinyLive::new(&format!("{JUDGED}{OTHER_JUDGE}"));
     let other = policy_with("severity = 60", "severity = 70");
-    let live = rebuilt(&tiny, |config| {
-        judge_config(config, "other").set_policy_text(&other);
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            judge_config(config, "other").set_policy_text(&other);
+        })
+        .unwrap();
 
     for (name, policy) in [("profiles", PROFILES_POLICY), ("other", &other)] {
         assert_eq!(state(&live, name), JudgeState::Ready, "{name}");
@@ -308,7 +280,9 @@ async fn a_valid_policy_is_refused_when_the_config_that_runs_lacks_its_model() {
 async fn a_policy_waits_for_labels_from_a_repo_that_are_not_known() {
     let tiny = TinyLive::new(&format!("{JUDGED}{STOPPING_PLAN}"));
     let (logs, _guard) = Logs::capture(Level::WARN);
-    let live = rebuilt(&tiny, |config| labels_from_repo(config, "vit")).unwrap();
+    let live = tiny
+        .rebuilt(|config| labels_from_repo(config, "vit"))
+        .unwrap();
     let waiting = judge(&live, "profiles");
     assert_eq!(
         waiting.state_with_secret(&Blocklists::default()),
@@ -320,11 +294,12 @@ async fn a_policy_waits_for_labels_from_a_repo_that_are_not_known() {
     assert!(waiting.warnings().is_empty());
     assert!(logs.lines("judge=profiles").is_empty());
 
-    let live = rebuilt(&tiny, |config| {
-        labels_from_repo(config, "vit");
-        labels_from_repo(config, "bert");
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            labels_from_repo(config, "vit");
+            labels_from_repo(config, "bert");
+        })
+        .unwrap();
     let JudgeState::Unavailable(reason) = state(&live, "profiles") else {
         panic!("the judge is not unavailable");
     };
@@ -349,12 +324,13 @@ async fn labels_from_a_models_folder_are_known_at_once() {
     )
     .unwrap();
 
-    let live = rebuilt(&tiny, |config| {
-        let vit = config.models.get_mut("vit").unwrap();
-        vit.id2label = None;
-        vit.path = Some(folder.path().to_string_lossy().into_owned());
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            let vit = config.models.get_mut("vit").unwrap();
+            vit.id2label = None;
+            vit.path = Some(folder.path().to_string_lossy().into_owned());
+        })
+        .unwrap();
     assert_eq!(state(&live, "profiles"), JudgeState::Ready);
 }
 
@@ -362,14 +338,15 @@ async fn labels_from_a_models_folder_are_known_at_once() {
 async fn a_new_snapshot_has_the_limits_and_policy_of_its_config() {
     let tiny = TinyLive::new(JUDGED);
     let policy = policy_with("severity = 50", "severity = 55");
-    let live = rebuilt(&tiny, |config| {
-        let judge = judge_config(config, "profiles");
-        judge.set_policy_text(&policy);
-        judge.max_queued = 7;
-        judge.default_deadline_seconds = 60;
-        judge.max_deadline_seconds = 120;
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            let judge = judge_config(config, "profiles");
+            judge.set_policy_text(&policy);
+            judge.max_queued = 7;
+            judge.default_deadline_seconds = 60;
+            judge.max_deadline_seconds = 120;
+        })
+        .unwrap();
 
     let new = judge(&live, "profiles");
     assert_eq!(new.max_queued, 7);
@@ -397,7 +374,7 @@ async fn a_warning_is_kept_and_logged_once_per_build() {
     assert!(lines[0].contains("judge=profiles"), "{lines:?}");
     assert!(lines[0].contains("file=profiles.toml"), "{lines:?}");
 
-    let live = rebuilt(&tiny, |_| {}).unwrap();
+    let live = tiny.rebuilt(|_| {}).unwrap();
     assert_eq!(warnings(&live, "profiles"), [PLAN_WARNING]);
     assert_eq!(logs.lines(PLAN_WARNING).len(), 2);
 }
@@ -423,7 +400,7 @@ async fn labels_cached_before_the_start_check_the_policy_at_once() {
         let vit = tiny_vit_config(&format!(r#", "id2label": {id2label}"#));
         let cache = cache_with(&[("config.json", &vit)]);
         let (logs, _guard) = Logs::capture(Level::WARN);
-        let live = reloaded(&tiny.live, cache.path(), |config| {
+        let live = TinyLive::reloaded(&tiny.live, cache.path(), |config| {
             labels_from(config, "vit", REPO);
         })
         .unwrap();
@@ -443,7 +420,9 @@ async fn labels_that_arrive_later_check_the_policy_that_waits_for_them() {
         (["normal", "nude"], without_nsfw()),
     ] {
         let (logs, _guard) = Logs::capture(Level::WARN);
-        let live = rebuilt(&tiny, |config| labels_from_repo(config, "vit")).unwrap();
+        let live = tiny
+            .rebuilt(|config| labels_from_repo(config, "vit"))
+            .unwrap();
         let before = judge(&live, "profiles");
         arrive(&live, "vit", &names);
 
@@ -464,11 +443,13 @@ async fn the_revision_is_the_same_whether_labels_are_cached_or_arrive_later() {
     let tiny = TinyLive::new(JUDGED);
     let vit = tiny_vit_config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#);
     let cache = cache_with(&[("config.json", &vit)]);
-    let cached = reloaded(&tiny.live, cache.path(), |config| {
+    let cached = TinyLive::reloaded(&tiny.live, cache.path(), |config| {
         labels_from(config, "vit", REPO);
     })
     .unwrap();
-    let late = rebuilt(&tiny, |config| labels_from_repo(config, "vit")).unwrap();
+    let late = tiny
+        .rebuilt(|config| labels_from_repo(config, "vit"))
+        .unwrap();
     assert_eq!(judge_revision(&late, "profiles"), None);
     arrive(&late, "vit", &["normal", "nsfw"]);
 
@@ -483,11 +464,12 @@ async fn a_policy_that_waits_for_two_models_is_ready_after_both_in_either_order(
     let vit = ("vit", ["normal", "nsfw"]);
     let bert = ("bert", ["ok", "toxic"]);
     for [first, second] in [[vit, bert], [bert, vit]] {
-        let live = rebuilt(&tiny, |config| {
-            labels_from_repo(config, "vit");
-            labels_from_repo(config, "bert");
-        })
-        .unwrap();
+        let live = tiny
+            .rebuilt(|config| {
+                labels_from_repo(config, "vit");
+                labels_from_repo(config, "bert");
+            })
+            .unwrap();
         arrive(&live, first.0, &first.1);
         assert_eq!(
             state(&live, "profiles"),
@@ -504,11 +486,12 @@ async fn a_policy_that_waits_for_two_models_is_ready_after_both_in_either_order(
 #[tokio::test]
 async fn two_models_on_one_repo_get_their_labels_at_once() {
     let tiny = TinyLive::new(JUDGED);
-    let live = rebuilt(&tiny, |config| {
-        labels_from(config, "vit", "test/both");
-        labels_from(config, "bert", "test/both");
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            labels_from(config, "vit", "test/both");
+            labels_from(config, "bert", "test/both");
+        })
+        .unwrap();
     arrive(&live, "both", &["nsfw", "toxic"]);
     assert_eq!(state(&live, "profiles"), JudgeState::Ready);
 }
@@ -517,13 +500,14 @@ async fn two_models_on_one_repo_get_their_labels_at_once() {
 async fn an_arrival_no_policy_waits_for_changes_nothing() {
     let tiny = TinyLive::new(&format!("{JUDGED}{STOPPING_PLAN}"));
     let (logs, _guard) = Logs::capture(Level::WARN);
-    let live = rebuilt(&tiny, |config| {
-        labels_from_repo(config, "vit");
-        let spare = config.models["vit"].clone();
-        config.models.insert("spare".into(), spare);
-        labels_from_repo(config, "spare");
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            labels_from_repo(config, "vit");
+            let spare = config.models["vit"].clone();
+            config.models.insert("spare".into(), spare);
+            labels_from_repo(config, "spare");
+        })
+        .unwrap();
 
     let waiting = judge(&live, "profiles");
     arrive(&live, "spare", &["a", "b"]);
@@ -547,7 +531,9 @@ async fn an_arrival_no_policy_waits_for_changes_nothing() {
 async fn a_policy_made_ready_by_a_late_arrival_has_its_warnings_logged_once() {
     let tiny = TinyLive::new(&format!("{JUDGED}{STOPPING_PLAN}"));
     let (logs, _guard) = Logs::capture(Level::WARN);
-    let live = rebuilt(&tiny, |config| labels_from_repo(config, "vit")).unwrap();
+    let live = tiny
+        .rebuilt(|config| labels_from_repo(config, "vit"))
+        .unwrap();
     assert!(logs.lines(PLAN_WARNING).is_empty());
     arrive(&live, "vit", &["normal", "nsfw"]);
     assert_eq!(warnings(&live, "profiles"), [PLAN_WARNING]);
@@ -562,7 +548,7 @@ async fn a_warning_about_a_plan_knows_the_labels_cached_before_the_start() {
     let first = tiny_vit_config(r#", "id2label": {"0": "normal", "1": "nsfw"}"#);
     let cache = cache_with(&[("config.json", &first)]);
     let (logs, _guard) = Logs::capture(Level::WARN);
-    let live = reloaded(&tiny.live, cache.path(), |config| {
+    let live = TinyLive::reloaded(&tiny.live, cache.path(), |config| {
         labels_from(config, "first", REPO);
     })
     .unwrap();
@@ -574,11 +560,12 @@ async fn a_warning_about_a_plan_knows_the_labels_cached_before_the_start() {
 async fn a_policy_that_failed_keeps_its_reason_until_a_new_snapshot() {
     let tiny = TinyLive::new(JUDGED);
     let (logs, _guard) = Logs::capture(Level::WARN);
-    let live = rebuilt(&tiny, |config| {
-        labels_from_repo(config, "vit");
-        labels_from_repo(config, "bert");
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            labels_from_repo(config, "vit");
+            labels_from_repo(config, "bert");
+        })
+        .unwrap();
     arrive(&live, "vit", &["normal", "nude"]);
     assert_eq!(state(&live, "profiles"), without_nsfw());
     arrive(&live, "bert", &["ok", "rude"]);
@@ -588,7 +575,7 @@ async fn a_policy_that_failed_keeps_its_reason_until_a_new_snapshot() {
 
     let fitting = policy_with("label = \"nsfw\"", "label = \"normal\"")
         .replace("label = \"toxic\"", "label = \"rude\"");
-    let live = reloaded(&live, tiny.dir(), |config| {
+    let live = TinyLive::reloaded(&live, tiny.dir(), |config| {
         judge_config(config, "profiles").set_policy_text(fitting);
     })
     .unwrap();
@@ -598,12 +585,13 @@ async fn a_policy_that_failed_keeps_its_reason_until_a_new_snapshot() {
 #[tokio::test]
 async fn a_failed_check_touches_no_other_judge_and_no_plan() {
     let tiny = TinyLive::new(&format!("{JUDGED}{OTHER_JUDGE}"));
-    let live = rebuilt(&tiny, |config| {
-        labels_from_repo(config, "vit");
-        let other = policy_with("label = \"nsfw\"", "label = \"normal\"");
-        judge_config(config, "other").set_policy_text(other);
-    })
-    .unwrap();
+    let live = tiny
+        .rebuilt(|config| {
+            labels_from_repo(config, "vit");
+            let other = policy_with("label = \"nsfw\"", "label = \"normal\"");
+            judge_config(config, "other").set_policy_text(other);
+        })
+        .unwrap();
     arrive(&live, "vit", &["normal", "nude"]);
     assert_eq!(state(&live, "profiles"), without_nsfw());
     assert_eq!(state(&live, "other"), JudgeState::Ready);
@@ -617,16 +605,18 @@ async fn a_failed_check_touches_no_other_judge_and_no_plan() {
 async fn a_reload_after_an_arrival_starts_with_the_labels_and_one_before_it_waits() {
     let tiny = TinyLive::new(JUDGED);
     let waits = unavailable("the policy waits for the labels of `vit`");
-    let running = rebuilt(&tiny, |config| labels_from_repo(config, "vit")).unwrap();
+    let running = tiny
+        .rebuilt(|config| labels_from_repo(config, "vit"))
+        .unwrap();
 
-    let before = reloaded(&running, tiny.dir(), |_| {}).unwrap();
+    let before = TinyLive::reloaded(&running, tiny.dir(), |_| {}).unwrap();
     arrive(&running, "vit", &["normal", "nsfw"]);
     assert_eq!(state(&running, "profiles"), JudgeState::Ready);
     assert_eq!(state(&before, "profiles"), waits);
     arrive(&before, "vit", &["normal", "nsfw"]);
     assert_eq!(state(&before, "profiles"), JudgeState::Ready);
 
-    let after = reloaded(&running, tiny.dir(), |_| {}).unwrap();
+    let after = TinyLive::reloaded(&running, tiny.dir(), |_| {}).unwrap();
     assert_eq!(state(&after, "profiles"), JudgeState::Ready);
 }
 
@@ -736,11 +726,12 @@ async fn the_state_gives_the_first_reason_that_holds() {
         (Stored::Same, nsfw, true, JudgeState::Ready),
     ];
     for (stored, labels, loaded, expected) in cases {
-        let live = rebuilt(&tiny, |config| {
-            judge_config(config, "profiles").set_policy_text(&policy);
-            labels_from_repo(config, "vit");
-        })
-        .unwrap();
+        let live = tiny
+            .rebuilt(|config| {
+                judge_config(config, "profiles").set_policy_text(&policy);
+                labels_from_repo(config, "vit");
+            })
+            .unwrap();
         if let Some(labels) = labels {
             arrive(&live, "vit", &labels);
         }

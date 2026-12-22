@@ -2,29 +2,33 @@
 //! error, whatever it is doing, and a claim pass fails an overdue task nobody
 //! holds, whatever this node lacks to run it.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::TaskError;
 use apollo_domain::plan::StepName;
+use apollo_domain::subject::{Subject, SubjectField};
 use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState, WorkClass};
-use apollo_storage::dto::PendingEvent;
+use apollo_domain::{ErrorKind, TaskError};
+use apollo_storage::dto::{OwnerScope, PendingEvent};
 use apollo_storage::store::Storage;
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PAST_THE_GRACE, crash_too_often, crashed, fill, finished, idle,
-    one_place_each, plant, plant_due, plant_lapsed, result_states, scheduler, settled,
-    shared_store, stalled, take_over, tiny, tiny_with_webhooks, until, waiting_for_slot,
+    LONG, NODE, OTHER_NODE, PAST_THE_GRACE, crash_too_often, crashed, fill, finished, idle, judged,
+    one_place_each, plant, plant_due, plant_lapsed, result_states, scheduler, secret_watch,
+    settled, shared_store, stalled, submit_to, take_over, tiny, tiny_with_webhooks, until,
+    waiting_for_slot,
 };
 use crate::live::Live;
 use crate::runner::RunEnd;
 use crate::scheduler::{RunLease, Scheduler, StopCause};
+use crate::submit::{Claim, JudgeSubmission};
 use crate::testing::HeldLoad;
-use crate::testing::config::{CLASSIFY, ORDERED, WITHOUT_VIT};
+use crate::testing::config::{CLASSIFY, JUDGED, ORDERED, WITHOUT_VIT};
 use crate::testing::fail_finish::FailFinish;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::plant_judge;
 use crate::testing::store::Scratch;
+use crate::testing::{plant_judge, secret};
 use crate::workers::LoadHook;
 
 /// A deadline that passes in the test. Only for a run that needs no model:
@@ -138,6 +142,67 @@ async fn a_task_whose_deadline_passes_while_it_waits_for_a_slot_fails_before_it_
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_judge_submitted_here_that_waits_for_a_slot_past_its_deadline_fails_without_a_takeover() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = TinyLive::new(JUDGED).with_webhooks().into_shared();
+        let store = scratch.store();
+        let scheduler =
+            scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+        let _busy = scheduler.run_slots().acquire(WorkClass::Interactive).await;
+        let watch = secret_watch(Arc::clone(&store), "1").await;
+        let submit = submit_to(&store, &live, &scheduler).with_judges(
+            Some(secret("1")),
+            Some(watch),
+            Arc::default(),
+        );
+        let submission = JudgeSubmission {
+            judge: "profiles".parse().unwrap(),
+            subject_key: "user-1".to_string().try_into().unwrap(),
+            subject: Subject {
+                fields: vec![SubjectField {
+                    name: "bio".parse().unwrap(),
+                    text: "a bio".into(),
+                }],
+                ..Subject::default()
+            },
+            metadata: BTreeMap::new(),
+            passthrough: BTreeMap::new(),
+            request_id: None,
+            deadline_seconds: Some(1),
+        };
+        let scope = OwnerScope::All;
+        let submitted = submit.judge(&live, submission, None, &scope).await;
+        let id = submitted.unwrap().id;
+
+        // No claim pass runs here: only the submission's own timer can end it.
+        let due = finished(store.as_ref(), &id).await;
+        assert!(due.deadline_at.is_some(), "{}", scratch.name());
+        assert_expired(store.as_ref(), &scheduler, &due).await;
+        assert_eq!(due.error.unwrap().kind, ErrorKind::Timeout);
+        assert_eq!(scratch.attempts(&id).await, 0);
+        assert_eq!(judged(&scheduler), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_a_claim_with_a_deadline_arms_a_timer() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny("");
+    let scheduler = scheduler(scratch.store(), &live, &folders, NODE, LONG);
+    for deadline_in in [None, Some(FAR)] {
+        let claim = Claim {
+            token: "t".into(),
+            claimed_at: Instant::now(),
+            pinned_here: false,
+            deadline_in,
+        };
+        let registered = scheduler.register_unless_closing("1", claim).unwrap();
+        assert_eq!(registered.deadline_timer.is_some(), deadline_in.is_some());
+    }
 }
 
 #[tokio::test]

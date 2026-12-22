@@ -3,12 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::Input;
+use apollo_domain::TaskState;
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::subject::{PartContent, Subject, SubjectField, SubjectPart};
 use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
-use apollo_storage::Lease;
 use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 
 use super::offline_engine_with_secret;
 use crate::lifecycle::{Engine, Lifecycle};
@@ -43,6 +46,32 @@ pub(crate) async fn plant_judge(
         .create_task(&task, &TaskInput::new(subject), Some(&new), lease, None)
         .await
         .unwrap();
+}
+
+/// Stores the Classify `id` over `input`, in `state` and without results.
+pub(crate) async fn plant_source(
+    store: &dyn Storage, id: &str, owner: Option<&str>, profile: RunProfile, input: Input,
+    state: TaskState,
+) {
+    let owner = owner.map(str::to_string);
+    let task = Task::new(id, TaskKind::Classify, "revision", profile, owner);
+    store.create_plain(&task, input, None).await;
+    match state {
+        TaskState::Queued => {}
+        TaskState::Processing => {
+            let moved = store.set_task_state(id, state, Fence::Unchecked).await;
+            assert!(moved.unwrap());
+        }
+        TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
+            let finished = store
+                .finish_plain(id, state, None, Fence::Unchecked, Delivery::Off)
+                .await;
+            assert_eq!(finished, Finished::Written);
+        }
+        TaskState::Deleted => {
+            store.delete_task(id).await.unwrap().unwrap();
+        }
+    }
 }
 
 /// A subject with a part `p<index>` per source.

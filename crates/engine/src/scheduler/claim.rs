@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::cancel::CancelToken;
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{Task, TaskKind, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_storage::dto::{Claim, ClaimQuery, Claimable, PendingEvent, TaskCursor};
@@ -13,7 +14,9 @@ use tokio::task::JoinHandle;
 use super::drain::Scope;
 use super::takeover::PassTime;
 use super::{Registered, RunLease, Scheduler, StopCause};
+use crate::admission::Reservation;
 use crate::error::{EngineError, Overload};
+use crate::judge::Judge;
 use crate::live::Live;
 use crate::runner::{RunEnd, TaskRun};
 
@@ -69,6 +72,13 @@ impl Scheduler {
     /// model's limit only leaves the task at hand, unless `[app].max_pending`
     /// is reached too, and the memory limit ends the pass.
     ///
+    /// A judge's task takes a place under its judge's own limit only, and the
+    /// tasks of a judge that is full, or can't run here because the database
+    /// doesn't accept this node's subject secret, are left out; other work goes
+    /// on, and a page that holds nothing else doesn't count as one read. On a
+    /// shared database this node takes such a task all the same once nobody has
+    /// held it for half the grace, so no instance without the judge fails it.
+    ///
     /// A takeover reruns the task under its stored revision, keeping the
     /// steps an earlier run finished. It fails the task instead when its
     /// input is local to a node gone for longer than the pin's grace, when
@@ -119,12 +129,19 @@ impl Scheduler {
             if (!all_pages && pages == PASS_PAGES) || !self.taking(scope) {
                 break;
             }
+            let judges = self.live().judges.all();
             let query = ClaimQuery {
                 running: self.runs().iter().map(|r| r.task_id.clone()).collect(),
                 unrunnable: self.unrunnable_tasks(),
                 after: after.clone(),
                 interactive: !full.contains(&WorkClass::Interactive),
                 bulk: !full.contains(&WorkClass::Bulk),
+                judges_with_room: judges
+                    .iter()
+                    .filter(|(name, judge)| self.judge_has_room(name, judge))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+                judges_here: judges.into_iter().map(|(name, _)| name).collect(),
                 ..ClaimQuery::new(mode, &self.shared.node, self.pin_grace(), PAGE)
             };
             let sent = Instant::now();
@@ -146,7 +163,10 @@ impl Scheduler {
                     () = self.until_not_taking(scope) => return Ok(taken),
                 }
             }
-            pages += 1;
+            // With no other instance a full judge's tasks come back as well.
+            if !page.iter().all(|c| self.waits_for_judge(c, mode)) {
+                pages += 1;
+            }
             let Some(last) = page.last() else { break };
             after = Some(TaskCursor {
                 created_at: last.created_at,
@@ -161,6 +181,9 @@ impl Scheduler {
                     continue;
                 }
                 if full.contains(&candidate.class) && self.needs_room(&candidate) {
+                    continue;
+                }
+                if self.waits_for_judge(&candidate, mode) {
                     continue;
                 }
                 match self.claim(&candidate, mode, scope).await {
@@ -190,6 +213,53 @@ impl Scheduler {
             && !candidate.past_deadline
             && !candidate.pinned_here
             && !may_only_fail
+    }
+
+    /// Whether this node can take one more task of `judge`, named `name`. An
+    /// accepted task brings its policy and copies along, so a problem with the
+    /// judge's policy or blocklists doesn't matter.
+    fn judge_has_room(&self, name: &JudgeName, judge: &Judge) -> bool {
+        self.services.secret_accepted() && !self.shared.admission.judge_full(name, judge)
+    }
+
+    /// Whether `candidate` is left because its judge, configured here, has no
+    /// room for it now.
+    fn waits_for_judge(&self, candidate: &Claimable, mode: ClaimMode) -> bool {
+        let needs_none = mode == ClaimMode::Force
+            || candidate.state == TaskState::Cancelled
+            || candidate.past_deadline
+            || self.long_unheld(candidate);
+        let Some(name) = candidate.judge.as_ref().filter(|_| !needs_none) else {
+            return false;
+        };
+        let judge = self.live().judges.get(name);
+        judge.is_some_and(|judge| !self.judge_has_room(name, &judge))
+    }
+
+    /// Whether `candidate` is a judge's task that others may soon fail for want
+    /// of its judge.
+    fn long_unheld(&self, candidate: &Claimable) -> bool {
+        self.shared.store.shared() && candidate.kind == TaskKind::Judge && candidate.half_grace
+    }
+
+    /// The place `task` takes in the admission on `live`: whatever the limits
+    /// when `resumed`.
+    fn admit(
+        &self, live: &Live, task: &Task, models: &[String], resumed: bool,
+    ) -> Result<Reservation, EngineError> {
+        let admission = &self.shared.admission;
+        let Some(name) = &task.judge else {
+            // One of a judge that names none is only failed by its run.
+            return if resumed || task.kind == TaskKind::Judge {
+                Ok(admission.admit_resumed(task.class, models))
+            } else {
+                admission.admit(live, task.class, models)
+            };
+        };
+        match live.judges.get(name).filter(|_| !resumed) {
+            Some(judge) => admission.admit_judge(live, name, &judge),
+            None => Ok(admission.admit_resumed_judge(name)),
+        }
     }
 
     /// Claims and starts one candidate, if this node may, or fails it if a
@@ -257,25 +327,25 @@ impl Scheduler {
             return Taken::No;
         }
         let models = reading.models(plan.as_ref());
-        let resumed = force || ending || missing.is_some() || candidate.pinned_here;
-        let reservation = if resumed {
-            shared.admission.admit_resumed(task.class, &models)
-        } else {
-            match shared.admission.admit(&live, task.class, &models) {
-                Ok(reservation) => reservation,
-                Err(EngineError::Overloaded { reason, .. }) => {
-                    return match reason {
-                        Overload::Queue | Overload::Bulk => Taken::NoRoom(task.class),
-                        // A full model is reported ahead of a full queue.
-                        Overload::Model if shared.admission.taken().interactive_full(&live) => {
-                            Taken::NoRoom(task.class)
-                        }
-                        Overload::Model | Overload::Judge => Taken::No,
-                        Overload::Memory => Taken::End,
-                    };
-                }
-                Err(_) => return Taken::End,
+        let resumed = force
+            || ending
+            || missing.is_some()
+            || candidate.pinned_here
+            || self.long_unheld(candidate);
+        let reservation = match self.admit(&live, &task, &models, resumed) {
+            Ok(reservation) => reservation,
+            Err(EngineError::Overloaded { reason, .. }) => {
+                return match reason {
+                    Overload::Queue | Overload::Bulk => Taken::NoRoom(task.class),
+                    // A full model is reported ahead of a full queue.
+                    Overload::Model if shared.admission.taken().interactive_full(&live) => {
+                        Taken::NoRoom(task.class)
+                    }
+                    Overload::Model | Overload::Judge => Taken::No,
+                    Overload::Memory => Taken::End,
+                };
             }
+            Err(_) => return Taken::End,
         };
         // Not once a drain has begun meanwhile.
         if !self.taking(scope) {

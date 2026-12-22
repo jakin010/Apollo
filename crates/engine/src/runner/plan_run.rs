@@ -165,12 +165,12 @@ impl<'a> PlanRun<'a> {
             if let Some(end) = part.stopped_in(stage) {
                 return Ok(end);
             }
-            if let Some(gate) = StopIfGate::of_stage(stage, &part) {
+            if let Some(gate) = StopIfGate::of_stage(stage, |step| part.result(step)) {
                 let skipped: Vec<StepResult> = plan.stages[index + 1..]
                     .iter()
                     .flat_map(|later| &later.steps)
                     .filter(|step| !part.is_finished(&step.name))
-                    .map(|step| gate.skipped(&part, step))
+                    .map(|step| gate.skipped(part.queued(step)))
                     .collect();
                 if !skipped.is_empty() && !self.write(&plan, &skipped).await? {
                     return Ok(RunEnd::Lost);

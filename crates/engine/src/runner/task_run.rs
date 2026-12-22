@@ -71,13 +71,15 @@ impl<'a> TaskRun<'a> {
         match self.task.kind {
             TaskKind::Classify => self.plan_run().run().await,
             TaskKind::Judge => {
-                let missing = self.missing_judge().ok_or_else(|| {
+                // Nothing here judges, so the judge counts as missing although
+                // it is configured.
+                let judge = self.task.judge.clone().ok_or_else(|| {
                     StorageError::Corrupt(format!(
                         "the judge task `{}` names no judge",
                         self.task.id
                     ))
                 })?;
-                Ok(RunEnd::Failed(missing.into()))
+                Ok(RunEnd::Failed(Missing::Judge(judge).into()))
             }
         }
     }
@@ -114,10 +116,12 @@ impl<'a> TaskRun<'a> {
         }
     }
 
-    /// The task's judge: no instance runs judges. `None` when the stored task
-    /// names none, which its run fails.
+    /// The task's judge, unless it is configured here. `None` too when the
+    /// stored task names none, which its run fails.
     fn missing_judge(&self) -> Option<Missing> {
-        self.task.judge.clone().map(Missing::Judge)
+        let judge = self.task.judge.as_ref()?;
+        let here = self.live.judges.get(judge).is_some();
+        (!here).then(|| Missing::Judge(judge.clone()))
     }
 
     fn plan_run(&self) -> PlanRun<'_> {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use apollo_config::Config;
 use apollo_inference::testing::{
     TEXT_VOCAB, text_config, text_weights, tiny_paddleocr_vl_repo, tiny_vit_config,
     tiny_vit_weights,
@@ -70,6 +71,31 @@ impl TinyLive {
             dir,
             _models: models,
         })
+    }
+
+    /// A new snapshot of its config after `change`, which nothing validates
+    /// again.
+    pub(crate) fn rebuilt(&self, change: impl FnOnce(&mut Config)) -> Result<Live, EngineError> {
+        Self::reloaded(&self.live, self.dir(), change)
+    }
+
+    /// The snapshot after `previous`, of its config after `change`, with the
+    /// Hub cache in `cache_dir`.
+    pub(crate) fn reloaded(
+        previous: &Live, cache_dir: &Path, change: impl FnOnce(&mut Config),
+    ) -> Result<Live, EngineError> {
+        let mut config = Config::clone(&previous.config);
+        change(&mut config);
+        let cache_dir = PathBuf::from(cache_dir);
+        let env = WorkerEnv {
+            cache_dir: Some(&cache_dir),
+            idle_ms: &Arc::new(AtomicU64::new(0)),
+            metrics: &Metrics::new(),
+            preloaded: &Arc::default(),
+            load_hook: None,
+        };
+        let generation = previous.generation + 1;
+        Live::build(Arc::new(config), &env, Some(previous), generation).map(|(live, _)| live)
     }
 
     /// Where the config's database and cache directory are.
