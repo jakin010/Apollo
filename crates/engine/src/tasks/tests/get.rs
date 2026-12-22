@@ -196,6 +196,9 @@ async fn current_thresholds_work_triggered_out_again_against_the_live_config() {
 
 #[tokio::test]
 async fn current_thresholds_reassemble_a_video_scan_from_its_samples() {
+    if !apollo_media::testing::have_ffmpeg() {
+        return;
+    }
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = TinyLive::new(&scan_config("0.0")).into_shared();
         let dir = tempfile::tempdir().unwrap();

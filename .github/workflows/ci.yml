@@ -97,7 +97,7 @@ jobs:
           APOLLO_TEST_REQUIRE_SURREAL: "1"
           # The same for the video tests and ffmpeg.
           APOLLO_TEST_REQUIRE_FFMPEG: "1"
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace --all-targets --no-fail-fast
 
       - name: SurrealDB logs
         if: failure()
@@ -115,8 +115,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install protoc
-        run: brew install protobuf
+      - name: Install protoc and ffmpeg
+        run: brew install protobuf ffmpeg
 
       - name: Install Rust (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable
@@ -156,6 +156,9 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo test
+        env:
+          # Fail (instead of skipping the video tests) if ffmpeg goes missing.
+          APOLLO_TEST_REQUIRE_FFMPEG: "1"
         run: |
           unset MACOSX_DEPLOYMENT_TARGET APOLLO_TEST_SURREAL_URL APOLLO_TEST_REQUIRE_SURREAL
-          cargo test --workspace --all-targets
+          cargo test --workspace --all-targets --no-fail-fast
