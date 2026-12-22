@@ -565,6 +565,8 @@ fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
         index.match_hashes(&db, c).unwrap();
         assert!(c.match_hashes.is_empty());
         assert_eq!(c.list_version, Some(7));
+        assert_eq!(c.list_epoch.as_deref(), Some("e"));
+        assert_eq!((want.list_version, &want.list_epoch), (None, &None));
         assert_eq!(c.predictions, want.predictions);
         assert_eq!(c.matches, want.matches);
         assert_eq!(c.hashes, want.hashes);
@@ -577,4 +579,199 @@ fn a_database_list_matches_in_the_engine_as_a_file_list_does_in_the_worker() {
     let mut b = worker.classify(&[&picture(640, 480, 5)]).unwrap();
     index.match_hashes(&db, &mut b[0]).unwrap();
     assert_eq!(b[0].predictions, [Prediction::new(9, "", 1.0)]);
+}
+
+#[test]
+fn an_entry_is_found_by_its_hash_wherever_it_stands() {
+    // In `PdqHash` order, which compares word 0 first.
+    let list = [
+        entry([2, 9, 0, 0], 1),
+        entry([4, 0, 0, 0], 2),
+        entry([4, 0, 0, 1], 3),
+        entry([6, 0, 0, 0], 4),
+    ];
+    let index = HashIndex::new(1, "e", list.to_vec());
+    for e in list {
+        assert_eq!(index.entry(&e.hash), Some(e));
+    }
+    for words in [[0; 4], [2, 9, 0, 1], [5, 0, 0, 0], [7, 0, 0, 0]] {
+        assert_eq!(index.entry(&PdqHash(words)), None, "{words:?}");
+    }
+    assert_eq!(HashIndex::default().entry(&PdqHash([4, 0, 0, 0])), None);
+}
+
+/// The stored hash the `rematch` tests match again.
+const STORED: PdqHash = PdqHash([0; 4]);
+
+fn entry(words: [u64; 4], category: u32) -> ListEntry {
+    ListEntry {
+        hash: PdqHash(words),
+        category,
+    }
+}
+
+/// A `pdq` model with a database list, naming categories 1 and 2.
+fn database_model() -> ModelConfig {
+    "[models.m]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"l\"\n\
+     categories = { 1 = \"one\", 2 = \"two\" }\n"
+        .parse::<apollo_config::Config>()
+        .unwrap()
+        .models
+        .remove("m")
+        .unwrap()
+}
+
+/// An index of `entries`, in hash order as the engine's copies are.
+fn sorted_index(version: u64, epoch: &str, entries: &[ListEntry]) -> HashIndex {
+    let mut entries = entries.to_vec();
+    entries.sort_by_key(|e| e.hash);
+    HashIndex::new(version, epoch, entries)
+}
+
+/// The result of an image with these variants, matched against `old`.
+fn matched(old: &[ListEntry], variants: &[PdqHash]) -> Classification {
+    let mut c = Classification {
+        match_hashes: variants.iter().map(|h| h.0).collect(),
+        ..Classification::default()
+    };
+    sorted_index(1, "old", old)
+        .match_hashes(&database_model(), &mut c)
+        .unwrap();
+    c
+}
+
+/// `c` matched again against `new`, by its upright hash [`STORED`]. Checks
+/// that the result names the new list and that its predictions say what its
+/// matches do.
+fn rematched(mut c: Classification, new: &[ListEntry]) -> Vec<(PdqHash, u32, u32)> {
+    let index = sorted_index(1, "new", new);
+    let found = index.matches(&[STORED], DEFAULT_MAX_DISTANCE);
+    index.rematch(&database_model(), &mut c, &found).unwrap();
+    assert_eq!(c.list_version, Some(1));
+    assert_eq!(c.list_epoch.as_deref(), Some("new"));
+    let mut want: Vec<Prediction> = c
+        .matches
+        .iter()
+        .map(|m| {
+            let name = ["", "one", "two"].get(m.category as usize).unwrap_or(&"");
+            Prediction::new(m.category, *name, 1.0 - m.distance as f32 / 256.0)
+        })
+        .collect();
+    want.sort_by(|a, b| b.score.total_cmp(&a.score));
+    assert_eq!(c.predictions, want);
+    c.matches
+        .iter()
+        .map(|m| (m.hash.parse().unwrap(), m.category, m.distance))
+        .collect()
+}
+
+#[test]
+fn a_result_matched_again_against_the_same_entries_stays_the_same() {
+    let entries = [
+        entry([0b1, 0, 0, 0], 2),
+        entry([0b11, 0, 0, 0], 1),
+        entry([0, 0b111, 0, 0], 1),
+        entry([u64::MAX, 0, 0, 0], 9),
+    ];
+    let index = sorted_index(3, "e", &entries);
+    // Category 9 matches through the second variant only.
+    for variants in [vec![STORED], vec![STORED, PdqHash([u64::MAX, 0, 0, 0])]] {
+        let mut c = Classification {
+            match_hashes: variants.iter().map(|h| h.0).collect(),
+            ..Classification::default()
+        };
+        index.match_hashes(&database_model(), &mut c).unwrap();
+        assert_eq!(c.matches.len(), variants.len() + 1);
+        let before = c.clone();
+        let found = index.matches(&[STORED], DEFAULT_MAX_DISTANCE);
+        index.rematch(&database_model(), &mut c, &found).unwrap();
+        assert_eq!(c, before);
+    }
+}
+
+#[test]
+fn a_stored_match_stands_only_while_its_entry_exists() {
+    let kept = entry([0b1, 0, 0, 0], 1);
+    let removed = entry([0b11, 0, 0, 0], 2);
+    let c = matched(&[kept, removed], &[STORED]);
+    assert_eq!(c.matches.len(), 2);
+    assert_eq!(rematched(c.clone(), &[kept]), [(kept.hash, 1, 1)]);
+    assert_eq!(rematched(c, &[]), []);
+
+    // A stored hash that isn't one names no entry.
+    let mut broken = matched(&[kept], &[STORED]);
+    broken.matches[0].hash = "xyz".into();
+    assert_eq!(rematched(broken, &[]), []);
+}
+
+#[test]
+fn a_stored_match_follows_its_entry_to_another_category() {
+    let old = entry([0b1, 0, 0, 0], 1);
+    let moved = entry([0b1, 0, 0, 0], 2);
+    let c = matched(&[old], &[STORED]);
+    assert_eq!(rematched(c, &[moved]), [(moved.hash, 2, 1)]);
+
+    // Into a category that has a match: the better of the two stays.
+    let other = entry([0b111, 0, 0, 0], 2);
+    let c = matched(&[old, other], &[STORED]);
+    assert_eq!(c.matches.len(), 2);
+    assert_eq!(rematched(c, &[moved, other]), [(moved.hash, 2, 1)]);
+}
+
+#[test]
+fn a_new_entry_within_the_distance_is_added() {
+    let old = entry([0b1, 0, 0, 0], 1);
+    let new = entry([0b11, 0, 0, 0], 2);
+    let far = entry([u64::MAX, 0, 0, 0], 3);
+    let c = matched(&[old], &[STORED]);
+    assert_eq!(
+        rematched(c, &[old, new, far]),
+        [(old.hash, 1, 1), (new.hash, 2, 2)]
+    );
+    // Also to a result that matched nothing.
+    assert_eq!(
+        rematched(matched(&[], &[STORED]), &[new, far]),
+        [(new.hash, 2, 2)]
+    );
+}
+
+#[test]
+fn of_an_old_and_a_new_entry_in_one_category_the_better_match_wins() {
+    let closer = entry([0b1, 0, 0, 0], 1);
+    let farther = entry([0b111, 0, 0, 0], 1);
+    // As far apart from the input; the first is the lower hash as written.
+    let low = entry([0b11, 0, 0, 0], 1);
+    let high = entry([0, 0, 0, 0b11], 1);
+    for (old, new, best) in [
+        (closer, farther, (closer.hash, 1, 1)),
+        (farther, closer, (closer.hash, 1, 1)),
+        (low, high, (low.hash, 1, 2)),
+        (high, low, (low.hash, 1, 2)),
+    ] {
+        let c = matched(&[old], &[STORED]);
+        assert_eq!(rematched(c, &[old, new]), [best]);
+    }
+}
+
+#[test]
+fn nothing_stored_and_nothing_found_gives_no_predictions() {
+    assert_eq!(rematched(matched(&[], &[STORED]), &[]), []);
+    let far = entry([u64::MAX, 0, 0, 0], 1);
+    assert_eq!(rematched(matched(&[far], &[STORED]), &[far]), []);
+}
+
+#[test]
+fn a_match_through_a_rotated_variant_stands_while_its_entry_exists() {
+    let rotated = PdqHash([u64::MAX, 0, 0, 0]);
+    let listed = entry([u64::MAX << 1, 0, 0, 0], 1);
+    let c = matched(&[listed], &[STORED, rotated]);
+    assert_eq!(c.matches.len(), 1);
+    // The stored hash alone doesn't reach the entry.
+    assert_eq!(rematched(c.clone(), &[listed]), [(listed.hash, 1, 1)]);
+    assert_eq!(rematched(c, &[]), []);
+
+    // Closer through the variant than upright: the stored distance stays.
+    let near = entry([0b111, 0, 0, 0], 1);
+    let c = matched(&[near], &[STORED, PdqHash([0b11, 0, 0, 0])]);
+    assert_eq!(rematched(c, &[near]), [(near.hash, 1, 1)]);
 }

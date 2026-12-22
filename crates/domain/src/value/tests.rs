@@ -163,6 +163,28 @@ fn classification(preds: &[(u32, f32)]) -> Classification {
 }
 
 #[test]
+fn a_list_epoch_is_stored_only_when_there_is_one() {
+    let matched = Classification {
+        list_version: Some(3),
+        list_epoch: Some("e".into()),
+        ..Classification::default()
+    };
+    let json = serde_json::to_value(&matched).unwrap();
+    assert_eq!(json["list_epoch"], "e");
+    assert_eq!(
+        serde_json::from_value::<Classification>(json).unwrap(),
+        matched
+    );
+
+    let json = serde_json::to_value(Classification::default()).unwrap();
+    assert!(json.get("list_epoch").is_none(), "{json}");
+    // Stored before results named their list's epoch.
+    let old: Classification =
+        serde_json::from_str(r#"{"predictions":[],"list_version":3}"#).unwrap();
+    assert_eq!((old.list_version, old.list_epoch), (Some(3), None));
+}
+
+#[test]
 fn trigger_score_takes_the_highest_trigger_label() {
     let c = classification(&[(0, 0.7), (1, 0.2), (3, 0.6)]);
     assert!((c.trigger_score(&[1, 3]) - 0.6).abs() < 1e-6);

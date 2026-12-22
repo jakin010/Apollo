@@ -27,7 +27,10 @@ impl EngineErrorExt for EngineError {
             // A `request_id` whose task was made from another request: it
             // stays so, wherever it is sent.
             EngineError::RequestConflict(_) => Status::failed_precondition(self.to_string()),
-            EngineError::UnknownTask(_) => Status::not_found(self.to_string()),
+            EngineError::UnknownTask(_) | EngineError::UnknownSource(_) => {
+                Status::not_found(self.to_string())
+            }
+            EngineError::JudgeUnavailable(_) => Status::unavailable(self.to_string()),
             // Blocklists: a list no model here matches against, one not created
             // yet, a write refused before anything was written, and one that kept
             // conflicting with other writers (nothing written; worth retrying).
@@ -75,6 +78,27 @@ mod tests {
         assert_eq!(timeout.into_status().code(), tonic::Code::Unavailable);
         let other = EngineError::Storage(StorageError::Surreal("boom".into()));
         assert_eq!(other.into_status().code(), tonic::Code::Internal);
+    }
+
+    #[test]
+    fn an_unknown_source_is_not_found_and_an_unavailable_judge_unavailable() {
+        let source = EngineError::UnknownSource("parts[0] (`p1`): task not found".into());
+        let judge = EngineError::JudgeUnavailable("blocklist `x` isn't loaded".into());
+        for (error, code, message) in [
+            (
+                source,
+                tonic::Code::NotFound,
+                "parts[0] (`p1`): task not found",
+            ),
+            (
+                judge,
+                tonic::Code::Unavailable,
+                "judge unavailable: blocklist `x` isn't loaded",
+            ),
+        ] {
+            let status = error.into_status();
+            assert_eq!((status.code(), status.message()), (code, message));
+        }
     }
 
     #[test]

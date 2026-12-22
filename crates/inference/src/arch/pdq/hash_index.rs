@@ -29,6 +29,18 @@ impl EntryMatch {
         key(self) < key(other)
     }
 
+    /// Put this match in `best` under its entry's category, unless the one
+    /// there is as good or better.
+    fn keep_best(self, best: &mut BTreeMap<u32, Self>) {
+        best.entry(self.entry.category)
+            .and_modify(|m| {
+                if self.better_than(m) {
+                    *m = self;
+                }
+            })
+            .or_insert(self);
+    }
+
     /// The predictions for the categories `matches` found (by id, with their
     /// best entry), best first: each scores `1 - distance / 256`. A category not
     /// among `labels` keeps its id, with an empty name.
@@ -104,6 +116,16 @@ impl HashIndex {
         self.entries.is_empty()
     }
 
+    /// The entry of `hash`, by binary search. The entries must be in hash
+    /// order ([`PdqHash`]'s `Ord`), one per hash: the engine's copies of
+    /// database lists are, an index of a `hash_list` file need not be.
+    pub fn entry(&self, hash: &PdqHash) -> Option<ListEntry> {
+        self.entries
+            .binary_search_by_key(hash, |e| e.hash)
+            .ok()
+            .map(|i| self.entries[i])
+    }
+
     /// The categories with an entry within `max_distance` of any of
     /// `hashes` (an image's variants), each with its entry closest to them
     /// (of those as close, the lowest hash: see [`EntryMatch`]).
@@ -118,17 +140,11 @@ impl HashIndex {
             if distance > max_distance {
                 continue;
             }
-            let found = EntryMatch {
+            EntryMatch {
                 entry: *entry,
                 distance,
-            };
-            best.entry(entry.category)
-                .and_modify(|m| {
-                    if found.better_than(m) {
-                        *m = found;
-                    }
-                })
-                .or_insert(found);
+            }
+            .keep_best(&mut best);
         }
         best
     }
@@ -137,9 +153,9 @@ impl HashIndex {
     /// "database"` (`cfg`) against this index, the engine's copy of its list: its
     /// [`Classification::match_hashes`] become its predictions and
     /// [`Classification::matches`], as a `hash_list` model's worker would give
-    /// them for the same entries, and `list_version` says which version of the
-    /// list it was. One without hashes
-    /// (below `min_quality`, so `low_quality`) matches nothing.
+    /// them for the same entries, and `list_version` and `list_epoch` say
+    /// which list it was. One without hashes (below `min_quality`, so
+    /// `low_quality`) matches nothing.
     pub fn match_hashes(
         &self, cfg: &ModelConfig, c: &mut Classification,
     ) -> Result<(), InferenceError> {
@@ -148,6 +164,7 @@ impl HashIndex {
             .map(PdqHash)
             .collect();
         c.list_version = Some(self.version());
+        c.list_epoch = Some(self.epoch.clone());
         if hashes.is_empty() {
             return Ok(());
         }
@@ -155,6 +172,36 @@ impl HashIndex {
         let matches = self.matches(&hashes, max_distance);
         c.predictions = EntryMatch::predictions(&matches, &cfg.category_labels()?);
         c.matches = EntryMatch::list_matches(&matches);
+        Ok(())
+    }
+
+    /// Bring a stored result of [`HashIndex::match_hashes`] up to date with
+    /// this index. A stored match stays while its entry exists, under the
+    /// category the entry has now and at the stored distance, which may come
+    /// from a rotated variant: only the upright hash is stored. `found` is
+    /// what [`HashIndex::matches`] gives for that stored hash; the better match
+    /// of a category wins. The entries must be as [`HashIndex::entry`] needs
+    /// them. An error leaves `c` as it was.
+    pub fn rematch(
+        &self, cfg: &ModelConfig, c: &mut Classification, found: &BTreeMap<u32, EntryMatch>,
+    ) -> Result<(), InferenceError> {
+        let labels = cfg.category_labels()?;
+        let mut matches = found.clone();
+        for stored in &c.matches {
+            // A hash that doesn't parse can't be an entry's.
+            let entry = stored.hash.parse().ok().and_then(|h| self.entry(&h));
+            if let Some(entry) = entry {
+                EntryMatch {
+                    entry,
+                    distance: stored.distance,
+                }
+                .keep_best(&mut matches);
+            }
+        }
+        c.predictions = EntryMatch::predictions(&matches, &labels);
+        c.matches = EntryMatch::list_matches(&matches);
+        c.list_version = Some(self.version());
+        c.list_epoch = Some(self.epoch.clone());
         Ok(())
     }
 }

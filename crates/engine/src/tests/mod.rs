@@ -25,6 +25,7 @@ mod plan;
 mod reload;
 mod request_id;
 mod shutdown;
+mod sources;
 mod status;
 mod storage_failures;
 mod triggers;

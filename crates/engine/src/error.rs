@@ -63,6 +63,15 @@ pub enum EngineError {
     #[error("unknown task '{0}'")]
     UnknownTask(String),
 
+    /// A source of a subject that isn't stored or that the caller may not
+    /// use; the two read the same.
+    #[error("{0}")]
+    UnknownSource(String),
+
+    /// A judge can't judge for now (say, a blocklist it needs isn't loaded).
+    #[error("judge unavailable: {0}")]
+    JudgeUnavailable(String),
+
     /// Refused for capacity, before anything was stored, so the same request
     /// may be sent to another instance.
     #[error("overloaded: {message}")]
@@ -196,6 +205,8 @@ impl EngineError {
             EngineError::UnknownModel(_)
             | EngineError::Incompatible(_)
             | EngineError::UnknownTask(_)
+            | EngineError::UnknownSource(_)
+            | EngineError::JudgeUnavailable(_)
             | EngineError::Overloaded { .. }
             | EngineError::Cancelled
             | EngineError::Config(_)

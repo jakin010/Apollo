@@ -24,6 +24,19 @@ impl Subject {
         let parts = self.parts.iter().filter_map(|part| part.content.text());
         fields.chain(parts).map(text_hash).collect()
     }
+
+    /// The bytes that count toward the limit on a subject: its texts, its
+    /// parts' ids, and its attributes with their names.
+    pub fn size(&self) -> usize {
+        let fields = self.fields.iter().map(|field| field.text.len());
+        let parts = self.parts.iter().map(|part| {
+            let text = part.content.text().unwrap_or_default();
+            part.id.as_str().len() + text.len()
+        });
+        let attributes = self.attributes.iter();
+        let attributes = attributes.map(|(name, value)| name.len() + value.size());
+        fields.chain(parts).chain(attributes).sum()
+    }
 }
 
 // Attribute names are the caller's until a policy has checked them, so only

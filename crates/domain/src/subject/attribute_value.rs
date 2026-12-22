@@ -34,6 +34,16 @@ impl AttributeValue {
             Self::Text(_) => AttributeType::Text,
         }
     }
+
+    /// The bytes it counts toward its subject's size.
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Self::Integer(value) => size_of_val(value),
+            Self::Number(value) => size_of_val(value),
+            Self::Boolean(value) => size_of_val(value),
+            Self::Text(text) => text.len(),
+        }
+    }
 }
 
 // The value is the caller's: only its type is shown, and a text's size.

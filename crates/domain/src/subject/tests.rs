@@ -395,3 +395,15 @@ fn printing_a_source_copy_shows_models_states_and_sizes_but_no_text_score_or_tim
         assert!(printed[0].contains(shown), "{shown} in {}", printed[0]);
     }
 }
+
+#[test]
+fn the_size_counts_texts_part_ids_and_attributes_and_not_the_source_ids() {
+    assert_eq!(Subject::default().size(), 0);
+    // Two fields and two text parts; three part ids of 2 bytes; four names
+    // that end in 4, 6, 9 and 8 bytes; 8 + 8 + 1 bytes and a text.
+    let without_text = 3 * 2 + (4 + 6 + 9 + 8) + (8 + 8 + 1);
+    for text in ["", "caf\u{e9}"] {
+        let texts = (2 + 2 + 4 + 1) * text.len();
+        assert_eq!(full_subject(text).size(), without_text + texts, "{text}");
+    }
+}
