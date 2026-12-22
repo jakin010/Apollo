@@ -1,0 +1,116 @@
+fields = ["username", "bio"]
+roles = ["avatar", "post", "comment", "photo", "video"]
+on_missing = "partial"                 # or "fail", the default
+
+[attributes]
+followers = "integer"
+reply_rate = "number"
+verified = "boolean"
+signup_country = "text"
+
+# How many fields and parts may go unread before `low_coverage`.
+[coverage]
+max_cut = 0                            # fields and ranked parts cut or withheld (LLM judge only)
+max_unchecked = 5                      # fields and parts with a result not checked, stale, missing or failed
+
+# Text classifiers, run over every field and text part.
+[[screens.text.stages]]
+steps = [
+  { model = "injection" },
+  { model = "toxicity", stop_if = { labels = ["severe_toxic"], threshold = 0.9 } },
+]
+[[screens.text.stages]]
+steps = [{ model = "spam" }]
+
+# The results a source must have. `from` is the model whose text it read.
+[screens.image]
+require = [
+  { model = "known" },
+  { model = "nsfw" },
+  { model = "scene" },
+  { model = "injection", from = "ocr" },
+  { model = "toxicity", from = "ocr" },
+]
+[screens.video]
+require = [{ model = "known" }, { model = "nsfw" }]
+
+[injection]
+model = "injection"
+label = "INJECTION"
+severity = 40
+review_from = 0.5
+trigger = 0.9                          # optional; else the model's own trigger
+
+[[tiers]]
+name = "urgent"
+min_severity = 80
+[[tiers]]
+name = "review"
+min_severity = 30
+
+[audit]
+base_rate = 0.01
+rates = { below_review = 0.01, review = 0.1, triggered = 0.05, high = 0.02 }
+
+[[sets]]
+id = "conduct"
+kind = "multi"
+about = "content"
+
+[[sets.labels]]
+id = "known_abuse"
+definition = "An image on the abuse blocklist."
+severity = 100
+evidence = [{ model = "known", label = "abuse", trigger = 0.87 }]
+
+[[sets.labels]]
+id = "nudity"
+definition = "Shows a naked person."
+severity = 50
+review_from = 0.5
+evidence = [{ model = "nsfw", label = "nsfw", trigger = 0.85 }]
+floor = { model = "nsfw", label = "nsfw", min_score = 0.7, min_count = 3 }
+
+[[sets.labels]]
+id = "weapon"
+severity = 60
+review_from = 0.4
+evidence = [{ model = "scene", label = "weapon" }]        # the model's own trigger
+
+[[sets.labels]]
+id = "harassment"
+severity = 60
+review_from = 0.6
+evidence = [
+  { model = "toxicity", label = "severe_toxic", trigger = 0.9 },
+  { model = "toxicity", label = "threat", trigger = 0.8 },
+]
+
+[[sets]]
+id = "signals"
+kind = "multi"
+about = "subject"
+
+[[sets.labels]]
+id = "advertising"
+severity = 30
+review_from = 0.5
+evidence = [{ model = "spam", label = "spam", trigger = 0.9 }]
+
+[[sets.labels]]
+id = "automated"                       # no evidence: only an LLM can score it
+definition = "The posts are made by a program."
+severity = 30
+provisional_threshold = 0.9
+
+[[sets]]
+id = "account_type"
+kind = "single"
+about = "subject"
+abstain = { id = "unclear", definition = "There is not enough to tell." }
+[[sets.labels]]
+id = "business"
+definition = "A shop, restaurant or other company."
+[[sets.labels]]
+id = "person"
+definition = "One person, posting for themselves."

@@ -261,6 +261,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "apollo-policy"
+version = "1.0.0"
+dependencies = [
+ "apollo-domain",
+ "blake3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "apollo-proto"
 version = "1.0.0"
 dependencies = [
