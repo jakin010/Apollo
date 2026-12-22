@@ -18,6 +18,15 @@ pub enum ConfigError {
 
     #[error("invalid config:\n  - {}", .0.join("\n  - "))]
     Validation(Vec<String>),
+
+    /// A policy file that can't be read or has errors.
+    #[error("{0}")]
+    Policy(String),
+
+    /// The subject secret's file, and why it can't be used. The reason never
+    /// holds any of its content.
+    #[error("privacy.subject_key_secret_file `{path}`: {1}", path = .0.display())]
+    SecretFile(PathBuf, String),
 }
 
 impl ConfigError {

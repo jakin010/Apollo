@@ -1,4 +1,4 @@
-use crate::{Config, SamplingKind};
+use crate::{Config, ConfigError, SamplingKind};
 
 #[test]
 fn rejects_unknown_strategy_reference() {
@@ -350,11 +350,12 @@ fn degraded_at_is_above_0_and_at_most_1() {
     }
 }
 
-const SIZE_KEYS: [(&str, &str); 4] = [
+const SIZE_KEYS: [(&str, &str); 5] = [
     ("app", "max_memory"),
     ("limits", "max_download"),
     ("limits", "max_text"),
     ("limits", "max_request_bytes"),
+    ("limits", "max_subject_bytes"),
 ];
 
 #[test]
@@ -376,12 +377,23 @@ fn a_size_that_does_not_parse_is_rejected_naming_its_key() {
 }
 
 #[test]
-fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
+fn every_size_key_but_the_subjects_takes_every_spelling_of_zero_as_no_limit() {
     for (section, key) in SIZE_KEYS {
         for zero in ["0", "0mb", "0.0gb", "0b"] {
             let cfg = format!("[{section}]\n{key} = \"{zero}\"\n")
                 .parse::<Config>()
                 .unwrap();
+            if key == "max_subject_bytes" {
+                assert_eq!(
+                    problems(&cfg),
+                    [
+                        "limits.max_subject_bytes must be at least 1 byte; a subject is always limited"
+                    ],
+                    "{zero}"
+                );
+                assert_eq!(cfg.limits.max_subject_bytes(), 0, "{zero}");
+                continue;
+            }
             cfg.validate()
                 .unwrap_or_else(|e| panic!("{key} = {zero}: {e}"));
             let bytes = match key {
@@ -398,7 +410,7 @@ fn every_size_key_takes_every_spelling_of_zero_as_no_limit() {
 #[test]
 fn every_size_key_reads_binary_units() {
     let cfg =
-        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\nmax_request_bytes = \"16mb\"\n"
+        "[app]\nmax_memory = \"2GiB\"\n[limits]\nmax_download = \"512MiB\"\nmax_text = \"64kb\"\nmax_request_bytes = \"16mb\"\nmax_subject_bytes = \"2mb\"\n"
             .parse::<Config>()
             .unwrap();
     cfg.validate().unwrap();
@@ -406,17 +418,19 @@ fn every_size_key_reads_binary_units() {
     assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
     assert_eq!(cfg.limits.max_text_bytes(), Some(64 << 10));
     assert_eq!(cfg.limits.request_bytes_limit(), Some(16 << 20));
+    assert_eq!(cfg.limits.max_subject_bytes(), 2 << 20);
 }
 
 #[test]
 fn an_unvalidated_size_that_does_not_parse_keeps_the_default_cap() {
-    let cfg = "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\nmax_request_bytes = \"y\"\n"
+    let cfg = "[app]\nmax_memory = \"lots\"\n[limits]\nmax_download = \"5 megs\"\nmax_text = \"x\"\nmax_request_bytes = \"y\"\nmax_subject_bytes = \"z\"\n"
         .parse::<Config>()
         .unwrap();
     assert_eq!(cfg.app.max_memory_bytes(), Some(4 << 30));
     assert_eq!(cfg.limits.max_download_bytes(), Some(512 << 20));
     assert_eq!(cfg.limits.max_text_bytes(), Some(100 << 10));
     assert_eq!(cfg.limits.request_bytes_limit(), Some(4 << 20));
+    assert_eq!(cfg.limits.max_subject_bytes(), 1 << 20);
 }
 
 #[test]
@@ -623,4 +637,385 @@ fn a_plan_naming_an_unknown_model_fails_validation() {
         err.contains("plan `p`: step `missing` runs model `missing`, which is not configured"),
         "{err}"
     );
+}
+
+/// A config with the judge blocks `judges`, each with a correct policy, and
+/// the model that policy reads.
+fn with_judges(judges: &str) -> Config {
+    let mut config =
+        format!("[models.toxicity]\narchitecture = \"bert\"\nrepo = \"a/b\"\n{judges}")
+            .parse::<Config>()
+            .unwrap();
+    for judge in config.judges.values_mut() {
+        judge.set_policy_text(
+            r#"
+            fields = ["bio"]
+            [[screens.text.stages]]
+            steps = [{ model = "toxicity" }]
+            [[sets]]
+            id = "conduct"
+            kind = "multi"
+            about = "content"
+            [[sets.labels]]
+            id = "harassment"
+            severity = 60
+            evidence = [{ model = "toxicity", label = "threat", trigger = 0.8 }]
+            "#,
+        );
+    }
+    config
+}
+
+fn problems(config: &Config) -> Vec<String> {
+    match config.validate() {
+        Ok(()) => Vec::new(),
+        Err(ConfigError::Validation(errs)) => errs,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn a_judges_limits_are_checked_naming_the_judge_and_the_key() {
+    let of = |keys: &str| {
+        problems(&with_judges(&format!(
+            "[judges.profiles]\npolicy = \"p.toml\"\n{keys}\n"
+        )))
+    };
+    for valid in [
+        "",
+        "max_queued = 1",
+        "default_deadline_seconds = 1\nmax_deadline_seconds = 1",
+        "default_deadline_seconds = 3600",
+    ] {
+        assert_eq!(of(valid), Vec::<String>::new(), "{valid}");
+    }
+    for (keys, message) in [
+        (
+            "max_queued = 0",
+            "judges.profiles.max_queued must be at least 1",
+        ),
+        (
+            "default_deadline_seconds = 0",
+            "judges.profiles.default_deadline_seconds must be at least 1",
+        ),
+        (
+            "max_deadline_seconds = 0",
+            "judges.profiles.max_deadline_seconds must be at least 1",
+        ),
+        (
+            "default_deadline_seconds = 900\nmax_deadline_seconds = 600",
+            "judges.profiles.default_deadline_seconds (900) is above max_deadline_seconds (600)",
+        ),
+    ] {
+        assert_eq!(of(keys), [message], "{keys}");
+    }
+}
+
+#[test]
+fn every_broken_judge_is_reported_at_once() {
+    let mut config = with_judges(
+        "[judges.a]\npolicy = \"a.toml\"\nmax_queued = 0\ndefault_deadline_seconds = 0\n\
+         [judges.b]\npolicy = \"b.toml\"\nmax_deadline_seconds = 5\n",
+    );
+    let unread = "[judges.c]\npolicy = \"c.toml\"\n"
+        .parse::<Config>()
+        .unwrap();
+    config.judges.extend(unread.judges);
+    assert_eq!(
+        problems(&config),
+        [
+            "judges.a.max_queued must be at least 1",
+            "judges.a.default_deadline_seconds must be at least 1",
+            "judges.b.default_deadline_seconds (600) is above max_deadline_seconds (5)",
+            "judges.c.policy `c.toml` was not read",
+        ]
+    );
+}
+
+#[test]
+fn a_judge_name_that_a_request_could_not_give_is_refused() {
+    let named = |name: &str| {
+        problems(&with_judges(&format!(
+            "[judges.\"{name}\"]\npolicy = \"p.toml\"\n"
+        )))
+    };
+    assert_eq!(named("profiles.v2_a-b"), Vec::<String>::new());
+    let long = "x".repeat(65);
+    for name in ["my judge", "", long.as_str()] {
+        let errs = named(name);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].contains(&format!("judge name `{name}` is invalid")),
+            "{errs:?}"
+        );
+    }
+}
+
+/// The problems of a config with `limits` under `[limits]`, without a judge
+/// and with one.
+fn limits_problems(limits: &str) -> (Vec<String>, Vec<String>) {
+    let limits = format!("[limits]\n{limits}\n");
+    let without = limits.parse::<Config>().unwrap();
+    let with = with_judges(&format!("[judges.profiles]\npolicy = \"p.toml\"\n{limits}"));
+    (problems(&without), problems(&with))
+}
+
+#[test]
+fn a_subject_has_at_least_one_part_with_and_without_a_judge() {
+    let refused = vec!["limits.max_subject_parts must be at least 1".to_string()];
+    assert_eq!(
+        limits_problems("max_subject_parts = 0"),
+        (refused.clone(), refused)
+    );
+    assert_eq!(limits_problems("max_subject_parts = 1"), (vec![], vec![]));
+}
+
+#[test]
+fn a_subject_of_0_bytes_is_refused_once_with_and_without_a_judge() {
+    let refused = vec![
+        "limits.max_subject_bytes must be at least 1 byte; a subject is always limited".to_string(),
+    ];
+    for zero in ["0", "0mb"] {
+        assert_eq!(
+            limits_problems(&format!("max_subject_bytes = \"{zero}\"")),
+            (refused.clone(), refused.clone()),
+            "{zero}"
+        );
+    }
+}
+
+#[test]
+fn the_subject_size_is_bounded_by_the_text_and_request_sizes_only_with_a_judge() {
+    for (limits, message) in [
+        (
+            "max_subject_bytes = \"512kb\"\nmax_text = \"1mb\"",
+            "limits.max_subject_bytes (512kb) is below limits.max_text (1mb)",
+        ),
+        (
+            "max_subject_bytes = \"8mb\"",
+            "limits.max_subject_bytes (8mb) is above limits.max_request_bytes (4mb)",
+        ),
+        // The default subject size is held to the bounds too.
+        (
+            "max_text = \"2mb\"",
+            "limits.max_subject_bytes (1mb) is below limits.max_text (2mb)",
+        ),
+        (
+            "max_request_bytes = \"512kb\"",
+            "limits.max_subject_bytes (1mb) is above limits.max_request_bytes (512kb)",
+        ),
+    ] {
+        assert_eq!(
+            limits_problems(limits),
+            (vec![], vec![message.to_string()]),
+            "{limits}"
+        );
+    }
+}
+
+#[test]
+fn a_subject_size_equal_to_a_bound_or_beside_an_unlimited_one_is_accepted() {
+    for limits in [
+        "max_text = \"1024kb\"",
+        "max_request_bytes = \"1024kb\"",
+        "max_text = \"0\"\nmax_subject_bytes = \"1b\"",
+        "max_request_bytes = \"0\"\nmax_subject_bytes = \"1gb\"",
+    ] {
+        assert_eq!(limits_problems(limits), (vec![], vec![]), "{limits}");
+    }
+}
+
+#[test]
+fn a_size_that_does_not_parse_is_reported_once_and_not_compared() {
+    for (key, zero) in [
+        ("max_subject_bytes", ""),
+        ("max_text", "; `0` means no limit"),
+        ("max_request_bytes", "; `0` means no limit"),
+    ] {
+        for (value, problem) in [
+            (
+                "lots",
+                "is not a size; use a number with an optional unit b, kb, mb, gb or tb (e.g. \
+                 `512mb`)",
+            ),
+            ("0.5b", "is less than one byte"),
+        ] {
+            let expected = vec![format!("limits.{key}: `{value}` {problem}{zero}")];
+            let problems = limits_problems(&format!("{key} = \"{value}\""));
+            assert_eq!(problems, (expected.clone(), expected));
+        }
+    }
+}
+
+/// `models` with one judge per name in `judges`, all with the policy file
+/// `p.toml` that holds `policy`.
+fn judged(models: &str, judges: &[&str], policy: &str) -> Config {
+    let judges: String = judges
+        .iter()
+        .map(|name| format!("[judges.{name}]\npolicy = \"p.toml\"\n"))
+        .collect();
+    let mut config = format!("{models}{judges}").parse::<Config>().unwrap();
+    for judge in config.judges.values_mut() {
+        judge.set_policy_text(policy);
+    }
+    config
+}
+
+/// A policy with one label, whose evidence are `evidence`.
+fn policy_with(evidence: &str) -> String {
+    format!(
+        "[[sets]]\nid = \"conduct\"\nkind = \"multi\"\nabout = \"content\"\n\
+         [[sets.labels]]\nid = \"nudity\"\nseverity = 60\nevidence = [{evidence}]\n"
+    )
+}
+
+const JUDGED_MODELS: &str = r#"
+    [models.scene]
+    architecture = "siglip"
+    repo = "a/b"
+    labels = ["beach", "weapon"]
+    [models.old]
+    architecture = "vit"
+    repo = "a/b"
+    enabled = false
+    [models.nsfw]
+    architecture = "vit"
+    repo = "a/b"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    [models.pending]
+    architecture = "vit"
+    repo = "a/b"
+"#;
+
+#[test]
+fn a_judge_with_a_correct_policy_validates() {
+    let models = r#"
+        [models.toxicity]
+        architecture = "bert"
+        repo = "a/b"
+        id2label = { 0 = "toxic", 1 = "severe_toxic", 2 = "threat" }
+        [models.spam]
+        architecture = "distilbert"
+        repo = "a/b"
+        [models.injection]
+        architecture = "deberta_v2"
+        repo = "a/b"
+        id2label = { 0 = "SAFE", 1 = "INJECTION" }
+        [models.nsfw]
+        architecture = "vit"
+        repo = "a/b"
+        id2label = { 0 = "normal", 1 = "nsfw" }
+        [models.scene]
+        architecture = "siglip"
+        repo = "a/b"
+        labels = ["beach", "weapon"]
+        score_threshold = 0.2
+        trigger = { labels = [1], threshold = 0.6 }
+        [models.known]
+        architecture = "pdq"
+        hash_source = "database"
+        list = "abuse"
+        categories = { 1 = "abuse" }
+        emit_hashes = true
+        [models.ocr]
+        architecture = "paddleocr_vl"
+        repo = "a/b"
+    "#;
+    let policy = apollo_policy::testing::FULL_POLICY;
+    assert_eq!(
+        problems(&judged(models, &["profiles"], policy)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn every_problem_of_a_policy_is_reported_with_its_file_and_key() {
+    let policy = policy_with(
+        r#"
+        { model = "missing", label = "x", trigger = 0.9 },
+        { model = "old", label = "x", trigger = 0.9 },
+        { model = "nsfw", label = "nude", trigger = 0.9 },
+        { model = "scene", label = "weapon", trigger = 0.3 },
+        "#,
+    );
+    let at = "judges.profiles: p.toml: sets[0].labels[0]";
+    assert_eq!(
+        problems(&judged(JUDGED_MODELS, &["profiles"], &policy)),
+        [
+            format!("{at}.evidence[0].model: model `missing` is not configured"),
+            format!("{at}.evidence[1].model: model `old` is disabled"),
+            format!("{at}.evidence[2].label: model `nsfw` has no label `nude`"),
+            format!(
+                "{at}.evidence[3].trigger: 0.3 is below 0.5, the lowest score `scene` keeps for `weapon`"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_policy_that_can_not_be_read_as_one_is_reported_on_one_line() {
+    let correct = policy_with(r#"{ model = "nsfw", label = "nsfw", trigger = 0.9 }"#);
+    for (policy, message) in [
+        (
+            correct.replace("severity", "sevrity"),
+            "sets[0].labels[0].sevrity: key `sevrity` is unknown",
+        ),
+        ("fields = [\n\"bio\"\nsets = 1".to_string(), "line 3: "),
+        ("sets = ".to_string(), "line 1: "),
+        ("fields = []".to_string(), "sets: missing field `sets`"),
+    ] {
+        let errs = problems(&judged(JUDGED_MODELS, &["profiles"], &policy));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].starts_with(&format!("judges.profiles: p.toml: {message}")),
+            "{errs:?}"
+        );
+        assert!(!errs[0].contains('\n'), "{errs:?}");
+    }
+}
+
+#[test]
+fn two_judges_on_one_wrong_policy_are_both_reported() {
+    let policy = policy_with(r#"{ model = "missing", label = "x", trigger = 0.9 }"#);
+    let problem = "p.toml: sets[0].labels[0].evidence[0].model: model `missing` is not configured";
+    assert_eq!(
+        problems(&judged(JUDGED_MODELS, &["a", "b"], &policy)),
+        [
+            format!("judges.a: {problem}"),
+            format!("judges.b: {problem}")
+        ]
+    );
+}
+
+#[test]
+fn a_label_that_is_not_known_yet_is_no_problem_and_hides_none() {
+    let pending = r#"{ model = "pending", label = "x", trigger = 0.9 }"#;
+    let config = judged(JUDGED_MODELS, &["profiles"], &policy_with(pending));
+    assert_eq!(problems(&config), Vec::<String>::new());
+
+    let policy = policy_with(&format!(
+        r#"{pending}, {{ model = "nsfw", label = "nude", trigger = 0.9 }}"#
+    ));
+    assert_eq!(
+        problems(&judged(JUDGED_MODELS, &["profiles"], &policy)),
+        [
+            "judges.profiles: p.toml: sets[0].labels[0].evidence[1].label: model `nsfw` has no label `nude`"
+        ]
+    );
+}
+
+#[test]
+fn a_model_whose_labels_are_wrong_gives_only_its_own_error() {
+    let policy = policy_with(r#"{ model = "m", label = "x", trigger = 0.9 }"#);
+    for model in [
+        "architecture = \"vit\"\nid2label = { 1 = \"x\" }",
+        "architecture = \"vit\"\nlabels_file = \"/missing.json\"",
+        "architecture = \"siglip\"\ntaxonomy_file = \"/missing.toml\"",
+        "architecture = \"siglip\"",
+    ] {
+        let models = format!("[models.m]\nrepo = \"a/b\"\n{model}\n");
+        let errs = problems(&judged(&models, &["profiles"], &policy));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with("model 'm': "), "{errs:?}");
+    }
 }

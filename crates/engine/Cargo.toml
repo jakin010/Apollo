@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 apollo-domain    = { path = "../domain" }
 apollo-config    = { path = "../config" }
+apollo-policy    = { path = "../policy" }
 apollo-storage   = { path = "../storage" }
 apollo-inference = { path = "../inference" }
 apollo-media     = { path = "../media" }

@@ -19,13 +19,13 @@ The config file is resolved in this order:
 
 The server **exits at startup if no `[models.<label>]` section is defined** — there would be nothing to serve. Unknown keys are rejected (`deny_unknown_fields`), so a typo fails fast rather than being silently ignored. A config that doesn't load or validate, or names a device that can't be used, ends `apollo` with exit status 78 before any model loads (see [operations.md → Exit codes](./operations.md#exit-codes)).
 
-Relative paths inside a model (`path`, `labels_file`, `taxonomy_file`, `hash_list`) are resolved against the **config file's directory**.
+Relative paths inside a model (`path`, `labels_file`, `taxonomy_file`, `hash_list`), a judge's `policy` and `[privacy].subject_key_secret_file` are resolved against the **config file's directory**.
 
-A running server picks up an edited file with `apollo reload` (or `SIGHUP`), without a restart; a few settings (the listen address, TLS, most of `[auth]`, the database, `[app].device`, …) still need one. See [operations.md → Live config reload](./operations.md#live-config-reload).
+A running server picks up an edited file with `apollo reload` (or `SIGHUP`), without a restart; a few settings (the listen address, TLS, most of `[auth]`, `[privacy]`, the database, `[app].device`, …) still need one. See [operations.md → Live config reload](./operations.md#live-config-reload).
 
 ### Units
 
-- **Sizes** are a bare byte count or a number with a binary suffix: `kb`/`kib`/`k`, `mb`/`mib`/`m`, `gb`/`gib`/`g`, `tb`/`tib`/`t` (all powers of 1024), or `b`. Case and spaces don't matter, and decimals such as `1.5gb` work. Zero in any spelling (`0`, `0mb`) means "no limit / off". A value that is not a size, or an empty one, fails config validation with an error naming the key.
+- **Sizes** are a bare byte count or a number with a binary suffix: `kb`/`kib`/`k`, `mb`/`mib`/`m`, `gb`/`gib`/`g`, `tb`/`tib`/`t` (all powers of 1024), or `b`. Case and spaces don't matter, and decimals such as `1.5gb` work. Zero in any spelling (`0`, `0mb`) means "no limit / off", except for `[limits].max_subject_bytes`, which refuses it. A value that is not a size, or an empty one, fails config validation with an error naming the key.
 - **Durations** in `retention` and cache TTLs use compact forms like `30d`, `12h`, `90m`, `3600s`: a whole number and one unit, `s`, `m`, `h`, `d` or `w`.
 
 ---
@@ -252,6 +252,10 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 | `max_pixels` | u64 | `50000000` | Max decoded image pixels (width × height), rejecting decompression bombs before the pixel buffer is allocated. `0` = unlimited. Applies to still images and to sampled video frames. |
 | `max_text` | size | `"100kb"` | Max size of a text input. Inline text over it is rejected at submit; uploaded text fails the task. `0` = unlimited. |
 | `max_request_bytes` | size | `"4mb"` | Largest gRPC request message the server decodes, inline content included (`0` = unlimited). A larger message is refused with `OUT_OF_RANGE`, before it reaches the service. On `ClassifyStream` each message is checked on its own, so stream large files in chunks below it. Restart-only. |
+| `max_subject_parts` | u32 | `300` | The most parts the subject of a judge request may have. At least 1. |
+| `max_subject_bytes` | size | `"1mb"` | Max size of the subject of a judge request. Always limited, so `0` is refused. With a judge configured, at least `max_text` and at most `max_request_bytes`; a bound that is `0` (unlimited) isn't checked. |
+
+> Judges don't run yet, so nothing applies the two subject limits: they are only read and checked.
 
 > The three timeouts apply to each source on its own: after `main` times out, `fallback` gets its full time. A download that times out fails with an error naming the setting, and is retried like any network error (`[app].max_retries`). Each attempt counts anew. Cancelling or deleting a task stops its download at once.
 
@@ -649,6 +653,53 @@ A plan fails when it has no stages, a stage has no steps, two steps share a name
 
 ---
 
+## `[judges.<name>]` — judging a subject by a policy
+
+A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. Judges don't run yet: the config is read and checked, and nothing else uses it.
+
+```toml
+[judges.profiles]
+policy = "policies/profiles.toml"
+```
+
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `policy` | string | *(required)* | Path of the policy file, relative to the config file. It is read each time the config is loaded, so a reload takes its current text. |
+| `max_queued` | u32 | `64` | The most unfinished tasks this judge may have on one instance, running ones included. At least 1. |
+| `default_deadline_seconds` | u32 | `600` | How long a request may take when it names no deadline. At least 1, and at most `max_deadline_seconds`. |
+| `max_deadline_seconds` | u32 | `3600` | The longest deadline a request may ask for. At least 1. |
+
+The name is 1 to 64 letters, digits, `.`, `_` or `-`.
+
+---
+
+## `[privacy]` — the secret for subject hashes
+
+Apollo stores the key of a subject, and the content of a judge request, only as hashes. The hashes are keyed with a secret from a file, so someone who reads the database can't test guesses against them. Judges don't run yet, so nothing uses the secret so far.
+
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `subject_key_secret_file` | string | *(none)* | Path of the file with the secret, relative to the config file. Restart-only. |
+
+Make the file once, and let only the server's OS user read it:
+
+```bash
+openssl rand -hex 32 > subject-key.secret
+chmod 600 subject-key.secret
+```
+
+```toml
+[privacy]
+subject_key_secret_file = "subject-key.secret"
+```
+
+- **Content:** the file's bytes are the secret, exactly as they are; hex is not decoded. One final newline doesn't count. At least 32 bytes must be left without it.
+- **Several instances on one database** need the same secret, so copy the file to each of them.
+- **Keep a backup.** Without the secret, subjects stored with it can't be found by their key any more, and a new secret doesn't bring them back.
+- Validating the config doesn't open the file. When the file is read, one that is missing, unreadable or too short is a config error (exit status 78) that names the key and the path, never the content.
+
+---
+
 ## Perceptual-hash block lists (`pdq`)
 
 A `pdq` model matches images against a list of known images, by their [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq) hashes: 256-bit perceptual hashes that stay close when an image is re-encoded, resized, recoloured or lightly edited. It needs no weights and runs on the CPU. Like any image model it works on images, on video (frame by frame, through a `video_strategy`), in plans like any model, and its `trigger` gives video **segments**. It runs on the CPU and takes no `device`.
@@ -848,9 +899,11 @@ SigLIP's own sigmoid probabilities against short prompts are tiny: a clear match
 - **Strategies:** `confirm` at most 8 with `confirm_window` in (0.05, 5] s, and only for models that define `trigger`; at least one sampling step; unique `step` numbers; each method's required parameter present (`fps`→`fps`, `uniform`→`count`, `every_nth`→`nth`, `scene`→`threshold`, `refine`→`min_score` + `window` + `fps`); `min_gap` only on `scene` and ≥ 0; `refine` steps after all others, with `min_score` in 0..1, `window` in (0, 60] s and `fps` in (0, 60]. A model using a strategy with `refine` must define `trigger`, with a `threshold` above the step's `min_score`. A `paddleocr_vl` model is exempt from both rules: `confirm` and `refine` do nothing for it.
 - **Models:** every architecture but `pdq` needs `repo` or `path`, not both; `revision` only with `repo`; a `path` must be a folder that exists and can be listed, and every file in it readable (they are hashed when the config is applied), and `path` is not for `pdq`; a `device` must parse (see [Devices](#devices)) and is not for `pdq`, and at startup and on reload it must open; a `scan` names at least one label, its own or the trigger's, and a threshold from 0 to 1; text models cannot set `video_strategy`; `multi_label` only applies to text models, and `max_tokens` to text models (at least 16) and `paddleocr_vl` (at least 1); `max_pixels` (at least 147384) and `min_confidence` (0 to 1) only apply to `paddleocr_vl`, which cannot set `trigger` or the `siglip` fields; a `pdq` model needs a `hash_list` whose lines parse and name its `categories`, or, with `hash_source = "database"`, a `list` name (and no `hash_list`); `list` only applies with `hash_source = "database"`, and models sharing a `list` must have the same `categories`; a `pdq` model cannot set `labels`, `taxonomy_file`, `prompt_template`, `score_threshold` or `max_results` (while the `pdq` fields are rejected on other architectures); `video_strategy` must name a defined strategy; `trigger` must list at least one label (and a model's `early_exit` is refused: it is `trigger` now), and with labels from `id2label`, `labels_file` or a `path` folder's `config.json` only ids of those labels (the same for `scan`); `labels` and `taxonomy_file` are mutually exclusive, and a `siglip` model needs one of them; a referenced `taxonomy_file` must exist on disk and parse; `labels` only applies to `siglip`, and `id2label` and `labels_file` only to `vit` and text models; an `id2label` has ids from 0 to one less than its number of labels with none missing, and non-empty, distinct names, and so does a `labels_file`, which must be readable, unless `id2label` is set (see [Labels of `vit` and text models](#labels-of-vit-and-text-models)). An error names the model and the key, e.g. ``model 'nsfw': `id2label` id 1 is missing (ids run from 0 to 2)``.
 - **Plans:** each compiles against the models, as [Compiling](#plansname--staged-gated-model-execution) describes; the error names the plan and the step.
+- **Judges:** the name is 1 to 64 letters, digits, `.`, `_` or `-`; the `policy` file can be read and is UTF-8; `max_queued`, `default_deadline_seconds` and `max_deadline_seconds` are at least 1, and the default deadline is at most the maximum. The error names the judge and the key. Every judge's policy is also checked against the models: its keys, the models, labels and triggers it names, and its own rules. Each problem is one line with the judge, the policy's file, the key and what is wrong, e.g. ``judges.profiles: /etc/apollo/profiles.toml: sets[0].labels[1].evidence[0].model: model `nsfw` is disabled``. Labels that come from a model's repo are not known here; they are checked once they are known.
+- **Subject limits:** `max_subject_parts` is at least 1 and `max_subject_bytes` at least 1 byte. Only when the config has a judge, `max_subject_bytes` is also at least `max_text` and at most `max_request_bytes`, except where that one is `0`.
 - **Taxonomies:** unknown fields in a category are refused; a category `threshold` must be a number from 0 to 1 with at most 2 decimals, as must a `siglip` model's `score_threshold`.
 - **Listeners:** no port may be 0 (`[health].agent_port = 0` is off). The gRPC port, the health port and the agent port (when `[health]` is enabled) and the metrics port (when `[metrics]` is enabled) must differ wherever their addresses overlap: the same address, `0.0.0.0` and any IPv4 address, or `::` and any address. Validation compares the hosts as written (a hostname matches only itself and the wildcards); `apollo start` then compares the addresses they resolve to before anything binds, so a hostname that resolves to another listener's address fails the start too. `drain_delay_secs` and `drain_timeout_secs` are at most 3600, and `max_connection_age_grace_secs` is at least 300. `[health].degraded_at` is above 0 and at most 1.
-- **App and models:** `max_concurrent` is at least 1; `log_level` is a known level; `[inference].cpu_threads`, when set, is at least 1; `max_memory`, `max_download`, `max_text` and `max_request_bytes` are sizes; `[auth.scopes]` holds no empty subject; `[webhook].secret`, when set, is not empty.
+- **App and models:** `max_concurrent` is at least 1; `log_level` is a known level; `[inference].cpu_threads`, when set, is at least 1; `max_memory`, `max_download`, `max_text`, `max_request_bytes` and `max_subject_bytes` are sizes; `[auth.scopes]` holds no empty subject; `[webhook].secret`, when set, is not empty.
 - **Database:** selecting `surrealdb` requires `[database.surrealdb]`; `postgres` is refused, as it is not supported yet.
 - **Blocklists:** `[blocklist].poll_secs` from 1 to 3600, `max_entries` at least 1.
 
@@ -870,6 +923,7 @@ apollo calibrate --model NAME --data DIR|FILE.jsonl [--label L]... [--target-pre
 apollo config get    <key> [--config PATH]
 apollo config set    <key> <value> [--config PATH]
 apollo config remove <key> [--config PATH]
+apollo policy check FILE [--config PATH] # check a judge's policy file against the config
 apollo hash PATH... [--category ID] [--min-quality 50] [--as-stored]   # PDQ hashes, for block lists
 apollo keygen                            # print a PASETO v4 keypair (PASERK)
 apollo token --subject NAME [--expires 30d] [--secret-key-file PATH]
@@ -894,6 +948,14 @@ apollo revoke (--id ID | --token TOKEN | --subject NAME) [--config PATH]
 - **`drain`** takes the running server out of load balancers' rotation without stopping it: its readiness checks fail and its weight is 0, while it still serves what it is sent and takes no work over from other instances. `--undo` takes it back. It prints what changed, and fails when no server answers on the status socket, as during startup until tasks are recovered. A restart starts undrained. See [operations.md → Taking an instance out of rotation](./operations.md#taking-an-instance-out-of-rotation).
 - **`calibrate`** measures a model's precision, recall and F1 on labelled examples over a range of thresholds (0.05–0.95, and down to 0.0001 for low-scoring labels), and recommends the lowest threshold reaching `--target-precision`. `--write` stores it in `trigger.threshold`, or per category in the model's taxonomy file. See [operations.md → Threshold calibration](./operations.md#threshold-calibration).
 - **`config get|set|remove`** edit the file by **dotted key** (e.g. `models.nsfw.repo`), format‑preserving. `set` creates missing tables — and a default `[app]`‑only file — as needed.
+- **`policy check`** checks a policy file against the models and plans of the config. The file doesn't have to belong to a judge; its path is relative to the working directory. The command only reads local files: it uses no network and writes nothing. It prints, each only when there is something to say:
+  - the errors, all of them, each with the file and the key;
+  - the warnings: what is allowed but likely wrong, such as a plan that can stop before a model the policy requires. They are only looked for in a policy without errors;
+  - the labels without evidence, on which a judge without a language model abstains;
+  - what was not checked: the labels of a model that the config doesn't give, such as those that come from its repo (also when the repo is in the cache), and the plans that don't compile;
+  - the models whose video scan takes its labels or threshold from `trigger`: changing that trigger makes every earlier result of the model stale, those of images too.
+
+  The last line gives the number of errors or warnings, or says that the policy is fine. The exit status is `0` without errors, also with warnings, and `78` when the policy has errors or when it or the config can't be read. Other problems in the config, such as another judge's wrong policy, don't change the result.
 - **`hash`** prints the PDQ hash of each image given (directories are searched recursively), upright (EXIF orientation applied, as the server decodes it), so the hashes equal those a `pdq` model with `emit_hashes` returns. `--as-stored` hashes the pixels as stored instead, so the hashes equal those of Meta's PDQ tools. With `--category`, each line is a block-list entry (`<hash> <category>  # file (quality N)`) ready to append to a `hash_list`. Images below `--min-quality` are skipped with a note on stderr.
 - **`keygen`** prints a fresh public/secret PASERK keypair.
 - **`token`** signs an API token with the secret key. The key is read from `--secret-key-file` (a bare PASERK or `keygen` output), else the `APOLLO_SECRET_KEY` env var, else the server's local keypair file (`auth.key` in the state directory). `--expires` accepts `s`/`m`/`h`/`d`/`w` suffixes; omit it for a non‑expiring key. The token goes to stdout (it goes in the client's `authorization` metadata) and its id to stderr.

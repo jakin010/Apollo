@@ -112,15 +112,8 @@ impl<'a> PolicyCheck<'a> {
     fn plan_stops(&mut self, plans: &BTreeMap<String, Plan>, uses: &[LabelUse<'_>]) {
         for (name, plan) in plans {
             for (index, stage) in plan.stages.iter().enumerate() {
-                let later: BTreeSet<_> = plan.stages[index + 1..]
-                    .iter()
-                    .flat_map(|stage| &stage.steps)
-                    .map(|step| &step.model)
-                    .collect();
-                let mut required = self.file.screens.required();
-                let Some((key, hidden)) =
-                    required.find(|(_, result)| later.contains(&result.model))
-                else {
+                let later = &plan.stages[index + 1..];
+                let Some((key, hidden)) = self.file.screens.first_required_of(later) else {
                     continue;
                 };
                 for step in &stage.steps {

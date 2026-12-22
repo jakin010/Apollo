@@ -127,6 +127,7 @@ dependencies = [
  "apollo-engine",
  "apollo-inference",
  "apollo-media",
+ "apollo-policy",
  "apollo-proto",
  "apollo-server",
  "apollo-storage",
@@ -172,6 +173,7 @@ name = "apollo-config"
 version = "1.0.0"
 dependencies = [
  "apollo-domain",
+ "apollo-policy",
  "dirs 7.0.0",
  "ipnet",
  "serde",
@@ -200,6 +202,7 @@ dependencies = [
  "apollo-engine",
  "apollo-inference",
  "apollo-media",
+ "apollo-policy",
  "apollo-storage",
  "async-trait",
  "blake3",

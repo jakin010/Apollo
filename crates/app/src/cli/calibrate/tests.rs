@@ -91,6 +91,29 @@ fn a_plan_naming_another_model_does_not_stop_calibration() {
 }
 
 #[test]
+fn a_judge_whose_policy_names_another_model_does_not_stop_calibration() {
+    let mut config = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n\
+    [models.toxicity]\narchitecture = \"bert\"\nrepo = \"c/d\"\n\
+    [judges.profiles]\npolicy = \"policy.toml\"\n"
+        .parse::<Config>()
+        .unwrap();
+    config.judges.get_mut("profiles").unwrap().set_policy_text(
+        "fields = [\"bio\"]\n\
+         [[screens.text.stages]]\nsteps = [{ model = \"toxicity\" }]\n\
+         [[sets]]\nid = \"conduct\"\nkind = \"multi\"\nabout = \"content\"\n\
+         [[sets.labels]]\nid = \"harassment\"\nseverity = 60\n\
+         evidence = [{ model = \"toxicity\", label = \"threat\", trigger = 0.8 }]\n",
+    );
+    config.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CalibrationConfig::new(&config, "nsfw", dir.path(), Vec::new())
+        .unwrap()
+        .0;
+    assert!(cfg.judges.is_empty());
+    cfg.validate().unwrap();
+}
+
+#[test]
 fn a_model_matching_a_database_list_is_refused() {
     let config =
         "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\

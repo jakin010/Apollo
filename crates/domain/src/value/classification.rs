@@ -47,6 +47,10 @@ pub struct Classification {
 }
 
 impl Classification {
+    /// How many predictions [`Classification::from_top`] returns whatever their
+    /// scores.
+    pub const TOP_COUNT: usize = 5;
+
     /// Predictions without hashes.
     pub fn new(predictions: Vec<Prediction>) -> Self {
         Self {
@@ -64,7 +68,7 @@ impl Classification {
             predictions
                 .into_iter()
                 .enumerate()
-                .filter(|(i, p)| *i < 5 || p.score > 0.90)
+                .filter(|(i, p)| *i < Self::TOP_COUNT || p.score > 0.90)
                 .map(|(_, p)| p)
                 .collect(),
         )

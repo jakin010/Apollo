@@ -52,6 +52,12 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 # key_file       = "/etc/apollo/tls/privkey.pem"
 # client_ca_file = "/etc/apollo/tls/clients-ca.pem"
 
+# The secret that keys the hashes of the subjects of judge requests. Make the
+# file with `openssl rand -hex 32 > subject-key.secret` and `chmod 600` it. Every
+# instance on a shared database needs the same file. Restart to change.
+# [privacy]
+# subject_key_secret_file = "subject-key.secret"   # relative to this file; at least 32 bytes
+
 # Result cache (optional). With [cache] present, model outputs are cached by
 # content hash (with a url->content-hash hint) so identical inputs skip inference.
 # Set ttl_secs to expire stale entries; omit for entries that never expire.
@@ -74,6 +80,8 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 # local_roots       = ["/srv/media"]            # dirs a local input must resolve inside (required when allow_local_files = true)
 # max_pixels        = 50000000                  # max decoded image pixels W*H, guards decompression bombs (0 = unlimited)
 # max_request_bytes = "4mb"                     # largest gRPC request message; larger content goes in a stream (0 = unlimited; restart to change)
+# max_subject_parts = 300                       # most parts in the subject of a judge request (at least 1)
+# max_subject_bytes = "1mb"                     # largest subject of a judge request (never unlimited; with a judge: from max_text to max_request_bytes)
 
 # How models compute on the CPU. Restart to change.
 # [inference]

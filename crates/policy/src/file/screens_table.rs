@@ -1,3 +1,4 @@
+use apollo_domain::Stage;
 use apollo_domain::model::ModelName;
 use serde::Deserialize;
 
@@ -36,6 +37,14 @@ impl ScreensTable {
     pub(crate) fn required(&self) -> impl Iterator<Item = (String, &RequireTable)> {
         self.media()
             .flat_map(|(key, screens)| screens.required(key))
+    }
+
+    /// The first required result that one of `stages` gives, with its key.
+    pub(crate) fn first_required_of(&self, stages: &[Stage]) -> Option<(String, &RequireTable)> {
+        self.required().find(|(_, result)| {
+            let mut steps = stages.iter().flat_map(|stage| &stage.steps);
+            steps.any(|step| step.model == result.model)
+        })
     }
 }
 

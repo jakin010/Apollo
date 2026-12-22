@@ -2,6 +2,7 @@ use clap::{CommandFactory, Parser};
 
 use super::Cli;
 use super::cli::Command;
+use super::policy::PolicyCmd;
 
 #[test]
 fn cli_is_well_formed() {
@@ -79,6 +80,27 @@ fn parses_drain() {
     assert!(Cli::try_parse_from(["apollo", "drain"]).is_ok());
     assert!(Cli::try_parse_from(["apollo", "drain", "--undo"]).is_ok());
     assert!(Cli::try_parse_from(["apollo", "drain", "now"]).is_err());
+}
+
+#[test]
+fn parses_policy_check() {
+    let parse = |args: &[&str]| {
+        let cli = Cli::try_parse_from([&["apollo", "policy"], args].concat())?;
+        let Command::Policy(PolicyCmd::Check { file, config }) = cli.command else {
+            panic!("not policy check");
+        };
+        Ok::<_, clap::Error>((file, config))
+    };
+    assert_eq!(
+        parse(&["check", "p.toml"]).unwrap(),
+        ("p.toml".into(), None)
+    );
+    assert_eq!(
+        parse(&["check", "p.toml", "--config", "c.toml"]).unwrap(),
+        ("p.toml".into(), Some("c.toml".into()))
+    );
+    assert!(parse(&["check"]).is_err());
+    assert!(parse(&[]).is_err());
 }
 
 #[test]

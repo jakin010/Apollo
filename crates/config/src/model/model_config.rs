@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::label_map::{LabelMap, LabelMapError};
 use super::scan_config::ScanConfig;
+use super::taxonomy::Taxonomy;
 use super::trigger_config::TriggerConfig;
-use apollo_domain::Architecture;
 use apollo_domain::model::{DeviceSpec, ParseDeviceSpecError};
+use apollo_domain::{Architecture, Classification};
+use apollo_policy::KeptScores;
 
 /// `[models.<label>]` — a registered model.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -90,7 +92,7 @@ pub struct ModelConfig {
     pub prompt_template: Option<String>,
     /// Keep labels scoring at or above this (siglip sigmoid probability). For a
     /// video frame scan, set this low so true peaks survive into the temporal
-    /// pool. Defaults to 0.5 when unset.
+    /// pool. Read with [`ModelConfig::score_threshold`].
     #[serde(default)]
     pub score_threshold: Option<f32>,
     /// Cap on the number of labels returned (highest-scoring first). `None`
@@ -170,6 +172,9 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// The `score_threshold` of a `siglip` model with `labels` that sets none.
+    const DEFAULT_SCORE_THRESHOLD: f32 = 0.5;
+
     /// The Hub revision of `repo`: the configured one, else `"main"`.
     pub fn revision(&self) -> &str {
         self.revision.as_deref().unwrap_or("main")
@@ -189,6 +194,68 @@ impl ModelConfig {
             .or_else(|| trigger.map(|t| t.threshold))
             .unwrap_or_else(crate::config::defaults::trigger_threshold);
         Some(TriggerConfig { labels, threshold })
+    }
+
+    /// Whether a scan takes its labels or its threshold from the `trigger`, so
+    /// that [`ModelConfig::effective_scan`] changes with it.
+    pub(crate) fn scan_uses_trigger(&self) -> bool {
+        self.trigger.is_some()
+            && self
+                .scan
+                .as_ref()
+                .is_none_or(|scan| scan.labels.is_none() || scan.threshold.is_none())
+    }
+
+    /// `siglip`: the score from which a label is kept; a taxonomy category's own
+    /// `threshold` replaces it. Unset, it is 0.5 for `labels` and 0 for a
+    /// `taxonomy_file`, which then keeps every category.
+    pub fn score_threshold(&self) -> f32 {
+        self.score_threshold
+            .unwrap_or(if self.taxonomy_file.is_some() {
+                0.0
+            } else {
+                Self::DEFAULT_SCORE_THRESHOLD
+            })
+    }
+
+    /// The lowest scores the model's results keep. A taxonomy that can't be
+    /// read gives no scores by category; the model's own checks say why.
+    pub(crate) fn kept_scores(&self) -> KeptScores {
+        if self.architecture != Architecture::Siglip {
+            return KeptScores::default();
+        }
+        let taxonomy = self
+            .taxonomy_file
+            .as_ref()
+            .and_then(|file| Taxonomy::load(Path::new(file)).ok());
+        KeptScores {
+            default: self.score_threshold(),
+            by_label: taxonomy
+                .into_iter()
+                .flat_map(|taxonomy| taxonomy.children)
+                .filter_map(|child| Some((child.id, child.threshold?)))
+                .collect(),
+        }
+    }
+
+    /// How many labels a result keeps at most, whatever their scores.
+    pub(crate) fn max_kept(&self) -> Option<usize> {
+        match self.architecture {
+            Architecture::Siglip => self.max_results,
+            Architecture::Pdq | Architecture::PaddleocrVl => None,
+            Architecture::Vit
+            | Architecture::Bert
+            | Architecture::Distilbert
+            | Architecture::XlmRoberta
+            | Architecture::Modernbert
+            | Architecture::DebertaV2 => Some(Classification::TOP_COUNT),
+        }
+    }
+
+    /// Whether the model can't change while its config stays the same: false for
+    /// a `repo` without a `revision`.
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.architecture == Architecture::Pdq || self.path.is_some() || self.revision.is_some()
     }
 
     /// The configured `device`, when it is set.

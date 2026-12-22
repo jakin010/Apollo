@@ -23,13 +23,17 @@ impl Config {
             .join("config.toml")
     }
 
-    /// Read and parse a config from a specific file.
+    /// Read and parse a config from a specific file, with its judges' policy
+    /// files. One that can't be read fails [`Config::validate`], not the load.
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
         let mut config: Self = text.parse()?;
         if let Some(base) = path.parent() {
             config.resolve_paths(base);
+        }
+        for judge in config.judges.values_mut() {
+            judge.read_policy();
         }
         Ok(config)
     }
@@ -42,8 +46,8 @@ impl Config {
         Self::load_from(&path)
     }
 
-    /// Resolve relative file paths (model `path`, `taxonomy_file`, `hash_list` and `labels_file`, the `[tls]` files, and
-    /// `[auth].revocation_file`) against `base` (the directory of the config
+    /// Resolve relative file paths (model `path`, `taxonomy_file`, `hash_list` and `labels_file`, the `[tls]` files,
+    /// `[auth].revocation_file`, `[privacy].subject_key_secret_file` and a judge's `policy`) against `base` (the directory of the config
     /// file), so downstream consumers can open them directly.
     fn resolve_paths(&mut self, base: &Path) {
         let resolve = |path: &mut String| {
@@ -65,6 +69,9 @@ impl Config {
                 resolve(file);
             }
         }
+        for judge in self.judges.values_mut() {
+            resolve(&mut judge.policy);
+        }
         if let Some(tls) = self.tls.as_mut() {
             resolve(&mut tls.cert_file);
             resolve(&mut tls.key_file);
@@ -73,6 +80,9 @@ impl Config {
             }
         }
         if let Some(file) = self.auth.revocation_file.as_mut() {
+            resolve(file);
+        }
+        if let Some(file) = self.privacy.subject_key_secret_file.as_mut() {
             resolve(file);
         }
     }

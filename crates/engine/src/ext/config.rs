@@ -125,6 +125,10 @@ impl ConfigExt for Config {
         );
         keep!(inference.cpu_threads, "inference.cpu_threads");
         keep!(limits.max_request_bytes, "limits.max_request_bytes");
+        keep!(
+            privacy.subject_key_secret_file,
+            "privacy.subject_key_secret_file"
+        );
         keep!(tls, "tls");
         // `[auth.scopes]` applies on reload; the rest of `[auth]` waits.
         let auth = AuthConfig {
@@ -262,6 +266,23 @@ mod tests {
             (changed, applied.inference.cpu_threads),
             (vec!["inference.cpu_threads".to_string()], Some(2))
         );
+    }
+
+    #[test]
+    fn the_subject_secret_file_waits_for_a_restart() {
+        let unset = "".parse::<Config>().unwrap();
+        let [one, two] = ["one", "two"].map(|file| {
+            format!("[privacy]\nsubject_key_secret_file = \"{file}\"\n")
+                .parse::<Config>()
+                .unwrap()
+        });
+        for (new, running) in [(&two, &one), (&one, &unset), (&unset, &one)] {
+            let (applied, changed) = new.clone().keep_restart_only(running);
+            assert_eq!(changed, ["privacy.subject_key_secret_file"]);
+            assert_eq!(applied.privacy, running.privacy);
+        }
+        let (_, changed) = one.clone().keep_restart_only(&one);
+        assert!(changed.is_empty(), "{changed:?}");
     }
 
     fn with_app_device(device: &str, models: &str) -> Config {

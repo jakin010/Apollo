@@ -1,5 +1,5 @@
 //! clap command tree: `start` / `stop` / `status` / `reload` / `drain` /
-//! `config` / keys.
+//! `config` / `policy` / keys.
 
 mod calibrate;
 mod cli;
@@ -7,6 +7,7 @@ mod config;
 mod drain;
 mod hash;
 mod keys;
+mod policy;
 mod reload;
 mod start;
 mod status;

@@ -34,6 +34,13 @@ impl Config {
             }
         }
 
+        if !self.judges.is_empty() {
+            let facts = self.facts_with(&catalog);
+            for (name, judge) in &self.judges {
+                judge.validate(name, &facts, &mut errs);
+            }
+        }
+
         if let Some(tls) = &self.tls {
             let files = [
                 ("cert_file", Some(&tls.cert_file)),
@@ -137,9 +144,11 @@ impl Config {
             ("limits.max_request_bytes", &self.limits.max_request_bytes),
         ] {
             if let Err(e) = crate::values::parse_size(value) {
-                errs.push(format!("{key}: {e}"));
+                errs.push(format!("{key}: {e}; `0` means no limit"));
             }
         }
+        self.limits
+            .check_subject_limits(!self.judges.is_empty(), &mut errs);
 
         if let Some(retention) = &self.database.retention
             && let Err(e) = Self::check_retention(retention)

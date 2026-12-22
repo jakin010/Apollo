@@ -1,7 +1,8 @@
 //! `apollo`: binary entrypoint. Parses the CLI and dispatches to `start`,
-//! `stop`, `status`, `reload`, `drain`, `config`, `calibrate`, `hash`,
-//! `keygen`, `token`, `revoke` or `publish-key`. Each subcommand owns its own
-//! setup (the server builds a Tokio runtime; `config`/`stop` are synchronous).
+//! `stop`, `status`, `reload`, `drain`, `config`, `policy`, `calibrate`,
+//! `hash`, `keygen`, `token`, `revoke` or `publish-key`. Each subcommand owns
+//! its own setup (the server builds a Tokio runtime; `config`/`stop` are
+//! synchronous).
 //!
 //! - `auth`       — signing keys, tokens and revocations
 //! - `cli`        — one file or folder per subcommand

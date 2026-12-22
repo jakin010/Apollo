@@ -9,6 +9,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
+use crate::judge::JudgeConfig;
 use crate::model::ModelConfig;
 use crate::plan::PlanConfig;
 use crate::sections::AppConfig;
@@ -20,6 +21,7 @@ use crate::sections::HealthConfig;
 use crate::sections::InferenceConfig;
 use crate::sections::LimitsConfig;
 use crate::sections::MetricsConfig;
+use crate::sections::PrivacyConfig;
 use crate::sections::TlsConfig;
 use crate::sections::WebhookConfig;
 use crate::strategy::StrategyConfig;
@@ -51,11 +53,15 @@ pub struct Config {
     #[serde(default)]
     pub blocklist: BlocklistConfig,
     #[serde(default)]
+    pub privacy: PrivacyConfig,
+    #[serde(default)]
     pub strategies: BTreeMap<String, StrategyConfig>,
     #[serde(default)]
     pub plans: BTreeMap<String, PlanConfig>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelConfig>,
+    #[serde(default)]
+    pub judges: BTreeMap<String, JudgeConfig>,
 }
 
 /// Parses TOML text; relative paths stay as written.

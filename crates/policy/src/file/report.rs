@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use apollo_domain::Plan;
 use apollo_domain::model::ModelName;
@@ -17,6 +17,37 @@ impl PolicyFile {
         &self, facts: &ModelFactsMap, plans: &BTreeMap<String, Plan>, llm: Option<LlmRules>,
     ) -> Vec<PolicyWarning> {
         PolicyCheck::new(self, facts, llm).warnings(plans)
+    }
+
+    /// Every model whose labels the errors and warnings depend on: those the
+    /// file names, and those on which one of `plans` can stop before a required
+    /// model runs.
+    pub fn models_to_check<'a>(
+        &'a self, plans: &'a BTreeMap<String, Plan>,
+    ) -> BTreeSet<&'a ModelName> {
+        let screens = &self.screens;
+        let mut models: BTreeSet<_> = screens.steps().map(|(_, step)| &step.model).collect();
+        for (_, result) in screens.required() {
+            models.insert(&result.model);
+            models.extend(&result.from);
+        }
+        models.extend(self.injection.iter().map(|rule| &rule.model));
+        for label in self.sets.iter().flat_map(|set| &set.labels) {
+            models.extend(label.evidence.iter().map(|evidence| &evidence.model));
+            models.extend(label.floor.iter().map(|floor| &floor.model));
+        }
+        for plan in plans.values() {
+            for (index, stage) in plan.stages.iter().enumerate() {
+                if screens
+                    .first_required_of(&plan.stages[index + 1..])
+                    .is_some()
+                {
+                    let stops = stage.steps.iter().filter(|step| step.stop_if.is_some());
+                    models.extend(stops.map(|step| &step.model));
+                }
+            }
+        }
+        models
     }
 
     /// The set id and label id of every label that only an LLM can score.
