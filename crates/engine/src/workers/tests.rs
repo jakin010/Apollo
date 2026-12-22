@@ -23,7 +23,7 @@ use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, ModelHandle, Registry, ResolvedDevice, WorkerSpec};
 use crate::dto::RegistryChanges;
 use crate::error::EngineError;
-use crate::testing::{config_at, pdq_config};
+use crate::testing::{WAIT, config_at, pdq_config, wait_within};
 use crate::workers::WorkerEnv;
 
 /// Classifies every image as label = its width; panics on width 0 and scores
@@ -345,8 +345,12 @@ async fn an_idle_model_unloads_unless_pinned() {
     let pinned = idle(true);
     lazy.classify_image(img(3), &go()).await.unwrap();
     pinned.classify_image(img(3), &go()).await.unwrap();
+    // Time for the pinned one to idle out too, if it could.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!lazy.snapshot().loaded, "an idle model stays loaded");
+    assert!(
+        wait_within(WAIT, || !lazy.snapshot().loaded).await,
+        "an idle model stays loaded"
+    );
     assert!(pinned.snapshot().loaded, "a pinned model was unloaded");
     // The unloaded one loads again on its next job.
     lazy.classify_image(img(4), &go()).await.unwrap();
@@ -1111,8 +1115,10 @@ async fn an_idle_reload_after_a_file_changed_fails_naming_the_model_and_the_file
     let (registry, folder) = tiny_vit_registry(&env);
     let handle = registry.get("local").unwrap();
     handle.classify_image(img(32), &go()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!handle.snapshot().loaded, "the model did not unload");
+    assert!(
+        wait_within(WAIT, || !handle.snapshot().loaded).await,
+        "the model did not unload"
+    );
 
     let weights = folder.path().join("model.safetensors");
     let mut changed = std::fs::read(&weights).unwrap();
