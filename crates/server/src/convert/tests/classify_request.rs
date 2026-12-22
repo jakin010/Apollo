@@ -179,3 +179,17 @@ fn metadata_limits_are_enforced() {
     assert_eq!(request_id("r".repeat(128)), Ok(Some("r".repeat(128))));
     assert!(request_id("r".repeat(129)).is_err());
 }
+
+#[test]
+fn debug_of_a_request_shows_the_number_of_metadata_entries_not_the_entries() {
+    let converted = ClassifyRequest::try_from(pb::ClassifyRequest {
+        metadata: [("k3y".to_string(), "valu3".to_string())].into(),
+        ..request(Some(Plan::PlanName("moderation".into())))
+    })
+    .unwrap();
+    for shown in [format!("{converted:?}"), format!("{converted:#?}")] {
+        assert!(!shown.contains("k3y"), "{shown}");
+        assert!(!shown.contains("valu3"), "{shown}");
+        assert!(shown.contains("metadata: 1"), "{shown}");
+    }
+}

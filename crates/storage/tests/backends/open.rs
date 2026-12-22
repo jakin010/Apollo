@@ -6,9 +6,8 @@ use std::time::Duration;
 use apollo_config::{Backend, DatabaseConfig, SqliteConfig, SurrealdbConfig};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::StorageError;
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::{Storage, connect_shared, open};
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
 
 use super::{surreal_tables, write_item_era_sqlite_table};
 
@@ -31,8 +30,8 @@ fn surreal_config(surrealdb: SurrealdbConfig) -> DatabaseConfig {
 /// A task can be created and read back, so the schema is in place.
 async fn assert_migrated(store: &dyn Storage) {
     let task = Task::new("t1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
-    let input = TaskInput::new(Input::Text("some text".into()));
-    store.create_task(&task, &input, None, None).await.unwrap();
+    let input = Input::Text("some text".into());
+    store.create_plain(&task, input, None).await;
     let read = store.get_task("t1").await.unwrap().unwrap();
     assert_eq!(read.id, "t1");
 }

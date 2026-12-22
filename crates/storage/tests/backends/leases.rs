@@ -9,7 +9,7 @@ use apollo_domain::task::{Input, RunProfile, Task, TaskKind, Url};
 use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::SurrealScratch;
+use apollo_storage::testing::{StorageTestExt, SurrealScratch};
 use apollo_storage::{ClaimMode, Claimable, Fence, Held, Lease, Renewal, TaskCursor};
 
 use super::{Backend, Raw, on_every_backend};
@@ -340,9 +340,8 @@ async fn a_lease_ends_on_the_database_clock() {
             ..lease("a1", "A")
         };
         store
-            .create_task(&task("t1"), &input(), Some(&short), None)
-            .await
-            .unwrap();
+            .create_plain(&task("t1"), input().input, Some(&short))
+            .await;
         assert_eq!(
             claimable_in(store, "t1", "B", NO_GRACE).await,
             [true, false, false],

@@ -7,8 +7,9 @@ use std::time::Duration;
 use apollo_domain::TaskState;
 use apollo_domain::slot::Unit;
 use apollo_domain::task::{Input, RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_storage::dto::{PendingEvent, TaskInput, Update};
+use apollo_storage::dto::{PendingEvent, Update};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Lease};
 use tokio::sync::broadcast;
 
@@ -36,30 +37,22 @@ async fn planted(store: &dyn Storage, id: &str) -> Task {
     let task = Task::new(id, TaskKind::Classify, REVISION, RunProfile::Normal, None);
     let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
     store
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("some text".into())),
-            Some(&lease),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("some text".into()), Some(&lease))
+        .await;
     task
 }
 
 /// Finishes `id` Completed, writing its FINISHED event as `delivery` says.
 async fn finish(store: &dyn Storage, id: &str, delivery: Delivery<'_>) {
     let written = store
-        .finish_task(
+        .finish_plain(
             id,
             TaskState::Completed,
-            None,
             Some(0),
             Fence::Claim(TOKEN),
             delivery,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(written);
 }
 
@@ -497,11 +490,8 @@ async fn planted_with_results(store: &dyn Storage, id: &str) {
     store.put_revision(&revision, &compiled).await.unwrap();
     let task = Task::new(id, TaskKind::Classify, &revision, RunProfile::Normal, None);
     let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
-    let input = TaskInput::new(Input::Text("some text".into()));
-    store
-        .create_task(&task, &input, Some(&lease), None)
-        .await
-        .unwrap();
+    let input = Input::Text("some text".into());
+    store.create_plain(&task, input, Some(&lease)).await;
     let updates: Vec<_> = plan
         .steps()
         .map(|step| {

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use apollo_config::Config;
 use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Lease};
 
 use crate::lifecycle::{Engine, Lifecycle};
@@ -53,22 +53,17 @@ async fn finished_before(store: &dyn Storage, delivery: Delivery<'_>) {
     store.put_revision("rev-1", b"{}").await.unwrap();
     let task = Task::new("t", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     let lease = Lease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
-    let input = TaskInput::new(Input::Text("some text".into()));
-    store
-        .create_task(&task, &input, Some(&lease), None)
-        .await
-        .unwrap();
+    let input = Input::Text("some text".into());
+    store.create_plain(&task, input, Some(&lease)).await;
     let finished = store
-        .finish_task(
+        .finish_plain(
             "t",
             TaskState::Completed,
-            None,
             Some(0),
             Fence::Claim(TOKEN),
             delivery,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(finished);
 }
 

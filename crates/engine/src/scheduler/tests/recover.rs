@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_domain::task::TaskState;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
 
 use super::fixture::{
@@ -181,18 +182,16 @@ async fn recovery_sends_the_finished_events_a_crash_stranded() {
         plant(store.as_ref(), &live, &folders, "stranded", None, None).await;
         assert!(
             store
-                .finish_task(
+                .finish_plain(
                     "stranded",
                     TaskState::Completed,
-                    None,
                     Some(0),
                     Fence::Unchecked,
                     Delivery::Open {
                         target: Some(RECORDER_TARGET)
-                    },
+                    }
                 )
                 .await
-                .unwrap()
         );
         let sink = Arc::new(Recorder::default());
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);

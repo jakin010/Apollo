@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,7 @@ pub const MAX_WAIT_SECONDS: u32 = 300;
 
 /// A submitted unit of work: one plan revision run over the task's input,
 /// with a result per step and unit.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
     pub kind: TaskKind,
@@ -82,5 +83,49 @@ impl Task {
         self.request_id
             .as_ref()
             .map(|request_id| RequestKey::new(self.owner.clone(), request_id.clone()))
+    }
+}
+
+// Metadata is the caller's, its keys too: only the number of entries is shown.
+impl fmt::Debug for Task {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            id,
+            kind,
+            state,
+            owner,
+            request_id,
+            request_hash,
+            revision,
+            profile,
+            metadata,
+            results,
+            stopped_by,
+            threshold_version,
+            error,
+            attempts,
+            created_at,
+            updated_at,
+            finished_at,
+        } = self;
+        f.debug_struct("Task")
+            .field("id", id)
+            .field("kind", kind)
+            .field("state", state)
+            .field("owner", owner)
+            .field("request_id", request_id)
+            .field("request_hash", request_hash)
+            .field("revision", revision)
+            .field("profile", profile)
+            .field("metadata", &metadata.len())
+            .field("results", results)
+            .field("stopped_by", stopped_by)
+            .field("threshold_version", threshold_version)
+            .field("error", error)
+            .field("attempts", attempts)
+            .field("created_at", created_at)
+            .field("updated_at", updated_at)
+            .field("finished_at", finished_at)
+            .finish()
     }
 }

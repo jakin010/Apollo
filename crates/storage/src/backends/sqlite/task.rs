@@ -6,14 +6,14 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use apollo_domain::task::{RunProfile, Task, TaskKind};
-use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState};
+use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SqliteStorage;
 use super::bind::Bind;
 use super::clock::now_ms;
 use crate::dto::{DeletedTask, RequestMatch, TaskCursor, TaskInput, TaskPage, TaskQuery};
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt};
+use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease};
 
@@ -290,40 +290,58 @@ impl TaskStore for SqliteStorage {
         let Some(state) = state else {
             return Ok(None);
         };
-        if state == TaskState::Deleted.as_str() {
-            return Ok(Some(DeletedTask::default()));
-        }
+        let entombed = state == TaskState::Deleted.as_str();
         let spec: Option<String> =
             sqlx::query_scalar("SELECT spec_json FROM task_inputs WHERE task_id = ?")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let hashes: Vec<String> = sqlx::query_scalar(
+        let mut hashes: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT content_hash FROM results
              WHERE task_id = ? AND content_hash IS NOT NULL",
         )
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
+        let texts: Vec<String> = sqlx::query_scalar(
+            r#"SELECT output_json FROM results
+             WHERE task_id = ? AND output_json GLOB '{"Text":*'"#,
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        hashes.extend(
+            texts
+                .iter()
+                .flat_map(|json| TextOutput::stored_content_hashes(json)),
+        );
         // The tombstone keeps its row, so the cascades don't remove these.
+        let mut removed = 0;
         for stmt in [
             "DELETE FROM samples WHERE task_id = ?",
             "DELETE FROM results WHERE task_id = ?",
             "DELETE FROM task_inputs WHERE task_id = ?",
             "DELETE FROM outbox WHERE task_id = ?",
         ] {
-            sqlx::query(stmt).bind(id).execute(&mut *tx).await?;
+            removed += sqlx::query(stmt)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         }
-        sqlx::query(
-            "UPDATE tasks SET state = ?, metadata_json = NULL, claim = NULL, claimed_by = NULL,
-                lease_until = NULL, pin = NULL, finished_at = NULL, updated_at = ?
-             WHERE id = ?",
-        )
-        .bind(TaskState::Deleted.as_str())
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+        if !entombed {
+            sqlx::query(
+                "UPDATE tasks SET state = ?, request_hash = NULL, metadata_json = NULL,
+                    error = NULL, threshold_version = NULL, claim = NULL, claimed_by = NULL,
+                    lease_until = NULL, pin = NULL, finished_at = NULL, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(TaskState::Deleted.as_str())
+            .bind(SystemTime::now().unix_secs())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         let mut cache_entries = 0;
         if !hashes.is_empty() {
             let hashes = serde_json::to_string(&hashes)?;
@@ -340,7 +358,7 @@ impl TaskStore for SqliteStorage {
         }
         tx.commit().await?;
         Ok(Some(DeletedTask {
-            deleted_now: true,
+            deleted_now: !entombed || removed > 0,
             uploads: spec
                 .as_deref()
                 .and_then(Input::stored_upload_path)
@@ -365,6 +383,7 @@ impl TaskStore for SqliteStorage {
 
 /// A task from its row of [`TASK_COLUMNS`], without results.
 fn task_from(row: &SqliteRow) -> Result<Task> {
+    let id: String = row.try_get("id")?;
     let kind: String = row.try_get("kind")?;
     let profile: String = row.try_get("profile")?;
     let metadata: Option<String> = row.try_get("metadata_json")?;
@@ -372,7 +391,6 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
     let threshold_version: Option<i64> = row.try_get("threshold_version")?;
     let attempts: i64 = row.try_get("attempts")?;
     Ok(Task {
-        id: row.try_get("id")?,
         kind: kind
             .parse::<TaskKind>()
             .map_err(|e| StorageError::Corrupt(e.to_string()))?,
@@ -384,7 +402,7 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
         profile: profile
             .parse::<RunProfile>()
             .map_err(|e| StorageError::Corrupt(e.to_string()))?,
-        metadata: Task::metadata_from_stored(metadata.as_deref())?,
+        metadata: Task::metadata_from_stored(&id, metadata.as_deref())?,
         results: Vec::new(),
         stopped_by: None,
         threshold_version: threshold_version.map(i64::stored).transpose()?,
@@ -393,5 +411,6 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         finished_at: row.try_get("finished_at")?,
+        id,
     })
 }

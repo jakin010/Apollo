@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::Lease;
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 
 use crate::admission::Admission;
 use crate::live::Live;
@@ -102,10 +102,7 @@ pub(super) async fn plant_task(
         kind,
     };
     task.revision = revision;
-    store
-        .create_task(&task, &TaskInput::new(input), lease, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, lease).await;
     path
 }
 

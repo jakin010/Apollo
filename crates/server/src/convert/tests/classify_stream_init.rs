@@ -111,3 +111,17 @@ fn a_bad_stream_init_is_refused_naming_the_field() {
         "`wait_seconds` is 301; at most 300 is allowed"
     );
 }
+
+#[test]
+fn debug_of_a_stream_init_shows_the_number_of_metadata_entries_not_the_entries() {
+    let converted = ClassifyStreamInit::try_from(pb::ClassifyStreamInit {
+        metadata: [("k3y".to_string(), "valu3".to_string())].into(),
+        ..init(Some(Plan::PlanName("moderation".into())))
+    })
+    .unwrap();
+    for shown in [format!("{converted:?}"), format!("{converted:#?}")] {
+        assert!(!shown.contains("k3y"), "{shown}");
+        assert!(!shown.contains("valu3"), "{shown}");
+        assert!(shown.contains("metadata: 1"), "{shown}");
+    }
+}

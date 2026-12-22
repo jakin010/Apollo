@@ -240,7 +240,7 @@ impl<'a> ContentCache<'a> {
                             content_hash: None,
                         }
                     } else {
-                        let content_hash = blake3_hex(text.text.as_bytes());
+                        let content_hash = text.content_hash();
                         let value = self.lookup(label, false, &content_hash).await?;
                         UrlHit {
                             step: step.name.clone(),

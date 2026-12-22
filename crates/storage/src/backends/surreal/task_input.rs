@@ -18,6 +18,9 @@ impl TaskInputStore for SurrealStorage {
             .bind(("id", task_id.to_string()))
             .await?
             .take(0)?;
-        row.map(TaskInput::try_from).transpose()
+        row.map(|row| {
+            TaskInput::from_stored(task_id, &row.spec_json, row.passthrough_json.as_deref())
+        })
+        .transpose()
     }
 }

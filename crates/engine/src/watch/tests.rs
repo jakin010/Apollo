@@ -7,8 +7,9 @@ use apollo_domain::TaskState;
 use apollo_domain::plan::ValueRef;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, Progress, RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence};
 
 use super::progress_watch::{ProgressWatch, WatchBump};
@@ -23,9 +24,8 @@ const SOON: Duration = Duration::from_millis(500);
 async fn create(store: &dyn Storage) {
     let task = Task::new(ID, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
-        .create_task(&task, &TaskInput::new(Input::Text("t".into())), None, None)
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), None)
+        .await;
 }
 
 fn update(part: u32, step: &str, state: StepState) -> (Slot, Update) {
@@ -241,16 +241,14 @@ async fn the_watch_ends_after_yielding_the_task_finished() {
         next_soon(&mut watch).await;
         assert!(
             store
-                .finish_task(
+                .finish_plain(
                     ID,
                     TaskState::Completed,
-                    None,
                     None,
                     Fence::Unchecked,
                     Delivery::Off
                 )
                 .await
-                .unwrap()
         );
         bumps.send(WatchBump::task(ID)).unwrap();
         assert_eq!(

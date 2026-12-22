@@ -1,3 +1,5 @@
+use std::fmt;
+
 use apollo_domain as dom;
 use apollo_proto as pb;
 
@@ -10,7 +12,7 @@ pub(crate) struct Source {
 }
 
 /// Where a source's content comes from.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub(crate) enum SourceContent {
     /// Fetched by the engine (a `url`), or inline `text`.
     Input(dom::Input),
@@ -65,6 +67,20 @@ impl TryFrom<pb::Source> for Source {
             expected_blake3: expected_blake3(source.expected_blake3)?,
             expected_size: expected_size(source.expected_size),
         })
+    }
+}
+
+// The content is the caller's: of inline `data` only the size is shown.
+impl fmt::Debug for SourceContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(input) => f.debug_tuple("Input").field(input).finish(),
+            Self::Data { kind, bytes } => f
+                .debug_struct("Data")
+                .field("kind", kind)
+                .field("bytes", &bytes.len())
+                .finish(),
+        }
     }
 }
 

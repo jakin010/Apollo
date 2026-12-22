@@ -11,8 +11,8 @@ use apollo_domain::MediaKind;
 use apollo_domain::TaskState;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Lease};
 
 use crate::dto::EventKind;
@@ -79,22 +79,17 @@ async fn finished_before(store: &dyn Storage, id: &str, delivery: Delivery<'_>) 
     store.put_revision(REVISION, b"{}").await.unwrap();
     let task = Task::new(id, TaskKind::Classify, REVISION, RunProfile::Normal, None);
     let lease = Lease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
-    let input = TaskInput::new(Input::Text("some text".into()));
-    store
-        .create_task(&task, &input, Some(&lease), None)
-        .await
-        .unwrap();
+    let input = Input::Text("some text".into());
+    store.create_plain(&task, input, Some(&lease)).await;
     let finished = store
-        .finish_task(
+        .finish_plain(
             id,
             TaskState::Completed,
-            None,
             Some(0),
             Fence::Claim(TOKEN),
             delivery,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(finished);
 }
 

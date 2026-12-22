@@ -40,7 +40,6 @@ impl TryFrom<TaskRow> for Task {
 
     fn try_from(row: TaskRow) -> Result<Self> {
         Ok(Self {
-            id: row.key,
             kind: row
                 .kind
                 .parse::<TaskKind>()
@@ -54,7 +53,7 @@ impl TryFrom<TaskRow> for Task {
                 .profile
                 .parse::<RunProfile>()
                 .map_err(|e| StorageError::Corrupt(e.to_string()))?,
-            metadata: Task::metadata_from_stored(row.metadata_json.as_deref())?,
+            metadata: Task::metadata_from_stored(&row.key, row.metadata_json.as_deref())?,
             results: Vec::new(),
             stopped_by: None,
             threshold_version: row.threshold_version.map(i64::stored).transpose()?,
@@ -63,6 +62,7 @@ impl TryFrom<TaskRow> for Task {
             created_at: row.created_at,
             updated_at: row.updated_at,
             finished_at: row.finished_at,
+            id: row.key,
         })
     }
 }

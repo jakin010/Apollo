@@ -9,8 +9,9 @@ use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_domain::{ErrorKind, Input, MediaKind, TaskError};
 use apollo_storage::Fence;
-use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 
 use super::fixture::{
     TOKEN, TWO_VITS, classification, configured, lease, models_plan, name, planted, ppm, run,
@@ -142,10 +143,7 @@ async fn a_task_whose_revision_is_not_stored_runs_nothing() {
         None,
     );
     let input = upload(&tiny, "norev.ppm", &ppm(8, 8, 0), MediaKind::Image);
-    store
-        .create_task(&task, &TaskInput::new(input), Some(&lease()), None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, Some(&lease())).await;
 
     let err = run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN))
         .await

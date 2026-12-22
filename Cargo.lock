@@ -186,6 +186,7 @@ dependencies = [
 name = "apollo-domain"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "serde",
  "serde_json",
 ]

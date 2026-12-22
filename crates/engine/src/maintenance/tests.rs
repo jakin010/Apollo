@@ -10,8 +10,8 @@ use apollo_domain::SystemTimeExt;
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::value::{TextOutput, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence};
 
 use super::maintenance::cutoff_before;
@@ -44,25 +44,20 @@ fn config(edit: impl FnOnce(&mut Config)) -> Config {
 /// Stores the unfinished task `id` reading `input`.
 async fn create(store: &dyn Storage, id: &str, input: Input) {
     let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), None, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, None).await;
 }
 
 async fn finish(store: &dyn Storage, id: &str) {
     assert!(
         store
-            .finish_task(
+            .finish_plain(
                 id,
                 TaskState::Completed,
-                None,
                 Some(0),
                 Fence::Unchecked,
                 Delivery::Off
             )
             .await
-            .unwrap()
     );
 }
 

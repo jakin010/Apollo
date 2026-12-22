@@ -37,8 +37,10 @@ impl Submit {
     ///
     /// A `request_id` that `owner` used before returns that task
     /// (`existing`) when the request is the same, and fails with
-    /// [`EngineError::RequestConflict`] when it isn't. A submission refused
-    /// for any other reason stores no task, so its `request_id` stays free.
+    /// [`EngineError::RequestConflict`] when it isn't, or with
+    /// [`EngineError::Precondition`] when that task was deleted. A submission
+    /// refused for any other reason stores no task, so its `request_id` stays
+    /// free.
     ///
     /// A new task takes a place in admission (see
     /// [`Admission::admit`](crate::admission::Admission::admit)),
@@ -197,27 +199,26 @@ impl Submit {
 
     /// The task `owner` stored with `request_id`, when it was made from the
     /// request `request_hash`; [`EngineError::RequestConflict`] when it was
-    /// made from another. A deleted one is refused until retention forgets
-    /// it.
+    /// made from another. A deleted one is refused whatever the request is,
+    /// until retention forgets it: a tombstone has no hash to compare.
     async fn repeat_of(
         &self, owner: Option<&str>, request_id: &str, request_hash: &str,
     ) -> Result<Option<String>, EngineError> {
         let Some(found) = self.store.task_by_request(owner, request_id).await? else {
             return Ok(None);
         };
-        if found.request_hash.as_deref() != Some(request_hash) {
-            return Err(EngineError::RequestConflict(request_id.to_string()));
-        }
-        let deleted = self
-            .store
-            .get_task(&found.task_id)
-            .await?
-            .is_some_and(|task| task.state == TaskState::Deleted);
-        if deleted {
+        let Some(task) = self.store.get_task(&found.task_id).await? else {
+            // Purged between the two reads.
+            return Ok(None);
+        };
+        if task.state == TaskState::Deleted {
             return Err(EngineError::Precondition(format!(
                 "task `{}` was deleted; use a new request_id",
                 found.task_id
             )));
+        }
+        if found.request_hash.as_deref() != Some(request_hash) {
+            return Err(EngineError::RequestConflict(request_id.to_string()));
         }
         Ok(Some(found.task_id))
     }

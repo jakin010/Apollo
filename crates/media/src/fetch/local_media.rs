@@ -49,10 +49,12 @@ impl LocalMedia {
     pub async fn fetch(url: &Url, limits: &FetchLimits) -> Result<Self, MediaError> {
         let mut errors = Vec::new();
         let mut transient = false;
+        let mut too_large = false;
         match Self::resolve(&url.main, limits).await {
             Ok(m) => return Ok(m),
             Err(e) => {
                 transient |= e.is_transient();
+                too_large |= matches!(e, MediaError::TooLarge(_));
                 errors.push(format!(
                     "main <{}>: {e}",
                     RedactedSource::from(url.main.as_str())
@@ -67,6 +69,7 @@ impl LocalMedia {
                 }
                 Err(e) => {
                     transient |= e.is_transient();
+                    too_large |= matches!(e, MediaError::TooLarge(_));
                     errors.push(format!(
                         "fallback <{}>: {e}",
                         RedactedSource::from(fallback.as_str())
@@ -78,6 +81,7 @@ impl LocalMedia {
             input: RedactedSource::from(url.main.as_str()).to_string(),
             errors,
             transient,
+            too_large: too_large && !transient,
         })
     }
 
@@ -87,7 +91,7 @@ impl LocalMedia {
         src.starts_with("file://") || !src.contains("://")
     }
 
-    async fn resolve(src: &str, limits: &FetchLimits) -> Result<Self, MediaError> {
+    pub(super) async fn resolve(src: &str, limits: &FetchLimits) -> Result<Self, MediaError> {
         if let Some(rest) = src.strip_prefix("file://") {
             return Self::open_local_blocking(rest, limits).await;
         }

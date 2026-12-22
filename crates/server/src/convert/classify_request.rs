@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use apollo_domain::MAX_WAIT_SECONDS;
 use apollo_domain::model::ModelName;
@@ -17,7 +18,7 @@ const MAX_METADATA_VALUE: usize = 512;
 const MAX_REQUEST_ID: usize = 128;
 
 /// A checked `ClassifyRequest`.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub(crate) struct ClassifyRequest {
     pub(crate) plan: PlanChoice,
     pub(crate) source: Source,
@@ -47,6 +48,28 @@ impl TryFrom<pb::ClassifyRequest> for ClassifyRequest {
             wait_seconds: wait_seconds(req.wait_seconds)?,
             metadata: req.metadata,
         })
+    }
+}
+
+// Metadata is the caller's, its keys too: only the number of entries is shown.
+impl fmt::Debug for ClassifyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            plan,
+            source,
+            profile,
+            request_id,
+            wait_seconds,
+            metadata,
+        } = self;
+        f.debug_struct("ClassifyRequest")
+            .field("plan", plan)
+            .field("source", source)
+            .field("profile", profile)
+            .field("request_id", request_id)
+            .field("wait_seconds", wait_seconds)
+            .field("metadata", &metadata.len())
+            .finish()
     }
 }
 

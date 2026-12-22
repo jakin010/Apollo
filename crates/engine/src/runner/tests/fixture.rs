@@ -13,8 +13,9 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease};
 
 use crate::error::EngineError;
@@ -90,10 +91,7 @@ pub(super) async fn planted_as(
     let revision = blake3::hash(&bytes).to_hex().to_string();
     store.put_revision(&revision, &bytes).await.unwrap();
     let task = Task::new(id, TaskKind::Classify, revision, profile, None);
-    store
-        .create_task(&task, &TaskInput::new(input), Some(&lease()), None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, Some(&lease())).await;
     task
 }
 

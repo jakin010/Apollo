@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use crate::Aggregation;
 
-use super::{Classification, Prediction, TextOutput, Value};
+use super::{Classification, Prediction, TextOutput, TimedText, Value};
 
 fn p(label: u32, score: f32) -> Prediction {
     Prediction::new(label, "", score)
@@ -59,6 +61,61 @@ fn video_text_merges_repeats_into_parts() {
     // Stored text from before `blank` existed reads back without it.
     let old: TextOutput = serde_json::from_str(r#"{"text":"a","parts":[]}"#).unwrap();
     assert!(old.blank.is_empty());
+}
+
+#[test]
+fn the_content_hashes_of_a_text_are_the_whole_texts_and_each_parts_once() {
+    // The published BLAKE3 test vectors for "" and "abc".
+    const EMPTY: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+    const ABC: &str = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+    let set =
+        |hashes: &[&str]| -> BTreeSet<String> { hashes.iter().map(ToString::to_string).collect() };
+
+    assert_eq!(TextOutput::still("abc").content_hash(), ABC);
+    assert_eq!(TextOutput::still("abc").content_hashes(), set(&[ABC]));
+    assert_eq!(TextOutput::default().content_hashes(), set(&[EMPTY]));
+
+    let one = TextOutput::from_frames([(0.0, "abc")]);
+    assert_eq!(one.parts[0].content_hash(), ABC);
+    assert_eq!(one.content_hashes(), set(&[ABC]));
+
+    let video = TextOutput::from_frames([(0.0, "abc"), (1.0, ""), (2.0, "abc"), (3.0, "other")]);
+    assert_eq!(video.parts.len(), 3);
+    let whole = TextOutput::still("abc\nabc\nother").content_hash();
+    assert_eq!(video.content_hash(), whole);
+    let other = video.parts[2].content_hash();
+    let expected = set(&[ABC, &other, &whole]);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(video.content_hashes(), expected);
+}
+
+#[test]
+fn debug_of_a_text_output_shows_sizes_and_counts_not_the_text() {
+    let mut output = TextOutput::from_frames([(0.0, "s3cret"), (1.0, ""), (2.0, "s3cret two")]);
+    output.language = "en".into();
+    for shown in [format!("{output:?}"), format!("{output:#?}")] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+        for part in [
+            "text: 17 bytes", r#"language: "en""#, "parts: 2", "blank: 1",
+        ] {
+            assert!(shown.contains(part), "no `{part}` in {shown}");
+        }
+    }
+}
+
+#[test]
+fn debug_of_a_timed_text_shows_its_times_and_size_not_the_text() {
+    let part = TimedText {
+        start: 1.5,
+        end: 2.5,
+        text: "s3cret".into(),
+    };
+    for shown in [format!("{part:?}"), format!("{part:#?}")] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+        for field in ["start: 1.5", "end: 2.5", "text: 6 bytes"] {
+            assert!(shown.contains(field), "no `{field}` in {shown}");
+        }
+    }
 }
 
 #[test]

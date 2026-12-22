@@ -5,9 +5,9 @@ use std::time::Duration;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
-use apollo_storage::dto::{PendingEvent, TaskInput};
+use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
 use apollo_storage::{ClaimMode, Delivery, Fence, StorageError};
 
 use super::results::{TOKEN, changes, claimed_task, clear_claim, refuse};
@@ -40,25 +40,22 @@ async fn queued_task(backend: &Backend, id: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     backend
         .store
-        .create_task(&task, &TaskInput::new(Input::Text("t".into())), None, None)
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), None)
+        .await;
 }
 
 /// Finishes the task `id` as completed with no fence.
 async fn finish(backend: &Backend, id: &str, delivery: Delivery<'_>) -> bool {
     backend
         .store
-        .finish_task(
+        .finish_plain(
             id,
             TaskState::Completed,
-            None,
             Some(0),
             Fence::Unchecked,
             delivery,
         )
         .await
-        .unwrap()
 }
 
 /// Creates the task `id` and finishes it as completed.
@@ -174,16 +171,8 @@ async fn a_finish_stores_no_threshold_version_when_given_none() {
         let store = &backend.store;
         assert!(
             store
-                .finish_task(
-                    "t1",
-                    TaskState::Cancelled,
-                    None,
-                    None,
-                    Fence::Unchecked,
-                    OPEN
-                )
+                .finish_plain("t1", TaskState::Cancelled, None, Fence::Unchecked, OPEN)
                 .await
-                .unwrap()
         );
         let task = store.get_task("t1").await.unwrap().unwrap();
         assert_eq!(task.state, TaskState::Cancelled, "{}", backend.name);
@@ -250,16 +239,14 @@ async fn a_second_finish_writes_nothing_and_the_first_stands() {
         let store = &backend.store;
         assert!(
             store
-                .finish_task(
+                .finish_plain(
                     "t1",
                     TaskState::Completed,
-                    None,
                     Some(0),
                     Fence::Claim(TOKEN),
                     CLAIM
                 )
                 .await
-                .unwrap()
         );
         let first = store.get_task("t1").await.unwrap().unwrap();
         let marker = changes(&backend, "t1").await.0;
@@ -325,9 +312,8 @@ async fn a_finish_under_a_stale_cleared_or_missing_claim_writes_nothing() {
             let before = changes_if_stored(&backend, id).await;
             assert!(
                 !store
-                    .finish_task(id, TaskState::Completed, None, Some(0), fence, OPEN)
-                    .await
-                    .unwrap(),
+                    .finish_plain(id, TaskState::Completed, Some(0), fence, OPEN)
+                    .await,
                 "{}: {id} {fence:?}",
                 backend.name
             );
@@ -439,16 +425,14 @@ async fn a_task_whose_cancel_was_requested_finishes_as_its_runner_says() {
         assert!(store.request_cancel("t1").await.unwrap());
         assert!(
             store
-                .finish_task(
+                .finish_plain(
                     "t1",
                     TaskState::Cancelled,
-                    None,
                     Some(0),
                     Fence::Claim(TOKEN),
                     OPEN
                 )
-                .await
-                .unwrap(),
+                .await,
             "{}",
             backend.name
         );
@@ -474,22 +458,14 @@ async fn concurrent_finishes_write_exactly_one_event() {
             claimed_task(&backend, &id).await;
             let error = TaskError::internal("lost");
             let (a, b, c, d) = tokio::join!(
-                store.finish_task(
+                store.finish_plain(
                     &id,
                     TaskState::Completed,
-                    None,
                     Some(0),
                     Fence::Claim(TOKEN),
                     CLAIM
                 ),
-                store.finish_task(
-                    &id,
-                    TaskState::Cancelled,
-                    None,
-                    Some(0),
-                    Fence::Unchecked,
-                    OPEN
-                ),
+                store.finish_plain(&id, TaskState::Cancelled, Some(0), Fence::Unchecked, OPEN),
                 store.finish_task(
                     &id,
                     TaskState::Failed,
@@ -498,16 +474,15 @@ async fn concurrent_finishes_write_exactly_one_event() {
                     Fence::Unchecked,
                     OPEN
                 ),
-                store.finish_task(
+                store.finish_plain(
                     &id,
                     TaskState::Completed,
-                    None,
                     Some(0),
                     Fence::Claim(TOKEN),
                     Delivery::Off
                 ),
             );
-            let outcomes = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
+            let outcomes = [a, b, c.unwrap(), d];
             assert_eq!(
                 outcomes.iter().filter(|won| **won).count(),
                 1,
@@ -858,16 +833,14 @@ async fn a_finish_keeps_the_task_claimed_until_its_holder_hands_it_back() {
         let store = &backend.store;
         assert!(
             store
-                .finish_task(
+                .finish_plain(
                     "t1",
                     TaskState::Completed,
-                    None,
                     Some(0),
                     Fence::Claim(TOKEN),
                     CLAIM
                 )
                 .await
-                .unwrap()
         );
         let claim: Option<String> = match &backend.raw {
             Raw::Sqlite { pool, .. } => sqlx::query_scalar("SELECT claim FROM tasks WHERE id = ?")
@@ -894,32 +867,23 @@ async fn exercise_finishes_from_two_connections(backend: Backend, other: &dyn St
         let id = format!("x{round}");
         claimed_task(&backend, &id).await;
         let (a, b, c) = tokio::join!(
-            backend.store.finish_task(
+            backend.store.finish_plain(
                 &id,
                 TaskState::Completed,
-                None,
                 Some(0),
                 Fence::Claim(TOKEN),
                 CLAIM
             ),
-            other.finish_task(
-                &id,
-                TaskState::Cancelled,
-                None,
-                Some(0),
-                Fence::Unchecked,
-                OPEN
-            ),
-            other.finish_task(
+            other.finish_plain(&id, TaskState::Cancelled, Some(0), Fence::Unchecked, OPEN),
+            other.finish_plain(
                 &id,
                 TaskState::Completed,
-                None,
                 Some(0),
                 Fence::Claim(TOKEN),
                 OPEN
             ),
         );
-        let outcomes = [a.unwrap(), b.unwrap(), c.unwrap()];
+        let outcomes = [a, b, c];
         assert_eq!(
             outcomes.iter().filter(|won| **won).count(),
             1,

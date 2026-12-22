@@ -1,9 +1,10 @@
 use super::{
-    Basis, Progress, RedactedSource, RequestKey, RunProfile, SkipReason, StepResult, StepState,
-    Task, TaskKind, TaskState,
+    Basis, Input, MediaKind, Progress, RedactedSource, RequestKey, RunProfile, SkipReason,
+    StepResult, StepState, Task, TaskError, TaskKind, TaskState, Url,
 };
 use crate::plan::{StepName, ValueRef};
 use crate::slot::{Slot, Unit};
+use crate::value::{TextOutput, Value};
 
 fn redacted(source: &str) -> String {
     RedactedSource::from(source).to_string()
@@ -447,4 +448,97 @@ fn a_task_with_results_round_trips_through_serde() {
     task.results = vec![done, result_in("tox", gated_by("nsfw"))];
     let json = serde_json::to_string(&task).unwrap();
     assert_eq!(serde_json::from_str::<Task>(&json).unwrap(), task);
+}
+
+fn read_text(text: &str) -> StepResult {
+    let mut result = result_in("ocr", StepState::Done);
+    result.value = Some(Value::Text(TextOutput::from_frames([(0.0, text)])));
+    result
+}
+
+#[test]
+fn debug_of_a_text_input_shows_its_size_not_the_text() {
+    let input = Input::Text("s3cret".into());
+    assert_eq!(format!("{input:?}"), "Text(6 bytes)");
+    let pretty = format!("{input:#?}");
+    assert!(!pretty.contains("s3cret"), "{pretty}");
+    assert!(pretty.contains("6 bytes"), "{pretty}");
+}
+
+#[test]
+fn debug_of_a_media_input_shows_its_variant_and_redacted_source() {
+    let url = Url {
+        main: "https://example.com/a?token=s3cret".into(),
+        fallback: None,
+    };
+    let shown = r#"(Url { main: "https://example.com/a?…", fallback: None })"#;
+    for (input, variant) in [
+        (Input::Image(url.clone()), "Image"),
+        (Input::Video(url.clone()), "Video"),
+        (Input::Audio(url), "Audio"),
+    ] {
+        assert_eq!(format!("{input:?}"), format!("{variant}{shown}"));
+    }
+    let bytes = Input::Bytes {
+        path: "/staged/x".into(),
+        kind: MediaKind::Text,
+    };
+    assert_eq!(
+        format!("{bytes:?}"),
+        r#"Bytes { path: "/staged/x", kind: Text }"#
+    );
+}
+
+#[test]
+fn debug_of_a_url_leaves_out_query_fragment_user_name_and_password() {
+    for (source, shown) in [
+        (
+            "https://example.com/a?token=s3cret",
+            "https://example.com/a?…",
+        ),
+        ("https://example.com/a#s3cret", "https://example.com/a#…"),
+        ("https://s3cret@example.com/a", "https://example.com/a"),
+        ("https://bob:s3cret@example.com/a", "https://example.com/a"),
+        ("/data/in/a.png", "/data/in/a.png"),
+    ] {
+        let url = Url {
+            main: source.into(),
+            fallback: Some(source.into()),
+        };
+        assert_eq!(
+            format!("{url:?}"),
+            format!("Url {{ main: {shown:?}, fallback: Some({shown:?}) }}")
+        );
+        let pretty = format!("{url:#?}");
+        assert!(!pretty.contains("s3cret"), "{pretty}");
+        assert!(!pretty.contains("bob"), "{pretty}");
+    }
+}
+
+#[test]
+fn debug_of_a_step_result_does_not_show_the_text_it_read() {
+    let result = read_text("s3cret");
+    for shown in [format!("{result:?}"), format!("{result:#?}")] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("text: 6 bytes"), "{shown}");
+    }
+}
+
+#[test]
+fn debug_of_a_task_shows_its_id_state_and_error_but_no_metadata_or_text() {
+    let mut task = classify_task();
+    task.state = TaskState::Failed;
+    task.error = Some(TaskError::custom("the model failed"));
+    task.metadata.insert("k3y".into(), "valu3".into());
+    task.results = vec![read_text("s3cret")];
+    for shown in [format!("{task:?}"), format!("{task:#?}")] {
+        for hidden in ["k3y", "valu3", "s3cret"] {
+            assert!(!shown.contains(hidden), "`{hidden}` in {shown}");
+        }
+        for part in [
+            r#"id: "t1""#, "state: Failed", "the model failed", "metadata: 1", "text: 6 bytes",
+        ] {
+            assert!(shown.contains(part), "no `{part}` in {shown}");
+        }
+    }
 }

@@ -6,9 +6,12 @@ use apollo_domain::TaskError;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Basis, Input, RunProfile, SkipReason, StepState, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
-use apollo_storage::dto::{TaskInput, Update};
-use apollo_storage::{ClaimMode, Fence, Lease};
+use apollo_storage::dto::Update;
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{ClaimMode, Fence, Lease, StorageError};
 
+use super::deletes::plant_output;
+use super::tasks::assert_hides;
 use super::{Backend, Raw, on_every_backend};
 
 pub(crate) const TOKEN: &str = "claim-1";
@@ -27,14 +30,8 @@ pub(crate) async fn claimed_task(backend: &Backend, id: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     backend
         .store
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("t".into())),
-            Some(&lease(TOKEN)),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), Some(&lease(TOKEN)))
+        .await;
 }
 
 pub(crate) fn slot(part: u32, step: &str) -> Slot {
@@ -226,6 +223,40 @@ async fn a_batch_writes_every_slot_and_reads_back_in_slot_order() {
             "{}",
             backend.name
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
+    const MARKER: &str = "secret words";
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &[(slot(0, "nsfw"), done(0.5))])
+            .await
+            .unwrap();
+        for (json, expected) in [
+            (
+                format!(r#"{{"Text":"{MARKER}"}}"#),
+                "serialization error: JSON of the wrong shape at line 1 column 22",
+            ),
+            (
+                format!(r#"{{"Text":{{"text":"{MARKER}"}},"#),
+                "serialization error: invalid JSON syntax at line 1 column 31",
+            ),
+            (
+                format!(r#"{{"Text":{{"text":"{MARKER}"#),
+                "serialization error: JSON that ends early at line 1 column 29",
+            ),
+        ] {
+            plant_output(&backend, "t1", 0, "nsfw", &json).await;
+            let error = backend.store.results("t1").await.unwrap_err();
+            assert_eq!(error.to_string(), expected, "{}: {json}", backend.name);
+            assert!(matches!(error, StorageError::Serde(_)), "{error:?}");
+            assert_hides(&error, MARKER);
+        }
     })
     .await;
 }

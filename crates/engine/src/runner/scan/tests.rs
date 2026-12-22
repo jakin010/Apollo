@@ -10,7 +10,7 @@ use apollo_domain::value::{
 };
 use apollo_inference::PdqHash;
 use apollo_media::Confirm;
-use apollo_storage::dto::TaskInput;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease};
 
 use super::scan_checkpoint::ScanCheckpoint;
@@ -550,14 +550,8 @@ async fn claimed(scratch: &Scratch, id: &str) {
     };
     scratch
         .store()
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("hi".into())),
-            Some(&lease),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("hi".into()), Some(&lease))
+        .await;
 }
 
 fn slot() -> Slot {

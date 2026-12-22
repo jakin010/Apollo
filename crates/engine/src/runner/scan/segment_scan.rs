@@ -11,7 +11,6 @@ use super::scan_view::{ScanAssembly, ScanView};
 use super::video::Video;
 use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
-use crate::runner::part_run::blake3_hex;
 use crate::runner::plan_run::MODEL_LOAD_TIMEOUT;
 use crate::runner::run_services::RunServices;
 use crate::workers::ModelHandle;
@@ -87,7 +86,7 @@ impl<'a> SegmentScan<'a> {
                 return Err(EngineError::Cancelled);
             }
             let calls = chunk.iter().map(|part| async {
-                let content_hash = self.cache.map(|_| blake3_hex(part.text.as_bytes()));
+                let content_hash = self.cache.map(|_| part.content_hash());
                 if let (Some(cache), Some(hash)) = (self.cache, &content_hash)
                     && let Some(Value::Classification(cached)) =
                         cache.lookup(label, false, hash).await

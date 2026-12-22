@@ -249,7 +249,8 @@ impl TasksFixture {
     ) {
         use apollo_domain::slot::Slot;
         use apollo_domain::task::{RunProfile, Task, TaskKind};
-        use apollo_storage::dto::{TaskInput, Update};
+        use apollo_storage::dto::Update;
+        use apollo_storage::testing::StorageTestExt;
         use apollo_storage::{Delivery, Fence, Lease};
         // The plan's revision, stored by a Classify whose task goes at once.
         let revision = self.classify(models, &[1, 2, 3]).await;
@@ -267,10 +268,7 @@ impl TasksFixture {
         });
         let token = uuid::Uuid::new_v4().to_string();
         let lease = Lease::new(&token, "elsewhere", "p", Duration::from_secs(3600));
-        self.store
-            .create_task(&task, &TaskInput::new(input), Some(&lease), None)
-            .await
-            .unwrap();
+        self.store.create_plain(&task, input, Some(&lease)).await;
         let updates: Vec<(Slot, Update)> = results
             .iter()
             .map(|result| {
@@ -288,9 +286,9 @@ impl TasksFixture {
         if state.is_terminal() {
             let finished = self
                 .store
-                .finish_task(id, state, None, Some(0), Fence::Unchecked, Delivery::Off)
+                .finish_plain(id, state, Some(0), Fence::Unchecked, Delivery::Off)
                 .await;
-            assert!(finished.unwrap(), "the task is finished");
+            assert!(finished, "the task is finished");
         }
     }
 

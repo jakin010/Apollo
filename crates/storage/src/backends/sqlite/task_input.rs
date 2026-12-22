@@ -13,7 +13,9 @@ impl TaskInputStore for SqliteStorage {
                 .bind(task_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        row.map(|(spec, passthrough)| TaskInput::from_stored(&spec, passthrough.as_deref()))
-            .transpose()
+        row.map(|(spec, passthrough)| {
+            TaskInput::from_stored(task_id, &spec, passthrough.as_deref())
+        })
+        .transpose()
     }
 }

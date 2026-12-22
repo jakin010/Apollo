@@ -460,14 +460,14 @@ async fn of_concurrent_submits_of_one_request_id_with_other_content_one_conflict
             "{refused:?}"
         );
         // The conflict came from the create's request_id check, then its
-        // lookup (task_by_request).
-        assert_eq!(calls, 7);
+        // lookup (task_by_request, get_task).
+        assert_eq!(calls, 8);
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_repeat_of_a_deleted_task_is_refused_and_other_content_still_conflicts() {
+async fn a_request_id_of_a_deleted_task_is_refused_as_deleted_for_any_content() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let tiny = TinyLive::new(MODELS);
         let store = scratch.store();
@@ -477,23 +477,18 @@ async fn a_repeat_of_a_deleted_task_is_refused_and_other_content_still_conflicts
             .await
             .unwrap();
         store.delete_task(&first.id).await.unwrap();
-        let repeat = submit
-            .classify(&tiny.live, keyed(image("classify", "https://a"), "r"), None)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            repeat.to_string(),
-            format!("task `{}` was deleted; use a new request_id", first.id),
-            "{}",
-            scratch.name()
-        );
-        let other = submit
-            .classify(&tiny.live, keyed(image("classify", "https://b"), "r"), None)
-            .await;
-        assert!(
-            matches!(other, Err(EngineError::RequestConflict(_))),
-            "{other:?}"
-        );
+        for url in ["https://a", "https://b"] {
+            let refused = submit
+                .classify(&tiny.live, keyed(image("classify", url), "r"), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refused, EngineError::Precondition(m)
+                    if *m == format!("task `{}` was deleted; use a new request_id", first.id)),
+                "{} {url}: {refused:?}",
+                scratch.name()
+            );
+        }
     })
     .await;
 }

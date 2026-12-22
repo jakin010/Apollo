@@ -7,8 +7,8 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{ClaimMode, Lease};
 
 use crate::Database;
@@ -42,10 +42,7 @@ async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: &Lease<'_>
         kind: MediaKind::Image,
     };
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), Some(lease), None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, Some(lease)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

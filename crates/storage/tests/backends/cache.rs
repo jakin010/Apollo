@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease};
 
 use super::{Backend, Raw, on_every_backend};
@@ -42,14 +42,8 @@ async fn claimed_task(backend: &Backend, id: &str) {
     };
     backend
         .store
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("t".into())),
-            Some(&lease),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), Some(&lease))
+        .await;
 }
 
 /// Clears the claim on the task `id`, as a hand-back does.

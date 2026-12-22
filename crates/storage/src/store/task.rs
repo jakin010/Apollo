@@ -74,13 +74,16 @@ pub trait TaskStore: Send + Sync {
 
     /// Deletes a task: removes its input, results, samples and outbox row,
     /// and the cache entries (content entries and URL hints) of its results'
-    /// content hashes. The task row stays as a tombstone: state
-    /// [`TaskState::Deleted`], keeping its id, owner, request id and
-    /// `created_at`; its metadata, claim, pin and `finished_at` cleared, and
-    /// `updated_at` now (when it was deleted, which retention goes by). With
-    /// its claim cleared, no runner's fenced write lands any more. `None`
-    /// when there is no such task. Idempotent: a tombstone is left as it is
-    /// (`deleted_now: false`).
+    /// content hashes and of the texts its results hold: the whole text and
+    /// each part read from a video's frames. The task row stays as a
+    /// tombstone: state [`TaskState::Deleted`], keeping its id, kind, owner,
+    /// request id, revision, profile, attempts and `created_at`; its request
+    /// hash, metadata, error, `threshold_version`, claim, pin and
+    /// `finished_at` cleared, and `updated_at` now (when it was deleted,
+    /// which retention goes by). With its claim cleared, no runner's fenced
+    /// write lands any more. `None` when there is no such task. Idempotent:
+    /// the row of a tombstone is left as it is, and data still stored for it
+    /// is removed (`deleted_now: false` when there was none).
     ///
     /// SQLite does it in one transaction. SurrealDB makes the tombstone
     /// first, in a small write that a run's frequent writes can't keep

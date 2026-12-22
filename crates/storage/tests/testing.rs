@@ -13,7 +13,7 @@ use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::NAMESPACE;
+use apollo_storage::testing::{NAMESPACE, StorageTestExt};
 use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
 
@@ -32,11 +32,8 @@ fn lease(node: &str) -> Lease<'_> {
 /// Creates the task `id`, claimed by node `n1`.
 async fn claimed_task(store: &dyn Storage, id: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
-    let input = TaskInput::new(Input::Text("t".into()));
-    store
-        .create_task(&task, &input, Some(&lease("n1")), None)
-        .await
-        .unwrap();
+    let input = Input::Text("t".into());
+    store.create_plain(&task, input, Some(&lease("n1"))).await;
 }
 
 /// Node `n2`'s claim on `id`, in the mode that takes only lapsed leases.
@@ -56,17 +53,43 @@ async fn finished_task(store: &dyn Storage, id: &str) {
         ttl: TTL,
     };
     let finished = store
-        .finish_task(
+        .finish_plain(
             id,
             TaskState::Completed,
-            None,
             Some(0),
             Fence::Unchecked,
             delivery,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(finished);
+}
+
+/// Creates and finishes a task with [`StorageTestExt`] and reads it back.
+async fn exercise_plain_create_and_finish(store: &dyn Storage) {
+    let task = Task::new("p1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    let input = Input::Text("plain".into());
+    store
+        .create_plain(&task, input.clone(), Some(&lease("n1")))
+        .await;
+    let created = store.get_task("p1").await.unwrap().unwrap();
+    assert_eq!(created.state, TaskState::Queued);
+    assert_eq!(
+        store.task_input("p1").await.unwrap(),
+        Some(TaskInput::new(input))
+    );
+
+    let finish = async |state, fence| {
+        store
+            .finish_plain("p1", state, Some(3), fence, Delivery::Off)
+            .await
+    };
+    assert!(!finish(TaskState::Completed, Fence::Claim("n2")).await);
+    assert!(finish(TaskState::Completed, Fence::Claim("n1")).await);
+    assert!(!finish(TaskState::Cancelled, Fence::Unchecked).await);
+    let finished = store.get_task("p1").await.unwrap().unwrap();
+    assert_eq!(finished.state, TaskState::Completed);
+    assert_eq!(finished.threshold_version, Some(3));
+    assert_eq!(finished.error, None);
 }
 
 /// The task ids `n2/p1` claims for delivery, taking only lapsed claims.
@@ -413,6 +436,21 @@ async fn an_expired_surreal_outbox_claim_lets_another_holder_claim_the_event() {
                 scratch.outbox_claim("t1").await,
                 (Some("n2/p1".into()), true)
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_plain_create_and_finish_read_back_on_every_backend() {
+    let sqlite = SqliteScratch::create().await;
+    exercise_plain_create_and_finish(sqlite.store().as_ref()).await;
+
+    let Some(surreal) = SurrealScratch::create().await else {
+        return;
+    };
+    surreal
+        .remove_after(async {
+            exercise_plain_create_and_finish(surreal.store().as_ref()).await;
         })
         .await;
 }

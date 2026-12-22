@@ -14,7 +14,7 @@ use apollo_storage::store::Storage;
 use apollo_storage::{Fence, StorageError};
 
 use super::cache::{CacheWrite, ContentCache};
-use super::part_run::{Fetched, PartRun, blake3_hex};
+use super::part_run::{Fetched, PartRun};
 use super::retry::Retry;
 use super::run_services::RunServices;
 use super::scan::{ScanCheckpoint, SegmentScan};
@@ -494,7 +494,7 @@ impl<'a> PlanRun<'a> {
                         None,
                     ));
                 }
-                let text_hash = blake3_hex(text.text.as_bytes());
+                let text_hash = text.content_hash();
                 if let Some(cache) = cache
                     && let Some(value) = cache.lookup(label, false, &text_hash).await
                 {

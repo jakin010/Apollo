@@ -45,10 +45,10 @@ enum TaskState {
   TASK_STATE_FAILED = 4;
   // Cancelled by a client.
   TASK_STATE_CANCELLED = 5;
-  // Removed with Delete: a tombstone, without results, metadata or
-  // finished_at. It keeps the id, kind, revision, request_id, attempts and
-  // created_at, and updated_at is when it was deleted; a task that had
-  // finished also keeps its threshold_version, and a failed one its error.
+  // Removed with Delete: a tombstone, without results, metadata, error,
+  // threshold_version or finished_at. It keeps the id, kind, revision,
+  // request_id, attempts and created_at, and updated_at is when it was
+  // deleted.
   TASK_STATE_DELETED = 6;
 }
 

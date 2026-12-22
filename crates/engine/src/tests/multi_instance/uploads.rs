@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use apollo_domain::TaskState;
 use apollo_domain::task::{ErrorKind, Input, MediaKind, RunProfile, Task, TaskKind};
-use apollo_storage::dto::TaskInput;
+use apollo_storage::testing::StorageTestExt;
 
 use super::{Call, LEASE, Origin, Reply, SHORT_LEASE, fleet_test, shared_fleet_test, wait_until};
 use crate::testing::config::CLASSIFY;
@@ -195,15 +195,11 @@ async fn a_task_row_cannot_name_a_file_outside_the_uploads() {
             RunProfile::Normal,
             None,
         );
-        let input = TaskInput::new(Input::Bytes {
+        let input = Input::Bytes {
             path: file.clone(),
             kind: MediaKind::Image,
-        });
-        fleet
-            .store
-            .create_task(&task, &input, None, None)
-            .await
-            .unwrap();
+        };
+        fleet.store.create_plain(&task, input, None).await;
 
         assert_eq!(b.recover().await, 1, "{backend}: B resumed the task");
         let finished = fleet.finished(&task.id).await;

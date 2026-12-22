@@ -1,17 +1,18 @@
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 
 use apollo_domain::task::Task;
-use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState};
+use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SurrealStorage;
 use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRow};
 use crate::dto::{DeletedTask, RequestMatch, TaskCursor, TaskInput, TaskPage, TaskQuery};
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt};
+use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease};
 
@@ -63,10 +64,13 @@ const ENTOMB_TASK: &str = "{
     LET $hashes = array::distinct(
         (SELECT VALUE content_hash FROM results WHERE task_id = $id)
             .filter(|$h| $h != NONE AND $h != NULL));
+    LET $texts = (SELECT VALUE output_json FROM results
+        WHERE task_id = $id AND string::starts_with(output_json ?? '', '{\"Text\":'));
     IF $state != NONE AND $state != 'deleted' {
         UPDATE type::record('tasks', $id) SET
-            state = 'deleted', metadata_json = NONE, claim = NONE, claimed_by = NONE,
-            lease_until = NONE, pin = NONE, finished_at = NONE, updated_at = $ts
+            state = 'deleted', request_hash = NONE, metadata_json = NONE, error = NONE,
+            threshold_version = NONE, claim = NONE, claimed_by = NONE, lease_until = NONE,
+            pin = NONE, finished_at = NONE, updated_at = $ts
             RETURN NONE;
     };
     RETURN {
@@ -74,6 +78,7 @@ const ENTOMB_TASK: &str = "{
         now: $state != NONE AND $state != 'deleted',
         spec_json: type::record('task_inputs', $id).spec_json,
         hashes: $hashes,
+        texts: $texts,
         left: type::record('task_inputs', $id).id != NONE
             OR type::record('outbox', $id).id != NONE
             OR array::len((SELECT VALUE id FROM results WHERE task_id = $id LIMIT 1)) > 0
@@ -82,10 +87,10 @@ const ENTOMB_TASK: &str = "{
 }";
 
 /// The second step: remove a tombstone's records (SurrealDB does not
-/// cascade), and the cache entries of its results' content (`$hashes`, as
-/// the first step read them), in one transaction. No run writes the records
-/// it removes any more, so it conflicts with little. Returns a
-/// [`DataRemovedRow`].
+/// cascade), and the cache entries of its results' content and texts
+/// (`$hashes`, from what the first step read), in one transaction. No run
+/// writes the records it removes any more, so it conflicts with little.
+/// Returns a [`DataRemovedRow`].
 const REMOVE_TASK_DATA: &str = "
     BEGIN TRANSACTION;
     LET $gone = type::record('tasks', $id).state = 'deleted';
@@ -422,12 +427,19 @@ impl TaskStore for SurrealStorage {
         if !task.now && !task.left {
             return Ok(Some(DeletedTask::default()));
         }
+        let hashes: BTreeSet<String> = task
+            .texts
+            .iter()
+            .flat_map(|json| TextOutput::stored_content_hashes(json))
+            .chain(task.hashes)
+            .collect();
+        let hashes: Vec<String> = hashes.into_iter().collect();
         let removed = retry_conflicts(|| async {
             let mut resp = self
                 .db
                 .query(REMOVE_TASK_DATA)
                 .bind(("id", id.to_string()))
-                .bind(("hashes", task.hashes.clone()))
+                .bind(("hashes", hashes.clone()))
                 .await?;
             if let Some(e) = transaction_error(resp.take_errors()) {
                 return Err(e);
