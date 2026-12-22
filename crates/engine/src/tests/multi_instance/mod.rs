@@ -18,6 +18,7 @@
 //! ```
 
 mod blocklist;
+mod bulk;
 mod cache;
 mod call;
 mod cancel;

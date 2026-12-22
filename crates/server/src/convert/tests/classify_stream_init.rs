@@ -1,6 +1,6 @@
 use apollo_domain as dom;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_proto as pb;
 use pb::classify_stream_init::Plan;
 
@@ -23,6 +23,7 @@ fn a_stream_init_converts_with_every_field() {
     let metadata = [("ref".to_string(), "42".to_string())].into();
     let converted = ClassifyStreamInit::try_from(pb::ClassifyStreamInit {
         profile: pb::RunProfile::Normal as i32,
+        class: pb::WorkClass::Bulk as i32,
         request_id: "r-1".into(),
         wait_seconds: 300,
         metadata,
@@ -39,6 +40,7 @@ fn a_stream_init_converts_with_every_field() {
             plan: PlanChoice::Models(vec!["nsfw".parse().unwrap()]),
             kind: dom::MediaKind::Video,
             profile: RunProfile::Normal,
+            class: WorkClass::Bulk,
             request_id: Some("r-1".into()),
             wait_seconds: 300,
             metadata: [("ref".to_string(), "42".to_string())].into(),
@@ -55,6 +57,22 @@ fn a_stream_init_for_a_plan_name_leaves_the_checks_off_by_default() {
     assert_eq!(converted.profile, RunProfile::Normal);
     assert_eq!(converted.expected_blake3, None);
     assert_eq!(converted.expected_size, None);
+}
+
+#[test]
+fn a_stream_is_interactive_unless_it_asks_for_bulk() {
+    for (asked, class) in [
+        (pb::WorkClass::Unspecified, WorkClass::Interactive),
+        (pb::WorkClass::Interactive, WorkClass::Interactive),
+        (pb::WorkClass::Bulk, WorkClass::Bulk),
+    ] {
+        let converted = ClassifyStreamInit::try_from(pb::ClassifyStreamInit {
+            class: asked as i32,
+            ..init(Some(Plan::PlanName("p".into())))
+        })
+        .unwrap();
+        assert_eq!(converted.class, class, "{asked:?}");
+    }
 }
 
 #[test]
@@ -81,6 +99,13 @@ fn a_bad_stream_init_is_refused_naming_the_field() {
             ..init(plan())
         }),
         "`profile` 9 is unknown"
+    );
+    assert_eq!(
+        refusal(pb::ClassifyStreamInit {
+            class: 9,
+            ..init(plan())
+        }),
+        "`class` 9 is unknown"
     );
     assert_eq!(
         refusal(pb::ClassifyStreamInit {

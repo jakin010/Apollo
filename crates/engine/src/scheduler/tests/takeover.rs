@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::slot::Unit;
+use apollo_domain::task::WorkClass::{Bulk, Interactive};
 use apollo_domain::task::{StepResult, StepState, TaskState, WorkClass};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{ErrorKind, TaskError};
@@ -15,12 +16,15 @@ use apollo_storage::store::Storage;
 use apollo_storage::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_plan, result_states, scheduler,
-    shared_store, stalled, tiny, tiny_with_webhooks, until,
+    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_bulk, plant_plan, result_states,
+    scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until,
 };
+use crate::admission::Admission;
+use crate::error::{EngineError, Overload};
 use crate::live::Live;
 use crate::scheduler::Scheduler;
-use crate::testing::config::GATED;
+use crate::scheduler::claim::{PAGE, PASS_PAGES};
+use crate::testing::config::{CLASSIFY, GATED};
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::plant_judge;
 use crate::testing::store::Scratch;
@@ -703,7 +707,7 @@ async fn a_judge_task_that_reaches_its_run_fails_there_and_gives_its_slot_back()
     )
     .await;
     let scheduler =
-        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1);
+        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
 
     let registered = scheduler.register("judged", ours.token.into(), Instant::now(), false);
     scheduler.spawn_run(registered).await.unwrap();
@@ -716,8 +720,6 @@ async fn a_takeover_waits_for_room_for_new_work_unless_the_input_is_local_here()
     let scratch = Scratch::sqlite().await;
     let (live, folders) = tiny("[app]\nmax_pending = 1");
     let (store, _gate) = shared_store(&scratch);
-    // A pass that finds no room for new work ends there: candidates come
-    // oldest first, then by id.
     let ours = Lease::new(CRASHED, NODE, "process-0", LONG);
     plant(
         store.as_ref(),
@@ -764,6 +766,300 @@ async fn a_takeover_waits_for_room_for_new_work_unless_the_input_is_local_here()
     finished(store.as_ref(), "b-elsewhere").await;
     idle(&scheduler).await;
     assert_eq!(admission.in_flight(), 0);
+}
+
+/// Takes the only place for work of each of `classes`, as the running tasks
+/// `interactive` and `bulk`.
+fn fill(admission: &Admission, live: &Live, classes: &[WorkClass]) {
+    for &class in classes {
+        let place = admission.admit(live, class, &[]).unwrap();
+        admission.hold(class.as_str(), place);
+    }
+}
+
+/// A snapshot of `config` with one place for each class of work.
+fn one_place_each(config: &str) -> (Arc<Live>, TinyFolders) {
+    let mut tiny = TinyLive::new(&format!("[app]\nmax_pending = 1\n{config}"));
+    tiny.live.max_pending_bulk = 1;
+    tiny.into_shared()
+}
+
+/// Stores the task `id` of `class`, running `live`'s plan `classify`, whose
+/// holder crashed and whose lease lapsed a second ago: within the grace.
+async fn plant_lapsed(
+    scratch: &Scratch, live: &Live, folders: &TinyFolders, id: &str, class: WorkClass,
+) {
+    let store = scratch.store();
+    match class {
+        Interactive => plant(store.as_ref(), live, folders, id, Some(&crashed()), None).await,
+        Bulk => plant_bulk(store.as_ref(), live, folders, id, Some(&crashed())).await,
+    };
+    scratch.expire_lease(id, Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn full_interactive_work_does_not_hide_a_bulk_task_and_is_asked_for_again_in_the_next_pass() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_place_each(CLASSIFY);
+        let (store, _gate) = shared_store(scratch);
+        plant_lapsed(scratch, &live, &folders, "a-interactive", Interactive).await;
+        plant_lapsed(scratch, &live, &folders, "b-bulk", Bulk).await;
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        let admission = scheduler.admission().clone();
+        fill(&admission, &live, &[Interactive]);
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["b-bulk"],
+            "{}",
+            scratch.name()
+        );
+        assert_eq!(
+            scratch.attempts("a-interactive").await,
+            0,
+            "claimed without room"
+        );
+        idle(&scheduler).await;
+
+        assert!(admission.release("interactive"));
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["a-interactive"]);
+        idle(&scheduler).await;
+        assert_eq!(admission.in_flight(), 0);
+        assert_eq!(admission.taken().bulk, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn more_bulk_tasks_than_a_pass_reads_do_not_hide_an_interactive_one() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_place_each(CLASSIFY);
+        let (store, _gate) = shared_store(scratch);
+        for i in 0..=PAGE * PASS_PAGES {
+            let id = format!("a{i:03}");
+            plant_lapsed(scratch, &live, &folders, &id, Bulk).await;
+        }
+        plant_lapsed(scratch, &live, &folders, "interactive", Interactive).await;
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        fill(scheduler.admission(), &live, &[Bulk]);
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["interactive"],
+            "{}",
+            scratch.name()
+        );
+        idle(&scheduler).await;
+        assert_eq!(scheduler.admission().taken().bulk, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn interactive_tasks_of_a_full_model_do_not_hide_a_bulk_one_when_the_queue_is_full_too() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_place_each(&CLASSIFY.replace(
+            "architecture = \"vit\"",
+            "architecture = \"vit\"\nmax_pending = 1",
+        ));
+        let (store, _gate) = shared_store(scratch);
+        for i in 0..=PAGE * PASS_PAGES {
+            let id = format!("a{i:03}");
+            plant_lapsed(scratch, &live, &folders, &id, Interactive).await;
+        }
+        plant_lapsed(scratch, &live, &folders, "bulk", Bulk).await;
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        let admission = scheduler.admission();
+        let vit = ["vit".to_string()];
+        let place = admission.admit(&live, Interactive, &vit).unwrap();
+        admission.hold("running", place);
+        assert!(matches!(
+            admission.admit(&live, Interactive, &vit),
+            Err(EngineError::Overloaded {
+                reason: Overload::Model,
+                ..
+            })
+        ));
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["bulk"],
+            "{}",
+            scratch.name()
+        );
+        idle(&scheduler).await;
+        assert_eq!(admission.in_flight(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_model_leaves_only_its_own_tasks_while_the_queue_has_room() {
+    let scratch = Scratch::sqlite().await;
+    let config = GATED.replacen(
+        "architecture = \"vit\"",
+        "architecture = \"vit\"\nmax_pending = 1",
+        1,
+    );
+    let (live, folders) = tiny(&format!("[app]\nmax_pending = 2\n{config}"));
+    let (store, _gate) = shared_store(&scratch);
+    let lease = crashed();
+    plant_plan(
+        store.as_ref(),
+        &live,
+        &folders,
+        "a-full-model",
+        "gated",
+        Some(&lease),
+        None,
+    )
+    .await;
+    scratch
+        .expire_lease("a-full-model", Duration::from_secs(1))
+        .await;
+    plant_lapsed(&scratch, &live, &folders, "b-other-model", Interactive).await;
+    let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+    let admission = scheduler.admission();
+    let place = admission
+        .admit(&live, Interactive, &["first".to_string()])
+        .unwrap();
+    admission.hold("running", place);
+
+    assert_eq!(scheduler.claim_pass().await.unwrap(), ["b-other-model"]);
+    idle(&scheduler).await;
+}
+
+#[tokio::test]
+async fn a_pass_without_room_for_either_class_still_finishes_a_cancelled_task_behind_them() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = one_place_each(CLASSIFY);
+        let (store, _gate) = shared_store(scratch);
+        // A full page of both classes, and more pages of them than a pass
+        // reads.
+        for i in 0..=PAGE * PASS_PAGES / 2 {
+            let interactive = format!("a{i:03}-interactive");
+            plant_lapsed(scratch, &live, &folders, &interactive, Interactive).await;
+            let bulk = format!("a{i:03}-bulk");
+            plant_lapsed(scratch, &live, &folders, &bulk, Bulk).await;
+        }
+        plant_lapsed(scratch, &live, &folders, "cancelled", Interactive).await;
+        assert!(store.request_cancel("cancelled").await.unwrap());
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        fill(scheduler.admission(), &live, &[Interactive, Bulk]);
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["cancelled"],
+            "{}",
+            scratch.name()
+        );
+        let task = finished(store.as_ref(), "cancelled").await;
+        assert_eq!(task.state, TaskState::Cancelled);
+        idle(&scheduler).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refusal_for_memory_ends_the_pass() {
+    let scratch = Scratch::sqlite().await;
+    let mut tiny = TinyLive::new(CLASSIFY);
+    tiny.live.max_memory_bytes = Some(1);
+    let (live, folders) = tiny.into_shared();
+    let (store, _gate) = shared_store(&scratch);
+    plant_lapsed(&scratch, &live, &folders, "a-refused", Interactive).await;
+    // Finishing it takes no room, so only the end of the pass leaves it.
+    plant_lapsed(&scratch, &live, &folders, "b-cancelled", Interactive).await;
+    assert!(store.request_cancel("b-cancelled").await.unwrap());
+    let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+
+    assert!(scheduler.claim_pass().await.unwrap().is_empty());
+    assert_eq!(scratch.attempts("b-cancelled").await, 0);
+    assert_eq!(scheduler.admission().in_flight(), 0);
+}
+
+#[tokio::test]
+async fn after_a_refusal_the_tasks_of_that_class_on_the_page_are_not_read() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = one_place_each(CLASSIFY);
+    let (store, gate) = shared_store(&scratch);
+    plant_lapsed(&scratch, &live, &folders, "a-interactive", Interactive).await;
+    plant_lapsed(&scratch, &live, &folders, "a-bulk", Bulk).await;
+    let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+    fill(scheduler.admission(), &live, &[Interactive, Bulk]);
+    let before = gate.calls();
+    assert!(scheduler.claim_pass().await.unwrap().is_empty());
+    let refusals = gate.calls() - before;
+
+    for i in 0..5 {
+        let interactive = format!("b{i}-interactive");
+        plant_lapsed(&scratch, &live, &folders, &interactive, Interactive).await;
+        plant_lapsed(&scratch, &live, &folders, &format!("b{i}-bulk"), Bulk).await;
+    }
+    let before = gate.calls();
+    assert!(scheduler.claim_pass().await.unwrap().is_empty());
+    assert_eq!(
+        gate.calls() - before,
+        refusals,
+        "the page's other tasks were read"
+    );
+}
+
+#[tokio::test]
+async fn after_a_refusal_the_tasks_that_need_no_room_are_still_handled() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (theirs, _their_folders) = tiny("");
+        let (ours, folders) = one_place_each(WITHOUT_VIT);
+        let (store, _gate) = shared_store(scratch);
+        let store_ref = store.as_ref();
+        let mine = Lease::new(CRASHED, NODE, "process-0", LONG);
+        plant_lapsed(scratch, &ours, &folders, "a-refused", Interactive).await;
+        plant_lapsed(scratch, &ours, &folders, "b-cancelled", Interactive).await;
+        assert!(store.request_cancel("b-cancelled").await.unwrap());
+        plant(
+            store_ref,
+            &ours,
+            &folders,
+            "c-mine",
+            Some(&mine),
+            Some(NODE),
+        )
+        .await;
+        scratch.expire_lease("c-mine", Duration::from_secs(1)).await;
+        plant(
+            store_ref,
+            &ours,
+            &folders,
+            "d-orphan",
+            Some(&crashed()),
+            Some(OTHER_NODE),
+        )
+        .await;
+        scratch.expire_lease("d-orphan", PAST_THE_GRACE).await;
+        plant_lapsed(scratch, &theirs, &folders, "e-needs-vit", Interactive).await;
+        scratch.expire_lease("e-needs-vit", PAST_THE_GRACE).await;
+        let scheduler = settled(Arc::clone(&store), &ours, &folders, NODE);
+        fill(scheduler.admission(), &ours, &[Interactive]);
+
+        assert_eq!(
+            scheduler.claim_pass().await.unwrap(),
+            ["b-cancelled", "c-mine"],
+            "{}",
+            scratch.name()
+        );
+        for (id, state) in [
+            ("b-cancelled", TaskState::Cancelled),
+            ("c-mine", TaskState::Completed),
+            ("d-orphan", TaskState::Failed),
+            ("e-needs-vit", TaskState::Failed),
+        ] {
+            assert_eq!(finished(store_ref, id).await.state, state, "{id}");
+        }
+        assert_eq!(scratch.attempts("a-refused").await, 0);
+        idle(&scheduler).await;
+        assert_eq!(scheduler.admission().in_flight(), 1);
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -6,15 +6,15 @@ use std::time::{Duration, Instant};
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState, WorkClass};
-use apollo_domain::{ErrorKind, Input, MediaKind};
+use apollo_domain::task::{RunProfile, StepState, TaskState, WorkClass};
+use apollo_domain::{ErrorKind, MediaKind};
 use apollo_storage::Lease;
-use apollo_storage::dto::{PendingEvent, TaskInput};
+use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_revision, ppm, result_states,
-    scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until, uploads,
+    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_bulk, plant_revision, ppm,
+    result_states, scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until,
 };
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
@@ -66,6 +66,7 @@ async fn image_submission(submit: &Submit) -> ClassifySubmission {
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(staged),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -490,27 +491,8 @@ async fn a_bulk_task_without_room_is_left_and_the_pass_goes_on() {
     tiny.live.max_pending_bulk = 1;
     let (live, folders) = tiny.into_shared();
     let (store, _gate) = shared_store(&scratch);
-    let first = plant(store.as_ref(), &live, &folders, "a-first", None, None).await;
-    let path = uploads(&folders).join("b-bulk.ppm");
-    std::fs::write(&path, ppm(1)).unwrap();
-    let bulk = Task {
-        class: WorkClass::Bulk,
-        ..Task::new(
-            "b-bulk",
-            TaskKind::Classify,
-            first.revision,
-            RunProfile::Normal,
-            None,
-        )
-    };
-    let input = TaskInput::new(Input::Bytes {
-        path,
-        kind: MediaKind::Image,
-    });
-    store
-        .create_task(&bulk, &input, None, None, None)
-        .await
-        .unwrap();
+    plant(store.as_ref(), &live, &folders, "a-first", None, None).await;
+    plant_bulk(store.as_ref(), &live, &folders, "b-bulk", None).await;
     plant(store.as_ref(), &live, &folders, "c-last", None, None).await;
     let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
     let admission = scheduler.admission().clone();
@@ -559,7 +541,7 @@ async fn a_run_waits_for_its_slot_in_the_line_of_its_tasks_class() {
     )
     .await;
     let scheduler =
-        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1);
+        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
     let slots = scheduler.run_slots();
     let held = slots
         .acquire(WorkClass::Interactive, &CancelToken::new())

@@ -42,7 +42,8 @@ pub struct ModelConfig {
     /// Max processing seconds per (input, model); queue wait excluded.
     #[serde(default = "crate::config::defaults::timeout")]
     pub timeout: u32,
-    /// Most accepted, unfinished inputs that run this model. Past it, a
+    /// Most accepted, unfinished interactive tasks that run this model (bulk
+    /// ones count only toward `[app].max_pending_bulk`). Past it, a
     /// submission is refused as overloaded, like `[app].max_pending` but per
     /// model, so a proxy or client can send it to another instance. The model
     /// works through its inputs one batch at a time, so this is how many it

@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{Input, Url};
 use apollo_engine::lifecycle::Engine;
 use apollo_engine::submit::{ClassifySubmission, Content};
@@ -39,6 +39,7 @@ impl Dataset {
                 plan: PlanChoice::Models(vec![name.clone()]),
                 content: Content::Input(input),
                 profile: RunProfile::Calibration,
+                class: WorkClass::Interactive,
                 request_id: None,
                 metadata: BTreeMap::new(),
                 expected_blake3: None,

@@ -123,6 +123,15 @@ impl Config {
         if self.app.max_concurrent == 0 {
             errs.push("app.max_concurrent must be at least 1".into());
         }
+        let (total, bulk) = (self.app.max_concurrent, self.app.max_concurrent_bulk);
+        if bulk == Some(0) {
+            errs.push("app.max_concurrent_bulk must be at least 1".into());
+        }
+        if let Some(bulk) = bulk.filter(|bulk| *bulk > total) {
+            errs.push(format!(
+                "app.max_concurrent_bulk must be at most app.max_concurrent ({total}), got {bulk}"
+            ));
+        }
         let level = self.app.log_level.as_str();
         if !["trace", "debug", "info", "warn", "error"]
             .contains(&level.to_ascii_lowercase().as_str())

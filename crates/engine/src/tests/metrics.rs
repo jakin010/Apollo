@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{Input, MediaKind, Url};
 
 use crate::lifecycle::Engine;
@@ -128,6 +128,7 @@ async fn metrics_render_in_the_prometheus_format() {
         plan: PlanChoice::Named("nope".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -237,6 +238,7 @@ async fn a_classify_and_its_finished_event_count_on_the_handle() {
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -318,6 +320,7 @@ async fn a_downloaded_video_scan_counts_its_fetch_its_frames_and_its_early_exit(
             fallback: None,
         })),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -371,6 +374,7 @@ async fn a_video_text_scan_counts_its_scan_and_each_frame_it_read() {
         plan: PlanChoice::Named("read_and_check".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

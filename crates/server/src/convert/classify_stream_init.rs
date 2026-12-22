@@ -3,12 +3,13 @@ use std::fmt;
 
 use apollo_domain as dom;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_proto as pb;
 
 use super::classify_request::{check_metadata, plan_choice, request_id, wait_seconds};
 use super::run_profile::run_profile_from_proto;
 use super::source::{expected_blake3, expected_size, media_kind_from_proto};
+use super::task::work_class_from_proto;
 
 /// A checked `ClassifyStreamInit`: a `ClassifyRequest` whose content follows
 /// as `data` messages.
@@ -17,6 +18,7 @@ pub(crate) struct ClassifyStreamInit {
     pub(crate) plan: PlanChoice,
     pub(crate) kind: dom::MediaKind,
     pub(crate) profile: RunProfile,
+    pub(crate) class: WorkClass,
     pub(crate) request_id: Option<String>,
     pub(crate) wait_seconds: u32,
     pub(crate) metadata: BTreeMap<String, String>,
@@ -39,6 +41,7 @@ impl TryFrom<pb::ClassifyStreamInit> for ClassifyStreamInit {
             plan,
             kind: media_kind_from_proto(init.kind)?,
             profile: run_profile_from_proto(init.profile)?,
+            class: work_class_from_proto(init.class)?,
             request_id: request_id(init.request_id)?,
             wait_seconds: wait_seconds(init.wait_seconds)?,
             metadata: init.metadata,
@@ -55,6 +58,7 @@ impl fmt::Debug for ClassifyStreamInit {
             plan,
             kind,
             profile,
+            class,
             request_id,
             wait_seconds,
             metadata,
@@ -65,6 +69,7 @@ impl fmt::Debug for ClassifyStreamInit {
             .field("plan", plan)
             .field("kind", kind)
             .field("profile", profile)
+            .field("class", class)
             .field("request_id", request_id)
             .field("wait_seconds", wait_seconds)
             .field("metadata", &metadata.len())

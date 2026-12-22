@@ -15,7 +15,7 @@ use apollo_domain::SystemTimeExt;
 use apollo_domain::Url;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::Slot;
-use apollo_domain::task::{Input, RunProfile, Task};
+use apollo_domain::task::{Input, RunProfile, Task, WorkClass};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use tokio::sync::broadcast;
@@ -263,6 +263,7 @@ impl Fixture {
             plan,
             content,
             profile: RunProfile::Normal,
+            class: WorkClass::Interactive,
             request_id,
             metadata: BTreeMap::new(),
             expected_blake3: None,

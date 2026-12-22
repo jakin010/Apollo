@@ -9,20 +9,19 @@ use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{Input, MediaKind, TaskState};
 use apollo_storage::dto::TaskQuery;
 
 use crate::error::{EngineError, Overload};
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::submit::{ClassifySubmission, Content};
-use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, config_in};
 use crate::testing::held_create::HeldCreate;
-use crate::testing::held_load::engine_with_load_hook;
+use crate::testing::held_load::{HeldLoad, engine_with_load_hook};
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::ppm;
 use crate::testing::store::Scratch;
+use crate::testing::{ppm, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -46,6 +45,7 @@ fn submission(plan: PlanChoice, content: Content) -> ClassifySubmission {
         plan,
         content,
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -341,11 +341,20 @@ const ONE_RUN_AT_A_TIME: &str = r#"
 /// The handle over [`ONE_RUN_AT_A_TIME`] on `scratch`, `held`'s loads
 /// waiting for `held`.
 async fn one_run_at_a_time(folders: &TinyFolders, scratch: &Scratch, held: &HeldLoad) -> Engine {
-    let config = Arc::new(config(folders, scratch, ONE_RUN_AT_A_TIME));
+    held_engine(folders, scratch, ONE_RUN_AT_A_TIME, [held]).await
+}
+
+/// The handle over `toml` on `scratch`, whose loads wait for `held`.
+async fn held_engine<const N: usize>(
+    folders: &TinyFolders, scratch: &Scratch, toml: &str, held: [&HeldLoad; N],
+) -> Engine {
+    let config = Arc::new(config(folders, scratch, toml));
     let store = apollo_storage::store::open(&config.database).await.unwrap();
     let lifecycle = Lifecycle::new();
     lifecycle.serving();
-    engine_with_load_hook(config, store, None, "node".into(), lifecycle, held.hook())
+    let hooks = held.map(HeldLoad::hook);
+    let hook = move |label: &str| hooks.iter().for_each(|hook| hook(label));
+    engine_with_load_hook(config, store, None, "node".into(), lifecycle, hook)
 }
 
 /// A task of `held`, once its run waits at the held load: it holds the
@@ -356,14 +365,147 @@ async fn running_held(engine: &Engine, held: &HeldLoad) -> String {
         .await
         .unwrap()
         .id;
-    tokio::time::timeout(WAIT, async {
-        while held.held() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the first run waits at the load");
+    reached(held).await;
     id
+}
+
+/// Waits until a run waits at the held load.
+async fn reached(held: &HeldLoad) {
+    assert!(
+        wait_within(WAIT, || held.held() > 0).await,
+        "no run reached the held load"
+    );
+}
+
+/// Submits a tiny image for `model` as work of `class`; its task's id.
+async fn submit(engine: &Engine, model: &str, class: WorkClass) -> Result<String, EngineError> {
+    let submission = ClassifySubmission {
+        class,
+        ..image(engine, models(&[model])).await
+    };
+    let submitted = engine.classify(submission, None).await?;
+    Ok(submitted.id)
+}
+
+/// Waits until `n` runs are in line for a run slot.
+async fn in_line(engine: &Engine, n: usize) {
+    let waiting = || engine.lifecycle().load().slots_waiting;
+    assert!(
+        wait_within(WAIT, || waiting() == n).await,
+        "{} runs wait for a slot, not {n}",
+        waiting()
+    );
+}
+
+async fn completes(engine: &Engine, id: &str) {
+    let task = engine.wait_for(id, WAIT).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+}
+
+/// The tiny vits `first` and `second`, whose loads a test holds, and `vit`,
+/// under the `[app]` keys `app`.
+fn three_models(app: &str) -> String {
+    let models = ["first", "second", "vit"].map(|name| {
+        format!(
+            "[models.{name}]\narchitecture = \"vit\"\npath = \"{{models}}/vit\"\n\
+             id2label = {{ 0 = \"normal\", 1 = \"nsfw\" }}\n"
+        )
+    });
+    format!("[app]\n{app}\n{}", models.concat())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn past_max_pending_bulk_only_bulk_work_is_refused_and_0_refuses_none() {
+    let folders = folders();
+    for (limit, refused) in [(1, true), (0, false)] {
+        let scratch = Scratch::sqlite().await;
+        let first = HeldLoad::new("first");
+        let toml = three_models(&format!("max_pending_bulk = {limit}"));
+        let engine = held_engine(&folders, &scratch, &toml, [&first]).await;
+        let mut accepted = vec![submit(&engine, "first", WorkClass::Bulk).await.unwrap()];
+
+        match submit(&engine, "vit", WorkClass::Bulk).await {
+            Err(EngineError::Overloaded { reason, message }) => {
+                assert!(refused, "{limit}: {message}");
+                assert_eq!(reason, Overload::Bulk, "{message}");
+                assert!(message.contains("limit 1"), "{message}");
+            }
+            other => {
+                assert!(!refused, "{other:?}");
+                accepted.push(other.unwrap());
+            }
+        }
+        // The bulk task still holds its place.
+        let id = submit(&engine, "vit", WorkClass::Interactive).await;
+        completes(&engine, &id.unwrap()).await;
+
+        first.release();
+        for id in &accepted {
+            completes(&engine, id).await;
+        }
+        engine.inspect().idle().await;
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_two_places_a_bulk_task_gets_the_next_free_one_while_interactive_work_waits() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let (first, second) = (HeldLoad::new("first"), HeldLoad::new("second"));
+    let toml = three_models("max_concurrent = 2");
+    let engine = held_engine(&folders, &scratch, &toml, [&first, &second]).await;
+    let interactive = async |model: &str| {
+        let id = submit(&engine, model, WorkClass::Interactive).await;
+        id.unwrap()
+    };
+    let mut tasks = vec![interactive("first").await, interactive("second").await];
+    reached(&first).await;
+    reached(&second).await;
+    // They can only wait: `second` never loads before the bulk task is done.
+    let waiting = [interactive("second").await, interactive("second").await];
+    in_line(&engine, 2).await;
+    let bulk = submit(&engine, "vit", WorkClass::Bulk).await.unwrap();
+    in_line(&engine, 3).await;
+
+    first.release();
+    completes(&engine, &bulk).await;
+
+    second.release();
+    tasks.extend(waiting);
+    for id in &tasks {
+        completes(&engine, id).await;
+    }
+    engine.inspect().idle().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_one_place_a_bulk_task_starts_only_once_no_interactive_work_waits() {
+    let folders = folders();
+    let scratch = Scratch::sqlite().await;
+    let (first, second) = (HeldLoad::new("first"), HeldLoad::new("second"));
+    let toml = three_models("max_concurrent = 1");
+    let engine = held_engine(&folders, &scratch, &toml, [&first, &second]).await;
+    let running = submit(&engine, "first", WorkClass::Interactive).await;
+    reached(&first).await;
+    // The bulk task asks for the place first.
+    let bulk = submit(&engine, "vit", WorkClass::Bulk).await.unwrap();
+    in_line(&engine, 1).await;
+    let next = submit(&engine, "second", WorkClass::Interactive).await;
+    in_line(&engine, 2).await;
+
+    first.release();
+    reached(&second).await;
+    completes(&engine, &running.unwrap()).await;
+    let waiting = engine.inspect().task(&bulk).await.unwrap();
+    assert_eq!(waiting.state, TaskState::Queued);
+
+    second.release();
+    completes(&engine, &next.unwrap()).await;
+    completes(&engine, &bulk).await;
+    engine.inspect().idle().await;
+    engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

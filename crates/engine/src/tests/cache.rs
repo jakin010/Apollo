@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::value::{Classification, PerceptualHash, Value};
 use apollo_domain::{DecodedImage, MediaKind, TaskState};
 use apollo_media::DecodedImageExt;
@@ -51,6 +51,7 @@ async fn classified(engine: &Engine, plan: &str, image: &[u8]) -> Update {
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

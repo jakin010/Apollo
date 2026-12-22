@@ -138,12 +138,14 @@ impl Scheduler {
         self
     }
 
-    /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`);
-    /// the others wait for a slot, their claims renewed. Bulk work gets half
-    /// of the slots at most, and at least one. Without it as many run as are
-    /// claimed. Set it before handing out clones.
-    pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
-        self.run_slots = RunSlots::new(max_concurrent, max_concurrent / 2);
+    /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`),
+    /// `max_concurrent_bulk` of them bulk work; the others wait for a slot,
+    /// their claims renewed. Without it as many run as are claimed. Set it
+    /// before handing out clones.
+    pub(crate) fn with_max_concurrent(
+        mut self, max_concurrent: u32, max_concurrent_bulk: u32,
+    ) -> Self {
+        self.run_slots = RunSlots::new(max_concurrent, max_concurrent_bulk);
         self
     }
 

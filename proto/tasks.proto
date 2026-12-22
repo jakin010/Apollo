@@ -101,6 +101,13 @@ message ClassifyRequest {
   // Echoed back unchanged on the task and in webhooks, e.g. your own record
   // id. At most 16 entries; keys up to 64 bytes, values up to 512.
   map<string, string> metadata = 7;
+  // BULK is for work that can wait, such as classifying the media of a
+  // subject before judging it. Waiting interactive work mostly starts first,
+  // and only so much bulk work runs at once. Bulk work is queued under a limit
+  // of its own, so a full bulk queue refuses no interactive request. Unset is
+  // INTERACTIVE. Every caller may set it. A repeat of a request_id with
+  // another class is a repeat with other content.
+  WorkClass class = 8;
 }
 
 // One input: what kind it is, and where its content comes from. Text cannot
@@ -149,6 +156,8 @@ message ClassifyStreamInit {
   // fewer once the stream ends, refuse it with INVALID_ARGUMENT. 0 = not
   // checked.
   uint64 expected_size = 9;
+  // As in ClassifyRequest: BULK for work that can wait, unset is INTERACTIVE.
+  WorkClass class = 10;
 }
 
 // One message of a ClassifyStream: `init` first, then `data` chunks in order.

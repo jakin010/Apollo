@@ -116,6 +116,7 @@ impl ConfigExt for Config {
         keep!(app.device, "app.device");
         keep!(app.cache_dir, "app.cache_dir");
         keep!(app.max_concurrent, "app.max_concurrent");
+        keep!(app.max_concurrent_bulk, "app.max_concurrent_bulk");
         keep!(app.node_id, "app.node_id");
         keep!(app.config_file, "app.config_file");
         keep!(app.max_connection_age_secs, "app.max_connection_age_secs");
@@ -186,6 +187,25 @@ mod tests {
         assert_eq!(applied.app.max_concurrent, running.app.max_concurrent);
         // Live settings are applied.
         assert_eq!(applied.app.max_retries, running.app.max_retries + 1);
+    }
+
+    #[test]
+    fn the_bulk_cap_waits_for_a_restart_and_the_bulk_limit_applies() {
+        let unset = "".parse::<Config>().unwrap();
+        let [four, five] = [4, 5].map(|cap| {
+            format!("[app]\nmax_concurrent_bulk = {cap}\nmax_pending_bulk = {cap}\n")
+                .parse::<Config>()
+                .unwrap()
+        });
+        for (new, running) in [(&five, &four), (&four, &unset), (&unset, &four)] {
+            let (applied, changed) = new.clone().keep_restart_only(running);
+            assert_eq!(changed, ["app.max_concurrent_bulk"]);
+            assert_eq!(
+                applied.app.max_concurrent_bulk,
+                running.app.max_concurrent_bulk
+            );
+            assert_eq!(applied.app.max_pending_bulk, new.app.max_pending_bulk);
+        }
     }
 
     #[test]

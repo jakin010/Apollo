@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
-use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState};
+use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState, WorkClass};
 use apollo_domain::{Classification, Input, MediaKind, TextOutput, Url, Value};
 use apollo_storage::dto::{TaskQuery, Update};
 use apollo_storage::store::Storage;
@@ -61,6 +61,7 @@ async fn submission(engine: &Engine, seed: u8, request_id: Option<&str>) -> Clas
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: request_id.map(str::to_string),
         metadata: BTreeMap::from([("record".to_string(), "7".to_string())]),
         expected_blake3: None,

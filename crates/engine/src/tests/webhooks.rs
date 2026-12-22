@@ -10,7 +10,7 @@ use apollo_config::Config;
 use apollo_domain::MediaKind;
 use apollo_domain::TaskState;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
+use apollo_domain::task::{Input, RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, Lease};
@@ -59,6 +59,7 @@ async fn classified_under(engine: &Engine, plan: &str, metadata: &[(&str, &str)]
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: metadata
             .iter()

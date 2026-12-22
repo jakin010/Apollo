@@ -8,7 +8,7 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::Slot;
-use apollo_domain::task::{RunProfile, StepState};
+use apollo_domain::task::{RunProfile, StepState, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::Update;
 
@@ -44,6 +44,7 @@ async fn run(engine: &Engine, plan: &str) -> (String, BTreeMap<String, Update>) 
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

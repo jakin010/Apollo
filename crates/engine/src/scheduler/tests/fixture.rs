@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::slot::Slot;
-use apollo_domain::task::{RunProfile, StepState, Task, TaskKind};
+use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::Lease;
 use apollo_storage::dto::TaskInput;
@@ -75,11 +75,29 @@ pub(super) async fn plant_plan(
     store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, plan: &str,
     lease: Option<&Lease<'_>>, pin: Option<&str>,
 ) -> Task {
+    let revision = put_plan(store, live, plan).await;
+    plant_revision(store, folders, id, &revision, lease, pin).await
+}
+
+/// [`plant`] for a bulk task, pinned to no node.
+pub(super) async fn plant_bulk(
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, lease: Option<&Lease<'_>>,
+) -> Task {
+    let revision = put_plan(store, live, "classify").await;
+    let task = Task {
+        class: WorkClass::Bulk,
+        ..Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None)
+    };
+    plant_task(store, folders, task, lease, None).await
+}
+
+/// Stores the plan `plan` of `live` and returns its revision.
+async fn put_plan(store: &dyn Storage, live: &Live, plan: &str) -> String {
     let plan = live.catalog.plan(plan).unwrap().unwrap();
     let bytes = serde_json::to_vec(&plan).unwrap();
     let revision = blake3::hash(&bytes).to_hex().to_string();
     store.put_revision(&revision, &bytes).await.unwrap();
-    plant_revision(store, folders, id, &revision, lease, pin).await
+    revision
 }
 
 /// The task `id` running the revision `revision`, which may not be stored.
@@ -87,13 +105,21 @@ pub(super) async fn plant_revision(
     store: &dyn Storage, folders: &TinyFolders, id: &str, revision: &str,
     lease: Option<&Lease<'_>>, pin: Option<&str>,
 ) -> Task {
-    let path = uploads(folders).join(format!("{id}.ppm"));
-    std::fs::write(&path, ppm(id.len() as u32)).unwrap();
+    let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
+    plant_task(store, folders, task, lease, pin).await
+}
+
+/// Stores `task` over an upload.
+async fn plant_task(
+    store: &dyn Storage, folders: &TinyFolders, task: Task, lease: Option<&Lease<'_>>,
+    pin: Option<&str>,
+) -> Task {
+    let path = uploads(folders).join(format!("{}.ppm", task.id));
+    std::fs::write(&path, ppm(task.id.len() as u32)).unwrap();
     let input = Input::Bytes {
         path,
         kind: MediaKind::Image,
     };
-    let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
     store
         .create_task(&task, &TaskInput::new(input), None, lease, pin)
         .await

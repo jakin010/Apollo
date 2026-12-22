@@ -9,7 +9,7 @@ use apollo_config::Config;
 use apollo_domain::TaskState;
 use apollo_domain::model::DeviceSpec;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{BlockedHash, MediaKind};
 
 use crate::dto::BlocklistStatus;
@@ -60,6 +60,7 @@ async fn classify(engine: &Engine) -> String {
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

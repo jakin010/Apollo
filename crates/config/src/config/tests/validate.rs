@@ -1019,3 +1019,25 @@ fn a_model_whose_labels_are_wrong_gives_only_its_own_error() {
         assert!(errs[0].starts_with("model 'm': "), "{errs:?}");
     }
 }
+
+#[test]
+fn the_bulk_cap_is_from_1_to_max_concurrent() {
+    let check = |app: &str| problems(&format!("[app]\n{app}\n").parse::<Config>().unwrap());
+    for ok in [
+        "max_concurrent_bulk = 1",
+        "max_concurrent_bulk = 20",
+        "max_concurrent = 1",
+        "max_concurrent = 1\nmax_concurrent_bulk = 1",
+        "max_pending_bulk = 0",
+    ] {
+        assert_eq!(check(ok), Vec::<String>::new(), "{ok}");
+    }
+    assert_eq!(
+        check("max_concurrent_bulk = 30"),
+        ["app.max_concurrent_bulk must be at most app.max_concurrent (20), got 30"]
+    );
+    assert_eq!(
+        check("max_concurrent_bulk = 0"),
+        ["app.max_concurrent_bulk must be at least 1"]
+    );
+}

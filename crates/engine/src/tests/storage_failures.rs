@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, SkipReason, StepState, Task, TaskState};
+use apollo_domain::task::{RunProfile, SkipReason, StepState, Task, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, MediaKind};
 use apollo_storage::store::Storage;
 
@@ -74,6 +74,7 @@ async fn classify(engine: &Engine, plan: &str, kind: MediaKind, bytes: Vec<u8>) 
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

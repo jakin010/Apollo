@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use apollo_config::Config;
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{Input, Label, Url};
 use apollo_engine::lifecycle::{Engine, Lifecycle};
 use apollo_engine::submit::{ClassifySubmission, Content};
@@ -448,6 +448,7 @@ async fn classify(engine: &Engine, path: &Path, profile: RunProfile) {
             fallback: None,
         })),
         profile,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

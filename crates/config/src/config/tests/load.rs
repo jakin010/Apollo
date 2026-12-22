@@ -247,6 +247,22 @@ fn defaults_apply_to_minimal_model() {
 }
 
 #[test]
+fn bulk_work_gets_half_of_the_places_and_a_queue_of_1024_by_default() {
+    let app = |toml: &str| format!("[app]\n{toml}\n").parse::<Config>().unwrap().app;
+    assert_eq!(app("").max_concurrent, 20);
+    for (toml, cap) in [
+        ("", 10),
+        ("max_concurrent = 1", 1),
+        ("max_concurrent = 3", 1),
+        ("max_concurrent_bulk = 7", 7),
+    ] {
+        assert_eq!(app(toml).max_concurrent_bulk(), cap, "{toml}");
+    }
+    assert_eq!(app("").max_pending_bulk, 1024);
+    assert_eq!(app("max_pending_bulk = 0").max_pending_bulk, 0);
+}
+
+#[test]
 fn app_device_defaults_to_auto() {
     use apollo_domain::model::DeviceSpec;
 

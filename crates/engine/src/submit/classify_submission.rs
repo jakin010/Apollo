@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use apollo_domain::Input;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 
 use crate::uploads::StagedUpload;
 
@@ -12,6 +12,7 @@ pub struct ClassifySubmission {
     pub plan: PlanChoice,
     pub content: Content,
     pub profile: RunProfile,
+    pub class: WorkClass,
     /// The client's idempotency key.
     pub request_id: Option<String>,
     pub metadata: BTreeMap<String, String>,
@@ -34,7 +35,8 @@ impl ClassifySubmission {
     /// of a `request_id` from a conflicting one. It covers every field but
     /// `request_id` itself; inline `data` by its BLAKE3, and a stream by its
     /// init fields only (`expected_blake3` among them), as its bytes come
-    /// after.
+    /// after. The class is in it only when it is bulk: the hash of an
+    /// interactive request stays equal to those stored without a class.
     pub(crate) fn request_hash(&self) -> String {
         let mut canonical = Canonical::new();
         match &self.plan {
@@ -72,6 +74,9 @@ impl ClassifySubmission {
         for (key, value) in &self.metadata {
             canonical.field("key", key.as_bytes());
             canonical.field("value", value.as_bytes());
+        }
+        if self.class == WorkClass::Bulk {
+            canonical.field("class", self.class.as_str().as_bytes());
         }
         canonical.0.finalize().to_hex().to_string()
     }

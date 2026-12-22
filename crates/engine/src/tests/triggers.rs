@@ -8,7 +8,7 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
-use apollo_domain::task::{Input, RunProfile, SkipReason, StepState, Task};
+use apollo_domain::task::{Input, RunProfile, SkipReason, StepState, Task, WorkClass};
 use apollo_domain::value::{Classification, ListMatch, Prediction, Value};
 use apollo_domain::{MediaKind, TaskState, Url};
 use apollo_storage::Fence;
@@ -47,6 +47,7 @@ async fn classified(
         plan: PlanChoice::Named(plan.into()),
         content,
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

@@ -546,7 +546,8 @@ fn tasks_classify_requests() {
         ".apollo.v1.ClassifyRequest.MetadataEntry",
         Repeated,
     );
-    assert_eq!(f.len(), 7);
+    enumeration(&f["class"], 8, ".apollo.v1.WorkClass", Optional);
+    assert_eq!(f.len(), 8);
 
     let ml = fields_by_name(&msgs["apollo.v1.ModelList"]);
     scalar(&ml["names"], 1, Type::String, Repeated);
@@ -582,7 +583,8 @@ fn tasks_classify_requests() {
     );
     scalar(&si["expected_blake3"], 8, Type::Bytes, Optional);
     scalar(&si["expected_size"], 9, Type::Uint64, Optional);
-    assert_eq!(si.len(), 9);
+    enumeration(&si["class"], 10, ".apollo.v1.WorkClass", Optional);
+    assert_eq!(si.len(), 10);
 
     let chunk = &msgs["apollo.v1.ClassifyChunk"];
     assert_eq!(oneof_members(chunk, "payload"), ["init", "data"]);
@@ -1331,6 +1333,13 @@ fn tasks_wire_tags_cover_each_type() {
         }),
         (7, LEN)
     );
+    assert_eq!(
+        first_wire_tag(&ClassifyRequest {
+            class: WorkClass::Bulk as i32,
+            ..Default::default()
+        }),
+        (8, VARINT)
+    );
 
     // Source: kind, the content oneof arms #2 to #4, and the checks.
     assert_eq!(
@@ -1403,6 +1412,13 @@ fn tasks_wire_tags_cover_each_type() {
             ..Default::default()
         }),
         (9, VARINT)
+    );
+    assert_eq!(
+        first_wire_tag(&ClassifyStreamInit {
+            class: WorkClass::Bulk as i32,
+            ..Default::default()
+        }),
+        (10, VARINT)
     );
     assert_eq!(
         first_wire_tag(&ClassifyChunk {

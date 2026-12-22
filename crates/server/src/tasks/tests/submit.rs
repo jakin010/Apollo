@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apollo_domain::task::Input;
+use apollo_domain::task::{Input, WorkClass};
 use apollo_proto::tasks_server::Tasks;
-use apollo_proto::{ClassifyRequest, RunProfile, TaskKind, TaskState, classify_request};
+use apollo_proto::{
+    self as pb, ClassifyRequest, ModelList, RunProfile, TaskKind, TaskState, classify_request,
+    classify_stream_init,
+};
 use apollo_storage::dto::{TaskInput, TaskSpec};
 use tonic::{Code, Request, Status};
 
@@ -11,8 +14,8 @@ use crate::auth::Scopes;
 use crate::ext::OVERLOADED_HEADER;
 use crate::tasks::TasksService;
 use crate::testing::{
-    NSFW, TasksFixture, as_caller, as_caller_with, blake3_bytes, classify_bytes, tasks_config,
-    tasks_fixture, tasks_fixture_on, tasks_stream_of,
+    HELD, NSFW, TasksFixture, as_caller, as_caller_with, blake3_bytes, classify_bytes,
+    held_fixture, tasks_config, tasks_fixture, tasks_fixture_on, tasks_stream_of,
 };
 
 const CONFLICT: &str = "request_id `r` belongs to a classify task with other content";
@@ -55,6 +58,8 @@ async fn bad_requests_are_refused_and_leave_no_upload() {
     no_plan.plan = None;
     let mut long_wait = classify_bytes(&["nsfw"], "", &[1]);
     long_wait.wait_seconds = 301;
+    let mut unknown_class = classify_bytes(&["nsfw"], "", &[1]);
+    unknown_class.class = 9;
     let mut big_metadata = classify_bytes(&["nsfw"], "", &[1]);
     big_metadata.metadata = (0..17).map(|i| (format!("k{i}"), String::new())).collect();
     let cases = [
@@ -63,6 +68,7 @@ async fn bad_requests_are_refused_and_leave_no_upload() {
         ("no source", no_source),
         ("no plan", no_plan),
         ("a long wait", long_wait),
+        ("an unknown class", unknown_class),
         ("too much metadata", big_metadata),
     ];
     for (what, req) in cases {
@@ -139,15 +145,22 @@ async fn a_repeated_request_id_returns_its_task_and_other_content_is_refused() {
         .unwrap()
         .into_inner();
     assert_eq!(same.id, first.id);
+    let mut interactive = classify_bytes(&["nsfw"], "r", &[1, 2, 3]);
+    interactive.class = pb::WorkClass::Interactive as i32;
+    let same = svc.classify(alice(interactive)).await.unwrap().into_inner();
+    assert_eq!(same.id, first.id, "unset is interactive");
 
-    // Other content, other metadata, another plan: each a conflict.
+    // Other content, other metadata, another class or plan: each a conflict.
     let mut other_metadata = classify_bytes(&["nsfw"], "r", &[1, 2, 3]);
     other_metadata.metadata = [("k".to_string(), "v".to_string())].into();
+    let mut bulk = classify_bytes(&["nsfw"], "r", &[1, 2, 3]);
+    bulk.class = pb::WorkClass::Bulk as i32;
     let mut calibrated = classify_bytes(&["nsfw"], "r", &[1, 2, 3]);
     calibrated.profile = RunProfile::Calibration as i32;
     for (what, req) in [
         ("other content", classify_bytes(&["nsfw"], "r", &[4, 5, 6])),
         ("other metadata", other_metadata),
+        ("another class", bulk),
         ("another plan", named_plan_as("checked", "r")),
     ] {
         let status = svc.classify(alice(req)).await.unwrap_err();
@@ -189,6 +202,51 @@ async fn a_repeated_request_id_returns_its_task_and_other_content_is_refused() {
         Vec::<String>::new(),
         "a repeat leaves no upload"
     );
+    f.idle().await;
+}
+
+#[tokio::test]
+async fn bulk_requests_store_and_return_bulk_tasks_that_leave_the_interactive_places_free() {
+    let f = held_fixture("[app]\nmax_pending = 1\n").await;
+    let svc = TasksService::new(f.engine.clone());
+    let alice = |req| as_caller(req, Some("alice"), false);
+    let data = [1, 2, 3];
+
+    let mut request = classify_bytes(&[HELD], "", &data);
+    request.class = pb::WorkClass::Bulk as i32;
+    let unary = svc.classify(alice(request)).await.unwrap().into_inner();
+    let streamed = svc
+        .classify_chunks(
+            None,
+            chunks(&data, |i| {
+                i.plan = Some(classify_stream_init::Plan::Models(ModelList {
+                    names: vec![HELD.into()],
+                }));
+                i.class = pb::WorkClass::Bulk as i32;
+            }),
+        )
+        .await
+        .unwrap();
+    for task in [unary, streamed] {
+        assert_eq!(task.class(), pb::WorkClass::Bulk);
+        let stored = f.store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(stored.class, WorkClass::Bulk);
+    }
+
+    // The only interactive place is still free; a request without a class
+    // takes it.
+    let task = svc
+        .classify(alice(classify_bytes(&[HELD], "", &data)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(task.class(), pb::WorkClass::Interactive);
+    let status = svc
+        .classify(alice(classify_bytes(&[HELD], "", &data)))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert_eq!(status.metadata().get(OVERLOADED_HEADER).unwrap(), "queue");
     f.idle().await;
 }
 

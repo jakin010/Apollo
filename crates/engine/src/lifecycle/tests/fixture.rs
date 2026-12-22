@@ -7,7 +7,7 @@ use std::sync::Arc;
 use apollo_config::Config;
 use apollo_domain::MediaKind;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 
 use crate::lifecycle::Engine;
 use crate::submit::{ClassifySubmission, Content};
@@ -59,6 +59,7 @@ pub(super) async fn classify(engine: &Engine, plan: &str, metadata: &[(&str, &st
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: metadata
             .iter()

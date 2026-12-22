@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, Task};
+use apollo_domain::task::{RunProfile, Task, WorkClass};
 use apollo_domain::value::Value;
-use apollo_domain::{BlockedHash, MediaKind, TaskState};
+use apollo_domain::{BlockedHash, Input, MediaKind, TaskState, Url};
 
 use super::{Call, Hold, Probe, WAIT};
 use crate::dto::{Database, EventKind};
@@ -234,17 +234,24 @@ impl Instance<Engine> {
     ) -> tokio::task::JoinHandle<String> {
         self.spawn(|e| async move {
             let upload = e.uploads().stage(MediaKind::Image, bytes).await.unwrap();
-            let submission = ClassifySubmission {
-                plan,
-                content: Content::Data(upload),
-                profile: RunProfile::Normal,
-                request_id: None,
-                metadata: BTreeMap::new(),
-                expected_blake3: None,
-                expected_size: None,
-            };
+            let submission = submission(plan, Content::Data(upload), WorkClass::Interactive);
             e.classify(submission, None).await.unwrap().id
         })
+    }
+
+    /// Submits Classify of the image at `url` under the plan `classify`, as
+    /// work of `class`; its task's id.
+    pub(super) async fn classify_url(
+        &self, url: &str, class: WorkClass,
+    ) -> Result<String, EngineError> {
+        let input = Input::Image(Url {
+            main: url.to_string(),
+            fallback: None,
+        });
+        let submission = submission(plan(), Content::Input(input), class);
+        self.on(|e| async move { e.classify(submission, None).await })
+            .await
+            .map(|submitted| submitted.id)
     }
 
     /// The task `id` once it has finished, with its results, after this
@@ -376,6 +383,19 @@ impl<N> Drop for Instance<N> {
             // doing lands later.
             tokio::task::block_in_place(|| rt.shutdown_timeout(Duration::from_secs(10)));
         }
+    }
+}
+
+fn submission(plan: PlanChoice, content: Content, class: WorkClass) -> ClassifySubmission {
+    ClassifySubmission {
+        plan,
+        content,
+        profile: RunProfile::Normal,
+        class,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
     }
 }
 

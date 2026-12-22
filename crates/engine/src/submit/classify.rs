@@ -4,7 +4,7 @@ use std::time::Instant;
 use apollo_config::{Config, PlanConfig, PlanProblem};
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::{Plan, PlanChoice, ValueRef};
-use apollo_domain::task::{Task, TaskKind, WorkClass};
+use apollo_domain::task::{Task, TaskKind};
 use apollo_domain::{Input, Modality, ModelInput};
 use apollo_storage::dto::TaskInput;
 use apollo_storage::{Lease, StorageError};
@@ -58,6 +58,7 @@ impl Submit {
             plan,
             content,
             profile,
+            class,
             request_id,
             metadata,
             expected_blake3,
@@ -92,9 +93,7 @@ impl Submit {
         Self::check_input(config, &plan, &input)?;
         let encoded = serde_json::to_vec(&plan).map_err(StorageError::from)?;
         let revision = blake3::hash(&encoded).to_hex().to_string();
-        let reservation =
-            self.admission
-                .admit(live, WorkClass::Interactive, &plan.model_labels())?;
+        let reservation = self.admission.admit(live, class, &plan.model_labels())?;
 
         let mut task = Task::new(
             uuid::Uuid::new_v4().to_string(),
@@ -103,6 +102,7 @@ impl Submit {
             profile,
             owner,
         );
+        task.class = class;
         task.request_id = request_id;
         task.request_hash = Some(request_hash);
         task.metadata = metadata;

@@ -10,7 +10,7 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::model::ModelLabels;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::value::Value;
 use apollo_domain::{MediaKind, TaskState};
 use apollo_inference::testing::{FakeHub, REPO, add_to_cache, tiny_vit_config, tiny_vit_weights};
@@ -208,6 +208,7 @@ async fn classify(engine: &Engine, plan: &str) -> Result<String, EngineError> {
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

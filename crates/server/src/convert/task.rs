@@ -71,6 +71,15 @@ fn work_class_to_proto(class: WorkClass) -> pb::WorkClass {
     }
 }
 
+/// A request's `class`; UNSPECIFIED counts as INTERACTIVE.
+pub(super) fn work_class_from_proto(class: i32) -> Result<WorkClass, String> {
+    match pb::WorkClass::try_from(class) {
+        Ok(pb::WorkClass::Unspecified | pb::WorkClass::Interactive) => Ok(WorkClass::Interactive),
+        Ok(pb::WorkClass::Bulk) => Ok(WorkClass::Bulk),
+        Err(_) => Err(format!("`class` {class} is unknown")),
+    }
+}
+
 /// Unix seconds as a timestamp; unset for 0 (never set) or earlier.
 pub(super) fn timestamp(unix_secs: i64) -> Option<pb::Timestamp> {
     (unix_secs > 0).then_some(pb::Timestamp {

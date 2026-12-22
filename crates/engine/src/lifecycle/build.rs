@@ -134,8 +134,8 @@ impl Engine {
             lease_ttl,
         )
         .with_lifecycle(lifecycle.clone())
-        // `[app].max_concurrent` is restart-only.
-        .with_max_concurrent(config.app.max_concurrent);
+        // Both are restart-only.
+        .with_max_concurrent(config.app.max_concurrent, config.app.max_concurrent_bulk());
         let reloading = Arc::new(tokio::sync::Mutex::new(()));
         let label_fetch = LabelFetch::new(
             scheduler.live_cell(),

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use apollo_domain as dom;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_proto as pb;
 use pb::classify_request::Plan;
 
@@ -35,6 +35,7 @@ fn a_request_for_a_plan_name_converts_with_every_field() {
     let metadata: BTreeMap<String, String> = [("ref".to_string(), "42".to_string())].into();
     let req = pb::ClassifyRequest {
         profile: pb::RunProfile::Calibration as i32,
+        class: pb::WorkClass::Bulk as i32,
         request_id: "r-1".into(),
         wait_seconds: 30,
         metadata: metadata.clone(),
@@ -53,6 +54,7 @@ fn a_request_for_a_plan_name_converts_with_every_field() {
                 expected_size: None,
             },
             profile: RunProfile::Calibration,
+            class: WorkClass::Bulk,
             request_id: Some("r-1".into()),
             wait_seconds: 30,
             metadata,
@@ -71,6 +73,7 @@ fn a_request_for_a_model_list_converts_with_the_defaults() {
         PlanChoice::Models(vec!["nsfw".parse().unwrap(), "ocr".parse().unwrap()])
     );
     assert_eq!(converted.profile, RunProfile::Normal);
+    assert_eq!(converted.class, WorkClass::Interactive);
     assert_eq!(converted.request_id, None);
     assert_eq!(converted.wait_seconds, 0);
     assert!(converted.metadata.is_empty());
@@ -127,6 +130,31 @@ fn an_unknown_profile_is_refused_naming_the_field() {
         ..request(Some(Plan::PlanName("p".into())))
     };
     assert_eq!(refusal(req), "`profile` 7 is unknown");
+}
+
+#[test]
+fn a_request_is_interactive_unless_it_asks_for_bulk() {
+    for (asked, class) in [
+        (pb::WorkClass::Unspecified, WorkClass::Interactive),
+        (pb::WorkClass::Interactive, WorkClass::Interactive),
+        (pb::WorkClass::Bulk, WorkClass::Bulk),
+    ] {
+        let req = pb::ClassifyRequest {
+            class: asked as i32,
+            ..request(Some(Plan::PlanName("p".into())))
+        };
+        let converted = ClassifyRequest::try_from(req).unwrap();
+        assert_eq!(converted.class, class, "{asked:?}");
+    }
+}
+
+#[test]
+fn an_unknown_class_is_refused_naming_the_field() {
+    let req = pb::ClassifyRequest {
+        class: 9,
+        ..request(Some(Plan::PlanName("p".into())))
+    };
+    assert_eq!(refusal(req), "`class` 9 is unknown");
 }
 
 #[test]

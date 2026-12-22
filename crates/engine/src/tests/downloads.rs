@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, StepState};
+use apollo_domain::task::{RunProfile, StepState, WorkClass};
 use apollo_domain::{ErrorKind, Input, TaskState, Url};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -71,6 +71,7 @@ async fn classify(engine: &Engine, input: Input) -> String {
         plan: PlanChoice::Named("hash".into()),
         content: Content::Input(input),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

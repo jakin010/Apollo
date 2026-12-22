@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
 
 use crate::error::{EngineError, Overload};
@@ -72,6 +72,7 @@ async fn staged(engine: &Engine, bytes: Vec<u8>) -> Result<(String, PathBuf), En
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

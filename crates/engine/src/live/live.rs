@@ -25,9 +25,6 @@ use crate::live::ModelLabels;
 use crate::workers::{self, WorkerEnv};
 use crate::{EngineError, Overload};
 
-/// The limit on bulk tasks in flight.
-const MAX_PENDING_BULK: usize = 1024;
-
 /// One config and everything derived from it.
 pub(crate) struct Live {
     pub(crate) config: Arc<Config>,
@@ -150,7 +147,7 @@ impl Live {
             max_pixels: (limits.max_pixels != 0).then_some(limits.max_pixels),
             max_memory_bytes: config.app.max_memory_bytes(),
             max_pending: config.app.max_pending as usize,
-            max_pending_bulk: MAX_PENDING_BULK,
+            max_pending_bulk: config.app.max_pending_bulk as usize,
             workers,
             labels,
             catalog,

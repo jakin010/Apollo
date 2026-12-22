@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use apollo_domain::model::{ModelCatalog, ModelLabels};
 use apollo_domain::plan::{Plan, PlanChoice};
-use apollo_domain::task::{RunProfile, TaskKind, TaskState};
+use apollo_domain::task::{RunProfile, TaskKind, TaskState, WorkClass};
 use apollo_domain::{Architecture, Input, Label, MediaKind, Url};
 use apollo_storage::Fence;
 use apollo_storage::dto::TaskSpec;
@@ -113,6 +113,7 @@ fn image(plan: &str, main: &str) -> ClassifySubmission {
         plan: PlanChoice::Named(plan.into()),
         content: Content::Input(Input::Image(url(main))),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -122,6 +123,11 @@ fn image(plan: &str, main: &str) -> ClassifySubmission {
 
 fn keyed(mut submission: ClassifySubmission, request_id: &str) -> ClassifySubmission {
     submission.request_id = Some(request_id.into());
+    submission
+}
+
+fn bulk(mut submission: ClassifySubmission) -> ClassifySubmission {
+    submission.class = WorkClass::Bulk;
     submission
 }
 
@@ -944,6 +950,7 @@ async fn the_request_hash_covers_every_field_but_the_request_id() {
     let mut profile = base();
     profile.profile = RunProfile::Calibration;
     changed.push(("profile", profile));
+    changed.push(("class", bulk(base())));
     let mut metadata = base();
     metadata.metadata = BTreeMap::from([("k".into(), "v".into())]);
     changed.push(("metadata", metadata));
@@ -992,6 +999,29 @@ async fn the_request_hash_covers_every_field_but_the_request_id() {
     assert_eq!(stream_of(b"one").await, stream_of(b"two").await);
 }
 
+#[test]
+fn the_request_hash_of_an_interactive_request_never_changes() {
+    let submission = ClassifySubmission {
+        plan: models(&["vit", "toxicity"]),
+        content: Content::Input(Input::Image(Url {
+            main: "https://example.com/a.png".into(),
+            fallback: Some("https://example.com/b.png".into()),
+        })),
+        profile: RunProfile::Calibration,
+        class: WorkClass::Interactive,
+        request_id: Some("r".into()),
+        metadata: BTreeMap::from([("ref".into(), "42".into())]),
+        expected_blake3: Some([7; 32]),
+        expected_size: Some(1024),
+    };
+    // Stored with every task that has a request_id: another hash would turn
+    // each repeat of an older request into a conflict.
+    assert_eq!(
+        submission.request_hash(),
+        "128de312a8c280cc21b32b3ebbd511ca2192143c91436f44d421a89a58100331"
+    );
+}
+
 #[tokio::test]
 async fn a_stored_task_holds_one_place_and_one_per_plan_model_until_it_is_released() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
@@ -1036,6 +1066,116 @@ async fn a_stored_task_holds_one_place_and_one_per_plan_model_until_it_is_releas
         assert!(submit.admission.release(&toxicity.id));
         assert!(!submit.admission.release(&toxicity.id), "released once");
         assert_eq!(places(&submit), (0, 0, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_is_stored_with_the_class_asked_for_and_takes_a_place_of_that_class() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let tiny = TinyLive::new(MODELS);
+        let store = scratch.store();
+        let submit = submit_to(Arc::clone(&store), &tiny);
+        let data = ClassifySubmission {
+            content: Content::Data(staged(&submit, b"image").await),
+            ..image("classify", "unused")
+        };
+        let submissions = [
+            image("classify", "https://a"),
+            data,
+            streamed(&submit, b"image").await,
+        ];
+        let mut ids = Vec::new();
+        for (earlier, submission) in submissions.into_iter().enumerate() {
+            let stored = submit
+                .classify(&tiny.live, bulk(submission), None)
+                .await
+                .unwrap();
+            let task = store.get_task(&stored.id).await.unwrap().unwrap();
+            assert_eq!(task.class, WorkClass::Bulk, "{}", scratch.name());
+            assert_eq!(submit.admission.taken().bulk, earlier + 1);
+            assert_eq!(places(&submit), (0, 0, 0), "no interactive place");
+            ids.push(stored.id);
+        }
+
+        let stored = submit
+            .classify(&tiny.live, image("classify", "https://a"), None)
+            .await
+            .unwrap();
+        let task = store.get_task(&stored.id).await.unwrap().unwrap();
+        assert_eq!(task.class, WorkClass::Interactive, "{}", scratch.name());
+        assert_eq!(submit.admission.taken().bulk, 3);
+        assert_eq!(places(&submit), (1, 1, 0));
+
+        for id in &ids {
+            assert!(submit.admission.release(id));
+        }
+        assert_eq!(submit.admission.taken().bulk, 0);
+        assert_eq!(places(&submit), (1, 1, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn past_max_pending_bulk_only_a_bulk_classify_is_refused_and_its_request_id_stays_free() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let mut tiny = TinyLive::new(MODELS);
+        tiny.live.max_pending_bulk = 1;
+        let store = scratch.store();
+        let submit = submit_to(Arc::clone(&store), &tiny);
+        let first = submit
+            .classify(&tiny.live, bulk(image("classify", "https://a")), None)
+            .await
+            .unwrap();
+        let second = || bulk(keyed(image("classify", "https://b"), "r"));
+        let refused = submit.classify(&tiny.live, second(), None).await;
+        assert!(
+            matches!(overload(&refused), Some((Overload::Bulk, _))),
+            "{}: {refused:?}",
+            scratch.name()
+        );
+        assert!(store.task_by_request(None, "r").await.unwrap().is_none());
+        submit
+            .classify(&tiny.live, image("classify", "https://c"), None)
+            .await
+            .unwrap();
+
+        assert!(submit.admission.release(&first.id));
+        let stored = submit.classify(&tiny.live, second(), None).await.unwrap();
+        assert!(!stored.existing);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_repeat_with_another_class_is_a_conflict_and_one_with_the_same_returns_the_task() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let tiny = TinyLive::new(MODELS);
+        let submit = submit_to(scratch.store(), &tiny);
+        let interactive = || keyed(image("classify", "https://a"), "interactive");
+        let as_bulk = || bulk(keyed(image("classify", "https://a"), "bulk"));
+        for (first, repeat, other) in [
+            (interactive(), interactive(), bulk(interactive())),
+            (
+                as_bulk(),
+                as_bulk(),
+                keyed(image("classify", "https://a"), "bulk"),
+            ),
+        ] {
+            let first = submit.classify(&tiny.live, first, None).await.unwrap();
+            assert!(!first.existing);
+            let repeat = submit.classify(&tiny.live, repeat, None).await.unwrap();
+            assert!(repeat.existing);
+            assert_eq!(repeat.id, first.id, "{}", scratch.name());
+            let refused = submit.classify(&tiny.live, other, None).await;
+            assert!(
+                matches!(refused, Err(EngineError::RequestConflict(_))),
+                "{}: {refused:?}",
+                scratch.name()
+            );
+        }
+        assert_eq!(submit.admission.taken().bulk, 1, "a repeat takes no place");
+        assert_eq!(places(&submit), (1, 1, 0));
     })
     .await;
 }

@@ -42,6 +42,11 @@ impl Counters {
 }
 
 impl Taken {
+    /// Whether interactive tasks take all of `[app].max_pending`.
+    pub(crate) fn interactive_full(&self, live: &Live) -> bool {
+        live.max_pending > 0 && self.in_flight >= live.max_pending
+    }
+
     fn take(&mut self, class: WorkClass, models: &[String]) {
         match class {
             WorkClass::Interactive => {
@@ -89,9 +94,8 @@ impl Admission {
         match class {
             WorkClass::Interactive => {
                 live.check_models(&taken.models, models)?;
-                let limit = live.max_pending;
-                if limit > 0 && taken.in_flight >= limit {
-                    return Err(EngineError::queue_full(taken.in_flight, limit));
+                if taken.interactive_full(live) {
+                    return Err(EngineError::queue_full(taken.in_flight, live.max_pending));
                 }
             }
             WorkClass::Bulk => {

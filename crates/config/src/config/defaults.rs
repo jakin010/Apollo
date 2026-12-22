@@ -80,6 +80,9 @@ pub(crate) fn max_memory() -> String {
 pub(crate) fn max_pending() -> u32 {
     1024
 }
+pub(crate) fn max_pending_bulk() -> u32 {
+    1024
+}
 pub(crate) fn max_download() -> String {
     "512mb".to_string()
 }

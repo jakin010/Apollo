@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::cancel::CancelToken;
-use apollo_domain::task::{Task, TaskState};
+use apollo_domain::task::{Task, TaskKind, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_storage::dto::{Claim, ClaimQuery, Claimable, PendingEvent, TaskCursor};
 use apollo_storage::{ClaimMode, Delivery, Fence, StorageError};
@@ -34,8 +34,10 @@ const RETRY_AFTER: Duration = Duration::from_millis(250);
 enum Taken {
     Yes,
     No,
-    /// No room for more work: the pass ends.
-    Full,
+    /// No room for tasks of this class: the pass goes on for the other.
+    NoRoom(WorkClass),
+    /// Memory in use is over its limit, or a drain began: the pass ends.
+    End,
 }
 
 impl Scheduler {
@@ -54,6 +56,14 @@ impl Scheduler {
     /// its input is local here (it was admitted here before), its cancel was
     /// requested, or the takeover fails it; as resumed, whatever the limits,
     /// after a restart.
+    ///
+    /// Every pass starts out asking for both classes of work. At the first
+    /// refusal by a class's limit it stops asking for that class: later pages
+    /// leave its tasks out, and those on the page at hand are left unread,
+    /// except the ones that may need no room. It goes on with neither class
+    /// too: a task whose cancel was requested, say, still comes back. A
+    /// model's limit only leaves the task at hand, unless `[app].max_pending`
+    /// is reached too, and the memory limit ends the pass.
     ///
     /// A takeover reruns the task under its stored revision, keeping the
     /// steps an earlier run finished. It fails the task instead when its
@@ -83,6 +93,7 @@ impl Scheduler {
         let mut after: Option<TaskCursor> = None;
         let mut looked_again = false;
         let mut pages = 0;
+        let mut full: Vec<WorkClass> = Vec::new();
         // A pinned pass leaves out what it won't take, so it reads to the
         // end: its own tasks may sit behind more than a pass's pages.
         let all_pages = mode == ClaimMode::Force || scope == Scope::Pinned;
@@ -94,6 +105,8 @@ impl Scheduler {
                 running: self.runs().iter().map(|r| r.task_id.clone()).collect(),
                 unrunnable: self.unrunnable_tasks(),
                 after: after.clone(),
+                interactive: !full.contains(&WorkClass::Interactive),
+                bulk: !full.contains(&WorkClass::Bulk),
                 ..ClaimQuery::new(mode, &self.shared.node, self.pin_grace(), PAGE)
             };
             let sent = Instant::now();
@@ -129,10 +142,14 @@ impl Scheduler {
                 if scope == Scope::Pinned && !candidate.pinned_here {
                     continue;
                 }
+                if full.contains(&candidate.class) && Self::needs_room(&candidate) {
+                    continue;
+                }
                 match self.claim(&candidate, mode, scope).await {
                     Taken::Yes => taken.push(candidate.id),
                     Taken::No => {}
-                    Taken::Full => return Ok(taken),
+                    Taken::NoRoom(class) => full.push(class),
+                    Taken::End => return Ok(taken),
                 }
             }
             if last_page {
@@ -142,9 +159,21 @@ impl Scheduler {
         Ok(taken)
     }
 
+    /// Whether `candidate` is only taken with room for its class, as far as
+    /// its row tells: a Classify to run, not to end, that wasn't admitted
+    /// here before. One nobody has held for the grace may lack a model
+    /// everywhere, and is then failed without room.
+    fn needs_room(candidate: &Claimable) -> bool {
+        candidate.kind == TaskKind::Classify
+            && candidate.state != TaskState::Cancelled
+            && candidate.abandoned_pin.is_none()
+            && !candidate.pinned_here
+            && !candidate.stale
+    }
+
     /// Claims and starts one candidate, if this node may, or fails it if a
     /// takeover can only fail it. A drain (see [`Scheduler::claim_pass`])
-    /// ends it with [`Taken::Full`].
+    /// ends it with [`Taken::End`].
     async fn claim(&self, candidate: &Claimable, mode: ClaimMode, scope: Scope) -> Taken {
         let shared = &self.shared;
         let force = mode == ClaimMode::Force;
@@ -159,7 +188,7 @@ impl Scheduler {
         // Only a read, so a drain may drop it.
         let read = tokio::select! {
             read = shared.store.get_task(&candidate.id) => read,
-            () = self.until_not_taking(scope) => return Taken::Full,
+            () = self.until_not_taking(scope) => return Taken::End,
         };
         let task = match read {
             Ok(Some(task)) => task,
@@ -211,16 +240,23 @@ impl Scheduler {
         } else {
             match shared.admission.admit(&live, task.class, &models) {
                 Ok(reservation) => reservation,
-                Err(EngineError::Overloaded {
-                    reason: Overload::Model | Overload::Bulk,
-                    ..
-                }) => return Taken::No,
-                Err(_) => return Taken::Full,
+                Err(EngineError::Overloaded { reason, .. }) => {
+                    return match reason {
+                        Overload::Queue | Overload::Bulk => Taken::NoRoom(task.class),
+                        // A full model is reported ahead of a full queue.
+                        Overload::Model if shared.admission.taken().interactive_full(&live) => {
+                            Taken::NoRoom(task.class)
+                        }
+                        Overload::Model | Overload::Judge => Taken::No,
+                        Overload::Memory => Taken::End,
+                    };
+                }
+                Err(_) => return Taken::End,
             }
         };
         // Not once a drain has begun meanwhile.
         if !self.taking(scope) {
-            return Taken::Full;
+            return Taken::End;
         }
         let token = uuid::Uuid::new_v4().to_string();
         let sent = Instant::now();
@@ -249,7 +285,7 @@ impl Scheduler {
                 // Failing it takes a few writes: once draining, it is handed
                 // back instead, for the next taker to fail.
                 self.hand_back_later(&registered.lease);
-                return Taken::Full;
+                return Taken::End;
             }
             self.fail_taken(&registered, &task, error).await;
             return Taken::No;

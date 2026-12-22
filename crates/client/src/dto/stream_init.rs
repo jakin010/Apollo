@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use apollo_proto::classify_stream_init::Plan;
-use apollo_proto::{ClassifyStreamInit, MediaKind, ModelList, RunProfile};
+use apollo_proto::{ClassifyStreamInit, MediaKind, ModelList, RunProfile, WorkClass};
 
 /// Opening parameters for a [`Client::classify_stream`] /
 /// [`Client::classify_stream_bytes`] call: what the bytes are, what to run on
@@ -101,6 +101,7 @@ impl From<StreamInit> for ClassifyStreamInit {
             metadata: init.metadata,
             expected_blake3: init.expected_blake3.map(Vec::from).unwrap_or_default(),
             expected_size: init.expected_size.unwrap_or_default(),
+            class: WorkClass::Unspecified as i32,
         }
     }
 }
@@ -121,6 +122,7 @@ mod tests {
             }))
         );
         assert_eq!(proto.profile(), RunProfile::Normal);
+        assert_eq!(proto.class(), WorkClass::Unspecified);
     }
 
     #[test]

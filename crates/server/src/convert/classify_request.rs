@@ -4,11 +4,12 @@ use std::fmt;
 use apollo_domain::MAX_WAIT_SECONDS;
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_proto as pb;
 
 use super::run_profile::run_profile_from_proto;
 use super::source::Source;
+use super::task::work_class_from_proto;
 
 /// Metadata limits (see `ClassifyRequest.metadata`).
 const MAX_METADATA_ENTRIES: usize = 16;
@@ -23,6 +24,7 @@ pub(crate) struct ClassifyRequest {
     pub(crate) plan: PlanChoice,
     pub(crate) source: Source,
     pub(crate) profile: RunProfile,
+    pub(crate) class: WorkClass,
     pub(crate) request_id: Option<String>,
     pub(crate) wait_seconds: u32,
     pub(crate) metadata: BTreeMap<String, String>,
@@ -44,6 +46,7 @@ impl TryFrom<pb::ClassifyRequest> for ClassifyRequest {
             plan,
             source,
             profile: run_profile_from_proto(req.profile)?,
+            class: work_class_from_proto(req.class)?,
             request_id: request_id(req.request_id)?,
             wait_seconds: wait_seconds(req.wait_seconds)?,
             metadata: req.metadata,
@@ -58,6 +61,7 @@ impl fmt::Debug for ClassifyRequest {
             plan,
             source,
             profile,
+            class,
             request_id,
             wait_seconds,
             metadata,
@@ -66,6 +70,7 @@ impl fmt::Debug for ClassifyRequest {
             .field("plan", plan)
             .field("source", source)
             .field("profile", profile)
+            .field("class", class)
             .field("request_id", request_id)
             .field("wait_seconds", wait_seconds)
             .field("metadata", &metadata.len())

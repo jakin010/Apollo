@@ -12,10 +12,10 @@ use apollo_domain::TaskState;
 use apollo_domain::model::ModelLabels;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::Slot;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 
 use crate::Submitted;
-use crate::error::EngineError;
+use crate::error::{EngineError, Overload};
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::config_in;
@@ -76,6 +76,13 @@ fn tiny_config(folders: &TinyFolders, toml: &str) -> Config {
 
 /// Classify of a tiny image under the plan `plan`.
 async fn classify(engine: &Engine, plan: &str) -> Result<Submitted, EngineError> {
+    classify_as(engine, plan, WorkClass::Interactive).await
+}
+
+/// [`classify`] as work of `class`.
+async fn classify_as(
+    engine: &Engine, plan: &str, class: WorkClass,
+) -> Result<Submitted, EngineError> {
     let upload = engine
         .uploads()
         .stage(MediaKind::Image, ppm(8, 8, 1))
@@ -85,6 +92,7 @@ async fn classify(engine: &Engine, plan: &str) -> Result<Submitted, EngineError>
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -205,6 +213,56 @@ async fn a_task_keeps_the_config_it_started_with() {
     let Slot::Unit { step, .. } = &results[0].0;
     assert_eq!(step.as_str(), "other");
     inspect.idle().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_changes_the_bulk_limit_at_once_and_keeps_the_bulk_cap() {
+    let folders = tiny();
+    let config = |app: &str| tiny_config(&folders, &format!("[app]\n{app}\n{MODELS}"));
+    let running = config("max_concurrent_bulk = 4\nmax_pending_bulk = 1");
+    let store = apollo_storage::store::open(&running.database)
+        .await
+        .unwrap();
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    let held = HeldLoad::new("other");
+    let engine = engine_with_load_hook(
+        Arc::new(running),
+        store,
+        None,
+        "node".into(),
+        lifecycle,
+        held.hook(),
+    );
+    // Held at `other`'s load, the accepted tasks stay in flight.
+    let bulk = async || classify_as(&engine, "other", WorkClass::Bulk).await;
+    let assert_refused = |result: Result<Submitted, EngineError>, limit: usize| match result {
+        Err(EngineError::Overloaded { reason, message }) => {
+            assert_eq!(reason, Overload::Bulk);
+            assert!(message.contains(&format!("limit {limit}")), "{message}");
+        }
+        other => panic!("not refused at limit {limit}: {other:?}"),
+    };
+    let mut tasks = vec![bulk().await.unwrap().id];
+    assert_refused(bulk().await, 1);
+
+    let report = engine
+        .reload(config("max_concurrent_bulk = 5\nmax_pending_bulk = 2"))
+        .await
+        .unwrap();
+    assert_eq!(report.restart_required, ["app.max_concurrent_bulk"]);
+    let app = &engine.config().app;
+    assert_eq!((app.max_concurrent_bulk(), app.max_pending_bulk), (4, 2));
+    tasks.push(bulk().await.unwrap().id);
+    assert_refused(bulk().await, 2);
+
+    held.release();
+    for id in &tasks {
+        let task = engine.wait_for(id, WAIT).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Completed, "{task:?}");
+    }
+    engine.inspect().idle().await;
     engine.shutdown().await;
 }
 
