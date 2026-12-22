@@ -4,8 +4,9 @@ use apollo_domain::model::DeviceSpec;
 use apollo_engine::dto::budget_status::BudgetStatus;
 use apollo_engine::dto::engine_status::EngineStatus;
 use apollo_engine::dto::model_status::ModelStatus;
+use apollo_engine::{JudgeState, JudgeStatus};
 
-use crate::status::dto::{Budget, DisabledPlan, Memory, Model};
+use crate::status::dto::{Budget, DisabledPlan, Judge, Memory, Model};
 
 fn model_status(label: &str, device: Option<DeviceSpec>, path: Option<&str>) -> ModelStatus {
     ModelStatus {
@@ -62,6 +63,7 @@ fn engine_status() -> EngineStatus {
             },
         ],
         blocklists: Vec::new(),
+        judges: Vec::new(),
         disabled_plans: BTreeMap::from([
             ("zeta".to_string(), "second".to_string()),
             ("alpha".to_string(), "first".to_string()),
@@ -148,6 +150,36 @@ fn disabled_plans_keep_their_reason_in_name_order() {
             },
         ]
     );
+}
+
+#[test]
+fn a_judge_takes_its_state_as_text_and_the_reason_apart() {
+    for (state, text, reason) in [
+        (JudgeState::Ready, "ready", None),
+        (JudgeState::Loading, "loading", None),
+        (
+            JudgeState::Unavailable("no list".into()),
+            "unavailable",
+            Some("no list"),
+        ),
+    ] {
+        let status = JudgeStatus {
+            name: "profiles".into(),
+            state,
+            policy_revision: Some("3f9a0c12".into()),
+            warnings: vec!["likely wrong".into()],
+        };
+        assert_eq!(
+            Judge::from(status),
+            Judge {
+                name: "profiles".into(),
+                state: text.into(),
+                reason: reason.map(String::from),
+                policy_revision: Some("3f9a0c12".into()),
+                warnings: vec!["likely wrong".into()],
+            }
+        );
+    }
 }
 
 #[cfg(unix)]

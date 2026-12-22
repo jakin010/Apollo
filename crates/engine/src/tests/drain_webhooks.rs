@@ -44,7 +44,15 @@ fn engine(
     config: Config, store: Arc<dyn Storage>, sink: &Arc<Recorder>, lifecycle: Lifecycle,
 ) -> Engine {
     let node = uuid::Uuid::new_v4().to_string();
-    Engine::with_lifecycle(Arc::new(config), store, Some(sink.clone()), node, lifecycle).unwrap()
+    Engine::with_lifecycle(
+        Arc::new(config),
+        store,
+        Some(sink.clone()),
+        node,
+        lifecycle,
+        None,
+    )
+    .unwrap()
 }
 
 /// A task `t` the last process finished, its FINISHED event stored as

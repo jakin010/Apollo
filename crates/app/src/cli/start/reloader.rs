@@ -1,4 +1,4 @@
-use apollo_config::Config;
+use apollo_config::{Config, ConfigError};
 use apollo_engine::lifecycle::Engine;
 use apollo_server::ScopeSubjects;
 use tokio::sync::watch;
@@ -42,6 +42,7 @@ impl Reloader {
         // `[webhook]` is restart-only: the running sink keeps delivering, and
         // one the next start can't build is said now.
         let next_webhook = self.check_webhook(&config);
+        let next_secret = self.check_subject_secret(&config).await?;
         let level = config.app.log_level.clone();
         let scopes = config.auth.scopes.clone();
         let report = self.engine.reload(config).await?;
@@ -92,7 +93,27 @@ impl Reloader {
             tracing::warn!("{problem}");
             problems.push(problem);
         }
+        if let Some(e) = next_secret {
+            let problem = format!("the next start will fail: {e}");
+            tracing::warn!("{problem}");
+            problems.push(problem);
+        }
         Ok(ReloadOutcome::new(report, problems))
+    }
+
+    /// Why the next start can't get the subject secret `config` needs, when
+    /// the running config names no secret file. When it names one, the engine
+    /// refuses such a config itself.
+    async fn check_subject_secret(&self, config: &Config) -> anyhow::Result<Option<ConfigError>> {
+        let running = self.engine.config();
+        if running.privacy.subject_key_secret_file.is_some() {
+            return Ok(None);
+        }
+        let privacy = config.privacy.clone();
+        let secret = tokio::task::spawn_blocking(move || privacy.subject_secret()).await?;
+        Ok(secret
+            .and_then(|secret| config.require_subject_secret(secret))
+            .err())
     }
 
     /// Why the next start can't build the webhook sink of `config`, when its

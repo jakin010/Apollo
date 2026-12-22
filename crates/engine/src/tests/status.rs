@@ -10,20 +10,23 @@ use apollo_domain::TaskState;
 use apollo_domain::model::DeviceSpec;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, WorkClass};
-use apollo_domain::{BlockedHash, MediaKind};
+use apollo_domain::{BlockedHash, Label, MediaKind};
+use apollo_policy::Policy;
 
-use crate::dto::BlocklistStatus;
 use crate::dto::model_status::ModelStatus;
+use crate::dto::{BlocklistStatus, JudgeStatus};
 use crate::error::EngineError;
+use crate::judge::JudgeState;
 use crate::lifecycle::{Engine, Lifecycle};
+use crate::live::LabelState;
 use crate::submit::{ClassifySubmission, Content};
-use crate::testing::config::{CLASSIFY, config_in};
+use crate::testing::config::{CLASSIFY, JUDGED, config_in, policy_with};
 use crate::testing::fixture::Fixture;
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::recorder::Recorder;
 use crate::testing::stalled::Stalled;
-use crate::testing::{HeldLoad, ppm, wait_within};
+use crate::testing::{HeldLoad, judging, ppm, secret, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -250,5 +253,165 @@ async fn status_shows_each_list_s_copy_its_version_in_the_database_and_its_faile
         engine.status_with_stored().await.blocklists,
         known(Some(1), 1, Some(1), 1)
     );
+    engine.shutdown().await;
+}
+
+/// Added to [`JUDGED`]: judges on models whose labels come from a repo, one on
+/// a database list, and a plan that every policy here has a warning about.
+const MORE_JUDGES: &str = r#"
+    [blocklist]
+    poll_secs = 3600
+
+    [models.late]
+    architecture = "vit"
+    repo = "test/late"
+    [models.renamed]
+    architecture = "vit"
+    repo = "test/renamed"
+    [models.hash]
+    architecture = "pdq"
+    hash_source = "database"
+    list = "known"
+    emit_hashes = true
+    categories = { 1 = "known" }
+    max_distance = 31
+    [models.first]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.gated.stages]]
+    steps = [{ model = "first", stop_if = { labels = [1], threshold = 0.7 } }]
+    [[plans.gated.stages]]
+    steps = [{ model = "vit" }]
+
+    [judges.waiting]
+    policy = "waiting.toml"
+    [judges.failed]
+    policy = "failed.toml"
+    [judges.listed]
+    policy = "listed.toml"
+"#;
+
+fn judge<'a>(judges: &'a [JudgeStatus], name: &str) -> &'a JudgeStatus {
+    judges.iter().find(|j| j.name == name).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_shows_each_judge_s_state_reason_revision_and_warnings() {
+    let folders = tiny();
+    let mut config = tiny_config(&folders, &format!("{JUDGED}{MORE_JUDGES}"));
+    let nsfw_of = |model: &str| {
+        policy_with(
+            "model = \"vit\", label = \"nsfw\"",
+            &format!("model = \"{model}\", label = \"nsfw\""),
+        )
+    };
+    let with_hash = policy_with(
+        "require = [{ model = \"vit\" }]",
+        "require = [{ model = \"vit\" }, { model = \"hash\" }]",
+    );
+    for (name, policy) in [
+        ("waiting", nsfw_of("late")),
+        ("failed", nsfw_of("renamed")),
+        ("listed", with_hash),
+    ] {
+        config.judges.get_mut(name).unwrap().set_policy_text(policy);
+    }
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = judging(config.clone(), Arc::clone(&store), secret("1"));
+    let ready = || judge(&engine.status().judges, "profiles").state == JudgeState::Ready;
+    assert!(wait_within(WAIT, ready).await);
+    let labels = Label::indexed(&["normal".to_string(), "nude".to_string()]);
+    engine
+        .live()
+        .labels
+        .set_repo_state("test/renamed", "main", &LabelState::Known(labels));
+
+    let judges = engine.status().judges;
+    assert_eq!(engine.status_with_stored().await.judges, judges);
+    let shown: Vec<_> = judges
+        .iter()
+        .map(|j| (j.name.as_str(), j.state.clone()))
+        .collect();
+    let unavailable = |reason: &str| JudgeState::Unavailable(reason.into());
+    assert_eq!(
+        shown,
+        [
+            (
+                "failed",
+                unavailable(
+                    "failed.toml: sets[0].labels[0].evidence[0].label: model `renamed` has no \
+                     label `nsfw`"
+                )
+            ),
+            ("listed", unavailable("blocklist `known` isn't loaded")),
+            ("profiles", JudgeState::Ready),
+            (
+                "waiting",
+                unavailable("the policy waits for the labels of `late`")
+            ),
+        ]
+    );
+    for status in &judges {
+        let live = engine.live();
+        let running = live.judges.get(&status.name.parse().unwrap()).unwrap();
+        let revision = running.policy().map(Policy::revision);
+        assert_eq!(status.policy_revision, revision, "{}", status.name);
+        let compiled = matches!(status.name.as_str(), "listed" | "profiles");
+        assert_eq!(status.policy_revision.is_some(), compiled, "{status:?}");
+        assert_eq!(status.warnings.len(), usize::from(compiled), "{status:?}");
+    }
+    let warning = &judge(&judges, "profiles").warnings[0];
+    assert!(warning.contains("plan `gated` can stop"), "{warning}");
+
+    // Another secret comes before every other reason.
+    let other = judging(config, store, secret("2"));
+    let differs = unavailable(&format!(
+        "the subject secret (key id `{}`) isn't the one the database remembers (key id `{}`); \
+         run `apollo accept-secret` to accept it",
+        secret("2").id().as_str(),
+        secret("1").id().as_str()
+    ));
+    let refused = || {
+        let judges = other.status().judges;
+        judges.len() == 4 && judges.iter().all(|j| j.state == differs)
+    };
+    assert!(wait_within(WAIT, refused).await, "{:?}", other.status());
+    engine.shutdown().await;
+    other.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_s_revision_changes_with_its_policy() {
+    let folders = tiny();
+    let mut config = tiny_config(&folders, JUDGED);
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = judging(config.clone(), store, secret("1"));
+    let revision = || {
+        judge(&engine.status().judges, "profiles")
+            .policy_revision
+            .clone()
+    };
+    let before = revision();
+    assert!(before.is_some());
+    engine.reload(config.clone()).await.unwrap();
+    assert_eq!(revision(), before);
+
+    let profiles = config.judges.get_mut("profiles").unwrap();
+    profiles.set_policy_text(policy_with("severity = 50", "severity = 55"));
+    engine.reload(config).await.unwrap();
+    assert!(revision().is_some());
+    assert_ne!(revision(), before);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_without_judges_shows_none() {
+    let folders = tiny();
+    let engine = Fixture::engine(tiny_config(&folders, CLASSIFY), None)
+        .await
+        .unwrap();
+    assert_eq!(engine.status().judges, []);
     engine.shutdown().await;
 }

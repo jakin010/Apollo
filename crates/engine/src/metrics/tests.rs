@@ -141,6 +141,7 @@ mod engine_metrics {
                 models: vec!["vit".to_string(), "hash".to_string()],
             }],
             blocklists: Vec::new(),
+            judges: Vec::new(),
             disabled_plans: BTreeMap::new(),
             restart_required: Vec::new(),
             stored: None,

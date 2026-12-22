@@ -11,6 +11,7 @@
 //! answers `Catalog.Get`.
 
 mod blocklist;
+mod catalog_judge;
 mod catalog_model;
 mod catalog_reply;
 mod classify_request;

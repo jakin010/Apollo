@@ -59,6 +59,7 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
             None,
             "node-a".into(),
             lifecycle.clone(),
+            None,
         )
         .unwrap();
         // A task a crash left, which a start takes over.

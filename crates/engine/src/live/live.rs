@@ -21,6 +21,7 @@ use apollo_media::FetchLimits;
 use crate::catalog::PlanCatalog;
 use crate::dto::RegistryChanges;
 use crate::ext::ConfigExt;
+use crate::judge::Judges;
 use crate::live::ModelLabels;
 use crate::workers::{self, WorkerEnv};
 use crate::{EngineError, Overload};
@@ -35,6 +36,9 @@ pub(crate) struct Live {
     /// The models' catalog and the compiled plans, which `labels` tells of
     /// labels from the repo as they arrive.
     pub(crate) catalog: Arc<PlanCatalog>,
+    /// The judges, their policies compiled against `config`, which `labels`
+    /// tells of labels from the repo too.
+    pub(crate) judges: Arc<Judges>,
     /// The receiver the engine's webhook sink delivers to, if it has one
     /// (see [`WebhookSink::target`](crate::webhook::WebhookSink::target)).
     pub(crate) webhook_target: Option<String>,
@@ -59,9 +63,10 @@ impl Live {
     /// The snapshot of `config`: its workers (each carrying over those of
     /// `previous` whose load key is unchanged; a worker whose device fails
     /// refuses the config) and its models' labels, all
-    /// from one read of each model's files, and its compiled plans. A plan
-    /// that doesn't compile, or an enabled `path` model whose folder or
-    /// files can't be read, refuses the config before any worker is built.
+    /// from one read of each model's files, its compiled plans and its
+    /// judges. A plan or a judge's policy that doesn't compile, or an enabled
+    /// `path` model whose folder or files can't be read, refuses the config
+    /// before any worker is built.
     pub(crate) fn build(
         config: Arc<Config>, env: &WorkerEnv<'_>, previous: Option<&Live>, generation: u64,
     ) -> Result<(Self, RegistryChanges), EngineError> {
@@ -93,11 +98,14 @@ impl Live {
             previous.map(|p| &p.labels),
         );
         let catalog = Arc::new(PlanCatalog::build(&config, &labels)?);
-        let labels = labels.with_catalog(Arc::clone(&catalog));
+        let judges = Arc::new(Judges::build(&config, &labels, catalog.plans())?);
+        let labels = labels
+            .with_catalog(Arc::clone(&catalog))
+            .with_judges(Arc::clone(&judges));
         let (workers, changes) =
             workers::Registry::build(&config, files, env, previous.map(|p| &p.workers))?;
         Ok((
-            Self::new(config, workers, labels, catalog, generation),
+            Self::new(config, workers, labels, catalog, judges, generation),
             changes,
         ))
     }
@@ -129,7 +137,7 @@ impl Live {
 
     fn new(
         config: Arc<Config>, workers: workers::Registry, labels: ModelLabels,
-        catalog: Arc<PlanCatalog>, generation: u64,
+        catalog: Arc<PlanCatalog>, judges: Arc<Judges>, generation: u64,
     ) -> Self {
         let limits = &config.limits;
         let fetch_limits = FetchLimits {
@@ -151,6 +159,7 @@ impl Live {
             workers,
             labels,
             catalog,
+            judges,
             webhook_target: None,
             generation,
             loaded_at: SystemTime::now(),

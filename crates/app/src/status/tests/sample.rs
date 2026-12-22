@@ -50,6 +50,7 @@ pub(super) fn sample() -> StatusReport {
             pending: Some(0),
         }),
         blocklists: Some(Vec::new()),
+        judges: Vec::new(),
         models: vec![Model {
             label: "general".into(),
             repo: "google/vit-base-patch16-224".into(),

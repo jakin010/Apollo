@@ -145,6 +145,25 @@ impl StatusReport {
             };
             line(format!("blocklist  {} — {copy}{stored}{failures}", b.list));
         }
+        for j in &self.judges {
+            let reason = match &j.reason {
+                Some(reason) => format!(": {reason}"),
+                None => String::new(),
+            };
+            let policy = match &j.policy_revision {
+                Some(revision) => format!(", policy {}", revision.get(..8).unwrap_or(revision)),
+                None => String::new(),
+            };
+            line(format!(
+                "judge      {} — {}{reason}{policy}",
+                j.name, j.state
+            ));
+        }
+        for j in &self.judges {
+            for warning in &j.warnings {
+                line(format!("judge      {} — warning: {warning}", j.name));
+            }
+        }
         for p in &self.disabled_plans {
             line(format!("plan       {} — disabled: {}", p.name, p.reason));
         }

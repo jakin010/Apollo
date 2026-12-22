@@ -1,5 +1,3 @@
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use apollo_config::Config;
@@ -7,6 +5,7 @@ use apollo_domain::Label;
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::model::DeviceSpec;
 use apollo_domain::task::WorkClass;
+use tracing::Level;
 
 use super::StatusReader;
 use crate::Lifecycle;
@@ -15,8 +14,11 @@ use crate::blocklist::Blocklists;
 use crate::dto::engine_status::EngineStatus;
 use crate::error::{EngineError, Overload};
 use crate::ext::ConfigExt;
+use crate::judge::JudgeState;
 use crate::metrics::{EngineMetrics, Metrics};
 use crate::models::Platform;
+use crate::testing::Logs;
+use crate::testing::config::JUDGED;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
 
@@ -265,6 +267,15 @@ fn status_reports_the_restart_only_keys_a_reload_kept() {
     assert_eq!(status.device, DeviceSpec::Cpu);
 }
 
+#[test]
+fn no_judge_is_ready_without_a_subject_secret() {
+    let tiny = TinyLive::new(JUDGED);
+    let status = status(&tiny, &Admission::default());
+    let states: Vec<_> = status.judges.into_iter().map(|j| j.state).collect();
+    let reason = "this instance has no subject secret";
+    assert_eq!(states, [JudgeState::Unavailable(reason.into())]);
+}
+
 /// The metrics text of `tiny`'s status as the reader reads it.
 async fn metrics_text(tiny: &TinyLive, status: &EngineStatus, blocklists: &Blocklists) -> String {
     let scratch = Scratch::sqlite().await;
@@ -350,12 +361,7 @@ async fn the_footprint_gauge_help_names_what_each_platform_measures() {
 
 #[test]
 fn the_model_worker_started_log_shows_a_path_model_s_folder() {
-    let (logs, _guard) = Logs::capture();
-    // A test on another thread may register the log's callsite first, with
-    // no subscriber of its own, and cache that nobody wants it: register it
-    // here for sure, then ask every subscriber again.
-    drop(TinyLive::new(MODELS));
-    tracing::callsite::rebuild_interest_cache();
+    let (logs, _guard) = Logs::capture(Level::DEBUG);
     let tiny = TinyLive::new(MODELS);
     let vit_path = tiny.live.config.models["vit"].path.clone().unwrap();
 
@@ -371,47 +377,4 @@ fn the_model_worker_started_log_shows_a_path_model_s_folder() {
         .find(|line| line.contains("model=hash"))
         .unwrap_or_else(|| panic!("no start line of hash: {started:?}"));
     assert!(!hash.contains("path="), "{hash}");
-}
-
-/// The log lines written on this thread while the guard lives.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let logs = Self::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
-    }
-
-    fn lines(&self, containing: &str) -> Vec<String> {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .lines()
-            .filter(|line| line.contains(containing))
-            .map(str::to_string)
-            .collect()
-    }
-}
-
-impl Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
 }

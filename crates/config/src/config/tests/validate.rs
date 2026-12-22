@@ -1041,3 +1041,21 @@ fn the_bulk_cap_is_from_1_to_max_concurrent() {
         ["app.max_concurrent_bulk must be at least 1"]
     );
 }
+
+#[test]
+fn a_server_needs_a_subject_secret_only_for_a_judge() {
+    let plain = "".parse::<Config>().unwrap();
+    assert_eq!(plain.require_subject_secret(None::<u8>).unwrap(), None);
+    assert_eq!(plain.require_subject_secret(Some(1)).unwrap(), Some(1));
+    let judging = "[judges.b]\npolicy = \"b.toml\"\n[judges.a]\npolicy = \"a.toml\"\n"
+        .parse::<Config>()
+        .unwrap();
+    assert_eq!(judging.require_subject_secret(Some(1)).unwrap(), Some(1));
+    assert_eq!(
+        judging
+            .require_subject_secret(None::<u8>)
+            .unwrap_err()
+            .to_string(),
+        "judge `a` needs a subject secret: set `[privacy].subject_key_secret_file`"
+    );
+}

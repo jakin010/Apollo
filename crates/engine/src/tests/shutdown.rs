@@ -122,6 +122,7 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
             None,
             NODE.into(),
             lifecycle.clone(),
+            None,
         )
         .unwrap();
         plant(&engine, inner.as_ref(), "t", Some(&crashed())).await;

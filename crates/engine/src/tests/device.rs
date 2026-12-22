@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use apollo_inference::testing::{FakeHub, REPO, tiny_vit_config, tiny_vit_weights};
 
 use crate::error::EngineError;
-use crate::lifecycle::{Engine, Lifecycle};
+use crate::lifecycle::{BuildHooks, Engine, Lifecycle};
 use crate::testing::store::Scratch;
 use crate::workers::LoadHook;
 
@@ -69,8 +69,11 @@ async fn build(toml: &str) -> Built {
         None,
         "node".into(),
         lifecycle,
-        Some(hook),
-        Some(fake.endpoint().to_string()),
+        BuildHooks {
+            load_hook: Some(hook),
+            hub_endpoint: Some(fake.endpoint().to_string()),
+        },
+        None,
     );
     if let Ok(engine) = &engine {
         engine.preloads_attempted().await;

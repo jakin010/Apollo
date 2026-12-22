@@ -1049,7 +1049,7 @@ fn a_subject_secret_file_that_group_or_others_may_read_says_so() {
     ] {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         let read = load_secret(&dir).unwrap().unwrap();
-        assert_eq!(read.readable_by_others, readable, "{mode:o}");
+        assert_eq!(read.permission_warning().is_some(), readable, "{mode:o}");
     }
 }
 

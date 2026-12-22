@@ -33,11 +33,8 @@ impl AcceptSecretArgs {
                     .into(),
             ])
         })?;
-        if file.readable_by_others {
-            eprintln!(
-                "warning: others can read the file of privacy.subject_key_secret_file; let only \
-                 the server's user read it (chmod 600)"
-            );
+        if let Some(warning) = file.permission_warning() {
+            eprintln!("warning: {warning}");
         }
         let database = &config.database;
         if database.backend == Backend::Sqlite {

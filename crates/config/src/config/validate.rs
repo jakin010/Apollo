@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 impl Config {
+    /// `secret`, which a server is to run this config with; an error when a
+    /// judge needs one and there is none. [`Config::validate`] doesn't ask
+    /// for it: a policy can be checked without one.
+    pub fn require_subject_secret<T>(&self, secret: Option<T>) -> Result<Option<T>, ConfigError> {
+        match self.judges.keys().next() {
+            Some(judge) if secret.is_none() => Err(ConfigError::NoSubjectSecret(judge.clone())),
+            _ => Ok(secret),
+        }
+    }
+
     /// Collect all problems; `Ok` only if there are none.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errs: Vec<String> = Vec::new();

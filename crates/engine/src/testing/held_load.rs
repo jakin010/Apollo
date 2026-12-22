@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use apollo_config::Config;
 use apollo_storage::store::Storage;
 
-use crate::lifecycle::{Engine, Lifecycle};
+use crate::lifecycle::{BuildHooks, Engine, Lifecycle};
 use crate::webhook::WebhookSink;
 
 /// [`Engine::with_lifecycle`] with offline label downloads, whose model
@@ -20,16 +20,11 @@ pub fn engine_with_load_hook(
 ) -> Engine {
     // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
     apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
-    Engine::build(
-        config,
-        store,
-        webhook,
-        node,
-        lifecycle,
-        Some(Arc::new(hook)),
-        Some(Engine::OFFLINE_HUB.to_string()),
-    )
-    .unwrap()
+    let hooks = BuildHooks {
+        load_hook: Some(Arc::new(hook)),
+        hub_endpoint: Some(Engine::OFFLINE_HUB.to_string()),
+    };
+    Engine::build(config, store, webhook, node, lifecycle, hooks, None).unwrap()
 }
 
 /// Holds every load of one model's weights until [`HeldLoad::release`]: pass

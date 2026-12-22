@@ -15,13 +15,15 @@ use crate::status::StatusReader;
 impl Engine {
     /// The engine's state now, without reading the database: each model's
     /// resolved device, the memory budgets, the disabled plans, the settings
-    /// waiting for a restart, and each list's copy and failed syncs (its
+    /// waiting for a restart, the judges, and each list's copy and failed syncs (its
     /// version in the database and the stored counts are left out; see
     /// [`Engine::status_with_stored`]).
     pub fn status(&self) -> EngineStatus {
         let inner = &self.inner;
         let counters = inner.metrics.counters();
-        StatusReader::new(&self.live(), &inner.admission, &inner.blocklists, counters).read()
+        StatusReader::new(&self.live(), &inner.admission, &inner.blocklists, counters)
+            .with_secret_watch(self.secret_watch())
+            .read()
     }
 
     /// [`Engine::status`] with what it reads from the database: the tasks by
@@ -56,6 +58,7 @@ impl Engine {
         let counters = inner.metrics.counters();
         let mut status = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
             .with_stored_versions(versions)
+            .with_secret_watch(self.secret_watch())
             .read();
         status.stored = stored;
         status

@@ -1,4 +1,4 @@
-//! gRPC `Catalog` service: `Get`, the models this instance has configured.
+//! gRPC `Catalog` service: `Get`, the models and judges of this instance.
 //! Any authenticated caller may read it; it needs no scope.
 
 use tonic::service::interceptor::InterceptedService;
@@ -28,7 +28,10 @@ impl Catalog for CatalogService {
     async fn get(
         &self, _request: Request<CatalogRequest>,
     ) -> Result<Response<CatalogReply>, Status> {
-        Ok(Response::new(catalog_reply_to_proto(self.engine.catalog())))
+        Ok(Response::new(catalog_reply_to_proto(
+            self.engine.catalog(),
+            self.engine.catalog_judges(),
+        )))
     }
 }
 

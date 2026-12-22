@@ -1,12 +1,17 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use apollo_config::Config;
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::subject::{PartContent, Subject, SubjectField, SubjectPart};
 use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::Lease;
 use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::store::Storage;
+
+use super::offline_engine_with_secret;
+use crate::lifecycle::{Engine, Lifecycle};
 
 /// Stores the task `id` of the judge `judge` (none: a row that names no
 /// judge) over one field, claimed with `lease` (none: nobody holds it). Its
@@ -53,4 +58,17 @@ pub(crate) fn subject_of(sources: &[&str]) -> Subject {
         parts: sources.iter().enumerate().map(part).collect(),
         ..Subject::default()
     }
+}
+
+/// The subject secret of 32 times the character `fill`.
+pub(crate) fn secret(fill: &str) -> SubjectSecret {
+    SubjectSecret::from_file_bytes(fill.repeat(32).as_bytes()).unwrap()
+}
+
+/// The serving engine over `config` on `store` with `secret`.
+pub(crate) fn judging(config: Config, store: Arc<dyn Storage>, secret: SubjectSecret) -> Engine {
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    let config = Arc::new(config);
+    offline_engine_with_secret(config, store, None, "node".into(), lifecycle, Some(secret)).unwrap()
 }

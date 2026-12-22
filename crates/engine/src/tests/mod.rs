@@ -28,6 +28,7 @@ mod shutdown;
 mod sources;
 mod status;
 mod storage_failures;
+mod subject_secret;
 mod triggers;
 mod watch;
 mod webhooks;

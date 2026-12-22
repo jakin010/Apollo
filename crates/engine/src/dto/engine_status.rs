@@ -4,7 +4,7 @@ use apollo_domain::model::DeviceSpec;
 
 use super::budget_status::BudgetStatus;
 use super::model_status::ModelStatus;
-use super::{BlocklistStatus, StoredCounts};
+use super::{BlocklistStatus, JudgeStatus, StoredCounts};
 
 /// The new path's engine state.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +26,8 @@ pub struct EngineStatus {
     pub budgets: Vec<BudgetStatus>,
     /// One per list the models match against, in name order.
     pub blocklists: Vec<BlocklistStatus>,
+    /// The configured judges, in name order.
+    pub judges: Vec<JudgeStatus>,
     /// The plans a failed `stop_if` check disabled, by name, each with the
     /// reason.
     pub disabled_plans: BTreeMap<String, String>,

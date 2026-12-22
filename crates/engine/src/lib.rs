@@ -21,6 +21,7 @@
 //!   a `stop_if` that the labels arriving later fail
 //! - `live`      — the reloadable part of the engine: the snapshot and the
 //!   models' labels
+//! - `judge`     — the judges: their policies, limits and states
 //! - `models`    — what the engine knows of its models beyond their workers:
 //!   label downloads and the memory budgets they share
 //! - `tasks`     — requests on stored tasks: read in a view, list, cancel,
@@ -49,6 +50,7 @@ mod catalog;
 pub mod dto;
 mod error;
 mod ext;
+mod judge;
 pub mod lifecycle;
 mod limits;
 mod live;
@@ -75,10 +77,12 @@ mod tests;
 
 pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskQuery};
 pub use dto::{
-    BlocklistStatus, BudgetStatus, CatalogEntry, Database, EngineStatus, EventKind, ModelLoad,
-    ModelStatus, Preload, RegistryChanges, ReloadReport, StoredCounts, Submitted, TaskCounts,
+    BlocklistStatus, BudgetStatus, CatalogEntry, CatalogJudge, CatalogSet, Database, EngineStatus,
+    EventKind, JudgeStatus, ModelLoad, ModelStatus, Preload, RegistryChanges, ReloadReport,
+    StoredCounts, Submitted, TaskCounts,
 };
 pub use error::{EngineError, Overload};
+pub use judge::JudgeState;
 pub use lifecycle::{BLOCKLIST_WRITE_MAX, Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step};
 pub use load_signal::{DEGRADED, LoadSnapshot};
 pub use webhook::dto::TaskEvent;

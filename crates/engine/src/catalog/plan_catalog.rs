@@ -104,6 +104,16 @@ impl PlanCatalog {
         })
     }
 
+    /// The enabled plans, by name.
+    pub(crate) fn plans(&self) -> BTreeMap<String, Plan> {
+        self.read()
+            .plans
+            .iter()
+            .filter(|(_, plan)| plan.disabled.is_none())
+            .map(|(name, plan)| (name.clone(), plan.plan.clone()))
+            .collect()
+    }
+
     /// The disabled plans by name, each with the reason.
     pub(crate) fn disabled(&self) -> BTreeMap<String, PlanError> {
         self.read()

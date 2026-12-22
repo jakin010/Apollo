@@ -27,6 +27,10 @@ pub enum ConfigError {
     /// holds any of its content.
     #[error("privacy.subject_key_secret_file `{path}`: {1}", path = .0.display())]
     SecretFile(PathBuf, String),
+
+    /// A server has this judge and no subject secret.
+    #[error("judge `{0}` needs a subject secret: set `[privacy].subject_key_secret_file`")]
+    NoSubjectSecret(String),
 }
 
 impl ConfigError {

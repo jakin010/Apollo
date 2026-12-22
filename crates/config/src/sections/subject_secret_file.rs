@@ -12,7 +12,7 @@ pub struct SubjectSecretFile {
     pub secret: SubjectSecret,
     /// The file's group or everyone may read it. Always false where files
     /// have no Unix permissions.
-    pub readable_by_others: bool,
+    readable_by_others: bool,
 }
 
 impl SubjectSecretFile {
@@ -26,6 +26,14 @@ impl SubjectSecretFile {
             secret,
             readable_by_others: Self::is_readable_by_others(&metadata),
         })
+    }
+
+    /// What to tell the operator when others may read the file.
+    pub fn permission_warning(&self) -> Option<&'static str> {
+        self.readable_by_others.then_some(
+            "others can read the file of privacy.subject_key_secret_file; let only the server's \
+             user read it (chmod 600)",
+        )
     }
 
     /// Both from one open file, so the permissions are those of the content.

@@ -657,7 +657,7 @@ A plan fails when it has no stages, a stage has no steps, two steps share a name
 
 ## `[judges.<name>]` — judging a subject by a policy
 
-A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. Judges don't run yet: the config is read and checked, and nothing else uses it.
+A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. No request can use a judge yet, but its policy is checked at start and on reload, and `apollo status` and `Catalog.Get` list the judge. A server with a judge needs a subject secret and doesn't start without it: see [`[privacy]`](#privacy--the-secret-for-subject-hashes).
 
 ```toml
 [judges.profiles]
@@ -677,7 +677,7 @@ The name is 1 to 64 letters, digits, `.`, `_` or `-`.
 
 ## `[privacy]` — the secret for subject hashes
 
-Apollo stores the key of a subject, and the content of a judge request, only as hashes. The hashes are keyed with a secret from a file, so someone who reads the database can't test guesses against them. Judges don't run yet, so only [`apollo accept-secret`](#cli-reference) uses the secret so far.
+Apollo stores the key of a subject, and the content of a judge request, only as hashes. The hashes are keyed with a secret from a file, so someone who reads the database can't test guesses against them. A server with judges needs the file and doesn't start without it.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
@@ -698,10 +698,11 @@ subject_key_secret_file = "subject-key.secret"
 - **Content:** the file's bytes are the secret, exactly as they are; hex is not decoded. One final newline doesn't count. At least 32 bytes must be left without it.
 - **Several instances on one database** need the same secret, so copy the file to each of them.
 - **Keep a backup.** Without the secret, subjects stored with it can't be found by their key any more, and a new secret doesn't bring them back.
-- **Permissions:** `apollo accept-secret` warns when the file's group or everyone can read it.
+- **Permissions:** `apollo start` and `apollo accept-secret` warn when the file's group or everyone can read it.
 - Validating the config doesn't open the file. When the file is read, one that is missing, unreadable or too short is a config error (exit status 78) that names the key and the path, never the content.
+- **Reload:** a server started with a secret file keeps its secret. A reload checks the file that the new config names, and is refused when the next start couldn't use it. A server started without one accepts such a reload and warns that the next start will fail.
 
-The database remembers which secret it accepts, by a key id that doesn't reveal the secret. After you change the secret on purpose, tell the database:
+The database remembers which secret it accepts, by a key id that doesn't reveal the secret. The first server started with a secret stores it. While a server's secret is another one, its judges are unavailable; Classify goes on. After you change the secret on purpose, tell the database:
 
 1. Put the new file on every instance.
 2. Restart them.

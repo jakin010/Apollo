@@ -16,6 +16,7 @@ use super::{Lifecycle, Preloads};
 use crate::admission::Admission;
 use crate::blocklist::Blocklists;
 use crate::error::EngineError;
+use crate::judge::SecretWatch;
 use crate::live::Live;
 use crate::metrics::EngineMetrics;
 use crate::models::LabelFetch;
@@ -62,6 +63,9 @@ pub(super) struct Inner {
     pub(super) admission: Admission,
     /// The blocklists' copies, which the metrics report.
     pub(super) blocklists: Arc<Blocklists>,
+    /// Kept without judges too: a subject's tasks outlive their judge. `None`
+    /// when the engine got no secret.
+    pub(super) secret_watch: Option<Arc<SecretWatch>>,
     /// The downloads of the labels of models whose labels come from their
     /// repo.
     pub(super) label_fetch: LabelFetch,
@@ -73,9 +77,9 @@ pub(super) struct Inner {
     /// Where PROGRESS events go; FINISHED ones go through the outbox.
     pub(super) sink: Option<Arc<dyn WebhookSink>>,
     pub(super) preloads: Preloads,
-    /// The renewal, outbox and maintenance loops, aborted at a stop or when
-    /// the last clone is dropped, as are the loops recovery starts, which
-    /// the scheduler keeps.
+    /// The renewal, secret, outbox and maintenance loops, aborted at a stop
+    /// or when the last clone is dropped, as are the loops recovery starts,
+    /// which the scheduler keeps.
     pub(super) background: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -98,6 +102,12 @@ impl Engine {
     /// The node id its claims and staged uploads carry.
     pub fn node(&self) -> &str {
         &self.inner.node
+    }
+
+    /// Whether the database remembers this instance's subject secret; `None`
+    /// for an engine without one.
+    pub(crate) fn secret_watch(&self) -> Option<&Arc<SecretWatch>> {
+        self.inner.secret_watch.as_ref()
     }
 
     /// Returns once every pinned model (`keep_in_memory`) has made its first
@@ -140,8 +150,9 @@ impl Engine {
         }
     }
 
-    /// Stops the background loops: renewals, the outbox's rounds,
-    /// maintenance, and the takeover and redelivery recovery started.
+    /// Stops the background loops: renewals, the secret's reads, the
+    /// outbox's rounds, maintenance, and the takeover and redelivery recovery
+    /// started.
     pub(super) fn stop_background(&self) {
         self.inner.stop_background();
     }
