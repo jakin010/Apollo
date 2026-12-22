@@ -130,7 +130,7 @@ async fn plant(backend: &Backend, id: &str, state: TaskState, created_at: Option
 
 /// Replaces a JSON column of the task `id`'s row in `table`, which names the
 /// task in `id_column` on SQLite.
-async fn plant_json(
+pub(crate) async fn plant_json(
     backend: &Backend, table: &str, id_column: &str, id: &str, column: &str, json: &str,
 ) {
     match &backend.raw {
@@ -609,7 +609,10 @@ async fn task_by_request_gives_the_owners_task_and_its_request_hash() {
         let matched = |id: &str, hash: Option<&str>| {
             Some(RequestMatch {
                 task_id: id.to_string(),
+                kind: TaskKind::Classify,
+                deleted: false,
                 request_hash: hash.map(str::to_string),
+                secret_id: None,
             })
         };
         assert_eq!(

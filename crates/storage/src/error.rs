@@ -62,6 +62,20 @@ impl StorageError {
         Self::Corrupt(format!("task `{task_id}`: its stored {part} can't be read"))
     }
 
+    /// The stored id of the subject secret isn't one.
+    pub(crate) fn unreadable_subject_secret_id() -> Self {
+        Self::Corrupt("the stored id of the subject secret can't be read".into())
+    }
+
+    /// This error from reading the task's `part`: JSON that doesn't parse names
+    /// both.
+    pub(crate) fn while_reading(self, task_id: &str, part: &str) -> Self {
+        match self {
+            Self::Serde(_) => Self::unreadable(task_id, part),
+            other => other,
+        }
+    }
+
     /// [`crate::store::TaskStore::set_task_state`] was asked for a terminal
     /// state, which only finishing a task sets.
     pub(crate) fn terminal_state(state: apollo_domain::TaskState) -> Self {

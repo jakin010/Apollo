@@ -10,11 +10,11 @@ use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 use super::SurrealStorage;
 use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{
-    CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRefInsert, TaskRow,
+    CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRefRow, TaskRow,
 };
 use crate::dto::{
     DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
-    TaskQuery,
+    TaskQuery, TaskSpec,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt, TextOutputExt};
@@ -89,42 +89,55 @@ const FINISH_TASK: &str = "{
     RETURN 'written';
 }";
 
-/// The first step of a delete: make the task `$id` a tombstone, touching
-/// nothing but its record, so it is quick enough to land between a run's
-/// writes to that record (its checkpoints and batches). Afterwards every
-/// fenced write is refused. Says what [`EntombedRow`] holds; for a tombstone
-/// whose second step failed, what is left of its data.
+/// The first step of a delete, and the fence of a subject: make the task `$id`
+/// a tombstone, in a statement that touches nothing but its record, so it is
+/// quick enough to land between a run's writes to that record (its checkpoints
+/// and batches). Afterwards every fenced write is refused, and no judge created
+/// from then on gets a copy of it. A Judge's request hash is keyed, so it
+/// stays.
+///
+/// Returns whether it changed the task, which a tombstone isn't; `NONE` when
+/// the task isn't stored.
 const ENTOMB_TASK: &str = "{
-    LET $state = type::record('tasks', $id).state;
-    LET $hashes = array::distinct(
-        (SELECT VALUE content_hash FROM results WHERE task_id = $id)
-            .filter(|$h| $h != NONE AND $h != NULL));
-    LET $texts = (SELECT VALUE output_json FROM results
-        WHERE task_id = $id AND string::starts_with(output_json ?? '', '{\"Text\":'));
-    IF $state != NONE AND $state != 'deleted' {
-        UPDATE type::record('tasks', $id) SET
-            state = 'deleted', request_hash = NONE, metadata_json = NONE, error = NONE,
-            threshold_version = NONE, claim = NONE, claimed_by = NONE, lease_until = NONE,
-            pin = NONE, finished_at = NONE, updated_at = $ts
-            RETURN NONE;
-    };
+    LET $was = type::record('tasks', $id).state;
+    IF $was = NONE { RETURN NONE };
+    IF $was = 'deleted' { RETURN false };
+    UPDATE type::record('tasks', $id) SET
+        state = 'deleted',
+        request_hash = IF kind = 'judge' THEN request_hash ELSE NONE END,
+        metadata_json = NONE, error = NONE, threshold_version = NONE, claim = NONE,
+        claimed_by = NONE, lease_until = NONE, pin = NONE, deadline_at = NONE,
+        finished_at = NONE, updated_at = $ts
+        RETURN NONE;
+    RETURN true;
+};";
+
+/// What is left of the data of the tombstone `$id`: an [`EntombedRow`]. Read
+/// after [`ENTOMB_TASK`], so no run adds to it any more.
+const ENTOMBED_DATA: &str = "
     RETURN {
-        found: $state != NONE,
-        now: $state != NONE AND $state != 'deleted',
         spec_json: type::record('task_inputs', $id).spec_json,
-        hashes: $hashes,
-        texts: $texts,
+        hashes: array::distinct(
+            (SELECT VALUE content_hash FROM results WHERE task_id = $id)
+                .filter(|$h| $h != NONE AND $h != NULL)),
+        texts: (SELECT VALUE output_json FROM results
+            WHERE task_id = $id AND string::starts_with(output_json ?? '', '{\"Text\":')),
         left: type::record('task_inputs', $id).id != NONE
             OR type::record('outbox', $id).id != NONE
+            OR type::record('judgements', $id).id != NONE
             OR array::len((SELECT VALUE id FROM results WHERE task_id = $id LIMIT 1)) > 0
             OR array::len((SELECT VALUE id FROM samples WHERE task_id = $id LIMIT 1)) > 0
+            OR array::len((SELECT VALUE id FROM task_refs WHERE task_id = $id LIMIT 1)) > 0
+            OR array::len((SELECT VALUE id FROM task_refs
+                WHERE source_id = $id AND copy_json != NONE LIMIT 1)) > 0
     };
-}";
+";
 
 /// The second step: remove a tombstone's records (SurrealDB does not
-/// cascade), and the cache entries of its results' content and texts
-/// (`$hashes`, from what the first step read), in one transaction. No run
-/// writes the records it removes any more, so it conflicts with little.
+/// cascade), the copies judges have of it, and the cache entries of its
+/// content and texts (`$hashes`, from what the first step read), in one
+/// transaction. No run writes the records it removes any more, so it conflicts
+/// with little: with the finish of a judge that counts one of the copies.
 /// Returns a [`DataRemovedRow`].
 const REMOVE_TASK_DATA: &str = "
     BEGIN TRANSACTION;
@@ -134,6 +147,10 @@ const REMOVE_TASK_DATA: &str = "
             + array::len((SELECT VALUE id FROM samples WHERE task_id = $id))
             + (IF type::record('task_inputs', $id).id != NONE { 1 } ELSE { 0 })
             + (IF type::record('outbox', $id).id != NONE { 1 } ELSE { 0 })
+            + (IF type::record('judgements', $id).id != NONE { 1 } ELSE { 0 })
+            + array::len((SELECT VALUE id FROM task_refs WHERE task_id = $id))
+            + array::len((SELECT VALUE id FROM task_refs
+                WHERE source_id = $id AND copy_json != NONE))
     } ELSE { 0 };
     LET $cached = IF array::len($hashes) = 0 { [] } ELSE {
         array::concat(
@@ -146,6 +163,11 @@ const REMOVE_TASK_DATA: &str = "
         DELETE results WHERE task_id = $id RETURN NONE;
         DELETE type::record('task_inputs', $id) RETURN NONE;
         DELETE type::record('outbox', $id) RETURN NONE;
+        DELETE type::record('judgements', $id) RETURN NONE;
+        DELETE task_refs WHERE task_id = $id RETURN NONE;
+        UPDATE task_refs SET copy_json = NONE
+            WHERE source_id = $id AND copy_json != NONE
+            RETURN NONE;
     };
     FOR $entry IN $cached { DELETE $entry RETURN NONE; };
     RETURN { records: $records, cached: array::len($cached) };
@@ -164,16 +186,22 @@ const PURGE_CANDIDATES: &str = "
 /// checked again: a task deleted meanwhile is a fresh tombstone, which stays
 /// (with nothing left to lose). Children go first, so a purge that stops
 /// part-way leaves a task to purge next time, never an orphaned record.
-/// Returns the keys of the tasks removed (statement 4).
+/// The copies judges have of a purged task stay. Statement [`PURGED_KEYS`]
+/// returns the keys of the tasks removed.
 const PURGE_TASKS: &str = "
     DELETE samples WHERE task_id IN $ids RETURN NONE;
     DELETE results WHERE task_id IN $ids RETURN NONE;
     DELETE $ids.map(|$id| type::record('task_inputs', $id)) RETURN NONE;
     DELETE $ids.map(|$id| type::record('outbox', $id)) RETURN NONE;
+    DELETE $ids.map(|$id| type::record('judgements', $id)) RETURN NONE;
+    DELETE task_refs WHERE task_id IN $ids RETURN NONE;
     DELETE $ids.map(|$id| type::record('tasks', $id))
         WHERE state IN ['completed', 'failed', 'cancelled', 'deleted'] AND updated_at < $cutoff
         RETURN VALUE $before.key;
 ";
+
+/// The statement of [`PURGE_TASKS`] that removes the tasks.
+const PURGED_KEYS: usize = 6;
 
 /// Tasks removed per purge round.
 const PURGE_BATCH: usize = 500;
@@ -193,10 +221,10 @@ impl TaskStore for SurrealStorage {
         let threshold_version = task.threshold_version_column()?;
         let spec = input.spec_json()?;
         let passthrough = input.passthrough_json()?;
-        let refs: Vec<TaskRefInsert> = judge
+        let refs: Vec<TaskRefRow> = judge
             .map_or(&[][..], |j| &j.refs)
             .iter()
-            .map(TaskRefInsert::try_from)
+            .map(TaskRefRow::try_from)
             .collect::<Result<_>>()?;
         // Tells this call's record from another writer's when its answer
         // is lost.
@@ -295,24 +323,21 @@ impl TaskStore for SurrealStorage {
         &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<RequestMatch>> {
         // Each form reads its unique index.
-        let sql = match owner {
-            Some(_) => {
-                "SELECT key, request_hash FROM ONLY tasks
-                 WHERE owner = $owner AND request_id = $request_id LIMIT 1"
-            }
-            None => {
-                "SELECT key, request_hash FROM ONLY tasks
-                 WHERE anonymous_request = $request_id LIMIT 1"
-            }
+        let condition = match owner {
+            Some(_) => "owner = $owner AND request_id = $request_id",
+            None => "anonymous_request = $request_id",
         };
         let row: Option<RequestRow> = self
             .db
-            .query(sql)
+            .query(format!(
+                "SELECT {} FROM ONLY tasks WHERE {condition} LIMIT 1",
+                RequestRow::FIELDS
+            ))
             .bind(("owner", owner.map(str::to_string)))
             .bind(("request_id", request_id.to_string()))
             .await?
             .take(0)?;
-        Ok(row.map(RequestMatch::from))
+        row.map(RequestMatch::try_from).transpose()
     }
 
     async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage> {
@@ -477,26 +502,41 @@ impl TaskStore for SurrealStorage {
     }
 
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>> {
-        let entombed = retry_conflicts(|| async {
-            self.db
+        let (entombed, data) = retry_conflicts(|| async {
+            let mut resp = self
+                .db
                 .query(ENTOMB_TASK)
+                .query(ENTOMBED_DATA)
                 .bind(("id", id.to_string()))
                 .bind(("ts", SystemTime::now().unix_secs()))
                 .await?
-                .take::<Option<EntombedRow>>(0)
+                .check()?;
+            Ok((
+                resp.take::<Option<bool>>(0)?,
+                resp.take::<Option<EntombedRow>>(1)?,
+            ))
         })
         .await?;
-        let Some(task) = entombed.filter(|row| row.found) else {
+        let Some(entombed) = entombed else {
             return Ok(None);
         };
-        if !task.now && !task.left {
+        let data = data.ok_or_else(|| {
+            StorageError::Corrupt(format!("the data left of task '{id}' is missing"))
+        })?;
+        if !entombed && !data.left {
             return Ok(Some(DeletedTask::default()));
         }
-        let hashes: BTreeSet<String> = task
+        let hashes: BTreeSet<String> = data
             .texts
             .iter()
             .flat_map(|json| TextOutput::stored_content_hashes(json))
-            .chain(task.hashes)
+            .chain(
+                // `clear_results` may have removed the results that named them.
+                data.spec_json
+                    .iter()
+                    .flat_map(|json| TaskSpec::stored_content_hashes(id, json)),
+            )
+            .chain(data.hashes)
             .collect();
         let hashes: Vec<String> = hashes.into_iter().collect();
         let removed = retry_conflicts(|| async {
@@ -518,8 +558,8 @@ impl TaskStore for SurrealStorage {
             StorageError::Corrupt(format!("the delete of task '{id}' returned nothing"))
         })?;
         Ok(Some(DeletedTask {
-            deleted_now: task.now || removed.records > 0,
-            uploads: task
+            deleted_now: entombed || removed.records > 0,
+            uploads: data
                 .spec_json
                 .as_deref()
                 .and_then(Input::stored_upload_path)
@@ -542,6 +582,21 @@ impl TaskStore for SurrealStorage {
 }
 
 impl SurrealStorage {
+    /// Makes the task a tombstone; `false` if it is one already or isn't
+    /// stored.
+    pub(super) async fn entomb(&self, id: &str) -> Result<bool> {
+        let entombed = retry_conflicts(|| async {
+            self.db
+                .query(ENTOMB_TASK)
+                .bind(("id", id.to_string()))
+                .bind(("ts", SystemTime::now().unix_secs()))
+                .await?
+                .take::<Option<bool>>(0)
+        })
+        .await?;
+        Ok(entombed == Some(true))
+    }
+
     /// Purges at most [`PURGE_BATCH`] tasks: how many were found, and how many
     /// removed.
     async fn purge_batch(&self, cutoff_unix_secs: i64) -> Result<(usize, u64)> {
@@ -563,7 +618,7 @@ impl SurrealStorage {
                 .bind(("cutoff", cutoff_unix_secs))
                 .await?
                 .check()?
-                .take::<Vec<String>>(4)
+                .take::<Vec<String>>(PURGED_KEYS)
         })
         .await?;
         Ok((found, purged.len() as u64))

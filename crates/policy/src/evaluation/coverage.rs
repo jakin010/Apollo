@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use apollo_domain::judgement::{Coverage, UnitRef, Unread};
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::StepName;
-use apollo_domain::subject::{PartContent, PartId, ReadState, SourceCopy, Subject};
+use apollo_domain::subject::{PartId, ReadState, SourceCopy, Subject};
 use apollo_domain::task::{SkipReason, StepResult, StepState};
 
 use super::{Evaluation, JudgeInput};
@@ -19,10 +19,7 @@ impl Evaluation<'_> {
     pub(super) fn measured_coverage(&self, input: &JudgeInput<'_>) -> Coverage {
         let Subject { fields, parts, .. } = input.subject;
         let texts = fields.iter().map(|field| Some(field.text.as_str()));
-        let texts = texts.chain(parts.iter().map(|part| match &part.content {
-            PartContent::Text(text) => Some(text.as_str()),
-            PartContent::Source(_) => None,
-        }));
+        let texts = texts.chain(parts.iter().map(|part| part.content.text()));
         let mut screens: HashMap<usize, Vec<&StepResult>> = HashMap::new();
         for screen in input.screens {
             if let Some(place) = input.place(self.policy, screen.unit) {

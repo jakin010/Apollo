@@ -4,7 +4,7 @@ use std::time::Instant;
 use apollo_config::{Config, PlanConfig, PlanProblem};
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::{Plan, PlanChoice, ValueRef};
-use apollo_domain::task::{Task, TaskKind, TaskState, WorkClass};
+use apollo_domain::task::{Task, TaskKind, WorkClass};
 use apollo_domain::{Input, Modality, ModelInput};
 use apollo_storage::dto::TaskInput;
 use apollo_storage::{Lease, StorageError};
@@ -201,18 +201,14 @@ impl Submit {
     /// The task `owner` stored with `request_id`, when it was made from the
     /// request `request_hash`; [`EngineError::RequestConflict`] when it was
     /// made from another. A deleted one is refused whatever the request is,
-    /// until retention forgets it: a tombstone has no hash to compare.
+    /// until retention forgets it, so deleted content never runs again.
     async fn repeat_of(
         &self, owner: Option<&str>, request_id: &str, request_hash: &str,
     ) -> Result<Option<String>, EngineError> {
         let Some(found) = self.store.task_by_request(owner, request_id).await? else {
             return Ok(None);
         };
-        let Some(task) = self.store.get_task(&found.task_id).await? else {
-            // Purged between the two reads.
-            return Ok(None);
-        };
-        if task.state == TaskState::Deleted {
+        if found.deleted {
             return Err(EngineError::Precondition(format!(
                 "task `{}` was deleted; use a new request_id",
                 found.task_id

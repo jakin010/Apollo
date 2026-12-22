@@ -323,6 +323,22 @@ fn margins_and_probabilities_survive_storage_bit_for_bit() {
 }
 
 #[test]
+fn a_review_labels_times_survive_storage_bit_for_bit() {
+    // Frame times of a 29.97 fps video: a parser that isn't exact changes only
+    // some of them.
+    for time in (0..10_000).map(|frame| f64::from(frame) * 1001.0 / 30_000.0) {
+        let label = round_trip(&ReviewLabel {
+            start: Some(time),
+            end: Some(time),
+            ..bare_review_label()
+        });
+        for read in [label.start, label.end] {
+            assert_eq!(read.map(f64::to_bits), Some(time.to_bits()));
+        }
+    }
+}
+
+#[test]
 fn debug_of_a_judgement_shows_counts_and_no_score_label_or_unit() {
     let judgement = full_judgement();
     let printed = format!("{judgement:?}");

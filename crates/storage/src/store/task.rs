@@ -38,7 +38,7 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: &str) -> Result<Option<Task>>;
 
     /// The task `owner` created with `request_id` (`owner` is `None` for
-    /// tasks submitted without authentication), with its `request_hash`.
+    /// tasks submitted without authentication), also when it is a tombstone.
     async fn task_by_request(
         &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<RequestMatch>>;
@@ -81,18 +81,29 @@ pub trait TaskStore: Send + Sync {
         &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
     ) -> Result<Finished>;
 
-    /// Deletes a task: removes its input, results, samples and outbox row,
-    /// and the cache entries (content entries and URL hints) of its results'
-    /// content hashes and of the texts its results hold: the whole text and
-    /// each part read from a video's frames. The task row stays as a
-    /// tombstone: state [`TaskState::Deleted`], keeping its id, kind, owner,
-    /// request id, revision, profile, attempts and `created_at`; its request
-    /// hash, metadata, error, `threshold_version`, claim, pin and
-    /// `finished_at` cleared, and `updated_at` now (when it was deleted,
-    /// which retention goes by). With its claim cleared, no runner's fenced
-    /// write lands any more. `None` when there is no such task. Idempotent:
-    /// the row of a tombstone is left as it is, and data still stored for it
-    /// is removed (`deleted_now: false` when there was none).
+    /// Deletes a task: removes its input, results, samples, outbox row,
+    /// judgement and refs, and the cache entries (content entries and URL
+    /// hints) of its results' content hashes, of the texts its results hold
+    /// (the whole text and each part read from a video's frames) and of its
+    /// subject's texts. A stored subject that can't be read is logged and
+    /// doesn't stop the delete.
+    ///
+    /// Every judge the task is a source of loses its copy of it, so a judge
+    /// still running can't finish with that copy
+    /// ([`Finished::CopyGone`]). Those judges change in nothing else: one that
+    /// has finished keeps its judgement and `updated_at`.
+    ///
+    /// The task row stays as a tombstone: state [`TaskState::Deleted`],
+    /// keeping its id, kind, owner, request id, class, revision, profile,
+    /// attempts and `created_at`, and of a Judge task also its judge, its
+    /// subject key hash, its secret id and its request hash, which are keyed.
+    /// Its metadata, error, `threshold_version`, claim, pin, deadline and
+    /// `finished_at` are cleared, and so is a Classify's request hash;
+    /// `updated_at` is now (when it was deleted, which retention goes by).
+    /// With its claim cleared, no runner's fenced write lands any more. `None`
+    /// when there is no such task. Idempotent: the row of a tombstone is left
+    /// as it is, and data still stored for it is removed (`deleted_now: false`
+    /// when there was none).
     ///
     /// SQLite does it in one transaction. SurrealDB makes the tombstone
     /// first, in a small write that a run's frequent writes can't keep
@@ -103,8 +114,9 @@ pub trait TaskStore: Send + Sync {
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>>;
 
     /// Removes finished tasks, and tombstones of deleted ones, last updated
-    /// before `cutoff_unix_secs`, with their input, results, samples and
-    /// outbox rows. Cache entries and plan revisions stay. Returns the number
+    /// before `cutoff_unix_secs`, with their input, results, samples,
+    /// outbox row, judgement and refs. Cache entries, plan revisions and the
+    /// copies judges have of a removed task stay. Returns the number
     /// of tasks removed.
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64>;
 }

@@ -1,12 +1,7 @@
 use apollo_domain::slot::{Slot, Unit};
 
+use super::UnitExt;
 use crate::error::{Result, StorageError};
-
-/// The prefix of a part's `unit` column: `part:<index>`.
-const PART: &str = "part:";
-
-/// The prefix of a named field's `unit` column: `field:<index>`.
-const FIELD: &str = "field:";
 
 pub(crate) trait SlotExt: Sized {
     /// The `unit` and `step` columns of `results` and `samples`.
@@ -19,19 +14,11 @@ pub(crate) trait SlotExt: Sized {
 impl SlotExt for Slot {
     fn columns(&self) -> (String, String) {
         let Slot::Unit { unit, step } = self;
-        let unit = match unit {
-            Unit::Part(index) => format!("{PART}{index}"),
-            Unit::Field(index) => format!("{FIELD}{index}"),
-        };
-        (unit, step.to_string())
+        (unit.column(), step.to_string())
     }
 
     fn from_columns(unit: &str, step: &str) -> Result<Self> {
-        let index_after = |prefix: &str| unit.strip_prefix(prefix)?.parse::<u32>().ok();
-        let unit = index_after(PART)
-            .map(Unit::Part)
-            .or_else(|| index_after(FIELD).map(Unit::Field))
-            .ok_or_else(|| StorageError::Corrupt(format!("the unit `{unit}`")))?;
+        let unit = Unit::from_column(unit)?;
         let step = step
             .parse()
             .map_err(|e| StorageError::Corrupt(format!("the step `{step}`: {e}")))?;

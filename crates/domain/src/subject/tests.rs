@@ -312,6 +312,31 @@ fn a_source_copy_round_trips_and_only_one_for_an_llm_judge_has_keys_for_labels_a
 }
 
 #[test]
+fn a_readings_times_survive_storage_bit_for_bit() {
+    // Frame times of a 29.97 fps video: a parser that isn't exact changes only
+    // some of them.
+    for time in (0..10_000).map(|frame| f64::from(frame) * 1001.0 / 30_000.0) {
+        let stored = CopiedReading {
+            start: Some(time),
+            end: Some(time),
+            ..reading()
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+        let read: CopiedReading = serde_json::from_str(&json).unwrap();
+        for read in [read.start, read.end] {
+            assert_eq!(read.map(f64::to_bits), Some(time.to_bits()), "{json}");
+        }
+    }
+}
+
+#[test]
+fn only_a_text_part_has_a_text_of_its_own() {
+    assert_eq!(PartContent::Text("hi".into()).text(), Some("hi"));
+    assert_eq!(PartContent::Text(String::new()).text(), Some(""));
+    assert_eq!(PartContent::Source("task-1".into()).text(), None);
+}
+
+#[test]
 fn a_subjects_content_hashes_cover_its_fields_and_text_parts_each_text_once() {
     let subject = Subject {
         fields: vec![field("name", "one"), field("bio", "two")],

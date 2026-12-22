@@ -1,5 +1,6 @@
 //! The content and URL caches.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,8 +8,9 @@ use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease};
+use apollo_storage::{Fence, Lease, StorageError};
 
+use super::tasks::assert_hides;
 use super::{Backend, Raw, on_every_backend};
 
 const TOKEN: &str = "claim-1";
@@ -254,6 +256,127 @@ async fn an_entry_stored_before_fresh_after_is_a_miss() {
                 backend.name
             );
         }
+    })
+    .await;
+}
+
+/// Sets the stored output of the `cache` entries of `content_hash`.
+async fn plant_cached(backend: &Backend, content_hash: &str, output_json: &str) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            let planted = sqlx::query("UPDATE cache SET output_json = ? WHERE content_hash = ?")
+                .bind(output_json)
+                .bind(content_hash)
+                .execute(pool)
+                .await
+                .unwrap();
+            assert_eq!(planted.rows_affected(), 1);
+        }
+        Raw::Surreal { client, .. } => {
+            let planted: Vec<String> = client
+                .query(
+                    "UPDATE cache SET output_json = $output WHERE content_hash = $hash
+                     RETURN VALUE output_json",
+                )
+                .bind(("output", output_json.to_string()))
+                .bind(("hash", content_hash.to_string()))
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            assert_eq!(planted, [output_json]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn many_lookups_in_one_read_find_what_single_lookups_find() {
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        let put = async |hash: &str, model: &str, sr1: &str, said: &str| {
+            store
+                .cache_store("t1", hash, model, sr1, &text(said), Fence::Unchecked)
+                .await
+                .unwrap();
+        };
+        // Of every 7 hashes: an old entry, an entry of another model, one of
+        // another `sr1`, a miss, and 3 fresh hits.
+        let hash = |i: usize| format!("c{i}");
+        for i in (0..700).filter(|i| i % 7 == 0) {
+            put(&hash(i), "m", "s", "old").await;
+        }
+        let old = now() - 3600;
+        age_all(&backend, "cache", old).await;
+        for i in 0..700 {
+            match i % 7 {
+                0 | 3 => {}
+                1 => put(&hash(i), "other", "s", "another model").await,
+                2 => put(&hash(i), "m", "other", "another sr1").await,
+                _ => put(&hash(i), "m", "s", &format!("text {i}")).await,
+            }
+        }
+
+        let all: Vec<String> = (0..700).map(hash).collect();
+        let repeated: Vec<String> = [4, 0, 4, 3, 3, 5, 0].map(hash).to_vec();
+        for hashes in [&[][..], &all[4..5], &all[3..4], &repeated, &all] {
+            for (model, sr1, fresh_after) in [
+                ("m", "s", 0),
+                ("m", "s", old),
+                ("m", "s", old + 1),
+                ("other", "s", 0),
+                ("m", "other", 0),
+                ("none", "s", 0),
+            ] {
+                let mut single = BTreeMap::new();
+                for hash in hashes {
+                    let hit = store.cache_lookup(hash, model, sr1, fresh_after).await;
+                    if let Some(value) = hit.unwrap() {
+                        single.insert(hash.clone(), value);
+                    }
+                }
+                let many = store
+                    .cache_lookup_many(hashes, model, sr1, fresh_after)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    many,
+                    single,
+                    "{}: {} hashes, ({model}, {sr1}, {fresh_after})",
+                    backend.name,
+                    hashes.len()
+                );
+            }
+        }
+        for (fresh_after, hits) in [(0, 400), (old + 1, 300)] {
+            let many = store.cache_lookup_many(&all, "m", "s", fresh_after).await;
+            assert_eq!(many.unwrap().len(), hits, "{}", backend.name);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cached_output_that_cant_be_read_fails_many_lookups_without_its_text() {
+    const MARKER: &str = "secret words";
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        for hash in ["c1", "c2"] {
+            store
+                .cache_store("t1", hash, "m", "s", &text("a"), Fence::Unchecked)
+                .await
+                .unwrap();
+        }
+        plant_cached(&backend, "c2", &format!(r#"{{"Text":"{MARKER}"}}"#)).await;
+        let hashes = ["c1".to_string(), "c2".to_string()];
+        let many = store.cache_lookup_many(&hashes, "m", "s", 0).await;
+        let single = store.cache_lookup("c2", "m", "s", 0).await;
+        let error = many.unwrap_err();
+        assert!(matches!(error, StorageError::Serde(_)), "{error:?}");
+        assert_eq!(error.to_string(), single.unwrap_err().to_string());
+        assert_hides(&error, MARKER);
+        // The entry fails only the lookups that ask for it.
+        let other = store.cache_lookup_many(&hashes[..1], "m", "s", 0).await;
+        assert_eq!(other.unwrap().len(), 1, "{}", backend.name);
     })
     .await;
 }

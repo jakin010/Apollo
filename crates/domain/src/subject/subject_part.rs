@@ -27,6 +27,16 @@ pub enum PartContent {
     Source(String),
 }
 
+impl PartContent {
+    /// The part's own text; `None` when a task's results stand for it.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Source(_) => None,
+        }
+    }
+}
+
 impl fmt::Debug for SubjectPart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {

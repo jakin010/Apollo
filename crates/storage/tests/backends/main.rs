@@ -14,6 +14,8 @@ mod auth;
 mod blocklist;
 mod cache;
 mod deletes;
+mod judge_deletes;
+mod judge_reads;
 mod judges;
 mod leases;
 mod migration;
@@ -22,6 +24,8 @@ mod outbox;
 mod results;
 mod revisions;
 mod samples;
+mod subject_secret;
+mod subjects;
 mod surreal_outage;
 mod tasks;
 
@@ -37,6 +41,8 @@ use apollo_storage::StorageError;
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+
+use migration::{Dump, dump_sqlite, dump_surreal};
 
 /// One backend's new, migrated store, and what a test needs to look under it.
 pub(crate) struct Backend {
@@ -104,6 +110,32 @@ impl Backend {
             .into_iter()
             .collect(),
             Raw::Surreal { client, .. } => surreal_tables(client).await,
+        }
+    }
+
+    pub(crate) async fn dump(&self) -> Dump {
+        match &self.raw {
+            Raw::Sqlite { pool, .. } => dump_sqlite(pool).await,
+            Raw::Surreal { client, .. } => dump_surreal(client).await,
+        }
+    }
+
+    /// Runs the statement of this database, as nothing in the store would.
+    pub(crate) async fn execute(&self, sqlite: &str, surreal: &str) {
+        match &self.raw {
+            Raw::Sqlite { pool, .. } => {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sqlite.to_string()))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            Raw::Surreal { client, .. } => {
+                client
+                    .query(surreal.to_string())
+                    .await
+                    .and_then(surrealdb::IndexedResults::check)
+                    .unwrap();
+            }
         }
     }
 }

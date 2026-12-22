@@ -6,7 +6,7 @@ use apollo_storage::Fence;
 use super::results::{TOKEN, changes, claimed_task, clear_claim, refuse, slot};
 use super::{Backend, on_every_backend};
 
-fn sample(index: u32, start: f64, end: f64, score: f32) -> Sample {
+pub(crate) fn sample(index: u32, start: f64, end: f64, score: f32) -> Sample {
     Sample {
         index,
         start,

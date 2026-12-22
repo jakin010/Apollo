@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::UnitRef;
+use crate::ExactF64;
 
 /// A field or part's place in the order to review the subject in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,8 +29,8 @@ pub struct ReviewLabel {
     /// The scan stopped early, so a later sample could have scored higher.
     pub partial: bool,
     /// For a video, where the score was reached, in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ExactF64")]
     pub start: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ExactF64")]
     pub end: Option<f64>,
 }

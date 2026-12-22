@@ -10,6 +10,7 @@ mod bind;
 mod blocklist;
 mod cache;
 mod clock;
+mod judgement;
 mod lease;
 mod outbox;
 mod result;
@@ -17,8 +18,11 @@ mod revision;
 mod sample;
 mod schema;
 mod sqlite_storage;
+mod subject;
+mod subject_secret;
 mod task;
 mod task_input;
+mod task_ref;
 #[cfg(test)]
 mod tests;
 

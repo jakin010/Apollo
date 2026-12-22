@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -26,6 +27,28 @@ impl CacheStore for SqliteStorage {
         .fetch_optional(&self.pool)
         .await?;
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    async fn cache_lookup_many(
+        &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<BTreeMap<String, Value>> {
+        if content_hashes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT content_hash, output_json FROM cache
+             WHERE content_hash IN (SELECT value FROM json_each(?))
+                AND model = ? AND sr1 = ? AND created_at >= ?",
+        )
+        .bind(serde_json::to_string(content_hashes)?)
+        .bind(model)
+        .bind(sr1)
+        .bind(fresh_after)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(hash, json)| Ok((hash, serde_json::from_str(&json)?)))
+            .collect()
     }
 
     async fn cache_store(

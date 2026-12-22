@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 use apollo_domain::Input;
@@ -42,6 +43,24 @@ impl TaskSpec {
         }
     }
 
+    /// The [`Subject::content_hashes`] of the stored `spec_json` of the task
+    /// `task_id`; none for an input. One that can't be read has none either and
+    /// is logged, so that it never stops a delete.
+    pub(crate) fn stored_content_hashes(task_id: &str, json: &str) -> BTreeSet<String> {
+        match Self::from_stored(task_id, json) {
+            Ok(Self::Subject(subject)) => subject.content_hashes(),
+            Ok(Self::Input(_)) => BTreeSet::new(),
+            Err(_) => {
+                tracing::warn!(
+                    task = %task_id,
+                    "the stored input of a task being deleted can't be read; \
+                     cache entries of its texts may stay"
+                );
+                BTreeSet::new()
+            }
+        }
+    }
+
     pub(crate) fn to_json(&self) -> Result<String> {
         Ok(match self {
             Self::Input(input) => serde_json::to_string(input)?,
@@ -76,7 +95,7 @@ impl fmt::Debug for TaskSpec {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use apollo_domain::subject::{AttributeValue, PartContent, SubjectField, SubjectPart};
     use apollo_domain::{MediaKind, Url};
@@ -185,6 +204,22 @@ mod tests {
                 matches!(&error, StorageError::Corrupt(m) if m == message),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_readable_subject_has_content_hashes() {
+        let hashes = |json: &str| TaskSpec::stored_content_hashes("x", json);
+        let stored = TaskSpec::from(subject()).to_json().unwrap();
+        let expected = subject().content_hashes();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(hashes(&stored), expected);
+        for json in [
+            r#"{"Text":"t"}"#,
+            r#"{"Subject":{"fields":[{"na"#,
+            "not JSON",
+        ] {
+            assert_eq!(hashes(json), BTreeSet::new(), "{json}");
         }
     }
 

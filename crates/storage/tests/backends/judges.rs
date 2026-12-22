@@ -30,11 +30,11 @@ use super::{Backend, Raw, on_every_backend};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
-fn classify(id: &str) -> Task {
+pub(super) fn classify(id: &str) -> Task {
     Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None)
 }
 
-fn judge_task(id: &str) -> Task {
+pub(super) fn judge_task(id: &str) -> Task {
     Task {
         judge: Some("spam".parse().unwrap()),
         class: WorkClass::Bulk,
@@ -43,7 +43,7 @@ fn judge_task(id: &str) -> Task {
 }
 
 /// A field, a text part, a part per source and attributes of every type.
-fn subject(sources: &[&str]) -> Subject {
+pub(super) fn subject(sources: &[&str]) -> Subject {
     let mut parts = vec![SubjectPart {
         id: "post-1".parse().unwrap(),
         role: "post".into(),
@@ -77,7 +77,7 @@ fn subject(sources: &[&str]) -> Subject {
     }
 }
 
-fn copy() -> SourceCopy {
+pub(super) fn copy() -> SourceCopy {
     SourceCopy {
         kind: MediaKind::Image,
         results: vec![CopiedResult {
@@ -99,7 +99,7 @@ fn copy() -> SourceCopy {
     }
 }
 
-fn source_ref(part: u32, source_id: &str) -> TaskRef {
+pub(super) fn source_ref(part: u32, source_id: &str) -> TaskRef {
     TaskRef {
         part,
         source_id: source_id.into(),
@@ -107,7 +107,7 @@ fn source_ref(part: u32, source_id: &str) -> TaskRef {
     }
 }
 
-fn new_judge(refs: Vec<TaskRef>) -> NewJudge {
+pub(super) fn new_judge(refs: Vec<TaskRef>) -> NewJudge {
     let secret = SubjectSecret::for_try();
     NewJudge {
         subject_key_hash: secret.subject_key_hash("user-1"),
@@ -117,7 +117,7 @@ fn new_judge(refs: Vec<TaskRef>) -> NewJudge {
     }
 }
 
-async fn create_judge(store: &dyn Storage, id: &str, refs: Vec<TaskRef>) {
+pub(super) async fn create_judge(store: &dyn Storage, id: &str, refs: Vec<TaskRef>) {
     store
         .create_task(
             &judge_task(id),
@@ -131,14 +131,16 @@ async fn create_judge(store: &dyn Storage, id: &str, refs: Vec<TaskRef>) {
 }
 
 /// A stored Classify task a judge can refer to.
-async fn create_source(store: &dyn Storage, id: &str) {
+pub(super) async fn create_source(store: &dyn Storage, id: &str) {
     store
         .create_plain(&classify(id), Input::Text("t".into()), None)
         .await;
 }
 
 /// The refs stored for the task `id`, in part order: part, source and copy.
-async fn stored_refs(backend: &Backend, id: &str) -> Vec<(i64, String, Option<SourceCopy>)> {
+pub(super) async fn stored_refs(
+    backend: &Backend, id: &str,
+) -> Vec<(i64, String, Option<SourceCopy>)> {
     let rows: Vec<(i64, String, Option<String>)> = match &backend.raw {
         Raw::Sqlite { pool, .. } => sqlx::query_as(
             "SELECT part, source_id, copy_json FROM task_refs WHERE task_id = ? ORDER BY part",
@@ -181,7 +183,7 @@ async fn stored_refs(backend: &Backend, id: &str) -> Vec<(i64, String, Option<So
 }
 
 /// The keyed hash and the secret's id in the task `id`'s row.
-async fn stored_hashes(backend: &Backend, id: &str) -> (Option<String>, Option<String>) {
+pub(super) async fn stored_hashes(backend: &Backend, id: &str) -> (Option<String>, Option<String>) {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
             sqlx::query_as("SELECT subject_key_hash, secret_id FROM tasks WHERE id = ?")
@@ -228,7 +230,7 @@ async fn deadline_in(backend: &Backend, id: &str) -> Option<i64> {
 }
 
 /// Sets an integer column of the task `id`, `deadline_at` in milliseconds.
-async fn plant(backend: &Backend, id: &str, column: &str, value: i64) {
+pub(super) async fn plant(backend: &Backend, id: &str, column: &str, value: i64) {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
             let planted = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -261,8 +263,8 @@ async fn plant(backend: &Backend, id: &str, column: &str, value: i64) {
     }
 }
 
-/// Removes the source's copy from every judge.
-// The store's own delete doesn't do this yet.
+/// Removes the source's copy from every judge, as a delete of it does; the
+/// source needn't be stored.
 async fn clear_copies(backend: &Backend, source_id: &str) {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
@@ -284,7 +286,7 @@ async fn clear_copies(backend: &Backend, source_id: &str) {
 }
 
 /// The ids of every stored task, tombstones included.
-async fn task_ids(backend: &Backend) -> Vec<String> {
+pub(super) async fn task_ids(backend: &Backend) -> Vec<String> {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => sqlx::query_scalar("SELECT id FROM tasks ORDER BY id")
             .fetch_all(pool)
@@ -301,7 +303,9 @@ async fn task_ids(backend: &Backend) -> Vec<String> {
 
 /// Runs both at once; which one starts first, and by how much, changes by
 /// round.
-async fn race<A, B>(round: u64, a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
+pub(super) async fn race<A, B>(
+    round: u64, a: impl Future<Output = A>, b: impl Future<Output = B>,
+) -> (A, B) {
     let (a_after, b_after) = match round % 3 {
         0 => (0, 0),
         1 => (0, round * 20),
@@ -572,10 +576,7 @@ async fn a_create_racing_the_delete_of_its_source_never_ends_with_a_copy() {
             race(
                 round,
                 create_judge(store, &judge, vec![source_ref(0, &source)]),
-                async {
-                    store.delete_task(&source).await.unwrap().unwrap();
-                    clear_copies(&backend, &source).await;
-                },
+                async { store.delete_task(&source).await.unwrap().unwrap() },
             )
             .await;
             assert_eq!(
@@ -656,7 +657,7 @@ async fn judges_over_the_same_300_sources_created_at_once_all_land() {
 
 /// A judge task `id` claimed as [`TOKEN`], over the sources `s0`, `s1` and
 /// `s2`, which aren't stored. It has the copies of the first two.
-async fn claimed_judge(backend: &Backend, id: &str) {
+pub(super) async fn claimed_judge(backend: &Backend, id: &str) {
     let refs = vec![
         source_ref(1, "s0"),
         source_ref(2, "s1"),
@@ -665,11 +666,17 @@ async fn claimed_judge(backend: &Backend, id: &str) {
             ..source_ref(3, "s2")
         },
     ];
+    claimed_judge_with(backend, id, refs).await;
+}
+
+/// A judge task `id` claimed as [`TOKEN`], with these refs.
+pub(super) async fn claimed_judge_with(backend: &Backend, id: &str, refs: Vec<TaskRef>) {
+    let sources: Vec<&str> = refs.iter().map(|r| r.source_id.as_str()).collect();
     backend
         .store
         .create_task(
             &judge_task(id),
-            &TaskInput::new(subject(&["s0", "s1", "s2"])),
+            &TaskInput::new(subject(&sources)),
             Some(&new_judge(refs)),
             Some(&lease(TOKEN)),
             None,
@@ -679,7 +686,7 @@ async fn claimed_judge(backend: &Backend, id: &str) {
 }
 
 /// A judgement that reached `tier`, with numbers no short decimal gives.
-fn judgement(tier: &str) -> Judgement {
+pub(super) fn judgement(tier: &str) -> Judgement {
     Judgement {
         sets: vec![JudgedSet {
             id: "harm".into(),
@@ -717,7 +724,7 @@ fn judgement(tier: &str) -> Judgement {
 }
 
 /// A completed finish with the judgement `tier`.
-fn judged(tier: &str) -> Finish {
+pub(super) fn judged(tier: &str) -> Finish {
     Finish {
         judgement: Some(judgement(tier)),
         ..Finish::new(TaskState::Completed)
@@ -725,7 +732,7 @@ fn judged(tier: &str) -> Finish {
 }
 
 /// Finishes the task `id` under [`TOKEN`], its event pending.
-async fn finish(backend: &Backend, id: &str, finish: &Finish) -> Finished {
+pub(super) async fn finish(backend: &Backend, id: &str, finish: &Finish) -> Finished {
     backend
         .store
         .finish_task(
@@ -739,7 +746,7 @@ async fn finish(backend: &Backend, id: &str, finish: &Finish) -> Finished {
 }
 
 /// The JSON of the judgements stored for the task `id`.
-async fn stored_judgements(backend: &Backend, id: &str) -> Vec<String> {
+pub(super) async fn stored_judgements(backend: &Backend, id: &str) -> Vec<String> {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
             sqlx::query_scalar("SELECT judgement_json FROM judgements WHERE task_id = ?")
@@ -779,7 +786,7 @@ async fn cancel_requested(backend: &Backend, id: &str) -> bool {
 }
 
 /// Asserts that the task `id` is as `before`, with no judgement and no event.
-async fn assert_unfinished(backend: &Backend, id: &str, before: &(Task, (i64, i64))) {
+pub(super) async fn assert_unfinished(backend: &Backend, id: &str, before: &(Task, (i64, i64))) {
     let name = backend.name;
     assert_eq!(before.0.state, TaskState::Queued, "{name}: {id}");
     assert_eq!(&task_and_changes(backend, id).await, before, "{name}: {id}");
@@ -791,7 +798,7 @@ async fn assert_unfinished(backend: &Backend, id: &str, before: &(Task, (i64, i6
     assert_eq!(outbox_rows(backend, id).await, [], "{name}: {id}");
 }
 
-async fn task_and_changes(backend: &Backend, id: &str) -> (Task, (i64, i64)) {
+pub(super) async fn task_and_changes(backend: &Backend, id: &str) -> (Task, (i64, i64)) {
     let task = backend.store.get_task(id).await.unwrap().unwrap();
     (task, changes(backend, id).await)
 }
@@ -1070,75 +1077,87 @@ async fn of_a_cancel_racing_a_finish_unless_cancelled_exactly_one_wins() {
     .await;
 }
 
-/// Removes the copy of the judge `id`'s part 1, as a delete of its source
-/// does. Returns the state the judge had in the same transaction.
-async fn clear_copy_seeing_state(backend: &Backend, id: &str) -> String {
+/// Makes the database note, in the table `losses`, the state a judge has when
+/// it loses a copy, in the transaction that takes it.
+async fn note_losses(backend: &Backend) {
+    backend
+        .execute(
+            "CREATE TABLE losses (task_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+             CREATE TRIGGER note_loss AFTER UPDATE OF copy_json ON task_refs
+             WHEN OLD.copy_json IS NOT NULL AND NEW.copy_json IS NULL
+             BEGIN
+                 INSERT INTO losses SELECT id, state FROM tasks WHERE id = NEW.task_id;
+             END;",
+            "DEFINE TABLE losses SCHEMALESS;
+             DEFINE EVENT note_loss ON TABLE task_refs
+             WHEN $event = 'UPDATE' AND $before.copy_json != NONE AND $after.copy_json = NONE
+             THEN {
+                 CREATE type::record('losses', $after.task_id)
+                     SET state = type::record('tasks', $after.task_id).state
+             };",
+        )
+        .await;
+}
+
+/// The state [`note_losses`] noted for the judge `id`.
+async fn state_at_the_loss(backend: &Backend, id: &str) -> String {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-            sqlx::query("UPDATE task_refs SET copy_json = NULL WHERE task_id = ? AND part = 1")
+            sqlx::query_scalar("SELECT state FROM losses WHERE task_id = ?")
                 .bind(id)
-                .execute(&mut *tx)
+                .fetch_one(pool)
                 .await
-                .unwrap();
-            let state = sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
-            tx.commit().await.unwrap();
-            state
+                .unwrap()
         }
-        Raw::Surreal { client, .. } => {
-            for _ in 0..50 {
-                let cleared = client
-                    .query(
-                        "{
-                            UPDATE type::record('task_refs', [$id, 1]) SET copy_json = NONE
-                                RETURN NONE;
-                            RETURN type::record('tasks', $id).state;
-                        }",
-                    )
-                    .bind(("id", id.to_string()))
-                    .await
-                    .and_then(|mut response| response.take::<Option<String>>(0));
-                match cleared {
-                    Ok(state) => return state.unwrap(),
-                    Err(e) if e.to_string().contains("conflict") => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                    Err(e) => panic!("clearing a copy of `{id}`: {e}"),
-                }
-            }
-            panic!("clearing a copy of `{id}` kept conflicting");
-        }
+        Raw::Surreal { client, .. } => client
+            .query("RETURN type::record('losses', $id).state")
+            .bind(("id", id.to_string()))
+            .await
+            .unwrap()
+            .take::<Option<String>>(0)
+            .unwrap()
+            .unwrap(),
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_finish_racing_the_loss_of_a_copy_counted_it_or_finds_it_gone() {
+async fn a_finish_racing_the_delete_of_a_source_counted_its_copy_or_finds_it_gone() {
     on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        note_losses(&backend).await;
         let using_both = Finish {
             copies: Some(2),
             ..judged("high")
         };
-        for round in 0..100 {
+        let step = match backend.raw {
+            Raw::Sqlite { .. } => Duration::ZERO,
+            Raw::Surreal { .. } => Duration::from_millis(3),
+        };
+        for round in 0u32..150 {
             let id = format!("j{round}");
-            claimed_judge(&backend, &id).await;
-            let (finished, state_at_the_loss) = race(
-                round,
-                finish(&backend, &id, &using_both),
-                clear_copy_seeing_state(&backend, &id),
-            )
-            .await;
+            let source = format!("s{round}");
+            create_source(store, &source).await;
+            let refs = vec![source_ref(1, &source), source_ref(2, "never-stored")];
+            claimed_judge_with(&backend, &id, refs).await;
+            // SurrealDB takes the copies in the delete's second step, so only
+            // a finish that starts well after the delete can come second.
+            let finishing = async {
+                tokio::time::sleep(step * (round % 15)).await;
+                finish(&backend, &id, &using_both).await
+            };
+            let (finished, deleted) =
+                race(u64::from(round), finishing, store.delete_task(&source)).await;
+            assert!(deleted.unwrap().unwrap().deleted_now);
             // Written only when the copy was lost after the finish.
-            let expected = match state_at_the_loss.as_str() {
+            let expected = match state_at_the_loss(&backend, &id).await.as_str() {
                 "completed" => Finished::Written,
                 _ => Finished::CopyGone,
             };
             assert_eq!(finished, expected, "{} round {round}", backend.name);
+            assert_eq!(stored_refs(&backend, &id).await[0].2, None);
+            let judgements = stored_judgements(&backend, &id).await.len();
             assert_eq!(
-                stored_judgements(&backend, &id).await.len(),
+                judgements,
                 usize::from(finished == Finished::Written),
                 "{} round {round}",
                 backend.name

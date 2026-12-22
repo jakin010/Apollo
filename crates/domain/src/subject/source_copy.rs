@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::ReadState;
+use crate::ExactF64;
 use crate::model::ModelName;
 use crate::plan::StepName;
 use crate::task::MediaKind;
@@ -52,9 +53,9 @@ pub struct CopiedReading {
     /// The scan stopped early, so a later sample could have scored higher.
     pub partial: bool,
     /// For a video, where the score was reached, in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ExactF64")]
     pub start: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ExactF64")]
     pub end: Option<f64>,
 }
 

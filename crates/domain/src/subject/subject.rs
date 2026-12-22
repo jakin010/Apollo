@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AttributeValue, PartContent, SubjectField, SubjectPart};
+use super::{AttributeValue, SubjectField, SubjectPart};
 use crate::value::text_hash;
 
 /// What a Judge request describes, such as a profile with its posts.
@@ -21,10 +21,7 @@ impl Subject {
     /// each field's and each text part's.
     pub fn content_hashes(&self) -> BTreeSet<String> {
         let fields = self.fields.iter().map(|field| field.text.as_str());
-        let parts = self.parts.iter().filter_map(|part| match &part.content {
-            PartContent::Text(text) => Some(text.as_str()),
-            PartContent::Source(_) => None,
-        });
+        let parts = self.parts.iter().filter_map(|part| part.content.text());
         fields.chain(parts).map(text_hash).collect()
     }
 }

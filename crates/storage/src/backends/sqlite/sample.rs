@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
 
 use apollo_domain::slot::Slot;
 use apollo_domain::value::{Classification, Sample};
@@ -69,18 +70,19 @@ impl SampleStore for SqliteStorage {
         .bind(step)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|row| {
-                let output_json: String = row.try_get("output_json")?;
-                let classification: Classification = serde_json::from_str(&output_json)?;
-                let sample = Sample {
-                    index: row.try_get::<i64, _>("idx")?.stored()?,
-                    start: row.try_get("start_secs")?,
-                    end: row.try_get("end_secs")?,
-                    classification,
-                };
-                Ok((sample, row.try_get("mr1")?))
-            })
-            .collect()
+        rows.iter().map(sample_from).collect()
     }
+}
+
+/// A sample from its row of `samples`, and the `mr1` it was made under.
+pub(super) fn sample_from(row: &SqliteRow) -> Result<(Sample, Option<String>)> {
+    let output_json: String = row.try_get("output_json")?;
+    let classification: Classification = serde_json::from_str(&output_json)?;
+    let sample = Sample {
+        index: row.try_get::<i64, _>("idx")?.stored()?,
+        start: row.try_get("start_secs")?,
+        end: row.try_get("end_secs")?,
+        classification,
+    };
+    Ok((sample, row.try_get("mr1")?))
 }

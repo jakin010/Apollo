@@ -255,9 +255,9 @@ CREATE outbox:finished SET task_id = 'finished', state = 'completed', target = '
 "#;
 
 /// Every table's rows, each as text, by key.
-type Dump = BTreeMap<String, Vec<String>>;
+pub(crate) type Dump = BTreeMap<String, Vec<String>>;
 
-async fn dump_sqlite(pool: &SqlitePool) -> Dump {
+pub(crate) async fn dump_sqlite(pool: &SqlitePool) -> Dump {
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT m.name, (SELECT group_concat('quote(' || name || ')', ' || '','' || ')
                          FROM pragma_table_info(m.name))
@@ -278,7 +278,7 @@ async fn dump_sqlite(pool: &SqlitePool) -> Dump {
     dump
 }
 
-async fn dump_surreal(client: &Surreal<Any>) -> Dump {
+pub(crate) async fn dump_surreal(client: &Surreal<Any>) -> Dump {
     let mut dump = Dump::new();
     for table in surreal_tables(client).await {
         let rows: Vec<SurrealValue> = client

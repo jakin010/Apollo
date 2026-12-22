@@ -1,6 +1,7 @@
 use apollo_domain::subject::SourceCopy;
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
+use crate::ext::StoredIntExt;
 
 /// A source of a Judge task: the Classify task one part of its subject refers
 /// to, and what the judge keeps of it.
@@ -14,6 +15,21 @@ pub struct TaskRef {
 }
 
 impl TaskRef {
+    /// The `part`, `source_id` and `copy_json` stored for the task `task_id`
+    /// read back.
+    pub(crate) fn from_stored(
+        task_id: &str, part: i64, source_id: String, copy_json: Option<&str>,
+    ) -> Result<Self> {
+        Ok(Self {
+            part: part.stored()?,
+            source_id,
+            copy: copy_json
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| StorageError::unreadable(task_id, "copy of a source"))?,
+        })
+    }
+
     pub(crate) fn copy_json(&self) -> Result<Option<String>> {
         Ok(self.copy.as_ref().map(serde_json::to_string).transpose()?)
     }

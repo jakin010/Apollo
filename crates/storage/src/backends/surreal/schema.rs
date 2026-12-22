@@ -12,8 +12,9 @@
 //! `url_cache:[url_hash, model, sr1]`. The key's parts are stored as fields
 //! too, so queries select them back without parsing record ids.
 //!
-//! There are no foreign keys: a task's delete removes its `task_inputs`,
-//! `results`, `samples` and `outbox` records itself.
+//! There are no foreign keys: a task's delete and purge remove its
+//! `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task_refs`
+//! records themselves.
 
 /// Tables of the item-era store. A database that holds one was written by the
 /// legacy store, which this schema does not migrate.

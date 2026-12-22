@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 
 use apollo_domain::SystemTimeExt;
-use apollo_domain::slot::Slot;
+use apollo_domain::slot::{Slot, Unit};
 
 use super::SurrealStorage;
 use super::conflict::retry_conflicts;
@@ -11,6 +11,7 @@ use super::dto::ResultRow;
 use crate::Fence;
 use crate::dto::Update;
 use crate::error::Result;
+use crate::ext::UnitExt;
 use crate::store::ResultStore;
 
 /// Writes `$rows` to the task `$task_id` while its claim is `$fence`, and
@@ -26,6 +27,18 @@ const WRITE_BATCH: &str = "
                 UPSERT $slot CONTENT $row RETURN NONE;
             };
         };
+        UPDATE type::record('tasks', $task_id) SET changes += 1, updated_at = $ts RETURN NONE;
+        true
+    } ELSE { false }
+";
+
+/// Removes the results of the units `$units` of the task `$task_id`, fenced
+/// and marked as [`WRITE_BATCH`] is. The write to the task record makes a
+/// delete of the task at the same moment conflict with it.
+const CLEAR_RESULTS: &str = "
+    IF type::record('tasks', $task_id).id != NONE
+        AND ($fence = NONE OR type::record('tasks', $task_id).claim = $fence) {
+        DELETE results WHERE task_id = $task_id AND unit IN $units RETURN NONE;
         UPDATE type::record('tasks', $task_id) SET changes += 1, updated_at = $ts RETURN NONE;
         true
     } ELSE { false }
@@ -55,6 +68,25 @@ impl ResultStore for SurrealStorage {
         })
         .await?;
         Ok(written == Some(true))
+    }
+
+    async fn clear_results(&self, task_id: &str, fence: Fence<'_>, units: &[Unit]) -> Result<bool> {
+        if units.is_empty() {
+            return Ok(false);
+        }
+        let units: Vec<String> = units.iter().map(UnitExt::column).collect();
+        let cleared = retry_conflicts(|| async {
+            self.db
+                .query(CLEAR_RESULTS)
+                .bind(("units", units.clone()))
+                .bind(("task_id", task_id.to_string()))
+                .bind(("fence", fence.token().map(str::to_string)))
+                .bind(("ts", SystemTime::now().unix_secs()))
+                .await?
+                .take::<Option<bool>>(0)
+        })
+        .await?;
+        Ok(cleared == Some(true))
     }
 
     async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>> {

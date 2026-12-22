@@ -27,12 +27,20 @@ impl TaskInput {
     ) -> Result<Self> {
         Ok(Self {
             input: TaskSpec::from_stored(task_id, spec_json)?,
-            passthrough: match passthrough_json {
-                Some(json) => serde_json::from_str(json)
-                    .map_err(|_| StorageError::unreadable(task_id, "passthrough"))?,
-                None => BTreeMap::new(),
-            },
+            passthrough: Self::passthrough_from_stored(task_id, passthrough_json)?,
         })
+    }
+
+    /// The stored `passthrough_json` of the task `task_id` read back: empty
+    /// when `None`.
+    pub(crate) fn passthrough_from_stored(
+        task_id: &str, json: Option<&str>,
+    ) -> Result<BTreeMap<String, String>> {
+        match json {
+            Some(json) => serde_json::from_str(json)
+                .map_err(|_| StorageError::unreadable(task_id, "passthrough")),
+            None => Ok(BTreeMap::new()),
+        }
     }
 
     pub(crate) fn spec_json(&self) -> Result<String> {

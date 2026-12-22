@@ -1,6 +1,7 @@
 use super::{
-    AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
-    SampleStore, TaskInputStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
+    RevisionStore, SampleStore, SubjectSecretStore, SubjectStore, TaskInputStore, TaskRefStore,
+    TaskStore,
 };
 
 /// Every concern of the store in one trait, implemented for each type that
@@ -8,6 +9,10 @@ use super::{
 pub trait Storage:
     TaskStore
     + TaskInputStore
+    + TaskRefStore
+    + JudgementStore
+    + SubjectStore
+    + SubjectSecretStore
     + RevisionStore
     + ResultStore
     + SampleStore
@@ -22,6 +27,10 @@ pub trait Storage:
 impl<S> Storage for S where
     S: TaskStore
         + TaskInputStore
+        + TaskRefStore
+        + JudgementStore
+        + SubjectStore
+        + SubjectSecretStore
         + RevisionStore
         + ResultStore
         + SampleStore

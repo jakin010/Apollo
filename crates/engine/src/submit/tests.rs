@@ -395,8 +395,8 @@ async fn concurrent_identical_submits_of_one_request_id_get_one_task() {
         assert!(!stored.existing && stored.claim.is_some());
         assert!(loser.existing && loser.claim.is_none());
         // The loser's create met the stored request_id, and it looked the
-        // task up again (task_by_request, get_task).
-        assert_eq!(calls, 8);
+        // task up again (task_by_request).
+        assert_eq!(calls, 7);
     })
     .await;
 }
@@ -464,8 +464,8 @@ async fn of_concurrent_submits_of_one_request_id_with_other_content_one_conflict
             "{refused:?}"
         );
         // The conflict came from the create's request_id check, then its
-        // lookup (task_by_request, get_task).
-        assert_eq!(calls, 8);
+        // lookup (task_by_request).
+        assert_eq!(calls, 7);
     })
     .await;
 }

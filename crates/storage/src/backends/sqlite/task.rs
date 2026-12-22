@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
+use apollo_domain::privacy::SecretId;
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
@@ -14,7 +15,7 @@ use super::bind::Bind;
 use super::clock::now_ms;
 use crate::dto::{
     DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
-    TaskQuery,
+    TaskQuery, TaskSpec,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
@@ -25,6 +26,14 @@ use crate::{Delivery, Fence, Lease};
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
     metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at,
     judge, class, deadline_at";
+
+/// The assignments that make a row of `tasks` a tombstone; binds the time now.
+/// A Judge's request hash is keyed, so it stays.
+pub(super) const SET_TOMBSTONE: &str = "state = 'deleted',
+    request_hash = CASE kind WHEN 'judge' THEN request_hash END,
+    metadata_json = NULL, error = NULL, threshold_version = NULL, claim = NULL,
+    claimed_by = NULL, lease_until = NULL, pin = NULL, deadline_at = NULL,
+    finished_at = NULL, updated_at = ?";
 
 #[async_trait]
 impl TaskStore for SqliteStorage {
@@ -133,20 +142,22 @@ impl TaskStore for SqliteStorage {
         // `owner IS ?` would use neither partial unique index, so each owner
         // case names its own.
         let query = match owner {
-            Some(owner) => sqlx::query_as(
-                "SELECT id, request_hash FROM tasks WHERE owner = ? AND request_id = ?",
+            Some(owner) => sqlx::query(
+                "SELECT id, kind, state, request_hash, secret_id FROM tasks
+                 WHERE owner = ? AND request_id = ?",
             )
             .bind(owner),
-            None => sqlx::query_as(
-                "SELECT id, request_hash FROM tasks WHERE owner IS NULL AND request_id = ?",
+            None => sqlx::query(
+                "SELECT id, kind, state, request_hash, secret_id FROM tasks
+                 WHERE owner IS NULL AND request_id = ?",
             ),
         };
-        let row: Option<(String, Option<String>)> =
-            query.bind(request_id).fetch_optional(&self.pool).await?;
-        Ok(row.map(|(task_id, request_hash)| RequestMatch {
-            task_id,
-            request_hash,
-        }))
+        query
+            .bind(request_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|row| request_match_from(&row))
+            .transpose()
     }
 
     async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage> {
@@ -380,6 +391,12 @@ impl TaskStore for SqliteStorage {
                 .iter()
                 .flat_map(|json| TextOutput::stored_content_hashes(json)),
         );
+        // Its own texts too: `clear_results` may have removed the results that
+        // named them.
+        hashes.extend(
+            spec.iter()
+                .flat_map(|json| TaskSpec::stored_content_hashes(id, json)),
+        );
         // The tombstone keeps its row, so the cascades don't remove these.
         let mut removed = 0;
         for stmt in [
@@ -387,6 +404,11 @@ impl TaskStore for SqliteStorage {
             "DELETE FROM results WHERE task_id = ?",
             "DELETE FROM task_inputs WHERE task_id = ?",
             "DELETE FROM outbox WHERE task_id = ?",
+            "DELETE FROM judgements WHERE task_id = ?",
+            "DELETE FROM task_refs WHERE task_id = ?",
+            // What the judges it is a source of copied from it.
+            "UPDATE task_refs SET copy_json = NULL
+             WHERE source_id = ? AND copy_json IS NOT NULL",
         ] {
             removed += sqlx::query(stmt)
                 .bind(id)
@@ -395,13 +417,9 @@ impl TaskStore for SqliteStorage {
                 .rows_affected();
         }
         if !entombed {
-            sqlx::query(
-                "UPDATE tasks SET state = ?, request_hash = NULL, metadata_json = NULL,
-                    error = NULL, threshold_version = NULL, claim = NULL, claimed_by = NULL,
-                    lease_until = NULL, pin = NULL, finished_at = NULL, updated_at = ?
-                 WHERE id = ?",
-            )
-            .bind(TaskState::Deleted.as_str())
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE tasks SET {SET_TOMBSTONE} WHERE id = ?"
+            )))
             .bind(SystemTime::now().unix_secs())
             .bind(id)
             .execute(&mut *tx)
@@ -434,7 +452,7 @@ impl TaskStore for SqliteStorage {
     }
 
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64> {
-        // The task's input, results, samples and outbox row cascade.
+        // Every row the task owns cascades. The copies judges have of it stay.
         let res = sqlx::query(
             "DELETE FROM tasks
              WHERE state IN ('completed', 'failed', 'cancelled', 'deleted') AND updated_at < ?",
@@ -444,6 +462,23 @@ impl TaskStore for SqliteStorage {
         .await?;
         Ok(res.rows_affected())
     }
+}
+
+fn request_match_from(row: &SqliteRow) -> Result<RequestMatch> {
+    let state: TaskState = row.try_get::<String, _>("state")?.parse()?;
+    let task_id: String = row.try_get("id")?;
+    let secret_id = row
+        .try_get::<Option<String>, _>("secret_id")?
+        .map(SecretId::try_from)
+        .transpose()
+        .map_err(|_| StorageError::unreadable(&task_id, "secret id"))?;
+    Ok(RequestMatch {
+        task_id,
+        kind: row.try_get::<String, _>("kind")?.parse()?,
+        deleted: state == TaskState::Deleted,
+        request_hash: row.try_get("request_hash")?,
+        secret_id,
+    })
 }
 
 /// A task from its row of [`TASK_COLUMNS`], without results.

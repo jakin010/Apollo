@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -60,6 +61,33 @@ impl CacheStore for SurrealStorage {
         Ok(row
             .map(|row| serde_json::from_str(&row.output_json))
             .transpose()?)
+    }
+
+    async fn cache_lookup_many(
+        &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<BTreeMap<String, Value>> {
+        if content_hashes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keys: Vec<Vec<String>> = content_hashes
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|hash| key(hash, model, sr1))
+            .collect();
+        let rows: Vec<CacheRow> = self
+            .db
+            .query(
+                "SELECT content_hash, model, sr1, output_json, created_at
+                 FROM $keys.map(|$key| type::record('cache', $key)) WHERE created_at >= $fresh",
+            )
+            .bind(("keys", keys))
+            .bind(("fresh", fresh_after))
+            .await?
+            .take(0)?;
+        rows.into_iter()
+            .map(|row| Ok((row.content_hash, serde_json::from_str(&row.output_json)?)))
+            .collect()
     }
 
     async fn cache_store(
