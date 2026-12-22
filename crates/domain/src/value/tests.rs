@@ -2,7 +2,12 @@ use std::collections::BTreeSet;
 
 use crate::Aggregation;
 
-use super::{Classification, Prediction, TextOutput, TimedText, Value};
+use super::{Classification, Confirm, Prediction, TextOutput, TimedText, Value};
+
+const RULE: Confirm = Confirm {
+    frames: 1,
+    window: 0.25,
+};
 
 fn p(label: u32, score: f32) -> Prediction {
     Prediction::new(label, "", score)
@@ -203,4 +208,55 @@ fn a_nan_score_sorts_first_and_survives_the_cut() {
     );
     let kept: Vec<u32> = c.predictions.iter().map(|p| p.label).collect();
     assert_eq!(kept, [1, 4, 2, 7, 6]);
+}
+
+#[test]
+fn a_lone_spike_is_not_confirmed_and_counts_as_its_surroundings() {
+    // 0.9 at 5.0 with neighbours at 0.2 / 0.05: unconfirmed, scores as 0.2.
+    let scored = [(4.75, 0.2), (5.0, 0.9), (5.25, 0.05), (9.0, 0.6)];
+    assert!(!RULE.is_confirmed(&scored, 1, 0.85));
+    assert!(!RULE.any_confirmed(&scored, 0.85));
+    let eff = RULE.confirmed_scores(&scored, 0.85);
+    assert_eq!(eff, vec![0.2, 0.2, 0.05, 0.6]);
+}
+
+#[test]
+fn a_supported_trigger_is_confirmed_and_keeps_its_score() {
+    // Two adjacent frames above the threshold confirm each other; a frame
+    // just outside the window does not count.
+    let scored = [(5.0, 0.95), (5.2, 0.9), (5.6, 0.99)];
+    assert!(RULE.is_confirmed(&scored, 0, 0.85));
+    assert!(RULE.is_confirmed(&scored, 1, 0.85));
+    assert!(!RULE.is_confirmed(&scored, 2, 0.85));
+    let eff = RULE.confirmed_scores(&scored, 0.85);
+    assert_eq!(&eff[..2], &[0.95, 0.9]);
+    assert!(eff[2] < 0.85);
+}
+
+#[test]
+fn a_scan_without_frames_confirms_nothing() {
+    assert!(!RULE.any_confirmed(&[], 0.85));
+    assert!(RULE.confirmed_scores(&[], 0.85).is_empty());
+}
+
+#[test]
+fn one_frame_alone_counts_as_zero_from_the_threshold_on_and_keeps_a_lower_score() {
+    assert_eq!(RULE.confirmed_scores(&[(5.0, 0.85)], 0.85), [0.0]);
+    assert_eq!(RULE.confirmed_scores(&[(5.0, 0.84)], 0.85), [0.84]);
+}
+
+#[test]
+fn frames_exactly_the_window_apart_confirm_each_other() {
+    let scored = [(5.0, 0.9), (5.25, 0.85)];
+    assert!(RULE.any_confirmed(&scored, 0.85));
+    assert_eq!(RULE.confirmed_scores(&scored, 0.85), [0.9, 0.85]);
+    let further = [(5.0, 0.9), (5.25_f64.next_up(), 0.85)];
+    assert_eq!(RULE.confirmed_scores(&further, 0.85), [0.0, 0.0]);
+}
+
+#[test]
+fn a_confirmation_rule_reads_back_as_it_was_stored() {
+    let json = serde_json::to_string(&RULE).unwrap();
+    assert_eq!(json, r#"{"frames":1,"window":0.25}"#);
+    assert_eq!(serde_json::from_str::<Confirm>(&json).unwrap(), RULE);
 }

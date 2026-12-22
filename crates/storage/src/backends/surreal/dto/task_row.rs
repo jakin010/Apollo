@@ -1,6 +1,6 @@
 use surrealdb::types::SurrealValue;
 
-use apollo_domain::task::{RunProfile, Task, TaskKind};
+use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_domain::{TaskError, TaskState};
 
 use crate::error::{Result, StorageError};
@@ -53,8 +53,13 @@ impl TryFrom<TaskRow> for Task {
                 .profile
                 .parse::<RunProfile>()
                 .map_err(|e| StorageError::Corrupt(e.to_string()))?,
+            class: WorkClass::Interactive,
+            judge: None,
+            deadline_at: None,
             metadata: Task::metadata_from_stored(&row.key, row.metadata_json.as_deref())?,
             results: Vec::new(),
+            field_names: Vec::new(),
+            judgement: None,
             stopped_by: None,
             threshold_version: row.threshold_version.map(i64::stored).transpose()?,
             error: row.error.map(TaskError::from_stored),

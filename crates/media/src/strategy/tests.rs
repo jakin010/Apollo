@@ -1,9 +1,11 @@
 use apollo_config::{SamplingKind, SamplingStep};
+use apollo_domain::value::Confirm;
 
 use super::planner::within_budget;
-use super::{Confirm, DEDUPE_TOLERANCE, MAX_PLANNED_FRAMES, Planner};
+use super::{DEDUPE_TOLERANCE, MAX_PLANNED_FRAMES, Planner};
 use crate::dto::FrameRef;
 use crate::error::MediaError;
+use crate::ext::ConfirmExt;
 use crate::ffmpeg::VideoInfo;
 use crate::share::VideoShare;
 use crate::testing::{have_ffmpeg, sample_share};
@@ -359,24 +361,9 @@ fn targets_stay_in_the_video_and_never_cascade() {
 }
 
 #[test]
-fn a_lone_spike_is_not_confirmed_and_counts_as_its_surroundings() {
-    // 0.9 at 5.0 with neighbours at 0.2 / 0.05: unconfirmed, scores as 0.2.
-    let scored = [(4.75, 0.2), (5.0, 0.9), (5.25, 0.05), (9.0, 0.6)];
-    assert!(!RULE.is_confirmed(&scored, 1, 0.85));
-    assert!(!RULE.any_confirmed(&scored, 0.85));
-    let eff = RULE.confirmed_scores(&scored, 0.85);
-    assert_eq!(eff, vec![0.2, 0.2, 0.05, 0.6]);
-}
-
-#[test]
-fn a_supported_trigger_is_confirmed_and_keeps_its_score() {
-    // Two adjacent frames above the threshold confirm each other; a frame
-    // just outside the window does not count.
-    let scored = [(5.0, 0.95), (5.2, 0.9), (5.6, 0.99)];
-    assert!(RULE.is_confirmed(&scored, 0, 0.85));
-    assert!(RULE.is_confirmed(&scored, 1, 0.85));
-    assert!(!RULE.is_confirmed(&scored, 2, 0.85));
-    let eff = RULE.confirmed_scores(&scored, 0.85);
-    assert_eq!(&eff[..2], &[0.95, 0.9]);
-    assert!(eff[2] < 0.85);
+fn the_indices_of_stored_confirmation_frames_stay_as_they_are() {
+    assert_eq!(Confirm::INDEX_BASE, 2_147_483_648);
+    assert_eq!(Confirm::MAX_TARGETS, 16);
+    assert!(!Confirm::is_confirmation_frame(2_147_483_647));
+    assert!(Confirm::is_confirmation_frame(2_147_483_648));
 }

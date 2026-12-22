@@ -86,7 +86,8 @@ impl<'a> PartRun<'a> {
         task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a Path,
         cancel: &'a CancelToken, services: &'a RunServices,
     ) -> Self {
-        let Unit::Part(part) = unit;
+        // A field is text, which has no frames to place: its seed is never read.
+        let (Unit::Part(index) | Unit::Field(index)) = unit;
         Self {
             unit,
             input,
@@ -94,7 +95,7 @@ impl<'a> PartRun<'a> {
             uploads,
             cancel,
             services,
-            seed: scan_seed(task_id, part),
+            seed: scan_seed(task_id, index),
             fetched: OnceCell::new(),
             slots: BTreeMap::new(),
         }

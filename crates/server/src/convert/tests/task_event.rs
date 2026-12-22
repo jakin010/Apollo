@@ -41,6 +41,7 @@ fn a_finished_event_carries_the_task_in_the_default_view_with_its_metadata() {
             nanos: 0
         })
     );
+    assert!(sent.passthrough.is_empty());
     let task = sent.task.unwrap();
     assert_eq!(task, task_to_proto(event.task, View::Default, 0));
     assert_eq!(task.metadata["ref"], "42");

@@ -7,6 +7,7 @@ fn the_reply_lists_the_models_in_the_engines_order() {
     let reply = catalog_reply_to_proto(vec![entry("b"), entry("a")]);
     let names: Vec<_> = reply.models.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["b", "a"]);
+    assert!(reply.judges.is_empty());
 }
 
 #[test]

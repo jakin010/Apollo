@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, TaskState};
+use apollo_domain::slot::Unit;
+use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, TaskState, WorkClass};
 use apollo_domain::value::Value;
 use apollo_proto as pb;
 
@@ -85,6 +86,60 @@ fn a_populated_task_carries_every_field_in_each_view() {
         let pdq = pt.results[1].value.as_ref().unwrap();
         assert_eq!((pdq.hashes.len(), pdq.matches.len()), (1, 2), "{view:?}");
     }
+}
+
+#[test]
+fn a_classify_task_is_interactive_without_judge_deadline_or_judgement() {
+    let pt = task_to_proto(finished(), View::Full, 0);
+    assert_eq!(pt.class(), pb::WorkClass::Interactive);
+    assert_eq!(pt.judge, "");
+    assert_eq!(pt.deadline_at, None);
+    assert_eq!(pt.judgement, None);
+}
+
+#[test]
+fn a_judge_task_carries_its_judge_class_and_deadline() {
+    let mut task = Task::new("j1", TaskKind::Judge, "rev-1", RunProfile::Normal, None);
+    task.judge = Some("profiles".parse().unwrap());
+    task.class = WorkClass::Bulk;
+    task.deadline_at = Some(600);
+    let pt = task_to_proto(task, View::Default, 0);
+    assert_eq!(pt.kind(), pb::TaskKind::Judge);
+    assert_eq!(pt.class(), pb::WorkClass::Bulk);
+    assert_eq!(pt.judge, "profiles");
+    assert_eq!(
+        pt.deadline_at,
+        Some(pb::Timestamp {
+            seconds: 600,
+            nanos: 0
+        })
+    );
+}
+
+#[test]
+fn results_of_fields_carry_the_names_the_task_has() {
+    let mut task = finished();
+    task.results = [Unit::Part(0), Unit::Field(0), Unit::Field(1)]
+        .map(|unit| {
+            let mut result = queued("toxic", "toxic");
+            result.unit = unit;
+            result
+        })
+        .into();
+    task.field_names = vec!["title".parse().unwrap(), "body".parse().unwrap()];
+    let kinds: Vec<_> = task_to_proto(task, View::Default, 0)
+        .results
+        .into_iter()
+        .map(|result| result.unit.and_then(|unit| unit.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Some(pb::unit::Kind::Part(0)),
+            Some(pb::unit::Kind::Field("title".into())),
+            Some(pb::unit::Kind::Field("body".into())),
+        ]
+    );
 }
 
 #[test]

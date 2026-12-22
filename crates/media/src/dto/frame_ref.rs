@@ -1,6 +1,7 @@
 use apollo_domain::Sample;
+use apollo_domain::value::Confirm;
 
-use crate::strategy::Confirm;
+use crate::ext::ConfirmExt;
 
 /// A frame to classify: its ordinal `index` (assigned after cross-step dedupe in
 /// [`crate::Planner`]), `timestamp` in seconds, and whether it is a

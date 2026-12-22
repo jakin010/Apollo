@@ -3,14 +3,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{RequestKey, RunProfile, StepResult, TaskError, TaskKind, TaskState};
+use super::{RequestKey, RunProfile, StepResult, TaskError, TaskKind, TaskState, WorkClass};
+use crate::judgement::Judgement;
 use crate::plan::StepName;
+use crate::subject::{FieldName, JudgeName};
 
 /// The longest a `Classify` may wait for its task (`wait_seconds`).
 pub const MAX_WAIT_SECONDS: u32 = 300;
 
-/// A submitted unit of work: one plan revision run over the task's input,
-/// with a result per step and unit.
+/// A submitted unit of work: a plan run over an input, or a judge over a
+/// subject, with a result per step and unit.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -27,10 +29,22 @@ pub struct Task {
     /// The hash of the compiled plan the task runs.
     pub revision: String,
     pub profile: RunProfile,
+    #[serde(default)]
+    pub class: WorkClass,
+    /// The judge a Judge task runs.
+    pub judge: Option<JudgeName>,
+    /// Unix seconds. A Judge task that has not finished by then fails.
+    pub deadline_at: Option<i64>,
     /// The client's metadata, echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
     /// One per step and unit, in plan order.
     pub results: Vec<StepResult>,
+    /// The names behind `Unit::Field` in the results, by index: the policy's
+    /// `fields`. Empty for Classify, and not a column.
+    #[serde(default)]
+    pub field_names: Vec<FieldName>,
+    /// What a Judge task concluded.
+    pub judgement: Option<Judgement>,
     /// The step whose `stop_if` gate fired, skipping the later stages.
     pub stopped_by: Option<StepName>,
     /// The version of the thresholds `triggered` and segments were worked
@@ -50,9 +64,9 @@ pub struct Task {
 }
 
 impl Task {
-    /// A freshly submitted task: queued, with no results, metadata or
-    /// idempotency key (set those fields directly if needed). Storage fills
-    /// in the timestamps.
+    /// A freshly submitted interactive task: queued, with no results,
+    /// metadata, idempotency key, judge or deadline (set those fields directly
+    /// if needed). Storage fills in the timestamps.
     pub fn new(
         id: impl Into<String>, kind: TaskKind, revision: impl Into<String>, profile: RunProfile,
         owner: Option<String>,
@@ -66,8 +80,13 @@ impl Task {
             request_hash: None,
             revision: revision.into(),
             profile,
+            class: WorkClass::default(),
+            judge: None,
+            deadline_at: None,
             metadata: BTreeMap::new(),
             results: Vec::new(),
+            field_names: Vec::new(),
+            judgement: None,
             stopped_by: None,
             threshold_version: None,
             error: None,
@@ -98,8 +117,13 @@ impl fmt::Debug for Task {
             request_hash,
             revision,
             profile,
+            class,
+            judge,
+            deadline_at,
             metadata,
             results,
+            field_names,
+            judgement,
             stopped_by,
             threshold_version,
             error,
@@ -117,8 +141,13 @@ impl fmt::Debug for Task {
             .field("request_hash", request_hash)
             .field("revision", revision)
             .field("profile", profile)
+            .field("class", class)
+            .field("judge", judge)
+            .field("deadline_at", deadline_at)
             .field("metadata", &metadata.len())
             .field("results", results)
+            .field("field_names", field_names)
+            .field("judgement", judgement)
             .field("stopped_by", stopped_by)
             .field("threshold_version", threshold_version)
             .field("error", error)

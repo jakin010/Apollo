@@ -8,7 +8,7 @@ import "common.proto";
 // Catalog service — implemented by the apollo server.
 //
 // The models this instance has configured, as plans and Classify requests
-// name them.
+// name them, and its judges.
 // =============================================================================
 
 service Catalog {
@@ -19,6 +19,7 @@ message CatalogRequest {}
 
 message CatalogReply {
   repeated CatalogModel models = 1;
+  repeated CatalogJudge judges = 2;
 }
 
 message CatalogModel {
@@ -49,4 +50,52 @@ message CatalogModel {
 message Label {
   uint32 id = 1;
   string name = 2;
+}
+
+// A judge, and what a request to it can hold.
+message CatalogJudge {
+  // The judge's name, as configured.
+  string name = 1;
+  JudgeState state = 2;
+  // The names of the text fields it takes.
+  repeated string fields = 3;
+  // The roles its parts can have.
+  repeated string roles = 4;
+  repeated CatalogAttribute attributes = 5;
+  // The label sets it answers with, in the policy's order.
+  repeated CatalogSet sets = 6;
+}
+
+enum JudgeState {
+  JUDGE_STATE_UNSPECIFIED = 0;
+  // It takes requests.
+  JUDGE_STATE_READY = 1;
+  // A model it needs is still loading.
+  JUDGE_STATE_LOADING = 2;
+  // It can't run on this instance.
+  JUDGE_STATE_UNAVAILABLE = 3;
+}
+
+message CatalogAttribute {
+  string name = 1;
+  AttributeType type = 2;
+}
+
+// The type of an attribute's value.
+enum AttributeType {
+  ATTRIBUTE_TYPE_UNSPECIFIED = 0;
+  ATTRIBUTE_TYPE_INTEGER = 1;
+  ATTRIBUTE_TYPE_NUMBER = 2;
+  ATTRIBUTE_TYPE_BOOLEAN = 3;
+  ATTRIBUTE_TYPE_TEXT = 4;
+}
+
+message CatalogSet {
+  string id = 1;
+  SetKind kind = 2;
+  SetAbout about = 3;
+  // In the policy's order.
+  repeated string label_ids = 4;
+  // A single set's abstain label; empty for a multi set.
+  string abstain_id = 5;
 }

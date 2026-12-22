@@ -234,6 +234,7 @@ impl Catalog for Fake {
                 revision: "main".into(),
                 device: "cpu".into(),
             }],
+            judges: Vec::new(),
         }))
     }
 }

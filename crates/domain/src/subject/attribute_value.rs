@@ -1,0 +1,50 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// A typed fact about a subject.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeValue {
+    Integer(i64),
+    /// Finite: JSON has no form for any other number.
+    Number(f64),
+    Boolean(bool),
+    Text(String),
+}
+
+/// The type a policy declares for an attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeType {
+    Integer,
+    Number,
+    Boolean,
+    Text,
+}
+
+impl AttributeValue {
+    pub fn kind(&self) -> AttributeType {
+        match self {
+            Self::Integer(_) => AttributeType::Integer,
+            Self::Number(_) => AttributeType::Number,
+            Self::Boolean(_) => AttributeType::Boolean,
+            Self::Text(_) => AttributeType::Text,
+        }
+    }
+}
+
+// The value is the caller's: only its type is shown, and a text's size.
+impl fmt::Debug for AttributeValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Integer(_) => f.write_str("Integer"),
+            Self::Number(_) => f.write_str("Number"),
+            Self::Boolean(_) => f.write_str("Boolean"),
+            Self::Text(text) => f
+                .debug_tuple("Text")
+                .field(&format_args!("{} bytes", text.len()))
+                .finish(),
+        }
+    }
+}

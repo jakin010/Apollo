@@ -159,6 +159,71 @@ message ClassifyChunk {
   }
 }
 
+// One subject to judge: its text fields, its parts, and facts about it.
+message JudgeRequest {
+  // The judge to run, by its configured name.
+  string judge = 1;
+  // Your key for the subject; DeleteSubjectRequest takes the same. Required.
+  string subject_key = 2;
+  // In your order, which breaks ties in the review order.
+  repeated SubjectField fields = 3;
+  repeated Part parts = 4;
+  map<string, AttributeValue> attributes = 5;
+  // Echoed back unchanged on the task and in webhooks.
+  map<string, string> metadata = 6;
+  // Returned in webhooks only.
+  map<string, string> passthrough = 7;
+  // Idempotency key, as in ClassifyRequest.
+  string request_id = 8;
+  // Wait up to this many seconds for the task to finish before returning, as
+  // in ClassifyRequest.
+  uint32 wait_seconds = 9;
+  // The task fails when it has not finished after this many seconds. 0 = the
+  // judge's default.
+  uint32 deadline_seconds = 10;
+}
+
+// A text of the subject, under a name the judge's policy declares.
+message SubjectField {
+  string name = 1;
+  string text = 2;
+}
+
+// Something that belongs to the subject, such as a post, a comment or a
+// photo.
+message Part {
+  // Your id for the part.
+  string id = 1;
+  // A role the judge's policy declares.
+  string role = 2;
+  // The part this one belongs to, by its id; empty for none.
+  string parent_id = 3;
+  google.protobuf.Timestamp created_at = 4;
+  oneof content {
+    string text = 5;
+    // The id of a finished Classify task of an image or a video.
+    string task_ref = 6;
+  }
+}
+
+// A typed fact about the subject.
+message AttributeValue {
+  oneof value {
+    int64 integer = 1;
+    double number = 2;
+    bool boolean = 3;
+    string text = 4;
+  }
+}
+
+message DeleteSubjectRequest {
+  string subject_key = 1;
+  // Empty = every judge.
+  string judge = 2;
+  // Delete only Judge tasks, not the Classify tasks their parts refer to.
+  bool keep_sources = 3;
+}
+
 message GetTaskRequest {
   string task_id = 1;
   TaskView view = 2;
@@ -198,6 +263,18 @@ message ListTasksReply {
   repeated Task tasks = 1;
   // Pass as `page_token` for the next page; empty on the last page.
   string next_page_token = 2;
+}
+
+message DeleteSubjectReply {
+  // The Judge tasks this call deleted.
+  repeated string task_ids = 1;
+  // The sources this call deleted.
+  repeated string source_ids = 2;
+  // Something was left: call again.
+  bool more = 3;
+  // How many of the caller's Judge tasks were made under an earlier secret, so
+  // they can't be matched to a key.
+  uint64 earlier_secret_tasks = 4;
 }
 
 // One message of a Watch stream.

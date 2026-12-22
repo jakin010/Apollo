@@ -4,8 +4,8 @@ use apollo_domain::TaskError;
 use apollo_domain::plan::ValueRef;
 use apollo_domain::slot::Unit;
 use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_domain::value::{Classification, Prediction, Sample, Scan, TextOutput, Value};
-use apollo_media::Confirm;
+use apollo_domain::value::{Classification, Confirm, Prediction, Sample, Scan, TextOutput, Value};
+use apollo_media::ConfirmExt;
 
 use crate::ext::ModelConfigExt;
 use crate::runner::{ScanAssembly, ScanView};

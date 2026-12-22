@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 
 use apollo_config::{StrategyConfig, TriggerConfig};
 use apollo_domain::value::{
-    Aggregation, Classification, ListMatch, PerceptualHash, Sample, Scan, Segment,
+    Aggregation, Classification, Confirm, ListMatch, PerceptualHash, Sample, Scan, Segment,
 };
 use apollo_inference::PdqHash;
-use apollo_media::Confirm;
 
 /// How a scan's samples roll up: the aggregation and confirmation rule of
 /// the view it was scanned under, and the media's length (the last
@@ -22,7 +21,7 @@ impl ScanView {
     pub(crate) fn frames(strategy: &StrategyConfig, duration: f64) -> Self {
         Self {
             aggregation: strategy.aggregation,
-            rule: Confirm::from_strategy(strategy),
+            rule: strategy.confirm(),
             duration,
         }
     }

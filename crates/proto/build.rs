@@ -37,6 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // deterministic (entries sorted by key): webhook signatures cover the
     // encoded bytes, and a receiver can reproduce them by re-encoding.
     //
+    // The messages that carry a subject's texts, attributes and key get no
+    // `Debug`, so none can be printed or logged.
+    //
     // `double_must_use` (clippy >= 1.99) flags the `#[must_use]` that
     // `async_trait` puts on the generated service-trait methods; it is generated
     // code we do not control, so the lint is allowed on those traits only.
@@ -44,6 +47,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .btree_map(".")
+        .skip_debug([
+            ".apollo.v1.JudgeRequest",
+            ".apollo.v1.SubjectField",
+            ".apollo.v1.Part",
+            ".apollo.v1.AttributeValue",
+            ".apollo.v1.DeleteSubjectRequest",
+        ])
         .trait_attribute(".", "#[allow(clippy::double_must_use)]")
         .compile_protos(
             &[

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum TaskKind {
     /// One plan over one input.
     Classify,
+    /// One judge over one subject.
+    Judge,
 }
 
 impl TaskKind {
@@ -15,6 +17,7 @@ impl TaskKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Classify => "classify",
+            Self::Judge => "judge",
         }
     }
 }
@@ -25,6 +28,7 @@ impl FromStr for TaskKind {
     fn from_str(s: &str) -> Result<Self, ParseTaskKindError> {
         match s {
             "classify" => Ok(Self::Classify),
+            "judge" => Ok(Self::Judge),
             _ => Err(ParseTaskKindError(s.to_string())),
         }
     }

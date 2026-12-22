@@ -1,4 +1,4 @@
-use apollo_domain::task::{ErrorKind, Progress, Task, TaskError, TaskKind, TaskState};
+use apollo_domain::task::{ErrorKind, Progress, Task, TaskError, TaskKind, TaskState, WorkClass};
 use apollo_proto as pb;
 
 use super::View;
@@ -16,8 +16,12 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         state,
         request_id,
         revision,
+        class,
+        judge,
+        deadline_at,
         metadata,
         results,
+        field_names,
         stopped_by,
         threshold_version,
         error,
@@ -34,8 +38,9 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         revision,
         results: results
             .into_iter()
-            .map(|result| step_result_to_proto(result, view))
+            .map(|result| step_result_to_proto(result, &field_names, view))
             .collect(),
+        judgement: None,
         stopped_by: stopped_by.map(String::from).unwrap_or_default(),
         threshold_version: threshold_version.unwrap_or_default(),
         metadata,
@@ -46,12 +51,23 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         updated_at: timestamp(updated_at),
         finished_at: finished_at.and_then(timestamp),
         progress: Some(progress_to_proto(progress)),
+        judge: judge.map(String::from).unwrap_or_default(),
+        class: work_class_to_proto(class) as i32,
+        deadline_at: deadline_at.and_then(timestamp),
     }
 }
 
 fn task_kind_to_proto(kind: TaskKind) -> pb::TaskKind {
     match kind {
         TaskKind::Classify => pb::TaskKind::Classify,
+        TaskKind::Judge => pb::TaskKind::Judge,
+    }
+}
+
+fn work_class_to_proto(class: WorkClass) -> pb::WorkClass {
+    match class {
+        WorkClass::Interactive => pb::WorkClass::Interactive,
+        WorkClass::Bulk => pb::WorkClass::Bulk,
     }
 }
 

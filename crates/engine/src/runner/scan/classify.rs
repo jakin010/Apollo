@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use apollo_domain::{DecodedImage, Sample};
-use apollo_media::{FrameRef, FrameRequest};
+use apollo_media::{ConfirmExt, FrameRef, FrameRequest};
 
 use super::frame_scan::FrameScan;
 use crate::error::EngineError;
@@ -111,8 +111,8 @@ impl FrameScan<'_> {
 
     /// Decides `candidates` (frames that reached the scan threshold) under
     /// the strategy's confirmation rule, first sampling around those the scan
-    /// has no frames near (see [`Confirm::targets`](apollo_media::Confirm::targets)).
-    /// Returns whether any is confirmed.
+    /// has no frames near (see [`ConfirmExt::targets`]). Returns whether any is
+    /// confirmed.
     pub(super) async fn confirm_candidates(
         &self, candidates: &[FrameRef], frames: &mut Vec<Sample>,
     ) -> Result<bool, EngineError> {

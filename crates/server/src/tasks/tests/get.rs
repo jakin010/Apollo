@@ -72,6 +72,8 @@ async fn default_leaves_out_the_samples_full_returns_them_and_current_thresholds
             assert_eq!(task.state(), apollo_proto::TaskState::Completed);
             assert_eq!(task.results.len(), 1);
         }
+        let row = node.store.get_task("v").await.unwrap().unwrap();
+        assert!(row.field_names.is_empty(), "{}", db.name);
 
         let stored = &default.results[0];
         assert!(stored.triggered.is_empty(), "{}: as stored", db.name);

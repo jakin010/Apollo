@@ -1,4 +1,5 @@
 use apollo_domain::plan::ValueRef;
+use apollo_domain::subject::FieldName;
 use apollo_domain::task::{SkipReason, StepResult, StepState};
 use apollo_proto as pb;
 
@@ -9,8 +10,10 @@ use super::value::{segment_to_proto, value_to_proto};
 
 /// One step's result. Its value, what fired, its model revision and
 /// `low_quality` are sent only once the step is done; a scan's per-sample
-/// results only in the FULL view.
-pub(crate) fn step_result_to_proto(result: StepResult, view: View) -> pb::StepResult {
+/// results only in the FULL view. `field_names` are the task's.
+pub(crate) fn step_result_to_proto(
+    result: StepResult, field_names: &[FieldName], view: View,
+) -> pb::StepResult {
     let StepResult {
         unit,
         step,
@@ -35,7 +38,7 @@ pub(crate) fn step_result_to_proto(result: StepResult, view: View) -> pb::StepRe
     };
     let with_samples = view == View::Full;
     pb::StepResult {
-        unit: Some(unit_to_proto(unit)),
+        unit: Some(unit_to_proto(unit, field_names)),
         step: step.into(),
         model: model.into(),
         from: from_to_proto(from),

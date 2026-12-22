@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use apollo_engine::EventKind;
 use apollo_engine::webhook::dto::TaskEvent;
 use apollo_proto as pb;
@@ -20,5 +22,6 @@ pub(crate) fn task_event_to_proto(event: &TaskEvent, sent_at: i64) -> pb::TaskEv
             seconds: sent_at,
             nanos: 0,
         }),
+        passthrough: BTreeMap::new(),
     }
 }

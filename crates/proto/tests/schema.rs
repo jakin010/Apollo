@@ -145,28 +145,33 @@ fn oneof_members(msg: &DescriptorProto, oneof: &str) -> Vec<String> {
         .collect()
 }
 
-/// Assert `msg` reserves exactly the field `number` under the name `name`.
-#[track_caller]
-fn reserved(msg: &DescriptorProto, number: i32, name: &str) {
-    let ranges: Vec<(i32, i32)> = msg
-        .reserved_range
+/// The names of the fields of `msg` that are marked `optional`.
+fn optionals(msg: &DescriptorProto) -> Vec<&str> {
+    msg.field
         .iter()
-        .map(|r| (r.start(), r.end()))
-        .collect();
-    assert_eq!(
-        ranges,
-        [(number, number + 1)],
-        "`{}` reserved numbers",
-        msg.name()
-    );
-    assert_eq!(msg.reserved_name, [name], "`{}` reserved names", msg.name());
-    assert!(
-        msg.field
-            .iter()
-            .all(|f| f.number() != number && f.name() != name),
-        "`{}` uses its reserved field",
-        msg.name()
-    );
+        .filter(|f| f.proto3_optional())
+        .map(FieldDescriptorProto::name)
+        .collect()
+}
+
+/// `root` and every message its fields lead to, by full name.
+fn reachable<'a>(
+    msgs: &'a BTreeMap<String, DescriptorProto>, root: &str,
+) -> BTreeMap<String, &'a DescriptorProto> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![root.to_string()];
+    while let Some(name) = open.pop() {
+        let msg = &msgs[&name];
+        if found.insert(name, msg).is_none() {
+            open.extend(
+                msg.field
+                    .iter()
+                    .filter(|f| f.r#type() == Type::Message)
+                    .map(|f| f.type_name().trim_start_matches('.').to_string()),
+            );
+        }
+    }
+    found
 }
 
 /// Assert an enum-typed field's number, referenced enum, and cardinality.
@@ -504,7 +509,13 @@ fn webhook_event() {
     message(&e["task"], 2, ".apollo.v1.Task", Optional);
     scalar(&e["attempt"], 3, Type::Uint32, Optional);
     message(&e["sent_at"], 4, ".google.protobuf.Timestamp", Optional);
-    assert_eq!(e.len(), 4);
+    message(
+        &e["passthrough"],
+        5,
+        ".apollo.v1.TaskEvent.PassthroughEntry",
+        Repeated,
+    );
+    assert_eq!(e.len(), 5);
 
     assert!(
         msgs["apollo.v1.Ack"].field.is_empty(),
@@ -633,13 +644,14 @@ fn tasks_task_and_step_results() {
     let msgs = all_messages();
 
     let task = &msgs["apollo.v1.Task"];
-    reserved(task, 6, "judgement");
+    assert!(task.reserved_range.is_empty() && task.reserved_name.is_empty());
     let t = fields_by_name(task);
     scalar(&t["id"], 1, Type::String, Optional);
     enumeration(&t["kind"], 2, ".apollo.v1.TaskKind", Optional);
     enumeration(&t["state"], 3, ".apollo.v1.TaskState", Optional);
     scalar(&t["revision"], 4, Type::String, Optional);
     message(&t["results"], 5, ".apollo.v1.StepResult", Repeated);
+    message(&t["judgement"], 6, ".apollo.v1.Judgement", Optional);
     scalar(&t["stopped_by"], 7, Type::String, Optional);
     scalar(&t["threshold_version"], 8, Type::Uint64, Optional);
     message(&t["metadata"], 9, ".apollo.v1.Task.MetadataEntry", Repeated);
@@ -655,7 +667,15 @@ fn tasks_task_and_step_results() {
         Optional,
     );
     message(&t["progress"], 16, ".apollo.v1.Progress", Optional);
-    assert_eq!(t.len(), 15);
+    scalar(&t["judge"], 17, Type::String, Optional);
+    enumeration(&t["class"], 18, ".apollo.v1.WorkClass", Optional);
+    message(
+        &t["deadline_at"],
+        19,
+        ".google.protobuf.Timestamp",
+        Optional,
+    );
+    assert_eq!(t.len(), 19);
 
     let p = fields_by_name(&msgs["apollo.v1.Progress"]);
     enumeration(&p["state"], 1, ".apollo.v1.TaskState", Optional);
@@ -665,11 +685,12 @@ fn tasks_task_and_step_results() {
     assert_eq!(p.len(), 4);
 
     let unit = &msgs["apollo.v1.Unit"];
-    reserved(unit, 2, "field");
-    assert_eq!(oneof_members(unit, "kind"), ["part"]);
+    assert!(unit.reserved_range.is_empty() && unit.reserved_name.is_empty());
+    assert_eq!(oneof_members(unit, "kind"), ["part", "field"]);
     let u = fields_by_name(unit);
     scalar(&u["part"], 1, Type::Uint32, Optional);
-    assert_eq!(u.len(), 1);
+    scalar(&u["field"], 2, Type::String, Optional);
+    assert_eq!(u.len(), 2);
 
     let r = fields_by_name(&msgs["apollo.v1.StepResult"]);
     message(&r["unit"], 1, ".apollo.v1.Unit", Optional);
@@ -719,7 +740,8 @@ fn catalog_messages() {
 
     let reply = fields_by_name(&msgs["apollo.v1.CatalogReply"]);
     message(&reply["models"], 1, ".apollo.v1.CatalogModel", Repeated);
-    assert_eq!(reply.len(), 1);
+    message(&reply["judges"], 2, ".apollo.v1.CatalogJudge", Repeated);
+    assert_eq!(reply.len(), 2);
 
     let m = fields_by_name(&msgs["apollo.v1.CatalogModel"]);
     scalar(&m["name"], 1, Type::String, Optional);
@@ -736,6 +758,238 @@ fn catalog_messages() {
     scalar(&l["id"], 1, Type::Uint32, Optional);
     scalar(&l["name"], 2, Type::String, Optional);
     assert_eq!(l.len(), 2);
+
+    let j = fields_by_name(&msgs["apollo.v1.CatalogJudge"]);
+    scalar(&j["name"], 1, Type::String, Optional);
+    enumeration(&j["state"], 2, ".apollo.v1.JudgeState", Optional);
+    scalar(&j["fields"], 3, Type::String, Repeated);
+    scalar(&j["roles"], 4, Type::String, Repeated);
+    message(&j["attributes"], 5, ".apollo.v1.CatalogAttribute", Repeated);
+    message(&j["sets"], 6, ".apollo.v1.CatalogSet", Repeated);
+    assert_eq!(j.len(), 6);
+
+    let a = fields_by_name(&msgs["apollo.v1.CatalogAttribute"]);
+    scalar(&a["name"], 1, Type::String, Optional);
+    enumeration(&a["type"], 2, ".apollo.v1.AttributeType", Optional);
+    assert_eq!(a.len(), 2);
+
+    let s = fields_by_name(&msgs["apollo.v1.CatalogSet"]);
+    scalar(&s["id"], 1, Type::String, Optional);
+    enumeration(&s["kind"], 2, ".apollo.v1.SetKind", Optional);
+    enumeration(&s["about"], 3, ".apollo.v1.SetAbout", Optional);
+    scalar(&s["label_ids"], 4, Type::String, Repeated);
+    scalar(&s["abstain_id"], 5, Type::String, Optional);
+    assert_eq!(s.len(), 5);
+}
+
+#[test]
+fn judge_and_delete_subject_requests() {
+    let msgs = all_messages();
+
+    let jr = fields_by_name(&msgs["apollo.v1.JudgeRequest"]);
+    scalar(&jr["judge"], 1, Type::String, Optional);
+    scalar(&jr["subject_key"], 2, Type::String, Optional);
+    message(&jr["fields"], 3, ".apollo.v1.SubjectField", Repeated);
+    message(&jr["parts"], 4, ".apollo.v1.Part", Repeated);
+    for (name, number, entry) in [
+        ("attributes", 5, "AttributesEntry"),
+        ("metadata", 6, "MetadataEntry"),
+        ("passthrough", 7, "PassthroughEntry"),
+    ] {
+        let entry = format!(".apollo.v1.JudgeRequest.{entry}");
+        message(&jr[name], number, &entry, Repeated);
+    }
+    scalar(&jr["request_id"], 8, Type::String, Optional);
+    scalar(&jr["wait_seconds"], 9, Type::Uint32, Optional);
+    scalar(&jr["deadline_seconds"], 10, Type::Uint32, Optional);
+    assert_eq!(jr.len(), 10);
+    let attributes = msgs["apollo.v1.JudgeRequest"]
+        .nested_type
+        .iter()
+        .find(|m| m.name() == "AttributesEntry")
+        .expect("the attributes map has an entry message");
+    message(
+        &fields_by_name(attributes)["value"],
+        2,
+        ".apollo.v1.AttributeValue",
+        Optional,
+    );
+
+    let sf = fields_by_name(&msgs["apollo.v1.SubjectField"]);
+    scalar(&sf["name"], 1, Type::String, Optional);
+    scalar(&sf["text"], 2, Type::String, Optional);
+    assert_eq!(sf.len(), 2);
+
+    let part = &msgs["apollo.v1.Part"];
+    assert_eq!(oneof_members(part, "content"), ["text", "task_ref"]);
+    let p = fields_by_name(part);
+    scalar(&p["id"], 1, Type::String, Optional);
+    scalar(&p["role"], 2, Type::String, Optional);
+    scalar(&p["parent_id"], 3, Type::String, Optional);
+    message(&p["created_at"], 4, ".google.protobuf.Timestamp", Optional);
+    scalar(&p["text"], 5, Type::String, Optional);
+    scalar(&p["task_ref"], 6, Type::String, Optional);
+    assert_eq!(p.len(), 6);
+
+    let value = &msgs["apollo.v1.AttributeValue"];
+    assert_eq!(
+        oneof_members(value, "value"),
+        ["integer", "number", "boolean", "text"]
+    );
+    let av = fields_by_name(value);
+    scalar(&av["integer"], 1, Type::Int64, Optional);
+    scalar(&av["number"], 2, Type::Double, Optional);
+    scalar(&av["boolean"], 3, Type::Bool, Optional);
+    scalar(&av["text"], 4, Type::String, Optional);
+    assert_eq!(av.len(), 4);
+
+    let ds = fields_by_name(&msgs["apollo.v1.DeleteSubjectRequest"]);
+    scalar(&ds["subject_key"], 1, Type::String, Optional);
+    scalar(&ds["judge"], 2, Type::String, Optional);
+    scalar(&ds["keep_sources"], 3, Type::Bool, Optional);
+    assert_eq!(ds.len(), 3);
+
+    let dr = fields_by_name(&msgs["apollo.v1.DeleteSubjectReply"]);
+    scalar(&dr["task_ids"], 1, Type::String, Repeated);
+    scalar(&dr["source_ids"], 2, Type::String, Repeated);
+    scalar(&dr["more"], 3, Type::Bool, Optional);
+    scalar(&dr["earlier_secret_tasks"], 4, Type::Uint64, Optional);
+    assert_eq!(dr.len(), 4);
+}
+
+#[test]
+fn judgement_messages() {
+    let msgs = all_messages();
+
+    let j = fields_by_name(&msgs["apollo.v1.Judgement"]);
+    message(&j["sets"], 1, ".apollo.v1.JudgedSet", Repeated);
+    message(&j["review"], 2, ".apollo.v1.ReviewEntry", Repeated);
+    scalar(&j["tier"], 3, Type::String, Optional);
+    scalar(&j["low_coverage"], 4, Type::Bool, Optional);
+    message(&j["coverage"], 5, ".apollo.v1.Coverage", Optional);
+    scalar(&j["policy_revision"], 6, Type::String, Optional);
+    scalar(&j["model_revision"], 7, Type::String, Optional);
+    scalar(&j["judge_revision"], 8, Type::String, Optional);
+    assert_eq!(j.len(), 8);
+
+    let s = fields_by_name(&msgs["apollo.v1.JudgedSet"]);
+    scalar(&s["id"], 1, Type::String, Optional);
+    enumeration(&s["kind"], 2, ".apollo.v1.SetKind", Optional);
+    enumeration(&s["about"], 3, ".apollo.v1.SetAbout", Optional);
+    message(&s["labels"], 4, ".apollo.v1.JudgedLabel", Repeated);
+    enumeration(&s["abstained"], 5, ".apollo.v1.AbstainReason", Optional);
+    assert_eq!(s.len(), 5);
+
+    let label = &msgs["apollo.v1.JudgedLabel"];
+    assert_eq!(optionals(label), ["score"]);
+    let l = fields_by_name(label);
+    scalar(&l["id"], 1, Type::String, Optional);
+    scalar(&l["score"], 2, Type::Float, Optional);
+    scalar(&l["triggered"], 3, Type::Bool, Optional);
+    scalar(&l["provisional"], 4, Type::Bool, Optional);
+    enumeration(&l["abstained"], 5, ".apollo.v1.AbstainReason", Optional);
+    scalar(&l["floor_hit"], 6, Type::Bool, Optional);
+    scalar(&l["partial"], 7, Type::Bool, Optional);
+    message(&l["evidence"], 8, ".apollo.v1.DecidingEvidence", Optional);
+    scalar(&l["audited"], 9, Type::Bool, Optional);
+    assert_eq!(l.len(), 9);
+
+    let e = fields_by_name(&msgs["apollo.v1.DecidingEvidence"]);
+    message(&e["unit"], 1, ".apollo.v1.UnitRef", Optional);
+    scalar(&e["model"], 2, Type::String, Optional);
+    scalar(&e["label"], 3, Type::String, Optional);
+    scalar(&e["partial"], 4, Type::Bool, Optional);
+    assert_eq!(e.len(), 4);
+
+    let unit = &msgs["apollo.v1.UnitRef"];
+    assert_eq!(oneof_members(unit, "kind"), ["field", "part_id"]);
+    let u = fields_by_name(unit);
+    scalar(&u["field"], 1, Type::String, Optional);
+    scalar(&u["part_id"], 2, Type::String, Optional);
+    assert_eq!(u.len(), 2);
+
+    let entry = &msgs["apollo.v1.ReviewEntry"];
+    assert_eq!(optionals(entry), ["injection"]);
+    let r = fields_by_name(entry);
+    message(&r["unit"], 1, ".apollo.v1.UnitRef", Optional);
+    scalar(&r["ranked"], 2, Type::Bool, Optional);
+    scalar(&r["blocklist_hit"], 3, Type::Bool, Optional);
+    scalar(&r["floor_hit"], 4, Type::Bool, Optional);
+    message(&r["labels"], 5, ".apollo.v1.ReviewLabel", Repeated);
+    message(&r["injection"], 6, ".apollo.v1.ReviewLabel", Optional);
+    assert_eq!(r.len(), 6);
+
+    let label = &msgs["apollo.v1.ReviewLabel"];
+    assert_eq!(optionals(label), ["start", "end"]);
+    let rl = fields_by_name(label);
+    scalar(&rl["set"], 1, Type::String, Optional);
+    scalar(&rl["label"], 2, Type::String, Optional);
+    scalar(&rl["score"], 3, Type::Float, Optional);
+    scalar(&rl["triggered"], 4, Type::Bool, Optional);
+    scalar(&rl["partial"], 5, Type::Bool, Optional);
+    scalar(&rl["start"], 6, Type::Double, Optional);
+    scalar(&rl["end"], 7, Type::Double, Optional);
+    assert_eq!(rl.len(), 7);
+
+    let c = fields_by_name(&msgs["apollo.v1.Coverage"]);
+    for (name, number) in [
+        ("total", 1),
+        ("read", 2),
+        ("empty", 3),
+        ("cut", 4),
+        ("withheld", 5),
+        ("not_checked", 6),
+        ("failed", 7),
+        ("stale", 8),
+        ("missing", 9),
+        ("stopped", 10),
+    ] {
+        scalar(&c[name], number, Type::Uint32, Optional);
+    }
+    message(&c["unread"], 11, ".apollo.v1.Unread", Repeated);
+    assert_eq!(c.len(), 11);
+
+    let u = fields_by_name(&msgs["apollo.v1.Unread"]);
+    message(&u["unit"], 1, ".apollo.v1.UnitRef", Optional);
+    scalar(&u["model"], 2, Type::String, Optional);
+    scalar(&u["from"], 3, Type::String, Optional);
+    enumeration(&u["state"], 4, ".apollo.v1.ReadState", Optional);
+    scalar(&u["reason"], 5, Type::String, Optional);
+    scalar(&u["stopped_by"], 6, Type::String, Optional);
+    assert_eq!(u.len(), 6);
+}
+
+#[test]
+fn a_judgement_and_the_catalog_never_tell_where_a_judge_draws_its_lines() {
+    let msgs = all_messages();
+    for (root, parts) in [
+        (
+            "apollo.v1.Judgement",
+            vec![
+                "Coverage", "DecidingEvidence", "JudgedLabel", "JudgedSet", "Judgement",
+                "ReviewEntry", "ReviewLabel", "UnitRef", "Unread",
+            ],
+        ),
+        (
+            "apollo.v1.CatalogJudge",
+            vec!["CatalogAttribute", "CatalogJudge", "CatalogSet"],
+        ),
+    ] {
+        let found = reachable(&msgs, root);
+        let names: Vec<_> = found
+            .keys()
+            .map(|name| name.trim_start_matches("apollo.v1."))
+            .collect();
+        assert_eq!(names, parts, "{root}");
+        for (name, msg) in found {
+            for field in msg.field.iter().map(FieldDescriptorProto::name) {
+                let telling = ["threshold", "trigger", "margin", "severity", "probability"]
+                    .iter()
+                    .any(|word| field.contains(word));
+                assert!(!telling || field == "triggered", "{name}.{field}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +1036,7 @@ fn enum_values() {
 
     assert_eq!(TaskKind::Unspecified as i32, 0);
     assert_eq!(TaskKind::Classify as i32, 1);
+    assert_eq!(TaskKind::Judge as i32, 2);
 
     assert_eq!(StepState::Unspecified as i32, 0);
     assert_eq!(StepState::Queued as i32, 1);
@@ -818,7 +1073,19 @@ fn tasks_enum_names() {
     );
     assert_eq!(
         names(|v| TaskKind::try_from(v).ok().map(|e| e.as_str_name())),
-        ["TASK_KIND_UNSPECIFIED", "TASK_KIND_CLASSIFY"]
+        [
+            "TASK_KIND_UNSPECIFIED",
+            "TASK_KIND_CLASSIFY",
+            "TASK_KIND_JUDGE",
+        ]
+    );
+    assert_eq!(
+        names(|v| WorkClass::try_from(v).ok().map(|e| e.as_str_name())),
+        [
+            "WORK_CLASS_UNSPECIFIED",
+            "WORK_CLASS_INTERACTIVE",
+            "WORK_CLASS_BULK",
+        ]
     );
     assert_eq!(
         names(|v| StepState::try_from(v).ok().map(|e| e.as_str_name())),
@@ -830,6 +1097,65 @@ fn tasks_enum_names() {
             "STEP_STATE_FAILED",
             "STEP_STATE_SKIPPED",
             "STEP_STATE_CANCELLED",
+        ]
+    );
+}
+
+#[test]
+fn judge_enum_names() {
+    let names = |as_str: fn(i32) -> Option<&'static str>| -> Vec<&'static str> {
+        (0..).map_while(as_str).collect()
+    };
+    assert_eq!(
+        names(|v| SetKind::try_from(v).ok().map(|e| e.as_str_name())),
+        ["SET_KIND_UNSPECIFIED", "SET_KIND_SINGLE", "SET_KIND_MULTI"]
+    );
+    assert_eq!(
+        names(|v| SetAbout::try_from(v).ok().map(|e| e.as_str_name())),
+        [
+            "SET_ABOUT_UNSPECIFIED",
+            "SET_ABOUT_SUBJECT",
+            "SET_ABOUT_CONTENT",
+        ]
+    );
+    assert_eq!(
+        names(|v| AbstainReason::try_from(v).ok().map(|e| e.as_str_name())),
+        [
+            "ABSTAIN_REASON_UNSPECIFIED",
+            "ABSTAIN_REASON_NO_SIGNAL",
+            "ABSTAIN_REASON_NEEDS_MODEL",
+            "ABSTAIN_REASON_LOW_COVERAGE",
+            "ABSTAIN_REASON_UNSURE",
+        ]
+    );
+    assert_eq!(
+        names(|v| ReadState::try_from(v).ok().map(|e| e.as_str_name())),
+        [
+            "READ_STATE_UNSPECIFIED",
+            "READ_STATE_NOT_CHECKED",
+            "READ_STATE_FAILED",
+            "READ_STATE_STALE",
+            "READ_STATE_MISSING",
+            "READ_STATE_STOPPED",
+        ]
+    );
+    assert_eq!(
+        names(|v| JudgeState::try_from(v).ok().map(|e| e.as_str_name())),
+        [
+            "JUDGE_STATE_UNSPECIFIED",
+            "JUDGE_STATE_READY",
+            "JUDGE_STATE_LOADING",
+            "JUDGE_STATE_UNAVAILABLE",
+        ]
+    );
+    assert_eq!(
+        names(|v| AttributeType::try_from(v).ok().map(|e| e.as_str_name())),
+        [
+            "ATTRIBUTE_TYPE_UNSPECIFIED",
+            "ATTRIBUTE_TYPE_INTEGER",
+            "ATTRIBUTE_TYPE_NUMBER",
+            "ATTRIBUTE_TYPE_BOOLEAN",
+            "ATTRIBUTE_TYPE_TEXT",
         ]
     );
 }
@@ -948,6 +1274,10 @@ fn encoding_is_deterministic() {
         }),
         attempt: 1,
         sent_at: None,
+        passthrough: pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
     };
     let a = event(&[("zeta", "1"), ("alpha", "2"), ("mid", "3")]).encode_to_vec();
     let b = event(&[("mid", "3"), ("zeta", "1"), ("alpha", "2")]).encode_to_vec();
@@ -1215,6 +1545,12 @@ fn tasks_wire_tags_cover_each_type() {
         (1, VARINT)
     );
     assert_eq!(
+        first_wire_tag(&Unit {
+            kind: Some(unit::Kind::Field("title".into())),
+        }),
+        (2, LEN)
+    );
+    assert_eq!(
         first_wire_tag(&StepResult {
             from: "ocr".into(),
             ..Default::default()
@@ -1290,8 +1626,16 @@ fn tasks_wire_tags_cover_each_type() {
     assert_eq!(
         first_wire_tag(&CatalogReply {
             models: vec![CatalogModel::default()],
+            judges: Vec::new(),
         }),
         (1, LEN)
+    );
+    assert_eq!(
+        first_wire_tag(&CatalogReply {
+            models: Vec::new(),
+            judges: vec![CatalogJudge::default()],
+        }),
+        (2, LEN)
     );
     assert_eq!(
         first_wire_tag(&CatalogModel {
@@ -1464,7 +1808,166 @@ fn populated_task() -> Task {
             steps_total: 5,
             queue_position: 0,
         }),
+        judgement: Some(populated_judgement()),
+        judge: "profiles".into(),
+        class: WorkClass::Bulk as i32,
+        deadline_at: Some(Timestamp {
+            seconds: 700,
+            nanos: 0,
+        }),
     }
+}
+
+fn unit_ref(kind: unit_ref::Kind) -> Option<UnitRef> {
+    Some(UnitRef { kind: Some(kind) })
+}
+
+/// A judgement with every field set.
+fn populated_judgement() -> Judgement {
+    let part = || unit_ref(unit_ref::Kind::PartId("p1".into()));
+    let review_label = |set: &str, label: &str| ReviewLabel {
+        set: set.into(),
+        label: label.into(),
+        score: 0.75,
+        triggered: true,
+        partial: true,
+        start: Some(0.0),
+        end: Some(2.5),
+    };
+    Judgement {
+        sets: vec![JudgedSet {
+            id: "harm".into(),
+            kind: SetKind::Multi as i32,
+            about: SetAbout::Content as i32,
+            labels: vec![
+                JudgedLabel {
+                    id: "sexual".into(),
+                    score: Some(0.0),
+                    triggered: true,
+                    provisional: true,
+                    abstained: AbstainReason::Unspecified as i32,
+                    floor_hit: true,
+                    partial: true,
+                    evidence: Some(DecidingEvidence {
+                        unit: part(),
+                        model: "nsfw".into(),
+                        label: "porn".into(),
+                        partial: true,
+                    }),
+                    audited: true,
+                },
+                JudgedLabel {
+                    id: "scam".into(),
+                    abstained: AbstainReason::NeedsModel as i32,
+                    ..Default::default()
+                },
+            ],
+            abstained: AbstainReason::Unsure as i32,
+        }],
+        review: vec![ReviewEntry {
+            unit: unit_ref(unit_ref::Kind::Field("bio".into())),
+            ranked: true,
+            blocklist_hit: true,
+            floor_hit: true,
+            labels: vec![review_label("harm", "sexual")],
+            injection: Some(review_label("", "injection")),
+        }],
+        tier: "urgent".into(),
+        low_coverage: true,
+        coverage: Some(Coverage {
+            total: 10,
+            read: 1,
+            empty: 2,
+            cut: 3,
+            withheld: 4,
+            not_checked: 5,
+            failed: 6,
+            stale: 7,
+            missing: 8,
+            stopped: 9,
+            unread: vec![Unread {
+                unit: part(),
+                model: "toxic".into(),
+                from: "ocr".into(),
+                state: ReadState::Stopped as i32,
+                reason: "an earlier step fired".into(),
+                stopped_by: "nsfw".into(),
+            }],
+        }),
+        policy_revision: "policy".into(),
+        model_revision: "model".into(),
+        judge_revision: "judge".into(),
+    }
+}
+
+/// A Judge request with every field set, and each content and value a part
+/// and an attribute can have.
+fn populated_judge_request() -> JudgeRequest {
+    let part = |id: &str, parent_id: &str, content| Part {
+        id: id.into(),
+        role: "post".into(),
+        parent_id: parent_id.into(),
+        created_at: Some(Timestamp {
+            seconds: 100,
+            nanos: 7,
+        }),
+        content: Some(content),
+    };
+    JudgeRequest {
+        judge: "profiles".into(),
+        subject_key: "user-1".into(),
+        // Not in name order, which the request keeps.
+        fields: [("title", "Hello"), ("bio", "")]
+            .map(|(name, text)| SubjectField {
+                name: name.into(),
+                text: text.into(),
+            })
+            .into(),
+        parts: vec![
+            part("p2", "", part::Content::Text("a post".into())),
+            part("p1", "p2", part::Content::TaskRef("task-1".into())),
+        ],
+        attributes: [
+            ("age_days", attribute_value::Value::Integer(-3)),
+            ("ratio", attribute_value::Value::Number(0.1)),
+            ("verified", attribute_value::Value::Boolean(false)),
+            ("country", attribute_value::Value::Text("nl".into())),
+        ]
+        .map(|(name, value)| (name.to_string(), AttributeValue { value: Some(value) }))
+        .into(),
+        metadata: BTreeMap::from([("ref".to_string(), "42".to_string())]),
+        passthrough: BTreeMap::from([("trace".to_string(), "x-1".to_string())]),
+        request_id: "r-1".into(),
+        wait_seconds: 5,
+        deadline_seconds: 60,
+    }
+}
+
+/// Implemented once for every type, and a second time for one with `Debug`, so
+/// that naming it for such a type is ambiguous and doesn't compile.
+trait WithoutDebug<Marker> {
+    fn holds() {}
+}
+impl<T> WithoutDebug<()> for T {}
+impl<T: std::fmt::Debug> WithoutDebug<u8> for T {}
+
+#[test]
+fn messages_with_a_subjects_content_cannot_be_printed() {
+    <JudgeRequest as WithoutDebug<_>>::holds();
+    <SubjectField as WithoutDebug<_>>::holds();
+    <Part as WithoutDebug<_>>::holds();
+    <part::Content as WithoutDebug<_>>::holds();
+    <AttributeValue as WithoutDebug<_>>::holds();
+    <attribute_value::Value as WithoutDebug<_>>::holds();
+    <DeleteSubjectRequest as WithoutDebug<_>>::holds();
+}
+
+// The request has no `Debug`, so `assert_eq!` can't compare it.
+#[test]
+fn a_populated_judge_request_round_trips() {
+    let request = populated_judge_request();
+    let decoded = JudgeRequest::decode(&request.encode_to_vec()[..]).expect("decode");
+    assert!(decoded == request);
 }
 
 #[test]

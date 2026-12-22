@@ -91,6 +91,7 @@ async fn the_default_view_reads_the_results_in_plan_order_without_the_input_and_
         assert_eq!(steps(&task), ["zeta", "alpha"], "{}", scratch.name());
         assert_eq!(task.metadata, metadata, "the metadata is echoed");
         assert_eq!(task.stopped_by, None);
+        assert!(task.field_names.is_empty(), "a Classify task has no fields");
         assert_eq!(task.threshold_version, Some(0));
         let stored = store.get_task("ordered").await.unwrap().unwrap();
         assert_eq!(

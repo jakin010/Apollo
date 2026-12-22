@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
-use apollo_domain::task::{RunProfile, Task, TaskKind};
+use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SqliteStorage;
@@ -402,8 +402,13 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
         profile: profile
             .parse::<RunProfile>()
             .map_err(|e| StorageError::Corrupt(e.to_string()))?,
+        class: WorkClass::Interactive,
+        judge: None,
+        deadline_at: None,
         metadata: Task::metadata_from_stored(&id, metadata.as_deref())?,
         results: Vec::new(),
+        field_names: Vec::new(),
+        judgement: None,
         stopped_by: None,
         threshold_version: threshold_version.map(i64::stored).transpose()?,
         error: error.map(TaskError::from_stored),

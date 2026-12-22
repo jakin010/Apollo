@@ -1,4 +1,4 @@
-use super::{Architecture, ModelCatalog, ModelLabels, ModelName};
+use super::{Architecture, ModelCatalog, ModelLabels, ModelName, Scale};
 use crate::value::Label;
 
 fn name(text: &str) -> ModelName {
@@ -76,6 +76,23 @@ fn inserting_a_model_again_replaces_it() {
         catalog.get(&name("m")).unwrap().architecture,
         Architecture::Siglip
     );
+}
+
+#[test]
+fn every_architecture_has_the_scale_of_its_scores() {
+    for (architecture, scale) in [
+        (Architecture::Vit, Some(Scale::Probability)),
+        (Architecture::Siglip, Some(Scale::Probability)),
+        (Architecture::Pdq, Some(Scale::Similarity)),
+        (Architecture::Bert, Some(Scale::Probability)),
+        (Architecture::Distilbert, Some(Scale::Probability)),
+        (Architecture::XlmRoberta, Some(Scale::Probability)),
+        (Architecture::Modernbert, Some(Scale::Probability)),
+        (Architecture::DebertaV2, Some(Scale::Probability)),
+        (Architecture::PaddleocrVl, None),
+    ] {
+        assert_eq!(architecture.scale(), scale, "{}", architecture.as_str());
+    }
 }
 
 mod device_spec {

@@ -1,6 +1,7 @@
 use apollo_config::{ModelConfig, StrategyConfig, TriggerConfig};
 use apollo_domain::Sample;
-use apollo_media::Confirm;
+use apollo_domain::value::Confirm;
+use apollo_media::ConfirmExt;
 
 /// What drives a frame scan: the labels and threshold of `[models.x.scan]`
 /// (each falling back to the model's `trigger`), whether the strategy stops
@@ -22,7 +23,7 @@ impl ScanTrigger {
             labels,
             threshold,
             stop: strategy.early_exit,
-            rule: Confirm::from_strategy(strategy),
+            rule: strategy.confirm(),
         })
     }
 

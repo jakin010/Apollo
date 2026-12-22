@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url};
+use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url, WorkClass};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::{RequestMatch, TaskInput};
@@ -334,6 +334,10 @@ async fn every_input_kind_and_an_empty_task_read_back() {
             assert_eq!(read.owner, None, "{}", backend.name);
             assert_eq!(read.request_id, None, "{}", backend.name);
             assert_eq!(read.request_hash, None, "{}", backend.name);
+            assert_eq!(read.class, WorkClass::Interactive, "{}", backend.name);
+            assert_eq!(read.judge, None, "{}", backend.name);
+            assert_eq!(read.deadline_at, None, "{}", backend.name);
+            assert_eq!(read.judgement, None, "{}", backend.name);
             assert!(read.metadata.is_empty(), "{}", backend.name);
             assert_eq!(read.threshold_version, None, "{}", backend.name);
             assert_eq!(read.error, None, "{}", backend.name);

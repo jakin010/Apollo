@@ -7,5 +7,6 @@ use super::catalog_model::catalog_model_to_proto;
 pub(crate) fn catalog_reply_to_proto(entries: Vec<CatalogEntry>) -> pb::CatalogReply {
     pb::CatalogReply {
         models: entries.into_iter().map(catalog_model_to_proto).collect(),
+        judges: Vec::new(),
     }
 }

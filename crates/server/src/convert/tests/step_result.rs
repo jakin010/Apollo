@@ -1,5 +1,6 @@
 use apollo_domain::plan::ValueRef;
 use apollo_domain::slot::Unit;
+use apollo_domain::subject::FieldName;
 use apollo_domain::task::{SkipReason, StepResult, StepState, TaskError};
 use apollo_domain::value::Value;
 use apollo_proto as pb;
@@ -48,11 +49,11 @@ fn every_step_state_maps_and_only_a_skipped_step_names_its_gate() {
     for (state, want) in cases {
         let mut result = queued("nsfw", "nsfw");
         result.state = state;
-        let got = step_result_to_proto(result, View::Default);
+        let got = step_result_to_proto(result, &[], View::Default);
         assert_eq!(got.state(), want);
         assert_eq!(got.gated_by, "", "{want:?}");
     }
-    let got = step_result_to_proto(gated("text", "toxic", "ocr"), View::Default);
+    let got = step_result_to_proto(gated("text", "toxic", "ocr"), &[], View::Default);
     assert_eq!(got.state(), pb::StepState::Skipped);
     assert_eq!(got.gated_by, "ocr");
     assert!(got.value.is_none());
@@ -62,7 +63,7 @@ fn every_step_state_maps_and_only_a_skipped_step_names_its_gate() {
 fn a_done_step_carries_its_value_what_fired_and_its_model_revision() {
     let mut result = done("nsfw", "nsfw_vit", Value::Scan(scan()));
     result.low_quality = true;
-    let got = step_result_to_proto(result, View::Default);
+    let got = step_result_to_proto(result, &[], View::Default);
     assert_eq!(got.state(), pb::StepState::Done);
     assert_eq!(
         (got.step.as_str(), got.model.as_str()),
@@ -91,7 +92,7 @@ fn a_step_that_is_not_done_sends_no_value_triggered_revision_or_low_quality() {
         let mut result = done("nsfw", "nsfw", pdq_image());
         result.state = state.clone();
         result.low_quality = true;
-        let got = step_result_to_proto(result, View::Full);
+        let got = step_result_to_proto(result, &[], View::Full);
         assert!(got.value.is_none(), "{state:?}");
         assert!(got.triggered.is_empty(), "{state:?}");
         assert_eq!(got.mr1, "", "{state:?}");
@@ -104,7 +105,7 @@ fn a_failed_step_carries_its_error() {
     let mut result = queued("nsfw", "nsfw");
     result.state = StepState::Failed;
     result.error = Some(TaskError::inference("out of memory"));
-    let got = step_result_to_proto(result, View::Default);
+    let got = step_result_to_proto(result, &[], View::Default);
     let error = got.error.unwrap();
     assert_eq!(error.kind(), pb::ErrorType::Inference);
     assert_eq!(error.message, "out of memory");
@@ -112,15 +113,15 @@ fn a_failed_step_carries_its_error() {
 
 #[test]
 fn a_step_over_the_input_has_an_empty_from_and_one_over_a_step_names_it() {
-    let got = step_result_to_proto(queued("ocr", "ocr"), View::Default);
+    let got = step_result_to_proto(queued("ocr", "ocr"), &[], View::Default);
     assert_eq!(got.from, "");
     let mut result = queued("toxic", "toxic");
     result.from = ValueRef::Output("ocr".parse().unwrap());
-    assert_eq!(step_result_to_proto(result, View::Default).from, "ocr");
+    assert_eq!(step_result_to_proto(result, &[], View::Default).from, "ocr");
     let mut result = queued("speech", "speech");
     result.from = ValueRef::InputAudio;
     assert_eq!(
-        step_result_to_proto(result, View::Default).from,
+        step_result_to_proto(result, &[], View::Default).from,
         "input_audio"
     );
 }
@@ -128,15 +129,37 @@ fn a_step_over_the_input_has_an_empty_from_and_one_over_a_step_names_it() {
 #[test]
 fn a_part_unit_maps_to_its_index() {
     assert_eq!(
-        unit_to_proto(Unit::Part(0)).kind,
+        unit_to_proto(Unit::Part(0), &[]).kind,
         Some(pb::unit::Kind::Part(0))
     );
     assert_eq!(
-        unit_to_proto(Unit::Part(3)).kind,
+        unit_to_proto(Unit::Part(3), &[]).kind,
         Some(pb::unit::Kind::Part(3))
     );
-    let got = step_result_to_proto(queued("nsfw", "nsfw"), View::Default);
+    let got = step_result_to_proto(queued("nsfw", "nsfw"), &[], View::Default);
     assert_eq!(got.unit.unwrap().kind, Some(pb::unit::Kind::Part(0)));
+}
+
+#[test]
+fn a_field_unit_carries_its_own_name_and_an_index_without_one_has_no_kind() {
+    let names = ["title".parse().unwrap(), "body".parse().unwrap()];
+    let sent = |unit, names: &[FieldName]| {
+        let mut result = queued("toxic", "toxic");
+        result.unit = unit;
+        let got = step_result_to_proto(result, names, View::Default);
+        got.unit.expect("a unit").kind
+    };
+    let field = |name: &str| Some(pb::unit::Kind::Field(name.into()));
+    assert_eq!(sent(Unit::Field(0), &names), field("title"));
+    assert_eq!(sent(Unit::Field(1), &names), field("body"));
+    assert_eq!(
+        sent(Unit::Part(1), &names),
+        Some(pb::unit::Kind::Part(1)),
+        "a part keeps its number"
+    );
+    assert_eq!(sent(Unit::Field(2), &names), None);
+    assert_eq!(sent(Unit::Field(u32::MAX), &names), None);
+    assert_eq!(sent(Unit::Field(0), &[]), None);
 }
 
 #[test]
@@ -146,7 +169,7 @@ fn samples_come_only_in_the_full_view() {
         (View::Full, 3),
         (View::CurrentThresholds, 0),
     ] {
-        let got = step_result_to_proto(done("nsfw", "nsfw", Value::Scan(scan())), view);
+        let got = step_result_to_proto(done("nsfw", "nsfw", Value::Scan(scan())), &[], view);
         let Some(pb::value::Output::Scan(s)) = got.value.and_then(|v| v.output) else {
             panic!("expected a scan");
         };
@@ -158,7 +181,7 @@ fn samples_come_only_in_the_full_view() {
 #[test]
 fn a_done_pdq_step_sends_its_hashes_matches_and_list_versions_in_every_view() {
     for view in [View::Default, View::Full, View::CurrentThresholds] {
-        let got = step_result_to_proto(done("pdq", "pdq", pdq_image()), view);
+        let got = step_result_to_proto(done("pdq", "pdq", pdq_image()), &[], view);
         let value = got.value.unwrap();
         assert_eq!(value.hashes.len(), 1, "{view:?}");
         assert_eq!(value.matches.len(), 2, "{view:?}");

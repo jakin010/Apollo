@@ -12,7 +12,7 @@ mod model_name;
 #[cfg(test)]
 mod tests;
 
-pub use architecture::{Architecture, ModelInput, OutputKind};
+pub use architecture::{Architecture, ModelInput, OutputKind, Scale};
 pub use decoded_image::DecodedImage;
 pub use device_spec::{DeviceSpec, ParseDeviceSpecError};
 pub use modality::Modality;

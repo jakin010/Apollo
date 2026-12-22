@@ -1,3 +1,5 @@
+use apollo_domain::value::Confirm;
+
 use crate::Config;
 
 #[test]
@@ -77,4 +79,23 @@ fn max_frames_parses_and_rejects_zero() {
     assert_eq!(c.strategies["s"].max_frames, Some(40));
     let err = cfg("max_frames = 0").validate().unwrap_err().to_string();
     assert!(err.contains("max_frames must be at least 1"), "{err}");
+}
+
+#[test]
+fn the_confirmation_rule_has_at_most_eight_frames_and_the_configured_window() {
+    let rule = |confirm: u32| {
+        format!("[strategies.s]\nconfirm = {confirm}\nconfirm_window = 0.75\n")
+            .parse::<Config>()
+            .unwrap()
+            .strategies["s"]
+            .confirm()
+    };
+    assert_eq!(rule(0), None);
+    for (confirm, frames) in [(1, 1), (8, 8), (9, 8), (u32::MAX, 8)] {
+        let expected = Confirm {
+            frames,
+            window: 0.75,
+        };
+        assert_eq!(rule(confirm), Some(expected), "confirm = {confirm}");
+    }
 }
