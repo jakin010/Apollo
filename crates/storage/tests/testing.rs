@@ -3,7 +3,6 @@
 // Test-only crate: a failed unwrap is a failed test.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use surrealdb::Surreal;
@@ -13,8 +12,8 @@ use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::dto::{ClaimQuery, TaskInput};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::{Dump, SqliteScratch, SurrealScratch};
 use apollo_storage::testing::{NAMESPACE, StorageTestExt};
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
 
 const TTL: Duration = Duration::from_secs(60);
@@ -113,28 +112,6 @@ async fn claim_events(store: &dyn Storage) -> Vec<String> {
         .collect()
 }
 
-async fn sqlite_tables(scratch: &SqliteScratch) -> BTreeSet<String> {
-    sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    )
-    .fetch_all(scratch.pool())
-    .await
-    .unwrap()
-    .into_iter()
-    .collect()
-}
-
-async fn surreal_tables(client: &Surreal<Any>) -> BTreeSet<String> {
-    client
-        .query("RETURN object::keys((INFO FOR DB).tables)")
-        .await
-        .unwrap()
-        .take::<Vec<String>>(0)
-        .unwrap()
-        .into_iter()
-        .collect()
-}
-
 async fn surreal_databases(client: &Surreal<Any>) -> Vec<String> {
     client
         .query("RETURN object::keys((INFO FOR NS).databases)")
@@ -147,18 +124,18 @@ async fn surreal_databases(client: &Surreal<Any>) -> Vec<String> {
 #[tokio::test]
 async fn a_sqlite_scratch_is_migrated_and_its_pool_sees_the_schema() {
     let scratch = SqliteScratch::create().await;
-    let tables = sqlite_tables(&scratch).await;
+    let tables = Dump::sqlite_tables(scratch.pool()).await;
     assert!(tables.contains("tasks"), "{tables:?}");
     scratch.store().migrate().await.unwrap();
-    assert_eq!(sqlite_tables(&scratch).await, tables);
+    assert_eq!(Dump::sqlite_tables(scratch.pool()).await, tables);
 }
 
 #[tokio::test]
 async fn an_empty_sqlite_scratch_has_no_tables_until_its_store_migrates() {
     let scratch = SqliteScratch::create_empty().await;
-    assert!(sqlite_tables(&scratch).await.is_empty());
+    assert!(Dump::sqlite_tables(scratch.pool()).await.is_empty());
     scratch.store().migrate().await.unwrap();
-    assert!(sqlite_tables(&scratch).await.contains("tasks"));
+    assert!(Dump::sqlite_tables(scratch.pool()).await.contains("tasks"));
 }
 
 #[tokio::test]
@@ -223,10 +200,10 @@ async fn a_surreal_scratch_is_migrated_in_the_test_namespace() {
         .remove_after(async {
             let config = scratch.config();
             assert_eq!(config.namespace, NAMESPACE);
-            let tables = surreal_tables(scratch.client()).await;
+            let tables = Dump::surreal_tables(scratch.client()).await;
             assert!(tables.contains("tasks"), "{tables:?}");
             scratch.store().migrate().await.unwrap();
-            assert_eq!(surreal_tables(scratch.client()).await, tables);
+            assert_eq!(Dump::surreal_tables(scratch.client()).await, tables);
         })
         .await;
 }
@@ -238,9 +215,13 @@ async fn an_empty_surreal_scratch_has_no_tables_until_its_store_migrates() {
     };
     scratch
         .remove_after(async {
-            assert!(surreal_tables(scratch.client()).await.is_empty());
+            assert!(Dump::surreal_tables(scratch.client()).await.is_empty());
             scratch.store().migrate().await.unwrap();
-            assert!(surreal_tables(scratch.client()).await.contains("tasks"));
+            assert!(
+                Dump::surreal_tables(scratch.client())
+                    .await
+                    .contains("tasks")
+            );
         })
         .await;
 }

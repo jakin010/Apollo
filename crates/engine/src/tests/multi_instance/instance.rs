@@ -10,7 +10,7 @@ use apollo_domain::{BlockedHash, Input, MediaKind, TaskState, Url};
 use apollo_storage::dto::OwnerScope;
 
 use super::{Call, Hold, Probe, WAIT, wait_until};
-use crate::dto::{Database, EventKind};
+use crate::dto::{Database, DeletedSubject, EventKind};
 use crate::error::EngineError;
 use crate::lifecycle::Engine;
 use crate::submit::{ClassifySubmission, Content, JudgeSubmission};
@@ -103,6 +103,12 @@ impl<N: Send + Sync + 'static> Instance<N> {
     ) -> Hold {
         self.probe.holds.add(times, matches)
     }
+
+    /// Hold this instance's next FINISHED webhook send, before it reaches
+    /// the receiver.
+    pub(super) fn hold_finished_webhook(&self) -> Hold {
+        self.hold_storage(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)))
+    }
 }
 
 impl Instance {
@@ -193,12 +199,6 @@ impl Instance {
             );
         })
         .await;
-    }
-
-    /// Hold this instance's next FINISHED webhook send, before it reaches
-    /// the receiver.
-    pub(super) fn hold_finished_webhook(&self) -> Hold {
-        self.hold_storage(1, |c| matches!(c, Call::Webhook(_, EventKind::Finished, _)))
     }
 
     /// Hold this instance's next processing write: its run of the next task
@@ -307,6 +307,25 @@ impl Instance<Engine> {
     pub(super) fn spawn_delete(&self, id: &str) -> tokio::task::JoinHandle<()> {
         let id = id.to_string();
         self.spawn(|e| async move { drop(e.delete_task(&id).await.unwrap()) })
+    }
+
+    /// Starts deleting the judge tasks about `subject_key` and their sources,
+    /// whoever's they are, through this instance.
+    pub(super) fn spawn_delete_subject(
+        &self, subject_key: &str,
+    ) -> tokio::task::JoinHandle<DeletedSubject> {
+        let key = subject_key.to_string().try_into().unwrap();
+        self.spawn(|e| async move {
+            let deleted = e.delete_subject(&key, None, false, &OwnerScope::All);
+            deleted.await.unwrap()
+        })
+    }
+
+    /// Deletes the judge tasks about `subject_key` and their sources, whoever's
+    /// they are, through this instance.
+    pub(super) async fn delete_subject(&self, subject_key: &str) -> DeletedSubject {
+        self.join_within(WAIT, self.spawn_delete_subject(subject_key))
+            .await
     }
 
     /// The task `id` once it has finished, with its results, after this

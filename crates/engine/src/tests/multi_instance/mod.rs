@@ -26,6 +26,7 @@ mod config;
 mod contact;
 mod data;
 mod deadline;
+mod delete_subject;
 mod drain;
 mod fleet;
 mod hold;

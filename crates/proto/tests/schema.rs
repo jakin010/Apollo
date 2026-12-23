@@ -470,6 +470,10 @@ fn services_and_methods() {
             ),
             ("Cancel".to_string(), unary("CancelTaskRequest", "Task")),
             ("Delete".to_string(), unary("DeleteTaskRequest", "Task")),
+            (
+                "DeleteSubject".to_string(),
+                unary("DeleteSubjectRequest", "DeleteSubjectReply")
+            ),
         ])
     );
 

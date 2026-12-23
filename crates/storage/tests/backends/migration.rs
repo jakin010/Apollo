@@ -1,12 +1,7 @@
 //! Opening a database an older version made: its rows stay, what is missing is
 //! added, and its tombstones lose what they may no longer hold.
 
-use std::collections::BTreeMap;
-
 use sqlx::SqlitePool;
-use surrealdb::Surreal;
-use surrealdb::engine::any::Any;
-use surrealdb::types::Value as SurrealValue;
 
 use apollo_domain::TaskState;
 use apollo_domain::slot::{Slot, Unit};
@@ -15,9 +10,9 @@ use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::dto::{PendingEvent, TaskInput, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{Dump, DumpedRow, SqliteScratch, SurrealScratch};
 
-use super::{Raw, on_every_backend, surreal_tables};
+use super::{Raw, on_every_backend};
 
 /// A SQLite database as the first release of the task store left it: a
 /// finished task, a queued one, and a tombstone that kept its request hash,
@@ -254,44 +249,6 @@ CREATE outbox:finished SET task_id = 'finished', state = 'completed', target = '
     delivered = false, created_at = 1700000100;
 "#;
 
-/// Every table's rows, each as text, by key.
-pub(crate) type Dump = BTreeMap<String, Vec<String>>;
-
-pub(crate) async fn dump_sqlite(pool: &SqlitePool) -> Dump {
-    let tables: Vec<(String, String)> = sqlx::query_as(
-        "SELECT m.name, (SELECT group_concat('quote(' || name || ')', ' || '','' || ')
-                         FROM pragma_table_info(m.name))
-         FROM sqlite_master m WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    let mut dump = Dump::new();
-    for (table, row) in tables {
-        let sql = format!("SELECT {row} FROM {table} ORDER BY 1");
-        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .fetch_all(pool)
-            .await
-            .unwrap();
-        dump.insert(table, rows);
-    }
-    dump
-}
-
-pub(crate) async fn dump_surreal(client: &Surreal<Any>) -> Dump {
-    let mut dump = Dump::new();
-    for table in surreal_tables(client).await {
-        let rows: Vec<SurrealValue> = client
-            .query(format!("SELECT * FROM {table} ORDER BY id"))
-            .await
-            .unwrap()
-            .take(0)
-            .unwrap();
-        dump.insert(table, rows.iter().map(|row| format!("{row:?}")).collect());
-    }
-    dump
-}
-
 /// Opens the scratch database as a starting instance does.
 async fn open_sqlite(scratch: &SqliteScratch) -> SqliteStorage {
     let store = SqliteStorage::connect(&scratch.config()).await.unwrap();
@@ -430,29 +387,31 @@ async fn assert_reads_back(store: &dyn Storage) {
 }
 
 /// Moves the tasks out of a dump, the tombstone (first by id) apart.
-fn take_tasks(dump: &mut Dump) -> (String, Vec<String>) {
-    let mut tasks = dump.remove("tasks").unwrap();
+fn take_tasks(dump: &mut Dump) -> (DumpedRow, Vec<DumpedRow>) {
+    let mut tasks = dump.tables.remove("tasks").unwrap();
     (tasks.remove(0), tasks)
 }
 
 #[tokio::test]
 async fn an_old_sqlite_file_opens_with_every_row_and_a_second_open_changes_none() {
     let scratch = old_sqlite().await;
-    let mut before = dump_sqlite(scratch.pool()).await;
+    let mut before = scratch.dump().await;
     let store = open_sqlite(&scratch).await;
-    let after = dump_sqlite(scratch.pool()).await;
+    let after = scratch.dump().await;
     assert_reads_back(&store).await;
 
-    // Beyond what the store reads: nothing but the new columns differs.
+    // Beyond what the store reads: nothing but the class differs.
     let mut upgraded = after.clone();
     let (_, old_tasks) = take_tasks(&mut before);
     let (_, tasks) = take_tasks(&mut upgraded);
-    let expected: Vec<String> = old_tasks
-        .iter()
-        .map(|row| format!("{row},NULL,'interactive',NULL,NULL"))
-        .collect();
+    let mut expected = old_tasks;
+    for row in &mut expected {
+        row.insert("class".into(), "'interactive'".into());
+    }
     assert_eq!(tasks, expected);
-    upgraded.retain(|table, _| before.contains_key(table));
+    upgraded
+        .tables
+        .retain(|table, _| before.tables.contains_key(table));
     assert_eq!(upgraded, before);
     let classes: Vec<String> = sqlx::query_scalar("SELECT class FROM tasks")
         .fetch_all(scratch.pool())
@@ -462,7 +421,7 @@ async fn an_old_sqlite_file_opens_with_every_row_and_a_second_open_changes_none(
 
     drop(store);
     open_sqlite(&scratch).await;
-    assert_eq!(dump_sqlite(scratch.pool()).await, after);
+    assert_eq!(scratch.dump().await, after);
 }
 
 #[tokio::test]
@@ -478,20 +437,22 @@ async fn an_old_surreal_database_opens_with_every_row_and_a_second_open_changes_
                 .await
                 .and_then(surrealdb::IndexedResults::check)
                 .unwrap();
-            let mut before = dump_surreal(client).await;
+            let mut before = scratch.dump().await;
             let store = open_surreal(&scratch).await;
-            let after = dump_surreal(client).await;
+            let after = scratch.dump().await;
             assert_reads_back(&store).await;
 
             let mut upgraded = after.clone();
             let (_, old_tasks) = take_tasks(&mut before);
             let (_, tasks) = take_tasks(&mut upgraded);
             assert_eq!(tasks, old_tasks);
-            upgraded.retain(|table, _| before.contains_key(table));
+            upgraded
+                .tables
+                .retain(|table, _| before.tables.contains_key(table));
             assert_eq!(upgraded, before);
 
             open_surreal(&scratch).await;
-            assert_eq!(dump_surreal(client).await, after);
+            assert_eq!(scratch.dump().await, after);
         })
         .await;
 }

@@ -8,7 +8,8 @@
 //! - `live`        — a `Live` snapshot with the new workers over the tiny models
 //! - `fixture`     — the new path composed: store, `Live`, submit, scheduler,
 //!   runner and webhooks
-//! - `fail_finish` — the new store failing finishes, hash writes and deletes
+//! - `fail_finish` — the new store failing finishes, hash writes, deletes
+//!   and fences
 //! - `recorder`    — a webhook receiver of the new sink that records events
 //! - `held_create` — the new store holding task creates
 //! - `stalled`     — the new store waiting while the database is unreachable
@@ -63,7 +64,9 @@ pub use held_load::{HeldLoad, engine_with_load_hook};
 #[cfg(test)]
 pub(crate) use input::ppm;
 #[cfg(test)]
-pub(crate) use judge::{judging, plant_judge, plant_source, secret, subject_of};
+pub(crate) use judge::{
+    judging, judging_to, plant_judge, plant_source, secret, secret_accepted, subject_of,
+};
 #[cfg(test)]
 pub(crate) use logs::Logs;
 pub use offline_engine::{

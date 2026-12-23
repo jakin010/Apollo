@@ -133,6 +133,11 @@ impl TaskRefStore for Probe {
         self.holds.pass(&Call::TaskRefs(task_id.into())).await;
         self.inner.task_refs(task_id).await
     }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.source_ids(task_id, scope).await
+    }
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
         self.inner.source_heads(ids).await
     }
@@ -160,7 +165,14 @@ impl SubjectStore for Probe {
     async fn fence_subject(
         &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
     ) -> Result<Vec<String>, StorageError> {
-        self.inner.fence_subject(hash, judge, scope).await
+        self.holds.pass(&Call::FenceSubject(Vec::new())).await;
+        let r = self.inner.fence_subject(hash, judge, scope).await;
+        if let Ok(fenced) = &r
+            && !fenced.is_empty()
+        {
+            self.done(Call::FenceSubject(fenced.clone()));
+        }
+        r
     }
     async fn subject_tasks(
         &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,

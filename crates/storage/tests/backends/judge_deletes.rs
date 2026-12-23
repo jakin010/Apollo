@@ -63,42 +63,6 @@ async fn text_is_cached(backend: &Backend, text: &str) -> bool {
         .is_some()
 }
 
-/// The columns of the task `id`'s row that hold something.
-pub(super) async fn set_columns(backend: &Backend, id: &str) -> BTreeSet<String> {
-    match &backend.raw {
-        Raw::Sqlite { pool, .. } => {
-            let columns: Vec<String> =
-                sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
-                    .fetch_all(pool)
-                    .await
-                    .unwrap();
-            let mut set = BTreeSet::new();
-            for column in columns {
-                let holds: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT {column} IS NOT NULL FROM tasks WHERE id = ?"
-                )))
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
-                if holds {
-                    set.insert(column);
-                }
-            }
-            set
-        }
-        Raw::Surreal { client, .. } => client
-            .query("RETURN object::keys(type::record('tasks', $id).*)")
-            .bind(("id", id.to_string()))
-            .await
-            .unwrap()
-            .take::<Vec<String>>(0)
-            .unwrap()
-            .into_iter()
-            .collect(),
-    }
-}
-
 #[tokio::test]
 async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_sent() {
     on_every_backend(|backend| async move {
@@ -169,7 +133,7 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
         assert_eq!(rows_of(&backend, "j1").await, [1, 3, 1, 1, 1, 1], "{name}");
         let before = store.get_task("j1").await.unwrap().unwrap();
         let hashes = texts.map(hash_of);
-        let dump = format!("{:?}", backend.dump().await);
+        let dump = backend.dump().await;
         for sent in [
             "s3cret bio", "s3cret post", "s3cret copied text", "s3cret town", "s3cret note",
             "s3cret trace", "s3cret error", "s3cret tier",
@@ -177,7 +141,7 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
         .into_iter()
         .chain(hashes.iter().map(String::as_str))
         {
-            assert!(dump.contains(sent), "{name}: `{sent}` was never stored");
+            assert!(dump.holds(sent), "{name}: `{sent}` was never stored");
         }
 
         let deleted = store.delete_task("j1").await.unwrap().unwrap();
@@ -220,11 +184,10 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
         if matches!(backend.raw, Raw::Surreal { .. }) {
             columns.extend(["key", "create_nonce", "touch"].map(String::from));
         }
-        assert_eq!(set_columns(&backend, "j1").await, columns, "{name}");
-
-        let dump = format!("{:?}", backend.dump().await);
+        let dump = backend.dump().await;
+        assert_eq!(dump.task_columns("j1"), columns, "{name}");
         for sent in hashes.iter().map(String::as_str).chain(["s3cret"]) {
-            assert!(!dump.contains(sent), "{name}: `{sent}` is left in {dump}");
+            assert!(!dump.holds(sent), "{name}: `{sent}` is left in {dump:?}");
         }
     })
     .await;

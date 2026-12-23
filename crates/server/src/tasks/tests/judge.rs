@@ -2,9 +2,13 @@
 //! refusal with its code.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::task::TaskState;
+use apollo_engine::EventKind;
+use apollo_engine::testing::recorder::Recorder;
 use apollo_proto::part::Content;
 use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{
@@ -15,6 +19,7 @@ use apollo_proto::{
 use tonic::{Code, Request, Status};
 
 use super::node::{Database, Node, POLICY, secret};
+use crate::convert::task_event_to_proto;
 use crate::ext::OVERLOADED_HEADER;
 use crate::testing::{as_caller, classify_bytes, ppm, serve_tasks};
 
@@ -99,12 +104,14 @@ async fn listed(node: &Node) -> Vec<Task> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_judge_over_grpc_shows_one_judgement_in_its_reply_get_list_and_watch() {
+async fn a_judge_over_grpc_shows_one_judgement_in_its_reply_get_list_watch_and_webhook() {
     Database::on_every_backend(async |db: &Database| {
-        let node = db.judging();
+        let sink = Arc::new(Recorder::default());
+        let node = db.judging_to(sink.clone());
         let source = classified_photo(&node, None).await;
         let (mut client, stop) = serve_tasks(&node.engine).await;
 
+        let passthrough = BTreeMap::from([("s3cret pass".to_string(), MARKER.to_string())]);
         let metadata = BTreeMap::from([("ref".to_string(), "42".to_string())]);
         let attribute = |value| AttributeValue { value: Some(value) };
         let request = JudgeRequest {
@@ -120,7 +127,7 @@ async fn a_judge_over_grpc_shows_one_judgement_in_its_reply_get_list_and_watch()
                 ),
             ]),
             metadata: metadata.clone(),
-            passthrough: BTreeMap::from([("s3cret pass".to_string(), MARKER.to_string())]),
+            passthrough: passthrough.clone(),
             wait_seconds: 60,
             ..judge_of(
                 "r",
@@ -202,6 +209,19 @@ async fn a_judge_over_grpc_shows_one_judgement_in_its_reply_get_list_and_watch()
         };
         assert_eq!(watched, reply, "{}", db.name);
         replies.push(watched);
+        for _ in 0..1000 {
+            if !sink.finished(&reply.id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut sent = sink.events();
+        sent.retain(|e| e.kind == EventKind::Finished && e.task.id == reply.id);
+        assert_eq!(sent.len(), 1, "{}: {sent:?}", db.name);
+        let sent = task_event_to_proto(&sent[0], 1);
+        assert_eq!(sent.task.as_ref(), Some(&reply), "{}", db.name);
+        assert!(sent.passthrough == passthrough, "{}", db.name);
+        replies.extend(sent.task);
 
         let request = GetTaskRequest {
             task_id: reply.id.clone(),

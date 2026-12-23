@@ -29,7 +29,7 @@ use crate::testing::config::config_in;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::store::Scratch;
 use crate::testing::{
-    FailFinish, Logs, StallGate, Stalled, WAIT, judging, ppm, secret, wait_within,
+    FailFinish, Logs, StallGate, Stalled, WAIT, judging, ppm, secret, secret_accepted, wait_within,
 };
 
 const CONFIG: &str = r#"
@@ -114,7 +114,7 @@ pub(super) fn unreached() -> String {
 
 /// The tiny models' folders, and the config over them whose judge follows
 /// `policy`.
-fn setup(policy: &str) -> (TinyFolders, Config) {
+pub(super) fn setup(policy: &str) -> (TinyFolders, Config) {
     let folders = TinyLive::new("").into_shared().1;
     let mut config = config_in(folders.dir(), folders.models(), CONFIG);
     set_policy(&mut config, policy);
@@ -127,10 +127,11 @@ fn set_policy(config: &mut Config, policy: &str) {
 }
 
 /// The engine over `config` on `store`, taking judges.
-async fn started(config: &Config, store: Arc<dyn Storage>, secret: SubjectSecret) -> Engine {
+pub(super) async fn started(
+    config: &Config, store: Arc<dyn Storage>, secret: SubjectSecret,
+) -> Engine {
     let engine = judging(config.clone(), store, secret);
-    let watch = Arc::clone(engine.secret_watch().unwrap());
-    assert!(wait_within(WAIT, || watch.problem().is_none()).await);
+    secret_accepted(&engine).await;
     engine
 }
 
@@ -158,7 +159,7 @@ async fn classify(engine: &Engine, kind: MediaKind, bytes: Vec<u8>) -> String {
     id
 }
 
-async fn classify_image(engine: &Engine) -> String {
+pub(super) async fn classify_image(engine: &Engine) -> String {
     classify(engine, MediaKind::Image, ppm(8, 8, 1)).await
 }
 
@@ -196,7 +197,7 @@ fn subject(sources: &[&str]) -> Subject {
     }
 }
 
-async fn judge(engine: &Engine, sources: &[&str]) -> String {
+pub(super) async fn judge(engine: &Engine, sources: &[&str]) -> String {
     judge_as(engine, "r", sources).await
 }
 

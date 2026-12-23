@@ -76,10 +76,7 @@ mod tests {
             let request = as_caller((), subject, admin);
             assert_eq!(request.owner_scope(), scope, "{subject:?}");
             for owner in [Some("alice"), Some("bob"), None] {
-                let reached = match request.owner_scope() {
-                    OwnerScope::All => true,
-                    OwnerScope::Owner(of) => owner == Some(of.as_str()),
-                };
+                let reached = request.owner_scope().reaches(owner);
                 let may = request
                     .caller()
                     .is_none_or(|caller| caller.may_access(&task(owner)));

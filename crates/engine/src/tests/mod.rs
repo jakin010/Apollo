@@ -10,6 +10,7 @@ mod catalog;
 mod cleanup;
 mod content_hash;
 mod delete;
+mod delete_subject;
 mod device;
 mod downloads;
 mod drain;

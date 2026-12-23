@@ -1,6 +1,6 @@
 //! The `Tasks` service on the new engine handle.
 //!
-//! - `tasks_service` — [`TasksService`]: the eight RPCs
+//! - `tasks_service` — [`TasksService`]: the nine RPCs
 //! - `classify`      — taking a Classify or ClassifyStream in: the profile
 //!   the caller may run, the content staged, the task answered
 //! - `judge`         — taking a Judge in: its shape checked, the task answered

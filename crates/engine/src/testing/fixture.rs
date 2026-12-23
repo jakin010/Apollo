@@ -197,7 +197,8 @@ impl Fixture {
             None => None,
         };
         background.push(scheduler.spawn_renewal());
-        let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone());
+        let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone())
+            .with_secret(secret.clone(), secret_watch.clone());
         let config_now = Arc::clone(&live.config);
         let maintenance = Maintenance::new(
             Arc::clone(&store),

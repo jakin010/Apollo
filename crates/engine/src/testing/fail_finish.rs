@@ -1,5 +1,5 @@
 //! [`FailFinish`]: the new [`Storage`] failing its finishes, content-hash
-//! writes and deletes on demand.
+//! writes, deletes and fences on demand.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,13 +28,18 @@ use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
 /// A store that fails the next `failures` finishes of a task, as when the
 /// database drops the connection then; the next `hash_failures` result
-/// batches that carry a content hash; and the next `delete_failures` deletes,
-/// once they have landed. Everything else goes to `inner`.
+/// batches that carry a content hash; and the next `delete_failures` deletes
+/// and `fence_failures` fences of a subject, once they have landed. Of the
+/// deletes only the next `deletes_through` reach the database, all of them to
+/// begin with; each one after those fails and changes nothing. Everything else
+/// goes to `inner`.
 pub struct FailFinish {
     pub inner: Arc<dyn Storage>,
     pub failures: Arc<AtomicU32>,
     pub hash_failures: Arc<AtomicU32>,
     pub delete_failures: Arc<AtomicU32>,
+    pub deletes_through: Arc<AtomicU32>,
+    pub fence_failures: Arc<AtomicU32>,
 }
 
 impl FailFinish {
@@ -44,12 +49,14 @@ impl FailFinish {
             failures: Arc::new(AtomicU32::new(failures)),
             hash_failures: Arc::default(),
             delete_failures: Arc::default(),
+            deletes_through: Arc::new(AtomicU32::new(u32::MAX)),
+            fence_failures: Arc::default(),
         }
     }
 }
 
-/// Whether to fail this time: one fewer left to fail.
-fn fails(left: &AtomicU32) -> bool {
+/// Whether one of `left` calls was left, which is one fewer now.
+fn took_one(left: &AtomicU32) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
 }
@@ -87,14 +94,17 @@ impl TaskStore for FailFinish {
     async fn finish_task(
         &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
     ) -> Result<Finished, StorageError> {
-        if fails(&self.failures) {
+        if took_one(&self.failures) {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
         self.inner.finish_task(id, fence, delivery, finish).await
     }
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
+        if !took_one(&self.deletes_through) {
+            return Err(StorageError::Surreal("Connection reset".into()));
+        }
         let deleted = self.inner.delete_task(id).await;
-        if fails(&self.delete_failures) {
+        if took_one(&self.delete_failures) {
             return Err(StorageError::Contended("write conflict".into()));
         }
         deleted
@@ -120,6 +130,11 @@ impl TaskInputStore for FailFinish {
 impl TaskRefStore for FailFinish {
     async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
         self.inner.task_refs(task_id).await
+    }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.source_ids(task_id, scope).await
     }
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
         self.inner.source_heads(ids).await
@@ -148,7 +163,11 @@ impl SubjectStore for FailFinish {
     async fn fence_subject(
         &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
     ) -> Result<Vec<String>, StorageError> {
-        self.inner.fence_subject(hash, judge, scope).await
+        let fenced = self.inner.fence_subject(hash, judge, scope).await;
+        if took_one(&self.fence_failures) {
+            return Err(StorageError::Contended("write conflict".into()));
+        }
+        fenced
     }
     async fn subject_tasks(
         &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
@@ -193,7 +212,7 @@ impl ResultStore for FailFinish {
         let hashes = updates
             .iter()
             .any(|(_, update)| update.content_hash.is_some());
-        if hashes && fails(&self.hash_failures) {
+        if hashes && took_one(&self.hash_failures) {
             return Err(StorageError::Surreal("write conflict".into()));
         }
         self.inner.write_batch(task_id, fence, updates).await

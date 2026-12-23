@@ -178,11 +178,7 @@ impl CheckedSource {
     ) -> Result<Self, EngineError> {
         let at = |problem: &str| format!("parts[{part}] (`{id}`): {problem}");
         let reached = head.filter(|head| {
-            head.state != TaskState::Deleted
-                && match scope {
-                    OwnerScope::All => true,
-                    OwnerScope::Owner(owner) => head.owner.as_ref() == Some(owner),
-                }
+            head.state != TaskState::Deleted && scope.reaches(head.owner.as_deref())
         });
         let Some(head) = reached else {
             return Err(EngineError::UnknownSource(at("task not found")));

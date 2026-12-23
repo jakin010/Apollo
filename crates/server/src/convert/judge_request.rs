@@ -24,9 +24,7 @@ impl TryFrom<pb::JudgeRequest> for JudgeRequest {
     type Error = String;
 
     fn try_from(req: pb::JudgeRequest) -> Result<Self, String> {
-        let judge = req.judge.parse::<JudgeName>().map_err(
-            |_| "`judge` is not a judge name: use 1 to 64 letters, digits, `.`, `_` or `-`",
-        )?;
+        let judge = judge_name(&req.judge)?;
         let subject_key = SubjectKey::try_from(req.subject_key).map_err(|e| e.to_string())?;
         let fields = req.fields.into_iter().enumerate();
         let parts = req.parts.into_iter().enumerate();
@@ -54,6 +52,13 @@ impl TryFrom<pb::JudgeRequest> for JudgeRequest {
             wait_seconds: wait_seconds(req.wait_seconds)?,
         })
     }
+}
+
+/// The `judge` of a request. The error doesn't repeat it.
+pub(super) fn judge_name(name: &str) -> Result<JudgeName, String> {
+    name.parse().map_err(|_| {
+        "`judge` is not a judge name: use 1 to 64 letters, digits, `.`, `_` or `-`".to_string()
+    })
 }
 
 fn field_from_proto(index: usize, field: pb::SubjectField) -> Result<SubjectField, String> {

@@ -110,9 +110,9 @@ impl StallGate {
             .held_calls
             .send_modify(|held| held.retain(|h| *h != call));
     }
-    /// Let the next `pass` calls of `call` (`write_batch`, `load_samples` or
-    /// `cache_lookup_many`) through, then fail the `fail` after them, as when
-    /// the database drops the connection.
+    /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
+    /// `cache_lookup_many` or `passthrough`) through, then fail the `fail`
+    /// after them, as when the database drops the connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
         *self.0.failing.lock().unwrap() = Some(Failing {
             call,
@@ -300,7 +300,7 @@ impl TaskInputStore for Stalled {
     async fn passthrough(
         &self, task_id: &str,
     ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
-        self.call("passthrough", self.inner.passthrough(task_id))
+        self.failable("passthrough", &[], self.inner.passthrough(task_id))
             .await
     }
 }
@@ -309,6 +309,12 @@ impl TaskInputStore for Stalled {
 impl TaskRefStore for Stalled {
     async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
         self.call("task_refs", self.inner.task_refs(task_id)).await
+    }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.call("source_ids", self.inner.source_ids(task_id, scope))
+            .await
     }
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
         self.call("source_heads", self.inner.source_heads(ids))

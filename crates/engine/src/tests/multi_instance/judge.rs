@@ -11,6 +11,7 @@ use apollo_domain::plan::PlanChoice;
 use apollo_domain::subject::ReadState;
 use apollo_domain::task::{StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{ErrorKind, TaskState};
+use apollo_policy::OnMissing;
 
 use super::{
     Call, Fleet, Hold, Instance, JUDGES, LEASE, Origin, Reply, SHORT_LEASE, fleet_test,
@@ -35,7 +36,7 @@ const ONE_BULK_PLACE: &str =
 /// The grace after which a task that lacks its judge everywhere is failed.
 const GRACE: Duration = LEASE.saturating_mul(10);
 
-fn toml() -> String {
+pub(super) fn toml() -> String {
     format!("{SHORT_LEASE}{JUDGES}")
 }
 
@@ -50,12 +51,12 @@ fn classify_plan() -> PlanChoice {
 
 /// `who` with the judges of `toml` under [`POLICY`] and the fleet's secret,
 /// taking judges.
-async fn judging(fleet: &Fleet, who: &'static str, toml: &str) -> Instance<Engine> {
+pub(super) async fn judging(fleet: &Fleet, who: &'static str, toml: &str) -> Instance<Engine> {
     judging_by(fleet, who, toml, POLICY).await
 }
 
 /// [`judging`] under `policy`.
-async fn judging_by(
+pub(super) async fn judging_by(
     fleet: &Fleet, who: &'static str, toml: &str, policy: &str,
 ) -> Instance<Engine> {
     let policy = policy.to_string();
@@ -81,7 +82,7 @@ fn rename_bert(config: &mut Config) {
 }
 
 /// Holds `instance` before it stores its second screen from now on.
-fn hold_second_screen(instance: &Instance<Engine>) -> Hold {
+pub(super) fn hold_second_screen(instance: &Instance<Engine>) -> Hold {
     let batches = AtomicUsize::new(0);
     instance.hold_storage(1, move |call| {
         matches!(call, Call::WriteBatch(..)) && batches.fetch_add(1, Ordering::SeqCst) == 1
@@ -89,7 +90,7 @@ fn hold_second_screen(instance: &Instance<Engine>) -> Hold {
 }
 
 /// Holds the start of `instance`'s next run, which has its slot by then.
-fn hold_start(instance: &Instance<Engine>) -> Hold {
+pub(super) fn hold_start(instance: &Instance<Engine>) -> Hold {
     instance.hold_storage(1, |call| {
         matches!(call, Call::SetTaskState(_, TaskState::Processing, _))
     })
@@ -127,7 +128,7 @@ fn assert_expired(task: &Task, due: &Task, case: &str) {
 }
 
 /// Waits for a call another task of the test makes on an instance.
-async fn joined<T>(call: tokio::task::JoinHandle<T>) -> T {
+pub(super) async fn joined<T>(call: tokio::task::JoinHandle<T>) -> T {
     let ended = tokio::time::timeout(super::WAIT, call).await;
     ended.expect("the call never ended").unwrap()
 }
@@ -732,7 +733,7 @@ async fn a_full_instance_takes_its_judges_task_after_half_the_grace_before_other
 
 /// Where a judge's run stands when one of its sources is deleted.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Reached {
+pub(super) enum Reached {
     Screening,
     /// Its screens are stored, and the copies not read yet.
     Copies,
@@ -742,30 +743,85 @@ enum Reached {
     Racing,
 }
 
+impl Reached {
+    pub(super) const ALL: [Self; 4] = [Self::Screening, Self::Copies, Self::Finish, Self::Racing];
+
+    /// Holds `instance`'s next judge run once it stands here.
+    pub(super) fn hold(self, instance: &Instance<Engine>) -> Hold {
+        instance.hold_storage(1, move |call| match self {
+            Self::Screening => matches!(call, Call::WriteBatch(..)),
+            Self::Copies => matches!(call, Call::TaskRefs(_)),
+            Self::Finish | Self::Racing => {
+                matches!(call, Call::FinishTask(_, TaskState::Completed, _))
+            }
+        })
+    }
+
+    /// The judge task `id`, which `judge` ran under [`POLICY`] or
+    /// [`partial`], ended without its only source, `s0`, which was deleted
+    /// while the run stood here.
+    pub(super) async fn assert_judged_without_source(
+        self, fleet: &Fleet, judge: &Instance<Engine>, id: &str, case: &str,
+    ) {
+        let policy = pinned(judge.engine());
+        let task = fleet.task(id).await;
+        let refs = fleet.store.task_refs(id).await.unwrap();
+        assert_eq!(refs.len(), 1, "{case}");
+        assert!(refs[0].copy.is_none(), "{case}");
+        let completions = |written| {
+            let finish = Call::FinishTask(id.to_string(), TaskState::Completed, written);
+            fleet.log.count(|_, call| *call == finish)
+        };
+        assert_ended_once(fleet, id, task.state, case);
+        let stored = fleet.store.judgement(id).await.unwrap();
+        if self == Self::Racing && completions(false) == 0 {
+            // The finish landed first, while the copy was there.
+            assert_eq!(completions(true), 1, "{case}");
+            assert_eq!(unread(&stored.unwrap()), [], "{case}");
+            return;
+        }
+        let refused = matches!(self, Self::Finish | Self::Racing);
+        assert_eq!(completions(false), usize::from(refused), "{case}");
+        if policy.on_missing == OnMissing::Fail {
+            assert_failed_without_source(&task, case);
+            assert!(stored.is_none(), "{case}");
+        } else {
+            assert_eq!(task.state, TaskState::Completed, "{case}: {task:?}");
+            let judged = stored.unwrap();
+            assert_eq!(unread(&judged), [(unit("s0"), ReadState::Missing)]);
+            assert!(judged.low_coverage, "{case}");
+            let nudity = &judged.sets[0].labels[0];
+            assert!(!nudity.triggered, "{case}: the copy was used");
+            let expected = expected(&*fleet.store, id, &policy, &secret("1")).await;
+            assert!(judged == expected, "{case}");
+        }
+    }
+}
+
+/// `task`, whose policy takes no missing result, failed for its deleted source
+/// `s0`.
+pub(super) fn assert_failed_without_source(task: &Task, case: &str) {
+    assert_eq!(task.state, TaskState::Failed, "{case}");
+    assert_eq!(
+        task.error.as_ref().unwrap().message,
+        "parts[1] (`s0`): its source was deleted; 1 result of 1 part can't be used",
+        "{case}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_deleted_through_another_instance_while_its_judge_runs_is_missing() {
     fleet_test(async |fleet| {
         for policy in [POLICY.to_string(), partial()] {
             let a = judging_by(fleet, "a", &toml(), &policy).await;
             let b = fleet.start_handle("b", &without_judges()).await;
-            for reached in [
-                Reached::Screening,
-                Reached::Copies,
-                Reached::Finish,
-                Reached::Racing,
-            ] {
+            for reached in Reached::ALL {
                 let fails = policy == POLICY;
                 let case = format!("{}, {reached:?}, fails: {fails}", fleet.backend);
                 let source = a.classify(classify_plan(), ppm(8, 8, 1)).await;
                 fleet.finished(&source).await;
                 a.idle().await;
-                let held = a.hold_storage(1, move |call| match reached {
-                    Reached::Screening => matches!(call, Call::WriteBatch(..)),
-                    Reached::Copies => matches!(call, Call::TaskRefs(_)),
-                    Reached::Finish | Reached::Racing => {
-                        matches!(call, Call::FinishTask(_, TaskState::Completed, _))
-                    }
-                });
+                let held = reached.hold(&a);
                 let submission = submission(&case, &[&source]);
                 let id = a.judge(submission).await.unwrap();
                 held.entered("a's run gets that far").await;
@@ -780,45 +836,12 @@ async fn a_source_deleted_through_another_instance_while_its_judge_runs_is_missi
                     joined(b.spawn_delete(&source)).await;
                     held.release();
                 }
-                let task = fleet.finished(&id).await;
+                fleet.finished(&id).await;
                 a.idle().await;
                 b.idle().await;
-
-                let refs = fleet.store.task_refs(&id).await.unwrap();
-                assert!(refs.iter().all(|source| source.copy.is_none()), "{case}");
-                let completions = |written| {
-                    let finish = Call::FinishTask(id.clone(), TaskState::Completed, written);
-                    fleet.log.count(|_, call| *call == finish)
-                };
-                assert_ended_once(fleet, &id, task.state, &case);
-                let stored = fleet.store.judgement(&id).await.unwrap();
-                if reached == Reached::Racing && completions(false) == 0 {
-                    // The finish landed first, while the copy was there.
-                    assert_eq!(completions(true), 1, "{case}");
-                    assert_eq!(unread(&stored.unwrap()), [], "{case}");
-                    continue;
-                }
-                let refused = matches!(reached, Reached::Finish | Reached::Racing);
-                assert_eq!(completions(false), usize::from(refused), "{case}");
-                if fails {
-                    assert_eq!(task.state, TaskState::Failed, "{case}");
-                    assert_eq!(
-                        task.error.unwrap().message,
-                        "parts[1] (`s0`): its source was deleted; 1 result of 1 part can't be used",
-                        "{case}"
-                    );
-                    assert!(stored.is_none(), "{case}");
-                } else {
-                    assert_eq!(task.state, TaskState::Completed, "{case}: {task:?}");
-                    let judged = stored.unwrap();
-                    assert_eq!(unread(&judged), [(unit("s0"), ReadState::Missing)]);
-                    assert!(judged.low_coverage, "{case}");
-                    let nudity = &judged.sets[0].labels[0];
-                    assert!(!nudity.triggered, "{case}: the copy was used");
-                    let policy = pinned(a.engine());
-                    let expected = expected(&*fleet.store, &id, &policy, &secret("1")).await;
-                    assert!(judged == expected, "{case}");
-                }
+                reached
+                    .assert_judged_without_source(fleet, &a, &id, &case)
+                    .await;
             }
         }
     })

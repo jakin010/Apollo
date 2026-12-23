@@ -25,7 +25,7 @@
 //! - `models`    — what the engine knows of its models beyond their workers:
 //!   label downloads and the memory budgets they share
 //! - `tasks`     — requests on stored tasks: read in a view, list, cancel,
-//!   and delete leaving a tombstone
+//!   delete leaving a tombstone, and delete a subject's judge tasks
 //! - `watch`     — task change notifications (`Tasks.Watch`, `Classify`'s
 //!   `wait_seconds`)
 //! - `webhook`   — webhooks: the sink, its `TaskEvent`, FINISHED events
@@ -77,9 +77,9 @@ mod tests;
 
 pub use apollo_storage::{ListVersion, OwnerScope, StorageError, TaskCursor, TaskQuery};
 pub use dto::{
-    BlocklistStatus, BudgetStatus, CatalogEntry, CatalogJudge, CatalogSet, Database, EngineStatus,
-    EventKind, JudgeStatus, ModelLoad, ModelStatus, Preload, RegistryChanges, ReloadReport,
-    StoredCounts, Submitted, TaskCounts,
+    BlocklistStatus, BudgetStatus, CatalogEntry, CatalogJudge, CatalogSet, Database,
+    DeletedSubject, EngineStatus, EventKind, JudgeStatus, ModelLoad, ModelStatus, Preload,
+    RegistryChanges, ReloadReport, StoredCounts, Submitted, TaskCounts,
 };
 pub use error::{EngineError, Overload};
 pub use judge::JudgeState;

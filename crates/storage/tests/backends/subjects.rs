@@ -14,7 +14,7 @@ use apollo_storage::dto::{DeletedTask, Held, NewJudge, Renewal, TaskInput};
 use apollo_storage::{Fence, Finish, Finished, OwnerScope};
 
 use super::deletes::rows_of;
-use super::judge_deletes::{cache_text, hash_of, screened, set_columns};
+use super::judge_deletes::{cache_text, hash_of, screened};
 use super::judges::{
     create_source, finish, judge_task, judged, new_judge, plant, race, source_ref, stored_hashes,
     subject,
@@ -122,7 +122,7 @@ async fn a_fence_leaves_the_tombstone_of_a_delete_and_stops_the_runner() {
         store.delete_task("deleted").await.unwrap();
         plant(&backend, "deleted", "updated_at", 5).await;
         let deleted = store.get_task("deleted").await.unwrap();
-        let columns = set_columns(&backend, "deleted").await;
+        let columns = backend.dump().await.task_columns("deleted");
 
         for id in ["finished", "queued", "running"] {
             plant(&backend, id, "updated_at", 5).await;
@@ -138,6 +138,7 @@ async fn a_fence_leaves_the_tombstone_of_a_delete_and_stops_the_runner() {
             "{name}"
         );
 
+        let dump = backend.dump().await;
         for (id, (task, rows)) in before {
             let tomb = store.get_task(id).await.unwrap().unwrap();
             assert!(tomb.updated_at > 5, "{name}: {id}");
@@ -152,7 +153,7 @@ async fn a_fence_leaves_the_tombstone_of_a_delete_and_stops_the_runner() {
                 ..task
             };
             assert_eq!(tomb, expected, "{name}: {id}");
-            assert_eq!(set_columns(&backend, id).await, columns, "{name}: {id}");
+            assert_eq!(dump.task_columns(id), columns, "{name}: {id}");
             assert_eq!(rows_of(&backend, id).await, rows, "{name}: {id}");
         }
         assert_eq!(store.get_task("deleted").await.unwrap(), deleted, "{name}");
@@ -385,13 +386,13 @@ async fn after_a_fence_and_a_delete_nothing_of_the_subject_is_left() {
         let finished = finish(&backend, "j1", &judged("s3cret tier")).await;
         assert_eq!(finished, Finished::Written, "{name}");
         let hashes = texts.map(hash_of);
-        let dump = format!("{:?}", backend.dump().await);
+        let dump = backend.dump().await;
         for sent in texts
             .into_iter()
             .chain(["s3cret town", "s3cret note", "s3cret trace", "s3cret tier"])
             .chain(hashes.iter().map(String::as_str))
         {
-            assert!(dump.contains(sent), "{name}: `{sent}` was never stored");
+            assert!(dump.holds(sent), "{name}: `{sent}` was never stored");
         }
 
         assert_eq!(
@@ -402,9 +403,9 @@ async fn after_a_fence_and_a_delete_nothing_of_the_subject_is_left() {
         assert!(deleted.deleted_now, "{name}");
         assert_eq!(deleted.cache_entries, 6, "{name}");
         assert_eq!(rows_of(&backend, "j1").await, [0; 6], "{name}");
-        let dump = format!("{:?}", backend.dump().await);
+        let dump = backend.dump().await;
         for sent in hashes.iter().map(String::as_str).chain(["s3cret"]) {
-            assert!(!dump.contains(sent), "{name}: `{sent}` is left in {dump}");
+            assert!(!dump.holds(sent), "{name}: `{sent}` is left in {dump:?}");
         }
     })
     .await;

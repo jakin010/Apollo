@@ -4,6 +4,7 @@ mod catalog_model;
 mod catalog_reply;
 mod classify_request;
 mod classify_stream_init;
+mod delete_subject;
 mod judge_request;
 mod judgement;
 mod label;

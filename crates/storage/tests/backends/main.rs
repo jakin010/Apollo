@@ -40,9 +40,7 @@ use surrealdb::engine::any::Any;
 use apollo_storage::StorageError;
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
-
-use migration::{Dump, dump_sqlite, dump_surreal};
+use apollo_storage::testing::{Dump, SqliteScratch, SurrealScratch};
 
 /// One backend's new, migrated store, and what a test needs to look under it.
 pub(crate) struct Backend {
@@ -100,23 +98,15 @@ impl Backend {
     /// The tables the schema created.
     pub(crate) async fn tables(&self) -> BTreeSet<String> {
         match &self.raw {
-            Raw::Sqlite { pool, .. } => sqlx::query_scalar(
-                "SELECT name FROM sqlite_master
-                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .collect(),
-            Raw::Surreal { client, .. } => surreal_tables(client).await,
+            Raw::Sqlite { pool, .. } => Dump::sqlite_tables(pool).await,
+            Raw::Surreal { client, .. } => Dump::surreal_tables(client).await,
         }
     }
 
     pub(crate) async fn dump(&self) -> Dump {
         match &self.raw {
-            Raw::Sqlite { pool, .. } => dump_sqlite(pool).await,
-            Raw::Surreal { client, .. } => dump_surreal(client).await,
+            Raw::Sqlite { pool, .. } => Dump::of_sqlite(pool).await,
+            Raw::Surreal { client, .. } => Dump::of_surreal(client).await,
         }
     }
 
@@ -138,18 +128,6 @@ impl Backend {
             }
         }
     }
-}
-
-/// The tables of the database `client` is on.
-async fn surreal_tables(client: &Surreal<Any>) -> BTreeSet<String> {
-    client
-        .query("RETURN object::keys((INFO FOR DB).tables)")
-        .await
-        .unwrap()
-        .take::<Vec<String>>(0)
-        .unwrap()
-        .into_iter()
-        .collect()
 }
 
 /// The item-era store's SQLite tables; the store refuses a database that
@@ -435,7 +413,7 @@ async fn surreal_migrate_refuses_a_database_the_item_era_store_wrote() {
                     matches!(&error, StorageError::Corrupt(message) if message.contains(&format!("`{table}`"))),
                     "{error}"
                 );
-                let tables = surreal_tables(scratch.client()).await;
+                let tables = Dump::surreal_tables(scratch.client()).await;
                 assert_eq!(tables, BTreeSet::from([table.to_string()]), "migrate defined nothing");
             })
             .await;

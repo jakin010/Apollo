@@ -61,6 +61,26 @@ service Tasks {
   // tombstone (state DELETED, no results) keeping the task id and
   // request_id. Deleting a deleted task returns the tombstone again.
   rpc Delete (DeleteTaskRequest) returns (Task);
+
+  // Delete your Judge tasks about one subject, as Delete does each of them:
+  // those of one judge, also one that is no longer configured, or of every
+  // judge. Admins delete every caller's. The sources of those tasks are
+  // deleted too, also ones another Judge task used, unless `keep_sources` is
+  // set. An unknown key deletes nothing and is no error.
+  //
+  // Repeat a call that gave no answer or an error such as UNAVAILABLE, and one
+  // whose reply has `more` set.
+  //
+  // These can't be found by the key, so delete them by their task ids: sources
+  // an earlier call kept, sources of a Judge task that was deleted with Delete
+  // or has expired, and media whose Judge request was refused or never sent.
+  // Nor can Judge tasks made under an earlier subject secret of the server,
+  // which `earlier_secret_tasks` counts.
+  //
+  // FAILED_PRECONDITION: the server has no subject secret. UNAVAILABLE: its
+  // secret isn't the one the database accepts, or the database didn't answer in
+  // time.
+  rpc DeleteSubject (DeleteSubjectRequest) returns (DeleteSubjectReply);
 }
 
 // ---------------------------------- enums ------------------------------------
@@ -241,6 +261,7 @@ message AttributeValue {
 }
 
 message DeleteSubjectRequest {
+  // The key the Judge requests gave: 1 to 256 bytes.
   string subject_key = 1;
   // Empty = every judge.
   string judge = 2;

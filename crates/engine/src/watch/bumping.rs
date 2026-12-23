@@ -126,6 +126,11 @@ impl TaskRefStore for Bumping {
     async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
         self.inner.task_refs(task_id).await
     }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.source_ids(task_id, scope).await
+    }
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
         self.inner.source_heads(ids).await
     }

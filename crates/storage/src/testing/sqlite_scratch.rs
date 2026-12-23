@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use apollo_config::SqliteConfig;
 
+use super::Dump;
 use crate::backends::SqliteStorage;
 
 /// Now on the database's clock, in milliseconds, as the store keeps lease and
@@ -84,6 +85,21 @@ impl SqliteScratch {
     /// A pool of its own on this database, for planting and reading rows.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub async fn dump(&self) -> Dump {
+        Dump::of_sqlite(&self.pool).await
+    }
+
+    /// The bytes of the database file, once all that was written is in it and
+    /// the write-ahead log is empty.
+    pub async fn file(&self) -> Vec<u8> {
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&self.pool)
+            .await
+            .expect("checkpointing the database");
+        assert_eq!(busy, 0, "a connection kept the checkpoint from finishing");
+        std::fs::read(&self.path).expect("reading the database file")
     }
 
     /// A task's attempts.

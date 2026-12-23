@@ -17,9 +17,10 @@ use apollo_proto::classify_request::Plan;
 use apollo_proto::tasks_server::{Tasks, TasksServer};
 use apollo_proto::{
     CancelTaskRequest, CatalogModel, CatalogReply, CatalogRequest, ClassifyChunk, ClassifyRequest,
-    ClassifyStreamInit, DeleteTaskRequest, GetTaskRequest, JudgeRequest, Label, ListTasksReply,
-    ListTasksRequest, MediaKind, Progress, StepResult, StepState, Task, TaskState, TaskView,
-    WatchEvent, WatchTaskRequest, classify_stream_init, watch_event,
+    ClassifyStreamInit, DeleteSubjectReply, DeleteSubjectRequest, DeleteTaskRequest,
+    GetTaskRequest, JudgeRequest, Label, ListTasksReply, ListTasksRequest, MediaKind, Progress,
+    StepResult, StepState, Task, TaskState, TaskView, WatchEvent, WatchTaskRequest,
+    classify_stream_init, watch_event,
 };
 
 use crate::{ClassifyRequestExt, Client, ClientError, StreamInit};
@@ -211,6 +212,12 @@ impl Tasks for Fake {
     async fn delete(&self, req: Request<DeleteTaskRequest>) -> Result<Response<Task>, Status> {
         self.set_state(&req.into_inner().task_id, TaskState::Deleted)
             .map(Response::new)
+    }
+
+    async fn delete_subject(
+        &self, _: Request<DeleteSubjectRequest>,
+    ) -> Result<Response<DeleteSubjectReply>, Status> {
+        Err(Status::unimplemented("the client has no DeleteSubject"))
     }
 }
 

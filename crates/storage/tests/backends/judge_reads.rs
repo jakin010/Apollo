@@ -8,7 +8,9 @@ use apollo_domain::task::{
 };
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_domain::{ErrorKind, Modality, TaskError, TaskState};
-use apollo_storage::dto::{RequestMatch, SourceHead, SourceStep, TaskInput, TaskRef, Update};
+use apollo_storage::dto::{
+    OwnerScope, RequestMatch, SourceHead, SourceStep, TaskInput, TaskRef, Update,
+};
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, StorageError};
 
@@ -111,6 +113,68 @@ async fn the_head_of_a_source_says_whose_it_is_what_it_is_and_what_it_ran_over()
         assert_eq!(heads, expected, "{}", backend.name);
         assert!(!format!("{heads:?}").contains("s3cret"));
         assert_eq!(store.source_heads(&[]).await.unwrap(), []);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_sources_to_delete_are_found_and_deleted_though_their_content_cannot_be_read() {
+    on_every_backend(|backend| async move {
+        let name = backend.name;
+        let store = &*backend.store;
+        for (id, owner) in [
+            ("alices", Some("alice")),
+            ("bobs", Some("bob")),
+            ("nobodys", None),
+            ("deleted", Some("alice")),
+            ("unnamed", Some("alice")),
+        ] {
+            let task = Task {
+                owner: owner.map(str::to_string),
+                ..classify(id)
+            };
+            store
+                .create_plain(&task, Input::Text("a text".into()), None)
+                .await;
+        }
+        store.delete_task("deleted").await.unwrap().unwrap();
+        // One source twice, and one that expired.
+        let named = ["alices", "alices", "bobs", "nobodys", "deleted", "expired"];
+        let refs = (0..).zip(named).map(|(part, id)| source_ref(part, id));
+        create_judge(store, "j1", refs.collect()).await;
+        backend
+            .execute(
+                "UPDATE task_refs SET copy_json = '{\"s3cret\":'",
+                "UPDATE task_refs SET copy_json = '{\"s3cret\":'",
+            )
+            .await;
+        plant_json(
+            &backend, "task_inputs", "task_id", "alices", "spec_json", "{",
+        )
+        .await;
+        assert!(store.task_refs("j1").await.is_err(), "{name}");
+        assert!(store.source_heads(&ids(&["alices"])).await.is_err());
+
+        for (scope, expected) in [
+            (
+                OwnerScope::All,
+                &["alices", "bobs", "deleted", "nobodys"][..],
+            ),
+            (OwnerScope::Owner("alice".into()), &["alices", "deleted"]),
+            (OwnerScope::Owner("carol".into()), &[]),
+        ] {
+            let mut found = store.source_ids("j1", &scope).await.unwrap();
+            found.sort();
+            assert_eq!(found, expected, "{name}: {scope:?}");
+        }
+        let unknown = store.source_ids("unknown", &OwnerScope::All).await;
+        assert_eq!(unknown.unwrap(), [""; 0], "{name}");
+        for id in ["alices", "j1"] {
+            let deleted = store.delete_task(id).await.unwrap().unwrap();
+            assert!(deleted.deleted_now, "{name}: {id}");
+        }
+        let left = store.source_ids("j1", &OwnerScope::All).await;
+        assert_eq!(left.unwrap(), [""; 0], "{name}");
     })
     .await;
 }

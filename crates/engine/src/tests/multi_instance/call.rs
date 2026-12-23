@@ -20,6 +20,8 @@ pub(super) enum Call {
     FinishTask(String, TaskState, bool),
     /// With whether this call deleted it.
     DeleteTask(String, bool),
+    /// The judge tasks of a subject made tombstones (logged when any were).
+    FenceSubject(Vec<String>),
     /// A claim of the task, with its attempts if it won.
     Claim(String, Option<u32>),
     /// Claims handed back, with how many were still held.
@@ -70,13 +72,14 @@ impl Call {
             | Call::Renew(_)
             | Call::Claimable
             | Call::ClaimEvents(_)
+            | Call::FenceSubject(_)
             | Call::CacheLookup(..)
             | Call::BlocklistHeader(_) => None,
         }
     }
 
-    /// Whether `task` was written, claimed or delivered by this call: a
-    /// create, or a write, claim or delivery that landed.
+    /// Whether `task` was written, fenced, claimed or delivered by this call:
+    /// a create, or a write, fence, claim or delivery that landed.
     pub(super) fn changed(&self, task: &str) -> bool {
         let landed = match self {
             Call::CreateTask(_) => true,
@@ -88,7 +91,9 @@ impl Call {
             | Call::MarkDelivered(_, written)
             | Call::CacheStore(_, written) => *written,
             Call::Claim(_, attempts) => attempts.is_some(),
-            Call::ClaimEvents(ids) => return ids.iter().any(|id| id == task),
+            Call::ClaimEvents(ids) | Call::FenceSubject(ids) => {
+                return ids.iter().any(|id| id == task);
+            }
             Call::Release(_)
             | Call::Renew(_)
             | Call::Claimable

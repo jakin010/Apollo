@@ -13,8 +13,9 @@ use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, Lease};
 
-use super::offline_engine_with_secret;
+use super::{WAIT, offline_engine_with_secret, wait_within};
 use crate::lifecycle::{Engine, Lifecycle};
+use crate::webhook::WebhookSink;
 
 /// Stores the task `id` of the judge `judge` (none: a row that names no
 /// judge) over one field, claimed with `lease` (none: nobody holds it). Its
@@ -96,8 +97,23 @@ pub(crate) fn secret(fill: &str) -> SubjectSecret {
 
 /// The serving engine over `config` on `store` with `secret`.
 pub(crate) fn judging(config: Config, store: Arc<dyn Storage>, secret: SubjectSecret) -> Engine {
+    judging_to(config, store, None, Some(secret))
+}
+
+/// [`judging`], its webhooks going to `sink`; without a `secret` it takes no
+/// judges.
+pub(crate) fn judging_to(
+    config: Config, store: Arc<dyn Storage>, sink: Option<Arc<dyn WebhookSink>>,
+    secret: Option<SubjectSecret>,
+) -> Engine {
     let lifecycle = Lifecycle::new();
     lifecycle.serving();
     let config = Arc::new(config);
-    offline_engine_with_secret(config, store, None, "node".into(), lifecycle, Some(secret)).unwrap()
+    offline_engine_with_secret(config, store, sink, "node".into(), lifecycle, secret).unwrap()
+}
+
+/// Waits until `engine` knows that its database accepts its secret.
+pub(crate) async fn secret_accepted(engine: &Engine) {
+    let watch = engine.secret_watch().unwrap();
+    assert!(wait_within(WAIT, || watch.problem().is_none()).await);
 }

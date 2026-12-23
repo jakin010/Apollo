@@ -12,6 +12,7 @@ use surrealdb::opt::auth::Root;
 use apollo_config::SurrealdbConfig;
 use apollo_domain::SystemTimeExt;
 
+use super::Dump;
 use crate::StorageError;
 use crate::backends::SurrealStorage;
 
@@ -124,6 +125,10 @@ impl SurrealScratch {
     /// A client of its own on this database, for planting and reading rows.
     pub fn client(&self) -> &Surreal<Any> {
         &self.client
+    }
+
+    pub async fn dump(&self) -> Dump {
+        Dump::of_surreal(&self.client).await
     }
 
     /// A task's attempts.

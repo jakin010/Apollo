@@ -119,7 +119,7 @@ fn a_judge_task_carries_its_judge_class_and_deadline() {
 }
 
 /// A completed judge over the field `bio` and a text part, whose screen failed.
-fn judged() -> Task {
+pub(super) fn judged() -> Task {
     let mut task = Task::new("j1", TaskKind::Judge, "rev-1", RunProfile::Normal, None);
     task.state = TaskState::Completed;
     task.judgement = Some(judgement());

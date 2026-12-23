@@ -196,7 +196,8 @@ impl Engine {
         }
         background.push(scheduler.spawn_renewal());
         background.extend(secret_watch.as_ref().map(SecretWatch::spawn));
-        let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone());
+        let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone())
+            .with_secret(secret.clone(), secret_watch.clone());
         let current = scheduler.clone();
         let maintenance = Maintenance::new(
             Arc::clone(&store),

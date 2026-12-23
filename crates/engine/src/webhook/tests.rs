@@ -1,17 +1,21 @@
 //! FINISHED events delivered from the outbox under delivery claims, and
 //! PROGRESS events pushed best-effort.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_domain::TaskState;
+use apollo_domain::judgement::{Coverage, Judgement};
+use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::Unit;
-use apollo_domain::task::{Input, RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_storage::dto::{PendingEvent, Update};
+use apollo_domain::task::{Input, RunProfile, StepResult, StepState, Task, TaskKind, WorkClass};
+use apollo_storage::dto::{Finish, NewJudge, OwnerScope, PendingEvent, TaskInput, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, Lease};
 use tokio::sync::broadcast;
+use tracing::Level;
 
 use super::{OutboxDelivery, ProgressPush};
 use crate::dto::EventKind;
@@ -23,6 +27,7 @@ use crate::testing::live::TinyLive;
 use crate::testing::recorder::{RECORDER_TARGET, Recorder};
 use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
+use crate::testing::{Logs, subject_of};
 use crate::watch::progress_watch::{ProgressWatch, WatchBump};
 
 const TOKEN: &str = "claim-1";
@@ -56,6 +61,72 @@ async fn finish(store: &dyn Storage, id: &str, delivery: Delivery<'_>) {
     assert_eq!(written, Finished::Written);
 }
 
+fn strings(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let owned = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    owned.collect()
+}
+
+/// What the client sent with [`planted_judge`] to get back in its webhook.
+fn passthrough() -> BTreeMap<String, String> {
+    strings(&[("k3y", "valu3"), ("other", "")])
+}
+
+/// The metadata of [`planted_judge`].
+fn metadata() -> BTreeMap<String, String> {
+    strings(&[("ref", "42")])
+}
+
+/// A judge task `id`, claimed as [`TOKEN`].
+async fn planted_judge(store: &dyn Storage, id: &str) {
+    let task = Task {
+        judge: Some("profiles".parse().unwrap()),
+        class: WorkClass::Bulk,
+        metadata: metadata(),
+        ..Task::new(id, TaskKind::Judge, REVISION, RunProfile::Normal, None)
+    };
+    let input = TaskInput {
+        passthrough: passthrough(),
+        ..TaskInput::new(subject_of(&[]))
+    };
+    let secret = SubjectSecret::for_try();
+    let new = NewJudge {
+        subject_key_hash: secret.subject_key_hash("user-1"),
+        secret_id: secret.id().clone(),
+        deadline: Duration::from_secs(3600),
+        refs: Vec::new(),
+    };
+    let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
+    store
+        .create_task(&task, &input, Some(&new), Some(&lease), None)
+        .await
+        .unwrap();
+}
+
+/// Finishes the judge `id` as `state`, completed with a judgement, its
+/// FINISHED event claimed by `a`.
+async fn finish_judge(store: &dyn Storage, id: &str, state: TaskState) {
+    let judgement = (state == TaskState::Completed).then(|| Judgement {
+        sets: Vec::new(),
+        review: Vec::new(),
+        tier: None,
+        low_coverage: false,
+        coverage: Coverage::default(),
+        policy_revision: REVISION.into(),
+        model_revision: None,
+        judge_revision: None,
+        secret_id: SubjectSecret::for_try().id().clone(),
+    });
+    let finish = Finish {
+        judgement,
+        ..Finish::new(state)
+    };
+    let written = store
+        .finish_task(id, Fence::Claim(TOKEN), claimed_by("a", TTL), &finish)
+        .await
+        .unwrap();
+    assert_eq!(written, Finished::Written);
+}
+
 /// The FINISHED event of `id`, claimed by `holder` for `ttl`.
 fn claimed_by(holder: &str, ttl: Duration) -> Delivery<'_> {
     Delivery::Claim {
@@ -66,9 +137,13 @@ fn claimed_by(holder: &str, ttl: Duration) -> Delivery<'_> {
 }
 
 fn event(id: &str) -> PendingEvent {
+    event_of(id, TaskState::Completed)
+}
+
+fn event_of(id: &str, state: TaskState) -> PendingEvent {
     PendingEvent {
         task_id: id.to_string(),
-        state: TaskState::Completed,
+        state,
     }
 }
 
@@ -156,6 +231,7 @@ async fn an_event_this_instance_finished_is_sent_once_and_marked_delivered() {
         assert_eq!(events[0].task.id, "t1");
         assert_eq!(events[0].task.state, TaskState::Completed);
         assert_eq!(events[0].attempt, 1);
+        assert_eq!(events[0].passthrough, BTreeMap::new());
         assert!(pending(&*store).await.is_empty(), "{}", scratch.name());
         assert_eq!(round(&a).await, 0, "a delivered event is not taken again");
         assert_eq!(sink.finished("t1"), [TaskState::Completed]);
@@ -480,6 +556,159 @@ async fn a_deleted_task_gets_no_finished_event() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_that_failed_or_was_cancelled_sends_its_metadata_and_passthrough_once() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        for state in [TaskState::Failed, TaskState::Cancelled] {
+            let case = format!("{}, {state:?}", scratch.name());
+            let id = format!("{state:?}");
+            planted_judge(&*store, &id).await;
+            finish_judge(&*store, &id, state).await;
+            let sink = Arc::new(Recorder::default());
+            let a = delivery(&store, &sink, "a");
+
+            a.deliver(event_of(&id, state)).unwrap().await.unwrap();
+
+            assert_eq!(round(&a).await, 0, "{case}");
+            let events = sink.events();
+            assert_eq!(events.len(), 1, "{case}");
+            assert_eq!(events[0].kind, EventKind::Finished, "{case}");
+            assert_eq!(events[0].task.state, state, "{case}");
+            assert_eq!(events[0].task.metadata, metadata(), "{case}");
+            assert!(events[0].task.judgement.is_none(), "{case}");
+            assert_eq!(events[0].passthrough, passthrough(), "{case}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_event_whose_passthrough_could_not_be_read_is_sent_by_the_next_attempt_with_it() {
+    let (logs, _guard) = Logs::capture(Level::TRACE);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        planted_judge(&*store, "t1").await;
+        finish_judge(&*store, "t1", TaskState::Completed).await;
+        let (stalled, gate) = Stalled::new(Arc::clone(&store));
+        let stalled: Arc<dyn Storage> = Arc::new(stalled);
+        gate.fail_call("passthrough", 0, 1);
+        let sink = Arc::new(Recorder::default());
+        let a = delivery(&stalled, &sink, "a");
+
+        a.deliver(event("t1")).unwrap().await.unwrap();
+
+        assert_eq!(sink.attempts(), 1, "{}", scratch.name());
+        let events = sink.events();
+        assert_eq!(events[0].attempt, 2, "{}", scratch.name());
+        assert_eq!(events[0].passthrough, passthrough(), "{}", scratch.name());
+        assert!(events[0].task.judgement.is_some(), "{}", scratch.name());
+        assert!(pending(&*store).await.is_empty(), "{}", scratch.name());
+    })
+    .await;
+    let failed = logs.lines("could not read the task's passthrough");
+    assert!(!failed.is_empty());
+    assert!(failed.iter().all(|line| line.contains("t1")), "{failed:?}");
+    for secret in ["k3y", "valu3"] {
+        assert_eq!(logs.lines(secret), Vec::<String>::new());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judges_event_handed_back_is_sent_by_another_instance_with_its_passthrough() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        planted_judge(&*store, "t1").await;
+        finish_judge(&*store, "t1", TaskState::Completed).await;
+        let refusing = Arc::new(Recorder::failing(3));
+        let a = delivery(&store, &refusing, "a");
+        a.deliver(event("t1")).unwrap().await.unwrap();
+        assert_eq!(refusing.attempts(), 3, "{}", scratch.name());
+        assert_eq!(pending(&*store).await, ["t1"], "{}", scratch.name());
+
+        let sink = Arc::new(Recorder::default());
+        let b = delivery(&store, &sink, "b");
+        assert_eq!(round(&b).await, 1, "{}", scratch.name());
+
+        let events = sink.events();
+        assert_eq!(events.len(), 1, "{}", scratch.name());
+        assert_eq!(events[0].passthrough, passthrough(), "{}", scratch.name());
+        assert!(events[0].task.judgement.is_some(), "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_deleted_fenced_or_purged_while_its_event_is_read_sends_nothing() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        // A completed judge's judgement is gone then, a failed one's
+        // passthrough. A fenced one still has both.
+        for state in [TaskState::Completed, TaskState::Failed] {
+            for end in ["delete", "fence", "purge"] {
+                let case = format!("{}, {state:?}, {end}", scratch.name());
+                let id = format!("{state:?}-{end}");
+                planted_judge(&*store, &id).await;
+                finish_judge(&*store, &id, state).await;
+                let (stalled, gate) = Stalled::new(Arc::clone(&store));
+                let stalled: Arc<dyn Storage> = Arc::new(stalled);
+                let sink = Arc::new(Recorder::default());
+                let a = delivery(&stalled, &sink, "a");
+
+                // Once the row and the results are read.
+                gate.shut_after("results", false);
+                let sending = a.deliver(event_of(&id, state)).unwrap();
+                within("the results are read", || gate.is_shut()).await;
+                match end {
+                    "delete" => {
+                        store.delete_task(&id).await.unwrap().unwrap();
+                    }
+                    "fence" => {
+                        let subject = SubjectSecret::for_try().subject_key_hash("user-1");
+                        let fenced = store.fence_subject(&subject, None, &OwnerScope::All);
+                        assert!(fenced.await.unwrap().contains(&id), "{case}");
+                        assert!(store.passthrough(&id).await.unwrap().is_some(), "{case}");
+                    }
+                    _ => {
+                        store.purge_finished_before(i64::MAX).await.unwrap();
+                        assert!(store.get_task(&id).await.unwrap().is_none(), "{case}");
+                    }
+                }
+                gate.open();
+                sending.await.unwrap();
+
+                assert_eq!(sink.attempts(), 0, "{case}");
+                assert!(pending(&*store).await.is_empty(), "{case}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classify_deleted_before_its_results_are_read_sends_nothing() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        planted_with_results(&*store, "t1").await;
+        finish(&*store, "t1", claimed_by("a", TTL)).await;
+        let (stalled, gate) = Stalled::new(Arc::clone(&store));
+        let stalled: Arc<dyn Storage> = Arc::new(stalled);
+        let sink = Arc::new(Recorder::default());
+        let a = delivery(&stalled, &sink, "a");
+
+        gate.shut_after("get_task", false);
+        let sending = a.deliver(event("t1")).unwrap();
+        within("the row is read", || gate.is_shut()).await;
+        store.delete_task("t1").await.unwrap().unwrap();
+        gate.open();
+        sending.await.unwrap();
+
+        assert_eq!(sink.attempts(), 0, "{}", scratch.name());
+        assert!(pending(&*store).await.is_empty(), "{}", scratch.name());
+    })
+    .await;
+}
+
 /// A task `id` claimed as [`TOKEN`] under the plan `ordered` (`zeta`, then
 /// `alpha`), both of its steps done: stored in slot order, `alpha` first.
 async fn planted_with_results(store: &dyn Storage, id: &str) {
@@ -580,6 +809,7 @@ async fn progress_events_go_to_the_sink_and_never_to_the_outbox() {
         let event = &sink.events()[0];
         assert_eq!(event.kind, EventKind::Progress);
         assert_eq!(event.attempt, 1);
+        assert_eq!(event.passthrough, BTreeMap::new());
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         assert!(pending(&*store).await.is_empty(), "{}", scratch.name());
 
@@ -596,6 +826,30 @@ async fn progress_events_go_to_the_sink_and_never_to_the_outbox() {
             "the end goes out from the outbox, not as a push"
         );
         assert_eq!(pending(&*store).await, ["t1"], "only the finish's own row");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judges_progress_event_carries_its_metadata_and_no_passthrough() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        planted_judge(&*store, "t1").await;
+        let sink = Arc::new(Recorder::default());
+        let (bumps, push) = pushing(&store, &sink, "t1");
+        store
+            .set_task_state("t1", TaskState::Processing, Fence::Claim(TOKEN))
+            .await
+            .unwrap();
+
+        bumps.send(WatchBump::task("t1")).unwrap();
+        within("a progress event", || !sink.events().is_empty()).await;
+
+        let event = &sink.events()[0];
+        assert_eq!(event.kind, EventKind::Progress, "{}", scratch.name());
+        assert_eq!(event.task.metadata, metadata(), "{}", scratch.name());
+        assert_eq!(event.passthrough, BTreeMap::new(), "{}", scratch.name());
+        push.abort();
     })
     .await;
 }

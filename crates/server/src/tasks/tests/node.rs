@@ -16,6 +16,7 @@ use apollo_engine::lifecycle::{Engine, Lifecycle};
 use apollo_engine::testing::HeldLoad;
 use apollo_engine::testing::held_load::engine_with_load_hook;
 use apollo_engine::testing::offline_engine_with_secret;
+use apollo_engine::webhook::WebhookSink;
 use apollo_inference::testing::{
     TEXT_VOCAB, text_config, text_weights, tiny_vit_config, tiny_vit_weights,
 };
@@ -178,10 +179,22 @@ impl Database {
         self.judging_with(secret("1"), |_| {})
     }
 
+    /// [`Database::judging`], its webhooks going to `sink`.
+    pub(super) fn judging_to(&self, sink: Arc<dyn WebhookSink>) -> Node {
+        self.judging_over(secret("1"), Some(sink), |_| {})
+    }
+
     /// [`Database::judging`] under `secret`, with the config after `change`,
     /// which nothing validates.
     pub(super) fn judging_with(
         &self, secret: SubjectSecret, change: impl FnOnce(&mut Config),
+    ) -> Node {
+        self.judging_over(secret, None, change)
+    }
+
+    fn judging_over(
+        &self, secret: SubjectSecret, sink: Option<Arc<dyn WebhookSink>>,
+        change: impl FnOnce(&mut Config),
     ) -> Node {
         let dir = tempfile::tempdir().unwrap();
         for (model, files) in [
@@ -222,7 +235,7 @@ impl Database {
         let engine = offline_engine_with_secret(
             Arc::new(config),
             Arc::clone(&self.store),
-            None,
+            sink,
             uuid::Uuid::new_v4().to_string(),
             lifecycle,
             Some(secret),

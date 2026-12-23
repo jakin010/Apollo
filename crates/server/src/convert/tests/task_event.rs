@@ -6,8 +6,11 @@ use apollo_engine::EventKind;
 use apollo_engine::webhook::dto::TaskEvent;
 use apollo_proto as pb;
 
+use super::judgement::judgement;
 use super::step_result::done;
+use super::task::judged;
 use super::value::scan;
+use crate::convert::judgement::judgement_to_proto;
 use crate::convert::{View, task_event_to_proto, task_to_proto};
 
 fn event(kind: EventKind, state: TaskState) -> TaskEvent {
@@ -25,6 +28,7 @@ fn event(kind: EventKind, state: TaskState) -> TaskEvent {
         kind,
         task,
         attempt: 3,
+        passthrough: BTreeMap::new(),
     }
 }
 
@@ -56,6 +60,31 @@ fn a_finished_event_carries_the_task_in_the_default_view_with_its_metadata() {
     };
     assert!(scan.samples.is_empty());
     assert!(scan.sample_count > 0);
+}
+
+#[test]
+fn a_judges_event_carries_its_judgement_and_passthrough_and_no_screen_results() {
+    let passthrough = BTreeMap::from([
+        ("case".to_string(), "7".to_string()),
+        ("empty".to_string(), String::new()),
+    ]);
+    let event = TaskEvent {
+        kind: EventKind::Finished,
+        task: judged(),
+        attempt: 1,
+        passthrough: passthrough.clone(),
+    };
+    assert!(!event.task.results.is_empty());
+    let sent = task_event_to_proto(&event, 1);
+    assert_eq!(sent.passthrough, passthrough);
+    let task = sent.task.unwrap();
+    assert_eq!(task, task_to_proto(event.task, View::Default, 0));
+    assert_eq!(task.judgement, Some(judgement_to_proto(judgement())));
+    assert_eq!(task.results, []);
+    // The judgement's margin and audit probability.
+    let shown = format!("{task:?}");
+    assert!(!shown.contains("1.8231"), "{shown}");
+    assert!(!shown.contains("0.0417"), "{shown}");
 }
 
 #[test]

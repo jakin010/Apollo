@@ -12,7 +12,7 @@ use apollo_domain::task::{RunProfile, TaskKind};
 use super::SqliteStorage;
 use super::result::result_from;
 use super::sample::sample_from;
-use crate::dto::{SourceHead, SourceStep, TaskRef};
+use crate::dto::{OwnerScope, SourceHead, SourceStep, TaskRef};
 use crate::error::Result;
 use crate::ext::SlotExt;
 use crate::store::TaskRefStore;
@@ -31,6 +31,19 @@ impl TaskRefStore for SqliteStorage {
                 TaskRef::from_stored(task_id, part, source_id, copy.as_deref())
             })
             .collect()
+    }
+
+    async fn source_ids(&self, task_id: &str, scope: &OwnerScope) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM tasks
+             WHERE id IN (SELECT source_id FROM task_refs WHERE task_id = ?)
+                AND (? IS NULL OR owner = ?)",
+        )
+        .bind(task_id)
+        .bind(scope.owner())
+        .bind(scope.owner())
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>> {

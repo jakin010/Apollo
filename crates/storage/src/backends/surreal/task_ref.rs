@@ -8,7 +8,7 @@ use apollo_domain::slot::Slot;
 use super::SurrealStorage;
 use super::conflict::transaction_error;
 use super::dto::{ResultRow, SampleRow, SourceHeadRow, TaskRefRow};
-use crate::dto::{SourceHead, SourceStep, TaskRef};
+use crate::dto::{OwnerScope, SourceHead, SourceStep, TaskRef};
 use crate::error::Result;
 use crate::ext::SlotExt;
 use crate::store::TaskRefStore;
@@ -48,6 +48,21 @@ impl TaskRefStore for SurrealStorage {
             .await?
             .take(0)?;
         rows.into_iter().map(|row| row.into_ref(task_id)).collect()
+    }
+
+    async fn source_ids(&self, task_id: &str, scope: &OwnerScope) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT VALUE key
+                 FROM array::distinct((SELECT VALUE source_id FROM task_refs WHERE task_id = $id))
+                    .map(|$source| type::record('tasks', $source))
+                 WHERE $owner = NONE OR owner = $owner",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("owner", scope.owner().map(str::to_string)))
+            .await?
+            .take(0)?)
     }
 
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>> {
