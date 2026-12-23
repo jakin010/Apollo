@@ -21,6 +21,11 @@ fn word_id(tokenizer: &Tokenizer, text: &str) -> u32 {
 }
 
 #[test]
+fn no_log_level_makes_the_tokenizers_spell_out_a_text() {
+    assert_eq!(log::STATIC_MAX_LEVEL, log::LevelFilter::Debug);
+}
+
+#[test]
 fn a_repo_with_a_tokenizer_json_uses_it() {
     let dir = tempfile::tempdir().unwrap();
     let vocab = dir.path().join("vocab.txt");

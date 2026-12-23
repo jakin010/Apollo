@@ -70,9 +70,10 @@ enum JudgeState {
   JUDGE_STATE_UNSPECIFIED = 0;
   // It takes requests.
   JUDGE_STATE_READY = 1;
-  // A model it needs is still loading.
+  // Its language model is loading. No judge has one yet, so this doesn't occur.
   JUDGE_STATE_LOADING = 2;
-  // It can't run on this instance.
+  // It can't take requests now. This can pass by itself, such as when it waits
+  // for a model's labels or a blocklist.
   JUDGE_STATE_UNAVAILABLE = 3;
 }
 

@@ -9,7 +9,7 @@ use apollo_domain::task::{
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_domain::{ErrorKind, Modality, TaskError, TaskState};
 use apollo_storage::dto::{
-    OwnerScope, RequestMatch, SourceHead, SourceStep, TaskInput, TaskRef, Update,
+    OwnerScope, RequestMatch, SourceHead, SourceStep, TaskInput, TaskQuery, TaskRef, Update,
 };
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, StorageError};
@@ -556,6 +556,14 @@ async fn stored_json_that_cannot_be_read_is_named_without_its_text() {
             finish(&backend, "j1", &judged("low")).await,
             Finished::Written
         );
+        let all = TaskQuery {
+            owner: None,
+            states: Vec::new(),
+            created_after: None,
+            created_before: None,
+            limit: 10,
+            after: None,
+        };
         // Of the wrong shape, which serde's own error quotes, and cut off.
         for broken in [r#""s3cret""#, r#"{"s3cret":"#] {
             plant_copy(&backend, "j1", broken).await;
@@ -577,6 +585,9 @@ async fn stored_json_that_cannot_be_read_is_named_without_its_text() {
             )
             .await;
             assert_unreadable(&backend, store.task_input("j1").await, "subject");
+            plant_json(&backend, "tasks", "id", "j1", "metadata_json", broken).await;
+            assert_unreadable(&backend, store.get_task("j1").await, "metadata");
+            assert_unreadable(&backend, store.list_tasks(&all).await, "metadata");
         }
     })
     .await;

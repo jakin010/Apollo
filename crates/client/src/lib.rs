@@ -51,6 +51,50 @@
 //! # Ok(()) }
 //! ```
 //!
+//! Judge a subject with its media in one call. When it fails after the first
+//! media was started, the error names the media tasks: send the same
+//! submission again, or delete them.
+//!
+//! ```no_run
+//! # async fn ex(client: apollo_client::Client, photo: Vec<u8>) -> Result<(), apollo_client::ClientError> {
+//! use apollo_client::{
+//!     ClientError, JudgeRequest, JudgeRequestExt, MediaKind, StreamInit, SubjectMedia,
+//!     SubjectSubmission,
+//! };
+//!
+//! let request = JudgeRequest::subject("profiles", "user-42")
+//!     .field("bio", "I paint boats.")
+//!     .text_part("post-1", "post", "New boat, new paint.")
+//!     .request_id("user-42-v1")
+//!     .wait_seconds(60);
+//! let init = StreamInit::models(MediaKind::Image, ["nsfw"]);
+//! let media = [SubjectMedia::upload("photo-1", "photo", init, photo)];
+//! let submission = SubjectSubmission::new(request, media);
+//!
+//! let mut judged = client.judge_subject(submission.clone()).await;
+//! if matches!(judged, Err(ClientError::JudgeSubject { .. })) {
+//!     // Repeats nothing that was done already.
+//!     judged = client.judge_subject(submission).await;
+//! }
+//! match judged {
+//!     Ok(task) => {
+//!         if let Some(judgement) = task.judgement {
+//!             println!("tier: {}", judgement.tier);
+//!         }
+//!     }
+//!     Err(ClientError::JudgeSubject { source, media_tasks }) => {
+//!         // No Judge task is known to refer to them, so `delete_subject` may not
+//!         // find them.
+//!         for id in media_tasks {
+//!             client.delete_task(id).await?;
+//!         }
+//!         return Err(*source);
+//!     }
+//!     Err(error) => return Err(error),
+//! }
+//! # Ok(()) }
+//! ```
+//!
 //! ```no_run
 //! # async fn ex() -> Result<(), Box<dyn std::error::Error>> {
 //! use apollo_client::{serve_webhook, WebhookHandler, TaskEvent, Ack};

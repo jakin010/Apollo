@@ -10,244 +10,15 @@ use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::dto::{PendingEvent, TaskInput, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{Dump, DumpedRow, SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{Dump, DumpedRow, F004Database, SqliteScratch, SurrealScratch};
 
 use super::{Raw, on_every_backend};
 
-/// A SQLite database as the first release of the task store left it: a
-/// finished task, a queued one, and a tombstone that kept its request hash,
-/// error and threshold version.
-const OLD_SQLITE: &str = r#"
-CREATE TABLE IF NOT EXISTS tasks (
-    id                TEXT PRIMARY KEY,
-    kind              TEXT NOT NULL,
-    owner             TEXT,
-    request_id        TEXT,
-    request_hash      TEXT,
-    state             TEXT NOT NULL,
-    revision          TEXT NOT NULL,
-    profile           TEXT NOT NULL,
-    metadata_json     TEXT,
-    deadline_at       INTEGER,
-    cancel_requested  INTEGER NOT NULL DEFAULT 0,
-    attempts          INTEGER NOT NULL DEFAULT 0,
-    error             TEXT,
-    threshold_version INTEGER,
-    claim             TEXT,
-    claimed_by        TEXT,
-    lease_until       INTEGER,
-    pin               TEXT,
-    changes           INTEGER NOT NULL DEFAULT 0,
-    created_at        INTEGER NOT NULL,
-    updated_at        INTEGER NOT NULL,
-    finished_at       INTEGER
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_owner_request
-    ON tasks(owner, request_id) WHERE owner IS NOT NULL AND request_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_anonymous_request
-    ON tasks(request_id) WHERE owner IS NULL AND request_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
-CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id);
-CREATE TABLE IF NOT EXISTS task_inputs (
-    task_id          TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    spec_json        TEXT NOT NULL,
-    passthrough_json TEXT
-);
-CREATE TABLE IF NOT EXISTS revisions (
-    hash       TEXT PRIMARY KEY,
-    plan       BLOB NOT NULL,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS results (
-    task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    unit            TEXT NOT NULL,
-    step            TEXT NOT NULL,
-    model           TEXT NOT NULL,
-    from_model      TEXT,
-    state           TEXT NOT NULL,
-    skip_reason     TEXT,
-    error           TEXT,
-    output_json     TEXT,
-    triggered       TEXT,
-    content_hash    TEXT,
-    low_quality     INTEGER NOT NULL DEFAULT 0,
-    mr1             TEXT,
-    complete        INTEGER NOT NULL DEFAULT 0,
-    basis           TEXT,
-    retries         INTEGER NOT NULL DEFAULT 0,
-    steps_completed INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (task_id, unit, step)
-);
-CREATE INDEX IF NOT EXISTS idx_results_content ON results(content_hash);
-CREATE TABLE IF NOT EXISTS samples (
-    task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    unit        TEXT NOT NULL,
-    step        TEXT NOT NULL,
-    idx         INTEGER NOT NULL,
-    start_secs  REAL NOT NULL,
-    end_secs    REAL NOT NULL,
-    output_json TEXT NOT NULL,
-    mr1         TEXT,
-    PRIMARY KEY (task_id, unit, step, idx)
-);
-CREATE TABLE IF NOT EXISTS outbox (
-    task_id     TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    state       TEXT NOT NULL,
-    target      TEXT,
-    claim       TEXT,
-    claim_until INTEGER,
-    delivered   INTEGER NOT NULL DEFAULT 0,
-    created_at  INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(delivered, created_at);
-CREATE TABLE IF NOT EXISTS cache (
-    content_hash TEXT NOT NULL,
-    model        TEXT NOT NULL,
-    sr1          TEXT NOT NULL,
-    output_json  TEXT NOT NULL,
-    created_at   INTEGER NOT NULL,
-    PRIMARY KEY (content_hash, model, sr1)
-);
-CREATE TABLE IF NOT EXISTS url_cache (
-    url_hash     TEXT NOT NULL,
-    model        TEXT NOT NULL,
-    sr1          TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    created_at   INTEGER NOT NULL,
-    PRIMARY KEY (url_hash, model, sr1)
-);
-CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash);
-CREATE TABLE IF NOT EXISTS auth_key (
-    slot       TEXT PRIMARY KEY CHECK (slot = 'current'),
-    public_key TEXT NOT NULL,
-    created_by TEXT,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS revocations (
-    kind       TEXT NOT NULL CHECK (kind IN ('id', 'subject')),
-    value      TEXT NOT NULL,
-    revoked_at INTEGER NOT NULL,
-    PRIMARY KEY (kind, value)
-);
-CREATE TABLE IF NOT EXISTS pdq_list (
-    list           TEXT PRIMARY KEY,
-    version        INTEGER NOT NULL,
-    epoch          TEXT NOT NULL,
-    count          INTEGER NOT NULL,
-    purged_version INTEGER NOT NULL DEFAULT 0,
-    created_at     INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pdq_entry (
-    list       TEXT NOT NULL,
-    hash       TEXT NOT NULL,
-    category   INTEGER NOT NULL,
-    reference  TEXT,
-    removed    INTEGER NOT NULL DEFAULT 0,
-    version    INTEGER NOT NULL,
-    updated_by TEXT,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (list, hash)
-);
-CREATE INDEX IF NOT EXISTS idx_pdq_entry_version ON pdq_entry(list, version, hash);
-CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference);
-INSERT INTO tasks VALUES
-    ('finished', 'classify', 'alice', 'r1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-     'completed', 'rev-1', 'normal', '{"post":"17"}', NULL, 0, 1, NULL, 3, 'claim-1', 'node-a/p1',
-     1700000160000, NULL, 2, 1700000000, 1700000100, 1700000100),
-    ('queued', 'classify', NULL, NULL, NULL,
-     'queued', 'rev-1', 'calibration', NULL, NULL, 0, 0, NULL, NULL, NULL, NULL,
-     NULL, NULL, 0, 1700000200, 1700000200, NULL),
-    ('deleted', 'classify', NULL, 'r2', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-     'deleted', 'rev-1', 'normal', NULL, NULL, 0, 0,
-     '{"kind":"fetch","message":"could not load the media"}', 4, NULL, NULL,
-     NULL, NULL, 3, 1700000300, 1700000400, NULL);
-INSERT INTO task_inputs VALUES
-    ('finished', '{"Video":{"main":"http://x/a.mp4","fallback":"http://y/a.mp4"}}', '{"k":"v"}'),
-    ('queued', '{"Text":"some text"}', NULL);
-INSERT INTO revisions VALUES ('rev-1', x'7b7d', 1700000000);
-INSERT INTO results VALUES
-    ('finished', 'part:0', 'nsfw', 'nsfw-model', NULL, 'done', NULL, NULL,
-     '{"Classification":{"predictions":[{"label":1,"name":"nsfw","score":0.75},{"label":0,"name":"normal","score":0.25}]}}',
-     '[1]', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
-     0, 'mr1-a', 1, NULL, 0, 0);
-INSERT INTO samples VALUES
-    ('finished', 'part:0', 'nsfw', 0, 1.5, 2.5,
-     '{"predictions":[{"label":1,"name":"nsfw","score":0.75},{"label":0,"name":"normal","score":0.25}]}',
-     'mr1-a');
-INSERT INTO outbox VALUES ('finished', 'completed', 't://x', NULL, NULL, 0, 1700000100);
-"#;
-
-/// The same database on SurrealDB.
-const OLD_SURREAL: &str = r#"
-DEFINE TABLE IF NOT EXISTS auth_key SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS revocation SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS tasks SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE tasks TYPE string;
-DEFINE INDEX IF NOT EXISTS tasks_owner_request ON TABLE tasks
-    FIELDS owner, request_id UNIQUE;
-DEFINE FIELD IF NOT EXISTS anonymous_request ON TABLE tasks
-    VALUE IF $this.owner = NONE OR $this.owner = NULL THEN $this.request_id ELSE NONE END;
-DEFINE INDEX IF NOT EXISTS tasks_anonymous_request ON TABLE tasks
-    FIELDS anonymous_request UNIQUE;
-DEFINE INDEX IF NOT EXISTS tasks_state ON TABLE tasks FIELDS state;
-DEFINE INDEX IF NOT EXISTS tasks_created ON TABLE tasks FIELDS created_at;
-DEFINE TABLE IF NOT EXISTS task_inputs SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE task_inputs TYPE string;
-DEFINE TABLE IF NOT EXISTS revisions SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE revisions TYPE string;
-DEFINE TABLE IF NOT EXISTS results SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE results TYPE [string, string, string];
-DEFINE INDEX IF NOT EXISTS results_task ON TABLE results FIELDS task_id;
-DEFINE INDEX IF NOT EXISTS results_content ON TABLE results FIELDS content_hash;
-DEFINE TABLE IF NOT EXISTS samples SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE samples TYPE [string, string, string, int];
-DEFINE INDEX IF NOT EXISTS samples_slot ON TABLE samples FIELDS task_id, unit, step;
-DEFINE TABLE IF NOT EXISTS outbox SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE outbox TYPE string;
-DEFINE INDEX IF NOT EXISTS outbox_pending ON TABLE outbox FIELDS delivered, created_at;
-DEFINE TABLE IF NOT EXISTS cache SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE cache TYPE [string, string, string];
-DEFINE INDEX IF NOT EXISTS cache_content ON TABLE cache FIELDS content_hash;
-DEFINE TABLE IF NOT EXISTS url_cache SCHEMALESS;
-DEFINE FIELD IF NOT EXISTS id ON TABLE url_cache TYPE [string, string, string];
-DEFINE INDEX IF NOT EXISTS url_cache_content ON TABLE url_cache FIELDS content_hash;
-DEFINE TABLE IF NOT EXISTS pdq_list SCHEMALESS;
-DEFINE TABLE IF NOT EXISTS pdq_entry SCHEMALESS;
-DEFINE INDEX IF NOT EXISTS pdq_entry_version ON TABLE pdq_entry FIELDS list, version, hash;
-DEFINE INDEX IF NOT EXISTS pdq_entry_reference ON TABLE pdq_entry FIELDS list, reference;
-CREATE tasks:finished SET key = 'finished', kind = 'classify', owner = 'alice', request_id = 'r1',
-    request_hash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-    state = 'completed', revision = 'rev-1', profile = 'normal', metadata_json = '{"post":"17"}',
-    cancel_requested = false, attempts = 1, threshold_version = 3, claim = 'claim-1',
-    claimed_by = 'node-a/p1', lease_until = d'2023-11-14T22:16:00Z', changes = 2,
-    created_at = 1700000000, updated_at = 1700000100, finished_at = 1700000100,
-    create_nonce = 'n1';
-CREATE tasks:queued SET key = 'queued', kind = 'classify', state = 'queued', revision = 'rev-1',
-    profile = 'calibration', cancel_requested = false, attempts = 0, changes = 0,
-    created_at = 1700000200, updated_at = 1700000200, create_nonce = 'n2';
-CREATE tasks:deleted SET key = 'deleted', kind = 'classify', request_id = 'r2',
-    request_hash = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-    state = 'deleted', revision = 'rev-1', profile = 'normal', cancel_requested = false,
-    attempts = 0, error = '{"kind":"fetch","message":"could not load the media"}',
-    threshold_version = 4, changes = 3, created_at = 1700000300, updated_at = 1700000400,
-    create_nonce = 'n3';
-CREATE task_inputs:finished SET task_id = 'finished',
-    spec_json = '{"Video":{"main":"http://x/a.mp4","fallback":"http://y/a.mp4"}}',
-    passthrough_json = '{"k":"v"}';
-CREATE task_inputs:queued SET task_id = 'queued', spec_json = '{"Text":"some text"}';
-CREATE type::record('revisions', 'rev-1') SET hash = 'rev-1', plan = <bytes>'{}',
-    created_at = 1700000000;
-CREATE results:['finished', 'part:0', 'nsfw'] SET task_id = 'finished', unit = 'part:0',
-    step = 'nsfw', model = 'nsfw-model', state = 'done',
-    output_json = '{"Classification":{"predictions":[{"label":1,"name":"nsfw","score":0.75},{"label":0,"name":"normal","score":0.25}]}}',
-    triggered = '[1]', low_quality = false, mr1 = 'mr1-a', complete = true, retries = 0,
-    content_hash = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
-CREATE samples:['finished', 'part:0', 'nsfw', 0] SET task_id = 'finished', unit = 'part:0',
-    step = 'nsfw', idx = 0, start_secs = 1.5, end_secs = 2.5, mr1 = 'mr1-a',
-    output_json = '{"predictions":[{"label":1,"name":"nsfw","score":0.75},{"label":0,"name":"normal","score":0.25}]}';
-CREATE outbox:finished SET task_id = 'finished', state = 'completed', target = 't://x',
-    delivered = false, created_at = 1700000100;
-"#;
+fn old_database() -> F004Database {
+    F004Database {
+        photo_mr1: "mr1-photo".into(),
+    }
+}
 
 /// Opens the scratch database as a starting instance does.
 async fn open_sqlite(scratch: &SqliteScratch) -> SqliteStorage {
@@ -265,10 +36,7 @@ async fn open_surreal(scratch: &SurrealScratch) -> SurrealStorage {
 
 async fn old_sqlite() -> SqliteScratch {
     let scratch = SqliteScratch::create_empty().await;
-    sqlx::raw_sql(OLD_SQLITE)
-        .execute(scratch.pool())
-        .await
-        .unwrap();
+    old_database().write_sqlite(&scratch).await;
     scratch
 }
 
@@ -304,14 +72,17 @@ async fn assert_reads_back(store: &dyn Storage) {
             1_700_000_100,
         )
     };
-    let queued = task(
-        "queued",
-        TaskState::Queued,
-        RunProfile::Calibration,
-        None,
-        1_700_000_200,
-        1_700_000_200,
-    );
+    let queued = Task {
+        revision: "rev-2".into(),
+        ..task(
+            "queued",
+            TaskState::Queued,
+            RunProfile::Calibration,
+            None,
+            1_700_000_200,
+            1_700_000_200,
+        )
+    };
     let deleted = Task {
         request_id: Some("r2".into()),
         ..task(
@@ -380,10 +151,26 @@ async fn assert_reads_back(store: &dyn Storage) {
     );
     assert_eq!(
         store.revision("rev-1").await.unwrap().as_deref(),
-        Some(&b"{}"[..])
+        Some(
+            &br#"{"stages":[{"steps":[{"name":"nsfw","model":"nsfw-model","from":"input","stop_if":null}]}]}"#
+                [..]
+        )
     );
     let request = store.task_by_request(None, "r2").await.unwrap().unwrap();
     assert_eq!(request.task_id, "deleted");
+
+    let photo = "d".repeat(64);
+    let cached = Classification::new(vec![
+        Prediction::new(1, "nsfw", 0.875),
+        Prediction::new(0, "normal", 0.125),
+    ]);
+    assert_eq!(
+        store.cache_lookup(&photo, "vit", "sr1-a", 0).await.unwrap(),
+        Some(Value::Classification(cached))
+    );
+    let url = "9".repeat(64);
+    let hint = store.url_cache_lookup(&url, "vit", "sr1-a", 0).await;
+    assert_eq!(hint.unwrap(), Some(photo));
 }
 
 /// Moves the tasks out of a dump, the tombstone (first by id) apart.
@@ -417,7 +204,7 @@ async fn an_old_sqlite_file_opens_with_every_row_and_a_second_open_changes_none(
         .fetch_all(scratch.pool())
         .await
         .unwrap();
-    assert_eq!(classes, ["interactive"; 3]);
+    assert_eq!(classes, ["interactive"; 5]);
 
     drop(store);
     open_sqlite(&scratch).await;
@@ -431,12 +218,7 @@ async fn an_old_surreal_database_opens_with_every_row_and_a_second_open_changes_
     };
     scratch
         .remove_after(async {
-            let client = scratch.client();
-            client
-                .query(OLD_SURREAL)
-                .await
-                .and_then(surrealdb::IndexedResults::check)
-                .unwrap();
+            old_database().write_surreal(&scratch).await;
             let mut before = scratch.dump().await;
             let store = open_surreal(&scratch).await;
             let after = scratch.dump().await;

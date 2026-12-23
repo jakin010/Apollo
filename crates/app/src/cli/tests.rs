@@ -1,3 +1,4 @@
+use apollo_domain::testing::{DocsBlock, DocsPage};
 use clap::{CommandFactory, Parser};
 
 use super::Cli;
@@ -159,4 +160,133 @@ fn parses_accept_secret() {
 #[test]
 fn config_requires_a_subcommand() {
     assert!(Cli::try_parse_from(["apollo", "config"]).is_err());
+}
+
+/// The `apollo` commands in the shell text `script`, as their words. Knows
+/// what the docs use: comments, quotes, `$(...)`, subshells, pipes, redirects
+/// and variables set before a command.
+fn apollo_commands(script: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    for line in script.replace("\\\n", " ").lines() {
+        let mut words: Vec<String> = Vec::new();
+        let mut word = String::new();
+        let mut quote = None;
+        // A last separator ends the last command.
+        for c in line.chars().chain(['\n']) {
+            match (quote, c) {
+                (Some(open), c) if c == open => quote = None,
+                (Some(_), c) => word.push(c),
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '#') if word.is_empty() => {
+                    commands.push(std::mem::take(&mut words));
+                    break;
+                }
+                (None, c) if c.is_whitespace() || "();|&<>".contains(c) => {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    // What follows a redirect is a file, no command.
+                    if c == '\n' || "();|&<>".contains(c) {
+                        commands.push(std::mem::take(&mut words));
+                    }
+                }
+                (None, c) => word.push(c),
+            }
+        }
+    }
+    commands.retain_mut(|words| {
+        let command = words.iter().position(|word| !word.contains('='));
+        words.drain(..command.unwrap_or(0));
+        words.first().is_some_and(|word| word == "apollo")
+    });
+    commands
+}
+
+/// What `Cli` says of each `apollo` command of `script` it doesn't take.
+fn refused_commands(script: &str) -> Vec<String> {
+    let commands = apollo_commands(script).into_iter();
+    commands
+        .filter_map(|words| {
+            let error = Cli::try_parse_from(&words).err()?;
+            Some(format!("`{}`: {error}", words.join(" ")))
+        })
+        .collect()
+}
+
+#[test]
+fn every_apollo_command_of_the_docs_parses() {
+    let mut problems = Vec::new();
+    let mut commands = 0;
+    for page in DocsPage::all() {
+        for DocsBlock { line, text } in page.blocks("bash") {
+            commands += apollo_commands(&text).len();
+            let refused = refused_commands(&text).into_iter();
+            problems.extend(refused.map(|e| format!("docs/{}:{line}: {e}", page.name)));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(commands > 0, "no command was found");
+}
+
+#[test]
+fn a_wrong_command_in_a_shell_block_is_refused() {
+    let script = "cargo build -p apollo   # then: apollo nothing\n\
+                  (umask 077; apollo keygen > new.key)\n\
+                  TOKEN=$(apollo token --subject \"my client\" --expires 30d)\n\
+                  RUST_LOG=info apollo status --json | jq .phase\n\
+                  apollo judge try --judge profiles \\\n  --subjects s.jsonl\n";
+    assert_eq!(
+        apollo_commands(script),
+        [
+            vec!["apollo", "keygen"],
+            vec![
+                "apollo", "token", "--subject", "my client", "--expires", "30d"
+            ],
+            vec!["apollo", "status", "--json"],
+            vec![
+                "apollo", "judge", "try", "--judge", "profiles", "--subjects", "s.jsonl"
+            ],
+        ]
+    );
+    assert_eq!(refused_commands(script), Vec::<String>::new());
+
+    let refused = refused_commands("apollo policy test p.toml\nX=$(apollo status --yaml)");
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused[0].starts_with("`apollo policy test p.toml`: "));
+    assert!(refused[1].starts_with("`apollo status --yaml`: "));
+}
+
+/// The full name of each command below `command` that has none of its own.
+fn leaf_commands(command: &clap::Command, name: &str) -> Vec<String> {
+    let subcommands: Vec<_> = command.get_subcommands().collect();
+    if subcommands.is_empty() {
+        return vec![name.to_string()];
+    }
+    let below = subcommands
+        .into_iter()
+        .flat_map(|command| leaf_commands(command, &format!("{name} {}", command.get_name())));
+    below.collect()
+}
+
+#[test]
+fn the_cli_reference_has_a_line_for_every_command() {
+    let page = DocsPage::read("configuration.md");
+    let (_, reference) = page
+        .text
+        .split_once("\n## CLI reference\n")
+        .expect("the page has a CLI reference");
+    let lines: Vec<String> = reference
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ") + " ")
+        .collect();
+    let commands = leaf_commands(&Cli::command(), "apollo");
+    let missing: Vec<&String> = commands
+        .iter()
+        .filter(|command| {
+            !lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{command} ")))
+        })
+        .collect();
+    assert!(missing.is_empty(), "not in the reference: {missing:?}");
 }

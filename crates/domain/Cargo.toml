@@ -3,6 +3,9 @@ name = "apollo-domain"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
 blake3 = "1.8"
 serde = { version = "1", features = ["derive"] }

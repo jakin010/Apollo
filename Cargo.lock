@@ -239,6 +239,7 @@ dependencies = [
  "hf-hub",
  "image",
  "libc",
+ "log",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -279,6 +280,7 @@ dependencies = [
 name = "apollo-proto"
 version = "1.0.0"
 dependencies = [
+ "apollo-domain",
  "hmac 0.13.0",
  "prost",
  "prost-types",
@@ -314,6 +316,7 @@ dependencies = [
  "tonic-health",
  "tonic-reflection",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -325,6 +328,7 @@ dependencies = [
  "apollo-domain",
  "async-trait",
  "futures",
+ "log",
  "rustls",
  "serde_json",
  "sqlx",

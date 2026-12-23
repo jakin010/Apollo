@@ -14,6 +14,7 @@
 //! - `slot`      — where a task's results live: units and slots
 //! - `subject`   — what a judge is asked about, and what is kept of its sources
 //! - `task`      — tasks, their step results and progress; states, errors, inputs
+//! - `testing`   — the pages of `docs/`, for the tests of their samples
 //! - `value`     — what models return: predictions, scans, text
 
 pub mod blocklist;
@@ -27,6 +28,8 @@ pub mod privacy;
 pub mod slot;
 pub mod subject;
 pub mod task;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 pub mod value;
 
 pub use blocklist::{

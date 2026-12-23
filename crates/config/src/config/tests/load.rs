@@ -1,5 +1,8 @@
+use apollo_domain::testing::DocsPage;
+use apollo_policy::{Compiled, PolicyFile};
+
 use crate::{
-    AuthScopes, Backend, Config, ConfigError, Overrides, PolicyText, SamplingKind,
+    AuthScopes, Backend, Config, ConfigError, JudgeConfig, Overrides, PolicyText, SamplingKind,
     SubjectSecretFile,
 };
 
@@ -1054,14 +1057,22 @@ fn a_subject_secret_file_that_group_or_others_may_read_says_so() {
 }
 
 #[test]
-fn the_example_loads_with_its_privacy_block_uncommented() {
+fn the_example_validates_with_its_judge_block_and_the_small_policy_of_the_docs() {
     let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    assert!(example.parse::<Config>().unwrap().judges.is_empty());
     let block = commented_block(&example, "# [privacy]\n");
+    let small = DocsPage::read("policy.md")
+        .blocks("toml")
+        .into_iter()
+        .find(|block| block.text.starts_with("# A small policy"))
+        .expect("the page has a small policy");
     let dir = example_dir();
+    std::fs::create_dir(dir.path().join("policies")).unwrap();
+    std::fs::write(dir.path().join("policies/profiles.toml"), &small.text).unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, format!("{example}\n{block}\n")).unwrap();
     let cfg = Config::load_from(&path).unwrap();
-    // The file doesn't exist, which validation doesn't look at.
+    // The secret file doesn't exist, which validation doesn't look at.
     cfg.validate().unwrap();
     assert_eq!(
         cfg.privacy
@@ -1070,6 +1081,14 @@ fn the_example_loads_with_its_privacy_block_uncommented() {
             .map(std::path::Path::new),
         Some(dir.path().join("subject-key.secret").as_path())
     );
+
+    // The commented values are the defaults, and the policy is ready at once.
+    let policy: PolicyFile = small.text.parse().unwrap();
+    let judge = &cfg.judges["profiles"];
+    let defaults = JudgeConfig::new(judge.policy.clone(), small.text);
+    assert_eq!(judge, &defaults);
+    let compiled = policy.compile(&cfg.model_facts(), None).unwrap();
+    assert!(matches!(compiled, Compiled::Ready(_)), "{compiled:?}");
 }
 
 #[test]

@@ -54,12 +54,6 @@ url = "https://hooks.example.com:443"          # optional; omit the section to d
 # key_file       = "/etc/apollo/tls/privkey.pem"
 # client_ca_file = "/etc/apollo/tls/clients-ca.pem"
 
-# The secret that keys the hashes of the subjects of judge requests. Make the
-# file with `openssl rand -hex 32 > subject-key.secret` and `chmod 600` it. Every
-# instance on a shared database needs the same file. Restart to change.
-# [privacy]
-# subject_key_secret_file = "subject-key.secret"   # relative to this file; at least 32 bytes
-
 # Result cache (optional). With [cache] present, model outputs are cached by
 # content hash (with a url->content-hash hint) so identical inputs skip inference.
 # Set ttl_secs to expire stale entries; omit for entries that never expire.
@@ -254,6 +248,27 @@ fps    = 5
 # steps = [{ model = "ocr" }]
 # [[plans.read_and_check.stages]]
 # steps = [{ model = "toxicity", from = "ocr" }]
+
+# --- Judges: scoring a whole subject by a policy -------------------------------
+# A judge scores a subject, such as a profile with its photos, by a policy file:
+# rules over the scores of the models in this file. docs/policy.md has a small
+# policy for the models below, and says how to check, try and measure one.
+# A judge with a language model (LLM) is not recommended yet: its evaluation on
+# labelled profiles has not been done.
+#
+# A judge needs a secret, which keys the hashes the database keeps of a subject.
+# Make the file with `openssl rand -hex 32 > subject-key.secret` and `chmod 600`
+# it, and keep a backup. Every instance on a shared database needs the same file.
+# With [cache], set ttl_secs to at most [database].retention. Restart to add a
+# judge or change the secret; upgrade every instance before the first Judge.
+# [privacy]
+# subject_key_secret_file = "subject-key.secret"   # relative to this file; at least 32 bytes
+#
+# [judges.profiles]
+# policy                   = "policies/profiles.toml"   # relative to this file; applies on reload
+# max_queued               = 64     # unfinished tasks this judge may have on one instance
+# default_deadline_seconds = 600    # for a request that names no deadline
+# max_deadline_seconds     = 3600   # the longest a request may ask for
 
 # --- Metrics: a Prometheus scrape endpoint ------------------------------------
 # Off by default. `GET /metrics` on its own listener (not the gRPC port). It is

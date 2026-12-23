@@ -34,9 +34,11 @@ impl Client {
     ///
     /// [`ClientError::JudgeSubject`] for any error once the first media was
     /// started. It holds the ids of the media tasks made so far, because
-    /// [`delete_subject`](Self::delete_subject) can't find them: no Judge task
-    /// refers to them. Call again with the same submission, or delete them
-    /// with [`delete_task`](Self::delete_task). An upload whose answer was lost
+    /// [`delete_subject`](Self::delete_subject) may not find them: no Judge
+    /// task is known to refer to them. Call again with the same submission, or
+    /// delete them with [`delete_task`](Self::delete_task). When the Judge call
+    /// itself got no answer, its task may exist all the same: to delete
+    /// everything, call `delete_subject` too. An upload whose answer was lost
     /// isn't in the list; the same call again finds its task. The error comes
     /// only once the server has answered every upload under way, which can take
     /// up to 300 seconds.

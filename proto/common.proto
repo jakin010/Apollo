@@ -91,7 +91,7 @@ message Error {
 enum ErrorType {
   ERROR_TYPE_UNSPECIFIED = 0;        // uncategorized / custom (see message)
   ERROR_TYPE_FETCH = 1;              // the input could not be fetched
-  ERROR_TYPE_DECODE = 2;             // fetched, but could not be decoded
+  ERROR_TYPE_DECODE = 2;             // fetched, but could not be decoded, or over a size limit
   ERROR_TYPE_INFERENCE = 3;          // a model failed during inference
   ERROR_TYPE_TIMEOUT = 4;            // an operation exceeded its deadline
   ERROR_TYPE_CANCELLED = 5;          // the task was cancelled

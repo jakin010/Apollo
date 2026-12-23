@@ -118,7 +118,7 @@ impl fmt::Display for SecretAccepted {
             f,
             "every instance on this database needs the same secret file: a running one that has it \
              takes its judges up again without another restart; one with the old file refuses \
-             judge calls until it gets the new one and restarts"
+             Judge and DeleteSubject until it gets the new one and restarts"
         )
     }
 }
@@ -267,7 +267,7 @@ mod tests {
 
         let stored = report(None, 0);
         assert!(stored.contains(&format!("{new} (was none)\n")), "{stored}");
-        assert!(!stored.contains("DeleteSubject"), "{stored}");
+        assert!(!stored.contains("found by key"), "{stored}");
 
         let same = report(Some(&second), 0);
         assert!(

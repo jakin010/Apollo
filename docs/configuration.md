@@ -38,12 +38,12 @@ A running server picks up an edited file with `apollo reload` (or `SIGHUP`), wit
 | `port` | u16 | `8080` | Bind port. |
 | `cache_dir` | string | *(none)* | Optional directory for Apollo's local files: the Hugging Face download cache, staged uploads (`uploads/`) and `path-hashes.json`, the hashes of [local model folders](#local-models-path) by file path, size and modified time. Without it, downloads go to the Hugging Face default cache, and uploads and `path-hashes.json` to `apollo` in the per-user cache directory (the temp directory when there is none). Servers with different databases must not share it: each removes, when it starts, uploads over an hour old that no unfinished task in its own database reads. Restart-only. |
 | `max_concurrent` | u32 | `20` | Most tasks this instance runs at once, whatever their models: fetching their input and running their models (your VRAM and memory budget). A task past it waits queued, its claim kept, until a running one ends; a cancel ends it at once. Restart-only. |
-| `max_concurrent_bulk` | u32 | *(half of `max_concurrent`, at least 1)* | Most of those tasks that may be bulk work at once: a Classify sent with `class` `WORK_CLASS_BULK`. Waiting interactive tasks start first, but with more than one place the next free one goes to a waiting bulk task when none runs. From 1 to `max_concurrent`. Restart-only. |
+| `max_concurrent_bulk` | u32 | *(half of `max_concurrent`, at least 1)* | Most of those tasks that may be bulk work at once: a Classify sent with `class` `WORK_CLASS_BULK`, and every Judge task. Waiting interactive tasks start first, but with more than one place the next free one goes to a waiting bulk task when none runs. From 1 to `max_concurrent`. Restart-only. |
 | `idle_timeout` | u32 (secs) | `300` | How long a model stays resident while idle before its weights are unloaded, unless it sets `keep_in_memory`. |
-| `log_level` | string | `"info"` | `trace`/`debug`/`info`/`warn`/`error`. The `RUST_LOG` env var overrides this at startup. |
+| `log_level` | string | `"info"` | `trace`/`debug`/`info`/`warn`/`error`. The `RUST_LOG` env var overrides this at startup. The `trace` lines of some libraries (`tokenizers`, `tungstenite`, `ureq`) never come out, as they can hold texts. |
 | `max_memory` | size | `"4gb"` | Soft ceiling on the server process's memory. New work is rejected with `RESOURCE_EXHAUSTED` while usage is above it (`0` = off). On macOS usage is the process's physical footprint (what Activity Monitor and `footprint` show), which includes Metal GPU buffers; on Apple Silicon these hold the model weights and activations and are not part of the resident set size. Elsewhere it is the resident set size, so CUDA device memory is not counted. |
 | `max_pending` | u32 | `1024` | Max interactive tasks (every task not sent as bulk) queued or running before interactive submissions are rejected with `RESOURCE_EXHAUSTED`, tagged `apollo-overloaded: queue` (backpressure). `0` = off. A model can have its own limit too (`[models.<label>].max_pending`). |
-| `max_pending_bulk` | u32 | `1024` | Max bulk tasks queued or running before bulk submissions are rejected with `RESOURCE_EXHAUSTED`, tagged `apollo-overloaded: bulk`. `0` = off. Bulk tasks count toward this limit only, not toward `max_pending` or a model's own, so a full bulk queue refuses no interactive work. |
+| `max_pending_bulk` | u32 | `1024` | Max bulk Classify tasks queued or running before more are rejected with `RESOURCE_EXHAUSTED`, tagged `apollo-overloaded: bulk`. `0` = off. They count toward this limit only, not toward `max_pending` or a model's own, so a full bulk queue refuses no interactive work. Judge tasks count toward their judge's `max_queued` instead. |
 | `max_retries` | u32 | `3` | Times a step is retried after a **transient** failure (network error, HTTP 5xx/408/429, model timeout or load failure, inference error, a short ffmpeg step timing out or ffmpeg briefly failing to start): a failed fetch is re‑fetched, a failed step re‑runs while finished ones are kept. A fetch's retries count toward each step that reads its content. Retries wait 1 s, 2 s, 4 s, … up to 30 s; a cancel ends the wait. Permanent failures (refused URL, HTTP 4xx, undecodable or over‑limit input) are not retried. `0` = no retries. |
 | `node_id` | string | *(kept in the state dir)* | This instance's name among instances sharing one database: its uploads and local-file inputs stay with this name, and other instances fail them only once their lease has lapsed for ten leases. 1 to 64 letters, digits, `.`, `_` or `-`. Without it, an id is made on first start and kept in the state directory (one per upload directory). Set it where the state directory doesn't survive a restart (containers). Restart-only. |
 | `device` | string | `"auto"` | The device of every model that sets no `device` of its own: `auto`, `cpu`, `metal`, `metal:N`, `cuda` or `cuda:N`. See [Devices](#devices). Restart-only. |
@@ -655,7 +655,7 @@ A plan fails when it has no stages, a stage has no steps, two steps share a name
 
 ## `[judges.<name>]` — judging a subject by a policy
 
-A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. A request names it in `Tasks.Judge`. Its policy is checked at start and on reload, and `apollo status` and `Catalog.Get` list the judge. A server with a judge needs a subject secret and doesn't start without it: see [`[privacy]`](#privacy--the-secret-for-subject-hashes).
+A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. A request names it in `Tasks.Judge`. [policy.md](./policy.md) says how to write, check and measure a policy, and [operations.md → Judges](./operations.md#judges) how to run a judge. The policy is checked at start and on reload, and `apollo status` and `Catalog.Get` list the judge. A server with a judge needs a subject secret and doesn't start without it: see [`[privacy]`](#privacy--the-secret-for-subject-hashes).
 
 ```toml
 [judges.profiles]
@@ -665,11 +665,11 @@ policy = "policies/profiles.toml"
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `policy` | string | *(required)* | Path of the policy file, relative to the config file. It is read each time the config is loaded, so a reload takes its current text. |
-| `max_queued` | u32 | `64` | The most unfinished tasks this judge may have on one instance, running ones included. At least 1. |
+| `max_queued` | u32 | `64` | The most unfinished tasks this judge may have on one instance, running ones included. More are refused with `RESOURCE_EXHAUSTED`, tagged `apollo-overloaded: judge`. At least 1. |
 | `default_deadline_seconds` | u32 | `600` | How long a request may take when it names no deadline. At least 1, and at most `max_deadline_seconds`. |
 | `max_deadline_seconds` | u32 | `3600` | The longest deadline a request may ask for. At least 1. |
 
-The name is 1 to 64 letters, digits, `.`, `_` or `-`.
+The name is 1 to 64 letters, digits, `.`, `_` or `-`. A reload applies a changed policy, `max_queued` and the deadlines; adding or removing a judge needs a restart.
 
 ---
 
@@ -940,10 +940,12 @@ apollo config get    <key> [--config PATH]
 apollo config set    <key> <value> [--config PATH]
 apollo config remove <key> [--config PATH]
 apollo policy check FILE [--config PATH] # check a judge's policy file against the config
+apollo judge try --subjects FILE.jsonl (--judge NAME | --policy FILE) [--config PATH]   # judge subjects from a file
 apollo hash PATH... [--category ID] [--min-quality 50] [--as-stored]   # PDQ hashes, for block lists
 apollo keygen                            # print a PASETO v4 keypair (PASERK)
 apollo token --subject NAME [--expires 30d] [--secret-key-file PATH]
-apollo revoke (--id ID | --token TOKEN | --subject NAME) [--config PATH]
+apollo publish-key [--public-key KEY | --secret-key-file PATH] [--replace] [--config PATH]   # share the public key
+apollo revoke (--id ID | --token TOKEN | --subject NAME) [--undo] [--config PATH]
 apollo accept-secret [--config PATH]     # accept the changed subject secret
 ```
 
@@ -951,10 +953,11 @@ apollo accept-secret [--config PATH]     # accept the changed subject secret
 - **`status`** reports whether the server is running and its live state:
   - version, PID, uptime, phase (`starting` with its step, `serving`, `draining` or `stopping`, and `drained` after `apollo drain`), listen address, TLS/auth, config file (with its generation and when it was reloaded, after a reload), database, and log file;
   - the default device (`[app].device`), memory in use against `max_memory` (measured as for `max_memory`: physical footprint on macOS, resident set size elsewhere), and each memory budget with its footprint and limit (see [Devices](#devices));
-  - the queue (tasks in flight against `max_pending`), and the load: utilization, the weight for load balancers and any degraded reasons;
+  - the queue (interactive tasks in flight against `max_pending`), the bulk work (bulk Classify tasks against `max_pending_bulk`, and the slots they and the judges hold), and the load: utilization, the weight for load balancers and any degraded reasons;
   - with a shared database, whether its contact is `ok` or `stale` (see [database.md → Health checks and the database](./database.md#health-checks-and-the-database));
   - task counts by state, and pending webhook deliveries. These come from the database, which they wait for as long as `[database].timeout`, and never more than 5 s. If it doesn't answer in time, they show `database unavailable` (in `--json`, `tasks` and `webhook.pending` are `null`);
   - per [list in the database](#lists-in-the-database): the version and entries of the server's copy (or `not loaded`), the list's version in the database when it differs (read within the same limit), and failed syncs;
+  - per judge: its state, with the reason when it is unavailable, its queued and running tasks, missed deadlines, the start of its policy's revision, and its policy's warnings (see [operations.md → Judges](./operations.md#judges));
   - each plan a failed `stop_if` check disabled, with the reason;
   - per model: its source (repo or `path` folder), loaded or not, its device (with `auto` resolved), input size, queued requests, batch size, images classified, and last use.
 
@@ -972,7 +975,8 @@ apollo accept-secret [--config PATH]     # accept the changed subject secret
   - what was not checked: the labels of a model that the config doesn't give, such as those that come from its repo (also when the repo is in the cache), and the plans that don't compile;
   - the models whose video scan takes its labels or threshold from `trigger`: changing that trigger makes every earlier result of the model stale, those of images too.
 
-  The last line gives the number of errors or warnings, or says that the policy is fine. The exit status is `0` without errors, also with warnings, and `78` when the policy has errors or when it or the config can't be read. Other problems in the config, such as another judge's wrong policy, don't change the result.
+  The last line gives the number of errors or warnings, or says that the policy is fine. The exit status is `0` without errors, also with warnings, and `78` when the policy has errors or when it or the config can't be read. Other problems in the config, such as another judge's wrong policy, don't change the result. See [policy.md → Checking a policy](./policy.md#checking-a-policy).
+- **`judge try`** judges the subjects of a JSONL file in this process, without a server, by the policy of a configured judge (`--judge`) or of a file (`--policy`). It prints what the judge made of each, by line number, and with expected answers in the file the precision and recall of each label. It loads the models, downloads those that aren't cached, and stores nothing. The exit status is `0` when every subject was judged, also when an expected answer was wrong, `1` when one wasn't or on another failure, such as a bad line in the file, and `78` when the config or the policy can't be used. See [policy.md → Trying and measuring a policy](./policy.md#trying-and-measuring-a-policy).
 - **`hash`** prints the PDQ hash of each image given (directories are searched recursively), upright (EXIF orientation applied, as the server decodes it), so the hashes equal those a `pdq` model with `emit_hashes` returns. `--as-stored` hashes the pixels as stored instead, so the hashes equal those of Meta's PDQ tools. With `--category`, each line is a block-list entry (`<hash> <category>  # file (quality N)`) ready to append to a `hash_list`. Images below `--min-quality` are skipped with a note on stderr.
 - **`keygen`** prints a fresh public/secret PASERK keypair.
 - **`token`** signs an API token with the secret key. The key is read from `--secret-key-file` (a bare PASERK or `keygen` output), else the `APOLLO_SECRET_KEY` env var, else the server's local keypair file (`auth.key` in the state directory). `--expires` accepts `s`/`m`/`h`/`d`/`w` suffixes; omit it for a non‑expiring key. The token goes to stdout (it goes in the client's `authorization` metadata) and its id to stderr.

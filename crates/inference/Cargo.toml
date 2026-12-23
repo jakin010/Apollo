@@ -13,6 +13,9 @@ candle-nn = "0.11"
 candle-transformers = "0.11"
 hf-hub = { version =  "0.5", default-features = false, features = ["ureq"] }
 image = "0.25"
+# For its feature, which leaves the trace lines of crates that use `log` out of
+# the build: those of `tokenizers` spell out every text it reads.
+log = { version = "0.4", features = ["max_level_debug"] }
 serde_json = "1"
 tracing = { workspace = true }
 sha2 = "0.11"

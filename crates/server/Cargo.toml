@@ -42,6 +42,9 @@ apollo-storage = { path = "../storage", features = ["test-util"] }
 tempfile = "3"
 # Throwaway certificates for the TLS / mutual-TLS tests.
 rcgen = "0.14"
+# Every log line, for the privacy scan. `tracing-log` adds those of crates that
+# use `log`, as the `apollo` binary does.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "tracing-log"] }
 
 [features]
 # Forward GPU backends down to the inference crate.

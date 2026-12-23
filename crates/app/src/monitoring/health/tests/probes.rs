@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use apollo_domain::testing::DocsPage;
 use apollo_engine::{
     BulkLoad, Database, JudgeState, JudgeStatus, Lifecycle, LoadSnapshot, ModelLoad, Preload, Step,
 };
@@ -596,6 +598,47 @@ async fn no_judge_is_named_to_a_caller_who_does_not_get_the_details() {
 }
 
 #[tokio::test]
+async fn a_judge_shows_its_name_state_reason_revision_and_warnings_and_no_other_text() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    lc.publish_load(LoadSnapshot {
+        judges: vec![JudgeStatus {
+            name: "marker-name".into(),
+            state: JudgeState::Unavailable("marker-reason".into()),
+            policy_revision: Some("marker-revision".into()),
+            warnings: vec!["marker-warning".into()],
+            ..judge("", [2, 1, 3])
+        }],
+        ..LoadSnapshot::default()
+    });
+    let addr = spawn(&lc, Limits::default()).await;
+
+    let (_, mut details) = json_at(addr, "/readyz?verbose").await;
+    let shown = details["judges"][0].take();
+    let texts: Vec<(&str, &Value)> = shown
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, value)| !value.is_number())
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            ("judge", &json!("marker-name")),
+            ("policy_revision", &json!("marker-revision")),
+            ("reason", &json!("marker-reason")),
+            ("state", &json!("unavailable")),
+            ("warnings", &json!(["marker-warning"])),
+        ]
+    );
+    let (_, load) = json_at(addr, "/load").await;
+    for rest in [details, load] {
+        assert!(!rest.to_string().contains("marker"), "{rest}");
+    }
+}
+
+#[tokio::test]
 async fn an_instance_whose_judges_are_all_unavailable_is_live_and_ready() {
     let lc = Lifecycle::new();
     lc.serving();
@@ -613,4 +656,57 @@ async fn an_instance_whose_judges_are_all_unavailable_is_live_and_ready() {
     }
     let (status, body) = json_at(addr, "/readyz?verbose").await;
     assert_eq!((status, &body["reasons"]), (200, &json!([])));
+}
+
+/// The keys of `value`, those of the objects in it as paths; a list stands for
+/// the keys of its first element.
+fn key_paths(value: &Value) -> BTreeSet<String> {
+    let nested = |key: &str, value: &Value| {
+        let below = key_paths(value).into_iter();
+        below
+            .map(|path| format!("{key}.{path}"))
+            .collect::<Vec<_>>()
+    };
+    match value {
+        Value::Object(entries) => entries
+            .iter()
+            .flat_map(|(key, value)| [vec![key.clone()], nested(key, value)].concat())
+            .collect(),
+        Value::Array(list) => list.first().map(key_paths).unwrap_or_default(),
+        _ => BTreeSet::new(),
+    }
+}
+
+#[tokio::test]
+async fn the_json_samples_of_the_operations_page_have_the_keys_of_the_answers() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    lc.publish_load(LoadSnapshot {
+        models: vec![ModelLoad {
+            label: "nsfw".into(),
+            pinned: true,
+            preload: Preload::Loaded,
+            admitted: 0,
+            max_pending: 4,
+        }],
+        judges: vec![judge("profiles", [0, 0, 0])],
+        ..LoadSnapshot::default()
+    });
+    let addr = spawn(&lc, Limits::default()).await;
+    let (_, load) = json_at(addr, "/load").await;
+    let (_, details) = json_at(addr, "/readyz?verbose").await;
+
+    let samples = DocsPage::read("operations.md").blocks("json");
+    let [load_sample, details_sample] = samples.as_slice() else {
+        panic!("the page has {} JSON samples, not 2", samples.len());
+    };
+    let shown: Value = serde_json::from_str(&load_sample.text).unwrap();
+    assert_eq!(key_paths(&shown), key_paths(&load));
+    // The details show the load figure as `{…}`.
+    let shown = details_sample.text.replace("{…}", &load_sample.text);
+    let mut shown: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(key_paths(&shown), key_paths(&details));
+
+    shown["judges"][0]["revision"] = json!(null);
+    assert_ne!(key_paths(&shown), key_paths(&details));
 }

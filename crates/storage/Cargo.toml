@@ -8,6 +8,9 @@ apollo-domain = { path = "../domain" }
 apollo-config = { path = "../config" }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 async-trait = "0.1"
+# For its feature, which leaves the trace lines of crates that use `log` out of
+# the build: those of `tungstenite` hold every message to and from SurrealDB.
+log = { version = "0.4", features = ["max_level_debug"] }
 serde_json = "1"
 thiserror = "2"
 tracing = { workspace = true }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use apollo_config::{Config, PlanConfig};
+use apollo_config::{Config, JudgeConfig, PlanConfig};
 use apollo_domain::judgement::{
     AbstainReason, Coverage, JudgedLabel, JudgedSet, Judgement, ReviewEntry, ReviewLabel, SetAbout,
     SetKind, UnitRef,
@@ -11,6 +11,7 @@ use apollo_domain::judgement::{
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::subject::AttributeValue;
 use apollo_domain::task::TaskKind;
+use apollo_domain::testing::DocsPage;
 use apollo_domain::{MediaKind, TaskState};
 use apollo_engine::TaskQuery;
 use apollo_engine::lifecycle::Lifecycle;
@@ -19,6 +20,7 @@ use apollo_inference::testing::{
     REPO, TEXT_VOCAB, add_to_cache, cache_with, text_config, text_weights, tiny_paddleocr_vl_repo,
     tiny_vit_config, tiny_vit_weights,
 };
+use apollo_policy::testing::FULL_POLICY;
 
 use super::dto::{LineContent, SubjectLine};
 use super::try_args::TryArgs;
@@ -1207,5 +1209,90 @@ fn a_report_names_every_reason_hit_and_reading() {
          `LowCoverage`: low coverage\n    `Unsure`: unsure\n  review order:\n    \
          1. part `p`, blocklist hit, floor hit, `a` 0.750 triggered, `b` 0.500, \
          injection 0.500 triggered\n    2. field `bio`\n"
+    );
+}
+
+/// The models of the full policy and of the small one of `docs/policy.md`.
+const POLICY_PAGE_MODELS: &str = r#"
+[models.nsfw]
+architecture = "vit"
+repo = "a/b"
+id2label = { 0 = "normal", 1 = "nsfw" }
+[models.category]
+architecture = "siglip"
+repo = "a/b"
+labels = ["food_and_drink.alcohol"]
+score_threshold = 0.2
+[models.scene]
+architecture = "siglip"
+repo = "a/b"
+labels = ["beach", "weapon"]
+trigger = { labels = [1], threshold = 0.6 }
+[models.known]
+architecture = "pdq"
+hash_list = "{dir}/hashes.txt"
+categories = { 1 = "abuse" }
+emit_hashes = true
+[models.ocr]
+architecture = "paddleocr_vl"
+repo = "a/b"
+[models.toxicity]
+architecture = "bert"
+repo = "a/b"
+[models.injection]
+architecture = "deberta_v2"
+repo = "a/b"
+[models.spam]
+architecture = "distilbert"
+repo = "a/b"
+"#;
+
+/// The subjects that `text` gives for the judge of `policy`. The media it names
+/// is made, as empty files.
+fn page_subjects(text: &str, policy: &str) -> anyhow::Result<Vec<SubjectLine>> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hashes.txt"), "").unwrap();
+    let media = text.split("\"media\": \"").skip(1);
+    for file in media.filter_map(|rest| rest.split('"').next()) {
+        let file = dir.path().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
+    let subjects = dir.path().join("subjects.jsonl");
+    std::fs::write(&subjects, text).unwrap();
+    let config = POLICY_PAGE_MODELS.replace("{dir}", &dir.path().display().to_string());
+    let config: Config = config.parse().unwrap();
+    let judge = JudgeConfig::new("p.toml", policy);
+    let config = TryConfig::new(&config, "profiles", judge, dir.path()).unwrap();
+    SubjectLine::read_file(&subjects, &config)
+}
+
+#[test]
+fn the_subjects_files_of_the_docs_are_read_with_their_expected_answers() {
+    let page = DocsPage::read("policy.md");
+    let policies = page.blocks("toml");
+    let small = policies
+        .iter()
+        .find(|block| block.text.starts_with("# A small policy"))
+        .expect("the page has a small policy");
+    let files = page.blocks("jsonl");
+    let [of_small, of_full] = files.as_slice() else {
+        panic!("the page has {} subjects files, not 2", files.len());
+    };
+    for (file, policy, set) in [
+        (of_small, small.text.as_str(), "media"),
+        (of_full, FULL_POLICY, "account_type"),
+    ] {
+        let subjects = page_subjects(&file.text, policy)
+            .unwrap_or_else(|e| panic!("docs/policy.md:{}: {e:#}", file.line));
+        assert_eq!(subjects.len(), file.text.lines().count());
+        assert!(subjects.iter().all(|s| s.expected.contains_key(set)));
+    }
+
+    let wrong = of_small.text.replace("[\"nudity\"]", "[\"nude\"]");
+    let error = page_subjects(&wrong, &small.text).err().unwrap();
+    assert!(
+        format!("{error:#}").ends_with("line 1: `expected`: set `media` has no label `nude`"),
+        "{error:#}"
     );
 }

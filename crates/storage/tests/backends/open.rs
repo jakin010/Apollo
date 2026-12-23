@@ -27,6 +27,11 @@ fn surreal_config(surrealdb: SurrealdbConfig) -> DatabaseConfig {
     }
 }
 
+#[test]
+fn no_log_level_makes_the_websocket_show_its_messages() {
+    assert_eq!(log::STATIC_MAX_LEVEL, log::LevelFilter::Debug);
+}
+
 /// A task can be created and read back, so the schema is in place.
 async fn assert_migrated(store: &dyn Storage) {
     let task = Task::new("t1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
