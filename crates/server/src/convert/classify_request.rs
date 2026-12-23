@@ -41,7 +41,7 @@ impl TryFrom<pb::ClassifyRequest> for ClassifyRequest {
             None => plan_choice(None, None),
         }?;
         let source = req.source.ok_or("request has no `source`")?.try_into()?;
-        check_metadata(&req.metadata)?;
+        check_metadata("metadata", &req.metadata)?;
         Ok(Self {
             plan,
             source,
@@ -97,24 +97,28 @@ pub(super) fn plan_choice(
     }
 }
 
-/// Check the client's metadata against the documented limits.
-pub(crate) fn check_metadata(metadata: &BTreeMap<String, String>) -> Result<(), String> {
+/// Checks the client's strings in the request's field `field` against the
+/// documented limits. An error gives an entry's place, never its key or value.
+pub(crate) fn check_metadata(
+    field: &str, metadata: &BTreeMap<String, String>,
+) -> Result<(), String> {
     if metadata.len() > MAX_METADATA_ENTRIES {
         return Err(format!(
-            "`metadata` has {} entries; at most {MAX_METADATA_ENTRIES} are allowed",
+            "`{field}` has {} entries; at most {MAX_METADATA_ENTRIES} are allowed",
             metadata.len()
         ));
     }
-    for (key, value) in metadata {
+    for (index, (key, value)) in metadata.iter().enumerate() {
         if key.is_empty() || key.len() > MAX_METADATA_KEY {
             return Err(format!(
-                "`metadata` keys must be 1 to {MAX_METADATA_KEY} bytes (got {:?})",
-                key
+                "`{field}[{index}]` (in key order) has a key of {} bytes; a key has 1 to {MAX_METADATA_KEY}",
+                key.len()
             ));
         }
         if value.len() > MAX_METADATA_VALUE {
             return Err(format!(
-                "`metadata` value for {key:?} is over {MAX_METADATA_VALUE} bytes"
+                "`{field}[{index}]` (in key order) has a value of {} bytes; a value has at most {MAX_METADATA_VALUE}",
+                value.len()
             ));
         }
     }

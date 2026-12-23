@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use apollo_config::Config;
+use apollo_config::{Config, ModelConfig};
 use apollo_inference::{FileHashCache, InferenceError, ModelFiles};
 use apollo_media::FetchLimits;
 
@@ -23,7 +23,7 @@ use crate::dto::RegistryChanges;
 use crate::ext::ConfigExt;
 use crate::judge::Judges;
 use crate::live::ModelLabels;
-use crate::workers::{self, WorkerEnv};
+use crate::workers::{self, ModelHandle, WorkerEnv};
 use crate::{EngineError, Overload};
 
 /// One config and everything derived from it.
@@ -165,6 +165,16 @@ impl Live {
             loaded_at: SystemTime::now(),
             restart_required: Vec::new(),
             config,
+        }
+    }
+
+    /// `label`'s worker, which may not have loaded yet, and its config.
+    pub(crate) fn worker(
+        &self, label: &str,
+    ) -> Result<(Arc<ModelHandle>, &ModelConfig), EngineError> {
+        match (self.workers.get(label), self.config.models.get(label)) {
+            (Some(handle), Some(model)) => Ok((handle, model)),
+            _ => Err(EngineError::UnknownModel(label.to_string())),
         }
     }
 

@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apollo_domain::plan::{Plan, Stage, Step, ValueRef};
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{Input, MediaKind};
+use apollo_policy::Policy;
 use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::{ClaimMode, Lease};
@@ -340,17 +342,23 @@ pub(super) async fn plant_lapsed_judge(scratch: &Scratch, id: &str, judge: &str,
     scratch.expire_lease(id, ago).await;
 }
 
-/// The watch of an instance whose subject secret is `secret(fill)`, after its
+/// The subject secret `secret(fill)` of an instance and its watch, after the
 /// first read. The first one on a database has the accepted secret.
-pub(super) async fn secret_watch(store: Arc<dyn Storage>, fill: &str) -> Arc<SecretWatch> {
-    let watch = SecretWatch::new(secret(fill).id().clone(), store, NODE, LONG);
+pub(super) async fn watched_secret(
+    store: Arc<dyn Storage>, fill: &str,
+) -> (SubjectSecret, Arc<SecretWatch>) {
+    let secret = secret(fill);
+    let watch = SecretWatch::new(secret.id().clone(), store, NODE, LONG);
     watch.refresh().await.unwrap();
-    Arc::new(watch)
+    (secret, Arc::new(watch))
 }
 
-/// `scheduler`, running judges under `watch`.
-pub(super) fn judging(scheduler: Scheduler, watch: Arc<SecretWatch>) -> Scheduler {
-    scheduler.with_services(RunServices::default().with_secret_watch(Some(watch)))
+/// `scheduler`, running judges under `secret`.
+pub(super) fn judging(
+    scheduler: Scheduler, (secret, watch): (SubjectSecret, Arc<SecretWatch>),
+) -> Scheduler {
+    let services = RunServices::default().with_subject_secret(Some(secret), Some(watch));
+    scheduler.with_services(services)
 }
 
 /// Takes one place of the judge `profiles`, as the running task `judge`.
@@ -365,4 +373,37 @@ pub(super) fn judged(scheduler: &Scheduler) -> usize {
     let taken = scheduler.admission().taken();
     let count = taken.judges.get(&"profiles".parse().unwrap());
     count.copied().unwrap_or(0)
+}
+
+/// Stores `policy`, and the task `id` of the judge `profiles` over the field
+/// `bio` pinned to it, claimed with `lease` (none: nobody holds it).
+pub(super) async fn plant_pinned_judge(
+    store: &dyn Storage, id: &str, policy: &Policy, lease: Option<&Lease<'_>>,
+) {
+    let revision = policy.revision();
+    let json = policy.to_json();
+    store
+        .put_revision(&revision, json.as_bytes())
+        .await
+        .unwrap();
+    plant_judge(store, id, Some("profiles"), &revision, lease).await;
+}
+
+/// The policy of `live`'s judge `profiles`, screening with `models` one after
+/// the other. They need not be configured.
+pub(super) fn screened_by(live: &Live, models: &[&str]) -> Policy {
+    let judge = live.judges.get(&"profiles".parse().unwrap()).unwrap();
+    let mut policy = judge.policy().unwrap().clone();
+    let stage = |model: &&str| Stage {
+        steps: vec![Step {
+            name: model.parse().unwrap(),
+            model: model.parse().unwrap(),
+            from: ValueRef::Input,
+            stop_if: None,
+        }],
+    };
+    policy.screens = Plan {
+        stages: models.iter().map(stage).collect(),
+    };
+    policy
 }

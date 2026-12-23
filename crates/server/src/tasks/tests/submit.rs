@@ -15,7 +15,7 @@ use crate::ext::OVERLOADED_HEADER;
 use crate::tasks::TasksService;
 use crate::testing::{
     HELD, NSFW, TasksFixture, as_caller, as_caller_with, blake3_bytes, classify_bytes,
-    held_fixture, tasks_config, tasks_fixture, tasks_fixture_on, tasks_stream_of,
+    held_fixture, ppm, tasks_config, tasks_fixture, tasks_fixture_on, tasks_stream_of,
 };
 
 const CONFLICT: &str = "request_id `r` belongs to a classify task with other content";
@@ -210,7 +210,9 @@ async fn bulk_requests_store_and_return_bulk_tasks_that_leave_the_interactive_pl
     let f = held_fixture("[app]\nmax_pending = 1\n").await;
     let svc = TasksService::new(f.engine.clone());
     let alice = |req| as_caller(req, Some("alice"), false);
-    let data = [1, 2, 3];
+    // An image that decodes: a run that fails before its load gives its place
+    // back.
+    let data = ppm();
 
     let mut request = classify_bytes(&[HELD], "", &data);
     request.class = pb::WorkClass::Bulk as i32;

@@ -18,7 +18,7 @@ use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
 use crate::error::EngineError;
-use crate::ext::CancelTokenExt;
+use crate::ext::{CancelTokenExt, StepResultExt};
 use crate::live::Live;
 
 /// One media part of a task: its input, fetched once when the first step
@@ -101,12 +101,7 @@ impl<'a> PartRun<'a> {
 
     /// A queued result of `step` in this part.
     pub(super) fn queued(&self, step: &Step) -> StepResult {
-        StepResult::queued(
-            self.unit,
-            step.name.clone(),
-            step.model.clone(),
-            step.from.clone(),
-        )
+        StepResult::queued_for(self.unit, step)
     }
 
     /// `step`'s result in this part as running.
@@ -128,18 +123,7 @@ impl<'a> PartRun<'a> {
             if unit != self.unit || !update.state.is_finished() || update.model != step.model {
                 continue;
             }
-            let mut result = self.queued(step);
-            result.state = update.state;
-            result.value = update.value;
-            result.triggered = update.triggered;
-            result.content_hash = update.content_hash;
-            result.low_quality = update.low_quality;
-            result.mr1 = update.mr1;
-            result.complete = update.complete;
-            result.basis = update.basis;
-            result.error = update.error;
-            result.retries = update.retries;
-            self.record(result);
+            self.record(StepResult::from_stored(unit, step, update));
         }
     }
 

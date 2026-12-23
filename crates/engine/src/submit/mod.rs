@@ -26,8 +26,8 @@
 //!   submission stored
 //! - `source_results`      — [`SourceResults`](source_results::SourceResults):
 //!   the state of each result a policy needs of a source, and the copy
-//! - `unread_parts`        — [`UnreadParts`](unread_parts::UnreadParts): the
-//!   message that refuses a subject with results that can't be used
+//! - `unread_parts`        — [`UnreadParts`]: the message that refuses a subject
+//!   with results that can't be used, also at its run
 
 mod canonical;
 mod classified;
@@ -53,3 +53,4 @@ pub use judge_submission::JudgeSubmission;
 pub(crate) use runs_submitted::RunsSubmitted;
 pub use subject_key::SubjectKey;
 pub(crate) use submit::Submit;
+pub(crate) use unread_parts::UnreadParts;

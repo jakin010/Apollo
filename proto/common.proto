@@ -230,9 +230,10 @@ message Task {
   TaskKind kind = 2;
   TaskState state = 3;
   // The revision of the plan the task runs: the hash of its compiled steps.
+  // For a Judge task, the hash of its compiled policy.
   string revision = 4;
   // One entry per step and unit, in plan order; values appear as steps
-  // finish.
+  // finish. Those of a Judge task come only in the FULL view.
   repeated StepResult results = 5;
   // What a Judge task concluded; unset until it has.
   Judgement judgement = 6;

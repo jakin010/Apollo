@@ -257,8 +257,6 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 | `max_subject_parts` | u32 | `300` | The most parts the subject of a judge request may have. At least 1. |
 | `max_subject_bytes` | size | `"1mb"` | Max size of the subject of a judge request. Always limited, so `0` is refused. With a judge configured, at least `max_text` and at most `max_request_bytes`; a bound that is `0` (unlimited) isn't checked. |
 
-> Judges don't run yet, so nothing applies the two subject limits: they are only read and checked.
-
 > The three timeouts apply to each source on its own: after `main` times out, `fallback` gets its full time. A download that times out fails with an error naming the setting, and is retried like any network error (`[app].max_retries`). Each attempt counts anew. Cancelling or deleting a task stops its download at once.
 
 > Video inputs are probed and decoded by ffmpeg restricted to the local `file` protocol, so a crafted container or playlist cannot make ffmpeg open network URLs. Downloads are stored under a fixed name (keeping only a known media extension), and frame dimensions are checked against `max_pixels` before any frame is decoded.
@@ -657,7 +655,7 @@ A plan fails when it has no stages, a stage has no steps, two steps share a name
 
 ## `[judges.<name>]` — judging a subject by a policy
 
-A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. No request can use a judge yet, but its policy is checked at start and on reload, and `apollo status` and `Catalog.Get` list the judge. A server with a judge needs a subject secret and doesn't start without it: see [`[privacy]`](#privacy--the-secret-for-subject-hashes).
+A judge scores a whole subject, such as a profile with its posts, by the labels and rules of its policy file. A request names it in `Tasks.Judge`. Its policy is checked at start and on reload, and `apollo status` and `Catalog.Get` list the judge. A server with a judge needs a subject secret and doesn't start without it: see [`[privacy]`](#privacy--the-secret-for-subject-hashes).
 
 ```toml
 [judges.profiles]

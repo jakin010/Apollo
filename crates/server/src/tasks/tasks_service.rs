@@ -1,10 +1,12 @@
 //! gRPC `Tasks` service: `Classify` and `ClassifyStream` (one input, one
-//! task), `Get`, `Watch`, `List`, `Cancel` and `Delete`.
+//! task), `Judge` (one subject, one task), `Get`, `Watch`, `List`, `Cancel` and
+//! `Delete`.
 //!
 //! With authentication enabled, a task belongs to the token subject that
 //! submitted it: reads, cancels and deletes from any other subject (unless
 //! it is in the `admin` scope) answer `NOT_FOUND`, exactly as for an unknown
-//! id; `List` lists only the caller's own tasks.
+//! id, and so does a source of another subject on `Judge`; `List` lists only the
+//! caller's own tasks.
 
 use std::pin::Pin;
 use std::time::Duration;
@@ -18,7 +20,7 @@ use apollo_engine::lifecycle::Engine;
 use apollo_proto::tasks_server::{Tasks, TasksServer};
 use apollo_proto::{
     CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteTaskRequest, GetTaskRequest,
-    ListTasksReply, ListTasksRequest, Task, WatchEvent, WatchTaskRequest,
+    JudgeRequest, ListTasksReply, ListTasksRequest, Task, WatchEvent, WatchTaskRequest,
 };
 
 use crate::auth::AuthInterceptor;
@@ -58,6 +60,16 @@ impl Tasks for TasksService {
         let caller = request.caller();
         let task = self.classify_chunks(caller, request.into_inner()).await?;
         tracing::info!(task = %task.id, "accepted ClassifyStream");
+        Ok(Response::new(task))
+    }
+
+    async fn judge(&self, request: Request<JudgeRequest>) -> Result<Response<Task>, Status> {
+        let caller = request.caller();
+        let scope = request.owner_scope();
+        let task = self
+            .judge_request(caller, &scope, request.into_inner())
+            .await?;
+        tracing::info!(task = %task.id, "accepted Judge");
         Ok(Response::new(task))
     }
 

@@ -96,8 +96,10 @@ impl Scheduler {
     /// staged on this node, and those waiting to be handed back, so another
     /// instance may take them; then it waits for the runs to end. A task
     /// pinned here, and every task on a database only this process uses,
-    /// nobody else could take: its run is kept and waited for. Tasks
-    /// submitted meanwhile still run, and are waited for. All of it takes `wait` at most (`None`: as long as it takes), and
+    /// nobody else could take: its run is kept and waited for. Only a judge's
+    /// run that waits for its subject secret hands its own claim back, on
+    /// every database. Tasks submitted meanwhile still run, and are waited
+    /// for. All of it takes `wait` at most (`None`: as long as it takes), and
     /// a forced stop cuts it short. Returns whether every run ended.
     ///
     /// The runs still going on are handed back by the stop's

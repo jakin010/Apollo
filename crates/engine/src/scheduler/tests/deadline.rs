@@ -10,14 +10,15 @@ use apollo_domain::plan::StepName;
 use apollo_domain::subject::{Subject, SubjectField};
 use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, TaskError};
+use apollo_storage::Lease;
 use apollo_storage::dto::{OwnerScope, PendingEvent};
 use apollo_storage::store::Storage;
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PAST_THE_GRACE, crash_too_often, crashed, fill, finished, idle, judged,
-    one_place_each, plant, plant_due, plant_lapsed, result_states, scheduler, secret_watch,
-    settled, shared_store, stalled, submit_to, take_over, tiny, tiny_with_webhooks, until,
-    waiting_for_slot,
+    judging, one_place_each, plant, plant_due, plant_lapsed, plant_pinned_judge, result_states,
+    scheduler, screened_by, settled, shared_store, stalled, submit_to, take_over, tiny,
+    tiny_with_webhooks, until, waiting_for_slot, watched_secret,
 };
 use crate::live::Live;
 use crate::runner::RunEnd;
@@ -27,8 +28,8 @@ use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, JUDGED, ORDERED, WITHOUT_VIT};
 use crate::testing::fail_finish::FailFinish;
 use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::plant_judge;
 use crate::testing::store::Scratch;
-use crate::testing::{plant_judge, secret};
 use crate::workers::LoadHook;
 
 /// A deadline that passes in the test. Only for a run that needs no model:
@@ -149,12 +150,13 @@ async fn a_judge_submitted_here_that_waits_for_a_slot_past_its_deadline_fails_wi
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = TinyLive::new(JUDGED).with_webhooks().into_shared();
         let store = scratch.store();
+        let (secret, watch) = watched_secret(Arc::clone(&store), "1").await;
         let scheduler =
             scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+        let scheduler = judging(scheduler, (secret.clone(), Arc::clone(&watch)));
         let _busy = scheduler.run_slots().acquire(WorkClass::Interactive).await;
-        let watch = secret_watch(Arc::clone(&store), "1").await;
         let submit = submit_to(&store, &live, &scheduler).with_judges(
-            Some(secret("1")),
+            Some(secret),
             Some(watch),
             Arc::default(),
         );
@@ -186,6 +188,117 @@ async fn a_judge_submitted_here_that_waits_for_a_slot_past_its_deadline_fails_wi
         assert_eq!(judged(&scheduler), 0);
     })
     .await;
+}
+
+/// What a judge's run waits for when it is stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum JudgeWait {
+    Secret,
+    Slot,
+    /// The model of its second stage.
+    Load,
+    /// A read of the database.
+    Read,
+}
+
+#[tokio::test]
+async fn a_judge_stopped_whatever_it_waits_for_ends_at_once() {
+    let second = "[models.second]\narchitecture = \"bert\"\npath = \"{models}/bert\"\n\
+                  id2label = { 0 = \"ok\", 1 = \"toxic\" }\n";
+    let waits = [
+        JudgeWait::Secret,
+        JudgeWait::Slot,
+        JudgeWait::Load,
+        JudgeWait::Read,
+    ];
+    let held = HeldLoad::new("second");
+    let (live, folders) = held_live(&format!("{second}{JUDGED}"), &held);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        watched_secret(Arc::clone(&store), "1").await;
+        for wait in waits {
+            for cause in [StopCause::Expired, StopCause::Cancelled] {
+                let case = format!("{}, {wait:?}, {cause:?}", scratch.name());
+                let fill = if wait == JudgeWait::Secret { "2" } else { "1" };
+                let secret = watched_secret(Arc::clone(&store), fill).await;
+                let (held_store, gate) = stalled(scratch.store(), false);
+                let scheduler =
+                    scheduler(held_store, &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+                let scheduler = judging(scheduler, secret);
+                let mut busy = None;
+                if wait == JudgeWait::Slot {
+                    busy = Some(scheduler.run_slots().acquire(WorkClass::Bulk).await);
+                }
+                let id = format!("{wait:?}-{cause:?}");
+                let policy = screened_by(&live, &["bert", "second"]);
+                let ours = Lease::new("submitted", NODE, "process-1", LONG);
+                plant_pinned_judge(store.as_ref(), &id, &policy, Some(&ours)).await;
+                let due = store.get_task(&id).await.unwrap().unwrap();
+                if wait == JudgeWait::Read {
+                    gate.hold_call("results");
+                }
+                let registered = scheduler.register(&id, ours.token.into(), Instant::now(), false);
+                let run = Arc::clone(&registered.lease);
+                let ended = scheduler.spawn_run(registered);
+
+                let slots = || scheduler.run_slots().snapshot();
+                let waiting = match wait {
+                    JudgeWait::Secret => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        // A run that waits for its secret takes no place, and a
+                        // drain hands it back.
+                        slots() == (1, 0, 0) && !run.started()
+                    }
+                    JudgeWait::Slot => {
+                        until(Duration::from_secs(30), || slots() == (1, 1, 1)).await
+                            && !run.started()
+                    }
+                    JudgeWait::Read => {
+                        until(Duration::from_secs(30), || run.started()).await
+                            && !ended.is_finished()
+                    }
+                    JudgeWait::Load => {
+                        while result_states(store.as_ref(), &id).await.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        until(Duration::from_secs(30), || held.held() == 1).await
+                    }
+                };
+                assert!(waiting, "{case}: {:?}", slots());
+                if cause == StopCause::Cancelled {
+                    assert!(store.request_cancel(&id).await.unwrap());
+                }
+                assert!(run.stop(cause));
+
+                // What it waits for never comes.
+                let limit = Duration::from_secs(30);
+                tokio::time::timeout(limit, ended)
+                    .await
+                    .expect(&case)
+                    .unwrap();
+                let task = store.get_task(&id).await.unwrap().unwrap();
+                match cause {
+                    StopCause::Expired => {
+                        assert_eq!(task.state, TaskState::Failed, "{case}");
+                        assert_eq!(task.error, Some(due.deadline_error()), "{case}");
+                    }
+                    _ => assert_eq!(task.state, TaskState::Cancelled, "{case}"),
+                }
+                assert!(store.judgement(&id).await.unwrap().is_none(), "{case}");
+                gate.release_call();
+                let screens = result_states(store.as_ref(), &id).await;
+                let finished = match wait {
+                    JudgeWait::Load => BTreeMap::from([("bert".to_string(), StepState::Done)]),
+                    _ => BTreeMap::new(),
+                };
+                assert_eq!(screens, finished, "{case}");
+                drop(busy);
+                assert_eq!(slots(), (1, 0, 0), "{case}");
+            }
+        }
+    })
+    .await;
+    held.release();
 }
 
 #[tokio::test]

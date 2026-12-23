@@ -1,6 +1,7 @@
 //! [`Node`]: the `Tasks` service on the new engine handle over a throwaway
 //! database of each backend, its model's loads held so a submitted task
-//! waits in its run; and tasks planted with results.
+//! waits in its run, or one that takes judges over the tiny models; and tasks
+//! planted with results.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,11 +9,16 @@ use std::time::Duration;
 
 use apollo_config::{Backend, Config, DatabaseConfig};
 use apollo_domain::plan::ValueRef;
+use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, RunProfile, StepResult, Task, TaskKind, TaskState, Url};
 use apollo_engine::lifecycle::{Engine, Lifecycle};
 use apollo_engine::testing::HeldLoad;
 use apollo_engine::testing::held_load::engine_with_load_hook;
+use apollo_engine::testing::offline_engine_with_secret;
+use apollo_inference::testing::{
+    TEXT_VOCAB, text_config, text_weights, tiny_vit_config, tiny_vit_weights,
+};
 use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{self as pb, CancelTaskRequest};
 use apollo_storage::dto::Update;
@@ -54,6 +60,59 @@ pub(super) const CONFIG: &str = r#"
     method = "uniform"
     count = 4
 "#;
+
+/// The models of a judging node: the tiny vit `nsfw` (0 = normal, 1 = nsfw) and
+/// the tiny bert `toxic` (0 = ok, 1 = toxic), from the node's folder.
+const TINY_MODELS: &str = r#"
+    [models.nsfw]
+    architecture = "vit"
+    path = "{dir}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    [models.toxic]
+    architecture = "bert"
+    path = "{dir}/bert"
+    id2label = { 0 = "ok", 1 = "toxic" }
+"#;
+
+/// The policy of a judging node's judge `profiles`. Its triggers are so low
+/// that the tiny models reach them.
+pub(super) const POLICY: &str = r#"
+    on_missing = "fail"
+    fields = ["name", "bio"]
+    roles = ["post", "photo"]
+    [attributes]
+    followers = "integer"
+    verified = "boolean"
+
+    [[screens.text.stages]]
+    steps = [{ model = "toxic" }]
+    [screens.image]
+    require = [{ model = "nsfw" }]
+
+    [[tiers]]
+    name = "review"
+    min_severity = 30
+
+    [[sets]]
+    id = "conduct"
+    kind = "multi"
+    about = "content"
+    [[sets.labels]]
+    id = "nudity"
+    severity = 50
+    review_from = 0.001
+    evidence = [{ model = "nsfw", label = "nsfw", trigger = 0.002 }]
+    [[sets.labels]]
+    id = "harassment"
+    severity = 60
+    review_from = 0.001
+    evidence = [{ model = "toxic", label = "toxic", trigger = 0.002 }]
+"#;
+
+/// The subject secret of 32 times the character `fill`.
+pub(super) fn secret(fill: &str) -> SubjectSecret {
+    SubjectSecret::from_file_bytes(fill.repeat(32).as_bytes()).unwrap()
+}
 
 /// A throwaway database: its store and the `[database]` section that opens
 /// it.
@@ -112,10 +171,73 @@ impl Database {
         }
         Node::new(config, store, dir)
     }
+
+    /// A node on this database with the judge `profiles` of [`POLICY`] over
+    /// tiny models, under the subject secret `secret("1")`.
+    pub(super) fn judging(&self) -> Node {
+        self.judging_with(secret("1"), |_| {})
+    }
+
+    /// [`Database::judging`] under `secret`, with the config after `change`,
+    /// which nothing validates.
+    pub(super) fn judging_with(
+        &self, secret: SubjectSecret, change: impl FnOnce(&mut Config),
+    ) -> Node {
+        let dir = tempfile::tempdir().unwrap();
+        for (model, files) in [
+            (
+                "vit",
+                [
+                    ("config.json", tiny_vit_config("")),
+                    ("model.safetensors", tiny_vit_weights(2)),
+                    ("preprocessor_config.json", b"{}".to_vec()),
+                ],
+            ),
+            (
+                "bert",
+                [
+                    ("config.json", text_config("")),
+                    ("model.safetensors", text_weights("bert", 2)),
+                    ("vocab.txt", TEXT_VOCAB.to_vec()),
+                ],
+            ),
+        ] {
+            let folder = dir.path().join(model);
+            std::fs::create_dir(&folder).unwrap();
+            for (file, bytes) in files {
+                std::fs::write(folder.join(file), bytes).unwrap();
+            }
+        }
+        let toml = TINY_MODELS.replace("{dir}", &dir.path().to_string_lossy());
+        let mut config = tasks_config(&toml, dir.path());
+        // Added once the rest is validated, which would look for its files.
+        let judge = "[judges.profiles]\npolicy = \"profiles.toml\"\n";
+        config.judges = judge.parse::<Config>().unwrap().judges;
+        let profiles = config.judges.get_mut("profiles").unwrap();
+        profiles.set_policy_text(POLICY);
+        config.database = self.database.clone();
+        change(&mut config);
+        let lifecycle = Lifecycle::new();
+        lifecycle.serving();
+        let engine = offline_engine_with_secret(
+            Arc::new(config),
+            Arc::clone(&self.store),
+            None,
+            uuid::Uuid::new_v4().to_string(),
+            lifecycle,
+            Some(secret),
+        );
+        Node::over(
+            engine.unwrap(),
+            Arc::clone(&self.store),
+            HeldLoad::new(MODEL),
+            dir,
+        )
+    }
 }
 
-/// The `Tasks` service on a new engine handle whose `hashes` loads wait
-/// until [`Node::release`] or [`Node::idle`].
+/// The `Tasks` service on a new engine handle. The loads of `hashes`, which a
+/// judging node doesn't have, wait until [`Node::release`] or [`Node::idle`].
 pub(super) struct Node {
     pub(super) engine: Engine,
     pub(super) store: Arc<dyn Storage>,
@@ -137,6 +259,12 @@ impl Node {
             lifecycle,
             held.hook(),
         );
+        Self::over(engine, store, held, dir)
+    }
+
+    fn over(
+        engine: Engine, store: Arc<dyn Storage>, held: HeldLoad, dir: tempfile::TempDir,
+    ) -> Self {
         Self {
             svc: TasksService::new(engine.clone()),
             engine,

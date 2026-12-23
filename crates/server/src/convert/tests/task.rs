@@ -5,8 +5,10 @@ use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, Task
 use apollo_domain::value::Value;
 use apollo_proto as pb;
 
+use super::judgement::judgement;
 use super::step_result::{done, gated, queued};
 use super::value::{pdq_image, scan};
+use crate::convert::judgement::judgement_to_proto;
 use crate::convert::{View, task_to_proto};
 
 /// A finished task whose `nsfw` gate fired: a done scan, a done pdq image,
@@ -114,6 +116,48 @@ fn a_judge_task_carries_its_judge_class_and_deadline() {
             nanos: 0
         })
     );
+}
+
+/// A completed judge over the field `bio` and a text part, whose screen failed.
+fn judged() -> Task {
+    let mut task = Task::new("j1", TaskKind::Judge, "rev-1", RunProfile::Normal, None);
+    task.state = TaskState::Completed;
+    task.judgement = Some(judgement());
+    task.field_names = vec!["name".parse().unwrap(), "bio".parse().unwrap()];
+    let screen = |unit, state| {
+        let mut result = queued("toxic", "toxic");
+        result.unit = unit;
+        result.state = state;
+        result
+    };
+    task.results = vec![
+        screen(Unit::Field(1), StepState::Done),
+        screen(Unit::Part(0), StepState::Failed),
+    ];
+    task
+}
+
+#[test]
+fn a_judges_results_come_only_in_the_full_view_and_its_judgement_and_progress_in_each() {
+    for (view, units) in [
+        (View::Default, vec![]),
+        (View::CurrentThresholds, vec![]),
+        (
+            View::Full,
+            vec![pb::unit::Kind::Field("bio".into()), pb::unit::Kind::Part(0)],
+        ),
+    ] {
+        let pt = task_to_proto(judged(), view, 0);
+        let kinds: Vec<_> = pt
+            .results
+            .into_iter()
+            .filter_map(|result| result.unit?.kind)
+            .collect();
+        assert_eq!(kinds, units, "{view:?}");
+        assert_eq!(pt.judgement, Some(judgement_to_proto(judgement())));
+        let progress = pt.progress.unwrap();
+        assert_eq!((progress.steps_done, progress.steps_total), (2, 2));
+    }
 }
 
 #[test]

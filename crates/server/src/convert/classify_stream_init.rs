@@ -36,7 +36,7 @@ impl TryFrom<pb::ClassifyStreamInit> for ClassifyStreamInit {
             Some(Plan::Models(models)) => plan_choice(None, Some(models)),
             None => plan_choice(None, None),
         }?;
-        check_metadata(&init.metadata)?;
+        check_metadata("metadata", &init.metadata)?;
         Ok(Self {
             plan,
             kind: media_kind_from_proto(init.kind)?,

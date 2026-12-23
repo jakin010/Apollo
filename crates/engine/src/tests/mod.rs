@@ -15,6 +15,7 @@ mod downloads;
 mod drain;
 mod drain_webhooks;
 mod fingerprint;
+mod judge;
 mod label_fetch;
 mod late_runner;
 mod lease;

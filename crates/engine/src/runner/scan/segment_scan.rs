@@ -11,8 +11,7 @@ use super::scan_view::{ScanAssembly, ScanView};
 use super::video::Video;
 use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
-use crate::runner::plan_run::MODEL_LOAD_TIMEOUT;
-use crate::runner::run_services::RunServices;
+use crate::runner::run_services::{MODEL_LOAD_TIMEOUT, RunServices};
 use crate::workers::ModelHandle;
 
 /// A text classifier over the text an earlier step read off a video part:

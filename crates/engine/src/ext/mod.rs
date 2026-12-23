@@ -6,6 +6,7 @@ mod join_handle;
 mod metadata;
 mod model_config;
 mod pdq_hash_index;
+mod step_result;
 mod task;
 
 pub(crate) use any::AnyExt;
@@ -16,4 +17,5 @@ pub(crate) use join_handle::JoinHandleExt;
 pub(crate) use metadata::MetadataExt;
 pub(crate) use model_config::ModelConfigExt;
 pub(crate) use pdq_hash_index::PdqHashIndexExt;
+pub(crate) use step_result::StepResultExt;
 pub(crate) use task::TaskExt;

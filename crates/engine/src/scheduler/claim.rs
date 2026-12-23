@@ -13,10 +13,11 @@ use tokio::task::JoinHandle;
 
 use super::drain::Scope;
 use super::takeover::PassTime;
-use super::{Registered, RunLease, Scheduler, StopCause};
+use super::{Registered, RunLease, RunSlot, Scheduler, StopCause};
 use crate::admission::Reservation;
 use crate::error::{EngineError, Overload};
 use crate::judge::Judge;
+use crate::lifecycle::Phase;
 use crate::live::Live;
 use crate::runner::{RunEnd, TaskRun};
 
@@ -308,13 +309,16 @@ impl Scheduler {
         };
         // Something the task needs is not here: left for an instance that has
         // it, unless nobody has held it for longer than the grace (none has,
-        // then) or there is no other instance. With no other instance a
-        // Classify runs up to the model that is missing.
+        // then) or there is no other instance.
         let missing = if ending {
             None
         } else {
-            match reading.missing(plan.as_ref().filter(|_| others)).await {
+            match reading.missing(plan.as_ref(), others).await {
                 Ok(missing) => missing,
+                Err(e) if Self::fails_the_task(&e) => {
+                    tracing::warn!(task = %task.id, error = %e, "a task can't run anywhere; its run will fail it");
+                    None
+                }
                 Err(e) => {
                     tracing::warn!(task = %task.id, error = %e, "could not read a task's results to claim it");
                     return Taken::No;
@@ -458,14 +462,23 @@ impl Scheduler {
     async fn run_task(&self, registered: &Registered, task: &Task) -> Result<(), EngineError> {
         let shared = &self.shared;
         let lease = &registered.lease;
-        // One of the `[app].max_concurrent` slots, which the run holds until
+        // The secret a judge needs, then one of the `[app].max_concurrent`
+        // slots, which the run holds until
         // its task is finished; a run stopped while it waits leaves its line
         // and needs none. The task stays queued meanwhile, its claim renewed,
         // so a drain hands it back as a run that hasn't begun.
         let slot = tokio::select! {
             biased;
             () = lease.stopped() => None,
-            slot = self.run_slots.acquire(task.class) => Some(slot),
+            slot = self.run_slot(task) => {
+                if slot.is_none() {
+                    tracing::info!(task = %task.id, "draining: handing back a judge's task that waits for its subject secret");
+                    // The drain waits for this run, so for the hand-back too.
+                    let _ = self.hand_back_now(lease.held()).await;
+                    return Ok(());
+                }
+                slot
+            }
         };
         if lease.stop_cause().is_none()
             && !shared
@@ -488,7 +501,7 @@ impl Scheduler {
         let outcome = if lease.stop_cause().is_some() {
             Ok(RunEnd::Cancelled)
         } else {
-            run.run().await
+            run.run(lease.stopped()).await
         };
         let end = match outcome {
             Ok(end) => end,
@@ -499,6 +512,29 @@ impl Scheduler {
             Err(e) => return Err(e),
         };
         self.finish(lease, &run, end).await
+    }
+
+    /// A run slot for `task`. A judge's waits first until the database accepts
+    /// this node's subject secret, and holds no slot meanwhile; one whose judge
+    /// isn't configured here only fails, and needs no secret. `None` when a
+    /// stop's drain began while it waits for the secret, which may never come.
+    async fn run_slot(&self, task: &Task) -> Option<RunSlot> {
+        let judge = task.judge.as_ref();
+        let judges = judge.is_some_and(|name| self.live().judges.get(name).is_some());
+        loop {
+            if judges {
+                tokio::select! {
+                    biased;
+                    () = self.services.until_secret_accepted() => {}
+                    () = self.lifecycle.reached(Phase::Draining) => return None,
+                }
+            }
+            let slot = self.run_slots.acquire(task.class).await;
+            // Another secret may have been accepted while it stood in line.
+            if !judges || self.services.secret_accepted() {
+                return Some(slot);
+            }
+        }
     }
 
     /// A run of `task` on `live`, without a slot.

@@ -119,7 +119,7 @@ fn a_bad_stream_init_is_refused_naming_the_field() {
             metadata: [("k".to_string(), "v".repeat(513))].into(),
             ..init(plan())
         }),
-        "`metadata` value for \"k\" is over 512 bytes"
+        "`metadata[0]` (in key order) has a value of 513 bytes; a value has at most 512"
     );
     assert_eq!(
         refusal(pb::ClassifyStreamInit {

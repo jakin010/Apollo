@@ -7,12 +7,13 @@ use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, Task, WorkClass};
 use apollo_domain::value::Value;
 use apollo_domain::{BlockedHash, Input, MediaKind, TaskState, Url};
+use apollo_storage::dto::OwnerScope;
 
-use super::{Call, Hold, Probe, WAIT};
+use super::{Call, Hold, Probe, WAIT, wait_until};
 use crate::dto::{Database, EventKind};
 use crate::error::EngineError;
 use crate::lifecycle::Engine;
-use crate::submit::{ClassifySubmission, Content};
+use crate::submit::{ClassifySubmission, Content, JudgeSubmission};
 use crate::tasks::TaskView;
 use crate::testing::fixture::Fixture;
 use crate::{ListVersion, Submitted};
@@ -252,6 +253,60 @@ impl Instance<Engine> {
         self.on(|e| async move { e.classify(submission, None).await })
             .await
             .map(|submitted| submitted.id)
+    }
+
+    /// Starts submitting Classify of the image `bytes` under the plan
+    /// `classify` and `request_id`.
+    pub(super) fn spawn_request(
+        &self, bytes: Vec<u8>, request_id: &str,
+    ) -> tokio::task::JoinHandle<Result<Submitted, EngineError>> {
+        let request_id = Some(request_id.to_string());
+        self.spawn(|e| async move {
+            let upload = e.uploads().stage(MediaKind::Image, bytes).await.unwrap();
+            let submission = ClassifySubmission {
+                request_id,
+                ..submission(plan(), Content::Data(upload), WorkClass::Interactive)
+            };
+            e.classify(submission, None).await
+        })
+    }
+
+    /// Waits until the database is seen to accept this instance's subject
+    /// secret: it takes judges from then on.
+    pub(super) async fn takes_judges(&self) {
+        let watch = self.engine().secret_watch().expect("a subject secret");
+        let what = format!("{}'s subject secret is accepted", self.who);
+        wait_until(what, async || watch.problem().is_none()).await;
+    }
+
+    /// Starts submitting a Judge whose sources may be anyone's.
+    pub(super) fn spawn_judge(
+        &self, submission: JudgeSubmission,
+    ) -> tokio::task::JoinHandle<Result<Submitted, EngineError>> {
+        self.spawn(|e| async move { e.judge(submission, None, &OwnerScope::All).await })
+    }
+
+    /// Submits a Judge whose sources may be anyone's; its task's id.
+    pub(super) async fn judge(&self, submission: JudgeSubmission) -> Result<String, EngineError> {
+        let judged = self.join_within(WAIT, self.spawn_judge(submission)).await;
+        judged.map(|submitted| submitted.id)
+    }
+
+    /// Starts cancelling the task `id` through this instance.
+    pub(super) fn spawn_cancel(&self, id: &str) -> tokio::task::JoinHandle<()> {
+        let id = id.to_string();
+        self.spawn(|e| async move { e.cancel(&id).await.unwrap() })
+    }
+
+    /// Cancels the task `id` through this instance.
+    pub(super) async fn cancel(&self, id: &str) {
+        self.join_within(WAIT, self.spawn_cancel(id)).await;
+    }
+
+    /// Starts deleting the task `id` through this instance.
+    pub(super) fn spawn_delete(&self, id: &str) -> tokio::task::JoinHandle<()> {
+        let id = id.to_string();
+        self.spawn(|e| async move { drop(e.delete_task(&id).await.unwrap()) })
     }
 
     /// The task `id` once it has finished, with its results, after this

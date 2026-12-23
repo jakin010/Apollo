@@ -10,6 +10,7 @@ use apollo_domain::{ErrorKind, TaskError};
 use apollo_storage::store::Storage;
 use apollo_storage::{Fence, StorageError};
 
+use super::judge_run::JudgeRun;
 use super::plan_run::{PlanRun, RunEnd};
 use super::run_services::RunServices;
 use crate::error::EngineError;
@@ -66,20 +67,30 @@ impl<'a> TaskRun<'a> {
     }
 
     /// Runs the task. An error is the store's failing under it, or a task
-    /// that can't run on any instance.
-    pub(crate) async fn run(&self) -> Result<RunEnd, EngineError> {
+    /// that can't run on any instance. A judge's run is dropped as soon as
+    /// `stopped` ends, whatever it waits for; a Classify's looks at its cancel
+    /// token and stores its running steps as cancelled first.
+    pub(crate) async fn run(
+        &self, stopped: impl Future<Output = ()>,
+    ) -> Result<RunEnd, EngineError> {
         match self.task.kind {
             TaskKind::Classify => self.plan_run().run().await,
             TaskKind::Judge => {
-                // Nothing here judges, so the judge counts as missing although
-                // it is configured.
-                let judge = self.task.judge.clone().ok_or_else(|| {
-                    StorageError::Corrupt(format!(
+                if self.task.judge.is_none() {
+                    return Err(StorageError::Corrupt(format!(
                         "the judge task `{}` names no judge",
                         self.task.id
                     ))
-                })?;
-                Ok(RunEnd::Failed(Missing::Judge(judge).into()))
+                    .into());
+                }
+                if let Some(missing) = self.missing_judge() {
+                    return Ok(RunEnd::Failed(missing.into()));
+                }
+                tokio::select! {
+                    biased;
+                    () = stopped => Ok(RunEnd::Cancelled),
+                    end = async { self.judge_run().run().await } => end,
+                }
             }
         }
     }
@@ -102,17 +113,25 @@ impl<'a> TaskRun<'a> {
     }
 
     /// What the task still needs and this instance lacks: its judge, or a
-    /// model of `plan`. Without its plan nothing is missing for a Classify.
+    /// model of `plan` or of the judge's policy. Without its plan nothing is
+    /// missing for a Classify. A model counts only when there are `others` that
+    /// may have it: alone, the task runs up to the model.
     pub(crate) async fn missing(
-        &self, plan: Option<&Plan>,
+        &self, plan: Option<&Plan>, others: bool,
     ) -> Result<Option<Missing>, EngineError> {
         match (self.task.kind, plan) {
-            (TaskKind::Classify, Some(plan)) => {
+            (TaskKind::Classify, Some(plan)) if others => {
                 let model = self.plan_run().missing_model(plan).await?;
                 Ok(model.map(Missing::Model))
             }
-            (TaskKind::Classify, None) => Ok(None),
-            (TaskKind::Judge, _) => Ok(self.missing_judge()),
+            (TaskKind::Classify, _) => Ok(None),
+            (TaskKind::Judge, _) => match self.missing_judge() {
+                None if others => {
+                    let model = self.judge_run().missing_model().await?;
+                    Ok(model.map(Missing::Model))
+                }
+                missing => Ok(missing),
+            },
         }
     }
 
@@ -122,6 +141,12 @@ impl<'a> TaskRun<'a> {
         let judge = self.task.judge.as_ref()?;
         let here = self.live.judges.get(judge).is_some();
         (!here).then(|| Missing::Judge(judge.clone()))
+    }
+
+    pub(super) fn judge_run(&self) -> JudgeRun<'_> {
+        JudgeRun::new(
+            self.store, &self.live, self.task, self.fence, self.cancel, self.services,
+        )
     }
 
     fn plan_run(&self) -> PlanRun<'_> {

@@ -22,6 +22,5 @@ pub(crate) use policy::PolicyFormat;
 pub use policy::{AuditRates, CompiledAttribute, CompiledInjection, CompiledTier, Policy};
 pub(crate) use probe::ModelProbes;
 pub use probe::{Probe, ProbeRef};
-pub use request::RequestProblem;
-pub(crate) use request::is_blank;
+pub use request::{RequestProblem, is_blank};
 pub use required_result::RequiredResult;

@@ -181,26 +181,38 @@ fn bad_metadata_request_ids_and_waits_are_refused_naming_the_field() {
 #[test]
 fn metadata_limits_are_enforced() {
     let ok: BTreeMap<String, String> = [("ref".to_string(), "42".to_string())].into();
-    assert!(check_metadata(&ok).is_ok());
+    assert!(check_metadata("metadata", &ok).is_ok());
     let at_limit: BTreeMap<String, String> = (0..16)
         .map(|i| (format!("{i:0>64}"), "v".repeat(512)))
         .collect();
-    assert!(check_metadata(&at_limit).is_ok());
+    assert!(check_metadata("metadata", &at_limit).is_ok());
     let many: BTreeMap<String, String> =
         (0..17).map(|i| (format!("k{i}"), String::new())).collect();
-    assert!(check_metadata(&many).is_err());
-    let empty_key: BTreeMap<String, String> = [(String::new(), String::new())].into();
-    assert!(
-        check_metadata(&empty_key)
-            .unwrap_err()
-            .starts_with("`metadata` keys")
-    );
-    let long_key: BTreeMap<String, String> = [("k".repeat(65), String::new())].into();
-    assert!(check_metadata(&long_key).is_err());
-    let long_value: BTreeMap<String, String> = [("k".into(), "v".repeat(513))].into();
     assert_eq!(
-        check_metadata(&long_value).unwrap_err(),
-        "`metadata` value for \"k\" is over 512 bytes"
+        check_metadata("passthrough", &many).unwrap_err(),
+        "`passthrough` has 17 entries; at most 16 are allowed"
+    );
+    // Each beside an entry that sorts before it and one that sorts after it.
+    let refusal = |key: String, value: String| {
+        let entries: BTreeMap<String, String> = [
+            (String::from("a"), String::new()),
+            (key, value),
+            (String::from("z"), String::new()),
+        ]
+        .into();
+        check_metadata("metadata", &entries).unwrap_err()
+    };
+    assert_eq!(
+        refusal(String::new(), String::new()),
+        "`metadata[0]` (in key order) has a key of 0 bytes; a key has 1 to 64"
+    );
+    assert_eq!(
+        refusal("k".repeat(65), String::new()),
+        "`metadata[1]` (in key order) has a key of 65 bytes; a key has 1 to 64"
+    );
+    assert_eq!(
+        refusal("k".into(), "v".repeat(513)),
+        "`metadata[1]` (in key order) has a value of 513 bytes; a value has at most 512"
     );
     assert!(wait_seconds(300).is_ok() && wait_seconds(301).is_err());
     assert_eq!(request_id(String::new()), Ok(None));

@@ -297,6 +297,7 @@ dependencies = [
  "apollo-config",
  "apollo-domain",
  "apollo-engine",
+ "apollo-inference",
  "apollo-proto",
  "apollo-storage",
  "async-trait",

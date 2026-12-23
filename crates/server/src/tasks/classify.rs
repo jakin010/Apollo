@@ -182,8 +182,7 @@ impl TasksService {
         }
     }
 
-    /// Submits `submission` as `caller`'s, and answers with its task: once
-    /// finished or after `wait_seconds`, or as it is now.
+    /// Submits `submission` as `caller`'s, and answers with its task.
     async fn submit(
         &self, submission: ClassifySubmission, caller: Option<Caller>, wait_seconds: u32,
     ) -> Result<pb::Task, Status> {
@@ -193,17 +192,22 @@ impl TasksService {
             .classify(submission, owner)
             .await
             .map_err(EngineError::into_status)?;
-        let id = submitted.id;
+        self.answer(&submitted.id, wait_seconds).await
+    }
+
+    /// The submitted task `id`: once finished or after `wait_seconds`, or as it
+    /// is now.
+    pub(super) async fn answer(&self, id: &str, wait_seconds: u32) -> Result<pb::Task, Status> {
         if wait_seconds > 0 {
             let wait = Duration::from_secs(wait_seconds.into());
             self.engine
-                .wait_for(&id, wait)
+                .wait_for(id, wait)
                 .await
                 .map_err(EngineError::into_status)?;
         }
         let read = self
             .engine
-            .get(&id, View::Default.into())
+            .get(id, View::Default.into())
             .await
             .map_err(EngineError::into_status)?
             .ok_or_else(|| Status::failed(format!("task `{id}` disappeared")))?;

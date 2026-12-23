@@ -458,6 +458,7 @@ fn services_and_methods() {
                 "ClassifyStream".to_string(),
                 tasks_method("ClassifyChunk", "Task", true, false)
             ),
+            ("Judge".to_string(), unary("JudgeRequest", "Task")),
             ("Get".to_string(), unary("GetTaskRequest", "Task")),
             (
                 "Watch".to_string(),

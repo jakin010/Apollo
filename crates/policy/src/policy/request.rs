@@ -171,8 +171,9 @@ impl Policy {
     }
 }
 
-/// Such a text is neither screened nor read.
-pub(crate) fn is_blank(text: &str) -> bool {
+/// Whether `text` is empty or only whitespace. Such a text is neither screened
+/// nor read.
+pub fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 

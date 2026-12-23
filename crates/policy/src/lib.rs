@@ -37,5 +37,5 @@ pub use file::{
 pub use policy::{
     AuditRates, Compiled, CompiledAbstain, CompiledAttribute, CompiledFloor, CompiledInjection,
     CompiledLabel, CompiledSet, CompiledTier, LlmRules, Policy, Probe, ProbeRef, RequestProblem,
-    RequiredResult,
+    RequiredResult, is_blank,
 };

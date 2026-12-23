@@ -2,11 +2,12 @@
 //!
 //! Both sides are foreign to this crate, so the orphan rule rules out `From`
 //! impls: conversions are free functions, except the constructors of this
-//! module's own types (`ClassifyRequest`, `ClassifyStreamInit`, `Source`,
-//! `View`, `ListRequest`, `TaskHashesWrite`). Domain -> proto powers every
+//! module's own types (`ClassifyRequest`, `ClassifyStreamInit`, `JudgeRequest`,
+//! `Source`, `View`, `ListRequest`, `TaskHashesWrite`). Domain -> proto powers every
 //! task response and webhook delivery; proto -> domain turns a request into
 //! the parts of a
-//! [`ClassifySubmission`](apollo_engine::submit::ClassifySubmission), or a
+//! [`ClassifySubmission`](apollo_engine::submit::ClassifySubmission) or a
+//! [`JudgeSubmission`](apollo_engine::submit::JudgeSubmission), or a
 //! `Blocklist` request into the entries it writes. Engine -> proto also
 //! answers `Catalog.Get`.
 
@@ -16,6 +17,8 @@ mod catalog_model;
 mod catalog_reply;
 mod classify_request;
 mod classify_stream_init;
+mod judge_request;
+mod judgement;
 mod label;
 mod list_request;
 mod progress;
@@ -40,8 +43,8 @@ pub(crate) use list_request::{ListRequest, page_token};
 pub(crate) use task_hashes_write::TaskHashesWrite;
 pub(crate) use {
     classify_request::ClassifyRequest, classify_stream_init::ClassifyStreamInit,
-    progress::progress_to_proto, source::SourceContent, task::task_to_proto,
-    task_event::task_event_to_proto, view::View,
+    judge_request::JudgeRequest, progress::progress_to_proto, source::SourceContent,
+    task::task_to_proto, task_event::task_event_to_proto, view::View,
 };
 #[cfg_attr(
     not(test),

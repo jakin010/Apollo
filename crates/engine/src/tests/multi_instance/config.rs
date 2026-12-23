@@ -14,6 +14,31 @@ pub(super) const SHORT_LEASE: &str = "[database]\nlease_secs = 1\n";
 /// [`SHORT_LEASE`], in time.
 pub(super) const LEASE: Duration = Duration::from_secs(1);
 
+/// The plan `classify` on the tiny vit `vit`, and the judges `profiles` and
+/// `posts`, which take one task each. The tiny bert `bert`, which screens their
+/// texts, takes one text at a time, so each screen is a write of its own.
+pub(super) const JUDGES: &str = r#"
+    [models.vit]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    [models.bert]
+    architecture = "bert"
+    path = "{models}/bert"
+    id2label = { 0 = "ok", 1 = "toxic" }
+    max_concurrent = 1
+
+    [[plans.classify.stages]]
+    steps = [{ model = "vit" }]
+
+    [judges.profiles]
+    policy = "profiles.toml"
+    max_queued = 1
+    [judges.posts]
+    policy = "posts.toml"
+    max_queued = 1
+"#;
+
 /// An instance's config: a Plan config over the fleet's tiny models (see
 /// [`crate::testing::config`]), on the fleet's database, with a cache
 /// directory of its own unless it is given one.

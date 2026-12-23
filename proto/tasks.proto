@@ -10,11 +10,14 @@ import "google/protobuf/timestamp.proto";
 //
 // A Classify task runs one plan over one input: a configured plan (by name),
 // or a list of models that run together as one stage. Each step of the plan
-// gives one StepResult. Requests the server can check at once (an unknown
-// plan or model, a model that cannot take the input's kind, bad metadata) are
-// refused with INVALID_ARGUMENT before anything is queued. Failures while the
-// task runs (an unfetchable URL, an inference error) are reported on the task
-// and its results instead.
+// gives one StepResult. A Judge task runs one configured judge over one
+// subject, such as a profile with its posts, and gives a Judgement.
+//
+// Requests the server can check at once (an unknown plan or model, a model that
+// cannot take the input's kind, a field or role the judge doesn't declare, bad
+// metadata) are refused with INVALID_ARGUMENT before anything is queued.
+// Failures while the task runs (an unfetchable URL, an inference error) are
+// reported on the task and its results instead.
 //
 // With authentication enabled, a task belongs to the token subject that
 // submitted it; other callers (except admins) get NOT_FOUND for it, exactly as
@@ -30,6 +33,15 @@ service Tasks {
   // `init`; every following one carries `data` in order. Returns like
   // Classify.
   rpc ClassifyStream (stream ClassifyChunk) returns (Task);
+
+  // Submit one subject to a judge. Its media are given as finished Classify
+  // tasks, which the caller must be able to read: another one is NOT_FOUND.
+  // Returns like Classify. FAILED_PRECONDITION: the judge isn't configured, a
+  // source hasn't ended or lacks a result the judge's policy insists on, or the
+  // request_id can't be used again. UNAVAILABLE: the judge can't take work for
+  // now. RESOURCE_EXHAUSTED: the judge has too many unfinished tasks, or the
+  // server is short of memory.
+  rpc Judge (JudgeRequest) returns (Task);
 
   // A task's state and results.
   rpc Get (GetTaskRequest) returns (Task);
@@ -68,12 +80,15 @@ enum RunProfile {
 enum TaskView {
   // Same as DEFAULT.
   TASK_VIEW_UNSPECIFIED = 0;
-  // Every result, a scan's per-sample results left out.
+  // Every result, a scan's per-sample results left out. A Judge task comes
+  // with its judgement and without results.
   TASK_VIEW_DEFAULT = 1;
-  // Everything, including every classified sample.
+  // Everything, including every classified sample, and a Judge task's results:
+  // one per classifier that ran over a text.
   TASK_VIEW_FULL = 2;
   // As DEFAULT, with `triggered` and `segments` worked out again against the
-  // thresholds in force now instead of those the task finished under.
+  // thresholds in force now instead of those the task finished under. A Judge
+  // task is as in DEFAULT.
   TASK_VIEW_CURRENT_THRESHOLDS = 3;
 }
 

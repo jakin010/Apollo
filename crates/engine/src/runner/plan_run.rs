@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use apollo_config::{ModelConfig, StrategyConfig};
 use apollo_domain::cancel::CancelToken;
@@ -14,6 +13,7 @@ use apollo_storage::store::Storage;
 use apollo_storage::{Fence, StorageError};
 
 use super::cache::{CacheWrite, ContentCache};
+use super::judge_run::ScreenedSubject;
 use super::part_run::{Fetched, PartRun};
 use super::retry::Retry;
 use super::run_services::RunServices;
@@ -21,14 +21,8 @@ use super::scan::{ScanCheckpoint, SegmentScan};
 use super::step::{ClassifyStep, ReadStep};
 use super::stop_if::StopIfGate;
 use crate::error::EngineError;
-use crate::ext::ModelConfigExt;
+use crate::ext::StepResultExt;
 use crate::live::Live;
-use crate::workers::{InputShape, ModelHandle};
-
-/// How long to wait for a cold model to load. Separate from (and much longer
-/// than) the model's `timeout`, which only starts once the weights are
-/// resident.
-pub(super) const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// One run of a task's compiled plan over part 0 of its input: the plan of
 /// the task's stored revision, run stage by stage on `live`'s workers, the
@@ -54,6 +48,8 @@ pub(crate) enum RunEnd {
     Done {
         stopped_by: Option<StepName>,
     },
+    /// A judge's screens ran: finishing its task works out the judgement.
+    Screened(Box<ScreenedSubject>),
     /// A step failed: the stages after its own were not run, and their slots
     /// not written.
     Failed(TaskError),
@@ -206,7 +202,9 @@ impl<'a> PlanRun<'a> {
             .into_iter()
             .filter_map(|hit| {
                 let mut result = part.queued(plan.step(&hit.step)?);
-                self.done(&mut result, hit.value, hit.content_hash, true);
+                result.set_done(
+                    hit.value, hit.content_hash, true, self.live, self.task.profile,
+                );
                 Some(result)
             })
             .collect();
@@ -244,7 +242,7 @@ impl<'a> PlanRun<'a> {
     pub(super) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
         let missing: Vec<&Step> = plan
             .steps()
-            .filter(|step| self.worker(step.model.as_str()).is_err())
+            .filter(|step| self.live.worker(step.model.as_str()).is_err())
             .collect();
         if missing.is_empty() {
             return Ok(None);
@@ -304,7 +302,7 @@ impl<'a> PlanRun<'a> {
                     complete,
                     write,
                 }) => {
-                    self.done(&mut result, value, content_hash, complete);
+                    result.set_done(value, content_hash, complete, self.live, self.task.profile);
                     result.retries = self.retries(part, step, retry.as_ref());
                     return Ok((result, write));
                 }
@@ -353,23 +351,6 @@ impl<'a> PlanRun<'a> {
         }
     }
 
-    /// Sets `result` done with `value`: what fired, the model revision, the
-    /// hash of what it read, and the basis of the task's profile.
-    fn done(
-        &self, result: &mut StepResult, value: Value, content_hash: Option<String>, complete: bool,
-    ) {
-        let label = result.model.as_str();
-        if let Some(model) = self.live.config.models.get(label) {
-            (result.triggered, result.low_quality) = model.report(&value);
-        }
-        result.mr1 = self.live.workers.mr1(label).as_deref().map(str::to_string);
-        result.state = StepState::Done;
-        result.value = Some(value);
-        result.content_hash = content_hash;
-        result.complete = complete;
-        result.basis = self.task.profile.basis();
-    }
-
     /// What `step` gives, with the hash of the content it read: the part's
     /// content, or the text an earlier step read off a still (none when
     /// blank, or read off a video). A value `cache` holds for that hash is
@@ -388,7 +369,8 @@ impl<'a> PlanRun<'a> {
                     self.services.cache_hits(1);
                     return Ok(StepOutput::cached(value, content_hash));
                 }
-                let (handle, shape, model) = self.loaded(label).await?;
+                let (handle, shape, model) =
+                    self.services.load(self.live, label, self.cancel).await?;
                 let reads_text = model.architecture.output() == OutputKind::Text;
                 // One copy of a database list for the whole step (every frame
                 // of a scan), taken once the worker loaded with the config
@@ -467,7 +449,7 @@ impl<'a> PlanRun<'a> {
                         .into());
                     }
                 };
-                let (handle, model) = self.worker(label)?;
+                let (handle, model) = self.live.worker(label)?;
                 if model.architecture.output() == OutputKind::Text {
                     return Err(EngineError::Incompatible(format!(
                         "model '{label}' reads text in images; step `{source}` gives text"
@@ -506,7 +488,8 @@ impl<'a> PlanRun<'a> {
                     self.services.cache_hits(1);
                     return Ok(StepOutput::cached(value, Some(text_hash)));
                 }
-                let (handle, shape, model) = self.loaded(label).await?;
+                let (handle, shape, model) =
+                    self.services.load(self.live, label, self.cancel).await?;
                 let value = ClassifyStep::new(label, model, &handle, shape, self.cancel)
                     .text(Arc::from(text.text.as_str()))
                     .await?;
@@ -543,36 +526,6 @@ impl<'a> PlanRun<'a> {
             .strategies
             .get(name)
             .ok_or_else(|| EngineError::Config(format!("unknown strategy '{name}'")))
-    }
-
-    /// `label`'s worker once its weights are loaded (and the repo labels the
-    /// load read are published, see [`RunServices::loaded`]), its input
-    /// shape, and its config in this run's snapshot. A cold model may load
-    /// for up to [`MODEL_LOAD_TIMEOUT`] before its own `timeout` starts.
-    async fn loaded(
-        &self, label: &str,
-    ) -> Result<(Arc<ModelHandle>, InputShape, &'a ModelConfig), EngineError> {
-        let (handle, model) = self.worker(label)?;
-        match tokio::time::timeout(MODEL_LOAD_TIMEOUT, handle.ensure_loaded(self.cancel)).await {
-            Ok(shape) => {
-                let shape = shape?;
-                self.services.loaded(model, &handle).await;
-                Ok((handle, shape, model))
-            }
-            Err(_) => Err(EngineError::load_timed_out(label, MODEL_LOAD_TIMEOUT)),
-        }
-    }
-
-    /// `label`'s worker, not yet loaded, and its config in this run's
-    /// snapshot.
-    fn worker(&self, label: &str) -> Result<(Arc<ModelHandle>, &'a ModelConfig), EngineError> {
-        match (
-            self.live.workers.get(label),
-            self.live.config.models.get(label),
-        ) {
-            (Some(handle), Some(model)) => Ok((handle, model)),
-            _ => Err(EngineError::UnknownModel(label.to_string())),
-        }
     }
 }
 

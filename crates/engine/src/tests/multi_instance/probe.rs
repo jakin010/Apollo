@@ -130,6 +130,7 @@ impl TaskInputStore for Probe {
 #[async_trait::async_trait]
 impl TaskRefStore for Probe {
     async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
+        self.holds.pass(&Call::TaskRefs(task_id.into())).await;
         self.inner.task_refs(task_id).await
     }
     async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {

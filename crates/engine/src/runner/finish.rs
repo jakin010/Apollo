@@ -18,9 +18,12 @@ impl TaskRun<'_> {
     /// back the places it holds in `admission` on this node, whatever the
     /// outcome: the run here is over.
     ///
-    /// `Done` finishes it `Completed`, `Failed` as `Failed` with the error of
-    /// the step that failed, `Cancelled` as `Cancelled`; a `Lost` run writes
-    /// nothing. `Expired` finishes it `Failed` with the deadline's error, or
+    /// `Done` finishes it `Completed`; so does `Screened`, with its judgement,
+    /// unless a result its policy needs is missing, which fails it. A source
+    /// deleted before that finish lands has it judged again without the copy,
+    /// so no stored judgement used a deleted one. `Failed` finishes it `Failed`
+    /// with the error of the step that failed, `Cancelled` as `Cancelled`; a
+    /// `Lost` run writes nothing. `Expired` finishes it `Failed` with the deadline's error, or
     /// `Cancelled` when a cancel was stored first, also one this run hasn't
     /// learnt of; a cancel that comes later finds the task finished. The finish
     /// stores a Classify's [`THRESHOLD_VERSION`] (a judge's thresholds are in
@@ -69,45 +72,62 @@ impl TaskRun<'_> {
     async fn finish_task(
         &self, end: RunEnd, delivery: Delivery<'_>,
     ) -> Result<Option<TaskState>, EngineError> {
-        let expired = matches!(end, RunEnd::Expired(_));
+        let task_id = self.task.id.as_str();
+        let Some(mut finish) = self.outcome(&end).await? else {
+            return Ok(None);
+        };
+        loop {
+            let finished = self
+                .store
+                .finish_task(task_id, self.fence, delivery, &finish);
+            match finished.await? {
+                Finished::Written => return Ok(Some(finish.state)),
+                Finished::NotHeld => {
+                    tracing::info!(
+                        task = %task_id, state = finish.state.as_str(),
+                        "task already finished, or its claim is gone; not finishing it"
+                    );
+                    return Ok(None);
+                }
+                Finished::CancelRequested => {
+                    tracing::info!(task = %task_id, "the task was cancelled before its deadline's failure was stored; finishing it cancelled");
+                    finish = Finish {
+                        threshold_version: finish.threshold_version,
+                        ..Finish::new(TaskState::Cancelled)
+                    };
+                }
+                Finished::CopyGone => {
+                    tracing::info!(task = %task_id, "a source was deleted while the task was judged; judging it again");
+                    let Some(again) = self.outcome(&end).await? else {
+                        return Ok(None);
+                    };
+                    finish = again;
+                }
+            }
+        }
+    }
+
+    /// What the finish of a run that `end`ed so stores; `None` for a lost one.
+    async fn outcome(&self, end: &RunEnd) -> Result<Option<Finish>, EngineError> {
         let (state, error) = match end {
             RunEnd::Done { .. } => (TaskState::Completed, None),
-            RunEnd::Failed(error) | RunEnd::Expired(error) => (TaskState::Failed, Some(error)),
+            RunEnd::Screened(screened) => {
+                return self.judge_run().conclude(screened).await.map(Some);
+            }
+            RunEnd::Failed(error) | RunEnd::Expired(error) => {
+                (TaskState::Failed, Some(error.clone()))
+            }
             RunEnd::Cancelled => (TaskState::Cancelled, None),
             RunEnd::Lost => return Ok(None),
         };
-        let task_id = self.task.id.as_str();
-        let mut finish = Finish {
+        Ok(Some(Finish {
             error,
             threshold_version: match self.task.kind {
                 TaskKind::Classify => Some(THRESHOLD_VERSION),
                 TaskKind::Judge => None,
             },
-            unless_cancelled: expired,
+            unless_cancelled: matches!(end, RunEnd::Expired(_)),
             ..Finish::new(state)
-        };
-        let mut finished = self
-            .store
-            .finish_task(task_id, self.fence, delivery, &finish)
-            .await?;
-        if finished == Finished::CancelRequested {
-            tracing::info!(task = %task_id, "the task was cancelled before its deadline's failure was stored; finishing it cancelled");
-            finish = Finish {
-                threshold_version: finish.threshold_version,
-                ..Finish::new(TaskState::Cancelled)
-            };
-            finished = self
-                .store
-                .finish_task(task_id, self.fence, delivery, &finish)
-                .await?;
-        }
-        let written = finished == Finished::Written;
-        if !written {
-            tracing::info!(
-                task = %task_id, state = finish.state.as_str(),
-                "task already finished, or its claim is gone; not finishing it"
-            );
-        }
-        Ok(written.then_some(finish.state))
+        }))
     }
 }

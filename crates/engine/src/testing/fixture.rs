@@ -168,8 +168,9 @@ impl Fixture {
             }
             None => None,
         };
-        scheduler =
-            scheduler.with_services(RunServices::default().with_secret_watch(secret_watch.clone()));
+        let services =
+            RunServices::default().with_subject_secret(secret.clone(), secret_watch.clone());
+        scheduler = scheduler.with_services(services);
         let mut background = Vec::new();
         let webhooks = match sink {
             Some(sink) => {

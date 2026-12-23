@@ -34,6 +34,8 @@ apollo-client = { path = "../client" }
 # task writes (`apollo_engine::testing`).
 apollo-engine  = { path = "../engine", features = ["test-util"] }
 apollo-config  = { path = "../config" }
+# The Judge tests classify with tiny models (`apollo_inference::testing`).
+apollo-inference = { path = "../inference", features = ["test-util"] }
 # The Tasks tests run on a throwaway SQLite and SurrealDB database each
 # (`apollo_storage::testing`).
 apollo-storage = { path = "../storage", features = ["test-util"] }

@@ -1,13 +1,13 @@
 use std::fmt;
 
-use apollo_domain::judgement::{UnitRef, Unread};
+use apollo_domain::judgement::{Coverage, UnitRef, Unread};
 use apollo_domain::subject::{ReadState, Subject};
 use apollo_storage::dto::TaskRef;
 
 /// The fields and parts with a result a policy's `on_missing = "fail"`
 /// refuses, as the caller is told of them: by place, id and model.
 #[derive(Debug, Default)]
-pub(super) struct UnreadParts {
+pub(crate) struct UnreadParts {
     /// What the first of them lack.
     named: Vec<String>,
     results: usize,
@@ -45,6 +45,22 @@ impl UnreadParts {
         unread
     }
 
+    /// What `coverage` says of `subject`: failed screens, and sources deleted
+    /// since the request.
+    pub(crate) fn of_coverage(subject: &Subject, coverage: &Coverage) -> Self {
+        let mut unread = Self::default();
+        for of_unit in coverage.unread.chunk_by(|a, b| a.unit == b.unit) {
+            let index = match &of_unit[0].unit {
+                UnitRef::Field(name) => subject.fields.iter().position(|f| f.name == *name),
+                UnitRef::Part(id) => subject.parts.iter().position(|part| part.id == *id),
+            };
+            if let Some(index) = index {
+                unread.add(index, of_unit);
+            }
+        }
+        unread
+    }
+
     /// Adds what the unit at `index` of the request's fields or parts lacks:
     /// `of_unit`, all of that one unit. A result that was stopped or not
     /// checked refuses nothing and is left out.
@@ -70,7 +86,7 @@ impl UnreadParts {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.results == 0
     }
 
@@ -107,6 +123,10 @@ impl fmt::Display for UnreadParts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use apollo_domain::subject::{PartContent, SubjectField, SubjectPart};
+
     use super::*;
 
     fn part(index: usize) -> UnitRef {
@@ -145,6 +165,43 @@ mod tests {
             "parts[2] (`p3`): model `nsfw` is stale, classify it again; \
              parts[4] (`p5`): model `toxicity` from `ocr` is missing, and model `scene` failed; \
              3 results of 2 parts can't be used"
+        );
+    }
+
+    #[test]
+    fn a_coverage_names_failed_screens_and_deleted_sources_by_their_place() {
+        let text = |id: &str| SubjectPart {
+            id: id.parse().unwrap(),
+            role: "post".into(),
+            parent: None,
+            created_at: None,
+            content: PartContent::Text("t".into()),
+        };
+        let subject = Subject {
+            fields: vec![SubjectField {
+                name: "bio".parse().unwrap(),
+                text: "t".into(),
+            }],
+            parts: vec![text("p1"), text("p2"), text("p3")],
+            attributes: BTreeMap::new(),
+        };
+        let bio = UnitRef::Field("bio".parse().unwrap());
+        let coverage = Coverage {
+            unread: vec![
+                unread(bio, "toxicity", None, ReadState::Failed),
+                unread(part(0), "nsfw", None, ReadState::NotChecked),
+                unread(part(1), "nsfw", None, ReadState::Failed),
+                unread(part(1), "toxicity", None, ReadState::Failed),
+                Unread::deleted_source(part(2)),
+            ],
+            ..Coverage::default()
+        };
+        assert_eq!(
+            UnreadParts::of_coverage(&subject, &coverage).to_string(),
+            "fields[0] (`bio`): model `toxicity` failed; \
+             parts[1] (`p2`): model `nsfw` failed, and model `toxicity` failed; \
+             parts[2] (`p3`): its source was deleted; \
+             4 results of 1 field and 2 parts can't be used"
         );
     }
 

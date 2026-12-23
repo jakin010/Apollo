@@ -3,15 +3,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use apollo_config::{Config, DatabaseConfig};
+use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::task::Task;
 use apollo_storage::dto::TaskQuery;
 use apollo_storage::store::Storage;
 
 use super::{Holds, Instance, Log, NodeConfig, Probe, Sink, SinkKind, wait_until};
-use crate::lifecycle::Engine;
+use crate::lifecycle::{Engine, Lifecycle};
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::offline_engine::offline_engine;
+use crate::testing::offline_engine::{offline_engine, offline_engine_with_secret};
 use crate::testing::store::Scratch;
 use crate::webhook::WebhookSink;
 
@@ -73,6 +74,31 @@ impl Fleet {
         self.launch(who, toml, None, SinkKind::Fleet, |config, store, sink| async move {
             offline_engine(Arc::new(config), store, sink).unwrap()
         })
+        .await
+    }
+
+    /// [`Fleet::start_handle`] for a config with judges, after `change`, with
+    /// the subject secret `secret`: instances of one fleet share it, as servers
+    /// share its file.
+    pub(super) async fn start_judging(
+        &self, who: &'static str, toml: &str, secret: &SubjectSecret,
+        change: impl FnOnce(&mut Config) + Send + 'static,
+    ) -> Instance<Engine> {
+        let secret = secret.clone();
+        self.launch(
+            who,
+            toml,
+            None,
+            SinkKind::Fleet,
+            |mut config, store, sink| async move {
+                change(&mut config);
+                let (node, lifecycle) = (uuid::Uuid::new_v4().to_string(), Lifecycle::new());
+                lifecycle.serving();
+                let config = Arc::new(config);
+                offline_engine_with_secret(config, store, sink, node, lifecycle, Some(secret))
+                    .unwrap()
+            },
+        )
         .await
     }
 

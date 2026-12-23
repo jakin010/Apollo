@@ -7,6 +7,7 @@ use apollo_domain::model::ModelLabels;
 use apollo_inference::PdqHashIndex;
 use apollo_inference::testing::{REPO, cache_with, tiny_vit_config};
 use apollo_policy::{Compiled, Policy, PolicyFile};
+use tokio::time::timeout;
 use tracing::Level;
 
 use super::judge::Judge;
@@ -754,4 +755,25 @@ async fn the_state_gives_the_first_reason_that_holds() {
             "{stored:?}, labels {labels:?}, list loaded: {loaded}"
         );
     }
+}
+
+#[tokio::test]
+async fn waiting_for_the_secret_ends_once_the_database_is_seen_to_accept_it() {
+    let (ours, theirs) = (secret("1"), secret("2"));
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    store.replace_secret_id(theirs.id(), "node").await.unwrap();
+    let watch = SecretWatch::new(ours.id().clone(), scratch.store(), "node", WAIT);
+    let mut waiting = std::pin::pin!(watch.accepted());
+    let short = Duration::from_millis(50);
+
+    // Before the first read, and while another secret is accepted.
+    assert!(timeout(short, &mut waiting).await.is_err());
+    assert!(!watch.refresh().await.unwrap());
+    assert!(timeout(short, &mut waiting).await.is_err());
+
+    store.replace_secret_id(ours.id(), "node").await.unwrap();
+    assert!(watch.refresh().await.unwrap());
+    timeout(WAIT, waiting).await.unwrap();
+    timeout(WAIT, watch.accepted()).await.unwrap();
 }

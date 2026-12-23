@@ -2,12 +2,14 @@ use apollo_domain::task::{ErrorKind, Progress, Task, TaskError, TaskKind, TaskSt
 use apollo_proto as pb;
 
 use super::View;
+use super::judgement::judgement_to_proto;
 use super::progress::progress_to_proto;
 use super::step_result::step_result_to_proto;
 
 /// A task as `Get`, `Watch` and the other task RPCs return it: its results in
 /// the order the task holds them (one per step and unit, in plan order), and
-/// its progress with `queue_position` tasks ahead of it.
+/// its progress with `queue_position` tasks ahead of it. A judge's results, one
+/// per text screen, come only in the FULL view.
 pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::Task {
     let progress = Progress::new(&task, queue_position);
     let Task {
@@ -18,6 +20,7 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         revision,
         class,
         judge,
+        judgement,
         deadline_at,
         metadata,
         results,
@@ -31,6 +34,10 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         finished_at,
         ..
     } = task;
+    let results = match kind {
+        TaskKind::Judge if view != View::Full => Vec::new(),
+        TaskKind::Judge | TaskKind::Classify => results,
+    };
     pb::Task {
         id,
         kind: task_kind_to_proto(kind) as i32,
@@ -40,7 +47,7 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
             .into_iter()
             .map(|result| step_result_to_proto(result, &field_names, view))
             .collect(),
-        judgement: None,
+        judgement: judgement.map(judgement_to_proto),
         stopped_by: stopped_by.map(String::from).unwrap_or_default(),
         threshold_version: threshold_version.unwrap_or_default(),
         metadata,

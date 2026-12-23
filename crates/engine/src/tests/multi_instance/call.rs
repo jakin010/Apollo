@@ -42,6 +42,9 @@ pub(super) enum Call {
     /// A value of the task stored in the content cache, with whether it was
     /// written.
     CacheStore(String, bool),
+    /// A read of the task's sources and their copies, which a judge makes
+    /// before it finishes (holdable; not logged).
+    TaskRefs(String),
     /// A read of this blocklist's header, which every load and sync pass of
     /// the list starts with (holdable; not logged).
     BlocklistHeader(String),
@@ -61,7 +64,8 @@ impl Call {
             | Call::MarkDelivered(id, _)
             | Call::ReleaseEvent(id, _)
             | Call::Webhook(id, ..)
-            | Call::CacheStore(id, _) => Some(id),
+            | Call::CacheStore(id, _)
+            | Call::TaskRefs(id) => Some(id),
             Call::Release(_)
             | Call::Renew(_)
             | Call::Claimable
@@ -91,6 +95,7 @@ impl Call {
             | Call::ReleaseEvent(..)
             | Call::Webhook(..)
             | Call::CacheLookup(..)
+            | Call::TaskRefs(_)
             | Call::BlocklistHeader(_) => false,
         };
         landed && self.task() == Some(task)

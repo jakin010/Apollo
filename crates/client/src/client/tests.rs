@@ -17,9 +17,9 @@ use apollo_proto::classify_request::Plan;
 use apollo_proto::tasks_server::{Tasks, TasksServer};
 use apollo_proto::{
     CancelTaskRequest, CatalogModel, CatalogReply, CatalogRequest, ClassifyChunk, ClassifyRequest,
-    ClassifyStreamInit, DeleteTaskRequest, GetTaskRequest, Label, ListTasksReply, ListTasksRequest,
-    MediaKind, Progress, StepResult, StepState, Task, TaskState, TaskView, WatchEvent,
-    WatchTaskRequest, classify_stream_init, watch_event,
+    ClassifyStreamInit, DeleteTaskRequest, GetTaskRequest, JudgeRequest, Label, ListTasksReply,
+    ListTasksRequest, MediaKind, Progress, StepResult, StepState, Task, TaskState, TaskView,
+    WatchEvent, WatchTaskRequest, classify_stream_init, watch_event,
 };
 
 use crate::{ClassifyRequestExt, Client, ClientError, StreamInit};
@@ -156,6 +156,10 @@ impl Tasks for Fake {
             init.request_id,
             init.metadata,
         )))
+    }
+
+    async fn judge(&self, _: Request<JudgeRequest>) -> Result<Response<Task>, Status> {
+        Err(Status::unimplemented("the client has no Judge"))
     }
 
     async fn get(&self, req: Request<GetTaskRequest>) -> Result<Response<Task>, Status> {

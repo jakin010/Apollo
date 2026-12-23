@@ -174,7 +174,7 @@ impl Engine {
                 label_fetch.clone(),
                 Arc::clone(metrics.counters()),
             )
-            .with_secret_watch(secret_watch.clone()),
+            .with_subject_secret(secret.clone(), secret_watch.clone()),
         );
         let mut background = Vec::new();
         if let Some(sink) = &webhook {

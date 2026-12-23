@@ -140,10 +140,6 @@ impl<'a> ContentCache<'a> {
     /// The hits of [`ContentCache::lookup`] for each text hashed in
     /// `content_hashes`, by content hash, in one read. One entry that can't
     /// be read leaves the whole read without hits.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the judge's text screens call it")
-    )]
     pub(super) async fn lookup_texts(
         &self, label: &str, content_hashes: &[String],
     ) -> BTreeMap<String, Value> {

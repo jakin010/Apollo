@@ -323,31 +323,29 @@ impl TasksFixture {
 
     /// Serves the `Tasks` service on a free local port, unauthenticated: a
     /// client for it, and the sender that stops it.
-    pub(crate) async fn served(
-        &self,
-    ) -> (
-        apollo_proto::tasks_client::TasksClient<tonic::transport::Channel>,
-        oneshot::Sender<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let service = crate::tasks_service(self.engine.clone(), AuthInterceptor::disabled());
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming_shutdown(
-                    tonic::transport::server::TcpIncoming::from(listener),
-                    async {
-                        let _ = stopped.await;
-                    },
-                ),
-        );
-        let client = apollo_proto::tasks_client::TasksClient::connect(format!("http://{addr}"))
-            .await
-            .unwrap();
-        (client, stop)
+    pub(crate) async fn served(&self) -> (TasksClient<Channel>, oneshot::Sender<()>) {
+        serve_tasks(&self.engine).await
     }
+}
+
+/// Serves the `Tasks` service of `engine` on a free local port,
+/// unauthenticated: a client for it, and the sender that stops it.
+pub(crate) async fn serve_tasks(engine: &Engine) -> (TasksClient<Channel>, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let service = crate::tasks_service(engine.clone(), AuthInterceptor::disabled());
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(
+                tonic::transport::server::TcpIncoming::from(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+    );
+    (tasks_client(&format!("http://{addr}")).await, stop)
 }
 
 /// A `Classify` of `data` as an image, for `models`, under `request_id`.

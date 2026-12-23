@@ -51,14 +51,14 @@ fn attribute_type_to_proto(kind: AttributeType) -> pb::AttributeType {
     }
 }
 
-fn set_kind_to_proto(kind: SetKind) -> pb::SetKind {
+pub(super) fn set_kind_to_proto(kind: SetKind) -> pb::SetKind {
     match kind {
         SetKind::Single => pb::SetKind::Single,
         SetKind::Multi => pb::SetKind::Multi,
     }
 }
 
-fn set_about_to_proto(about: SetAbout) -> pb::SetAbout {
+pub(super) fn set_about_to_proto(about: SetAbout) -> pb::SetAbout {
     match about {
         SetAbout::Subject => pb::SetAbout::Subject,
         SetAbout::Content => pb::SetAbout::Content,

@@ -1,8 +1,9 @@
 use apollo_domain::plan::Plan;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{SkipReason, StepResult, Task, TaskKind};
-use apollo_domain::value::Value;
 use apollo_storage::dto::Update;
+
+use crate::ext::StepResultExt;
 
 /// A task's results as the store holds them: one [`Update`] per slot, in
 /// slot order.
@@ -35,22 +36,7 @@ impl StoredResults {
                     .steps()
                     .enumerate()
                     .find(|(_, step)| step.name == name)?;
-                let mut result = StepResult::queued(unit, name, update.model, step.from.clone());
-                result.state = update.state;
-                result.segments = match &update.value {
-                    Some(Value::Scan(scan)) => scan.segments.clone(),
-                    _ => Vec::new(),
-                };
-                result.value = update.value;
-                result.triggered = update.triggered;
-                result.mr1 = update.mr1;
-                result.error = update.error;
-                result.low_quality = update.low_quality;
-                result.content_hash = update.content_hash;
-                result.complete = update.complete;
-                result.basis = update.basis;
-                result.retries = update.retries;
-                Some((index, result))
+                Some((index, StepResult::from_stored(unit, step, update)))
             })
             .collect();
         // Stable: a step's fields stay in slot order, and so do its parts.
