@@ -75,7 +75,7 @@ impl SampleStore for SqliteStorage {
 }
 
 /// A sample from its row of `samples`, and the `mr1` it was made under.
-pub(super) fn sample_from(row: &SqliteRow) -> Result<(Sample, Option<String>)> {
+fn sample_from(row: &SqliteRow) -> Result<(Sample, Option<String>)> {
     let output_json: String = row.try_get("output_json")?;
     let classification: Classification = serde_json::from_str(&output_json)?;
     let sample = Sample {

@@ -32,11 +32,6 @@ impl Confirm {
                 >= self.frames as usize
     }
 
-    /// Whether any frame of `scored` is a confirmed trigger.
-    pub fn any_confirmed(self, scored: &[(f64, f32)], threshold: f32) -> bool {
-        (0..scored.len()).any(|i| self.is_confirmed(scored, i, threshold))
-    }
-
     /// Trigger scores after confirmation, for the video-level result. A frame at or
     /// above `threshold` that is not confirmed counts as its surroundings: the
     /// highest score below the threshold among the other frames within the window

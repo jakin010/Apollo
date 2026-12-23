@@ -114,10 +114,11 @@ impl Submit {
             Ok(Err(e)) => Err(e.into()),
             Err(e) => {
                 // The task may still land: its upload stays for it.
-                if e.is_storage_timeout()
-                    && let Some(upload) = upload
-                {
-                    upload.keep();
+                if e.is_storage_timeout() {
+                    if let Some(upload) = upload {
+                        upload.keep();
+                    }
+                    self.runs.give_up(&task.id, token);
                 }
                 Err(e)
             }

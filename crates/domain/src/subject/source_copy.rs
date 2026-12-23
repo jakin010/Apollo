@@ -14,7 +14,8 @@ use crate::task::MediaKind;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceCopy {
     pub kind: MediaKind,
-    /// One per (model, `from` model) the policy requires of this kind.
+    /// One per (model, `from` model) the policy requires of this kind, then the
+    /// others that stopped one of those on something the policy triggers on.
     pub results: Vec<CopiedResult>,
     /// The scores an LLM judge is shown; empty for a rule judge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -24,7 +25,7 @@ pub struct SourceCopy {
     pub text: Option<CopiedText>,
 }
 
-/// The state of one required result, and what it says about the policy's
+/// The state of one result, and what it says about the policy's
 /// probes.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CopiedResult {

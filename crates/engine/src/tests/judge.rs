@@ -15,7 +15,7 @@ use apollo_domain::subject::{
     PartContent, PartId, ReadState, SourceCopy, Subject, SubjectField, SubjectPart,
 };
 use apollo_domain::task::{RunProfile, StepResult, StepState, WorkClass};
-use apollo_domain::{ErrorKind, MediaKind, TaskState};
+use apollo_domain::{BlockedHash, ErrorKind, MediaKind, TaskState};
 use apollo_policy::{AuditKey, JudgeInput, Policy};
 use apollo_storage::TaskSpec;
 use apollo_storage::dto::{OwnerScope, Update};
@@ -29,7 +29,8 @@ use crate::testing::config::config_in;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::store::Scratch;
 use crate::testing::{
-    FailFinish, Logs, StallGate, Stalled, WAIT, judging, ppm, secret, secret_accepted, wait_within,
+    FailFinish, Logs, StallGate, Stalled, WAIT, judging, pdq_hex, ppm, secret, secret_accepted,
+    wait_within,
 };
 
 const CONFIG: &str = r#"
@@ -96,6 +97,20 @@ pub(super) const POLICY: &str = r#"
     severity = 60
     review_from = 0.001
     evidence = [{ model = "bert", label = "toxic", trigger = 0.002 }]
+"#;
+
+/// A model that matches images against a list in the database.
+const LISTED: &str = r#"
+    [blocklist]
+    poll_secs = 3600
+    [models.known]
+    architecture = "pdq"
+    hash_source = "database"
+    list = "abuse"
+    emit_hashes = true
+    categories = { 1 = "abuse" }
+    max_distance = 31
+    min_quality = 0
 "#;
 
 /// In every text of a subject: nothing may log it or name it in an error.
@@ -514,6 +529,100 @@ async fn a_finish_that_fails_for_a_while_ends_judged_without_a_restart() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_judge_stored_after_its_request_timed_out_ends_without_a_restart() {
+    let (_folders, mut config) = setup(POLICY);
+    config.database.timeout = 1;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (store, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(store), secret("1")).await;
+        engine.recover().await.unwrap();
+        // The second is overdue by the time its request is given up.
+        for (request_id, deadline, state) in [
+            ("in time", None, TaskState::Completed),
+            ("overdue", Some(1), TaskState::Failed),
+        ] {
+            let case = format!("{}, {request_id}", scratch.name());
+            let request = || JudgeSubmission {
+                deadline_seconds: deadline,
+                ..submission(request_id, &[])
+            };
+            gate.shut_after("create_task", true);
+            let late = engine.judge(request(), None, &OwnerScope::All).await;
+            assert!(late.is_err_and(|e| e.is_storage_timeout()), "{case}");
+            gate.open();
+
+            let repeat = engine.judge(request(), None, &OwnerScope::All).await;
+            let repeat = repeat.unwrap();
+            assert!(repeat.existing, "{case}");
+            let task = engine.inspect().finished(&repeat.id).await;
+            assert_eq!(task.state, state, "{case}: {:?}", task.error);
+            assert_eq!(scratch.attempts(&task.id).await, 0, "{case}");
+            if state == TaskState::Failed {
+                assert_eq!(task.error, Some(task.deadline_error()), "{case}");
+            }
+        }
+        engine.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_edited_after_a_judge_was_accepted_counts_for_the_next_one_only() {
+    let vit = "require = [{ model = \"vit\" }]";
+    let nsfw = "review_from = 0.001\n    evidence = [{ model = \"vit\", label = \"nsfw\", trigger = 0.002 }]";
+    assert!(POLICY.contains(vit) && POLICY.contains(nsfw));
+    let policy = POLICY
+        .replacen(vit, "require = [{ model = \"known\" }]", 1)
+        .replace(
+            nsfw,
+            "evidence = [{ model = \"known\", label = \"abuse\", trigger = 0.87 }]",
+        );
+    let steps = "steps = [{ model = \"vit\" }]";
+    assert!(CONFIG.contains(steps));
+    let toml = CONFIG.replace(
+        steps,
+        "steps = [{ model = \"vit\" }, { model = \"known\" }]",
+    );
+    let folders = TinyLive::new("").into_shared().1;
+    let mut config = config_in(folders.dir(), folders.models(), &format!("{LISTED}{toml}"));
+    set_policy(&mut config, &policy);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let case = scratch.name();
+        let (store, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(store), secret("1")).await;
+        engine.blocklist_create("abuse", "admin").await.unwrap();
+        let hash = pdq_hex(&ppm(64, 64, 7));
+        let entry = BlockedHash {
+            hash: hash.clone(),
+            category: 1,
+            reference: None,
+        };
+        let added = engine.blocklist_add("abuse", vec![entry], "admin");
+        added.await.unwrap();
+        let source = classify(&engine, MediaKind::Image, ppm(64, 64, 7)).await;
+
+        // Accepted, and stopped before it reads its copies.
+        gate.hold_call("task_refs");
+        let before = judge_as(&engine, "before", &[&source], None).await;
+        let removed = engine.blocklist_remove("abuse", vec![hash], "admin");
+        removed.await.unwrap();
+        gate.release_call();
+        let after = judge_as(&engine, "after", &[&source], None).await;
+
+        for (id, score) in [(before, 1.0), (after, 0.0)] {
+            let task = engine.inspect().finished(&id).await;
+            assert_eq!(task.state, TaskState::Completed, "{case}: {:?}", task.error);
+            let judged = judgement(&*scratch.store(), &id).await;
+            let abuse = &judged.sets[0].labels[0];
+            assert_eq!(abuse.score, Some(score), "{case}");
+            assert_eq!(abuse.triggered, score == 1.0, "{case}");
+        }
+        engine.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]

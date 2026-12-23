@@ -298,7 +298,9 @@ The other keys of a label are for a `multi` set only:
 
 ### Evidence
 
-A label of a `multi` set takes a **reading** from every field, part and frame its evidence models looked at. A model counts wherever it ran: `toxicity` as evidence covers the texts it screened and the text it read in images.
+A label of a `multi` set takes a **reading** from every field, part and frame its evidence models looked at. A model counts in the texts it screened, and in the images and videos whose `require` names it: `toxicity` as evidence covers the texts it screened and, required with `from = "ocr"`, the text read in images.
+
+A result that `require` doesn't name for that kind of media is left out, however high its score, and the check gives no warning when another kind names the model. So name each evidence model under every kind it should count for. One exception: a result that stopped a required one, by reaching a trigger of the policy, counts too.
 
 - The label is **triggered** when any reading is at or above its trigger, or when its floor is hit.
 - Its **score** is that of the deciding reading: the one with the highest margin.
@@ -412,7 +414,7 @@ Text that isn't TOML, an unknown key or a value of the wrong type stops the chec
 - a key that its kind of set can't have, or a `single` set without `abstain`;
 - a sensitive word in the id of a label about the subject.
 
-A `vit` or text model with a `repo` and neither `id2label` nor `labels_file` takes its labels from the repo. The check doesn't read those, cached or not, and lists the model under `not checked`. A server checks the policy against them once it knows them, and until then the judge is unavailable. An error found then doesn't refuse the start or the reload: the judge is unavailable and says which error it is, also when it was ready before a reload. Set `id2label` or `labels_file` to have such errors found by the check.
+A `vit` or text model with a `repo` and neither `id2label` nor `labels_file` takes its labels from the repo. The check doesn't read those, cached or not, and lists the model under `not checked`. A server checks the policy against them once it knows them, and until then the judge is unavailable. An error found then doesn't refuse the start or the reload: the judge is unavailable and `apollo status` and the log say which error it is, also when it was ready before a reload. Set `id2label` or `labels_file` to have such errors found by the check.
 
 ### Warnings
 

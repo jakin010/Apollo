@@ -136,7 +136,7 @@ impl fmt::Debug for TimedText {
 
 /// Lowercase-hex BLAKE3 of `text`. Cache entries are stored under it, so
 /// another value would orphan them.
-pub(crate) fn text_hash(text: &str) -> String {
+pub fn text_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 

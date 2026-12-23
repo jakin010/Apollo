@@ -66,7 +66,7 @@ impl JudgeInput<'_> {
             let (Some(&place), Some(copy)) = (places.get(part), copy) else {
                 continue;
             };
-            let results = policy.required_results(copy);
+            let results = policy.evidence_results(copy);
             for result in results.filter(|result| result.state == ReadState::Fresh) {
                 let readings = result.readings.iter();
                 let readings = readings.map(|copied| (copied.probe, copied.into()));

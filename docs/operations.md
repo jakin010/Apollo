@@ -540,7 +540,7 @@ A judge scores a whole subject by a policy. [policy.md](./policy.md) is about wr
 
 ### States of a judge
 
-`apollo status`, `/readyz?verbose`, `Catalog.Get` and `apollo_judge_state` show each judge's state. A judge that isn't `ready` refuses new requests with `UNAVAILABLE`, saying why. It doesn't make the server unready: Classify goes on.
+`apollo status`, `/readyz?verbose`, `Catalog.Get` and `apollo_judge_state` show each judge's state. A judge that isn't `ready` refuses new requests with `UNAVAILABLE`, saying why. For a policy error the caller reads only `its policy doesn't fit its models' labels`; `apollo status` and the log have the full error, with the file, key and label. It doesn't make the server unready: Classify goes on.
 
 | State | Reason | What to do |
 |-------|--------|------------|
@@ -549,7 +549,7 @@ A judge scores a whole subject by a policy. [policy.md](./policy.md) is about wr
 | `unavailable` | `the subject secret hasn't been compared with the database yet` | Wait for the database. |
 | | ``the subject secret (key id `…`) isn't the one the database remembers (key id `…`); run `apollo accept-secret` to accept it`` | Put the right file on this instance and restart it, or accept the new secret if you changed it on purpose. |
 | | ``the policy waits for the labels of `toxicity` `` | Nothing, usually: the labels come with the repo's `config.json`. If it stays, look in the log for the failed download, or set `id2label`. |
-| | a policy error, such as ``… model `toxicity` has no label `spam` `` | The labels arrived and the policy doesn't fit them. Correct it and reload. |
+| | a policy error, such as ``… model `toxicity` has no label `spam` ``. A caller reads `its policy doesn't fit its models' labels` | The labels arrived and the policy doesn't fit them. Correct it and reload. |
 | | ``blocklist `known` isn't loaded`` | Wait for the next poll, or create the list. |
 
 ### The subject secret

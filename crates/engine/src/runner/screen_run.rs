@@ -6,7 +6,7 @@ use apollo_domain::plan::{Plan, Stage, Step, StepName};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::subject::Subject;
 use apollo_domain::task::{StepResult, StepState, Task};
-use apollo_domain::value::Value;
+use apollo_domain::value::{Value, text_hash};
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_policy::{Policy, is_blank};
 use apollo_storage::dto::Update;
@@ -14,7 +14,6 @@ use apollo_storage::store::Storage;
 use apollo_storage::{Fence, StorageError};
 
 use super::cache::ContentCache;
-use super::part_run::blake3_hex;
 use super::plan_run::RunEnd;
 use super::retry::Retry;
 use super::run_services::RunServices;
@@ -90,7 +89,7 @@ impl ScreenedText {
         Self {
             unit,
             text: Arc::from(text),
-            content_hash: blake3_hex(text.as_bytes()),
+            content_hash: text_hash(text),
             screens: BTreeMap::new(),
         }
     }

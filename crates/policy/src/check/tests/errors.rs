@@ -1,4 +1,5 @@
 use apollo_domain::Architecture;
+use apollo_domain::testing::DocsPage;
 
 use super::fixture::{LLM, replace};
 use crate::testing::{example_facts, facts_with, pending, plain_facts};
@@ -345,6 +346,20 @@ fn a_floor_needs_its_label_as_evidence() {
     let second = r#"[{ model = "spam", label = "spam", trigger = 0.9 },
                      { model = "nsfw", label = "nsfw", trigger = 0.85 }]"#;
     assert_eq!(errors(&policy_with(NUDITY, second)), [""; 0]);
+}
+
+#[test]
+fn the_error_line_of_the_policy_page_is_the_one_a_check_gives() {
+    let misspelt = r#"[{ model = "nsfw", label = "nude", trigger = 0.85 }]"#;
+    let file: PolicyFile = policy_with(NUDITY, misspelt).parse().unwrap();
+    let errors = file.compile(&example_facts(), None).unwrap_err();
+    let given = errors
+        .into_iter()
+        .map(|error| format!("{}\n", error.in_file("policies/profiles.toml")));
+    let mut shown = DocsPage::read("policy.md").blocks("text");
+    shown.retain(|block| block.text.starts_with("policies/"));
+    let shown: Vec<String> = shown.into_iter().map(|block| block.text).collect();
+    assert_eq!(shown, given.collect::<Vec<_>>());
 }
 
 #[test]

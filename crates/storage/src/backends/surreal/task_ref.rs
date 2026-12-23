@@ -3,36 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 
 use apollo_domain::model::ModelName;
-use apollo_domain::slot::Slot;
 
 use super::SurrealStorage;
-use super::conflict::transaction_error;
-use super::dto::{ResultRow, SampleRow, SourceHeadRow, TaskRefRow};
+use super::dto::{ResultRow, SourceHeadRow, TaskRefRow};
 use crate::dto::{OwnerScope, SourceHead, SourceStep, TaskRef};
 use crate::error::Result;
-use crate::ext::SlotExt;
 use crate::store::TaskRefStore;
 
-/// Statement 2 returns every [`ResultRow`] of the tasks `$ids`, with an output
-/// only for `$models`; statement 3 the [`SampleRow`]s of the results of
-/// `$models`. In one transaction, so both see the same moment.
-///
-/// The samples are read by their id's range: a condition on a closure's
-/// variable uses no index, so each result would read the whole table, and so
-/// would `task_id IN $ids`.
+/// Every [`ResultRow`] of the tasks `$ids`, with an output only for `$models`.
 const SOURCE_RESULTS: &str = "
-    BEGIN TRANSACTION;
-    LET $results = (
-        SELECT *, (IF model IN $models THEN output_json ELSE NONE END) AS output_json
-        FROM results WHERE task_id IN $ids
-    );
-    RETURN $results;
-    RETURN array::flatten($results.filter(|$r| $r.model IN $models).map(|$r| (
-        SELECT * FROM samples:[$r.task_id, $r.unit, $r.step, NONE]..=[
-            $r.task_id, $r.unit, $r.step, ..
-        ]
-    )));
-    COMMIT TRANSACTION;
+    SELECT *, (IF model IN $models THEN output_json ELSE NONE END) AS output_json
+    FROM results WHERE task_id IN $ids
 ";
 
 #[async_trait]
@@ -89,17 +70,13 @@ impl TaskRefStore for SurrealStorage {
         let mut steps = BTreeMap::new();
         for ids in ids.chunks(SourceStep::SOURCES_PER_READ) {
             let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
-            let mut found = self
+            let results: Vec<ResultRow> = self
                 .db
                 .query(SOURCE_RESULTS)
                 .bind(("ids", ids))
                 .bind(("models", models.clone()))
-                .await?;
-            if let Some(e) = transaction_error(found.take_errors()) {
-                return Err(e.into());
-            }
-            let results: Vec<ResultRow> = found.take(2)?;
-            let samples: Vec<SampleRow> = found.take(3)?;
+                .await?
+                .take(0)?;
             let results = results
                 .into_iter()
                 .map(|row| {
@@ -110,18 +87,7 @@ impl TaskRefStore for SurrealStorage {
                     Ok((source, slot, update))
                 })
                 .collect::<Result<_>>()?;
-            let samples = samples
-                .into_iter()
-                .map(|row| {
-                    let source = row.task_id.clone();
-                    let slot = Slot::from_columns(&row.unit, &row.step)?;
-                    let sample = row
-                        .into_sample()
-                        .map_err(|e| e.while_reading(&source, "sample"))?;
-                    Ok((source, slot, sample))
-                })
-                .collect::<Result<_>>()?;
-            steps.extend(SourceStep::by_source(results, samples));
+            steps.extend(SourceStep::by_source(results));
         }
         Ok(steps)
     }

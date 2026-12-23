@@ -246,6 +246,18 @@ fn on_a_tie_within_a_part_the_first_required_result_decides() {
 // What gives a reading
 
 #[test]
+fn a_result_that_isnt_required_and_stopped_a_required_one_gives_its_reading() {
+    let mut policy = policy(NUDITY);
+    let image = policy.image.as_mut().unwrap();
+    image.retain(|needed| needed.model.as_str() != "nsfw");
+    let evaluation = Case::new(&policy).image("a", &[nsfw(0.9)]).evaluate();
+    let label = &evaluation.sets[0].labels[0];
+    assert!(label.triggered);
+    assert_eq!(label.score, Some(0.9));
+    assert_eq!(decided_by(label).0, part("a"));
+}
+
+#[test]
 fn a_hit_in_a_field_is_enough() {
     let policy = policy(THREAT);
     let label = Case::new(&policy)

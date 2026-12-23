@@ -335,6 +335,13 @@ impl RunsSubmitted for Scheduler {
             None => drop(self.hand_back_now(held)),
         }
     }
+
+    fn give_up(&self, task_id: &str, token: String) {
+        self.shared.hand_back().push(Held {
+            task_id: task_id.to_string(),
+            token,
+        });
+    }
 }
 
 impl Shared {

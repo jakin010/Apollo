@@ -54,6 +54,7 @@ impl Submit {
         let policy = match (judge.state(Some(watch), &self.blocklists), judge.policy()) {
             (JudgeState::Ready, Some(policy)) => policy,
             (JudgeState::Unavailable(reason), _) => {
+                let reason = judge.reason_for_callers(reason);
                 return Err(EngineError::JudgeUnavailable(format!("`{name}`: {reason}")));
             }
             (JudgeState::Loading | JudgeState::Ready, _) => {

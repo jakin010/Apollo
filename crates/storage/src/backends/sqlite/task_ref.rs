@@ -6,15 +6,12 @@ use sqlx::sqlite::SqliteRow;
 
 use apollo_domain::TaskState;
 use apollo_domain::model::ModelName;
-use apollo_domain::slot::Slot;
 use apollo_domain::task::{RunProfile, TaskKind};
 
 use super::SqliteStorage;
 use super::result::result_from;
-use super::sample::sample_from;
 use crate::dto::{OwnerScope, SourceHead, SourceStep, TaskRef};
 use crate::error::Result;
-use crate::ext::SlotExt;
 use crate::store::TaskRefStore;
 
 #[async_trait]
@@ -68,8 +65,6 @@ impl TaskRefStore for SqliteStorage {
         let mut steps = BTreeMap::new();
         for ids in ids.chunks(SourceStep::SOURCES_PER_READ) {
             let ids = serde_json::to_string(ids)?;
-            // Both reads see the same moment.
-            let mut tx = self.pool.begin().await?;
             let results = sqlx::query(
                 "SELECT task_id, unit, step, model, from_model, state, skip_reason, error,
                         CASE WHEN model IN (SELECT value FROM json_each(?))
@@ -79,21 +74,8 @@ impl TaskRefStore for SqliteStorage {
             )
             .bind(&models)
             .bind(&ids)
-            .fetch_all(&mut *tx)
+            .fetch_all(&self.pool)
             .await?;
-            let samples = sqlx::query(
-                "SELECT s.task_id, s.unit, s.step, s.idx, s.start_secs, s.end_secs,
-                        s.output_json, s.mr1
-                 FROM results r JOIN samples s
-                    ON s.task_id = r.task_id AND s.unit = r.unit AND s.step = r.step
-                 WHERE r.task_id IN (SELECT value FROM json_each(?))
-                    AND r.model IN (SELECT value FROM json_each(?))",
-            )
-            .bind(&ids)
-            .bind(&models)
-            .fetch_all(&mut *tx)
-            .await?;
-            tx.commit().await?;
             let results = results
                 .iter()
                 .map(|row| {
@@ -103,17 +85,7 @@ impl TaskRefStore for SqliteStorage {
                     Ok((source, slot, update))
                 })
                 .collect::<Result<_>>()?;
-            let samples = samples
-                .iter()
-                .map(|row| {
-                    let source: String = row.try_get("task_id")?;
-                    let slot = Slot::from_columns(row.try_get("unit")?, row.try_get("step")?)?;
-                    let sample =
-                        sample_from(row).map_err(|e| e.while_reading(&source, "sample"))?;
-                    Ok((source, slot, sample))
-                })
-                .collect::<Result<_>>()?;
-            steps.extend(SourceStep::by_source(results, samples));
+            steps.extend(SourceStep::by_source(results));
         }
         Ok(steps)
     }

@@ -7,6 +7,7 @@ use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::{Plan, Stage, Step, StepName};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepResult, StepState};
+use apollo_domain::value::text_hash;
 use apollo_domain::{DecodedImage, Input, MediaKind, Modality, TaskError, Url};
 use apollo_media::{DecodedImageExt, LocalMedia, MediaError};
 use apollo_storage::dto::Update;
@@ -275,7 +276,7 @@ impl<'a> PartRun<'a> {
                 text.len()
             ))));
         }
-        let content_hash = blake3_hex(text.as_bytes());
+        let content_hash = text_hash(&text);
         Ok(Fetched::Text { text, content_hash })
     }
 

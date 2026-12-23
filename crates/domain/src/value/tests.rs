@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::Aggregation;
 
-use super::{Classification, Confirm, Prediction, TextOutput, TimedText, Value};
+use super::{Classification, Confirm, Prediction, Sample, TextOutput, TimedText, Value};
 
 const RULE: Confirm = Confirm {
     frames: 1,
@@ -237,7 +237,7 @@ fn a_lone_spike_is_not_confirmed_and_counts_as_its_surroundings() {
     // 0.9 at 5.0 with neighbours at 0.2 / 0.05: unconfirmed, scores as 0.2.
     let scored = [(4.75, 0.2), (5.0, 0.9), (5.25, 0.05), (9.0, 0.6)];
     assert!(!RULE.is_confirmed(&scored, 1, 0.85));
-    assert!(!RULE.any_confirmed(&scored, 0.85));
+    assert!(!RULE.is_confirmed(&scored, 3, 0.85));
     let eff = RULE.confirmed_scores(&scored, 0.85);
     assert_eq!(eff, vec![0.2, 0.2, 0.05, 0.6]);
 }
@@ -257,7 +257,6 @@ fn a_supported_trigger_is_confirmed_and_keeps_its_score() {
 
 #[test]
 fn a_scan_without_frames_confirms_nothing() {
-    assert!(!RULE.any_confirmed(&[], 0.85));
     assert!(RULE.confirmed_scores(&[], 0.85).is_empty());
 }
 
@@ -270,10 +269,24 @@ fn one_frame_alone_counts_as_zero_from_the_threshold_on_and_keeps_a_lower_score(
 #[test]
 fn frames_exactly_the_window_apart_confirm_each_other() {
     let scored = [(5.0, 0.9), (5.25, 0.85)];
-    assert!(RULE.any_confirmed(&scored, 0.85));
+    assert!(RULE.is_confirmed(&scored, 0, 0.85) && RULE.is_confirmed(&scored, 1, 0.85));
     assert_eq!(RULE.confirmed_scores(&scored, 0.85), [0.9, 0.85]);
     let further = [(5.0, 0.9), (5.25_f64.next_up(), 0.85)];
     assert_eq!(RULE.confirmed_scores(&further, 0.85), [0.0, 0.0]);
+}
+
+#[test]
+fn stored_frames_exactly_the_window_apart_still_confirm_each_other() {
+    // A plain JSON number doesn't read the first of these times back exactly.
+    let times = [1.871_317_166_666_666_6, 2.121_317_166_666_666_6];
+    let frames = [0, 1].map(|i| Sample::frame(i, times[i as usize], Classification::default()));
+    let stored = serde_json::to_string(&frames).unwrap();
+    let read: [Sample; 2] = serde_json::from_str(&stored).unwrap();
+    assert_eq!(read, frames);
+    let scored = |frames: &[Sample; 2]| [(frames[0].start, 0.9), (frames[1].start, 0.86)];
+    for frames in [&frames, &read] {
+        assert_eq!(RULE.confirmed_scores(&scored(frames), 0.85), [0.9, 0.86]);
+    }
 }
 
 #[test]

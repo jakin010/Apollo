@@ -27,9 +27,11 @@ use apollo_client::{
     ClassifyRequest, ClassifyRequestExt, Client, ClientError, DeleteSubjectRequest, JudgeRequest,
     JudgeRequestExt, ListTasksRequest, Task, TaskState, TaskView, classify_request, watch_event,
 };
+use apollo_config::{Backend, DatabaseConfig};
 use apollo_engine::lifecycle::Engine;
 use apollo_engine::testing::Stalled;
-use apollo_storage::testing::SqliteScratch;
+use apollo_storage::store::Storage;
+use apollo_storage::testing::{SqliteScratch, SurrealScratch};
 use futures::StreamExt;
 use tonic::{Code, Status};
 
@@ -207,12 +209,33 @@ fn wrong_requests(photo: &str, foreign: &str) -> Vec<(JudgeRequest, Code, &'stat
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_of_a_subject_is_shown_but_what_its_caller_gets_back() {
     let log = Log::install();
-    let mut scan = Scan::default();
     let files = Files::create();
-    let database = SqliteScratch::create().await;
+    let scratch = SqliteScratch::create().await;
+    let database = DatabaseConfig {
+        sqlite: Some(scratch.config()),
+        ..Default::default()
+    };
+    scan_over(&log, &files, &database, scratch.store()).await;
+    assert!(log.text().contains(" sqlx::query"), "no line of sqlx");
+
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    let database = DatabaseConfig {
+        backend: Backend::Surrealdb,
+        surrealdb: Some(scratch.config()),
+        ..Default::default()
+    };
+    let scanned = scan_over(&log, &files, &database, scratch.store());
+    scratch.remove_after(scanned).await;
+}
+
+/// The scan with the tasks in `database`, which `stored` is on.
+async fn scan_over(log: &Log, files: &Files, database: &DatabaseConfig, stored: Arc<dyn Storage>) {
+    let mut scan = Scan::default();
     let (receiver, webhooks) = Receiver::start();
-    let (store, gate) = Stalled::new(database.store());
-    let node = Node::start(&files, database.config(), Arc::new(store), &webhooks).await;
+    let (store, gate) = Stalled::new(Arc::clone(&stored));
+    let node = Node::start(files, database.clone(), Arc::new(store), &webhooks).await;
     let alice = node.client("alice").await;
     let bob = node.client("bob").await;
 
@@ -309,7 +332,7 @@ async fn nothing_of_a_subject_is_shown_but_what_its_caller_gets_back() {
     node.stop().await;
     gate.release_call();
 
-    let node = Node::start(&files, database.config(), database.store(), &webhooks).await;
+    let node = Node::start(files, database.clone(), stored, &webhooks).await;
     let alice = node.client("alice").await;
     let bob = node.client("bob").await;
     let resumed = watched(&mut scan, &alice, &unfinished.id).await;
@@ -369,7 +392,7 @@ async fn nothing_of_a_subject_is_shown_but_what_its_caller_gets_back() {
     for id in ids.iter().chain([&unfinished.id, &photo.id]) {
         assert!(log.contains(id), "no line of the task {id}");
     }
-    for target in [" apollo_engine::", " apollo_server::", " sqlx::query"] {
+    for target in [" apollo_engine::", " apollo_server::"] {
         assert!(log.contains(target), "no line of{target}");
     }
     // Its trace lines would spell each text out, one character a line.

@@ -156,6 +156,21 @@ impl Policy {
         })
     }
 
+    /// The results in `copy` that can give a label evidence: the required ones,
+    /// in the policy's order, then those that stopped one of them.
+    pub(crate) fn evidence_results<'a>(
+        &'a self, copy: &'a SourceCopy,
+    ) -> impl Iterator<Item = &'a CopiedResult> {
+        let required = self.required(copy.kind).unwrap_or_default();
+        let is_required = |result: &CopiedResult| {
+            let mut needed = required.iter();
+            needed.any(|needed| result.model == needed.model && result.from == needed.from)
+        };
+        let others = copy.results.iter();
+        let others = others.filter(move |result| !is_required(result));
+        self.required_results(copy).chain(others)
+    }
+
     /// Every model the policy uses, each once: the screens', the required ones
     /// with those they read from, and the probes'.
     pub fn models(&self) -> Vec<&ModelName> {

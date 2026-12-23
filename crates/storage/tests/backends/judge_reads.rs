@@ -197,7 +197,7 @@ pub(super) fn done(model: &str, value: Value) -> Update {
     }
 }
 
-/// The step `update` was stored as, without output or samples.
+/// The step `update` was stored as, without output.
 fn bare_step(step: &str, update: &Update) -> SourceStep {
     SourceStep {
         slot: slot(0, step),
@@ -209,15 +209,14 @@ fn bare_step(step: &str, update: &Update) -> SourceStep {
         low_quality: update.low_quality,
         complete: update.complete,
         value: None,
-        samples: Vec::new(),
     }
 }
 
 #[tokio::test]
-async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output_and_samples() {
+async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output() {
     on_every_backend(|backend| async move {
         let store = &*backend.store;
-        // Scores and times that differ per source, so a mix-up shows.
+        // Scores that differ per source, so a mix-up shows.
         let nsfw = |source: u16| {
             let score = f32::from(source) / 200.0;
             let value = Classification::new(vec![Prediction::new(1, "nsfw", score)]);
@@ -225,11 +224,6 @@ async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output
                 low_quality: source.is_multiple_of(2),
                 ..done("nsfw", Value::Classification(value))
             }
-        };
-        let samples = |source: u16| {
-            let at = |index: u32| f64::from(source) + f64::from(index) / 3.0;
-            // Stored out of order.
-            [2, 0, 1].map(|index| sample(index, at(index), at(index), 0.25))
         };
         let ocr = done("ocr", Value::Text(TextOutput::still("s3cret")));
         let gated = Update {
@@ -268,20 +262,6 @@ async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output
                     .await
                     .unwrap()
             );
-            for step in ["nsfw", "ocr"] {
-                assert!(
-                    store
-                        .append_samples(
-                            &id,
-                            &slot(0, step),
-                            "mr1-old",
-                            &samples(source),
-                            Fence::Unchecked
-                        )
-                        .await
-                        .unwrap()
-                );
-            }
         }
         create_source(store, "no-results").await;
 
@@ -293,15 +273,11 @@ async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output
             .unwrap();
         assert_eq!(found.len(), 120, "{}", backend.name);
         for source in 0..120 {
-            let [last, first, second] = samples(source);
             let nsfw = nsfw(source);
             let expected = [
                 bare_step("faces", &failed),
                 SourceStep {
                     value: nsfw.value.clone(),
-                    samples: [first, second, last]
-                        .map(|sample| (sample, Some("mr1-old".into())))
-                        .into(),
                     ..bare_step("nsfw", &nsfw)
                 },
                 bare_step("ocr", &ocr),
@@ -323,8 +299,7 @@ async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output
             .remove("s0")
             .unwrap();
         assert!(
-            none.iter()
-                .all(|step| step.value.is_none() && step.samples.is_empty()),
+            none.iter().all(|step| step.value.is_none()),
             "{}: {none:?}",
             backend.name
         );
@@ -614,7 +589,8 @@ async fn a_sources_json_that_cannot_be_read_is_named_without_its_text() {
             .await
             .unwrap();
         let source = ids(&["j1"]);
-        for (table, part) in [("samples", "sample"), ("results", "result")] {
+        // A scan's checkpoints aren't read: its result holds its samples.
+        for (table, readable) in [("samples", true), ("results", false)] {
             match &backend.raw {
                 Raw::Sqlite { pool, .. } => {
                     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -633,7 +609,11 @@ async fn a_sources_json_that_cannot_be_read_is_named_without_its_text() {
                 }
             }
             let read = store.source_results(&source, &models(&["nsfw"])).await;
-            assert_unreadable(&backend, read, part);
+            if readable {
+                assert_eq!(read.unwrap().len(), 1, "{}", backend.name);
+            } else {
+                assert_unreadable(&backend, read, "result");
+            }
         }
         // The output of a model that isn't asked for isn't read at all.
         assert_eq!(store.source_results(&source, &[]).await.unwrap().len(), 1);

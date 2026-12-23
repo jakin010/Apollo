@@ -29,6 +29,5 @@ pub use prediction::Prediction;
 pub use sample::Sample;
 pub use scan::Scan;
 pub use segment::Segment;
-pub(crate) use text_output::text_hash;
-pub use text_output::{TextOutput, TimedText};
+pub use text_output::{TextOutput, TimedText, text_hash};
 pub use value::Value;

@@ -27,8 +27,7 @@ pub trait TaskRefStore: Send + Sync {
 
     /// Every stored step of each task in `ids`, in slot order, by task id; a
     /// task without any is absent. Only the steps of `models` carry their
-    /// output and samples. A task's steps are read at one moment, so none
-    /// misses samples that a delete is removing.
+    /// output, which for a scan holds its samples.
     async fn source_results(
         &self, ids: &[String], models: &[ModelName],
     ) -> Result<BTreeMap<String, Vec<SourceStep>>>;

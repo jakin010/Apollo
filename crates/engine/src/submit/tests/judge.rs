@@ -561,11 +561,8 @@ async fn a_judge_that_cant_take_work_is_refused_with_its_reason_and_no_task() {
     let labels = LabelState::Known(Label::indexed(&["cat".to_string()]));
     let repo = &late.live.labels;
     repo.set_repo_state("test/vit", "main", &labels);
-    assert_eq!(
-        unavailable(late.judge(request()).await),
-        "`profiles`: profiles.toml: sets[0].labels[0].evidence[0].label: model `vit` has no \
-         label `nsfw`"
-    );
+    let misfit = "`profiles`: its policy doesn't fit its models' labels";
+    assert_eq!(unavailable(late.judge(request()).await), misfit);
 
     // Also for a subject whose sources don't need the list.
     let unloaded = node(|config| set_policy(config, &listed()));
@@ -959,6 +956,8 @@ impl RunsSubmitted for Handed {
         let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         handed.push((task_id.to_string(), claim));
     }
+
+    fn give_up(&self, _task_id: &str, _token: String) {}
 }
 
 #[tokio::test]

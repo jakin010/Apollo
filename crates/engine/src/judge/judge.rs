@@ -105,6 +105,18 @@ impl Judge {
         }
     }
 
+    /// `reason`, why it is unavailable, as a caller may read it: what is wrong
+    /// in its policy names its file, labels and thresholds, so only the status
+    /// and the log say that.
+    pub(crate) fn reason_for_callers(&self, reason: String) -> String {
+        match &self.compiled {
+            Err(error) if error.to_string() == reason => {
+                "its policy doesn't fit its models' labels".into()
+            }
+            _ => reason,
+        }
+    }
+
     /// Its state when the database accepts the subject secret.
     pub(super) fn state_with_secret(&self, blocklists: &Blocklists) -> JudgeState {
         match &self.compiled {

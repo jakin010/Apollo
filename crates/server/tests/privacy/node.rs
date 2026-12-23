@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_client::Client;
-use apollo_config::{Config, DatabaseConfig, SqliteConfig};
+use apollo_config::{Config, DatabaseConfig};
 use apollo_domain::privacy::SubjectSecret;
 use apollo_engine::lifecycle::{Engine, Lifecycle};
 use apollo_engine::testing::offline_engine_with_secret;
@@ -146,7 +146,7 @@ impl Files {
         }
     }
 
-    fn config(&self, database: SqliteConfig) -> Config {
+    fn config(&self, database: DatabaseConfig) -> Config {
         let dir = self.dir.path().to_string_lossy();
         let mut config: Config = CONFIG.replace("{dir}", &dir).parse().unwrap();
         config.validate().unwrap();
@@ -161,10 +161,7 @@ impl Files {
                 .unwrap()
                 .set_policy_text(policy);
         }
-        config.database = DatabaseConfig {
-            sqlite: Some(database),
-            ..Default::default()
-        };
+        config.database = database;
         config.app.cache_dir = Some(dir.into_owned());
         config
     }
@@ -206,7 +203,7 @@ impl Node {
     /// Starts over `store`, the database `database`, sending webhooks to
     /// `receiver`, and takes up what an earlier node left.
     pub(crate) async fn start(
-        files: &Files, database: SqliteConfig, store: Arc<dyn Storage>, receiver: &str,
+        files: &Files, database: DatabaseConfig, store: Arc<dyn Storage>, receiver: &str,
     ) -> Self {
         let lifecycle = Lifecycle::new();
         let secret = SubjectSecret::from_file_bytes(&[b'1'; 32]).unwrap();

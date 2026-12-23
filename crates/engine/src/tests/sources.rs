@@ -15,8 +15,8 @@ use apollo_domain::{
     BlockedHash, Classification, ErrorKind, Input, MediaKind, Prediction, Sample, Scan, TaskError,
     TaskState, Url, Value,
 };
-use apollo_policy::{Compiled, OnMissing, Policy, PolicyFile};
-use apollo_storage::dto::{OwnerScope, TaskRef, Update};
+use apollo_policy::{Compiled, JudgeInput, OnMissing, Policy, PolicyFile};
+use apollo_storage::dto::{NewJudge, OwnerScope, TaskInput, TaskRef, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished};
@@ -29,7 +29,7 @@ use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::config_in;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::store::Scratch;
-use crate::testing::{Stalled, Unrun, pdq_hex, ppm, subject_of, wait_within};
+use crate::testing::{Stalled, Unrun, pdq_hex, ppm, secret, subject_of, wait_within};
 
 /// How long a test waits for a task to finish.
 const FINISH: Duration = Duration::from_secs(120);
@@ -411,7 +411,7 @@ async fn too_large() -> Input {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_results_of_a_run_are_copied_and_the_copy_outlives_the_source_and_the_list() {
+async fn the_results_of_a_run_are_copied_and_an_edited_list_leaves_the_stored_copy_alone() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let node = Node::new(scratch);
         node.create_list().await;
@@ -458,11 +458,26 @@ async fn the_results_of_a_run_are_copied_and_the_copy_outlives_the_source_and_th
 
         let policy = node.policy(OnMissing::Fail);
         let refs = node.resolve(&policy, &[&id]).await.unwrap();
-        let before = refs.clone();
+        let secret = secret("1");
+        let judge = NewJudge {
+            subject_key_hash: secret.subject_key_hash("user-1"),
+            secret_id: secret.id().clone(),
+            deadline: FINISH,
+            refs: refs.clone(),
+        };
+        let task = Task::new("judge", TaskKind::Judge, "rev", RunProfile::Normal, None);
+        let input = TaskInput::new(subject_of(&[&id]));
+        let created = node
+            .store
+            .create_task(&task, &input, Some(&judge), None, None);
+        created.await.unwrap();
         node.list_remove(&pdq_hex(&image)).await;
         assert_eq!(node.abuse(&id).await, 0.0);
+        assert_eq!(node.store.task_refs("judge").await.unwrap(), refs);
         node.engine.delete_task(&id).await.unwrap();
-        assert_eq!(refs, before);
+        // Deleting content deletes what a judge kept of it.
+        let deleted = node.store.task_refs("judge").await.unwrap();
+        assert_eq!(deleted[0].copy, None);
         let gone = node.resolve(&policy, &[&id]).await.unwrap_err();
         assert!(matches!(gone, EngineError::UnknownSource(_)), "{gone:?}");
         node.engine.shutdown().await;
@@ -649,53 +664,64 @@ async fn a_refusal_names_the_parts_in_request_order_and_nothing_of_their_sources
 
 #[tokio::test(flavor = "multi_thread")]
 async fn content_that_cant_be_read_is_not_checked_and_never_refused() {
-    let scratch = Scratch::sqlite().await;
-    let node = Node::new(&scratch);
-    node.create_list().await;
-    let undecodable = node.classify_image("all", b"not an image".to_vec()).await;
-    let too_large = node
-        .classify("all", Content::Input(too_large().await))
-        .await;
-    let policy = node.policy(OnMissing::Fail);
-    for id in [undecodable, too_large] {
-        let refs = node.resolve(&policy, &[&id]).await.unwrap();
-        let copy = copy_of(&refs);
-        assert_eq!(states(copy), [ReadState::NotChecked; 3]);
-        assert!(copy.results.iter().all(|result| result.readings.is_empty()));
-    }
-    node.engine.shutdown().await;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let node = Node::new(scratch);
+        node.create_list().await;
+        let undecodable = node.classify_image("all", b"not an image".to_vec()).await;
+        let too_large = node
+            .classify("all", Content::Input(too_large().await))
+            .await;
+        for on_missing in [OnMissing::Fail, OnMissing::Partial] {
+            let policy = node.policy(on_missing);
+            for id in [&undecodable, &too_large] {
+                let refs = node.resolve(&policy, &[id]).await.unwrap();
+                let copy = copy_of(&refs);
+                assert_eq!(
+                    states(copy),
+                    [ReadState::NotChecked; 3],
+                    "{}",
+                    scratch.name()
+                );
+                assert!(copy.results.iter().all(|result| result.readings.is_empty()));
+            }
+        }
+        node.engine.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_that_stopped_below_the_policys_trigger_leaves_the_rest_not_checked() {
-    let scratch = Scratch::sqlite().await;
-    let node = Node::new(&scratch);
-    node.create_list().await;
-    // The plan's own gate is at 0.5, the policy's trigger at 0.85.
-    for (id, score, rest) in [
-        ("below", 0.6, ReadState::NotChecked),
-        ("above", 0.9, ReadState::Stopped),
-    ] {
-        let results = vec![
-            ("look", node.scored("nsfw", score)),
-            ("known", gated("known", "look")),
-            ("ocr", gated("ocr", "look")),
-            (
-                "injection",
-                Update {
-                    from_model: Some(name("ocr")),
-                    ..gated("injection", "look")
-                },
-            ),
-        ];
-        node.plant(id, MediaKind::Image, results).await;
-        let policy = node.policy(OnMissing::Fail);
-        let refs = node.resolve(&policy, &[id]).await.unwrap();
-        let copy = copy_of(&refs);
-        assert_eq!(states(copy), [rest, ReadState::Fresh, rest], "{id}");
-        assert_eq!(result(copy, "nsfw").readings[0].score, score);
-    }
-    node.engine.shutdown().await;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let node = Node::new(scratch);
+        node.create_list().await;
+        // The plan's own gate is at 0.5, the policy's trigger at 0.85.
+        for (id, score, rest) in [
+            ("below", 0.6, ReadState::NotChecked),
+            ("above", 0.9, ReadState::Stopped),
+        ] {
+            let results = vec![
+                ("look", node.scored("nsfw", score)),
+                ("known", gated("known", "look")),
+                ("ocr", gated("ocr", "look")),
+                (
+                    "injection",
+                    Update {
+                        from_model: Some(name("ocr")),
+                        ..gated("injection", "look")
+                    },
+                ),
+            ];
+            node.plant(id, MediaKind::Image, results).await;
+            let policy = node.policy(OnMissing::Fail);
+            let refs = node.resolve(&policy, &[id]).await.unwrap();
+            let copy = copy_of(&refs);
+            assert_eq!(states(copy), [rest, ReadState::Fresh, rest], "{id}");
+            assert_eq!(result(copy, "nsfw").readings[0].score, score);
+        }
+        node.engine.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -801,14 +827,25 @@ async fn a_stop_by_a_list_entry_removed_since_leaves_the_rest_not_checked() {
         let refs = node.resolve(policy, &[&id]).await.unwrap();
         let nsfw = result(copy_of(&refs), "nsfw").clone();
         assert_eq!(nsfw.stopped_by, Some("match".parse().unwrap()));
-        nsfw.state
+        // The label of what stopped the plan.
+        let subject = subject_of(&[&id]);
+        let copies = subject.parts.iter().zip(refs);
+        let input = JudgeInput {
+            subject: &subject,
+            screens: &[],
+            sources: &copies
+                .map(|(part, source)| (part.id.clone(), source.copy))
+                .collect::<Vec<_>>(),
+        };
+        let abuse = policy.evaluate(&input).sets[0].labels[0].triggered;
+        (nsfw.state, abuse)
     };
     for policy in &policies {
-        assert_eq!(nsfw(policy).await, ReadState::Stopped);
+        assert_eq!(nsfw(policy).await, (ReadState::Stopped, true));
     }
     node.list_remove(&hash).await;
     for policy in &policies {
-        assert_eq!(nsfw(policy).await, ReadState::NotChecked);
+        assert_eq!(nsfw(policy).await, (ReadState::NotChecked, false));
     }
 
     // Without the list nobody knows whether the stop still counts.
@@ -852,44 +889,46 @@ async fn a_list_that_isnt_loaded_refuses_only_a_subject_that_needs_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_videos_reading_is_confirmed_at_the_policys_trigger_and_marked_when_partial() {
-    let scratch = Scratch::sqlite().await;
-    let node = Node::new(&scratch);
-    // The policy triggers at 0.85, the model at 0.95: a frame of 0.9 is a spike
-    // for the policy alone, and `aggregated` still holds it.
-    for (id, scores, complete, score, run) in [
-        ("spike", [0.1, 0.9, 0.6], true, 0.6, (1.0, 2.0)),
-        ("confirmed", [0.1, 0.9, 0.86], true, 0.9, (1.0, 2.0)),
-        ("stopped-early", [0.1, 0.9, 0.6], false, 0.6, (1.0, 2.0)),
-    ] {
-        let samples = (0..)
-            .zip(scores)
-            .map(|(index, score)| Sample::frame(index, f64::from(index), class(score)));
-        let scan = Scan {
-            aggregated: class(0.9),
-            samples: samples.collect(),
-            ..Scan::default()
-        };
-        let scanned = Update {
-            complete,
-            ..node.done("nsfw", Value::Scan(scan))
-        };
-        node.plant(id, MediaKind::Video, vec![("look", scanned)])
-            .await;
-        let refs = node.resolve(&node.policy(OnMissing::Fail), &[id]).await;
-        let refs = refs.unwrap();
-        let copy = copy_of(&refs);
-        assert_eq!(copy.kind, MediaKind::Video);
-        let [reading] = result(copy, "nsfw").readings.as_slice() else {
-            panic!("not one reading: {copy:?}");
-        };
-        assert_eq!((reading.score, reading.partial), (score, !complete), "{id}");
-        assert_eq!(
-            (reading.start, reading.end),
-            (Some(run.0), Some(run.1)),
-            "{id}"
-        );
-    }
-    node.engine.shutdown().await;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let node = Node::new(scratch);
+        // The policy triggers at 0.85, the model at 0.95: a frame of 0.9 is a spike
+        // for the policy alone, and `aggregated` still holds it.
+        for (id, scores, complete, score, run) in [
+            ("spike", [0.1, 0.9, 0.6], true, 0.6, (1.0, 2.0)),
+            ("confirmed", [0.1, 0.9, 0.86], true, 0.9, (1.0, 2.0)),
+            ("stopped-early", [0.1, 0.9, 0.6], false, 0.6, (1.0, 2.0)),
+        ] {
+            let samples = (0..)
+                .zip(scores)
+                .map(|(index, score)| Sample::frame(index, f64::from(index), class(score)));
+            let scan = Scan {
+                aggregated: class(0.9),
+                samples: samples.collect(),
+                ..Scan::default()
+            };
+            let scanned = Update {
+                complete,
+                ..node.done("nsfw", Value::Scan(scan))
+            };
+            node.plant(id, MediaKind::Video, vec![("look", scanned)])
+                .await;
+            let refs = node.resolve(&node.policy(OnMissing::Fail), &[id]).await;
+            let refs = refs.unwrap();
+            let copy = copy_of(&refs);
+            assert_eq!(copy.kind, MediaKind::Video);
+            let [reading] = result(copy, "nsfw").readings.as_slice() else {
+                panic!("not one reading: {copy:?}");
+            };
+            assert_eq!((reading.score, reading.partial), (score, !complete), "{id}");
+            assert_eq!(
+                (reading.start, reading.end),
+                (Some(run.0), Some(run.1)),
+                "{id}"
+            );
+        }
+        node.engine.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -69,38 +69,35 @@ impl SourceResults {
         results
     }
 
-    /// What a judge under `policy` keeps of the source, a `kind` of media. Only
-    /// a fresh result gives readings.
+    /// What a judge under `policy` keeps of the source, a `kind` of media: the
+    /// results it needs, then those of the steps that stopped one of them on
+    /// something the policy triggers on. Only a fresh result gives readings.
     pub(super) fn condense(
         &self, kind: MediaKind, policy: &Policy, in_force: impl Fn(&str) -> Option<Arc<str>>,
     ) -> SourceCopy {
-        let copied = |required: &RequiredResult| {
-            let ResultState {
-                state,
-                made_by,
-                stopped_by,
-            } = self.state(required, policy, &in_force);
-            let readings = made_by
-                .filter(|_| state == ReadState::Fresh)
-                .and_then(|step| Some((step.value.as_ref()?, step.complete)))
-                .map(|(value, complete)| policy.readings(&required.model, value, complete))
-                .unwrap_or_default();
-            CopiedResult {
-                model: required.model.clone(),
-                from: required.from.clone(),
-                state,
-                mr1: made_by.and_then(|step| step.mr1.clone()),
-                stopped_by: stopped_by.cloned(),
-                readings: readings
-                    .into_iter()
-                    .map(|(probe, reading)| reading.to_copied(probe))
-                    .collect(),
+        let mut results = Vec::new();
+        let mut fired = Vec::new();
+        for needed in policy.required(kind).unwrap_or_default() {
+            let found = self.state(needed, policy, &in_force);
+            if found.state == ReadState::Stopped
+                && let Some(by) = found.stopped_by
+            {
+                fired.extend(self.firing_step(by, policy, &in_force));
             }
-        };
-        let required = policy.required(kind).unwrap_or_default();
+            results.push(found.copied(policy, &needed.model, needed.from.as_ref()));
+        }
+        for step in fired {
+            let from = step.from_model.as_ref();
+            let is_copied =
+                |result: &CopiedResult| result.model == step.model && result.from.as_ref() == from;
+            if !results.iter().any(is_copied) {
+                let found = ResultState::made(ReadState::Fresh, step);
+                results.push(found.copied(policy, &step.model, from));
+            }
+        }
         SourceCopy {
             kind,
-            results: required.iter().map(copied).collect(),
+            results,
             labels: Vec::new(),
             text: None,
         }
@@ -135,7 +132,7 @@ impl SourceResults {
                 _ => None,
             })
         };
-        if let Some(by) = gates().find(|by| self.triggers(by, policy, &in_force)) {
+        if let Some(by) = gates().find(|by| self.firing_step(by, policy, &in_force).is_some()) {
             return ResultState::gated(ReadState::Stopped, by);
         }
         if let Some(by) = gates().next() {
@@ -185,14 +182,14 @@ impl SourceResults {
             .filter(move |step| matches!(&step.slot, Slot::Unit { step, .. } if step == name))
     }
 
-    /// Whether the fresh result of the step `by` triggers something in
-    /// `policy` on its own.
-    fn triggers(
+    /// The step `by` when its fresh result triggers something in `policy` on
+    /// its own.
+    fn firing_step(
         &self, by: &StepName, policy: &Policy, in_force: &impl Fn(&str) -> Option<Arc<str>>,
-    ) -> bool {
+    ) -> Option<&SourceStep> {
         self.steps_named(by)
             .filter(|step| !step.low_quality && self.is_current(step, in_force))
-            .any(|step| {
+            .find(|step| {
                 let value = step.value.as_ref();
                 value.is_some_and(|value| policy.triggered_by(&step.model, value, step.complete))
             })
@@ -219,6 +216,27 @@ impl<'a> ResultState<'a> {
             state,
             made_by: None,
             stopped_by: None,
+        }
+    }
+
+    /// As a judge keeps it, for the result of `model` on what `from` read.
+    fn copied(self, policy: &Policy, model: &ModelName, from: Option<&ModelName>) -> CopiedResult {
+        let readings = self
+            .made_by
+            .filter(|_| self.state == ReadState::Fresh)
+            .and_then(|step| Some((step.value.as_ref()?, step.complete)))
+            .map(|(value, complete)| policy.readings(model, value, complete))
+            .unwrap_or_default();
+        CopiedResult {
+            model: model.clone(),
+            from: from.cloned(),
+            state: self.state,
+            mr1: self.made_by.and_then(|step| step.mr1.clone()),
+            stopped_by: self.stopped_by.cloned(),
+            readings: readings
+                .into_iter()
+                .map(|(probe, reading)| reading.to_copied(probe))
+                .collect(),
         }
     }
 }
@@ -249,7 +267,6 @@ mod tests {
             low_quality: false,
             complete: true,
             value: None,
-            samples: Vec::new(),
         }
     }
 
@@ -640,6 +657,65 @@ mod tests {
                 "row {row}: {case}"
             );
         }
+    }
+
+    #[test]
+    fn a_step_that_stopped_a_needed_result_is_copied_too_with_its_reading() {
+        let mut policy = full_policy();
+        policy.image = Some(vec![required("scene", None), required("known", None)]);
+        let copied = |steps: &[SourceStep]| {
+            let results = SourceResults::new(steps.to_vec());
+            let copy = results.condense(MediaKind::Image, &policy, in_force);
+            let results = copy.results.into_iter().map(|result| {
+                let from = result.from.map(|from| from.to_string());
+                let scores = result.readings.iter().map(|reading| reading.score);
+                let scores: Vec<f32> = scores.collect();
+                (result.model.to_string(), from, result.state, scores)
+            });
+            results.collect::<Vec<_>>()
+        };
+        let needed = |model: &str, state| (model.to_string(), None, state, vec![]);
+        let stopped = |by| {
+            [
+                skipped("place", "scene", None, by),
+                skipped("match", "known", None, by),
+            ]
+        };
+
+        // Once, though it stopped both.
+        let look = |score| scoring(score, done("look", "nsfw", None));
+        let mut steps = vec![look(0.9)];
+        steps.extend(stopped("look"));
+        let mut expected = vec![
+            needed("scene", ReadState::Stopped),
+            needed("known", ReadState::Stopped),
+            // One for the evidence, one for the floor.
+            ("nsfw".to_string(), None, ReadState::Fresh, vec![0.9, 0.9]),
+        ];
+        assert_eq!(copied(&steps), expected);
+
+        // With the model whose text it read.
+        let inject = scoring(0.95, done("inject", "injection", Some("ocr")));
+        let mut steps = vec![ocr(), inject];
+        steps.extend(stopped("inject"));
+        let text = Some("ocr".to_string());
+        expected[2] = ("injection".to_string(), text, ReadState::Fresh, vec![0.95]);
+        assert_eq!(copied(&steps), expected);
+
+        // One that reaches no trigger stopped nothing the policy counts.
+        let mut steps = vec![look(0.6)];
+        steps.extend(stopped("look"));
+        expected.truncate(2);
+        for result in &mut expected {
+            result.2 = ReadState::NotChecked;
+        }
+        assert_eq!(copied(&steps), expected);
+
+        // One the policy needs is there already.
+        policy.image = Some(vec![required("nsfw", None), required("scene", None)]);
+        let results = SourceResults::new(vec![look(0.9), skipped("place", "scene", None, "look")]);
+        let copy = results.condense(MediaKind::Image, &policy, in_force);
+        assert_eq!(copy.results.len(), 2);
     }
 
     #[test]

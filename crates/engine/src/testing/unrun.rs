@@ -14,6 +14,8 @@ pub(crate) struct Unrun;
 
 impl RunsSubmitted for Unrun {
     fn run_submitted(&self, _task_id: &str, _claim: Claim) {}
+
+    fn give_up(&self, _task_id: &str, _token: String) {}
 }
 
 impl Unrun {
