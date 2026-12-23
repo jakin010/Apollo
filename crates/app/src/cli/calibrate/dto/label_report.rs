@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::Point;
+use crate::cli::curve::Point;
 
 #[derive(Debug, Serialize)]
 pub(in crate::cli::calibrate) struct LabelReport {

@@ -5,6 +5,7 @@ use apollo_policy::{ModelFactsMap, PolicyError, PolicyFile};
 use serde::{Deserialize, Serialize};
 
 use super::PolicyText;
+use crate::config::defaults;
 
 /// A judge (`[judges.<name>]`): the policy it judges subjects by, and its limits.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -27,6 +28,18 @@ pub struct JudgeConfig {
 }
 
 impl JudgeConfig {
+    /// A judge by the policy `text` of the file `policy`, every other setting
+    /// at its default.
+    pub fn new(policy: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            policy: policy.into(),
+            max_queued: defaults::judge_max_queued(),
+            default_deadline_seconds: defaults::judge_default_deadline_seconds(),
+            max_deadline_seconds: defaults::judge_max_deadline_seconds(),
+            policy_text: PolicyText::Text(text.into()),
+        }
+    }
+
     pub fn policy_text(&self) -> &PolicyText {
         &self.policy_text
     }
@@ -93,5 +106,18 @@ impl JudgeConfig {
             .map_err(|problem| vec![problem])
             .and_then(|policy| policy.compile(facts, None));
         compiled.err().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_judge_has_the_defaults_of_one_in_a_config_file() {
+        let mut written: JudgeConfig =
+            serde_json::from_value(serde_json::json!({ "policy": "p.toml" })).unwrap();
+        written.set_policy_text("sets = []");
+        assert_eq!(JudgeConfig::new("p.toml", "sets = []"), written);
     }
 }

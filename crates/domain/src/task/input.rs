@@ -36,6 +36,17 @@ pub enum MediaKind {
     Text,
 }
 
+impl MediaKind {
+    pub fn modality(self) -> Modality {
+        match self {
+            Self::Image => Modality::Image,
+            Self::Video => Modality::Video,
+            Self::Audio => Modality::Audio,
+            Self::Text => Modality::Text,
+        }
+    }
+}
+
 impl Input {
     /// The modality this input represents.
     pub fn modality(&self) -> Modality {
@@ -44,12 +55,7 @@ impl Input {
             Input::Video(_) => Modality::Video,
             Input::Text(_) => Modality::Text,
             Input::Audio(_) => Modality::Audio,
-            Input::Bytes { kind, .. } => match kind {
-                MediaKind::Image => Modality::Image,
-                MediaKind::Video => Modality::Video,
-                MediaKind::Audio => Modality::Audio,
-                MediaKind::Text => Modality::Text,
-            },
+            Input::Bytes { kind, .. } => kind.modality(),
         }
     }
 }

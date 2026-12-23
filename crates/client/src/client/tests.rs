@@ -2,7 +2,9 @@
 //! its tasks in memory and records what it was sent.
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -18,18 +20,54 @@ use apollo_proto::tasks_server::{Tasks, TasksServer};
 use apollo_proto::{
     CancelTaskRequest, CatalogModel, CatalogReply, CatalogRequest, ClassifyChunk, ClassifyRequest,
     ClassifyStreamInit, DeleteSubjectReply, DeleteSubjectRequest, DeleteTaskRequest,
-    GetTaskRequest, JudgeRequest, Label, ListTasksReply, ListTasksRequest, MediaKind, Progress,
-    StepResult, StepState, Task, TaskState, TaskView, WatchEvent, WatchTaskRequest,
-    classify_stream_init, watch_event,
+    GetTaskRequest, JudgeRequest, Judgement, Label, ListTasksReply, ListTasksRequest, MediaKind,
+    Progress, StepResult, StepState, Task, TaskKind, TaskState, TaskView, WatchEvent,
+    WatchTaskRequest, WorkClass, classify_stream_init, watch_event,
 };
 
-use crate::{ClassifyRequestExt, Client, ClientError, StreamInit};
+use crate::{
+    ClassifyRequestExt, Client, ClientError, JudgeRequestExt, StreamInit, SubjectMedia,
+    SubjectSubmission, Timestamp,
+};
+
+/// How the fake server treats a Classify or an upload.
+#[derive(Clone, Copy)]
+enum Run {
+    /// Answered at once, ended in this state.
+    Ended(TaskState),
+    /// Answered as queued; a watch sees it end in this state, once as many
+    /// tasks as given were unfinished together.
+    Watched(TaskState, usize),
+    /// Answered as queued after this time, and never ends.
+    Endless(Duration),
+    /// Answered as queued; its watch fails.
+    Lost,
+    Refused,
+}
+
+/// A Classify or an upload the fake server was sent.
+#[derive(Clone, Debug, PartialEq)]
+struct Sent {
+    request_id: String,
+    class: WorkClass,
+    wait_seconds: u32,
+}
 
 /// What the fake server was sent.
 #[derive(Default)]
 struct Seen {
     tasks: BTreeMap<String, Task>,
     classify: Vec<ClassifyRequest>,
+    judge: Vec<JudgeRequest>,
+    delete_subject: Vec<DeleteSubjectRequest>,
+    /// What the next Judge or DeleteSubject is refused with.
+    refusal: Option<Status>,
+    /// Every Classify and upload, in the order they came.
+    media: Vec<Sent>,
+    /// How those with these request ids run; the others end completed at once.
+    runs: BTreeMap<String, Run>,
+    unfinished: usize,
+    most_unfinished: usize,
     stream_init: Option<ClassifyStreamInit>,
     stream_data: Vec<u8>,
     views: Vec<TaskView>,
@@ -54,30 +92,76 @@ impl Fake {
         self.seen(|s| s.authorization.push(auth));
     }
 
-    /// A finished task with one result per step name.
-    fn finish(
-        &self, steps: Vec<String>, request_id: String, metadata: BTreeMap<String, String>,
-    ) -> Task {
+    /// Keep `task` under the next free id, or return the one that has its
+    /// `request_id`.
+    fn add(&self, mut task: Task) -> Task {
         self.seen(|s| {
-            let task = Task {
-                id: format!("t-{}", s.tasks.len() + 1),
-                state: TaskState::Completed as i32,
-                results: steps
-                    .into_iter()
-                    .map(|step| StepResult {
-                        model: step.clone(),
-                        step,
-                        state: StepState::Done as i32,
-                        ..Default::default()
-                    })
-                    .collect(),
-                request_id,
-                metadata,
-                ..Default::default()
-            };
+            let earlier = s.tasks.values().find(|t| t.request_id == task.request_id);
+            if let Some(earlier) = earlier.filter(|t| !t.request_id.is_empty()) {
+                return earlier.clone();
+            }
+            task.id = format!("t-{}", s.tasks.len() + 1);
             s.tasks.insert(task.id.clone(), task.clone());
             task
         })
+    }
+
+    /// The task of a Classify or an upload, run as [`Seen::runs`] says, with
+    /// one result per step name.
+    async fn run(
+        &self, steps: Vec<String>, sent: Sent, metadata: BTreeMap<String, String>,
+    ) -> Result<Task, Status> {
+        let request_id = sent.request_id.clone();
+        let run = self.seen(|s| {
+            s.media.push(sent);
+            s.runs.get(&request_id).copied()
+        });
+        let state = match run.unwrap_or(Run::Ended(TaskState::Completed)) {
+            Run::Ended(state) => state,
+            Run::Watched(..) | Run::Lost => TaskState::Queued,
+            Run::Endless(after) => {
+                tokio::time::sleep(after).await;
+                TaskState::Queued
+            }
+            Run::Refused => return Err(Status::invalid_argument("no such model")),
+        };
+        if state == TaskState::Queued {
+            self.seen(|s| {
+                s.unfinished += 1;
+                s.most_unfinished = s.most_unfinished.max(s.unfinished);
+            });
+        }
+        Ok(self.add(Task {
+            state: state as i32,
+            results: steps
+                .into_iter()
+                .map(|step| StepResult {
+                    model: step.clone(),
+                    step,
+                    state: StepState::Done as i32,
+                    ..Default::default()
+                })
+                .collect(),
+            request_id,
+            metadata,
+            ..Default::default()
+        }))
+    }
+
+    /// Waits until the unfinished `task` ends; the ended task.
+    async fn end(&self, task: Task) -> Result<Task, Status> {
+        match self.seen(|s| s.runs.get(&task.request_id).copied()) {
+            Some(Run::Watched(state, together)) if task.state() == TaskState::Queued => {
+                while self.seen(|s| s.most_unfinished) < together {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                self.seen(|s| s.unfinished -= 1);
+                self.set_state(&task.id, state)
+            }
+            Some(Run::Endless(_)) => std::future::pending().await,
+            Some(Run::Lost) => Err(Status::unavailable("the server stops")),
+            _ => Ok(task),
+        }
     }
 
     fn task(&self, id: &str) -> Result<Task, Status> {
@@ -110,11 +194,14 @@ impl Tasks for Fake {
         self.note_auth(&req);
         let req = req.into_inner();
         self.seen(|s| s.classify.push(req.clone()));
-        Ok(Response::new(self.finish(
-            steps(req.plan),
-            req.request_id,
-            req.metadata,
-        )))
+        let sent = Sent {
+            class: req.class(),
+            wait_seconds: req.wait_seconds,
+            request_id: req.request_id,
+        };
+        self.run(steps(req.plan), sent, req.metadata)
+            .await
+            .map(Response::new)
     }
 
     async fn classify_stream(
@@ -152,15 +239,36 @@ impl Tasks for Fake {
             classify_stream_init::Plan::PlanName(name) => Plan::PlanName(name),
             classify_stream_init::Plan::Models(list) => Plan::Models(list),
         });
-        Ok(Response::new(self.finish(
-            steps(plan),
-            init.request_id,
-            init.metadata,
-        )))
+        let sent = Sent {
+            class: WorkClass::try_from(init.class).unwrap(),
+            wait_seconds: init.wait_seconds,
+            request_id: init.request_id,
+        };
+        self.run(steps(plan), sent, init.metadata)
+            .await
+            .map(Response::new)
     }
 
-    async fn judge(&self, _: Request<JudgeRequest>) -> Result<Response<Task>, Status> {
-        Err(Status::unimplemented("the client has no Judge"))
+    async fn judge(&self, req: Request<JudgeRequest>) -> Result<Response<Task>, Status> {
+        self.note_auth(&req);
+        let req = req.into_inner();
+        self.seen(|s| s.judge.push(req.clone()));
+        if let Some(refusal) = self.seen(|s| s.refusal.take()) {
+            return Err(refusal);
+        }
+        Ok(Response::new(self.add(Task {
+            kind: TaskKind::Judge as i32,
+            class: WorkClass::Bulk as i32,
+            state: TaskState::Completed as i32,
+            judge: req.judge,
+            judgement: Some(Judgement {
+                tier: "review".into(),
+                ..Default::default()
+            }),
+            request_id: req.request_id,
+            metadata: req.metadata,
+            ..Default::default()
+        })))
     }
 
     async fn get(&self, req: Request<GetTaskRequest>) -> Result<Response<Task>, Status> {
@@ -186,11 +294,16 @@ impl Tasks for Fake {
                 queue_position: 0,
             })),
         };
-        let finished = WatchEvent {
-            event: Some(watch_event::Event::Task(task)),
+        let fake = self.clone();
+        let finished = async move {
+            Ok(WatchEvent {
+                event: Some(watch_event::Event::Task(fake.end(task).await?)),
+            })
         };
         Ok(Response::new(
-            futures::stream::iter([Ok(progress), Ok(finished)]).boxed(),
+            futures::stream::iter([Ok(progress)])
+                .chain(futures::stream::once(finished))
+                .boxed(),
         ))
     }
 
@@ -215,9 +328,19 @@ impl Tasks for Fake {
     }
 
     async fn delete_subject(
-        &self, _: Request<DeleteSubjectRequest>,
+        &self, req: Request<DeleteSubjectRequest>,
     ) -> Result<Response<DeleteSubjectReply>, Status> {
-        Err(Status::unimplemented("the client has no DeleteSubject"))
+        self.note_auth(&req);
+        self.seen(|s| s.delete_subject.push(req.into_inner()));
+        if let Some(refusal) = self.seen(|s| s.refusal.take()) {
+            return Err(refusal);
+        }
+        Ok(Response::new(DeleteSubjectReply {
+            task_ids: vec!["t-2".into()],
+            source_ids: vec!["t-1".into()],
+            more: true,
+            earlier_secret_tasks: 3,
+        }))
     }
 }
 
@@ -329,6 +452,109 @@ async fn classify_sends_a_plan_name() {
 }
 
 #[tokio::test]
+async fn the_class_of_a_classify_and_of_an_upload_reach_the_server() {
+    let (client, fake, _stop) = serve(None).await;
+    let request = ClassifyRequest::image("a.png", ["nsfw"]);
+    client.classify(request.clone()).await.unwrap();
+    client
+        .classify(request.with_class(WorkClass::Bulk))
+        .await
+        .unwrap();
+    let classes: Vec<WorkClass> =
+        fake.seen(|s| s.classify.iter().map(ClassifyRequest::class).collect());
+    assert_eq!(classes, [WorkClass::Unspecified, WorkClass::Bulk]);
+
+    let mut init = StreamInit::models(MediaKind::Image, ["nsfw"]);
+    for class in [WorkClass::Unspecified, WorkClass::Bulk] {
+        client
+            .classify_stream_bytes(init.clone(), vec![1])
+            .await
+            .unwrap();
+        assert_eq!(fake.seen(|s| s.stream_init.clone().unwrap().class()), class);
+        init.class = WorkClass::Bulk;
+    }
+}
+
+#[tokio::test]
+async fn judge_sends_the_request_as_built_and_returns_the_task() {
+    let (client, fake, _stop) = serve(None).await;
+    let request = JudgeRequest::subject("profiles", "user-42")
+        .field("bio", "I paint boats.")
+        .text_part("post-1", "post", "My newest painting")
+        .source("photo-1", "photo", "t-1")
+        .parent("post-1")
+        .integer("followers", 12)
+        .metadata("ref", "42")
+        .passthrough("queue", "q")
+        .request_id("r-1")
+        .wait_seconds(30)
+        .deadline_seconds(600);
+    let task = client.judge(request.clone()).await.unwrap();
+    assert_eq!(task.kind(), TaskKind::Judge);
+    assert_eq!(task.judge, "profiles");
+    assert_eq!(task.request_id, "r-1");
+    assert_eq!(
+        task.judgement.as_ref().map(|j| j.tier.as_str()),
+        Some("review")
+    );
+    assert_eq!(client.get_task(&task.id).await.unwrap(), task);
+    assert!(
+        fake.seen(|s| s.judge == [request]),
+        "the server got another request"
+    );
+}
+
+#[tokio::test]
+async fn delete_subject_sends_judge_key_and_keep_sources_and_returns_what_was_deleted() {
+    let (client, fake, _stop) = serve(None).await;
+    let request = DeleteSubjectRequest {
+        subject_key: "user-42".into(),
+        judge: "profiles".into(),
+        keep_sources: true,
+    };
+    let reply = client.delete_subject(request.clone()).await.unwrap();
+    assert_eq!(reply.task_ids, ["t-2"]);
+    assert_eq!(reply.source_ids, ["t-1"]);
+    assert!(reply.more);
+    assert_eq!(reply.earlier_secret_tasks, 3);
+    assert!(
+        fake.seen(|s| s.delete_subject == [request]),
+        "the server got one call, with the request as given"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_judge_or_delete_subject_gives_the_servers_code_and_message() {
+    let (client, fake, _stop) = serve(None).await;
+    let refuse = |code, message: &str| {
+        fake.seen(|s| s.refusal = Some(Status::new(code, message)));
+    };
+
+    refuse(Code::FailedPrecondition, "the judge isn't configured");
+    match client.judge(JudgeRequest::subject("other", "k")).await {
+        Err(ClientError::Status(status)) => {
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            assert_eq!(status.message(), "the judge isn't configured");
+        }
+        other => panic!("expected a status, got {other:?}"),
+    }
+
+    refuse(Code::Unavailable, "the database didn't answer");
+    match client.delete_subject(DeleteSubjectRequest::default()).await {
+        Err(ClientError::Status(status)) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(status.message(), "the database didn't answer");
+        }
+        other => panic!("expected a status, got {other:?}"),
+    }
+    assert_eq!(
+        fake.seen(|s| s.delete_subject.len()),
+        1,
+        "the client doesn't repeat by itself"
+    );
+}
+
+#[tokio::test]
 async fn get_of_an_unknown_task_is_not_found() {
     let (client, _fake, _stop) = serve(None).await;
     assert_eq!(code(client.get_task("missing").await), Code::NotFound);
@@ -359,9 +585,17 @@ async fn every_call_sends_the_token() {
         .classify_stream_bytes(StreamInit::models(MediaKind::Image, ["nsfw"]), vec![1])
         .await
         .unwrap();
+    client
+        .judge(JudgeRequest::subject("profiles", "user-42"))
+        .await
+        .unwrap();
+    client
+        .delete_subject(DeleteSubjectRequest::default())
+        .await
+        .unwrap();
     assert_eq!(
         fake.seen(|s| s.authorization.clone()),
-        ["Bearer v4.public.test"; 4]
+        ["Bearer v4.public.test"; 6]
     );
 }
 
@@ -526,4 +760,288 @@ async fn list_cancel_and_delete_reach_the_tasks_service() {
         TaskState::Deleted
     );
     assert_eq!(code(client.cancel_task("missing").await), Code::NotFound);
+}
+
+/// Media `0` to `count`, the even ones uploaded and the odd ones requested by
+/// URL.
+fn media(count: usize) -> Vec<SubjectMedia> {
+    (0..count)
+        .map(|index| {
+            let id = format!("m{index}");
+            if index % 2 == 0 {
+                let init = StreamInit::models(MediaKind::Image, ["nsfw"]);
+                SubjectMedia::upload(id, "photo", init, vec![index as u8; 10])
+            } else {
+                let request = ClassifyRequest::image("https://example.com/a.png", ["nsfw"]);
+                SubjectMedia::request(id, "photo", request)
+            }
+        })
+        .collect()
+}
+
+/// A Judge under `request_id` with one part of its own, and `count` media.
+fn submission(request_id: &str, count: usize) -> SubjectSubmission {
+    let request = JudgeRequest::subject("profiles", "s3cret-key")
+        .field("bio", "s3cret bio")
+        .text_part("post-1", "post", "s3cret post")
+        .request_id(request_id);
+    SubjectSubmission::new(request, media(count))
+}
+
+/// The media tasks a [`ClientError::JudgeSubject`] names, and its source. The
+/// error shows nothing of the subject, and its message no task id.
+fn judge_subject_error(result: Result<Task, ClientError>) -> (Vec<String>, ClientError) {
+    let error = result.expect_err("an error");
+    let message = error.to_string();
+    let shown = format!("{message} {error:?}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+    assert!(error.source().is_some());
+    let ClientError::JudgeSubject {
+        source,
+        media_tasks,
+    } = error
+    else {
+        panic!("expected a JudgeSubject error, got {error:?}");
+    };
+    let count = format!("{} media tasks", media_tasks.len());
+    assert!(message.contains(&count), "{message}");
+    assert!(message.contains(&source.to_string()), "{message}");
+    assert!(!message.contains("t-"), "{message}");
+    (media_tasks, *source)
+}
+
+impl Fake {
+    /// The ids of the tasks under `request_ids` that exist, in that order.
+    fn ids_of(&self, request_ids: impl IntoIterator<Item = String>) -> Vec<String> {
+        self.seen(|s| {
+            request_ids
+                .into_iter()
+                .filter_map(|r| s.tasks.values().find(|t| t.request_id == r))
+                .map(|t| t.id.clone())
+                .collect()
+        })
+    }
+
+    /// The request ids of the media sent, sorted by their index.
+    fn sent_media(&self) -> Vec<String> {
+        let mut ids: Vec<String> =
+            self.seen(|s| s.media.iter().map(|m| m.request_id.clone()).collect());
+        ids.sort_by_key(|id| (id.len(), id.clone()));
+        ids
+    }
+
+    fn set_run(&self, request_id: &str, run: Run) {
+        self.seen(|s| s.runs.insert(request_id.into(), run));
+    }
+}
+
+#[tokio::test]
+async fn judge_subject_without_a_usable_request_id_sends_nothing() {
+    let (client, fake, _stop) = serve(None).await;
+    for id in [String::new(), "r".repeat(121)] {
+        match client.judge_subject(submission(&id, 2)).await {
+            Err(ClientError::Config(message)) => {
+                assert!(message.contains("`request_id`"), "{message}");
+                assert!(id.is_empty() || !message.contains(&id), "{message}");
+            }
+            other => panic!("expected a config error, got {other:?}"),
+        }
+    }
+    assert!(fake.seen(|s| s.media.is_empty() && s.judge.is_empty()));
+
+    let id = "r".repeat(120);
+    let task = client.judge_subject(submission(&id, 2)).await.unwrap();
+    assert_eq!(task.request_id, id);
+}
+
+#[tokio::test]
+async fn judge_subject_classifies_the_media_as_bulk_and_judges_them_after_the_requests_parts() {
+    let (client, fake, _stop) = serve(None).await;
+    let mut submission = submission("r", 3);
+    submission.request.wait_seconds = 7;
+    let made = Timestamp {
+        seconds: 100,
+        nanos: 0,
+    };
+    submission.media[0] = submission.media[0]
+        .clone()
+        .parent("post-1")
+        .created_at(made);
+    let request = ClassifyRequest::image("a.png", ["nsfw"])
+        .request_id("mine")
+        .with_class(WorkClass::Interactive)
+        .wait_seconds(1);
+    submission.media[1] = SubjectMedia::request("m1", "photo", request);
+    let mut init = StreamInit::models(MediaKind::Video, ["nsfw"]);
+    init.request_id = Some("mine too".into());
+    init.class = WorkClass::Interactive;
+    submission.media[2] = SubjectMedia::upload("m2", "clip", init, vec![1]);
+    let expected = submission.request.clone();
+
+    // Spawned, so the call's future has to be `Send`.
+    let task = tokio::spawn(async move { client.judge_subject(submission).await });
+    let task = task.await.unwrap().unwrap();
+
+    assert_eq!(task.kind(), TaskKind::Judge);
+    assert_eq!(fake.sent_media(), ["r/0", "r/1", "r/2"]);
+    for sent in fake.seen(|s| s.media.clone()) {
+        assert_eq!((sent.class, sent.wait_seconds), (WorkClass::Bulk, 300));
+    }
+    let ids = fake.ids_of(fake.sent_media());
+    let expected = expected
+        .source("m0", "photo", &ids[0])
+        .parent("post-1")
+        .created_at(made)
+        .source("m1", "photo", &ids[1])
+        .source("m2", "clip", &ids[2]);
+    assert!(
+        fake.seen(|s| s.judge == [expected]),
+        "the server got another Judge"
+    );
+}
+
+#[tokio::test]
+async fn judge_subject_holds_at_most_8_unfinished_media_tasks() {
+    let (client, fake, _stop) = serve(None).await;
+    for index in 0..20 {
+        // They end only once 8 are unfinished together.
+        fake.set_run(&format!("r/{index}"), Run::Watched(TaskState::Completed, 8));
+    }
+    let judged = client.judge_subject(submission("r", 20));
+    tokio::time::timeout(Duration::from_secs(30), judged)
+        .await
+        .expect("8 media run at a time")
+        .unwrap();
+    assert_eq!(fake.seen(|s| (s.unfinished, s.most_unfinished)), (0, 8));
+    assert_eq!(fake.seen(|s| s.media.len()), 20);
+    assert_eq!(fake.seen(|s| s.judge[0].parts.len()), 21);
+}
+
+#[tokio::test]
+async fn judge_subject_passes_failed_and_cancelled_media_tasks_on() {
+    let (client, fake, _stop) = serve(None).await;
+    fake.set_run("r/0", Run::Ended(TaskState::Failed));
+    fake.set_run("r/1", Run::Ended(TaskState::Cancelled));
+    fake.set_run("r/2", Run::Watched(TaskState::Failed, 1));
+    fake.set_run("r/3", Run::Watched(TaskState::Cancelled, 1));
+    client.judge_subject(submission("r", 4)).await.unwrap();
+
+    let ids = fake.ids_of(fake.sent_media());
+    let states: Vec<TaskState> = fake.seen(|s| ids.iter().map(|id| s.tasks[id].state()).collect());
+    assert_eq!(
+        states,
+        [
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Failed,
+            TaskState::Cancelled
+        ]
+    );
+    let expected = ids
+        .iter()
+        .enumerate()
+        .fold(submission("r", 0).request, |request, (index, id)| {
+            request.source(format!("m{index}"), "photo", id)
+        });
+    assert!(fake.seen(|s| s.judge == [expected]));
+}
+
+#[tokio::test]
+async fn a_refused_judge_of_judge_subject_names_every_media_task_and_the_same_call_succeeds() {
+    let (client, fake, _stop) = serve(None).await;
+    fake.seen(|s| s.refusal = Some(Status::unavailable("the judge can't take work")));
+    let refused = client.judge_subject(submission("r", 3)).await;
+    let (ids, source) = judge_subject_error(refused);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids, fake.ids_of(fake.sent_media()));
+    assert_eq!(code(Err::<Task, _>(source)), Code::Unavailable);
+
+    client.judge_subject(submission("r", 3)).await.unwrap();
+    assert_eq!(
+        fake.seen(|s| s.tasks.len()),
+        4,
+        "no media task is made twice"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_upload_of_judge_subject_names_the_tasks_of_the_others() {
+    let (client, fake, _stop) = serve(None).await;
+    fake.set_run("r/2", Run::Refused);
+    // One that ends, and some whose ids come after the refusal and that never
+    // end.
+    for index in [1, 3, 4] {
+        let run = Run::Endless(Duration::from_millis(200));
+        fake.set_run(&format!("r/{index}"), run);
+    }
+    let refused = client.judge_subject(submission("r", 5));
+    let refused = tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .expect("the tasks aren't waited for");
+    let (ids, source) = judge_subject_error(refused);
+    assert_eq!(code(Err::<Task, _>(source)), Code::InvalidArgument);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids, fake.ids_of([0, 1, 3, 4].map(|i| format!("r/{i}"))));
+    assert!(fake.seen(|s| s.judge.is_empty()));
+}
+
+#[tokio::test]
+async fn after_a_refused_upload_judge_subject_starts_no_further_one() {
+    let (client, fake, _stop) = serve(None).await;
+    for index in 0..12 {
+        let run = Run::Endless(Duration::ZERO);
+        fake.set_run(&format!("r/{index}"), run);
+    }
+    fake.set_run("r/2", Run::Refused);
+    let refused = client.judge_subject(submission("r", 12));
+    let refused = tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .expect("the tasks aren't waited for");
+    let (ids, _) = judge_subject_error(refused);
+    assert_eq!(ids.len(), 7);
+    let started: Vec<String> = (0..8).map(|i| format!("r/{i}")).collect();
+    assert_eq!(fake.sent_media(), started);
+    assert!(fake.seen(|s| s.judge.is_empty()));
+}
+
+#[tokio::test]
+async fn a_failed_watch_of_judge_subject_ends_the_wait_and_names_the_media_tasks() {
+    let (client, fake, _stop) = serve(None).await;
+    fake.set_run("r/0", Run::Endless(Duration::ZERO));
+    fake.set_run("r/1", Run::Lost);
+    let failed = client.judge_subject(submission("r", 2));
+    let failed = tokio::time::timeout(Duration::from_secs(30), failed)
+        .await
+        .expect("the other task isn't waited for");
+    let (ids, source) = judge_subject_error(failed);
+    assert_eq!(code(Err::<Task, _>(source)), Code::Unavailable);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids, fake.ids_of(fake.sent_media()));
+    assert!(fake.seen(|s| s.judge.is_empty()));
+}
+
+#[tokio::test]
+async fn judge_subject_without_media_only_submits_the_judge() {
+    let (client, fake, _stop) = serve(None).await;
+    let submission = submission("r", 0);
+    let request = submission.request.clone();
+    fake.seen(|s| s.refusal = Some(Status::unavailable("the judge can't take work")));
+    let refused = client.judge_subject(submission.clone()).await;
+    assert_eq!(code(refused), Code::Unavailable, "a plain error");
+
+    client.judge_subject(submission).await.unwrap();
+    assert!(fake.seen(|s| s.media.is_empty() && s.judge == [request.clone(), request]));
+}
+
+#[tokio::test]
+async fn judge_subject_called_again_makes_the_same_calls_and_returns_the_first_task() {
+    let (client, fake, _stop) = serve(None).await;
+    let first = client.judge_subject(submission("r", 3)).await.unwrap();
+    let (media, tasks) = (fake.sent_media(), fake.seen(|s| s.tasks.len()));
+    fake.seen(|s| s.media.clear());
+    let second = client.judge_subject(submission("r", 3)).await.unwrap();
+    assert_eq!(second, first);
+    assert_eq!(fake.sent_media(), media);
+    assert_eq!(fake.seen(|s| s.tasks.len()), tasks);
+    assert!(fake.seen(|s| s.judge.len() == 2 && s.judge[0] == s.judge[1]));
 }

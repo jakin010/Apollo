@@ -37,7 +37,7 @@ impl UploadSweep {
         }
     }
 
-    fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+    pub(super) fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

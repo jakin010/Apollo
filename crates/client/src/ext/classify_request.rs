@@ -1,6 +1,6 @@
 use apollo_proto::classify_request::Plan;
 use apollo_proto::source::Content;
-use apollo_proto::{ClassifyRequest, MediaKind, ModelList, RunProfile, Source};
+use apollo_proto::{ClassifyRequest, MediaKind, ModelList, RunProfile, Source, WorkClass};
 
 /// Constructors and chainable setters for [`ClassifyRequest`].
 ///
@@ -76,6 +76,10 @@ pub trait ClassifyRequestExt: Sized {
     /// `[auth.scopes]`.
     #[must_use]
     fn with_profile(self, profile: RunProfile) -> Self;
+    /// `Bulk` marks work that can wait, such as classifying a subject's media
+    /// before judging it. Unset is interactive.
+    #[must_use]
+    fn with_class(self, class: WorkClass) -> Self;
 }
 
 impl ClassifyRequestExt for ClassifyRequest {
@@ -143,6 +147,11 @@ impl ClassifyRequestExt for ClassifyRequest {
 
     fn with_profile(mut self, profile: RunProfile) -> Self {
         self.profile = profile as i32;
+        self
+    }
+
+    fn with_class(mut self, class: WorkClass) -> Self {
+        self.class = class as i32;
         self
     }
 }
@@ -263,6 +272,18 @@ mod tests {
     }
 
     #[test]
+    fn the_constructors_leave_the_class_unspecified() {
+        for req in [
+            ClassifyRequest::image("a", ["m"]),
+            ClassifyRequest::video_plan("a", "p"),
+            ClassifyRequest::text("a", ["m"]),
+            ClassifyRequest::image_data(vec![1], ["m"]),
+        ] {
+            assert_eq!(req.class(), WorkClass::Unspecified);
+        }
+    }
+
+    #[test]
     fn plan_constructors_name_the_plan_and_the_kind() {
         let p = ClassifyRequest::image_plan("a.png", "moderation");
         assert_eq!(p.plan, Some(Plan::PlanName("moderation".into())));
@@ -280,10 +301,12 @@ mod tests {
             .metadata("batch", "b")
             .request_id("r")
             .wait_seconds(30)
-            .with_profile(RunProfile::Calibration);
+            .with_profile(RunProfile::Calibration)
+            .with_class(WorkClass::Bulk);
         assert_eq!(req.metadata.len(), 2);
         assert_eq!(req.request_id, "r");
         assert_eq!(req.wait_seconds, 30);
         assert_eq!(req.profile(), RunProfile::Calibration);
+        assert_eq!(req.class(), WorkClass::Bulk);
     }
 }

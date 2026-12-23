@@ -73,6 +73,7 @@ async fn engine_on(fake: &FakeHub, config: Config, load_hook: Option<LoadHook>) 
         BuildHooks {
             load_hook,
             hub_endpoint: Some(fake.endpoint().to_string()),
+            ..Default::default()
         },
         None,
     )

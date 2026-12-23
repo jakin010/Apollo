@@ -2,6 +2,7 @@ use clap::{CommandFactory, Parser};
 
 use super::Cli;
 use super::cli::Command;
+use super::judge::JudgeCmd;
 use super::policy::PolicyCmd;
 
 #[test]
@@ -101,6 +102,41 @@ fn parses_policy_check() {
     );
     assert!(parse(&["check"]).is_err());
     assert!(parse(&[]).is_err());
+}
+
+#[test]
+fn parses_judge_try_with_a_judge_or_a_policy() {
+    let parse = |args: &[&str]| {
+        let args = [&["apollo", "judge", "try"], args].concat();
+        let cli = Cli::try_parse_from(args).map_err(|e| e.to_string())?;
+        let Command::Judge(JudgeCmd::Try(args)) = cli.command else {
+            panic!("not judge try");
+        };
+        Ok::<_, String>((args.subjects, args.judge, args.policy, args.config))
+    };
+    assert_eq!(
+        parse(&["--subjects", "s.jsonl", "--judge", "profiles"]),
+        Ok(("s.jsonl".into(), Some("profiles".into()), None, None))
+    );
+    assert_eq!(
+        parse(&[
+            "--subjects", "s.jsonl", "--policy", "p.toml", "--config", "c.toml"
+        ]),
+        Ok((
+            "s.jsonl".into(),
+            None,
+            Some("p.toml".into()),
+            Some("c.toml".into())
+        ))
+    );
+    let neither = parse(&["--subjects", "s.jsonl"]).unwrap_err();
+    assert!(
+        neither.contains("<--judge <JUDGE>|--policy <POLICY>>"),
+        "{neither}"
+    );
+    let both = parse(&["--subjects", "s", "--judge", "a", "--policy", "p"]).unwrap_err();
+    assert!(both.contains("cannot be used with"), "{both}");
+    assert!(parse(&["--judge", "profiles"]).is_err());
 }
 
 #[test]

@@ -31,13 +31,15 @@ use crate::webhook::{OutboxDelivery, WebhookSink};
 use crate::workers::LoadHook;
 use crate::workers::WorkerEnv;
 
-/// What [`Engine::build`] takes beyond the public constructors.
+/// What [`Engine::build`] takes beyond [`Engine::with_lifecycle`].
 #[derive(Default)]
 pub(crate) struct BuildHooks {
     /// Called by the workers before each load.
     pub(crate) load_hook: Option<LoadHook>,
     /// The Hub that labels are downloaded from; huggingface.co when `None`.
     pub(crate) hub_endpoint: Option<String>,
+    /// Leaves alone the staged uploads that no task of the store reads.
+    pub(crate) own_uploads_only: bool,
 }
 
 impl Engine {
@@ -102,6 +104,23 @@ impl Engine {
         Self::build(config, store, webhook, node, lifecycle, hooks, secret)
     }
 
+    /// [`Engine::new`] for one run of a command on a throwaway `store`. The
+    /// upload folder may be that of a running server, whose tasks this store
+    /// doesn't know, so their uploads are left alone.
+    pub fn for_command(
+        config: Arc<Config>, store: Arc<dyn Storage>, secret: Option<SubjectSecret>,
+    ) -> Result<Engine, EngineError> {
+        let lifecycle = Lifecycle::new();
+        lifecycle.serving();
+        let node = uuid::Uuid::new_v4().to_string();
+        let hooks = BuildHooks {
+            hub_endpoint: Self::DEFAULT_HUB.map(str::to_string),
+            own_uploads_only: true,
+            ..Default::default()
+        };
+        Self::build(config, store, None, node, lifecycle, hooks, secret)
+    }
+
     /// [`Engine::with_lifecycle`], with `hooks`.
     pub(crate) fn build(
         config: Arc<Config>, store: Arc<dyn Storage>, webhook: Option<Arc<dyn WebhookSink>>,
@@ -110,6 +129,7 @@ impl Engine {
         let BuildHooks {
             load_hook,
             hub_endpoint,
+            own_uploads_only,
         } = hooks;
         let secret = config
             .require_subject_secret(secret)
@@ -204,7 +224,7 @@ impl Engine {
             move || Arc::clone(&current.live().config),
             UploadSweep::new(uploads.clone()),
         );
-        background.push(maintenance.spawn());
+        background.push(maintenance.spawn(own_uploads_only));
         let submit = Submit::new(
             Arc::clone(&store),
             uploads.clone(),

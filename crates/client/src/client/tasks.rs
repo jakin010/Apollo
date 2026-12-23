@@ -1,7 +1,8 @@
 use apollo_proto::classify_chunk::Payload;
 use apollo_proto::{
-    CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteTaskRequest, GetTaskRequest,
-    ListTasksReply, ListTasksRequest, Task, TaskView, WatchEvent, WatchTaskRequest,
+    CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteSubjectReply, DeleteSubjectRequest,
+    DeleteTaskRequest, GetTaskRequest, JudgeRequest, ListTasksReply, ListTasksRequest, Task,
+    TaskView, WatchEvent, WatchTaskRequest,
 };
 
 use super::client::Client;
@@ -19,6 +20,41 @@ impl Client {
     pub async fn classify(&self, request: ClassifyRequest) -> Result<Task, ClientError> {
         let req = self.request(request)?;
         Ok(self.tasks.clone().classify(req).await?.into_inner())
+    }
+
+    /// Submit one subject, such as a profile with its posts, to a configured
+    /// judge. Returns the task, as [`classify`](Self::classify) does; once
+    /// finished it holds the `judgement`. Images and videos are given as the
+    /// ids of their finished Classify tasks. Build `request` with
+    /// [`JudgeRequestExt`](crate::JudgeRequestExt).
+    ///
+    /// ```no_run
+    /// # async fn ex(client: apollo_client::Client) -> Result<(), apollo_client::ClientError> {
+    /// use apollo_client::{ClassifyRequest, ClassifyRequestExt, JudgeRequest, JudgeRequestExt, WorkClass};
+    ///
+    /// let photo = client
+    ///     .classify(
+    ///         ClassifyRequest::image("https://example.com/boat.jpg", ["nsfw"])
+    ///             .with_class(WorkClass::Bulk)
+    ///             .wait_seconds(60),
+    ///     )
+    ///     .await?;
+    /// let task = client
+    ///     .judge(
+    ///         JudgeRequest::subject("profiles", "user-42")
+    ///             .field("bio", "I paint boats.")
+    ///             .source("photo-1", "photo", photo.id)
+    ///             .wait_seconds(60),
+    ///     )
+    ///     .await?;
+    /// if let Some(judgement) = task.judgement {
+    ///     println!("tier: {}", judgement.tier);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn judge(&self, request: JudgeRequest) -> Result<Task, ClientError> {
+        let req = self.request(request)?;
+        Ok(self.tasks.clone().judge(req).await?.into_inner())
     }
 
     /// Stream the raw bytes of a single input and create a task for it, feeding a
@@ -151,5 +187,25 @@ impl Client {
             task_id: task_id.into(),
         })?;
         Ok(self.tasks.clone().delete(req).await?.into_inner())
+    }
+
+    /// Delete your Judge tasks about one subject, and the Classify tasks their
+    /// parts refer to unless `keep_sources` is set. An empty `judge` means
+    /// every judge. A key nothing was judged under deletes nothing and is no
+    /// error.
+    ///
+    /// Call again while the reply's `more` is true, or when the call got no
+    /// answer (`UNAVAILABLE`, a timeout); a repeat is safe. The client doesn't
+    /// repeat by itself.
+    ///
+    /// Some sources can't be found by the key: those an earlier call kept,
+    /// those whose Judge request was refused or never sent, and those of a
+    /// Judge task that was deleted on its own or has expired. Delete them with
+    /// [`delete_task`](Self::delete_task).
+    pub async fn delete_subject(
+        &self, request: DeleteSubjectRequest,
+    ) -> Result<DeleteSubjectReply, ClientError> {
+        let req = self.request(request)?;
+        Ok(self.tasks.clone().delete_subject(req).await?.into_inner())
     }
 }

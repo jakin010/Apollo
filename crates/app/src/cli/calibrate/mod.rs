@@ -14,14 +14,12 @@
 
 mod calibrate_args;
 mod calibration_config;
-mod curve;
 mod dataset;
 mod dto;
 mod example;
 mod labels;
 mod report;
 mod score;
-mod scratch;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -29,10 +27,8 @@ mod write;
 
 pub(super) use calibrate_args::CalibrateArgs;
 use calibration_config::CalibrationConfig;
-use curve::Curve;
 use dataset::Dataset;
-use example::{Example, Kind};
+use example::Example;
 use labels::Labels;
 use report::Report;
-use scratch::Scratch;
 use search::Search;

@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 use apollo_config::ModelConfig;
 use serde::Serialize;
 
-use super::dto::{LabelReport, Point};
+use super::dto::LabelReport;
+use crate::cli::curve::Point;
 
 #[derive(Debug, Serialize)]
 pub(super) struct Report {
@@ -23,14 +24,13 @@ impl Report {
             "calibrated '{}' on {} examples ({} failed, {} files skipped); target precision {}\n",
             self.model, self.examples, self.failed, self.skipped, self.target_precision
         );
-        let num = |v: Option<f64>| v.map_or_else(|| "-".into(), |v| format!("{v:.3}"));
         let point = |p: &Point| {
             format!(
                 "{} (precision {}, recall {}, F1 {})",
                 p.threshold,
-                num(p.precision),
-                num(p.recall),
-                num(p.f1)
+                Point::ratio(p.precision),
+                Point::ratio(p.recall),
+                Point::ratio(p.f1)
             )
         };
         for l in &self.labels {
@@ -40,21 +40,9 @@ impl Report {
                 "\nlabel {} '{}': {} positive, {} negative",
                 l.id, l.name, l.positives, l.negatives
             );
-            out.push_str("  threshold  precision  recall  F1     FPR    TP / FP / FN / TN\n");
+            let _ = writeln!(out, "  {}", Point::TABLE_HEAD);
             for p in &l.points {
-                let _ = writeln!(
-                    out,
-                    "  {:<9}  {:<9}  {:<6}  {:<5}  {:<5}  {} / {} / {} / {}",
-                    p.threshold.to_string(),
-                    num(p.precision),
-                    num(p.recall),
-                    num(p.f1),
-                    num(p.fpr),
-                    p.tp,
-                    p.fp,
-                    p.fn_,
-                    p.tn
-                );
+                let _ = writeln!(out, "  {p}");
             }
             match &l.best_f1 {
                 Some(p) => {

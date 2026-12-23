@@ -72,6 +72,7 @@ async fn build(toml: &str) -> Built {
         BuildHooks {
             load_hook: Some(hook),
             hub_endpoint: Some(fake.endpoint().to_string()),
+            ..Default::default()
         },
         None,
     );

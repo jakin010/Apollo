@@ -24,7 +24,7 @@ type CurrentConfig = Arc<dyn Fn() -> Arc<Config> + Send + Sync>;
 pub(crate) struct Maintenance {
     store: Arc<dyn Storage>,
     config: CurrentConfig,
-    uploads: Arc<UploadSweep>,
+    pub(super) uploads: Arc<UploadSweep>,
 }
 
 impl Maintenance {
@@ -42,29 +42,33 @@ impl Maintenance {
     }
 
     /// Runs a pass at once, then every hour, until the returned task is
-    /// aborted. The first sweeps every orphaned upload ([`UploadSweep::sweep_all`]),
-    /// the later ones only this node's ([`UploadSweep::sweep_own`]).
-    pub(crate) fn spawn(&self) -> JoinHandle<()> {
+    /// aborted. The first sweeps every orphaned upload ([`UploadSweep::sweep_all`])
+    /// unless `own_uploads_only`, the later ones only this node's
+    /// ([`UploadSweep::sweep_own`]).
+    pub(crate) fn spawn(&self, own_uploads_only: bool) -> JoinHandle<()> {
         let maintenance = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(EVERY);
-            let mut first = true;
+            let mut sweep_all = !own_uploads_only;
             loop {
                 tick.tick().await;
-                maintenance.pass(SystemTime::now().unix_secs(), first).await;
-                first = false;
+                maintenance
+                    .pass(SystemTime::now().unix_secs(), sweep_all)
+                    .await;
+                sweep_all = false;
             }
         })
     }
 
-    /// One pass at the unix time `now`; `first` at startup. A failure is
-    /// logged, and the next pass tries again.
-    pub(crate) async fn pass(&self, now: i64, first: bool) {
+    /// One pass at the unix time `now`, sweeping every orphaned upload with
+    /// `sweep_all`, else only this node's. A failure is logged, and the next
+    /// pass tries again.
+    pub(crate) async fn pass(&self, now: i64, sweep_all: bool) {
         let config = (self.config)();
         self.purge_finished(&config, now).await;
         self.purge_cache(&config, now).await;
         let store = self.store.as_ref();
-        if first {
+        if sweep_all {
             self.uploads.sweep_all(store).await;
         } else {
             self.uploads.sweep_own(store).await;

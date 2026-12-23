@@ -23,6 +23,7 @@ pub fn engine_with_load_hook(
     let hooks = BuildHooks {
         load_hook: Some(Arc::new(hook)),
         hub_endpoint: Some(Engine::OFFLINE_HUB.to_string()),
+        ..Default::default()
     };
     Engine::build(config, store, webhook, node, lifecycle, hooks, None).unwrap()
 }

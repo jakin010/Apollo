@@ -1,11 +1,16 @@
-use super::dto::Point;
+use super::Point;
 
 /// A point per threshold, from the lowest threshold up.
-pub(super) struct Curve(pub(super) Vec<Point>);
+pub(in crate::cli) struct Curve(pub(in crate::cli) Vec<Point>);
 
 impl Curve {
+    /// The thresholds 0.05, 0.10, … 0.95.
+    pub(in crate::cli) fn twentieths() -> Vec<f32> {
+        (1..=19).map(|i| (i * 5) as f32 / 100.0).collect()
+    }
+
     /// (score, positive) pairs to a point per threshold.
-    pub(super) fn new(scored: &[(f32, bool)], thresholds: &[f32]) -> Self {
+    pub(in crate::cli) fn new(scored: &[(f32, bool)], thresholds: &[f32]) -> Self {
         let ratio = |a: usize, b: usize| (b > 0).then(|| a as f64 / b as f64);
         let points = thresholds
             .iter()
@@ -43,7 +48,7 @@ impl Curve {
     }
 
     /// The point with the highest F1 (the lowest threshold among equals).
-    pub(super) fn best_f1(&self) -> Option<&Point> {
+    pub(in crate::cli) fn best_f1(&self) -> Option<&Point> {
         self.0
             .iter()
             .filter(|p| p.f1.is_some())
@@ -55,7 +60,7 @@ impl Curve {
 
     /// The lowest threshold whose precision reaches `target` (with at least one
     /// true positive): the most recall for that precision.
-    pub(super) fn recommend(&self, target: f64) -> Option<&Point> {
+    pub(in crate::cli) fn recommend(&self, target: f64) -> Option<&Point> {
         self.0
             .iter()
             .find(|p| p.tp > 0 && p.precision.is_some_and(|v| v >= target - 1e-9))

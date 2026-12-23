@@ -11,7 +11,8 @@ use apollo_engine::lifecycle::Engine;
 use apollo_engine::submit::{ClassifySubmission, Content};
 use apollo_engine::tasks::TaskView;
 
-use super::{Dataset, Kind};
+use super::Dataset;
+use crate::cli::file_kind::FileKind;
 use crate::ext::TaskExt;
 
 /// One example's scores by label id; `Err` with why when it failed.
@@ -28,9 +29,9 @@ impl Dataset {
                 fallback: None,
             };
             let input = match ex.kind {
-                Kind::Image => Input::Image(url),
-                Kind::Video => Input::Video(url),
-                Kind::Text => Input::Text(
+                FileKind::Image => Input::Image(url),
+                FileKind::Video => Input::Video(url),
+                FileKind::Text => Input::Text(
                     std::fs::read_to_string(&ex.path)
                         .with_context(|| format!("reading {}", ex.path.display()))?,
                 ),

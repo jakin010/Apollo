@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use apollo_domain::judgement::Judgement;
 use apollo_domain::model::ModelName;
 use apollo_domain::task::{StepState, Task, TaskState};
 use apollo_domain::value::Value;
@@ -8,6 +9,10 @@ pub(crate) trait TaskExt {
     /// `model`'s scores by label id in this finished calibration task; `Err`
     /// with why when the task or the model's step failed.
     fn calibration_scores(self, model: &ModelName) -> Result<BTreeMap<u32, f32>, String>;
+
+    /// The judgement of this finished judge task; `Err` with why there is
+    /// none.
+    fn judged(self) -> Result<Judgement, String>;
 }
 
 impl TaskExt for Task {
@@ -40,6 +45,17 @@ impl TaskExt for Task {
             _ => Err(result
                 .error
                 .map_or_else(|| "not classified".into(), |e| e.message)),
+        }
+    }
+
+    fn judged(self) -> Result<Judgement, String> {
+        match (self.state, self.judgement) {
+            (TaskState::Completed, Some(judgement)) => Ok(judgement),
+            (TaskState::Cancelled, _) => Err("the judge task was cancelled".into()),
+            (state, _) => Err(self.error.map_or_else(
+                || format!("the judge task is {}, without a judgement", state.as_str()),
+                |error| error.message,
+            )),
         }
     }
 }

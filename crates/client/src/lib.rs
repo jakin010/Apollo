@@ -5,7 +5,8 @@
 //! * [`Client`] — call the `Tasks` service: [`Client::classify`],
 //!   [`Client::classify_stream`], [`Client::classify_stream_bytes`],
 //!   [`Client::get_task`], [`Client::get_task_view`], [`Client::watch_task`],
-//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`];
+//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`],
+//!   [`Client::judge`], [`Client::judge_subject`], [`Client::delete_subject`];
 //!   the `Catalog` service: [`Client::catalog`];
 //!   and, as a subject in the `blocklist` scope of the server's
 //!   `[auth.scopes]`, the `Blocklist` service: [`Client::create_blocklist`],
@@ -21,12 +22,12 @@
 //!
 //! All protobuf message types are re-exported here, so depending on this crate is
 //! enough — you do not need `apollo-proto` directly. Build requests with the
-//! [`ClassifyRequestExt`] constructors.
+//! [`ClassifyRequestExt`] constructors and with [`JudgeRequestExt`].
 //!
 //! Where things are:
 //!
 //! * `client`  — the client and its builder
-//! * `dto`     — what an upload starts with
+//! * `dto`     — what an upload starts with, and a subject with its media
 //! * `ext`     — request constructors and connection setup
 //! * `webhook` — the receiver
 //!
@@ -76,23 +77,30 @@ mod ext;
 mod webhook;
 
 pub use client::{Client, ClientBuilder};
-pub use dto::StreamInit;
+pub use dto::{MediaSource, StreamInit, SubjectMedia, SubjectSubmission};
 pub use error::ClientError;
-pub use ext::ClassifyRequestExt;
+pub use ext::{ClassifyRequestExt, JudgeRequestExt};
 pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_with_shutdown};
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
 pub use apollo_proto::{
-    Ack, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CatalogModel, CatalogReply,
-    Classification, ClassifyRequest, Error, ErrorType, Label, ListHashesRequest,
-    ListHashesResponse, ListMatch, ListTasksReply, ListTasksRequest, ListVersions, MediaKind,
-    ModelList, PerceptualHash, Prediction, Progress, RunProfile, Sample, Scan, Segment, Source,
-    StepResult, StepState, Task, TaskEvent, TaskEventType, TaskKind, TaskState, TaskView,
-    TextOutput, TimedText, Timestamp, Unit, Value, WatchEvent, WriteHashesResponse,
+    AbstainReason, Ack, AddTaskHashesRequest, AttributeType, AttributeValue, BlockedHash,
+    BlocklistInfo, CatalogAttribute, CatalogJudge, CatalogModel, CatalogReply, CatalogSet,
+    Classification, ClassifyRequest, Coverage, DecidingEvidence, DeleteSubjectReply,
+    DeleteSubjectRequest, Error, ErrorType, JudgeRequest, JudgeState, JudgedLabel, JudgedSet,
+    Judgement, Label, ListHashesRequest, ListHashesResponse, ListMatch, ListTasksReply,
+    ListTasksRequest, ListVersions, MediaKind, ModelList, Part, PerceptualHash, Prediction,
+    Progress, ReadState, ReviewEntry, ReviewLabel, RunProfile, Sample, Scan, Segment, SetAbout,
+    SetKind, Source, StepResult, StepState, SubjectField, Task, TaskEvent, TaskEventType, TaskKind,
+    TaskState, TaskView, TextOutput, TimedText, Timestamp, Unit, UnitRef, Unread, Value,
+    WatchEvent, WorkClass, WriteHashesResponse,
 };
 // The oneofs of the wire messages: a request's `Plan`, a source's `Content`,
-// a unit's `Kind`, a value's `Output`, a watch event's `Event`.
-pub use apollo_proto::{classify_request, source, unit, value, watch_event};
+// a part's `Content`, an attribute's `Value`, the `Kind` of a unit and of a
+// unit reference, a value's `Output`, a watch event's `Event`.
+pub use apollo_proto::{
+    attribute_value, classify_request, part, source, unit, unit_ref, value, watch_event,
+};
 
 /// The webhook signing scheme (header names, parsing them, the secret that signs
 /// and verifies), for verifying
