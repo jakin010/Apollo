@@ -300,7 +300,7 @@ The other keys of a label are for a `multi` set only:
 
 A label of a `multi` set takes a **reading** from every field, part and frame its evidence models looked at. A model counts in the texts it screened, and in the images and videos whose `require` names it: `toxicity` as evidence covers the texts it screened and, required with `from = "ocr"`, the text read in images.
 
-A result that `require` doesn't name for that kind of media is left out, however high its score, and the check gives no warning when another kind names the model. So name each evidence model under every kind it should count for. One exception: a result that stopped a required one, by reaching a trigger of the policy, counts too.
+A result that `require` doesn't name for that kind of media is left out, however high its score. So name each evidence model under every kind it should count for. One exception: a result that stopped a required one, by reaching a trigger of the policy, counts too. The check [warns](#warnings) when a configured plan gives such a result beside all the required ones. Without such a plan it says nothing, as you may not run the model over that kind of media on purpose.
 
 - The label is **triggered** when any reading is at or above its trigger, or when its floor is hit.
 - Its **score** is that of the deciding reading: the one with the highest margin.
@@ -354,7 +354,7 @@ A judge takes the stored results of an image or a video from its Classify task. 
 |-------|-----|---------------------------|----------------------------|
 | not checked | The model couldn't look at the content, or the plan stopped before it for a reason the policy doesn't use. | yes | accepted |
 | failed | The model's step failed. | yes | refused |
-| stale | Made under other model settings than those in force. | yes | refused |
+| stale | Made under other model settings than those in force, or under other labels. | yes | refused |
 | missing | The task never ran the model, or was deleted while the judge ran. | yes | refused |
 | stopped | An earlier step stopped the plan on something that triggers a label of the policy. | no | accepted |
 
@@ -378,6 +378,10 @@ A judge uses a stored result only when it was made under the model's settings in
 To change a trigger without that, set `labels` and `threshold` in `[models.<name>.scan]` to the values in force first; with the same values, results stay fresh. `apollo policy check` names the models this is about.
 
 A result of a text model that read an image's text is stale too when the OCR model changed.
+
+This is about results from before the request. A Judge task that is already accepted runs its text models itself. When one of them has another id or name by then for a label its policy uses, in `evidence`, a `floor`, `[injection]` or a `stop_if`, the task fails and needs a new request with a new `request_id`. Other labels of the model may change.
+
+A model that takes its labels from a `repo` without a `revision` has the same `mr1` for every commit of that repo. An earlier result of it is stale too when it gives a label the policy uses another id or name. A label that is missing from a result can't be told from one that scored too low to be kept. Set `revision` to a commit to rule that out.
 
 The policy's own thresholds make nothing stale. A new `trigger` in the policy applies to earlier results from the next Judge on.
 
@@ -421,6 +425,7 @@ A `vit` or text model with a `repo` and neither `id2label` nor `labels_file` tak
 They are allowed, but likely wrong. The check looks for them once there are no errors:
 
 - a configured plan, a screen's `stop_if` or an early-exit video scan that stops on something the policy doesn't act on, so later results are lacking for no reason;
+- a configured plan that gives every result required of an image or a video, and also one that `require` doesn't name there though a label, a floor or `[injection]` reads its model. A plan in which an image model has no `video_strategy` takes no videos, so it gives no such warning for them;
 - a `review_from` below the lowest score the model keeps;
 - a model that keeps only its strongest labels, so that it can leave out the one you use;
 - a model used as evidence that no screen and no `require` runs;

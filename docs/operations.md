@@ -595,6 +595,8 @@ The instances see it within a third of `[database].lease_secs` (10 s by default)
 
 A Judge task whose judge is on no instance any more fails with `ERROR_TYPE_MODEL_UNAVAILABLE`: on a shared database once no instance has held it for ten leases.
 
+**Changed labels.** A Judge task keeps the policy it was accepted with, which holds each label as id and name. When the task runs on an instance whose text model has another name or id for a label that policy uses, for example after a restart with another `id2label` or a load of another commit of its repo, the task fails with `ERROR_TYPE_MODEL_UNAVAILABLE` and needs a new request. The caller reads only the model's name. The log has a warning with the model, the label's id, and its name then and now. To avoid it, let the Judge tasks finish before you change the labels of a text model, and change them on every instance that shares the database. For a model that takes its labels from a `repo`, set `revision` to a commit. If a running instance loads such a model anew from another commit, its judges keep the labels known before, and each request fails this way until a reload or a restart.
+
 **A blocklist that was deleted and created again** is another list to a running instance. It keeps matching with its old copy, for Classify and judges alike, and logs that it no longer follows the list, until it is restarted.
 
 ---

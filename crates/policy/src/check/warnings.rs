@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use apollo_domain::Plan;
 use apollo_domain::judgement::SetAbout;
 use apollo_domain::model::{ModelLabels, ModelName};
+use apollo_domain::plan::ValueRef;
+use apollo_domain::{MediaKind, Plan};
 
 use super::{PolicyCheck, PolicyWarning, SensitiveWords, WarningProblem};
 use crate::file::{ScreensTable, SetTable};
@@ -38,6 +39,7 @@ impl<'a> PolicyCheck<'a> {
     pub(crate) fn warnings(mut self, plans: &BTreeMap<String, Plan>) -> Vec<PolicyWarning> {
         let uses = self.label_uses();
         self.plan_stops(plans, &uses);
+        self.not_required(plans, &uses);
         self.screen_stops(&uses);
         self.scan_stops(&uses);
         self.cut_scores(&uses);
@@ -139,6 +141,51 @@ impl<'a> PolicyCheck<'a> {
                 }
             }
         }
+    }
+
+    /// Results that a configured plan gives beside all required ones, and that
+    /// are left out though the policy reads their model.
+    fn not_required(&mut self, plans: &BTreeMap<String, Plan>, uses: &[LabelUse<'_>]) {
+        let read: BTreeSet<_> = uses.iter().map(|read| read.model).collect();
+        for (kind, key, screens) in self.file.screens.media_kinds() {
+            // One warning per result, not per plan.
+            let mut seen = BTreeSet::new();
+            for (name, plan) in plans {
+                if !self.takes(plan, kind) || !screens.all_given_by(plan) {
+                    continue;
+                }
+                for (index, stage) in plan.stages.iter().enumerate() {
+                    for step in &stage.steps {
+                        let (model, from) = (&step.model, plan.model_read(&step.from));
+                        if !read.contains(model)
+                            || screens.requires(plan, step)
+                            || !seen.insert((model, from))
+                        {
+                            continue;
+                        }
+                        let mut later = plan.stages[index + 1..].iter().flat_map(|s| &s.steps);
+                        let is_gate = step.stop_if.is_some()
+                            && later.any(|step| screens.requires(plan, step));
+                        let problem = WarningProblem::NotRequired {
+                            plan: name.clone(),
+                            model: model.clone(),
+                            from: from.cloned(),
+                            kind,
+                            is_gate,
+                        };
+                        self.warn(format!("{key}.require"), problem);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a source of this kind can be classified by `plan`.
+    fn takes(&self, plan: &Plan, kind: MediaKind) -> bool {
+        plan.steps().all(|step| {
+            self.model(&step.model)
+                .is_some_and(|facts| step.from != ValueRef::Input || facts.takes(kind))
+        })
     }
 
     fn screen_stops(&mut self, uses: &[LabelUse<'_>]) {

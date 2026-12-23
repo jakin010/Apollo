@@ -31,6 +31,7 @@ impl PolicyFile {
             mut errors,
             waiting,
             probes,
+            stop_labels,
             ..
         } = compiler;
         errors.extend(PolicyCheck::new(self, facts, llm).errors());
@@ -60,6 +61,7 @@ impl PolicyFile {
             image,
             video,
             probes,
+            stop_labels,
             injection,
             tiers: self
                 .tiers

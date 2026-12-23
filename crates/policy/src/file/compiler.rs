@@ -8,7 +8,7 @@ use crate::error::PolicyError;
 use crate::facts::{ModelFacts, ModelFactsMap};
 use crate::policy::{
     CompiledAbstain, CompiledFloor, CompiledInjection, CompiledLabel, CompiledSet, ModelProbes,
-    Probe, ProbeRef, RequiredResult,
+    Probe, ProbeRef, RequiredResult, StopLabels,
 };
 
 /// Compiles the parts of a policy. A part that can't be compiled is left out of
@@ -19,6 +19,7 @@ pub(super) struct Compiler<'a> {
     /// Models whose labels the policy names before they are known.
     pub(super) waiting: Vec<ModelName>,
     pub(super) probes: Vec<ModelProbes>,
+    pub(super) stop_labels: Vec<StopLabels>,
 }
 
 impl<'a> Compiler<'a> {
@@ -28,6 +29,7 @@ impl<'a> Compiler<'a> {
             errors: Vec::new(),
             waiting: Vec::new(),
             probes: Vec::new(),
+            stop_labels: Vec::new(),
         }
     }
 
@@ -67,15 +69,20 @@ impl<'a> Compiler<'a> {
         let facts = facts.filter(|facts| facts.architecture.input() == ModelInput::Text);
         let stop_if = match (&table.stop_if, facts) {
             (Some(stop_if), Some(facts)) => {
-                let mut labels = Vec::new();
+                let mut labels: Vec<Label> = Vec::new();
                 for (index, label) in stop_if.labels.iter().enumerate() {
                     let key = format!("{key}.stop_if.labels[{index}]");
-                    labels.extend(self.label(key, model, facts, label).map(|label| label.id));
+                    labels.extend(self.label(key, model, facts, label).cloned());
                 }
-                Some(StopIf {
-                    labels,
+                let gate = StopIf {
+                    labels: labels.iter().map(|label| label.id).collect(),
                     threshold: stop_if.threshold,
-                })
+                };
+                self.stop_labels.push(StopLabels {
+                    model: model.clone(),
+                    labels,
+                });
+                Some(gate)
             }
             _ => None,
         };

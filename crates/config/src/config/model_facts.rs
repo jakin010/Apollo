@@ -46,6 +46,10 @@ impl Config {
                     kept: model.kept_scores(),
                     max_kept: model.max_kept(),
                     emits_hashes: model.emit_hashes.unwrap_or(false),
+                    video_strategy: model
+                        .video_strategy
+                        .as_ref()
+                        .is_some_and(|name| self.strategies.contains_key(name)),
                     confirm: strategy.and_then(StrategyConfig::confirm),
                     early_exit: scan.is_some()
                         && strategy.is_some_and(|strategy| strategy.early_exit),

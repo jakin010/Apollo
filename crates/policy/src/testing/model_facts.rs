@@ -16,6 +16,7 @@ pub fn plain_facts(architecture: Architecture, labels: &[&str]) -> ModelFacts {
         kept: KeptScores::default(),
         max_kept: top_five.then_some(5),
         emits_hashes: false,
+        video_strategy: false,
         confirm: None,
         scan: None,
         early_exit: false,
@@ -26,8 +27,9 @@ pub fn plain_facts(architecture: Architecture, labels: &[&str]) -> ModelFacts {
 }
 
 /// The models of the example policy: `toxicity`, `spam`, `injection`, `nsfw`,
-/// `scene`, `known` and `ocr`, all with known labels. `nsfw` stops its video
-/// scans on its trigger; `scene` is the only other one with a trigger.
+/// `scene`, `known` and `ocr`, all with known labels. The image models take
+/// videos too. `nsfw` stops its video scans on its trigger; `scene` is the only
+/// other one with a trigger.
 pub fn example_facts() -> ModelFactsMap {
     let toxicity = plain_facts(
         Architecture::Bert,
@@ -44,6 +46,7 @@ pub fn example_facts() -> ModelFactsMap {
     };
     let nsfw = ModelFacts {
         trigger: Some(nsfw_trigger.clone()),
+        video_strategy: true,
         confirm: Some(Confirm {
             frames: 1,
             window: 1.0,
@@ -64,6 +67,7 @@ pub fn example_facts() -> ModelFactsMap {
             default: 0.2,
             ..KeptScores::default()
         },
+        video_strategy: true,
         scan: Some(scene_trigger),
         scan_from_trigger: true,
         ..plain_facts(Architecture::Siglip, &["beach", "weapon", "street"])
@@ -76,9 +80,13 @@ pub fn example_facts() -> ModelFactsMap {
             name: "abuse".to_string(),
         }]),
         emits_hashes: true,
+        video_strategy: true,
         ..plain_facts(Architecture::Pdq, &[])
     };
-    let ocr = plain_facts(Architecture::PaddleocrVl, &[]);
+    let ocr = ModelFacts {
+        video_strategy: true,
+        ..plain_facts(Architecture::PaddleocrVl, &[])
+    };
 
     let mut facts = ModelFactsMap::default();
     for (name, model) in [

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Stage, Step, StepName};
+use super::{Stage, Step, StepName, ValueRef};
 use crate::model::ModelName;
 
 /// The stages a task runs over each unit, in order. Built and type-checked by
@@ -36,6 +36,14 @@ impl Plan {
 
     pub fn step(&self, name: &StepName) -> Option<&Step> {
         self.steps().find(|step| &step.name == name)
+    }
+
+    /// The model whose output `from` is; `None` for the task's own input.
+    pub fn model_read(&self, from: &ValueRef) -> Option<&ModelName> {
+        match from {
+            ValueRef::Output(source) => self.step(source).map(|step| &step.model),
+            ValueRef::Input | ValueRef::InputAudio => None,
+        }
     }
 
     /// The index of the stage that holds the step `name`.

@@ -214,6 +214,174 @@ fn a_stop_that_hides_nothing_the_policy_needs_is_fine() {
     assert_eq!(warnings(&full_with(spam, last), &uncut_facts()), [""; 0]);
 }
 
+/// A step that reads the text of the step `source`.
+fn reading(model: &str, source: &str) -> Step {
+    Step {
+        from: source.parse().unwrap(),
+        ..step(model, None)
+    }
+}
+
+/// One stage that runs these models on the input.
+fn side_by_side(models: &[&str]) -> Vec<Step> {
+    models.iter().map(|model| step(model, None)).collect()
+}
+
+const IMAGE_REQUIRE: &str = r#"require = [
+  { model = "known" },
+  { model = "nsfw" },
+  { model = "scene" },
+  { model = "injection", from = "ocr" },
+  { model = "toxicity", from = "ocr" },
+]"#;
+const VIDEO_REQUIRE: &str = r#"require = [{ model = "known" }, { model = "nsfw" }]"#;
+
+/// The full policy that requires `image` of images and `video` of videos.
+#[track_caller]
+fn requiring(image: &str, video: &str) -> String {
+    let text = full_with(VIDEO_REQUIRE, &format!("require = [{video}]"));
+    replace(&text, IMAGE_REQUIRE, &format!("require = [{image}]"))
+}
+
+const KNOWN: &str = r#"{ model = "known" }"#;
+const NSFW: &str = r#"{ model = "nsfw" }"#;
+const SCENE: &str = r#"{ model = "scene" }"#;
+
+/// The warnings of results that a plan gives and the policy leaves out.
+#[track_caller]
+fn left_out(text: &str, facts: &ModelFactsMap, plans: &BTreeMap<String, Plan>) -> Vec<String> {
+    let mut warned = warnings_with(text, facts, plans, None);
+    warned.retain(|warning| warning.contains(" also gives "));
+    warned
+}
+
+#[test]
+fn a_result_a_plan_gives_that_isnt_required_there_is_a_warning() {
+    let plan = plans(vec![side_by_side(&["known", "nsfw"])]);
+    let warned = |text: &str| left_out(text, &uncut_facts(), &plan);
+    let of_images = "screens.image.require: plan `quick` also gives `known`, which counts for \
+                     nothing in an image as it isn't named here";
+    let of_videos = "screens.video.require: plan `quick` also gives `known`, which counts for \
+                     nothing in a video as it isn't named here";
+    let both = format!("{KNOWN}, {NSFW}");
+    assert_eq!(warned(&requiring(NSFW, &both)), [of_images]);
+    assert_eq!(warned(&requiring(&both, NSFW)), [of_videos]);
+    assert_eq!(warned(&requiring(NSFW, NSFW)), [of_images, of_videos]);
+    assert_eq!(warned(&requiring(&both, &both)), [""; 0]);
+
+    // A kind the policy refuses has no results.
+    let no_videos = requiring(NSFW, &both);
+    let no_videos = replace(
+        &no_videos,
+        &format!("[screens.video]\nrequire = [{both}]"),
+        "",
+    );
+    assert_eq!(warned(&no_videos), [of_images]);
+}
+
+#[test]
+fn a_result_on_read_text_is_required_by_its_source_too() {
+    let mut facts = uncut_facts();
+    let ocr = facts.get(&"ocr".parse().unwrap()).unwrap().clone();
+    facts.insert("other".parse().unwrap(), ocr);
+    // The step's name isn't its model's.
+    let text = Step {
+        name: "text".parse().unwrap(),
+        ..step("ocr", None)
+    };
+    let stages = |from| {
+        plans(vec![
+            vec![text.clone(), step("other", None), step("nsfw", None)],
+            vec![reading("injection", "text"), reading("toxicity", from)],
+        ])
+    };
+    let injection = r#"{ model = "injection", from = "ocr" }"#;
+    let toxicity = r#"{ model = "toxicity", from = "ocr" }"#;
+    let warned = |image: &str, from| {
+        // The plan doesn't give `scene`, so this is about images only.
+        let policy = requiring(&format!("{NSFW}, {image}"), SCENE);
+        left_out(&policy, &facts, &stages(from))
+    };
+    let warning = |from| {
+        format!(
+            "screens.image.require: plan `quick` also gives `toxicity` from `{from}`, which \
+             counts for nothing in an image as it isn't named here"
+        )
+    };
+    assert_eq!(warned(injection, "text"), [warning("ocr")]);
+    assert_eq!(warned(injection, "other"), [warning("other")]);
+    let both = format!("{injection}, {toxicity}");
+    assert_eq!(warned(&both, "text"), [""; 0]);
+    // The plan lacks the required result of `toxicity` on the text of `ocr`.
+    assert_eq!(warned(&both, "other"), [""; 0]);
+}
+
+#[test]
+fn a_plan_that_isnt_for_the_policys_media_gives_no_such_warning() {
+    let policy = requiring(&format!("{NSFW}, {SCENE}"), NSFW);
+    let count = |facts: &ModelFactsMap, models: &[&str]| {
+        let plan = plans(vec![side_by_side(models)]);
+        left_out(&policy, facts, &plan).len()
+    };
+    let facts = uncut_facts();
+    // `known` of images and videos, `scene` of videos.
+    assert_eq!(count(&facts, &["nsfw", "scene", "known"]), 3);
+    // Without `scene` it isn't a plan for the images, without `nsfw` for none.
+    assert_eq!(count(&facts, &["nsfw", "known"]), 1);
+    assert_eq!(count(&facts, &["scene", "known"]), 0);
+    // `ocr` is in no label, floor or injection rule.
+    assert_eq!(count(&facts, &["nsfw", "ocr"]), 0);
+
+    // A request with a video is refused when one model of the plan takes none.
+    let no_videos = changed(facts.clone(), "known", |known| known.video_strategy = false);
+    assert_eq!(count(&no_videos, &["nsfw", "scene", "known"]), 1);
+    let disabled = changed(facts, "ocr", |ocr| ocr.enabled = false);
+    assert_eq!(count(&disabled, &["nsfw", "scene", "known", "ocr"]), 0);
+}
+
+#[test]
+fn several_plans_that_give_the_same_result_give_one_warning() {
+    let policy = requiring(NSFW, NSFW);
+    let mut both = plans(vec![side_by_side(&["nsfw", "known"])]);
+    let other = plans(vec![
+        side_by_side(&["known"]),
+        side_by_side(&["nsfw", "scene"]),
+    ]);
+    both.extend(other.into_values().map(|plan| ("slow".to_string(), plan)));
+    let warned = left_out(&policy, &uncut_facts(), &both);
+    let warned: Vec<_> = warned
+        .iter()
+        .filter_map(|warning| Some(warning.split_once(", which counts for nothing")?.0))
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            "screens.image.require: plan `quick` also gives `known`",
+            "screens.image.require: plan `slow` also gives `scene`",
+            "screens.video.require: plan `quick` also gives `known`",
+            "screens.video.require: plan `slow` also gives `scene`",
+        ]
+    );
+}
+
+#[test]
+fn a_result_that_isnt_required_counts_when_it_stops_a_required_one() {
+    let policy = requiring(&format!("{KNOWN}, {NSFW}"), NSFW);
+    let warned = |stages| left_out(&policy, &uncut_facts(), &plans(stages));
+    let gate = || step("known", Some((&[1], 0.87)));
+    let only_stopping = "screens.video.require: plan `quick` also gives `known`, which counts \
+                         only when it stops a required result in a video as it isn't named here";
+    let never = "screens.video.require: plan `quick` also gives `known`, which counts for nothing \
+                 in a video as it isn't named here";
+    assert_eq!(
+        warned(vec![vec![gate()], side_by_side(&["nsfw"])]),
+        [only_stopping]
+    );
+    // It stops nothing that is required.
+    assert_eq!(warned(vec![side_by_side(&["nsfw"]), vec![gate()]]), [never]);
+    assert_eq!(warned(vec![vec![gate(), step("nsfw", None)]]), [never]);
+}
+
 #[test]
 fn only_an_early_exit_of_a_video_model_stops_a_scan() {
     let on_normal = |early_exit| {
@@ -468,6 +636,34 @@ fn warnings_are_in_the_files_order() {
             "sets[0].id",
             "sets[0].labels[3].evidence[0].model",
             "sets[2].labels[1].definition",
+        ]
+    );
+}
+
+#[test]
+fn a_result_left_out_is_warned_of_in_the_files_order() {
+    let stop = Some((&[0][..], 0.95));
+    let plan = plans(vec![
+        vec![step("nsfw", stop)],
+        side_by_side(&["scene", "known"]),
+    ]);
+    let text = requiring(&format!("{NSFW}, {SCENE}"), NSFW);
+    let text = replace(&text, r#"["severe_toxic"]"#, r#"["insult"]"#);
+    let facts = changed(uncut_facts(), "injection", |injection| {
+        injection.kept.default = 0.6;
+    });
+    let warned = warnings_with(&text, &facts, &plan, None);
+    let keys: Vec<_> = warned.iter().filter_map(|w| w.split(": ").next()).collect();
+    assert_eq!(
+        keys,
+        [
+            "screens.text.stages[0].steps[1].stop_if.labels[0]",
+            "screens.image.require",
+            "screens.image.require[1].model",
+            "screens.video.require",
+            "screens.video.require",
+            "injection.review_from",
+            "sets[0].labels[0].evidence[0].model",
         ]
     );
 }

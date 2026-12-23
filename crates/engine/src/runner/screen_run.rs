@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use apollo_domain::cancel::CancelToken;
+use apollo_domain::model::ModelName;
 use apollo_domain::plan::{Plan, Stage, Step, StepName};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::subject::Subject;
 use apollo_domain::task::{StepResult, StepState, Task};
 use apollo_domain::value::{Value, text_hash};
-use apollo_domain::{ErrorKind, TaskError};
+use apollo_domain::{ErrorKind, Label, TaskError};
 use apollo_policy::{Policy, is_blank};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
@@ -21,7 +22,8 @@ use super::step::ClassifyStep;
 use super::stop_if::StopIfGate;
 use crate::error::EngineError;
 use crate::ext::StepResultExt;
-use crate::live::Live;
+use crate::live::{LabelSource, LabelState, Live};
+use crate::workers::ModelHandle;
 
 /// The text screens of a judge task's policy over its subject's fields and
 /// text parts, on `live`'s workers. Every result is written under `fence`.
@@ -158,8 +160,9 @@ impl<'a> ScreenRun<'a> {
     /// cleared and run again.
     ///
     /// A text that still fails after its retries has a failed result, and the
-    /// others go on. A model this instance lacks, a cancel and a lost claim
-    /// end the run; what is written by then stays.
+    /// others go on. A model this instance lacks, one whose labels aren't those
+    /// of `policy`, a cancel and a lost claim end the run; what is written by
+    /// then stays.
     pub(super) async fn run(
         &self, policy: &Policy, subject: &Subject,
     ) -> Result<Vec<StepResult>, ScreenStop> {
@@ -172,7 +175,8 @@ impl<'a> ScreenRun<'a> {
             self.unless_cancelled()?;
             self.unless_missing(stage, &texts)?;
             for step in &stage.steps {
-                self.screen(step, &mut texts, cache.as_ref()).await?;
+                self.screen(policy, step, &mut texts, cache.as_ref())
+                    .await?;
             }
             self.gate(stage, &plan.stages[index + 1..], &mut texts)
                 .await?;
@@ -219,6 +223,74 @@ impl<'a> ScreenRun<'a> {
         Ok(())
     }
 
+    /// Ends the run as failed when one of `labels`, those of `model` now,
+    /// differs by id or name from what `policy` uses. Otherwise gives whether
+    /// they fit, which can't be told while they aren't known.
+    fn check_labels(
+        &self, policy: &Policy, model: &ModelName, labels: Option<&[Label]>,
+    ) -> Result<bool, ScreenStop> {
+        if !policy.uses_labels_of(model) {
+            return Ok(true);
+        }
+        let Some(labels) = labels else {
+            return Ok(false);
+        };
+        let Some(changed) = policy.changed_label(model, labels) else {
+            return Ok(true);
+        };
+        tracing::warn!(
+            task = %self.task.id, %model, label = changed.pinned.id,
+            pinned = %changed.pinned.name, present = changed.present,
+            "a judge task fails: its model's labels changed since the request"
+        );
+        Err(Self::relabelled(model))
+    }
+
+    /// [`ScreenRun::check_labels`] before `model` is loaded for this run, with
+    /// the labels of its weights in memory, else those the snapshot knows. The
+    /// next load can read another commit of a model's repo than the snapshot
+    /// did, so such labels that don't fit only count as not known.
+    fn check_known_labels(&self, policy: &Policy, model: &ModelName) -> Result<bool, ScreenStop> {
+        let worker = self.live.workers.get(model.as_str());
+        let loaded = worker.filter(|worker| worker.snapshot().loaded);
+        if let Some(labels) = loaded.and_then(|worker| worker.labels()) {
+            return self.check_labels(policy, model, Some(&labels));
+        }
+        let Some(LabelState::Known(labels)) = self.live.labels.get(model.as_str()) else {
+            return self.check_labels(policy, model, None);
+        };
+        let (_, config) = self.live.worker(model.as_str())?;
+        if LabelSource::of(config) == LabelSource::Repo {
+            return Ok(policy.changed_label(model, &labels).is_none());
+        }
+        self.check_labels(policy, model, Some(&labels))
+    }
+
+    /// [`ScreenRun::check_labels`] with the labels `handle` last loaded. Ends
+    /// the run as failed too when they aren't usable.
+    fn check_loaded_labels(
+        &self, policy: &Policy, model: &ModelName, handle: &ModelHandle,
+    ) -> Result<(), ScreenStop> {
+        if self.check_labels(policy, model, handle.labels().as_deref())? {
+            return Ok(());
+        }
+        tracing::warn!(
+            task = %self.task.id, %model,
+            "a judge task fails: its loaded model has no usable labels"
+        );
+        Err(Self::relabelled(model))
+    }
+
+    /// The caller reads this error, so it names none of the policy's labels.
+    fn relabelled(model: &ModelName) -> ScreenStop {
+        ScreenStop::Ended(RunEnd::Failed(TaskError::new(
+            ErrorKind::ModelUnavailable,
+            format!(
+                "the labels of model `{model}` changed since the request; send a new request with a new request_id"
+            ),
+        )))
+    }
+
     /// Takes over the screens an earlier run finished, and clears the stale
     /// ones: a finished slot is never written again.
     async fn resume(&self, plan: &Plan, texts: &mut [ScreenedText]) -> Result<(), ScreenStop> {
@@ -262,16 +334,25 @@ impl<'a> ScreenRun<'a> {
     /// Runs `step` over every text without a result of it. The model gets at
     /// most one of its batches at a time, so a long subject doesn't fill its
     /// queue, and its `timeout` doesn't count the subject's own backlog.
+    ///
+    /// Ends the run as failed when the model's labels aren't those of `policy`.
+    /// While they aren't known, nothing is taken from `cache`: only the model's
+    /// load tells. A finished screen needs no check: the run that stored it
+    /// made one.
     async fn screen(
-        &self, step: &Step, texts: &mut [ScreenedText], cache: Option<&ContentCache<'_>>,
+        &self, policy: &Policy, step: &Step, texts: &mut [ScreenedText],
+        cache: Option<&ContentCache<'_>>,
     ) -> Result<(), ScreenStop> {
         let label = step.model.as_str();
         let mut contents = Self::unscreened(step, texts);
         if contents.is_empty() {
             return Ok(());
         }
-        if let Some(cache) = cache {
-            contents = self.take_cached(step, texts, contents, cache).await?;
+        let fits = self.check_known_labels(policy, &step.model)?;
+        if let Some(cache) = cache.filter(|_| fits) {
+            contents = self
+                .take_cached(policy, step, texts, contents, cache)
+                .await?;
         }
         let (_, model) = self.live.worker(label)?;
         let batch = model.max_concurrent.max(1) as usize;
@@ -282,7 +363,7 @@ impl<'a> ScreenRun<'a> {
                 .iter()
                 .map(|same| Arc::clone(&texts[same[0]].text))
                 .collect();
-            let (screened, unloaded) = self.classify(label, &read).await;
+            let (screened, unloaded) = self.classify(policy, step, &read).await?;
             let cancelled = self.cancel.is_cancelled();
             // A cancel that came before a failure wins: such a text is left
             // unfinished.
@@ -331,14 +412,17 @@ impl<'a> ScreenRun<'a> {
     }
 
     /// Stores the results of `step` that `cache` holds for `contents`, in one
-    /// write, and gives the contents it doesn't hold.
+    /// write, and gives the contents it doesn't hold. A value that names the
+    /// labels of `policy` otherwise counts as not held: the key of a model
+    /// without a fixed revision is the same for every commit of its repo.
     async fn take_cached(
-        &self, step: &Step, texts: &mut [ScreenedText], contents: Vec<Vec<usize>>,
+        &self, policy: &Policy, step: &Step, texts: &mut [ScreenedText], contents: Vec<Vec<usize>>,
         cache: &ContentCache<'_>,
     ) -> Result<Vec<Vec<usize>>, ScreenStop> {
         let hash = |same: &Vec<usize>| texts[same[0]].content_hash.clone();
         let hashes: Vec<String> = contents.iter().map(hash).collect();
         let mut hits = cache.lookup_texts(step.model.as_str(), &hashes).await;
+        hits.retain(|_, value| policy.agrees_with_names_in(&step.model, value));
         let mut results = Vec::new();
         let mut misses = Vec::new();
         for (same, hash) in contents.into_iter().zip(&hashes) {
@@ -359,13 +443,20 @@ impl<'a> ScreenRun<'a> {
         Ok(misses)
     }
 
-    /// What model `label` gives for each of `texts`, at most one of its
+    /// What the model of `step` gives for each of `texts`, at most one of its
     /// batches, and the failure of its load when it never loaded. The first
     /// try sends all texts together. A text the model fails on fails every
     /// text in its batch, so the failed ones are then sent one at a time,
     /// which counts as no retry. Transient failures left after that are tried
     /// again, one at a time too, within `[app].max_retries`.
-    async fn classify(&self, label: &str, texts: &[Arc<str>]) -> (Vec<Screened>, Option<Screened>) {
+    ///
+    /// Ends the run as failed when the loaded model lacks a label `policy`
+    /// uses, or doesn't say what its labels are. Each load is checked: a later
+    /// one can read another commit of the model's repo.
+    async fn classify(
+        &self, policy: &Policy, step: &Step, texts: &[Arc<str>],
+    ) -> Result<(Vec<Screened>, Option<Screened>), ScreenStop> {
+        let label = step.model.as_str();
         let mut retry = Retry::new(self.live.config.app.max_retries, self.cancel);
         let mut screened: BTreeMap<usize, Screened> = BTreeMap::new();
         let mut open: Vec<usize> = (0..texts.len()).collect();
@@ -378,11 +469,12 @@ impl<'a> ScreenRun<'a> {
             let outcomes: Vec<Result<Value, ScreenFailure>> =
                 match self.services.load(self.live, label, self.cancel).await {
                     Ok((handle, shape, model)) => {
+                        self.check_loaded_labels(policy, &step.model, &handle)?;
                         loaded = true;
-                        let step = ClassifyStep::new(label, model, &handle, shape, self.cancel);
+                        let classify = ClassifyStep::new(label, model, &handle, shape, self.cancel);
                         let calls = open
                             .iter()
-                            .map(|&index| step.text(Arc::clone(&texts[index])));
+                            .map(|&index| classify.text(Arc::clone(&texts[index])));
                         let given = if sent_together {
                             futures::future::join_all(calls).await
                         } else {
@@ -392,6 +484,9 @@ impl<'a> ScreenRun<'a> {
                             }
                             given
                         };
+                        // The worker loads again by itself after an idle unload
+                        // or a panic, between the check above and the calls.
+                        self.check_loaded_labels(policy, &step.model, &handle)?;
                         given
                             .into_iter()
                             .map(|outcome| outcome.map_err(ScreenFailure::from))
@@ -426,7 +521,7 @@ impl<'a> ScreenRun<'a> {
                 continue;
             }
             if open.is_empty() || !retry.again(true).await {
-                return (screened.into_values().collect(), unloaded);
+                return Ok((screened.into_values().collect(), unloaded));
             }
             tracing::warn!(
                 task = %self.task.id, model = %label, texts = open.len(), retry = retry.made(),

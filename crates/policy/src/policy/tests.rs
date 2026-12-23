@@ -5,11 +5,13 @@ use apollo_domain::subject::{
     AttributeType, AttributeValue, FieldName, JudgeName, PartContent, Subject, SubjectField,
     SubjectPart,
 };
-use apollo_domain::{Architecture, Confirm, Label, MediaKind, Step, StopIf, ValueRef};
+use apollo_domain::{
+    Architecture, Classification, Confirm, Label, MediaKind, Prediction, Step, StopIf, ValueRef,
+};
 use serde_json::Value;
 
 use super::*;
-use crate::testing::{example_facts, facts_with, pending, plain_facts};
+use crate::testing::{example_facts, facts_with, full_policy, pending, plain_facts};
 use crate::{KeptScores, ModelFacts, ModelFactsMap, ModelTrigger, OnMissing, PolicyFile};
 
 /// Uses every part of a policy. `nsfw` and `scene` have configured triggers,
@@ -698,6 +700,93 @@ fn equal_probes_are_kept_once() {
     let label = &policy.sets[0].labels[0];
     assert_eq!(label.floor.as_ref().unwrap().probe, label.evidence[0]);
     assert_eq!(label.floor.as_ref().unwrap().min_count, 1);
+}
+
+// The labels of its models
+
+fn label(id: u32, name: &str) -> Label {
+    Label {
+        id,
+        name: name.into(),
+    }
+}
+
+/// Reads the label `spam` (1) of `spam`, and stops on `threat` (3) of
+/// `toxicity` and on nothing else of it.
+fn stopping() -> Policy {
+    let text = one_set(
+        "[[screens.text.stages]]\n\
+         steps = [{ model = \"toxicity\", stop_if = { labels = [\"threat\"], threshold = 0.9 } }]\n\
+         [[screens.text.stages]]\nsteps = [{ model = \"spam\" }, { model = \"injection\" }]",
+        &["evidence = [{ model = \"spam\", label = \"spam\", trigger = 0.9 }]"],
+    );
+    ready(&text, &example_facts())
+}
+
+#[test]
+fn a_label_a_policy_uses_must_keep_its_id_and_name() {
+    let read_back = Policy::from_json(&stopping().to_json()).unwrap();
+    for policy in [stopping(), read_back] {
+        let changed = |of: &str, present: &[Label]| {
+            let changed = policy.changed_label(&model(of), present);
+            changed.map(|c| (c.pinned.clone(), c.present.map(str::to_string)))
+        };
+        for (of, pinned) in [("spam", label(1, "spam")), ("toxicity", label(3, "threat"))] {
+            let other = label(0, "whatever");
+            let same = [other.clone(), pinned.clone()];
+            assert_eq!(changed(of, &same), None, "{of}: another label changed");
+            let renamed = [other.clone(), label(pinned.id, "new")];
+            let found = (pinned.clone(), Some("new".to_string()));
+            assert_eq!(changed(of, &renamed), Some(found), "{of}: renamed");
+            let moved = [label(0, &pinned.name), label(pinned.id, "whatever")];
+            let found = (pinned.clone(), Some("whatever".to_string()));
+            assert_eq!(changed(of, &moved), Some(found), "{of}: moved");
+            assert_eq!(changed(of, &[other]), Some((pinned, None)), "{of}: gone");
+            assert!(policy.uses_labels_of(&model(of)));
+        }
+        // It is screened with, but none of its labels is used.
+        assert_eq!(changed("injection", &[]), None);
+        assert!(!policy.uses_labels_of(&model("injection")));
+    }
+}
+
+#[test]
+fn a_result_agrees_with_a_policy_when_it_names_the_labels_it_uses_alike() {
+    let policy = stopping();
+    // Cut to the strongest labels, so one that is missing says nothing.
+    let agrees = |of: &str, id: u32, name: &str| {
+        let others = (10..14).map(|id| Prediction::new(id, format!("other {id}"), 0.1));
+        let predictions = others.chain([Prediction::new(id, name, 0.5)]).collect();
+        let result = apollo_domain::Value::Classification(Classification::new(predictions));
+        policy.agrees_with_names_in(&model(of), &result)
+    };
+    for (of, id, name) in [("spam", 1, "spam"), ("toxicity", 3, "threat")] {
+        assert!(agrees(of, id, name), "{of}");
+        assert!(agrees(of, 7, "whatever"), "{of}: a label it doesn't use");
+        assert!(!agrees(of, id, "whatever"), "{of}: renamed");
+        assert!(!agrees(of, 7, name), "{of}: moved");
+    }
+    assert!(agrees("injection", 1, "whatever"));
+}
+
+#[test]
+fn a_short_result_of_a_text_model_must_hold_each_label_a_policy_uses() {
+    let agrees = |policy: &Policy, of: &str, labels: &[(u32, &str)]| {
+        let predictions = labels
+            .iter()
+            .map(|(id, name)| Prediction::new(*id, *name, 0.2));
+        let result = Classification::new(predictions.collect());
+        let result = apollo_domain::Value::Classification(result);
+        policy.agrees_with_names_in(&model(of), &result)
+    };
+    let policy = stopping();
+    for (of, id, name) in [("spam", 1, "spam"), ("toxicity", 3, "threat")] {
+        assert!(agrees(&policy, of, &[(0, "ok"), (id, name)]), "{of}");
+        assert!(!agrees(&policy, of, &[(0, "ok")]), "{of}: gone");
+        assert!(agrees(&policy, of, &[]), "{of}: a blank text");
+    }
+    // An image model leaves out low scores.
+    assert!(agrees(&full_policy(), "scene", &[(0, "beach")]));
 }
 
 // The stored form

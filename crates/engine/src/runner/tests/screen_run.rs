@@ -1,6 +1,7 @@
 //! The text screens of a judge's policy over a subject.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,9 +11,11 @@ use apollo_domain::plan::{Plan, Stage, Step, StopIf, ValueRef};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::subject::{PartContent, Subject, SubjectField, SubjectPart};
 use apollo_domain::task::{SkipReason, StepResult, StepState, Task};
-use apollo_domain::value::{Classification, Value};
+use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{ErrorKind, Input, TaskError};
-use apollo_inference::testing::{TEXT_VOCAB, text_config, text_weights};
+use apollo_inference::testing::{
+    REPO, TEXT_VOCAB, add_to_cache, cache_with, mark_missing, text_config, text_weights,
+};
 use apollo_policy::Policy;
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
@@ -20,13 +23,13 @@ use apollo_storage::{ClaimMode, Fence, Lease};
 use tracing::Level;
 
 use super::fixture::{
-    TOKEN, blake3_hex, cached, lease, models_plan, name, planted, planted_value, run,
+    TOKEN, blake3_hex, cached, lease, models_plan, name, planted, planted_value, run, sr1,
     stored as stored_steps, write_folder,
 };
 use crate::error::EngineError;
 use crate::runner::screen_run::{ScreenRun, ScreenStop};
 use crate::runner::{RunEnd, RunServices};
-use crate::testing::config::JUDGED;
+use crate::testing::config::{JUDGED, policy_with};
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::{StallGate, Stalled};
 use crate::testing::store::Scratch;
@@ -827,4 +830,318 @@ async fn no_log_line_holds_a_text_or_its_hash() {
     assert_eq!(logs.lines(text), Vec::<String>::new());
     let hash = blake3_hex(text.as_bytes());
     assert_eq!(logs.lines(&hash), Vec::<String>::new());
+}
+
+/// The labels of `bert` in [`JUDGED`], whose policy reads `toxic`.
+const LABELS: &str = r#"{ 0 = "ok", 1 = "toxic" }"#;
+
+/// [`JUDGED`] with the cache on and without its judge, `bert` having the
+/// labels `id2label`.
+fn relabelled(id2label: &str) -> TinyLive {
+    let (models, _) = JUDGED.split_once("[judges.profiles]").unwrap();
+    TinyLive::new(&cached(&models.replace(LABELS, id2label)))
+}
+
+/// The policy of [`JUDGED`] as it is pinned, `bert` stopping on `ok` when
+/// `stops`.
+fn pinned(stops: bool) -> Policy {
+    let tiny = TinyLive::new(JUDGED);
+    let stop_if = r#"{ model = "bert", stop_if = { labels = ["ok"], threshold = 0.99 } }"#;
+    let live = tiny.rebuilt(|config| {
+        if stops {
+            let judge = config.judges.get_mut("profiles").unwrap();
+            judge.set_policy_text(policy_with(r#"{ model = "bert" }"#, stop_if));
+        }
+    });
+    let judge = live.unwrap().judges.get(&"profiles".parse().unwrap());
+    let json = judge.unwrap().policy().unwrap().to_json();
+    Policy::from_json(&json).unwrap()
+}
+
+/// `end` failed the task because the labels of `bert` changed, and its error
+/// names no label.
+#[track_caller]
+fn assert_relabelled(end: Result<Vec<StepResult>, ScreenStop>, case: &str) {
+    let Err(ScreenStop::Ended(RunEnd::Failed(error))) = end else {
+        panic!("{case}: {end:?}");
+    };
+    assert_eq!(error.kind, ErrorKind::ModelUnavailable, "{case}");
+    assert_eq!(
+        error.message,
+        "the labels of model `bert` changed since the request; send a new request with a new \
+         request_id",
+        "{case}"
+    );
+}
+
+fn loads(tiny: &TinyLive) -> u64 {
+    tiny.live.workers.get("bert").unwrap().snapshot().loads
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_label_the_policy_uses_fails_the_run_before_its_model_screens() {
+    let subject = posts(&["hello"]);
+    let (plain, stopping) = (pinned(false), pinned(true));
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        for (case, stops, id2label, fails) in [
+            ("same", true, LABELS, false),
+            ("renamed", false, r#"{ 0 = "ok", 1 = "harm" }"#, true),
+            ("moved", false, r#"{ 0 = "toxic", 1 = "ok" }"#, true),
+            ("gone", false, r#"{ 0 = "ok" }"#, true),
+            ("unused", false, r#"{ 0 = "fine", 1 = "toxic" }"#, false),
+            ("stop-if", true, r#"{ 0 = "fine", 1 = "toxic" }"#, true),
+        ] {
+            let tiny = relabelled(id2label);
+            let task = judge_task(store.as_ref(), case).await;
+            let policy = if stops { &stopping } else { &plain };
+            let end = screen(store.as_ref(), &tiny, &task, policy, &subject).await;
+            let results = stored(store.as_ref(), case).await;
+            if fails {
+                assert_relabelled(end, case);
+                assert_eq!((results.len(), loads(&tiny)), (0, 0), "{case}");
+            } else {
+                assert_eq!(end.unwrap().len(), 1, "{case}");
+                assert_eq!(part_of(&results, 0, "bert").state, StepState::Done);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_log_names_the_changed_label_with_both_its_names() {
+    let (logs, _guard) = Logs::capture(Level::WARN);
+    let tiny = relabelled(r#"{ 0 = "ok", 1 = "harm" }"#);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let task = judge_task(store.as_ref(), "t-log").await;
+    let subject = posts(&["hello"]);
+    let end = screen(store.as_ref(), &tiny, &task, &pinned(false), &subject).await;
+    assert_relabelled(end, "log");
+    let lines = logs.lines("labels changed since the request");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for part in ["model=bert", "label=1", "pinned=toxic", "present=\"harm\""] {
+        assert!(lines[0].contains(part), "{part}: {lines:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_cached_under_the_changed_labels_is_not_taken() {
+    let tiny = relabelled(r#"{ 0 = "toxic", 1 = "ok" }"#);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let plan = models_plan(&tiny, &["bert"]);
+    let text = Input::Text("hello".into());
+    let task = planted(store.as_ref(), "t-classify", &plan, text).await;
+    run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN))
+        .await
+        .unwrap();
+
+    let task = judge_task(store.as_ref(), "t-judge").await;
+    let subject = posts(&["hello"]);
+    let end = screen(store.as_ref(), &tiny, &task, &pinned(false), &subject).await;
+
+    assert_relabelled(end, "cached");
+    assert!(stored(store.as_ref(), "t-judge").await.is_empty());
+}
+
+/// Puts `bert` with the labels `id2label` into the Hub cache `cache`, so that
+/// nothing of it is fetched.
+fn add_bert(cache: &Path, id2label: &str) {
+    let config = text_config(&format!(r#", "id2label": {id2label}"#));
+    let weights = text_weights("bert", 2);
+    add_to_cache(
+        cache,
+        &[
+            ("config.json", &config),
+            ("model.safetensors", &weights),
+            ("vocab.txt", TEXT_VOCAB),
+            ("tokenizer_config.json", b"{}"),
+        ],
+    );
+    mark_missing(cache, REPO, &["tokenizer.json"]);
+}
+
+/// [`relabelled`], with `bert` and its labels from [`REPO`] in `cache`.
+fn from_repo(cache: &Path) -> TinyLive {
+    let mut tiny = relabelled(LABELS);
+    let live = TinyLive::reloaded(&tiny.live, cache, |config| {
+        let bert = config.models.get_mut("bert").unwrap();
+        bert.path = None;
+        bert.id2label = None;
+        bert.repo = REPO.into();
+    });
+    tiny.live = live.unwrap();
+    tiny
+}
+
+/// Caches a result of `bert` for the text `hello` that scores label 1, named
+/// `name`.
+async fn cache_hello(store: &dyn Storage, tiny: &TinyLive, task: &Task, name: &str) -> Value {
+    let prediction = Prediction::new(1, name, 0.75);
+    cache_for_hello(store, tiny, task, prediction).await
+}
+
+async fn cache_for_hello(
+    store: &dyn Storage, tiny: &TinyLive, task: &Task, prediction: Prediction,
+) -> Value {
+    let value = Value::Classification(Classification::new(vec![prediction]));
+    let (hash, key) = (blake3_hex(b"hello"), sr1(tiny, "bert"));
+    let fence = Fence::Claim(TOKEN);
+    let stored = store.cache_store(&task.id, &hash, "bert", &key, &value, fence);
+    assert!(stored.await.unwrap());
+    value
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn labels_known_only_after_the_load_are_checked_before_any_result_counts() {
+    let policy = pinned(false);
+    let subject = posts(&["hello", "Hello"]);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        for (case, id2label, fails) in [
+            ("fits", r#"{"0": "ok", "1": "toxic"}"#, false),
+            ("renamed", r#"{"0": "ok", "1": "harm"}"#, true),
+            // Such labels are never known.
+            ("repeated", r#"{"0": "toxic", "1": "toxic"}"#, true),
+        ] {
+            let cache = cache_with(&[]);
+            let tiny = from_repo(cache.path());
+            add_bert(cache.path(), id2label);
+            let task = judge_task(store.as_ref(), case).await;
+            // Under names that fit, as another commit of the repo had them.
+            let hit = cache_hello(store.as_ref(), &tiny, &task, "toxic").await;
+
+            let end = screen(store.as_ref(), &tiny, &task, &policy, &subject).await;
+
+            assert!(loads(&tiny) > 0, "{case}");
+            let results = stored(store.as_ref(), case).await;
+            if fails {
+                assert_relabelled(end, case);
+                assert_eq!((results.len(), classified(&tiny, "bert")), (0, 0), "{case}");
+            } else {
+                assert_eq!(end.unwrap().len(), 2, "{case}");
+                assert_ne!(part_of(&results, 0, "bert").value, Some(hit));
+            }
+        }
+    })
+    .await;
+}
+
+/// Waits until `bert` of [`from_repo`], whose idle timeout is as short as it
+/// gets, is unloaded.
+async fn until_unloaded(tiny: &TinyLive) {
+    let bert = tiny.live.workers.get("bert").unwrap();
+    let unloaded = async {
+        while bert.snapshot().loaded {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let unloaded = tokio::time::timeout(Duration::from_secs(30), unloaded);
+    unloaded.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_labels_of_an_earlier_load_fail_no_run_once_a_reload_knows_the_new_ones() {
+    let cache = cache_with(&[]);
+    add_bert(cache.path(), r#"{"0": "ok", "1": "harm"}"#);
+    let mut tiny = from_repo(cache.path());
+    let bert = tiny.live.workers.get("bert").unwrap();
+    bert.ensure_loaded(&CancelToken::new()).await.unwrap();
+    until_unloaded(&tiny).await;
+    add_bert(cache.path(), r#"{"0": "ok", "1": "toxic"}"#);
+    tiny.live = TinyLive::reloaded(&tiny.live, cache.path(), |_| {}).unwrap();
+    assert!(Arc::ptr_eq(&bert, &tiny.live.workers.get("bert").unwrap()));
+
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let task = judge_task(store.as_ref(), "t-reloaded").await;
+    let subject = posts(&["hello"]);
+    let end = screen(store.as_ref(), &tiny, &task, &pinned(false), &subject).await;
+    assert_eq!(end.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn labels_known_from_another_commit_of_the_repo_fail_no_run_before_the_load() {
+    let cache = cache_with(&[]);
+    add_bert(cache.path(), r#"{"0": "ok", "1": "harm"}"#);
+    let tiny = from_repo(cache.path());
+    // As a download of another commit leaves it.
+    add_bert(cache.path(), r#"{"0": "ok", "1": "toxic"}"#);
+
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let task = judge_task(store.as_ref(), "t-newer").await;
+    let subject = posts(&["hello"]);
+    let end = screen(store.as_ref(), &tiny, &task, &pinned(false), &subject).await;
+    assert_eq!(end.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_load_with_other_labels_fails_the_run() {
+    let policy = pinned(false);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    for (case, id2label) in [
+        ("moved", r#"{"0": "toxic", "1": "ok"}"#),
+        // Such labels are never known.
+        ("repeated", r#"{"0": "toxic", "1": "toxic"}"#),
+    ] {
+        let cache = cache_with(&[]);
+        add_bert(cache.path(), r#"{"0": "ok", "1": "toxic"}"#);
+        let tiny = from_repo(cache.path());
+        let first = format!("{case}-first");
+        let task = judge_task(store.as_ref(), &first).await;
+        let end = screen(store.as_ref(), &tiny, &task, &policy, &posts(&[&first])).await;
+        assert_eq!(end.unwrap().len(), 1, "{case}");
+
+        until_unloaded(&tiny).await;
+        // As a download of another commit leaves it.
+        add_bert(cache.path(), id2label);
+        let task = judge_task(store.as_ref(), case).await;
+        let end = screen(store.as_ref(), &tiny, &task, &policy, &posts(&[case])).await;
+        assert_relabelled(end, case);
+        assert!(stored(store.as_ref(), case).await.is_empty(), "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_screens_need_no_check_of_their_models_labels() {
+    let cache = cache_with(&[]);
+    let tiny = from_repo(cache.path());
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let task = judge_task(store.as_ref(), "t-finished").await;
+    let now = mr1(&tiny, "bert");
+    let planted = [earlier(0, "bert", StepState::Done, Some(&now))];
+    plant_results(store.as_ref(), "t-finished", &planted).await;
+    let subject = posts(&["hello"]);
+    let end = screen(store.as_ref(), &tiny, &task, &pinned(false), &subject).await;
+    assert_eq!(end.unwrap().len(), 1);
+    assert_eq!(loads(&tiny), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_result_of_another_commit_with_other_label_names_is_not_taken() {
+    let cache = cache_with(&[]);
+    add_bert(cache.path(), r#"{"0": "ok", "1": "toxic"}"#);
+    let tiny = from_repo(cache.path());
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let subject = posts(&["hello"]);
+    for (id, name, taken) in [
+        (1, "toxic", true),
+        (1, "harm", false),
+        // The other commit had no label 1.
+        (0, "ok", false),
+    ] {
+        let task = judge_task(store.as_ref(), name).await;
+        let prediction = Prediction::new(id, name, 0.75);
+        let hit = cache_for_hello(store.as_ref(), &tiny, &task, prediction).await;
+        let end = screen(store.as_ref(), &tiny, &task, &pinned(false), &subject).await;
+        let given = end.unwrap();
+        assert_eq!(given[0].state, StepState::Done);
+        assert_eq!(given[0].value == Some(hit), taken, "{name}");
+    }
 }

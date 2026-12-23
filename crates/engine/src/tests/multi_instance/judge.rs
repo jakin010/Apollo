@@ -486,6 +486,44 @@ async fn a_screen_of_another_model_revision_is_run_again_by_the_instance_that_ta
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_judge_taken_over_where_a_label_of_its_policy_changed_fails_and_a_new_request_is_judged()
+{
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
+        let a = judging(fleet, "a", &toml()).await;
+        let id = crash_mid_screening(fleet, a, "r").await;
+
+        // The label keeps its name and gets another id.
+        let moved = toml().replace("0 = \"ok\", 1 = \"toxic\"", "0 = \"toxic\", 1 = \"ok\"");
+        assert_ne!(moved, toml());
+        let b = judging(fleet, "b", &moved).await;
+        b.recover().await;
+        let task = fleet.finished(&id).await;
+        b.idle().await;
+
+        assert_eq!(task.state, TaskState::Failed, "{backend}: {task:?}");
+        let error = task.error.unwrap();
+        assert_eq!(error.kind, ErrorKind::ModelUnavailable, "{backend}");
+        let message = &error.message;
+        assert!(
+            message.contains("labels of model `bert` changed"),
+            "{message}"
+        );
+        assert!(message.contains("new request_id"), "{message}");
+        assert!(!message.contains("toxic"), "{message}");
+        assert_eq!(screened(b.engine()), 0, "{backend}: texts b screened");
+        assert_eq!(fleet.log.claims("b", &id), 1, "{backend}: no retry");
+        assert_ended_once(fleet, &id, TaskState::Failed, backend);
+        assert!(fleet.store.judgement(&id).await.unwrap().is_none());
+
+        let again = b.judge(submission("r2", &[])).await.unwrap();
+        let task = fleet.finished(&again).await;
+        assert_eq!(task.state, TaskState::Completed, "{backend}: {task:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_judge_whose_deadline_passes_in_line_or_mid_screening_fails_and_keeps_its_screens() {
     fleet_test(async |fleet| {
         let backend = fleet.backend;

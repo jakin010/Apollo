@@ -970,7 +970,7 @@ apollo accept-secret [--config PATH]     # accept the changed subject secret
 - **`config get|set|remove`** edit the file by **dotted key** (e.g. `models.nsfw.repo`), format‑preserving. `set` creates missing tables — and a default `[app]`‑only file — as needed.
 - **`policy check`** checks a policy file against the models and plans of the config. The file doesn't have to belong to a judge; its path is relative to the working directory. The command only reads local files: it uses no network and writes nothing. It prints, each only when there is something to say:
   - the errors, all of them, each with the file and the key;
-  - the warnings: what is allowed but likely wrong, such as a plan that can stop before a model the policy requires. They are only looked for in a policy without errors;
+  - the warnings: what is allowed but likely wrong, such as a plan that can stop before a model the policy requires, or one that gives a result the policy leaves out. They are only looked for in a policy without errors;
   - the labels without evidence, on which a judge without a language model abstains;
   - what was not checked: the labels of a model that the config doesn't give, such as those that come from its repo (also when the repo is in the cache), and the plans that don't compile;
   - the models whose video scan takes its labels or threshold from `trigger`: changing that trigger makes every earlier result of the model stale, those of images too.

@@ -95,7 +95,9 @@ enum ErrorType {
   ERROR_TYPE_INFERENCE = 3;          // a model failed during inference
   ERROR_TYPE_TIMEOUT = 4;            // an operation exceeded its deadline
   ERROR_TYPE_CANCELLED = 5;          // the task was cancelled
-  ERROR_TYPE_MODEL_UNAVAILABLE = 6;  // a model could not be loaded
+  // a model could not be loaded, or a Judge task's judge is gone or a label it
+  // uses changed: such a Judge needs a new request_id
+  ERROR_TYPE_MODEL_UNAVAILABLE = 6;
   ERROR_TYPE_INTERNAL = 7;           // an unexpected server error
 }
 

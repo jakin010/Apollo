@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use apollo_domain::model::ModelLabels;
-use apollo_domain::{Architecture, Confirm, Label};
+use apollo_domain::{Architecture, Confirm, Label, MediaKind, ModelInput};
 
 /// What a check knows of one configured model.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +17,8 @@ pub struct ModelFacts {
     pub max_kept: Option<usize>,
     /// A pdq model that returns the hashes it computed.
     pub emits_hashes: bool,
+    /// Whether the model has the video strategy that a video needs.
+    pub video_strategy: bool,
     /// The confirmation rule of the model's video strategy.
     pub confirm: Option<Confirm>,
     /// What the model's video scan acts on.
@@ -47,6 +49,18 @@ pub struct KeptScores {
 }
 
 impl ModelFacts {
+    /// Whether the model accepts an input of this kind.
+    pub(crate) fn takes(&self, kind: MediaKind) -> bool {
+        match kind {
+            MediaKind::Image => self.architecture.input() == ModelInput::Image,
+            MediaKind::Video => {
+                self.architecture.input() == ModelInput::Image && self.video_strategy
+            }
+            MediaKind::Text => self.architecture.input() == ModelInput::Text,
+            MediaKind::Audio => false,
+        }
+    }
+
     /// Every label named exactly `name`; none while the labels are pending.
     pub fn labels_named(&self, name: &str) -> Vec<&Label> {
         match &self.labels {

@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
@@ -84,10 +84,11 @@ impl ModelHandle {
         self.stats.preload_attempted.load(Ordering::SeqCst)
     }
 
-    /// The labels the model's weights were loaded with, once they have been,
-    /// when they are the model's labels (`LoadedModel::known_labels`).
-    pub(crate) fn labels(&self) -> Option<&[Label]> {
-        self.stats.labels.get().map(Vec::as_slice)
+    /// The labels the model's weights were last loaded with, once they have
+    /// been, when they are the model's labels (`LoadedModel::known_labels`).
+    pub(crate) fn labels(&self) -> Option<Vec<Label>> {
+        let labels = self.stats.labels.lock();
+        labels.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Wait until the model's weights are loaded and return its input shape.

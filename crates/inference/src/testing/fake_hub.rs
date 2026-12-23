@@ -64,6 +64,17 @@ pub fn add_to_cache(cache: &Path, files: &[(&str, &[u8])]) {
     }
 }
 
+/// Mark `files` in the Hub cache `cache` as ones that `repo` lacks at
+/// [`COMMIT`], as a load that asked for them does.
+pub fn mark_missing(cache: &Path, repo: &str, files: &[&str]) {
+    let repo = Repo::model(repo.into()).folder_name();
+    let missing = cache.join(repo).join(".no_exist").join(COMMIT);
+    std::fs::create_dir_all(&missing).unwrap();
+    for name in files {
+        std::fs::write(missing.join(name), b"").unwrap();
+    }
+}
+
 /// What the fake Hub server answers for a file.
 #[derive(Clone)]
 enum Answer {

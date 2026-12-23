@@ -253,6 +253,25 @@ fn a_cut_by_count_that_can_hide_a_label_is_a_warning() {
 }
 
 #[test]
+fn a_result_of_a_plan_that_videos_leave_out_is_a_warning_when_the_plan_takes_videos() {
+    let config = format!(
+        "{MODELS}{}",
+        plan("both", "{ labels = [1], threshold = 0.85 }")
+    );
+    assert_eq!(passes(&config, &with_video()), FINE);
+
+    let scene = "repo = \"a/scene\"\n";
+    let config = replace(&config, scene, &format!("{scene}video_strategy = \"s\"\n"));
+    assert_eq!(
+        passes(&config, &with_video()),
+        one_warning(
+            "screens.video.require: plan `both` also gives `scene`, which counts for nothing in \
+             a video as it isn't named here"
+        )
+    );
+}
+
+#[test]
 fn several_warnings_are_counted() {
     let config = format!("{MODELS}{}", stopping_plan("gated"));
     let policy = replace(POLICY, "review_from = 0.4", "review_from = 0.1");

@@ -1,3 +1,4 @@
+use apollo_domain::MediaKind;
 use apollo_domain::model::ModelName;
 
 use super::KeyPath;
@@ -32,6 +33,24 @@ pub enum WarningProblem {
         model: ModelName,
         label: String,
         threshold: f32,
+    },
+    /// A configured plan gives a result that the policy reads but, for this kind
+    /// of media, leaves out.
+    #[error(
+        "plan `{plan}` also gives `{model}`{}, which counts {} in {} as it isn't named here",
+        from.as_ref().map(|from| format!(" from `{from}`")).unwrap_or_default(),
+        if *is_gate { "only when it stops a required result" } else { "for nothing" },
+        if *kind == MediaKind::Video { "a video" } else { "an image" }
+    )]
+    NotRequired {
+        plan: String,
+        model: ModelName,
+        /// The model whose text `model` read.
+        from: Option<ModelName>,
+        /// An image or a video.
+        kind: MediaKind,
+        /// Whether the plan can stop on it before a required result.
+        is_gate: bool,
     },
     #[error(
         "the later stages are skipped on `{model}`/`{label}` at {threshold}, which triggers \

@@ -294,7 +294,7 @@ async fn loads_once_and_classifies() {
     let h = spawn(loads.clone(), false, false);
     assert_eq!(h.labels(), None);
     let shape = h.ensure_loaded(&go()).await.unwrap();
-    assert_eq!(h.labels(), Some(&[][..]));
+    assert_eq!(h.labels().as_deref(), Some(&[][..]));
     assert_eq!((shape.size, shape.resize_ahead), (224, false));
     h.ensure_loaded(&go()).await.unwrap();
     let c = h.classify_image(img(7), &go()).await.unwrap();

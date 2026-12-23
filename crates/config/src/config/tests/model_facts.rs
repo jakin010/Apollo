@@ -97,6 +97,7 @@ fn a_model_without_settings_has_only_the_facts_of_its_architecture() {
         kept: KeptScores::default(),
         max_kept,
         emits_hashes: false,
+        video_strategy: false,
         confirm: None,
         scan: None,
         early_exit: false,
@@ -306,6 +307,23 @@ fn a_model_that_scans_no_video_frames_for_scores_has_no_scan() {
         let facts = valid_facts(&toml);
         assert_eq!((facts.scan, facts.confirm), (None, None), "{toml}");
         assert!(!facts.early_exit && !facts.scan_from_trigger, "{toml}");
+    }
+}
+
+#[test]
+fn a_model_with_a_video_strategy_says_so() {
+    let strategy = strategy_with("");
+    for architecture in ["vit", "paddleocr_vl"] {
+        let with = model(architecture, "video_strategy = \"s\"");
+        assert!(
+            valid_facts(&format!("{with}{strategy}")).video_strategy,
+            "{architecture}"
+        );
+        let without = model(architecture, "");
+        assert!(
+            !valid_facts(&format!("{without}{strategy}")).video_strategy,
+            "{architecture}"
+        );
     }
 }
 

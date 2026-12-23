@@ -245,7 +245,7 @@ impl Node {
     }
 
     fn scored(&self, model: &str, score: f32) -> Update {
-        self.done(model, Value::Classification(class(score)))
+        self.done(model, Value::Classification(class(model, score)))
     }
 
     /// Fresh results of `known`, matching nothing, and of `injection`, of
@@ -341,8 +341,15 @@ fn name(model: &str) -> ModelName {
     model.parse().unwrap()
 }
 
-fn class(score: f32) -> Classification {
-    Classification::new(vec![Prediction::new(1, "", score)])
+/// A result of `model` that gives its label 1 this score.
+fn class(model: &str, score: f32) -> Classification {
+    let label = match model {
+        "nsfw" => "nsfw",
+        "scene" => "weapon",
+        "injection" => "INJECTION",
+        other => panic!("no label 1 of {other}"),
+    };
+    Classification::new(vec![Prediction::new(1, label, score)])
 }
 
 fn update(model: &str, state: StepState) -> Update {
@@ -867,7 +874,7 @@ async fn a_list_that_isnt_loaded_refuses_only_a_subject_that_needs_it() {
     let image = image.chain([("look", node.scored("nsfw", 0.1))]).collect();
     node.plant("image", MediaKind::Image, image).await;
     let scan = Scan {
-        samples: vec![Sample::frame(0, 0.0, class(0.1))],
+        samples: vec![Sample::frame(0, 0.0, class("nsfw", 0.1))],
         ..Scan::default()
     };
     let video = vec![("look", node.done("nsfw", Value::Scan(scan)))];
@@ -900,9 +907,9 @@ async fn a_videos_reading_is_confirmed_at_the_policys_trigger_and_marked_when_pa
         ] {
             let samples = (0..)
                 .zip(scores)
-                .map(|(index, score)| Sample::frame(index, f64::from(index), class(score)));
+                .map(|(index, score)| Sample::frame(index, f64::from(index), class("nsfw", score)));
             let scan = Scan {
-                aggregated: class(0.9),
+                aggregated: class("nsfw", 0.9),
                 samples: samples.collect(),
                 ..Scan::default()
             };

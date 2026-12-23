@@ -199,7 +199,7 @@ impl LabelFetch {
             return;
         }
         live.labels
-            .set_repo_state(repo, revision, &LabelState::Known(labels.to_vec()));
+            .set_repo_state(repo, revision, &LabelState::Known(labels));
         if let Some(fetch) = self.fetches().remove(&key) {
             fetch.abort();
         }

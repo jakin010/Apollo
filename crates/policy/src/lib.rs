@@ -35,7 +35,7 @@ pub use file::{
     ScreensTable, SetTable, StageTable, StepTable, StopIfTable, TextScreensTable, TierTable,
 };
 pub use policy::{
-    AuditRates, Compiled, CompiledAbstain, CompiledAttribute, CompiledFloor, CompiledInjection,
-    CompiledLabel, CompiledSet, CompiledTier, LlmRules, Policy, Probe, ProbeRef, RequestProblem,
-    RequiredResult, is_blank,
+    AuditRates, ChangedLabel, Compiled, CompiledAbstain, CompiledAttribute, CompiledFloor,
+    CompiledInjection, CompiledLabel, CompiledSet, CompiledTier, LlmRules, Policy, Probe, ProbeRef,
+    RequestProblem, RequiredResult, is_blank,
 };

@@ -269,10 +269,7 @@ impl<'a> PlanRun<'a> {
         let updates: Vec<_> = results
             .iter()
             .map(|result| {
-                let from_model = match &result.from {
-                    ValueRef::Output(source) => plan.step(source).map(|step| step.model.clone()),
-                    ValueRef::Input | ValueRef::InputAudio => None,
-                };
+                let from_model = plan.model_read(&result.from).cloned();
                 (result.slot(), Update::new(result, from_model))
             })
             .collect();

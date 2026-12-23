@@ -201,6 +201,17 @@ fn a_plan_names_each_of_its_models_once_in_step_order() {
 }
 
 #[test]
+fn a_plan_gives_the_model_whose_output_is_read() {
+    let mut plan = plan();
+    plan.stages[0].steps[0] = step("text", "ocr", "input");
+    let read = |from: &str| plan.model_read(&from.parse().unwrap());
+    assert_eq!(read("text"), Some(&"ocr".parse().unwrap()));
+    for from in ["input", "input_audio", "ocr"] {
+        assert_eq!(read(from), None, "{from}");
+    }
+}
+
+#[test]
 fn a_plan_gives_the_stage_of_each_step() {
     let plan = plan();
     for (step, stage) in [("ocr", 0), ("tox", 1), ("nsfw", 1), ("general", 2)] {

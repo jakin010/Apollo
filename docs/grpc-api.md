@@ -154,11 +154,12 @@ A needed result is lacking when its step failed, when it was made under other mo
 
 #### While it runs
 
-A Judge task is [bulk work](#interactive-and-bulk-work). Three things can fail it that can't fail a Classify:
+A Judge task is [bulk work](#interactive-and-bulk-work). Four things can fail it that can't fail a Classify:
 
 - **The deadline passes.** It fails with `ERROR_TYPE_TIMEOUT`, whether it was still queued or running. The text results finished by then stay readable in the `FULL` view. A cancel stored first wins.
 - **A result is missing at the end** and the policy says `on_missing = "fail"`: a model failed on one of the texts, or a source was deleted meanwhile.
 - **No instance has the judge any more**, because it was taken out of the config: `ERROR_TYPE_MODEL_UNAVAILABLE`.
+- **The labels of a text model changed** since the request, and the policy uses one of them: `ERROR_TYPE_MODEL_UNAVAILABLE`, with a message that names the model. The task isn't tried again. Send the request again with a new `request_id`.
 
 #### Repeating a Judge
 
@@ -718,7 +719,7 @@ Where that leaves a tie, and for those not ranked, the newest `created_at` comes
 | `empty` | | Its text is blank. |
 | `not_checked` | `READ_STATE_NOT_CHECKED` | The model couldn't look at the content (it couldn't be decoded, was too large, or gave no usable hash), or never did, because the plan stopped for a reason the policy doesn't use. |
 | `failed` | `READ_STATE_FAILED` | The model's step failed. |
-| `stale` | `READ_STATE_STALE` | Made under other model settings than those in force. Classify the media again. |
+| `stale` | `READ_STATE_STALE` | Made under other model settings than those in force, or under other labels. Classify the media again. |
 | `missing` | `READ_STATE_MISSING` | There is no such result, or the source was deleted. |
 | `stopped` | `READ_STATE_STOPPED` | Not made, because an earlier step already triggered something the policy uses. Nothing is lacking. |
 
@@ -757,12 +758,14 @@ enum ErrorType {
   ERROR_TYPE_INFERENCE         = 3;   // a model failed during inference
   ERROR_TYPE_TIMEOUT           = 4;   // an operation exceeded its deadline
   ERROR_TYPE_CANCELLED         = 5;   // the task was cancelled
-  ERROR_TYPE_MODEL_UNAVAILABLE = 6;   // a model could not be loaded
+  // a model could not be loaded, or a Judge task's judge is gone or a label it
+  // uses changed: such a Judge needs a new request_id
+  ERROR_TYPE_MODEL_UNAVAILABLE = 6;
   ERROR_TYPE_INTERNAL          = 7;   // an unexpected server error
 }
 ```
 
-When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_download` / `max_pixels` / `max_video_seconds` / `max_text`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, ffmpeg/ffprobe took too long on the input, or a Judge task's deadline passed; `MODEL_UNAVAILABLE` — the model's weights could not be loaded, or a Judge task's judge is on no instance any more; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started).
+When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_download` / `max_pixels` / `max_video_seconds` / `max_text`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, ffmpeg/ffprobe took too long on the input, or a Judge task's deadline passed; `MODEL_UNAVAILABLE` — the model's weights could not be loaded, a Judge task's judge is on no instance any more, or a text model's labels changed since the Judge request; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started).
 
 `Error` appears at two levels: on the `Task` (why it failed) and on a `StepResult` (that step's failure). Switch on `kind` for programmatic handling; `message` carries the detail.
 

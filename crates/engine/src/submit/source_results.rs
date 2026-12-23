@@ -116,7 +116,7 @@ impl SourceResults {
                 .filter(|step| step.model == required.model && step.from_model == required.from)
         };
 
-        let current = steps().filter(|step| self.is_current(step, &in_force));
+        let current = steps().filter(|step| self.is_usable(step, policy, &in_force));
         if let Some(step) = current.min_by_key(|step| step.low_quality) {
             let state = if step.low_quality {
                 ReadState::NotChecked
@@ -154,6 +154,17 @@ impl SourceResults {
         }
     }
 
+    /// Whether `step` is current and names the labels of `policy` as it does.
+    /// The `mr1` of a model without a fixed revision is the same for every
+    /// commit of its repo, and only the names tell those apart.
+    fn is_usable(
+        &self, step: &SourceStep, policy: &Policy, in_force: &impl Fn(&str) -> Option<Arc<str>>,
+    ) -> bool {
+        let value = step.value.as_ref();
+        self.is_current(step, in_force)
+            && value.is_none_or(|value| policy.agrees_with_names_in(&step.model, value))
+    }
+
     /// Whether `step` is done, and it and the step it read were made under the
     /// `mr1` in force.
     fn is_current(&self, step: &SourceStep, in_force: &impl Fn(&str) -> Option<Arc<str>>) -> bool {
@@ -188,7 +199,7 @@ impl SourceResults {
         &self, by: &StepName, policy: &Policy, in_force: &impl Fn(&str) -> Option<Arc<str>>,
     ) -> Option<&SourceStep> {
         self.steps_named(by)
-            .filter(|step| !step.low_quality && self.is_current(step, in_force))
+            .filter(|step| !step.low_quality && self.is_usable(step, policy, in_force))
             .find(|step| {
                 let value = step.value.as_ref();
                 value.is_some_and(|value| policy.triggered_by(&step.model, value, step.complete))
@@ -270,22 +281,38 @@ mod tests {
         }
     }
 
-    fn class(score: f32) -> Classification {
-        Classification::new(vec![Prediction::new(LABEL, "", score)])
+    /// A result of `model` that gives [`LABEL`], under its name in
+    /// [`full_policy`], this score.
+    fn class(model: &ModelName, score: f32) -> Classification {
+        let policy = full_policy();
+        let probe = policy.probes_of(model).first();
+        let name = probe.map_or("", |probe| &probe.label.name);
+        Classification::new(vec![Prediction::new(LABEL, name, score)])
+    }
+
+    /// `step`, its result naming [`LABEL`] as another commit of its model does.
+    fn renamed(mut step: SourceStep) -> SourceStep {
+        let class = match &mut step.value {
+            Some(Value::Classification(class)) => class,
+            Some(Value::Scan(scan)) => &mut scan.samples[0].classification,
+            other => panic!("no labels in {other:?}"),
+        };
+        class.predictions[0].name = "other".into();
+        step
     }
 
     /// Done under the `mr1` in force, with a score that reaches no trigger.
     fn done(name: &str, model: &str, from: Option<&str>) -> SourceStep {
-        SourceStep {
+        let step = SourceStep {
             mr1: Some(format!("{model}-now")),
-            value: Some(Value::Classification(class(0.1))),
             ..step(name, model, from, StepState::Done)
-        }
+        };
+        scoring(0.1, step)
     }
 
     fn scoring(score: f32, step: SourceStep) -> SourceStep {
         SourceStep {
-            value: Some(Value::Classification(class(score))),
+            value: Some(Value::Classification(class(&step.model, score))),
             ..step
         }
     }
@@ -784,6 +811,33 @@ mod tests {
     }
 
     #[test]
+    fn a_result_that_names_a_label_of_the_policy_otherwise_is_stale_and_stops_nothing() {
+        let look = || scoring(0.95, done("look", "nsfw", None));
+        let sample = |index| {
+            let class = class(&"nsfw".parse().unwrap(), 0.95);
+            Sample::frame(index, f64::from(index), class)
+        };
+        let scanned = || SourceStep {
+            value: Some(Value::Scan(Scan {
+                samples: vec![sample(0), sample(1)],
+                ..Scan::default()
+            })),
+            ..look()
+        };
+        let gated = skipped("place", "scene", None, "look");
+        for (step, nsfw, scene) in [
+            (look(), ReadState::Fresh, ReadState::Stopped),
+            (renamed(look()), ReadState::Stale, ReadState::NotChecked),
+            (scanned(), ReadState::Fresh, ReadState::Stopped),
+            (renamed(scanned()), ReadState::Stale, ReadState::NotChecked),
+        ] {
+            let steps = [step, gated.clone()];
+            assert_eq!(state(&steps, "nsfw", None).0, nsfw, "{steps:?}");
+            assert_eq!(state(&steps, "scene", None).0, scene, "{steps:?}");
+        }
+    }
+
+    #[test]
     fn a_floor_stops_a_plan_only_when_one_part_is_enough() {
         // Over the floor's 0.7, below the evidence's 0.85.
         let steps = [
@@ -836,15 +890,16 @@ mod tests {
     #[test]
     fn a_videos_unconfirmed_spike_isnt_a_trigger_that_stopped_the_plan() {
         // `nsfw` needs a second frame within a second that agrees.
+        let nsfw = "nsfw".parse().unwrap();
         for (scores, expected) in [
             ([0.1, 0.95, 0.2], ReadState::NotChecked),
             ([0.1, 0.95, 0.9], ReadState::Stopped),
         ] {
             let samples = (0..)
                 .zip(scores)
-                .map(|(index, score)| Sample::frame(index, f64::from(index), class(score)));
+                .map(|(index, score)| Sample::frame(index, f64::from(index), class(&nsfw, score)));
             let scan = Scan {
-                aggregated: class(0.95),
+                aggregated: class(&nsfw, 0.95),
                 samples: samples.collect(),
                 ..Scan::default()
             };

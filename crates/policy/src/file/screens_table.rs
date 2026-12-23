@@ -1,5 +1,5 @@
-use apollo_domain::Stage;
 use apollo_domain::model::ModelName;
+use apollo_domain::{MediaKind, Plan, Stage, Step};
 use serde::Deserialize;
 
 /// `[screens]`: what runs over the text, and the results a source must have.
@@ -27,10 +27,20 @@ impl ScreensTable {
 
     /// The image screens, then the video screens, with their keys.
     pub(crate) fn media(&self) -> impl Iterator<Item = (&'static str, &MediaScreensTable)> {
-        let kinds = [(Self::IMAGE, &self.image), (Self::VIDEO, &self.video)];
+        self.media_kinds().map(|(_, key, screens)| (key, screens))
+    }
+
+    /// [`media`](Self::media), each with its kind.
+    pub(crate) fn media_kinds(
+        &self,
+    ) -> impl Iterator<Item = (MediaKind, &'static str, &MediaScreensTable)> {
+        let kinds = [
+            (MediaKind::Image, Self::IMAGE, &self.image),
+            (MediaKind::Video, Self::VIDEO, &self.video),
+        ];
         kinds
             .into_iter()
-            .filter_map(|(key, screens)| Some((key, screens.as_ref()?)))
+            .filter_map(|(kind, key, screens)| Some((kind, key, screens.as_ref()?)))
     }
 
     /// Every required result of images, then of videos, with its key.
@@ -111,6 +121,18 @@ impl MediaScreensTable {
         let results = self.require.iter().enumerate();
         results.map(move |(index, result)| (format!("{key}.require[{index}]"), result))
     }
+
+    /// Whether the result of `step`, a step of `plan`, is required.
+    pub(crate) fn requires(&self, plan: &Plan, step: &Step) -> bool {
+        let mut results = self.require.iter();
+        results.any(|result| result.is_of(plan, step))
+    }
+
+    /// Whether `plan` gives every required result.
+    pub(crate) fn all_given_by(&self, plan: &Plan) -> bool {
+        let mut results = self.require.iter();
+        results.all(|result| plan.steps().any(|step| result.is_of(plan, step)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -119,4 +141,11 @@ pub struct RequireTable {
     pub model: ModelName,
     /// The model whose text `model` read.
     pub from: Option<ModelName>,
+}
+
+impl RequireTable {
+    /// Whether `step`, a step of `plan`, gives this result.
+    fn is_of(&self, plan: &Plan, step: &Step) -> bool {
+        step.model == self.model && plan.model_read(&step.from) == self.from.as_ref()
+    }
 }

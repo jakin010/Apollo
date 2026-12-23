@@ -1,6 +1,6 @@
 use apollo_domain::model::ModelName;
 use apollo_domain::subject::{AttributeType, CopiedResult, FieldName, SourceCopy};
-use apollo_domain::{ExactF64, MediaKind, Plan};
+use apollo_domain::{ExactF64, Label, MediaKind, Plan};
 use serde::{Deserialize, Serialize};
 
 use super::{CompiledSet, ModelProbes, Probe, ProbeRef, RequiredResult};
@@ -36,6 +36,9 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<Vec<RequiredResult>>,
     pub(crate) probes: Vec<ModelProbes>,
+    /// The labels of the `stop_if`s in `screens`, which hold only their ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stop_labels: Vec<StopLabels>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection: Option<CompiledInjection>,
     pub tiers: Vec<CompiledTier>,
@@ -44,6 +47,13 @@ pub struct Policy {
     /// `None` for a rule judge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_label_mass: Option<f32>,
+}
+
+/// The labels one model's `stop_if` stops on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StopLabels {
+    pub(crate) model: ModelName,
+    pub(crate) labels: Vec<Label>,
 }
 
 /// An attribute a request may have.
