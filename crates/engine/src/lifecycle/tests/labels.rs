@@ -8,7 +8,7 @@ use apollo_config::Config;
 use apollo_inference::testing::{FakeHub, REPO, add_to_cache, tiny_vit_config, tiny_vit_weights};
 
 use super::fixture::Tiny;
-use crate::lifecycle::{Engine, Lifecycle};
+use crate::lifecycle::{BuildHooks, Engine, Lifecycle};
 use crate::live::LabelState;
 use crate::testing::HeldLoad;
 use crate::testing::config::CLASSIFY;
@@ -70,8 +70,12 @@ async fn engine_on(fake: &FakeHub, config: Config, load_hook: Option<LoadHook>) 
         None,
         "node".into(),
         lifecycle,
-        load_hook,
-        Some(fake.endpoint().to_string()),
+        BuildHooks {
+            load_hook,
+            hub_endpoint: Some(fake.endpoint().to_string()),
+            ..Default::default()
+        },
+        None,
     )
     .unwrap()
 }

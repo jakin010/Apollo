@@ -107,6 +107,15 @@ fn arriving_labels_become_known_and_disable_only_the_plan_whose_stop_if_they_fai
 }
 
 #[test]
+fn the_enabled_plans_leave_a_disabled_one_out() {
+    let catalog = catalog(TWO_PLANS);
+    let names = |catalog: &PlanCatalog| catalog.plans().into_keys().collect::<Vec<_>>();
+    assert_eq!(names(&catalog), ["gated", "open"]);
+    catalog.labels_arrived(&[model("tagger")], &labels(&["a", "b"]));
+    assert_eq!(names(&catalog), ["open"]);
+}
+
+#[test]
 fn labels_that_have_every_id_leave_the_plans_enabled() {
     let catalog = catalog(TWO_PLANS);
     catalog.labels_arrived(&[model("tagger")], &labels(&["a", "b", "c"]));

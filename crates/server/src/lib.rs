@@ -1,7 +1,7 @@
 //! `apollo-server` — the gRPC surface.
 //!
-//! - `tasks` — the `Tasks` service (Classify, ClassifyStream, Get, Watch, List,
-//!   Cancel, Delete) on the new engine handle
+//! - `tasks` — the `Tasks` service (Classify, ClassifyStream, Judge, Get, Watch,
+//!   List, Cancel, Delete, DeleteSubject) on the new engine handle
 //!   ([`apollo_engine::lifecycle::Engine`]); its uploads are staged by the
 //!   engine and removed when no task takes them.
 //! - `catalog` — the `Catalog` service (Get): the configured models, as the

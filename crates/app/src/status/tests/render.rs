@@ -1,7 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::sample::sample;
-use crate::status::dto::{Blocklist, Load, Memory};
+use crate::status::dto::{Blocklist, Judge, Load, Memory};
 use crate::status::render::{bytes, duration, thousands};
 use crate::status::{Rates, StatusReport};
 
@@ -38,7 +38,11 @@ fn renders_a_readable_summary() {
         "{text}"
     );
     assert!(text.contains("1.5 GiB used (limit 4.0 GiB)"), "{text}");
-    assert!(text.contains("3 items in flight (limit 1,024); 2 of 20 slots busy, 1 waiting"));
+    let work = "
+queue      3 interactive items in flight (limit 1,024); 2 of 20 slots busy with them, 1 waiting
+bulk       1,200 items in flight (limit 5,000); 10 of 20 slots busy with them and judges, 50 waiting
+";
+    assert!(text.contains(work), "{work:?} in\n{text}");
     assert!(
         text.contains("\nload       42% utilization, weight 60\n"),
         "{text}"
@@ -152,6 +156,98 @@ fn renders_the_blocklists_and_reads_reports_without_them() {
     let old: StatusReport = serde_json::from_value(json).unwrap();
     assert_eq!(old.blocklists, None);
     assert!(!old.render(now, None).contains("blocklist"));
+}
+
+#[test]
+fn a_report_without_bulk_work_calls_its_queue_no_class() {
+    let mut json = serde_json::to_value(sample()).unwrap();
+    json.as_object_mut().unwrap().remove("bulk");
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!(old.bulk, None);
+    let text = old.render(UNIX_EPOCH + Duration::from_secs(1_008_000), None);
+    assert!(text.contains("\nqueue      3 items in flight"), "{text}");
+    assert!(!text.contains("\nbulk "), "{text}");
+}
+
+#[test]
+fn renders_the_judges_and_reads_reports_without_them() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000 + 8_000);
+    let mut report = sample();
+    assert!(!report.render(now, None).contains("\njudge "));
+
+    let judge = |name: &str, reason: Option<&str>, revision: Option<&str>| Judge {
+        name: name.into(),
+        state: if reason.is_some() {
+            "unavailable".into()
+        } else {
+            "ready".into()
+        },
+        reason: reason.map(String::from),
+        policy_revision: revision.map(|r| r.repeat(8)),
+        warnings: Vec::new(),
+        queued: 0,
+        max_queued: 64,
+        running: 0,
+        deadline_misses: 0,
+    };
+    report.blocklists = Some(vec![Blocklist {
+        list: "spam".into(),
+        version: Some(7),
+        entries: 1,
+        stored_version: Some(7),
+        sync_failures: 0,
+    }]);
+    report.judges = vec![
+        Judge {
+            queued: 2,
+            deadline_misses: 1,
+            ..judge(
+                "other",
+                Some("blocklist `known` isn't loaded"),
+                Some("81c2d7e4"),
+            )
+        },
+        Judge {
+            warnings: vec!["first".into(), "second".into()],
+            ..judge("profiles", None, Some("3f9a0c12"))
+        },
+        Judge {
+            queued: 1200,
+            max_queued: 5000,
+            running: 3,
+            deadline_misses: 2,
+            ..judge(
+                "waiting",
+                Some("the policy waits for the labels of `vit`"),
+                None,
+            )
+        },
+    ];
+    let text = report.render(now, None);
+    let want = "
+blocklist  spam — version 7, 1 entries
+judge      other — unavailable: blocklist `known` isn't loaded; 2 queued (limit 64), 0 running, 1 deadline miss, policy 81c2d7e4
+judge      profiles — ready, 0 queued (limit 64), 0 running, policy 3f9a0c12
+judge      waiting — unavailable: the policy waits for the labels of `vit`; 1,200 queued (limit 5,000), 3 running, 2 deadline misses
+judge      profiles — warning: first
+judge      profiles — warning: second
+";
+    assert!(text.contains(want), "{want:?} in\n{text}");
+
+    // An older server sends no counts, or no judges at all.
+    let mut json = serde_json::to_value(&report).unwrap();
+    let counts = ["queued", "max_queued", "running", "deadline_misses"];
+    for judge in json["judges"].as_array_mut().unwrap() {
+        let judge = judge.as_object_mut().unwrap();
+        judge.retain(|key, _| !counts.contains(&key.as_str()));
+    }
+    let old: StatusReport = serde_json::from_value(json.clone()).unwrap();
+    let text = old.render(now, None);
+    let want = "\njudge      profiles — ready, policy 3f9a0c12\n";
+    assert!(text.contains(want), "{want:?} in\n{text}");
+    json.as_object_mut().unwrap().remove("judges");
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!(old.judges, []);
 }
 
 #[test]

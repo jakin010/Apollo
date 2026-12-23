@@ -1,17 +1,22 @@
 //! Results worked out again against the thresholds in force now.
 
+use std::sync::Arc;
+
 use apollo_domain::TaskError;
 use apollo_domain::plan::ValueRef;
 use apollo_domain::slot::Unit;
 use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_domain::value::{Classification, Prediction, Sample, Scan, TextOutput, Value};
-use apollo_media::Confirm;
+use apollo_domain::value::{Classification, Confirm, Prediction, Sample, Scan, TextOutput, Value};
+use apollo_media::ConfirmExt;
 
 use crate::ext::ModelConfigExt;
 use crate::runner::{ScanAssembly, ScanView};
 
+use super::fixture::{NODE, judgement, node, plant_judged, plant_policy, screened};
+use crate::tasks::TaskView;
 use crate::tasks::current_thresholds::CurrentThresholds;
 use crate::testing::live::TinyLive;
+use crate::testing::store::Scratch;
 
 /// `vit` fires on label 1 from 0.5 and scans videos with `s` (no
 /// confirmation, the highest score); `quiet` has no trigger; `ocr` reads
@@ -296,4 +301,39 @@ fn a_frame_scan_keeps_its_confirmation_frames_and_matches_the_run_under_the_same
     CurrentThresholds::new(config).apply(&mut task);
 
     assert_eq!(task.results, [stored]);
+}
+
+#[tokio::test]
+async fn a_judge_task_reads_as_in_the_default_view_whatever_its_models_trigger_is_now() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // The policy's screen `spam`, firing now on the label its stored
+        // result scores and didn't fire on.
+        let config = NOW
+            .replace("[models.vit]", "[models.spam]")
+            .replace("model = \"vit\"", "model = \"spam\"");
+        let (live, folders) = TinyLive::new(&config).into_shared();
+        let store = scratch.store();
+        let revision = plant_policy(store.as_ref()).await;
+        let results = [screened(Unit::Field(0), "spam")];
+        plant_judged(store.as_ref(), "judged", &revision, &results).await;
+        let (_scheduler, tasks) = node(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            &live,
+            &folders,
+            NODE,
+        );
+
+        let given = tasks.get(&live, "judged", TaskView::Default).await;
+        let given = given.unwrap().unwrap();
+        assert!(given.task.results[0].triggered.is_empty());
+        assert_eq!(given.task.threshold_version, None);
+        assert!(given.task.judgement == Some(judgement("judged")));
+        assert!(!given.task.field_names.is_empty());
+        let now = tasks
+            .get(&live, "judged", TaskView::CurrentThresholds)
+            .await;
+        assert_eq!(now.unwrap().unwrap(), given, "{}", scratch.name());
+    })
+    .await;
 }

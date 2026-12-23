@@ -8,12 +8,12 @@ use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
-use crate::dto::{Held, TaskInput, Update};
+use crate::dto::{ClaimQuery, Held, TaskInput, Update};
 use crate::store::{
     BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
     TaskStore,
 };
-use crate::{ClaimMode, Delivery, Fence, Lease};
+use crate::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
 
 /// A database file, removed with the returned directory.
 fn temp_config() -> (tempfile::TempDir, SqliteConfig) {
@@ -53,7 +53,7 @@ fn image_input() -> TaskInput {
 async fn create(store: &SqliteStorage, id: &str, token: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
-        .create_task(&task, &image_input(), Some(&lease(token)), None)
+        .create_task(&task, &image_input(), None, Some(&lease(token)), None)
         .await
         .unwrap();
 }
@@ -119,6 +119,17 @@ async fn stores_opened_together_on_a_new_file_all_open_and_migrate() {
 }
 
 #[tokio::test]
+async fn deleted_content_is_overwritten_in_the_file() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let secure_delete: i64 = sqlx::query_scalar("PRAGMA secure_delete")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(secure_delete, 1);
+}
+
+#[tokio::test]
 async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
     let (_dir, config) = temp_config();
     let store = migrated(&config).await;
@@ -177,7 +188,7 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
     drop(store);
     let store = migrated(&config).await;
     let claimable = store
-        .claimable_tasks(ClaimMode::Force, "n", &[], Duration::ZERO, None, 100)
+        .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
         .await
         .unwrap();
     assert_eq!(
@@ -191,7 +202,8 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
         store
             .claim_task("task-1", &lease("second"), ClaimMode::Force, Duration::ZERO)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|claim| claim.attempts),
         Some(1)
     );
     // The run before the restart is read back.
@@ -210,18 +222,20 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
         target: "t://x",
         ttl: Duration::from_secs(30),
     };
-    assert!(
+    assert_eq!(
         store
             .finish_task(
                 "task-1",
-                TaskState::Completed,
-                None,
-                Some(3),
                 Fence::Claim("second"),
-                delivery
+                delivery,
+                &Finish {
+                    threshold_version: Some(3),
+                    ..Finish::new(TaskState::Completed)
+                }
             )
             .await
-            .unwrap()
+            .unwrap(),
+        Finished::Written
     );
     let task = store.get_task("task-1").await.unwrap().unwrap();
     assert_eq!(task.state, TaskState::Completed);
@@ -337,54 +351,51 @@ async fn a_cancel_applies_only_to_an_active_task() {
     assert!(store.request_cancel("task-1").await.unwrap());
     assert!(store.request_cancel("task-1").await.unwrap());
     let claimable = store
-        .claimable_tasks(ClaimMode::Force, "n", &[], Duration::ZERO, None, 100)
+        .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
         .await
         .unwrap();
     assert_eq!(claimable[0].state, TaskState::Cancelled);
-    assert!(
+    assert_eq!(
         store
             .finish_task(
                 "task-1",
-                TaskState::Cancelled,
-                None,
-                None,
                 Fence::Claim("t1"),
-                Delivery::Off
+                Delivery::Off,
+                &Finish::new(TaskState::Cancelled)
             )
             .await
-            .unwrap()
+            .unwrap(),
+        Finished::Written
     );
     assert_eq!(state(&store, "task-1").await, TaskState::Cancelled);
     // Nor is a cancelled task finished otherwise.
-    assert!(
-        !store
+    assert_eq!(
+        store
             .finish_task(
                 "task-1",
-                TaskState::Completed,
-                None,
-                None,
                 Fence::Claim("t1"),
-                Delivery::Off
+                Delivery::Off,
+                &Finish::new(TaskState::Completed)
             )
             .await
-            .unwrap()
+            .unwrap(),
+        Finished::NotHeld
     );
     assert_eq!(state(&store, "task-1").await, TaskState::Cancelled);
 
     // A finished task is never marked.
     create(&store, "task-2", "t2").await;
-    assert!(
+    assert_eq!(
         store
             .finish_task(
                 "task-2",
-                TaskState::Completed,
-                None,
-                None,
                 Fence::Claim("t2"),
-                Delivery::Off
+                Delivery::Off,
+                &Finish::new(TaskState::Completed)
             )
             .await
-            .unwrap()
+            .unwrap(),
+        Finished::Written
     );
     assert!(!store.request_cancel("task-2").await.unwrap());
     assert_eq!(state(&store, "task-2").await, TaskState::Completed);
@@ -407,6 +418,7 @@ async fn only_a_claim_never_handed_back_counts_an_attempt() {
             .claim_task("task-1", &lease(token), ClaimMode::Force, Duration::ZERO)
             .await
             .unwrap()
+            .map(|claim| claim.attempts)
     };
 
     // The first run crashed: its claim was never handed back.
@@ -421,18 +433,17 @@ async fn only_a_claim_never_handed_back_counts_an_attempt() {
     assert_eq!(store.get_task("task-1").await.unwrap().unwrap().attempts, 1);
 
     // A finished task isn't claimed.
-    assert!(
+    assert_eq!(
         store
             .finish_task(
                 "task-1",
-                TaskState::Completed,
-                None,
-                None,
                 Fence::Claim("third"),
-                Delivery::Off
+                Delivery::Off,
+                &Finish::new(TaskState::Completed)
             )
             .await
-            .unwrap()
+            .unwrap(),
+        Finished::Written
     );
     assert_eq!(claim("fourth").await, None);
 }

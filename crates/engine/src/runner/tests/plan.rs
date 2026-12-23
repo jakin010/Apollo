@@ -5,19 +5,22 @@ use std::sync::Arc;
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::model::ModelName;
 use apollo_domain::slot::Unit;
+use apollo_domain::subject::Subject;
 use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_domain::{ErrorKind, Input, MediaKind, TaskError};
 use apollo_storage::Fence;
-use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 
 use super::fixture::{
     TOKEN, TWO_VITS, classification, configured, lease, models_plan, name, planted, ppm, run,
     run_with, stored, unreachable_image, upload, uploads,
 };
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::runner::plan_run::PlanRun;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::{GATED, OCR};
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::Stalled;
@@ -142,10 +145,7 @@ async fn a_task_whose_revision_is_not_stored_runs_nothing() {
         None,
     );
     let input = upload(&tiny, "norev.ppm", &ppm(8, 8, 0), MediaKind::Image);
-    store
-        .create_task(&task, &TaskInput::new(input), Some(&lease()), None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, Some(&lease())).await;
 
     let err = run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN))
         .await
@@ -156,6 +156,25 @@ async fn a_task_whose_revision_is_not_stored_runs_nothing() {
         "task `t-norev` runs the plan revision `no-such-revision`, which is not stored"
     );
     assert!(stored(store.as_ref(), "t-norev").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_over_a_subject_has_no_input_to_run_a_plan_over() {
+    let tiny = TinyLive::new(TWO_VITS);
+    let plan = models_plan(&tiny, &["a"]);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let task = planted(store.as_ref(), "t-subject", &plan, Subject::default()).await;
+        let error = run(store.as_ref(), &tiny, &task, Fence::Claim(TOKEN))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, EngineError::Precondition(m) if m == "task `t-subject` has no stored input"),
+            "{error}"
+        );
+        assert!(stored(store.as_ref(), "t-subject").await.is_empty());
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

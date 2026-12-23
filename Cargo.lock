@@ -127,6 +127,7 @@ dependencies = [
  "apollo-engine",
  "apollo-inference",
  "apollo-media",
+ "apollo-policy",
  "apollo-proto",
  "apollo-server",
  "apollo-storage",
@@ -172,6 +173,7 @@ name = "apollo-config"
 version = "1.0.0"
 dependencies = [
  "apollo-domain",
+ "apollo-policy",
  "dirs 7.0.0",
  "ipnet",
  "serde",
@@ -186,6 +188,7 @@ dependencies = [
 name = "apollo-domain"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "serde",
  "serde_json",
 ]
@@ -199,6 +202,7 @@ dependencies = [
  "apollo-engine",
  "apollo-inference",
  "apollo-media",
+ "apollo-policy",
  "apollo-storage",
  "async-trait",
  "blake3",
@@ -235,6 +239,7 @@ dependencies = [
  "hf-hub",
  "image",
  "libc",
+ "log",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -260,9 +265,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "apollo-policy"
+version = "1.0.0"
+dependencies = [
+ "apollo-domain",
+ "blake3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "apollo-proto"
 version = "1.0.0"
 dependencies = [
+ "apollo-domain",
  "hmac 0.13.0",
  "prost",
  "prost-types",
@@ -281,6 +299,7 @@ dependencies = [
  "apollo-config",
  "apollo-domain",
  "apollo-engine",
+ "apollo-inference",
  "apollo-proto",
  "apollo-storage",
  "async-trait",
@@ -297,6 +316,7 @@ dependencies = [
  "tonic-health",
  "tonic-reflection",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -308,6 +328,7 @@ dependencies = [
  "apollo-domain",
  "async-trait",
  "futures",
+ "log",
  "rustls",
  "serde_json",
  "sqlx",

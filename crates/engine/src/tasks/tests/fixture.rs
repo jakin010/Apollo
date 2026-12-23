@@ -5,16 +5,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
+use apollo_domain::judgement::{
+    Coverage, JudgedLabel, JudgedSet, Judgement, ReviewEntry, ReviewLabel, SetAbout, SetKind,
+    UnitRef,
+};
+use apollo_domain::plan::ValueRef;
+use apollo_domain::privacy::SubjectSecret;
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{
+    RunProfile, SkipReason, StepResult, StepState, Task, TaskKind, TaskState,
+};
+use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::Lease;
-use apollo_storage::dto::TaskInput;
+use apollo_policy::testing::full_policy;
+use apollo_storage::dto::{Finish, Finished, Update};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Delivery, Fence, Lease};
 
 use crate::admission::Admission;
 use crate::live::Live;
 use crate::scheduler::Scheduler;
 use crate::tasks::Tasks;
+use crate::testing;
 use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::stalled::{StallGate, Stalled};
@@ -102,11 +115,143 @@ pub(super) async fn plant_task(
         kind,
     };
     task.revision = revision;
+    store.create_plain(&task, input, lease).await;
+    path
+}
+
+/// Stores the policy that uses every key and returns its revision. Its text
+/// screens are `injection` and `toxicity`, then `spam`.
+pub(super) async fn plant_policy(store: &dyn Storage) -> String {
+    let policy = full_policy();
+    let revision = policy.revision();
     store
-        .create_task(&task, &TaskInput::new(input), lease, None)
+        .put_revision(&revision, policy.to_json().as_bytes())
         .await
         .unwrap();
-    path
+    revision
+}
+
+/// Stores the judge task `id` of `revision`, which nobody holds, with
+/// `results`. The revision isn't stored here.
+pub(super) async fn plant_judge(
+    store: &dyn Storage, id: &str, revision: &str, results: &[(Slot, Update)],
+) {
+    testing::plant_judge(store, id, Some("spam"), revision, None).await;
+    if !results.is_empty() {
+        let wrote = store.write_batch(id, Fence::Unchecked, results).await;
+        assert!(wrote.unwrap(), "the results of `{id}` were not written");
+    }
+}
+
+/// [`plant_judge`], completed with [`judgement`].
+pub(super) async fn plant_judged(
+    store: &dyn Storage, id: &str, revision: &str, results: &[(Slot, Update)],
+) {
+    plant_judge(store, id, revision, results).await;
+    let finish = Finish {
+        judgement: Some(judgement(id)),
+        ..Finish::new(TaskState::Completed)
+    };
+    finish_judge(store, id, &finish).await;
+}
+
+/// Ends the task `id`, which nobody holds, with `finish`.
+pub(super) async fn finish_judge(store: &dyn Storage, id: &str, finish: &Finish) {
+    let finished = store
+        .finish_task(id, Fence::Unchecked, Delivery::Off, finish)
+        .await
+        .unwrap();
+    assert_eq!(finished, Finished::Written, "{id}");
+}
+
+/// A judgement that reached `tier`, with one label and one unit to review.
+pub(super) fn judgement(tier: &str) -> Judgement {
+    let bio = UnitRef::Field("bio".parse().unwrap());
+    Judgement {
+        sets: vec![JudgedSet {
+            id: "harm".into(),
+            kind: SetKind::Multi,
+            about: SetAbout::Content,
+            labels: vec![JudgedLabel {
+                id: "spam".into(),
+                score: Some(0.75),
+                triggered: true,
+                provisional: false,
+                abstained: None,
+                floor_hit: false,
+                partial: false,
+                evidence: None,
+                audited: false,
+                margin: None,
+                audit_probability: None,
+            }],
+            abstained: None,
+        }],
+        review: vec![ReviewEntry {
+            unit: bio,
+            ranked: true,
+            blocklist_hit: false,
+            floor_hit: false,
+            labels: vec![ReviewLabel {
+                set: Some("harm".into()),
+                label: "spam".into(),
+                score: 0.75,
+                triggered: true,
+                partial: false,
+                start: None,
+                end: None,
+            }],
+            injection: None,
+        }],
+        tier: Some(tier.into()),
+        low_coverage: false,
+        coverage: Coverage {
+            total: 2,
+            read: 1,
+            stopped: 1,
+            ..Coverage::default()
+        },
+        policy_revision: "policy-1".into(),
+        model_revision: None,
+        judge_revision: None,
+        secret_id: SubjectSecret::for_try().id().clone(),
+    }
+}
+
+/// A done result of the screen `step` over `unit`, scoring label 1 at 0.9
+/// and firing on nothing.
+pub(super) fn screened(unit: Unit, step: &str) -> (Slot, Update) {
+    let scores = Classification::new(vec![Prediction::new(1, "fires", 0.9)]);
+    screen(
+        unit,
+        step,
+        StepState::Done,
+        Some(Value::Classification(scores)),
+    )
+}
+
+/// A result of the screen `step` over `unit`, skipped by the gate of `by`.
+pub(super) fn gated(unit: Unit, step: &str, by: &str) -> (Slot, Update) {
+    let by = by.parse().unwrap();
+    screen(
+        unit,
+        step,
+        StepState::Skipped(SkipReason::Gated { by }),
+        None,
+    )
+}
+
+/// A screen is named after its model.
+fn screen(unit: Unit, step: &str, state: StepState, value: Option<Value>) -> (Slot, Update) {
+    let name = step.parse().unwrap();
+    let mut result = StepResult::queued(unit, name, step.parse().unwrap(), ValueRef::Input);
+    result.state = state;
+    result.value = value;
+    let slot = Slot::Unit {
+        unit,
+        step: result.step.clone(),
+    };
+    (slot, Update::new(&result, None))
 }
 
 /// `inner` behind a [`Stalled`] store, reported as shared when `shared`.

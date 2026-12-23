@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url};
+use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url, WorkClass};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::{RequestMatch, TaskInput};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::SurrealScratch;
+use apollo_storage::testing::{StorageTestExt, SurrealScratch};
 use apollo_storage::{Fence, Lease, StorageError, TaskCursor, TaskQuery};
 
 use super::{Backend, Raw, on_every_backend};
@@ -128,6 +128,56 @@ async fn plant(backend: &Backend, id: &str, state: TaskState, created_at: Option
     }
 }
 
+/// Replaces a JSON column of the task `id`'s row in `table`, which names the
+/// task in `id_column` on SQLite.
+pub(crate) async fn plant_json(
+    backend: &Backend, table: &str, id_column: &str, id: &str, column: &str, json: &str,
+) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            let planted = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET {column} = ? WHERE {id_column} = ?"
+            )))
+            .bind(json)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+            assert_eq!(planted.rows_affected(), 1);
+        }
+        Raw::Surreal { client, .. } => {
+            let planted: Vec<String> = client
+                .query(format!(
+                    "UPDATE type::record('{table}', $id) SET {column} = $json
+                     RETURN VALUE {column}"
+                ))
+                .bind(("id", id.to_string()))
+                .bind(("json", json.to_string()))
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            assert_eq!(planted, [json]);
+        }
+    }
+}
+
+/// Asserts that nothing `error` prints, nor any error behind it, holds
+/// `marker`.
+pub(crate) fn assert_hides(error: &StorageError, marker: &str) {
+    let mut next: Option<&dyn std::error::Error> = Some(error);
+    while let Some(error) = next {
+        for shown in [
+            error.to_string(),
+            format!("{error:?}"),
+            format!("{error:#?}"),
+        ] {
+            assert!(!shown.contains(marker), "{shown}");
+        }
+        next = error.source();
+    }
+}
+
 /// The stored `cancel_requested` and `updated_at` of `id`.
 async fn cancel_flag(backend: &Backend, id: &str) -> (bool, i64) {
     match &backend.raw {
@@ -231,13 +281,14 @@ async fn a_created_task_and_its_input_read_back_whole() {
             input: Input::Image(Url {
                 main: "https://example.com/a.jpg".into(),
                 fallback: Some("https://backup.example.com/a.jpg".into()),
-            }),
+            })
+            .into(),
             passthrough: BTreeMap::from([("trace".to_string(), "x-1".to_string())]),
         };
         let before = now_secs();
         backend
             .store
-            .create_task(&stored, &input, None, None)
+            .create_task(&stored, &input, None, None, None)
             .await
             .unwrap();
         let read = backend.store.get_task("t1").await.unwrap().unwrap();
@@ -278,13 +329,16 @@ async fn every_input_kind_and_an_empty_task_read_back() {
             let input = TaskInput::new(input);
             backend
                 .store
-                .create_task(&stored, &input, None, None)
-                .await
-                .unwrap();
+                .create_plain(&stored, input.input.clone(), None)
+                .await;
             let read = backend.store.get_task(&id).await.unwrap().unwrap();
             assert_eq!(read.owner, None, "{}", backend.name);
             assert_eq!(read.request_id, None, "{}", backend.name);
             assert_eq!(read.request_hash, None, "{}", backend.name);
+            assert_eq!(read.class, WorkClass::Interactive, "{}", backend.name);
+            assert_eq!(read.judge, None, "{}", backend.name);
+            assert_eq!(read.deadline_at, None, "{}", backend.name);
+            assert_eq!(read.judgement, None, "{}", backend.name);
             assert!(read.metadata.is_empty(), "{}", backend.name);
             assert_eq!(read.threshold_version, None, "{}", backend.name);
             assert_eq!(read.error, None, "{}", backend.name);
@@ -295,6 +349,76 @@ async fn every_input_kind_and_an_empty_task_read_back() {
                 "{}",
                 backend.name
             );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_task_json_that_cant_be_read_is_named_without_its_text() {
+    const MARKER: &str = "secret words";
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        let mut stored = task("t1", None, None);
+        stored.metadata = BTreeMap::from([("k".into(), "v".into())]);
+        let mut input = text_input();
+        input.passthrough = BTreeMap::from([("k".into(), "v".into())]);
+        store
+            .create_task(&stored, &input, None, None, None)
+            .await
+            .unwrap();
+
+        // Per column: wrong types, which serde quotes, and broken syntax.
+        let inputs = [
+            format!(r#""{MARKER}""#),
+            format!(r#"{{"Url":"{MARKER}"}}"#),
+            format!(r#"{{"Text":"{MARKER}"#),
+        ];
+        let maps = [
+            format!(r#""{MARKER}""#),
+            format!(r#"{{"{MARKER}":1}}"#),
+            format!(r#"{{"k":"{MARKER}""#),
+        ];
+        // The input goes last: it is read before the passthrough.
+        for json in &maps {
+            plant_json(
+                &backend, "task_inputs", "task_id", "t1", "passthrough_json", json,
+            )
+            .await;
+            let error = store.task_input("t1").await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "corrupt stored data: task `t1`: its stored passthrough can't be read",
+                "{}: {json}",
+                backend.name
+            );
+            assert_hides(&error, MARKER);
+        }
+        for json in &inputs {
+            plant_json(&backend, "task_inputs", "task_id", "t1", "spec_json", json).await;
+            let error = store.task_input("t1").await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "corrupt stored data: task `t1`: its stored input can't be read",
+                "{}: {json}",
+                backend.name
+            );
+            assert_hides(&error, MARKER);
+        }
+        for json in &maps {
+            plant_json(&backend, "tasks", "id", "t1", "metadata_json", json).await;
+            for error in [
+                store.get_task("t1").await.unwrap_err(),
+                store.list_tasks(&query()).await.unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.to_string(),
+                    "corrupt stored data: task `t1`: its stored metadata can't be read",
+                    "{}: {json}",
+                    backend.name
+                );
+                assert_hides(&error, MARKER);
+            }
         }
     })
     .await;
@@ -320,9 +444,8 @@ async fn a_task_created_terminal_is_finished_at_creation() {
         stored.state = TaskState::Failed;
         backend
             .store
-            .create_task(&stored, &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&stored, text_input().input, None)
+            .await;
         let read = backend.store.get_task("t1").await.unwrap().unwrap();
         assert_eq!(read.state, TaskState::Failed, "{}", backend.name);
         assert_eq!(read.finished_at, Some(read.created_at), "{}", backend.name);
@@ -339,6 +462,7 @@ async fn a_create_stamps_its_lease_and_pin_and_without_them_none() {
             .create_task(
                 &task("t1", None, None),
                 &text_input(),
+                None,
                 Some(&held),
                 Some("node-a"),
             )
@@ -357,9 +481,8 @@ async fn a_create_stamps_its_lease_and_pin_and_without_them_none() {
         );
         backend
             .store
-            .create_task(&task("t2", None, None), &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&task("t2", None, None), text_input().input, None)
+            .await;
         assert_eq!(
             stored_lease(&backend, "t2").await,
             (None, None, None, false),
@@ -376,9 +499,8 @@ async fn a_create_of_a_stored_id_fails_and_changes_nothing() {
         let first = task("t1", Some("alice"), Some("r1"));
         backend
             .store
-            .create_task(&first, &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&first, text_input().input, None)
+            .await;
         let before = backend.store.get_task("t1").await.unwrap();
         // Another request id, so only the id is taken.
         let mut second = task("t1", Some("bob"), Some("r2"));
@@ -388,6 +510,7 @@ async fn a_create_of_a_stored_id_fails_and_changes_nothing() {
             .create_task(
                 &second,
                 &TaskInput::new(Input::Text("other".into())),
+                None,
                 Some(&lease("c")),
                 None,
             )
@@ -425,7 +548,13 @@ async fn a_request_id_is_taken_once_per_owner_also_without_an_owner() {
         let create = async |id: &str, owner: Option<&str>, request_id: Option<&str>| {
             backend
                 .store
-                .create_task(&task(id, owner, request_id), &text_input(), None, None)
+                .create_task(
+                    &task(id, owner, request_id),
+                    &text_input(),
+                    None,
+                    None,
+                    None,
+                )
                 .await
         };
         create("a1", Some("alice"), Some("r1")).await.unwrap();
@@ -461,17 +590,15 @@ async fn task_by_request_gives_the_owners_task_and_its_request_hash() {
             stored.request_hash = Some(format!("hash-{id}"));
             backend
                 .store
-                .create_task(&stored, &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&stored, text_input().input, None)
+                .await;
         }
         let mut no_hash = task("a2", Some("alice"), Some("r2"));
         no_hash.request_hash = None;
         backend
             .store
-            .create_task(&no_hash, &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&no_hash, text_input().input, None)
+            .await;
         let found = async |owner: Option<&str>, request_id: &str| {
             backend
                 .store
@@ -482,7 +609,10 @@ async fn task_by_request_gives_the_owners_task_and_its_request_hash() {
         let matched = |id: &str, hash: Option<&str>| {
             Some(RequestMatch {
                 task_id: id.to_string(),
+                kind: TaskKind::Classify,
+                deleted: false,
                 request_hash: hash.map(str::to_string),
+                secret_id: None,
             })
         };
         assert_eq!(
@@ -507,13 +637,18 @@ async fn a_tombstone_keeps_its_request_id_taken() {
     on_every_backend(|backend| async move {
         backend
             .store
-            .create_task(&task("t1", None, Some("r1")), &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&task("t1", None, Some("r1")), text_input().input, None)
+            .await;
         plant(&backend, "t1", TaskState::Deleted, None).await;
         let error = backend
             .store
-            .create_task(&task("t2", None, Some("r1")), &text_input(), None, None)
+            .create_task(
+                &task("t2", None, Some("r1")),
+                &text_input(),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -538,7 +673,7 @@ async fn create_concurrently(
         let stored = task(&format!("t{round}-{i}"), owner, Some(&request_id));
         tokio::spawn(async move {
             store
-                .create_task(&stored, &text_input(), None, None)
+                .create_task(&stored, &text_input(), None, None, None)
                 .await
                 .map(|()| stored.id)
         })
@@ -610,7 +745,11 @@ async fn concurrent_creates_of_one_id_store_it_once() {
         let creates = (0..8).map(|i| {
             let store = backend.store.clone();
             let stored = task("t1", None, Some(&format!("r{i}")));
-            tokio::spawn(async move { store.create_task(&stored, &text_input(), None, None).await })
+            tokio::spawn(async move {
+                store
+                    .create_task(&stored, &text_input(), None, None, None)
+                    .await
+            })
         });
         let results: Vec<_> = futures::future::join_all(creates)
             .await
@@ -662,7 +801,7 @@ async fn a_create_whose_input_write_fails_leaves_no_row_and_its_request_id_free(
         let stored = task("t1", Some("alice"), Some("r1"));
         let error = backend
             .store
-            .create_task(&stored, &text_input(), Some(&lease("c")), None)
+            .create_task(&stored, &text_input(), None, Some(&lease("c")), None)
             .await
             .unwrap_err();
         assert!(
@@ -703,9 +842,8 @@ async fn a_create_whose_input_write_fails_leaves_no_row_and_its_request_id_free(
         let again = task("t2", Some("alice"), Some("r1"));
         backend
             .store
-            .create_task(&again, &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&again, text_input().input, None)
+            .await;
         assert_eq!(rows(&backend, "t1").await, (0, 0), "{}", backend.name);
         assert_eq!(rows(&backend, "t2").await, (1, 1), "{}", backend.name);
     })
@@ -725,9 +863,8 @@ async fn list_tasks_pages_newest_first_and_leaves_tombstones_out() {
         ] {
             backend
                 .store
-                .create_task(&task(id, None, None), &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task(id, None, None), text_input().input, None)
+                .await;
             plant(&backend, id, TaskState::Queued, Some(at)).await;
         }
         plant(&backend, "t2", TaskState::Deleted, None).await;
@@ -815,15 +952,13 @@ async fn list_tasks_filters_by_owner_and_state() {
         ] {
             backend
                 .store
-                .create_task(&task(id, owner, None), &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task(id, owner, None), text_input().input, None)
+                .await;
         }
         backend
             .store
-            .create_task(&task("n1", None, None), &text_input(), None, None)
-            .await
-            .unwrap();
+            .create_plain(&task("n1", None, None), text_input().input, None)
+            .await;
         plant(&backend, "a2", TaskState::Completed, None).await;
         let ids = async |query: TaskQuery| {
             let mut ids: Vec<String> = backend
@@ -892,9 +1027,8 @@ async fn count_tasks_by_state_counts_each_state_and_leaves_empty_ones_out() {
         for id in ["t1", "t2", "t3", "t4"] {
             backend
                 .store
-                .create_task(&task(id, None, None), &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task(id, None, None), text_input().input, None)
+                .await;
         }
         plant(&backend, "t3", TaskState::Completed, None).await;
         plant(&backend, "t4", TaskState::Deleted, None).await;
@@ -919,14 +1053,12 @@ async fn set_task_state_moves_an_unfinished_task_under_its_claim() {
     on_every_backend(|backend| async move {
         backend
             .store
-            .create_task(
+            .create_plain(
                 &task("t1", None, None),
-                &text_input(),
+                text_input().input,
                 Some(&lease("c1")),
-                None,
             )
-            .await
-            .unwrap();
+            .await;
         let set = async |state: TaskState, fence: Fence<'_>| {
             backend.store.set_task_state("t1", state, fence).await
         };
@@ -983,14 +1115,8 @@ async fn set_task_state_never_moves_a_finished_task() {
         ] {
             backend
                 .store
-                .create_task(
-                    &task(id, None, None),
-                    &text_input(),
-                    Some(&lease("c")),
-                    None,
-                )
-                .await
-                .unwrap();
+                .create_plain(&task(id, None, None), text_input().input, Some(&lease("c")))
+                .await;
             plant(&backend, id, finished, None).await;
             for fence in [Fence::Claim("c"), Fence::Unchecked] {
                 assert!(
@@ -1016,9 +1142,8 @@ async fn a_cancel_request_marks_an_unfinished_task_and_can_be_repeated() {
         for (id, state) in [("t1", TaskState::Queued), ("t2", TaskState::Processing)] {
             backend
                 .store
-                .create_task(&task(id, None, None), &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task(id, None, None), text_input().input, None)
+                .await;
             plant(&backend, id, state, None).await;
             age(&backend, id).await;
             assert!(backend.store.request_cancel(id).await.unwrap());
@@ -1046,9 +1171,8 @@ async fn a_cancel_request_never_touches_a_finished_task() {
         ] {
             backend
                 .store
-                .create_task(&task(id, None, None), &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task(id, None, None), text_input().input, None)
+                .await;
             plant(&backend, id, finished, None).await;
             age(&backend, id).await;
             assert!(
@@ -1076,9 +1200,8 @@ async fn a_cancel_racing_a_finish_never_overwrites_it() {
             let id = format!("t{round}");
             backend
                 .store
-                .create_task(&task(&id, None, None), &text_input(), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task(&id, None, None), text_input().input, None)
+                .await;
             let store = backend.store.clone();
             let cancel_id = id.clone();
             let cancel = tokio::spawn(async move { store.request_cancel(&cancel_id).await });

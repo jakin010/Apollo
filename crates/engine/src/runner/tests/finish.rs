@@ -1,21 +1,24 @@
 //! Finishing a task as its run ended: its state, `threshold_version`, its
 //! one FINISHED event, and the admission places it gives back.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use apollo_domain::cancel::CancelToken;
-use apollo_domain::task::Task;
-use apollo_domain::{MediaKind, TaskError, TaskState};
+use apollo_domain::task::{Task, WorkClass};
+use apollo_domain::{ErrorKind, MediaKind, TaskError, TaskState};
 use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
-use apollo_storage::{Delivery, Fence};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
 
 use super::fixture::{TOKEN, configured, planted, ppm, run, stored, upload, uploads};
 use crate::admission::Admission;
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::live::Live;
+use crate::runner::{RunEnd, RunServices, TaskRun};
 use crate::testing::fail_finish::FailFinish;
 use crate::testing::live::TinyLive;
+use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
 
 /// The plan `classify`: the tiny vit `vit`, which fires on label 1 at any
@@ -33,6 +36,10 @@ const TRIGGERED: &str = r#"
 
 const OPEN: Delivery<'static> = Delivery::Open { target: None };
 
+/// The snapshot of the runs finished here. A finish reads nothing of it, and
+/// building one is slow, so they share it.
+static SNAPSHOT: LazyLock<Arc<Live>> = LazyLock::new(|| TinyLive::new(TRIGGERED).into_shared().0);
+
 /// A task `id` running `classify` over a tiny image, claimed as [`TOKEN`].
 async fn queued(store: &dyn Storage, tiny: &TinyLive, id: &str) -> Task {
     let input = upload(tiny, &format!("{id}.ppm"), &ppm(8, 8, 0), MediaKind::Image);
@@ -42,7 +49,10 @@ async fn queued(store: &dyn Storage, tiny: &TinyLive, id: &str) -> Task {
 /// An admission holding one place for `task`, as submit leaves it.
 fn admitted(task: &Task) -> Admission {
     let admission = Admission::default();
-    admission.hold(&task.id, admission.admit_resumed(&["vit".to_string()]));
+    admission.hold(
+        &task.id,
+        admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+    );
     assert_eq!(admission.in_flight(), 1);
     admission
 }
@@ -54,9 +64,9 @@ async fn finish(
 ) -> Result<Option<TaskState>, EngineError> {
     let cancel = CancelToken::new();
     let uploads = uploads(tiny);
-    PlanRun::new(
+    TaskRun::new(
         store,
-        &tiny.live,
+        Arc::clone(&SNAPSHOT),
         task,
         fence,
         &cancel,
@@ -69,6 +79,21 @@ async fn finish(
 
 fn done() -> RunEnd {
     RunEnd::Done { stopped_by: None }
+}
+
+/// The end of `task`'s run once its deadline passed.
+fn expired(task: &Task) -> RunEnd {
+    RunEnd::Expired(task.deadline_error())
+}
+
+/// The states of `id`'s pending FINISHED events.
+async fn event_states(store: &dyn Storage, id: &str) -> Vec<TaskState> {
+    let events = store.pending_events().await.unwrap();
+    events
+        .into_iter()
+        .filter(|event| event.task_id == id)
+        .map(|event| event.state)
+        .collect()
 }
 
 async fn task_row(store: &dyn Storage, id: &str) -> Task {
@@ -129,6 +154,7 @@ async fn each_run_end_finishes_the_task_in_its_state() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
         let failure = TaskError::inference("the model failed");
+        let overdue = TaskError::new(ErrorKind::Timeout, "the deadline of 5 s passed");
         let cases = [
             ("t-completed", done(), TaskState::Completed, None),
             (
@@ -146,6 +172,12 @@ async fn each_run_end_finishes_the_task_in_its_state() {
                 Some(failure.clone()),
             ),
             ("t-cancelled", RunEnd::Cancelled, TaskState::Cancelled, None),
+            (
+                "t-expired",
+                RunEnd::Expired(overdue.clone()),
+                TaskState::Failed,
+                Some(overdue),
+            ),
         ];
         for (id, end, state, error) in cases {
             let task = queued(store.as_ref(), &tiny, id).await;
@@ -181,6 +213,7 @@ async fn each_run_end_finishes_the_task_in_its_state() {
             [
                 ("t-cancelled", TaskState::Cancelled),
                 ("t-completed", TaskState::Completed),
+                ("t-expired", TaskState::Failed),
                 ("t-failed", TaskState::Failed),
                 ("t-stopped", TaskState::Completed),
             ]
@@ -313,6 +346,147 @@ async fn two_finishes_at_the_same_moment_write_one_event() {
                     state: written[0],
                 }]
             );
+            gave_back_its_places(&admission, &task);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_run_whose_cancel_is_stored_finishes_cancelled_without_an_error() {
+    let tiny = TinyLive::new(TRIGGERED);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let task = queued(store.as_ref(), &tiny, "t-both").await;
+        let admission = admitted(&task);
+        assert!(store.request_cancel("t-both").await.unwrap());
+
+        let finished = finish(
+            store.as_ref(),
+            &tiny,
+            &task,
+            Fence::Claim(TOKEN),
+            expired(&task),
+            &admission,
+            OPEN,
+        )
+        .await;
+
+        let name = scratch.name();
+        assert_eq!(finished.unwrap(), Some(TaskState::Cancelled), "{name}");
+        let stored_task = task_row(store.as_ref(), "t-both").await;
+        assert_eq!(stored_task.state, TaskState::Cancelled, "{name}");
+        assert_eq!(stored_task.error, None, "{name}");
+        assert_eq!(stored_task.threshold_version, Some(0), "{name}");
+        assert_eq!(
+            event_states(store.as_ref(), "t-both").await,
+            [TaskState::Cancelled],
+            "{name}"
+        );
+        gave_back_its_places(&admission, &task);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_run_that_loses_its_claim_once_it_found_the_cancel_writes_nothing() {
+    let tiny = TinyLive::new(TRIGGERED);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let inner = scratch.store();
+        let (store, gate) = Stalled::new(Arc::clone(&inner));
+        let task = queued(inner.as_ref(), &tiny, "t-taken").await;
+        let admission = admitted(&task);
+        assert!(inner.request_cancel("t-taken").await.unwrap());
+        // The first finish finds the cancel; the one after it waits.
+        gate.shut_after("finish_task", false);
+
+        let (finished, ()) = tokio::join!(
+            finish(
+                &store,
+                &tiny,
+                &task,
+                Fence::Claim(TOKEN),
+                expired(&task),
+                &admission,
+                OPEN,
+            ),
+            async {
+                let both_sent = async {
+                    while gate.calls() < 2 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(30), both_sent)
+                    .await
+                    .expect("the second finish");
+                let other = Lease::new("other", "node-b", "process-1", Duration::from_secs(60));
+                let taken = inner
+                    .claim_task("t-taken", &other, ClaimMode::Force, Duration::ZERO)
+                    .await;
+                assert!(taken.unwrap().is_some(), "the claim is taken over");
+                gate.open();
+            }
+        );
+
+        let name = scratch.name();
+        assert_eq!(finished.unwrap(), None, "{name}");
+        let stored_task = task_row(inner.as_ref(), "t-taken").await;
+        assert!(!stored_task.state.is_terminal(), "{name}: {stored_task:?}");
+        assert_eq!(stored_task.error, None, "{name}");
+        assert_eq!(inner.count_pending_events().await.unwrap(), 0, "{name}");
+        gave_back_its_places(&admission, &task);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_cancel_and_an_expired_finish_at_the_same_moment_the_first_stored_decides_the_end() {
+    let tiny = TinyLive::new(TRIGGERED);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        for round in 0..60 {
+            let id = format!("t-meet-{round}");
+            let task = queued(store.as_ref(), &tiny, &id).await;
+            let admission = admitted(&task);
+            // Together, then either one a little later: the cancel by more, as
+            // its write is the quicker one.
+            let (finish_after, cancel_after) = match round % 3 {
+                0 => (0, 0),
+                1 => (0, round * 300),
+                _ => (round * 50, 0),
+            };
+
+            let (finished, cancelled) = tokio::join!(
+                async {
+                    tokio::time::sleep(Duration::from_micros(finish_after)).await;
+                    finish(
+                        store.as_ref(),
+                        &tiny,
+                        &task,
+                        Fence::Claim(TOKEN),
+                        expired(&task),
+                        &admission,
+                        OPEN,
+                    )
+                    .await
+                },
+                async {
+                    tokio::time::sleep(Duration::from_micros(cancel_after)).await;
+                    store.request_cancel(&id).await
+                },
+            );
+
+            let (state, error) = if cancelled.unwrap() {
+                (TaskState::Cancelled, None)
+            } else {
+                (TaskState::Failed, Some(task.deadline_error()))
+            };
+            let what = format!("{id} on {}", scratch.name());
+            assert_eq!(finished.unwrap(), Some(state), "{what}");
+            let stored_task = task_row(store.as_ref(), &id).await;
+            assert_eq!(stored_task.state, state, "{what}");
+            assert_eq!(stored_task.error, error, "{what}");
+            assert_eq!(event_states(store.as_ref(), &id).await, [state], "{what}");
             gave_back_its_places(&admission, &task);
         }
     })

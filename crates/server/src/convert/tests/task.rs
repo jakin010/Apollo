@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, TaskState};
+use apollo_domain::slot::Unit;
+use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, TaskState, WorkClass};
 use apollo_domain::value::Value;
 use apollo_proto as pb;
 
+use super::judgement::judgement;
 use super::step_result::{done, gated, queued};
 use super::value::{pdq_image, scan};
+use crate::convert::judgement::judgement_to_proto;
 use crate::convert::{View, task_to_proto};
 
 /// A finished task whose `nsfw` gate fired: a done scan, a done pdq image,
@@ -85,6 +88,102 @@ fn a_populated_task_carries_every_field_in_each_view() {
         let pdq = pt.results[1].value.as_ref().unwrap();
         assert_eq!((pdq.hashes.len(), pdq.matches.len()), (1, 2), "{view:?}");
     }
+}
+
+#[test]
+fn a_classify_task_is_interactive_without_judge_deadline_or_judgement() {
+    let pt = task_to_proto(finished(), View::Full, 0);
+    assert_eq!(pt.class(), pb::WorkClass::Interactive);
+    assert_eq!(pt.judge, "");
+    assert_eq!(pt.deadline_at, None);
+    assert_eq!(pt.judgement, None);
+}
+
+#[test]
+fn a_judge_task_carries_its_judge_class_and_deadline() {
+    let mut task = Task::new("j1", TaskKind::Judge, "rev-1", RunProfile::Normal, None);
+    task.judge = Some("profiles".parse().unwrap());
+    task.class = WorkClass::Bulk;
+    task.deadline_at = Some(600);
+    let pt = task_to_proto(task, View::Default, 0);
+    assert_eq!(pt.kind(), pb::TaskKind::Judge);
+    assert_eq!(pt.class(), pb::WorkClass::Bulk);
+    assert_eq!(pt.judge, "profiles");
+    assert_eq!(
+        pt.deadline_at,
+        Some(pb::Timestamp {
+            seconds: 600,
+            nanos: 0
+        })
+    );
+}
+
+/// A completed judge over the field `bio` and a text part, whose screen failed.
+pub(super) fn judged() -> Task {
+    let mut task = Task::new("j1", TaskKind::Judge, "rev-1", RunProfile::Normal, None);
+    task.state = TaskState::Completed;
+    task.judgement = Some(judgement());
+    task.field_names = vec!["name".parse().unwrap(), "bio".parse().unwrap()];
+    let screen = |unit, state| {
+        let mut result = queued("toxic", "toxic");
+        result.unit = unit;
+        result.state = state;
+        result
+    };
+    task.results = vec![
+        screen(Unit::Field(1), StepState::Done),
+        screen(Unit::Part(0), StepState::Failed),
+    ];
+    task
+}
+
+#[test]
+fn a_judges_results_come_only_in_the_full_view_and_its_judgement_and_progress_in_each() {
+    for (view, units) in [
+        (View::Default, vec![]),
+        (View::CurrentThresholds, vec![]),
+        (
+            View::Full,
+            vec![pb::unit::Kind::Field("bio".into()), pb::unit::Kind::Part(0)],
+        ),
+    ] {
+        let pt = task_to_proto(judged(), view, 0);
+        let kinds: Vec<_> = pt
+            .results
+            .into_iter()
+            .filter_map(|result| result.unit?.kind)
+            .collect();
+        assert_eq!(kinds, units, "{view:?}");
+        assert_eq!(pt.judgement, Some(judgement_to_proto(judgement())));
+        let progress = pt.progress.unwrap();
+        assert_eq!((progress.steps_done, progress.steps_total), (2, 2));
+    }
+}
+
+#[test]
+fn results_of_fields_carry_the_names_the_task_has() {
+    let mut task = finished();
+    task.results = [Unit::Part(0), Unit::Field(0), Unit::Field(1)]
+        .map(|unit| {
+            let mut result = queued("toxic", "toxic");
+            result.unit = unit;
+            result
+        })
+        .into();
+    task.field_names = vec!["title".parse().unwrap(), "body".parse().unwrap()];
+    let kinds: Vec<_> = task_to_proto(task, View::Default, 0)
+        .results
+        .into_iter()
+        .map(|result| result.unit.and_then(|unit| unit.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Some(pb::unit::Kind::Part(0)),
+            Some(pb::unit::Kind::Field("title".into())),
+            Some(pb::unit::Kind::Field("body".into())),
+        ]
+    );
 }
 
 #[test]

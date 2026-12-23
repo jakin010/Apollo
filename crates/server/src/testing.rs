@@ -249,8 +249,9 @@ impl TasksFixture {
     ) {
         use apollo_domain::slot::Slot;
         use apollo_domain::task::{RunProfile, Task, TaskKind};
-        use apollo_storage::dto::{TaskInput, Update};
-        use apollo_storage::{Delivery, Fence, Lease};
+        use apollo_storage::dto::Update;
+        use apollo_storage::testing::StorageTestExt;
+        use apollo_storage::{Delivery, Fence, Finished, Lease};
         // The plan's revision, stored by a Classify whose task goes at once.
         let revision = self.classify(models, &[1, 2, 3]).await;
         self.engine.delete_task(&revision.id).await.unwrap();
@@ -267,10 +268,7 @@ impl TasksFixture {
         });
         let token = uuid::Uuid::new_v4().to_string();
         let lease = Lease::new(&token, "elsewhere", "p", Duration::from_secs(3600));
-        self.store
-            .create_task(&task, &TaskInput::new(input), Some(&lease), None)
-            .await
-            .unwrap();
+        self.store.create_plain(&task, input, Some(&lease)).await;
         let updates: Vec<(Slot, Update)> = results
             .iter()
             .map(|result| {
@@ -288,9 +286,9 @@ impl TasksFixture {
         if state.is_terminal() {
             let finished = self
                 .store
-                .finish_task(id, state, None, Some(0), Fence::Unchecked, Delivery::Off)
+                .finish_plain(id, state, Some(0), Fence::Unchecked, Delivery::Off)
                 .await;
-            assert!(finished.unwrap(), "the task is finished");
+            assert_eq!(finished, Finished::Written, "the task is finished");
         }
     }
 
@@ -325,31 +323,29 @@ impl TasksFixture {
 
     /// Serves the `Tasks` service on a free local port, unauthenticated: a
     /// client for it, and the sender that stops it.
-    pub(crate) async fn served(
-        &self,
-    ) -> (
-        apollo_proto::tasks_client::TasksClient<tonic::transport::Channel>,
-        oneshot::Sender<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let service = crate::tasks_service(self.engine.clone(), AuthInterceptor::disabled());
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming_shutdown(
-                    tonic::transport::server::TcpIncoming::from(listener),
-                    async {
-                        let _ = stopped.await;
-                    },
-                ),
-        );
-        let client = apollo_proto::tasks_client::TasksClient::connect(format!("http://{addr}"))
-            .await
-            .unwrap();
-        (client, stop)
+    pub(crate) async fn served(&self) -> (TasksClient<Channel>, oneshot::Sender<()>) {
+        serve_tasks(&self.engine).await
     }
+}
+
+/// Serves the `Tasks` service of `engine` on a free local port,
+/// unauthenticated: a client for it, and the sender that stops it.
+pub(crate) async fn serve_tasks(engine: &Engine) -> (TasksClient<Channel>, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let service = crate::tasks_service(engine.clone(), AuthInterceptor::disabled());
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(
+                tonic::transport::server::TcpIncoming::from(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+    );
+    (tasks_client(&format!("http://{addr}")).await, stop)
 }
 
 /// A `Classify` of `data` as an image, for `models`, under `request_id`.

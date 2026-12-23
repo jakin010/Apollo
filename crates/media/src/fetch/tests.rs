@@ -123,6 +123,20 @@ fn assert_redacted(err: &MediaError) {
     }
 }
 
+/// `err` is one source's [`MediaError::TooLarge`], as [`LocalMedia::fetch`]
+/// reports it.
+fn assert_too_large(err: &MediaError) {
+    let MediaError::AllSourcesFailed {
+        errors, too_large, ..
+    } = err
+    else {
+        panic!("expected AllSourcesFailed: {err}");
+    };
+    assert!(*too_large, "{err}");
+    assert!(errors[0].contains(">: too large: "), "{err}");
+    assert!(err.is_content_error() && !err.is_transient(), "{err}");
+}
+
 async fn fetch_one(main: &str, limits: &FetchLimits) -> MediaError {
     let url = Url {
         main: main.into(),
@@ -396,6 +410,7 @@ async fn a_content_length_over_the_cap_error_carries_no_credentials_or_query() {
     };
     let err = fetch_one(&secret_url(port), &limits).await;
     assert!(err.to_string().contains("content-length 100"), "{err}");
+    assert_too_large(&err);
     assert_redacted(&err);
 }
 
@@ -411,7 +426,100 @@ async fn a_streamed_body_over_the_cap_error_carries_no_credentials_or_query() {
     };
     let err = fetch_one(&secret_url(port), &limits).await;
     assert!(err.to_string().contains("download exceeds limit"), "{err}");
+    assert_too_large(&err);
     assert_redacted(&err);
+}
+
+/// How a source of [`the_size_limit_counts_unless_a_retry_could_get_the_content`]
+/// answers.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    Works,
+    TooLarge,
+    NotFound,
+    Unavailable,
+    BadScheme,
+}
+
+impl Answer {
+    async fn url(self) -> String {
+        let response: &[u8] = match self {
+            Answer::Works => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+            Answer::TooLarge => OK_100,
+            Answer::NotFound => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n",
+            Answer::Unavailable => b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+            Answer::BadScheme => return "ftp://example.com/a.png".into(),
+        };
+        format!("http://127.0.0.1:{}/a.png", serve_once(response).await)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Main,
+    Fallback,
+    TooLarge,
+    Transient,
+    Permanent,
+}
+
+#[tokio::test]
+async fn the_size_limit_counts_unless_a_retry_could_get_the_content() {
+    use Answer::*;
+    let limits = FetchLimits {
+        max_download_bytes: Some(10),
+        ..loopback_limits()
+    };
+    for (main, fallback, expected) in [
+        (Works, None, Outcome::Main),
+        (TooLarge, None, Outcome::TooLarge),
+        (NotFound, None, Outcome::Permanent),
+        (Unavailable, None, Outcome::Transient),
+        (BadScheme, None, Outcome::Permanent),
+        (Works, Some(TooLarge), Outcome::Main),
+        (TooLarge, Some(Works), Outcome::Fallback),
+        (TooLarge, Some(TooLarge), Outcome::TooLarge),
+        (TooLarge, Some(NotFound), Outcome::TooLarge),
+        (NotFound, Some(TooLarge), Outcome::TooLarge),
+        (TooLarge, Some(BadScheme), Outcome::TooLarge),
+        (BadScheme, Some(TooLarge), Outcome::TooLarge),
+        (TooLarge, Some(Unavailable), Outcome::Transient),
+        (Unavailable, Some(TooLarge), Outcome::Transient),
+        (NotFound, Some(BadScheme), Outcome::Permanent),
+    ] {
+        let url = Url {
+            main: main.url().await,
+            fallback: match fallback {
+                Some(answer) => Some(answer.url().await),
+                None => None,
+            },
+        };
+        let outcome = match LocalMedia::fetch(&url, &limits).await {
+            Ok(media) if media.used_fallback() => Outcome::Fallback,
+            Ok(_) => Outcome::Main,
+            Err(err) => match (err.is_content_error(), err.is_transient()) {
+                (true, false) => Outcome::TooLarge,
+                (false, true) => Outcome::Transient,
+                (false, false) => Outcome::Permanent,
+                (true, true) => panic!("both a content error and transient: {err}"),
+            },
+        };
+        assert_eq!(outcome, expected, "main {main:?}, fallback {fallback:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_source_refused_by_policy_is_no_content_error() {
+    for url in ["ftp://example.com/a.png", "http://127.0.0.1:1/a.png"] {
+        let err = LocalMedia::resolve(url, &FetchLimits::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, MediaError::Refused(_)), "{url}: {err}");
+        assert!(!err.is_content_error(), "{url}: {err}");
+        let err = fetch_one(url, &FetchLimits::default()).await;
+        assert!(!err.is_content_error(), "{url}: {err}");
+    }
 }
 
 #[tokio::test]

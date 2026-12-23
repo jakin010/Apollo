@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::defaults;
-use crate::values::size_or_default;
+use crate::values::{parse_size, size_or_default};
 
 /// Safety limits on inputs, fetched or uploaded (SSRF and resource guards).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -40,6 +40,10 @@ pub struct LimitsConfig {
     /// Max size of one gRPC request message as it arrives (e.g. `4mb`; `0`
     /// = unlimited). Read at startup only.
     pub max_request_bytes: String,
+    /// Max number of parts in a judge request's subject. At least 1.
+    pub max_subject_parts: u32,
+    /// Max size of a judge request's subject (e.g. `1mb`). Never unlimited.
+    pub max_subject_bytes: String,
 }
 
 impl Default for LimitsConfig {
@@ -58,6 +62,8 @@ impl Default for LimitsConfig {
             max_pixels: defaults::max_pixels(),
             max_text: defaults::max_text(),
             max_request_bytes: defaults::max_request_bytes(),
+            max_subject_parts: defaults::max_subject_parts(),
+            max_subject_bytes: defaults::max_subject_bytes(),
         }
     }
 }
@@ -80,5 +86,55 @@ impl LimitsConfig {
     /// the default cap.
     pub fn request_bytes_limit(&self) -> Option<u64> {
         size_or_default(&self.max_request_bytes, defaults::max_request_bytes)
+    }
+
+    /// `max_subject_bytes` parsed to bytes. `validate` rejects a value that
+    /// doesn't parse and `0`; unvalidated, the first gives the default cap and
+    /// `0` allows nothing.
+    pub fn max_subject_bytes(&self) -> u64 {
+        size_or_default(&self.max_subject_bytes, defaults::max_subject_bytes).unwrap_or(0)
+    }
+
+    /// Collect the problems of the subject limits. `max_text` and
+    /// `max_request_bytes` are only compared with; whether they parse is checked
+    /// elsewhere. The bounds hold only with a judge: they must not refuse a
+    /// config that judges nothing.
+    pub(crate) fn check_subject_limits(&self, has_judges: bool, errs: &mut Vec<String>) {
+        if self.max_subject_parts == 0 {
+            errs.push("limits.max_subject_parts must be at least 1".into());
+        }
+        let subject = match parse_size(&self.max_subject_bytes) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                errs.push(
+                    "limits.max_subject_bytes must be at least 1 byte; a subject is always limited"
+                        .into(),
+                );
+                return;
+            }
+            Err(e) => {
+                errs.push(format!("limits.max_subject_bytes: {e}"));
+                return;
+            }
+        };
+        if !has_judges {
+            return;
+        }
+        if let Ok(Some(text)) = parse_size(&self.max_text)
+            && subject < text
+        {
+            errs.push(format!(
+                "limits.max_subject_bytes ({}) is below limits.max_text ({})",
+                self.max_subject_bytes, self.max_text
+            ));
+        }
+        if let Ok(Some(request)) = parse_size(&self.max_request_bytes)
+            && subject > request
+        {
+            errs.push(format!(
+                "limits.max_subject_bytes ({}) is above limits.max_request_bytes ({})",
+                self.max_subject_bytes, self.max_request_bytes
+            ));
+        }
     }
 }

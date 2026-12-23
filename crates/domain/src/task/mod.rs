@@ -1,5 +1,5 @@
-//! Tasks: the Classify task and its step results, and what every task
-//! shares: states, errors, inputs and their redacted sources.
+//! Tasks: Classify and Judge tasks, their step results, and what every task
+//! shares: states, classes, errors, inputs and their redacted sources.
 
 mod basis;
 mod input;
@@ -16,6 +16,7 @@ mod task_error;
 mod task_kind;
 mod task_state;
 mod url;
+mod work_class;
 
 #[cfg(test)]
 mod tests;
@@ -35,3 +36,4 @@ pub use task_error::{ErrorKind, TaskError};
 pub use task_kind::{ParseTaskKindError, TaskKind};
 pub use task_state::TaskState;
 pub use url::Url;
+pub use work_class::{ParseWorkClassError, WorkClass};

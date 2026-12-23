@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use apollo_config::ModelConfig;
+use apollo_config::{Config, ModelConfig};
+use apollo_domain::model::ModelName;
 
 use super::{ListHandle, RunList};
 use crate::error::EngineError;
@@ -42,6 +43,27 @@ impl Blocklists {
                 "model '{label}': its blocklist '{list}' hasn't loaded from the database yet"
             ))),
         }
+    }
+
+    /// The copies of the database lists that a judge needs of `models`, by
+    /// model. A model without a database list, or not in `config`, has none.
+    pub(crate) fn run_lists<'a>(
+        &self, config: &Config, models: impl Iterator<Item = &'a ModelName>,
+    ) -> Result<BTreeMap<ModelName, RunList>, EngineError> {
+        let mut lists = BTreeMap::new();
+        for name in models {
+            let Some(model) = config.models.get(name.as_str()) else {
+                continue;
+            };
+            let Some(list) = model.database_list().filter(|_| !lists.contains_key(name)) else {
+                continue;
+            };
+            let taken = self.run_list(model, name.as_str()).map_err(|_| {
+                EngineError::JudgeUnavailable(format!("blocklist `{list}` isn't loaded"))
+            })?;
+            lists.extend(taken.map(|taken| (name.clone(), taken)));
+        }
+        Ok(lists)
     }
 
     /// Drop the copies of the lists `keep` is false for.

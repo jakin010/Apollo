@@ -9,10 +9,11 @@ use crate::error::EngineError;
 impl Engine {
     /// Startup recovery, run once before serving: sends the FINISHED events
     /// a crash stranded, resumes the unfinished tasks this node may take (on
-    /// SQLite every one) and, on a shared database, starts the takeover
-    /// loop. A takeover of a claim that was never handed back counts a
-    /// resume attempt. Returns how many tasks it resumed. A caller that stops
-    /// waiting cuts no claim short.
+    /// SQLite every one), then starts the takeover loop, which keeps looking
+    /// for tasks nobody holds and, on a shared database, for those whose
+    /// lease lapsed. A takeover of a claim that was never handed back counts
+    /// a resume attempt. Returns how many tasks it resumed. A caller that
+    /// stops waiting cuts no claim short.
     pub async fn recover(&self) -> Result<usize, EngineError> {
         self.inner.scheduler.recover().await
     }

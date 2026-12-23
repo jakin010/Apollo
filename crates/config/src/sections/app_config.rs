@@ -17,6 +17,10 @@ pub struct AppConfig {
     /// Global ceiling on concurrent in-flight inferences (VRAM budget).
     #[serde(default = "crate::config::defaults::global_max_concurrent")]
     pub max_concurrent: u32,
+    /// How many of those may be bulk work; without it half of
+    /// `max_concurrent`. Read it with [`AppConfig::max_concurrent_bulk`].
+    #[serde(default)]
+    pub max_concurrent_bulk: Option<u32>,
     /// Seconds a model stays resident while idle before being unloaded, unless
     /// the model sets `keep_in_memory`.
     #[serde(default = "crate::config::defaults::idle_timeout")]
@@ -36,10 +40,14 @@ pub struct AppConfig {
     /// New work is rejected with RESOURCE_EXHAUSTED while usage is above this.
     #[serde(default = "crate::config::defaults::max_memory")]
     pub max_memory: String,
-    /// Max items queued or in-flight before submissions are rejected with
-    /// RESOURCE_EXHAUSTED (backpressure). `0` disables the limit.
+    /// Max interactive items queued or in-flight before submissions are
+    /// rejected with RESOURCE_EXHAUSTED (backpressure). `0` disables the
+    /// limit.
     #[serde(default = "crate::config::defaults::max_pending")]
     pub max_pending: u32,
+    /// Like `max_pending`, for bulk work.
+    #[serde(default = "crate::config::defaults::max_pending_bulk")]
+    pub max_pending_bulk: u32,
     /// Max times a failed item is retried before it is marked failed. `0` disables
     /// retries.
     #[serde(default = "crate::config::defaults::max_retries")]
@@ -85,6 +93,13 @@ impl AppConfig {
     pub fn max_memory_bytes(&self) -> Option<u64> {
         size_or_default(&self.max_memory, defaults::max_memory)
     }
+
+    /// The most bulk tasks that run at once: the value set, or half of
+    /// `max_concurrent`, at least 1.
+    pub fn max_concurrent_bulk(&self) -> u32 {
+        self.max_concurrent_bulk
+            .unwrap_or_else(|| (self.max_concurrent / 2).max(1))
+    }
 }
 
 impl Default for AppConfig {
@@ -94,11 +109,13 @@ impl Default for AppConfig {
             port: defaults::port(),
             cache_dir: None,
             max_concurrent: defaults::global_max_concurrent(),
+            max_concurrent_bulk: None,
             idle_timeout: defaults::idle_timeout(),
             log_level: defaults::log_level(),
             config_file: None,
             max_memory: defaults::max_memory(),
             max_pending: defaults::max_pending(),
+            max_pending_bulk: defaults::max_pending_bulk(),
             max_retries: defaults::max_retries(),
             device: defaults::device(),
             node_id: None,

@@ -7,8 +7,8 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{ClaimMode, Lease};
 
 use crate::lifecycle::{Engine, Lifecycle, Phase, Step};
@@ -54,10 +54,7 @@ async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: Option<&Le
         kind: MediaKind::Image,
     };
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), lease, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, lease).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,7 +82,8 @@ async fn shutdown_hands_back_only_its_own_claims() {
             inner
                 .claim_task("mine", &later(), ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "{name}"
         );
@@ -94,7 +92,8 @@ async fn shutdown_hands_back_only_its_own_claims() {
             inner
                 .claim_task("theirs", &later(), ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{name}"
         );
@@ -123,6 +122,7 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
             None,
             NODE.into(),
             lifecycle.clone(),
+            None,
         )
         .unwrap();
         plant(&engine, inner.as_ref(), "t", Some(&crashed())).await;
@@ -169,7 +169,8 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
             inner
                 .claim_task("t", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "only the crash counts an attempt (answer held: {hold_answer})"
         );

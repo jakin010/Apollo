@@ -5,7 +5,8 @@
 //! * [`Client`] — call the `Tasks` service: [`Client::classify`],
 //!   [`Client::classify_stream`], [`Client::classify_stream_bytes`],
 //!   [`Client::get_task`], [`Client::get_task_view`], [`Client::watch_task`],
-//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`];
+//!   [`Client::list_tasks`], [`Client::cancel_task`], [`Client::delete_task`],
+//!   [`Client::judge`], [`Client::judge_subject`], [`Client::delete_subject`];
 //!   the `Catalog` service: [`Client::catalog`];
 //!   and, as a subject in the `blocklist` scope of the server's
 //!   `[auth.scopes]`, the `Blocklist` service: [`Client::create_blocklist`],
@@ -21,12 +22,12 @@
 //!
 //! All protobuf message types are re-exported here, so depending on this crate is
 //! enough — you do not need `apollo-proto` directly. Build requests with the
-//! [`ClassifyRequestExt`] constructors.
+//! [`ClassifyRequestExt`] constructors and with [`JudgeRequestExt`].
 //!
 //! Where things are:
 //!
 //! * `client`  — the client and its builder
-//! * `dto`     — what an upload starts with
+//! * `dto`     — what an upload starts with, and a subject with its media
 //! * `ext`     — request constructors and connection setup
 //! * `webhook` — the receiver
 //!
@@ -46,6 +47,50 @@
 //!     for result in &task.results {
 //!         println!("{}: {:?} fired on {:?}", result.step, result.value, result.triggered);
 //!     }
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! Judge a subject with its media in one call. When it fails after the first
+//! media was started, the error names the media tasks: send the same
+//! submission again, or delete them.
+//!
+//! ```no_run
+//! # async fn ex(client: apollo_client::Client, photo: Vec<u8>) -> Result<(), apollo_client::ClientError> {
+//! use apollo_client::{
+//!     ClientError, JudgeRequest, JudgeRequestExt, MediaKind, StreamInit, SubjectMedia,
+//!     SubjectSubmission,
+//! };
+//!
+//! let request = JudgeRequest::subject("profiles", "user-42")
+//!     .field("bio", "I paint boats.")
+//!     .text_part("post-1", "post", "New boat, new paint.")
+//!     .request_id("user-42-v1")
+//!     .wait_seconds(60);
+//! let init = StreamInit::models(MediaKind::Image, ["nsfw"]);
+//! let media = [SubjectMedia::upload("photo-1", "photo", init, photo)];
+//! let submission = SubjectSubmission::new(request, media);
+//!
+//! let mut judged = client.judge_subject(submission.clone()).await;
+//! if matches!(judged, Err(ClientError::JudgeSubject { .. })) {
+//!     // Repeats nothing that was done already.
+//!     judged = client.judge_subject(submission).await;
+//! }
+//! match judged {
+//!     Ok(task) => {
+//!         if let Some(judgement) = task.judgement {
+//!             println!("tier: {}", judgement.tier);
+//!         }
+//!     }
+//!     Err(ClientError::JudgeSubject { source, media_tasks }) => {
+//!         // No Judge task is known to refer to them, so `delete_subject` may not
+//!         // find them.
+//!         for id in media_tasks {
+//!             client.delete_task(id).await?;
+//!         }
+//!         return Err(*source);
+//!     }
+//!     Err(error) => return Err(error),
 //! }
 //! # Ok(()) }
 //! ```
@@ -76,23 +121,30 @@ mod ext;
 mod webhook;
 
 pub use client::{Client, ClientBuilder};
-pub use dto::StreamInit;
+pub use dto::{MediaSource, StreamInit, SubjectMedia, SubjectSubmission};
 pub use error::ClientError;
-pub use ext::ClassifyRequestExt;
+pub use ext::{ClassifyRequestExt, JudgeRequestExt};
 pub use webhook::{WebhookHandler, WebhookReceiver, serve_webhook, serve_webhook_with_shutdown};
 
 // Re-export the wire types so downstreams don't need to depend on `apollo-proto`.
 pub use apollo_proto::{
-    Ack, AddTaskHashesRequest, BlockedHash, BlocklistInfo, CatalogModel, CatalogReply,
-    Classification, ClassifyRequest, Error, ErrorType, Label, ListHashesRequest,
-    ListHashesResponse, ListMatch, ListTasksReply, ListTasksRequest, ListVersions, MediaKind,
-    ModelList, PerceptualHash, Prediction, Progress, RunProfile, Sample, Scan, Segment, Source,
-    StepResult, StepState, Task, TaskEvent, TaskEventType, TaskKind, TaskState, TaskView,
-    TextOutput, TimedText, Timestamp, Unit, Value, WatchEvent, WriteHashesResponse,
+    AbstainReason, Ack, AddTaskHashesRequest, AttributeType, AttributeValue, BlockedHash,
+    BlocklistInfo, CatalogAttribute, CatalogJudge, CatalogModel, CatalogReply, CatalogSet,
+    Classification, ClassifyRequest, Coverage, DecidingEvidence, DeleteSubjectReply,
+    DeleteSubjectRequest, Error, ErrorType, JudgeRequest, JudgeState, JudgedLabel, JudgedSet,
+    Judgement, Label, ListHashesRequest, ListHashesResponse, ListMatch, ListTasksReply,
+    ListTasksRequest, ListVersions, MediaKind, ModelList, Part, PerceptualHash, Prediction,
+    Progress, ReadState, ReviewEntry, ReviewLabel, RunProfile, Sample, Scan, Segment, SetAbout,
+    SetKind, Source, StepResult, StepState, SubjectField, Task, TaskEvent, TaskEventType, TaskKind,
+    TaskState, TaskView, TextOutput, TimedText, Timestamp, Unit, UnitRef, Unread, Value,
+    WatchEvent, WorkClass, WriteHashesResponse,
 };
 // The oneofs of the wire messages: a request's `Plan`, a source's `Content`,
-// a unit's `Kind`, a value's `Output`, a watch event's `Event`.
-pub use apollo_proto::{classify_request, source, unit, value, watch_event};
+// a part's `Content`, an attribute's `Value`, the `Kind` of a unit and of a
+// unit reference, a value's `Output`, a watch event's `Event`.
+pub use apollo_proto::{
+    attribute_value, classify_request, part, source, unit, unit_ref, value, watch_event,
+};
 
 /// The webhook signing scheme (header names, parsing them, the secret that signs
 /// and verifies), for verifying

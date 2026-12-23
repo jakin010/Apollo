@@ -1,3 +1,4 @@
+use apollo_policy::ModelTrigger;
 use serde::{Deserialize, Serialize};
 
 /// `[models.<label>.trigger]` — what counts as this model firing.
@@ -10,4 +11,11 @@ pub struct TriggerConfig {
     pub labels: Vec<u32>,
     #[serde(default = "crate::config::defaults::trigger_threshold")]
     pub threshold: f32,
+}
+
+impl From<TriggerConfig> for ModelTrigger {
+    fn from(config: TriggerConfig) -> Self {
+        let TriggerConfig { labels, threshold } = config;
+        Self { labels, threshold }
+    }
 }

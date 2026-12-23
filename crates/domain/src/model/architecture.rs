@@ -1,5 +1,5 @@
 //! `Architecture` (the model family), and what a model takes and gives
-//! (`ModelInput`, `OutputKind`).
+//! (`ModelInput`, `OutputKind`, `Scale`).
 
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,21 @@ impl Architecture {
             | Architecture::DebertaV2 => OutputKind::Classification,
         }
     }
+
+    /// What the architecture's scores mean, or `None` when it gives none.
+    pub fn scale(self) -> Option<Scale> {
+        match self {
+            Architecture::Pdq => Some(Scale::Similarity),
+            Architecture::Vit
+            | Architecture::Siglip
+            | Architecture::Bert
+            | Architecture::Distilbert
+            | Architecture::XlmRoberta
+            | Architecture::Modernbert
+            | Architecture::DebertaV2 => Some(Scale::Probability),
+            Architecture::PaddleocrVl => None,
+        }
+    }
 }
 
 /// What a model takes.
@@ -94,4 +109,13 @@ pub enum OutputKind {
     Classification,
     /// The text it reads, with no labels (OCR).
     Text,
+}
+
+/// What a model's scores mean. Scores on different scales can't be compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scale {
+    /// How likely the label holds.
+    Probability,
+    /// How close the input is to a listed one.
+    Similarity,
 }

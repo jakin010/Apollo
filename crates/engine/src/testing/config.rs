@@ -21,6 +21,76 @@ pub(crate) const CLASSIFY: &str = r#"
     steps = [{ model = "vit" }]
 "#;
 
+/// A config whose `classify` runs `other`, and that has no `vit`.
+pub(crate) const WITHOUT_VIT: &str = r#"
+    [models.other]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.classify.stages]]
+    steps = [{ model = "other" }]
+"#;
+
+/// `classify` on the tiny vit `vit`, the tiny bert `bert` (0 = ok, 1 =
+/// toxic), and the rule judge `profiles` over both, whose policy is
+/// [`PROFILES_POLICY`].
+pub(crate) const JUDGED: &str = r#"
+    [models.vit]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    [models.bert]
+    architecture = "bert"
+    path = "{models}/bert"
+    id2label = { 0 = "ok", 1 = "toxic" }
+
+    [[plans.classify.stages]]
+    steps = [{ model = "vit" }]
+
+    [judges.profiles]
+    policy = "profiles.toml"
+"#;
+
+/// The policy of [`JUDGED`], without warnings: `bert` screens the field `bio`
+/// and posts, and an image needs a result of `vit`.
+pub(crate) const PROFILES_POLICY: &str = r#"
+    fields = ["bio"]
+    roles = ["post"]
+
+    [[screens.text.stages]]
+    steps = [{ model = "bert" }]
+    [screens.image]
+    require = [{ model = "vit" }]
+
+    [[tiers]]
+    name = "review"
+    min_severity = 30
+
+    [[sets]]
+    id = "conduct"
+    kind = "multi"
+    about = "content"
+    [[sets.labels]]
+    id = "nudity"
+    definition = "Shows a naked person."
+    severity = 50
+    review_from = 0.5
+    evidence = [{ model = "vit", label = "nsfw", trigger = 0.85 }]
+    [[sets.labels]]
+    id = "harassment"
+    definition = "Attacks a person."
+    severity = 60
+    review_from = 0.6
+    evidence = [{ model = "bert", label = "toxic", trigger = 0.8 }]
+"#;
+
+/// [`PROFILES_POLICY`] with `from` replaced by `to`.
+pub(crate) fn policy_with(from: &str, to: &str) -> String {
+    assert!(PROFILES_POLICY.contains(from), "{from}");
+    PROFILES_POLICY.replace(from, to)
+}
+
 /// The tiny vits `zeta` and `alpha` in the plan `ordered`, `zeta` first:
 /// the plan's order is not its steps' names' order. `zeta` fires on both
 /// labels at any score.
@@ -96,11 +166,15 @@ pub(crate) const PDQ: &str = r#"
 
 /// `toml` with [`MODELS`] as `models`, and the database and cache directory
 /// in `dir`. The toml's other `[database]` settings (its lease, say) stay.
+/// Every judge gets [`PROFILES_POLICY`], whatever file it names.
 pub(crate) fn config_in(dir: &Path, models: &Path, toml: &str) -> Config {
     // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
     apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
     let toml = toml.replace(MODELS, &models.to_string_lossy());
     let mut config = toml.parse::<Config>().unwrap();
+    for judge in config.judges.values_mut() {
+        judge.set_policy_text(PROFILES_POLICY);
+    }
     config.validate().unwrap();
     config.database = DatabaseConfig {
         backend: Backend::Sqlite,

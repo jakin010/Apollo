@@ -3,24 +3,24 @@
 //! for them, reloads, loads and the stop.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::model::ModelLabels;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::value::Value;
 use apollo_domain::{MediaKind, TaskState};
 use apollo_inference::testing::{FakeHub, REPO, add_to_cache, tiny_vit_config, tiny_vit_weights};
+use tracing::Level;
 
 use crate::error::EngineError;
-use crate::lifecycle::{Engine, Lifecycle};
+use crate::lifecycle::{BuildHooks, Engine, Lifecycle};
 use crate::live::LabelState;
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::config_in;
-use crate::testing::{HeldLoad, ppm, wait_within};
+use crate::testing::{HeldLoad, Logs, ppm, wait_within};
 use crate::workers::LoadHook;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -30,50 +30,6 @@ const REPO_CONFIG: &[u8] = br#"{"id2label": {"0": "normal", "1": "nsfw"}, "hidde
 
 /// Longer than a test engine's longest wait between two attempts.
 const PAST_A_RETRY: Duration = Duration::from_millis(1200);
-
-/// The log lines written while it lives, on this thread (a `#[tokio::test]`
-/// runs the engine's tasks on it too).
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let logs = Self::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
-    }
-
-    fn lines(&self, containing: &str) -> Vec<String> {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .lines()
-            .filter(|line| line.contains(containing))
-            .map(str::to_string)
-            .collect()
-    }
-}
-
-impl Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
 
 /// `toml` with its database in `dir`, and the fake Hub's cache.
 fn config(dir: &tempfile::TempDir, fake: &FakeHub, toml: &str) -> Config {
@@ -101,8 +57,12 @@ async fn engine_with_hook(
         None,
         "node".into(),
         lifecycle,
-        load_hook,
-        Some(fake.endpoint().to_string()),
+        BuildHooks {
+            load_hook,
+            hub_endpoint: Some(fake.endpoint().to_string()),
+            ..Default::default()
+        },
+        None,
     )
     .unwrap()
 }
@@ -208,6 +168,7 @@ async fn classify(engine: &Engine, plan: &str) -> Result<String, EngineError> {
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -274,7 +235,7 @@ async fn labels_arriving_after_start_check_the_stop_ifs_waiting_for_them() {
 
 #[tokio::test]
 async fn a_failing_hub_warns_and_the_labels_appear_once_it_recovers() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[("config.json", 503)]);
     let toml = format!("{}{}", vit("a"), vit("b"));
@@ -302,7 +263,7 @@ async fn a_failing_hub_warns_and_the_labels_appear_once_it_recovers() {
 
 #[tokio::test]
 async fn a_hub_that_never_answers_counts_as_a_failure_and_the_labels_appear_once_it_answers() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[]);
     fake.hang("config.json");
@@ -405,7 +366,7 @@ async fn removing_every_model_on_a_repo_drops_its_download() {
 
 #[tokio::test]
 async fn a_reload_that_leaves_a_model_unchanged_starts_no_download() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     // No usable labels: not retried, so nothing runs once that's known.
     let fake = FakeHub::new(&[], &[]);
@@ -424,7 +385,7 @@ async fn a_reload_that_leaves_a_model_unchanged_starts_no_download() {
 
 #[tokio::test]
 async fn shutdown_with_a_retry_pending_ends_without_waiting_for_it() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[("config.json", 503)]);
     let engine = engine(&dir, &fake, &vit("a")).await;
@@ -457,7 +418,7 @@ async fn a_repo_id2label_that_breaks_the_rules_warns_and_is_not_retried() {
         (br#"{"id2label": {"0": "a", "1": "a"}}"#, "'a'"),
     ];
     for (body, why) in cases {
-        let (logs, _guard) = Logs::capture();
+        let (logs, _guard) = Logs::capture(Level::INFO);
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeHub::new(&[], &[]);
         fake.serve("config.json", body);
@@ -478,7 +439,7 @@ async fn a_repo_id2label_that_breaks_the_rules_warns_and_is_not_retried() {
 
 #[tokio::test]
 async fn an_unused_labels_file_is_logged_at_start_and_when_a_reload_adds_or_changes_its_model() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[]);
     let missing = dir.path().join("missing.json");
@@ -526,7 +487,7 @@ async fn an_unused_labels_file_is_logged_at_start_and_when_a_reload_adds_or_chan
 
 #[tokio::test]
 async fn a_load_lists_its_repo_s_labels_as_it_returns_and_stops_the_retry() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[("config.json", 503)]);
     let toml = format!("{}{}", vit("a"), vit("b"));
@@ -595,7 +556,7 @@ async fn a_load_that_ends_after_its_model_moved_to_another_revision_lists_nothin
 
 #[tokio::test]
 async fn a_load_after_the_labels_are_known_changes_nothing() {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[]);
     fake.serve("config.json", REPO_CONFIG);
@@ -660,7 +621,7 @@ async fn a_pinned_model_whose_preload_fails_leaves_the_repo_s_download_running()
 #[tokio::test]
 async fn a_repo_id2label_that_repeats_a_name_runs_under_its_names_and_lists_no_labels_with_one_warning()
  {
-    let (logs, _guard) = Logs::capture();
+    let (logs, _guard) = Logs::capture(Level::INFO);
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeHub::new(&[], &[]);
     // ImageNet names two classes `crane`.

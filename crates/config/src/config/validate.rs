@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 impl Config {
+    /// `secret`, which a server is to run this config with; an error when a
+    /// judge needs one and there is none. [`Config::validate`] doesn't ask
+    /// for it: a policy can be checked without one.
+    pub fn require_subject_secret<T>(&self, secret: Option<T>) -> Result<Option<T>, ConfigError> {
+        match self.judges.keys().next() {
+            Some(judge) if secret.is_none() => Err(ConfigError::NoSubjectSecret(judge.clone())),
+            _ => Ok(secret),
+        }
+    }
+
     /// Collect all problems; `Ok` only if there are none.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errs: Vec<String> = Vec::new();
@@ -31,6 +41,13 @@ impl Config {
         for (name, plan) in &self.plans {
             if let Err(e) = plan.compile(name, &catalog) {
                 errs.push(e.to_string());
+            }
+        }
+
+        if !self.judges.is_empty() {
+            let facts = self.facts_with(&catalog);
+            for (name, judge) in &self.judges {
+                judge.validate(name, &facts, &mut errs);
             }
         }
 
@@ -116,6 +133,15 @@ impl Config {
         if self.app.max_concurrent == 0 {
             errs.push("app.max_concurrent must be at least 1".into());
         }
+        let (total, bulk) = (self.app.max_concurrent, self.app.max_concurrent_bulk);
+        if bulk == Some(0) {
+            errs.push("app.max_concurrent_bulk must be at least 1".into());
+        }
+        if let Some(bulk) = bulk.filter(|bulk| *bulk > total) {
+            errs.push(format!(
+                "app.max_concurrent_bulk must be at most app.max_concurrent ({total}), got {bulk}"
+            ));
+        }
         let level = self.app.log_level.as_str();
         if !["trace", "debug", "info", "warn", "error"]
             .contains(&level.to_ascii_lowercase().as_str())
@@ -137,9 +163,11 @@ impl Config {
             ("limits.max_request_bytes", &self.limits.max_request_bytes),
         ] {
             if let Err(e) = crate::values::parse_size(value) {
-                errs.push(format!("{key}: {e}"));
+                errs.push(format!("{key}: {e}; `0` means no limit"));
             }
         }
+        self.limits
+            .check_subject_limits(!self.judges.is_empty(), &mut errs);
 
         if let Some(retention) = &self.database.retention
             && let Err(e) = Self::check_retention(retention)

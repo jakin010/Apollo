@@ -4,13 +4,13 @@ use std::time::{Duration, SystemTime};
 
 use apollo_domain::slot::Slot;
 use apollo_domain::task::{Input, MediaKind, RunProfile, StepState, Task, TaskKind};
-use apollo_domain::value::{Classification, Prediction, Sample, Value};
-use apollo_domain::{SystemTimeExt, TaskState};
+use apollo_domain::value::{Classification, Prediction, Sample, TextOutput, Value};
+use apollo_domain::{SystemTimeExt, TaskError, TaskState};
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::dto::{DeletedTask, TaskInput, TaskQuery, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
-use apollo_storage::{ClaimMode, Delivery, Fence, Held, Renewal};
+use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
+use apollo_storage::{ClaimMode, ClaimQuery, Delivery, Fence, Finish, Finished, Held, Renewal};
 
 use super::results::{TOKEN, claimed_task, lease, slot};
 use super::{Backend, Raw, on_every_backend};
@@ -40,6 +40,62 @@ fn done(content_hash: Option<&str>) -> Update {
     }
 }
 
+/// A finished result holding `text`, of no content hash.
+fn read(text: &TextOutput) -> Update {
+    Update {
+        value: Some(Value::Text(text.clone())),
+        ..done(None)
+    }
+}
+
+/// A video's text of several parts, one of them twice.
+fn video_text() -> TextOutput {
+    TextOutput::from_frames([
+        (0.0, "first caption"),
+        (1.0, "second caption"),
+        (2.0, ""),
+        (3.0, "first caption"),
+    ])
+}
+
+/// Replaces the stored output of the task `id`'s `step` on `part` by hand.
+pub(crate) async fn plant_output(
+    backend: &Backend, id: &str, part: u32, step: &str, output_json: &str,
+) {
+    let unit = format!("part:{part}");
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            let planted = sqlx::query(
+                "UPDATE results SET output_json = ? WHERE task_id = ? AND unit = ? AND step = ?",
+            )
+            .bind(output_json)
+            .bind(id)
+            .bind(unit)
+            .bind(step)
+            .execute(pool)
+            .await
+            .unwrap();
+            assert_eq!(planted.rows_affected(), 1);
+        }
+        Raw::Surreal { client, .. } => {
+            let planted: Vec<String> = client
+                .query(
+                    "UPDATE type::record('results', [$id, $unit, $step])
+                     SET output_json = $output RETURN VALUE output_json",
+                )
+                .bind(("id", id.to_string()))
+                .bind(("unit", unit))
+                .bind(("step", step.to_string()))
+                .bind(("output", output_json.to_string()))
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            assert_eq!(planted, [output_json]);
+        }
+    }
+}
+
 fn running() -> Update {
     Update {
         state: StepState::Running,
@@ -65,64 +121,47 @@ fn frames(indexes: impl IntoIterator<Item = u32>) -> Vec<Sample> {
 /// Creates the task `id`, unclaimed, reading `input`.
 async fn task_reading(store: &dyn Storage, id: &str, input: Input) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), None, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, None).await;
 }
 
 /// Creates the task `id` claimed as `token` on a store of its own.
 async fn claimed_on(store: &dyn Storage, id: &str, token: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("t".into())),
-            Some(&lease(token)),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), Some(&lease(token)))
+        .await;
 }
 
-/// How many records of the task `id` each of `task_inputs`, `results`,
-/// `samples` and `outbox` holds.
-async fn rows_of(backend: &Backend, id: &str) -> [i64; 4] {
-    match &backend.raw {
-        Raw::Sqlite { pool, .. } => {
-            let mut counts = [0; 4];
-            for (count, table) in counts
-                .iter_mut()
-                .zip(["task_inputs", "results", "samples", "outbox"])
-            {
-                *count = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT COUNT(*) FROM {table} WHERE task_id = ?"
-                )))
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
-            }
-            counts
-        }
-        Raw::Surreal { client, .. } => {
-            let counts: Vec<i64> = client
-                .query(
-                    "RETURN [
-                        array::len((SELECT VALUE id FROM task_inputs WHERE task_id = $id)),
-                        array::len((SELECT VALUE id FROM results WHERE task_id = $id)),
-                        array::len((SELECT VALUE id FROM samples WHERE task_id = $id)),
-                        array::len((SELECT VALUE id FROM outbox WHERE task_id = $id))
-                    ]",
-                )
+/// The tables that hold a task's data, in the order of [`rows_of`].
+const TASK_TABLES: [&str; 6] = [
+    "task_inputs", "results", "samples", "outbox", "judgements", "task_refs",
+];
+
+/// How many records of the task `id` each of [`TASK_TABLES`] holds.
+pub(crate) async fn rows_of(backend: &Backend, id: &str) -> [i64; 6] {
+    let mut counts = [0; 6];
+    for (count, table) in counts.iter_mut().zip(TASK_TABLES) {
+        *count = match &backend.raw {
+            Raw::Sqlite { pool, .. } => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE task_id = ?"
+            )))
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            Raw::Surreal { client, .. } => client
+                .query(format!(
+                    "RETURN array::len((SELECT VALUE id FROM {table} WHERE task_id = $id))"
+                ))
                 .bind(("id", id.to_string()))
                 .await
                 .unwrap()
-                .take(0)
-                .unwrap();
-            [counts[0], counts[1], counts[2], counts[3]]
-        }
+                .take::<Option<i64>>(0)
+                .unwrap()
+                .unwrap(),
+        };
     }
+    counts
 }
 
 /// Sets the state of the task `id` by hand, writing nothing else.
@@ -141,6 +180,29 @@ async fn plant_state(backend: &Backend, id: &str, state: &str) {
                 .query("UPDATE type::record('tasks', $id) SET state = $state")
                 .bind(("id", id.to_string()))
                 .bind(("state", state.to_string()))
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+        }
+    }
+}
+
+/// Sets when the task `id` was last updated by hand, writing nothing else.
+async fn plant_updated_at(backend: &Backend, id: &str, updated_at: i64) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => {
+            sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
+                .bind(updated_at)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        Raw::Surreal { client, .. } => {
+            client
+                .query("UPDATE type::record('tasks', $id) SET updated_at = $updated_at")
+                .bind(("id", id.to_string()))
+                .bind(("updated_at", updated_at))
                 .await
                 .and_then(surrealdb::IndexedResults::check)
                 .unwrap();
@@ -169,7 +231,7 @@ async fn url_hint(backend: &Backend, url_hash: &str) -> Option<String> {
 async fn claimable(store: &dyn Storage, id: &str) -> bool {
     for mode in [ClaimMode::Open, ClaimMode::Expired, ClaimMode::Force] {
         let found = store
-            .claimable_tasks(mode, "node-a", &[], Duration::ZERO, None, 100)
+            .claimable_tasks(&ClaimQuery::new(mode, "node-a", Duration::ZERO, 100))
             .await
             .unwrap();
         if found.iter().any(|c| c.id == id) {
@@ -200,13 +262,14 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             Some("deleter".into()),
         );
         task.request_id = Some("req-d".into());
+        task.request_hash = Some("hash-d".into());
         task.metadata.insert("record".into(), "7".into());
         let input = TaskInput::new(Input::Bytes {
             path: "/uploads/d1.bin".into(),
             kind: MediaKind::Image,
         });
         store
-            .create_task(&task, &input, Some(&lease(TOKEN)), Some("node-a"))
+            .create_task(&task, &input, None, Some(&lease(TOKEN)), Some("node-a"))
             .await
             .unwrap();
         let batch = [
@@ -259,11 +322,14 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
         assert_eq!(tomb.created_at, before.created_at, "{name}");
         assert!(tomb.updated_at >= before.updated_at, "{name}");
         assert_eq!(tomb.finished_at, None, "{name}");
+        assert_eq!(tomb.request_hash, None, "{name}");
         // The key still finds it.
         let found = store.task_by_request(Some("deleter"), "req-d").await;
-        assert_eq!(found.unwrap().unwrap().task_id, "d1", "{name}");
+        let found = found.unwrap().unwrap();
+        assert_eq!(found.task_id, "d1", "{name}");
+        assert_eq!(found.request_hash, None, "{name}");
         // Its data is gone.
-        assert_eq!(rows_of(&backend, "d1").await, [0; 4], "{name}");
+        assert_eq!(rows_of(&backend, "d1").await, [0; 6], "{name}");
         assert!(store.task_input("d1").await.unwrap().is_none(), "{name}");
         assert!(store.results("d1").await.unwrap().is_empty(), "{name}");
         assert!(store.load_samples("d1", &scan).await.unwrap().is_empty());
@@ -298,10 +364,9 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
         );
         for finish in [fence, Fence::Unchecked] {
             let finished = store
-                .finish_task("d1", TaskState::Completed, None, None, finish, OPEN)
-                .await
-                .unwrap();
-            assert!(!finished, "{name}");
+                .finish_plain("d1", TaskState::Completed, None, finish, OPEN)
+                .await;
+            assert_eq!(finished, Finished::NotHeld, "{name}");
         }
         for state in [TaskState::Queued, TaskState::Processing] {
             assert!(!store.set_task_state("d1", state, fence).await.unwrap());
@@ -325,7 +390,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
         assert_eq!(store.release_claims(&[held]).await.unwrap(), 0, "{name}");
         assert!(!claimable(store, "d1").await, "{name}");
         // Nothing came back.
-        assert_eq!(rows_of(&backend, "d1").await, [0; 4], "{name}");
+        assert_eq!(rows_of(&backend, "d1").await, [0; 6], "{name}");
         assert!(!cached(&backend, "c1", "main").await, "{name}");
         assert_eq!(url_hint(&backend, "u1").await, None, "{name}");
         assert_eq!(store.get_task("d1").await.unwrap().unwrap(), tomb, "{name}");
@@ -338,6 +403,135 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
         );
         assert_eq!(store.get_task("d1").await.unwrap().unwrap(), tomb, "{name}");
         assert_eq!(store.delete_task("missing").await.unwrap(), None, "{name}");
+
+        // Nor does a finished task's tombstone keep how it ended.
+        let error = TaskError::fetch("no answer from https://example.com/a.png");
+        for (id, state, error) in [
+            ("completed", TaskState::Completed, None),
+            ("failed", TaskState::Failed, Some(&error)),
+        ] {
+            let mut task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+            task.request_id = Some(format!("req-{id}"));
+            task.request_hash = Some(format!("hash-{id}"));
+            store
+                .create_plain(&task, Input::Text("t".into()), None)
+                .await;
+            let finished = store
+                .finish_task(
+                    id,
+                    Fence::Unchecked,
+                    OPEN,
+                    &Finish {
+                        error: error.cloned(),
+                        threshold_version: Some(7),
+                        ..Finish::new(state)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(finished, Finished::Written, "{name}: {id}");
+            let before = store.get_task(id).await.unwrap().unwrap();
+            assert_eq!(before.request_hash, task.request_hash, "{name}: {id}");
+            assert_eq!(before.error.as_ref(), error, "{name}: {id}");
+            assert_eq!(before.threshold_version, Some(7), "{name}: {id}");
+
+            assert!(store.delete_task(id).await.unwrap().unwrap().deleted_now);
+            let tomb = store.get_task(id).await.unwrap().unwrap();
+            let kept = Task {
+                state: TaskState::Deleted,
+                request_hash: None,
+                error: None,
+                threshold_version: None,
+                finished_at: None,
+                updated_at: tomb.updated_at,
+                ..before
+            };
+            assert_eq!(tomb, kept, "{name}: {id}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_delete_of_a_clean_tombstone_changes_nothing() {
+    on_every_backend(|backend| async move {
+        let name = backend.name;
+        let store = &*backend.store;
+        task_reading(store, "d1", Input::Text("t".into())).await;
+        assert!(store.delete_task("d1").await.unwrap().unwrap().deleted_now);
+        // Long ago, so a write of the time now would show.
+        plant_updated_at(&backend, "d1", 1000).await;
+        let tomb = store.get_task("d1").await.unwrap().unwrap();
+        assert_eq!(tomb.updated_at, 1000, "{name}");
+        assert_eq!(
+            store.delete_task("d1").await.unwrap(),
+            Some(DeletedTask::default()),
+            "{name}"
+        );
+        assert_eq!(store.get_task("d1").await.unwrap().unwrap(), tomb, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_delete_removes_the_cache_entries_of_the_texts_a_task_read() {
+    on_every_backend(|backend| async move {
+        let name = backend.name;
+        let store = &*backend.store;
+        let unchecked = Fence::Unchecked;
+        task_reading(store, "v1", Input::Text("t".into())).await;
+        let video = video_text();
+        let still = TextOutput::still("a still's text");
+        let batch = [
+            (slot(0, "ocr"), read(&video)),
+            (slot(1, "ocr"), read(&still)),
+            (slot(2, "ocr"), read(&TextOutput::still("unreadable"))),
+            (slot(3, "ocr"), read(&TextOutput::still("cut off"))),
+            (slot(4, "ocr"), running()),
+            (slot(0, "nsfw"), done(Some("c1"))),
+        ];
+        assert!(store.write_batch("v1", unchecked, &batch).await.unwrap());
+        plant_output(&backend, "v1", 2, "ocr", "not JSON").await;
+        plant_output(&backend, "v1", 3, "ocr", r#"{"Text":{"text":"cut"#).await;
+        let finished = store
+            .finish_plain("v1", TaskState::Completed, None, unchecked, OPEN)
+            .await;
+        assert_eq!(finished, Finished::Written, "{name}");
+
+        // The whole text, its two distinct parts, the still, and `c1`.
+        let mut hashes = video.content_hashes();
+        assert_eq!(hashes.len(), 3);
+        hashes.extend(still.content_hashes());
+        hashes.insert("c1".into());
+        let other = TextOutput::still("another text").content_hashes();
+        for hash in hashes.iter().chain(&other) {
+            assert!(
+                store
+                    .cache_store("v1", hash, "m", "main", &output(), unchecked)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .url_cache_store("v1", &format!("u-{hash}"), "m", "main", hash, unchecked)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let deleted = store.delete_task("v1").await.unwrap().unwrap();
+        assert!(deleted.deleted_now, "{name}");
+        assert_eq!(deleted.cache_entries, 10, "{name}");
+        for hash in &hashes {
+            assert!(!cached(&backend, hash, "main").await, "{name}: {hash}");
+            assert_eq!(url_hint(&backend, &format!("u-{hash}")).await, None);
+        }
+        for hash in &other {
+            assert!(cached(&backend, hash, "main").await, "{name}");
+            let hint = url_hint(&backend, &format!("u-{hash}")).await;
+            assert_eq!(hint.as_ref(), Some(hash), "{name}");
+        }
+        assert_eq!(rows_of(&backend, "v1").await, [0; 6], "{name}");
     })
     .await;
 }
@@ -364,9 +558,8 @@ async fn a_task_that_never_ran_is_deleted_and_tombstones_are_listed_only_by_name
             );
             task.request_id = Some(format!("req-{id}"));
             store
-                .create_task(&task, &TaskInput::new(Input::Text("t".into())), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task, Input::Text("t".into()), None)
+                .await;
             let deleted = store.delete_task(id).await.unwrap().unwrap();
             assert_eq!(
                 deleted,
@@ -413,7 +606,13 @@ async fn a_task_that_never_ran_is_deleted_and_tombstones_are_listed_only_by_name
         );
         again.request_id = Some("req-d1".into());
         let taken = store
-            .create_task(&again, &TaskInput::new(Input::Text("t".into())), None, None)
+            .create_task(
+                &again,
+                &TaskInput::new(Input::Text("t".into())),
+                None,
+                None,
+                None,
+            )
             .await;
         assert!(taken.is_err(), "{name}");
     })
@@ -428,10 +627,9 @@ async fn a_delete_removes_the_pending_finished_event_of_the_task() {
         for id in ["f1", "f2"] {
             task_reading(store, id, Input::Text("t".into())).await;
             let finished = store
-                .finish_task(id, TaskState::Completed, None, None, Fence::Unchecked, OPEN)
-                .await
-                .unwrap();
-            assert!(finished, "{name}");
+                .finish_plain(id, TaskState::Completed, None, Fence::Unchecked, OPEN)
+                .await;
+            assert_eq!(finished, Finished::Written, "{name}");
         }
         assert_eq!(store.count_pending_events().await.unwrap(), 2, "{name}");
         let deleted = store.delete_task("f1").await.unwrap().unwrap();
@@ -439,16 +637,15 @@ async fn a_delete_removes_the_pending_finished_event_of_the_task() {
         let pending = store.pending_events().await.unwrap();
         let ids: Vec<&str> = pending.iter().map(|e| e.task_id.as_str()).collect();
         assert_eq!(ids, ["f2"], "{name}");
-        assert_eq!(rows_of(&backend, "f1").await, [0; 4], "{name}");
+        assert_eq!(rows_of(&backend, "f1").await, [0; 6], "{name}");
         let tomb = store.get_task("f1").await.unwrap().unwrap();
         assert_eq!(tomb.state, TaskState::Deleted, "{name}");
         assert_eq!(tomb.finished_at, None, "{name}");
         // A finish can't come back after the delete.
         let again = store
-            .finish_task("f1", TaskState::Failed, None, None, Fence::Unchecked, OPEN)
-            .await
-            .unwrap();
-        assert!(!again, "{name}");
+            .finish_plain("f1", TaskState::Failed, None, Fence::Unchecked, OPEN)
+            .await;
+        assert_eq!(again, Finished::NotHeld, "{name}");
         assert_eq!(store.count_pending_events().await.unwrap(), 1, "{name}");
     })
     .await;
@@ -475,17 +672,9 @@ async fn retention_removes_finished_tasks_and_old_tombstones_with_every_row_they
             );
         }
         let finished = store
-            .finish_task(
-                "done",
-                TaskState::Completed,
-                None,
-                None,
-                Fence::Unchecked,
-                OPEN,
-            )
-            .await
-            .unwrap();
-        assert!(finished, "{name}");
+            .finish_plain("done", TaskState::Completed, None, Fence::Unchecked, OPEN)
+            .await;
+        assert_eq!(finished, Finished::Written, "{name}");
         assert!(
             store
                 .delete_task("gone")
@@ -498,7 +687,11 @@ async fn retention_removes_finished_tasks_and_old_tombstones_with_every_row_they
             .set_task_state("running", TaskState::Processing, Fence::Unchecked)
             .await
             .unwrap();
-        assert_eq!(rows_of(&backend, "done").await, [1, 1, 2, 1], "{name}");
+        assert_eq!(
+            rows_of(&backend, "done").await,
+            [1, 1, 2, 1, 0, 0],
+            "{name}"
+        );
 
         // Nothing is old enough yet.
         let now = SystemTime::now().unix_secs();
@@ -509,12 +702,16 @@ async fn retention_removes_finished_tasks_and_old_tombstones_with_every_row_they
         assert_eq!(store.purge_finished_before(now + 10).await.unwrap(), 2);
         for id in ["done", "gone"] {
             assert!(store.get_task(id).await.unwrap().is_none(), "{name}");
-            assert_eq!(rows_of(&backend, id).await, [0; 4], "{name}: {id}");
+            assert_eq!(rows_of(&backend, id).await, [0; 6], "{name}: {id}");
         }
         assert_eq!(store.count_pending_events().await.unwrap(), 0, "{name}");
         for id in ["queued", "running"] {
             assert!(store.get_task(id).await.unwrap().is_some(), "{name}");
-            assert_eq!(rows_of(&backend, id).await, [1, 1, 2, 0], "{name}: {id}");
+            assert_eq!(
+                rows_of(&backend, id).await,
+                [1, 1, 2, 0, 0, 0],
+                "{name}: {id}"
+            );
         }
         // Plan revisions are shared by tasks: they stay, and so does the
         // cache.
@@ -522,7 +719,11 @@ async fn retention_removes_finished_tasks_and_old_tombstones_with_every_row_they
         // Nothing was left behind: the id can be used again from scratch.
         task_reading(store, "done", Input::Text("t".into())).await;
         assert!(store.results("done").await.unwrap().is_empty(), "{name}");
-        assert_eq!(rows_of(&backend, "done").await, [1, 0, 0, 0], "{name}");
+        assert_eq!(
+            rows_of(&backend, "done").await,
+            [1, 0, 0, 0, 0, 0],
+            "{name}"
+        );
         assert_eq!(store.purge_finished_before(now + 10).await.unwrap(), 0);
     })
     .await;
@@ -541,28 +742,26 @@ async fn retention_frees_the_request_id_of_a_tombstone() {
             Some("deleter".into()),
         );
         task.request_id = Some("req-d".into());
-        let input = TaskInput::new(Input::Text("t".into()));
-        store.create_task(&task, &input, None, None).await.unwrap();
+        let input = Input::Text("t".into());
+        store.create_plain(&task, input.clone(), None).await;
         store.delete_task("d1").await.unwrap().unwrap();
         let now = SystemTime::now().unix_secs();
         assert_eq!(store.purge_finished_before(now + 10).await.unwrap(), 1);
         let found = store.task_by_request(Some("deleter"), "req-d").await;
         assert!(found.unwrap().is_none(), "{name}");
         task.id = "d2".into();
-        store.create_task(&task, &input, None, None).await.unwrap();
+        store.create_plain(&task, input, None).await;
     })
     .await;
 }
 
 #[tokio::test]
-async fn surreal_a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
+async fn a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
     on_every_backend(|backend| async move {
-        let Raw::Surreal { client, .. } = &backend.raw else {
-            return;
-        };
+        let name = backend.name;
         let store = &*backend.store;
-        // A delete that stopped after its first step (a crash, say) left a
-        // tombstone with its data.
+        // A tombstone that still has its data, as a delete on SurrealDB that
+        // stopped after its first step (a crash, say) leaves it.
         task_reading(
             store,
             "half",
@@ -588,7 +787,16 @@ async fn surreal_a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
                 .await
                 .unwrap()
         );
+        let finished = store
+            .finish_plain("half", TaskState::Completed, None, unchecked, OPEN)
+            .await;
+        assert_eq!(finished, Finished::Written, "{name}");
         plant_state(&backend, "half", "deleted").await;
+        assert_eq!(
+            rows_of(&backend, "half").await,
+            [1, 1, 2, 1, 0, 0],
+            "{name}"
+        );
 
         let again = store.delete_task("half").await.unwrap().unwrap();
         assert_eq!(
@@ -597,20 +805,57 @@ async fn surreal_a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
                 deleted_now: true,
                 uploads: vec!["/uploads/half.bin".into()],
                 cache_entries: 1,
-            }
+            },
+            "{name}"
         );
-        assert_eq!(rows_of(&backend, "half").await, [0; 4]);
-        assert!(!cached(&backend, "half-c", "main").await);
+        assert_eq!(rows_of(&backend, "half").await, [0; 6], "{name}");
+        assert!(!cached(&backend, "half-c", "main").await, "{name}");
         assert_eq!(
             store.delete_task("half").await.unwrap(),
-            Some(DeletedTask::default())
+            Some(DeletedTask::default()),
+            "{name}"
         );
 
+        // One row left is enough.
+        task_reading(store, "input", Input::Text("t".into())).await;
+        plant_state(&backend, "input", "deleted").await;
+        let again = store.delete_task("input").await.unwrap().unwrap();
+        assert!(again.deleted_now, "{name}");
+        assert_eq!(rows_of(&backend, "input").await, [0; 6], "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn surreal_a_delete_whose_second_step_fails_is_completed_by_a_repeat() {
+    on_every_backend(|backend| async move {
+        let Raw::Surreal { client, .. } = &backend.raw else {
+            return;
+        };
+        let store = &*backend.store;
+        let unchecked = Fence::Unchecked;
         // A second step that fails leaves the tombstone with its data; a
         // repeat delete removes the rest.
         task_reading(store, "stuck", Input::Text("t".into())).await;
-        let batch = [(slot(0, "nsfw"), done(Some("stuck-c")))];
+        let text = video_text();
+        let batch = [(
+            slot(0, "ocr"),
+            Update {
+                content_hash: Some("stuck-c".into()),
+                ..read(&text)
+            },
+        )];
         assert!(store.write_batch("stuck", unchecked, &batch).await.unwrap());
+        let mut hashes = text.content_hashes();
+        hashes.insert("stuck-c".into());
+        for hash in &hashes {
+            assert!(
+                store
+                    .cache_store("stuck", hash, "m", "main", &output(), unchecked)
+                    .await
+                    .unwrap()
+            );
+        }
         client
             .query(
                 "DEFINE EVENT refuse_delete ON TABLE results WHEN $event = 'DELETE'
@@ -622,7 +867,10 @@ async fn surreal_a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
         assert!(store.delete_task("stuck").await.is_err());
         let tomb = store.get_task("stuck").await.unwrap().unwrap();
         assert_eq!(tomb.state, TaskState::Deleted);
-        assert_eq!(rows_of(&backend, "stuck").await, [1, 1, 0, 0]);
+        assert_eq!(rows_of(&backend, "stuck").await, [1, 1, 0, 0, 0, 0]);
+        for hash in &hashes {
+            assert!(cached(&backend, hash, "main").await, "{hash}");
+        }
         client
             .query("REMOVE EVENT refuse_delete ON TABLE results")
             .await
@@ -630,7 +878,11 @@ async fn surreal_a_tombstone_left_with_data_is_completed_by_a_repeat_delete() {
             .unwrap();
         let again = store.delete_task("stuck").await.unwrap().unwrap();
         assert!(again.deleted_now);
-        assert_eq!(rows_of(&backend, "stuck").await, [0; 4]);
+        assert_eq!(again.cache_entries, 4);
+        assert_eq!(rows_of(&backend, "stuck").await, [0; 6]);
+        for hash in &hashes {
+            assert!(!cached(&backend, hash, "main").await, "{hash}");
+        }
         assert_eq!(
             store.delete_task("stuck").await.unwrap(),
             Some(DeletedTask::default())
@@ -792,9 +1044,8 @@ async fn reads_during_a_delete_see_the_whole_task_or_the_tombstone() {
             let mut task = Task::new(&id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
             task.metadata.insert("record".into(), n.to_string());
             store
-                .create_task(&task, &TaskInput::new(Input::Text("t".into())), None, None)
-                .await
-                .unwrap();
+                .create_plain(&task, Input::Text("t".into()), None)
+                .await;
             let batch: Vec<(Slot, Update)> = (0..4)
                 .map(|part| (slot(part, "nsfw"), done(Some("c"))))
                 .collect();

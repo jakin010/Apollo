@@ -1,17 +1,17 @@
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
 
 use apollo_domain::SystemTimeExt;
-use apollo_domain::slot::Slot;
+use apollo_domain::slot::{Slot, Unit};
 
 use super::SqliteStorage;
 use crate::Fence;
 use crate::dto::{StoredUpdate, Update};
 use crate::error::Result;
-use crate::ext::SlotExt;
+use crate::ext::{SlotExt, UnitExt};
 use crate::store::ResultStore;
 
 #[async_trait]
@@ -27,19 +27,7 @@ impl ResultStore for SqliteStorage {
             .map(|(slot, update)| Ok((slot.columns(), update.stored()?)))
             .collect::<Result<Vec<_>>>()?;
         let mut tx = self.pool.begin().await?;
-        // The fence check and the one bump, first: it takes the write lock, so
-        // nothing changes the claim before the commit.
-        let bumped = sqlx::query(
-            "UPDATE tasks SET changes = changes + 1, updated_at = ?
-             WHERE id = ? AND (? IS NULL OR claim = ?)",
-        )
-        .bind(SystemTime::now().unix_secs())
-        .bind(task_id)
-        .bind(fence.token())
-        .bind(fence.token())
-        .execute(&mut *tx)
-        .await?;
-        if bumped.rows_affected() == 0 {
+        if !mark_changed(&mut tx, task_id, fence).await? {
             return Ok(false); // dropping `tx` rolls it back
         }
         for ((unit, step), row) in rows {
@@ -83,6 +71,27 @@ impl ResultStore for SqliteStorage {
         Ok(true)
     }
 
+    async fn clear_results(&self, task_id: &str, fence: Fence<'_>, units: &[Unit]) -> Result<bool> {
+        if units.is_empty() {
+            return Ok(false);
+        }
+        let units: Vec<String> = units.iter().map(UnitExt::column).collect();
+        let mut tx = self.pool.begin().await?;
+        if !mark_changed(&mut tx, task_id, fence).await? {
+            return Ok(false); // dropping `tx` rolls it back
+        }
+        sqlx::query(
+            "DELETE FROM results
+             WHERE task_id = ? AND unit IN (SELECT value FROM json_each(?))",
+        )
+        .bind(task_id)
+        .bind(serde_json::to_string(&units)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>> {
         let rows = sqlx::query(
             "SELECT unit, step, model, from_model, state, skip_reason, error, output_json,
@@ -98,7 +107,25 @@ impl ResultStore for SqliteStorage {
     }
 }
 
-fn result_from(row: &SqliteRow) -> Result<(Slot, Update)> {
+/// Advances the task's change marker while its claim is `fence`; returns
+/// whether it did. The first statement of its transaction: it takes the write
+/// lock, so nothing changes the claim before the commit.
+async fn mark_changed(tx: &mut SqliteConnection, task_id: &str, fence: Fence<'_>) -> Result<bool> {
+    let marked = sqlx::query(
+        "UPDATE tasks SET changes = changes + 1, updated_at = ?
+         WHERE id = ? AND (? IS NULL OR claim = ?)",
+    )
+    .bind(SystemTime::now().unix_secs())
+    .bind(task_id)
+    .bind(fence.token())
+    .bind(fence.token())
+    .execute(tx)
+    .await?;
+    Ok(marked.rows_affected() > 0)
+}
+
+/// A result from its row of `results`.
+pub(super) fn result_from(row: &SqliteRow) -> Result<(Slot, Update)> {
     let unit: String = row.try_get("unit")?;
     let step: String = row.try_get("step")?;
     let stored = StoredUpdate {

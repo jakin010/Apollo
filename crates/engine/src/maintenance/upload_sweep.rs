@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use apollo_domain::{Input, TaskState};
 use apollo_storage::StorageError;
-use apollo_storage::dto::{TaskCursor, TaskQuery};
+use apollo_storage::dto::{TaskCursor, TaskQuery, TaskSpec};
 use apollo_storage::store::Storage;
 
 use crate::ext::MetadataExt;
@@ -37,7 +37,7 @@ impl UploadSweep {
         }
     }
 
-    fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+    pub(super) fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -144,7 +144,7 @@ impl UploadSweep {
                 .await?;
             for task in &page.tasks {
                 if let Some(input) = store.task_input(&task.id).await?
-                    && let Input::Bytes { path, .. } = input.input
+                    && let TaskSpec::Input(Input::Bytes { path, .. }) = input.input
                     && self.uploads.is_staged(&path)
                 {
                     uploads.insert(path);

@@ -10,6 +10,7 @@ use apollo_domain::{Architecture, Label, ModelInput};
 use apollo_inference::{ModelConfigExt, ModelFiles};
 
 use crate::catalog::PlanCatalog;
+use crate::judge::Judges;
 
 /// The labels state of every configured model, enabled or not, by label.
 /// Built from the same [`ModelFiles`] the workers load from, so a model's
@@ -20,6 +21,8 @@ pub(crate) struct ModelLabels {
     /// The catalog of the same snapshot, told of labels from the repo as
     /// they are set.
     catalog: Option<Arc<PlanCatalog>>,
+    /// The judges of the same snapshot, told as the catalog is.
+    judges: Option<Arc<Judges>>,
 }
 
 struct ModelLabel {
@@ -140,6 +143,7 @@ impl ModelLabels {
         Self {
             models: RwLock::new(models),
             catalog: None,
+            judges: None,
         }
     }
 
@@ -147,6 +151,12 @@ impl ModelLabels {
     /// that [`ModelLabels::set_repo_state`] makes known.
     pub(crate) fn with_catalog(mut self, catalog: Arc<PlanCatalog>) -> Self {
         self.catalog = Some(catalog);
+        self
+    }
+
+    /// These labels, telling `judges` what they tell the catalog.
+    pub(crate) fn with_judges(mut self, judges: Arc<Judges>) -> Self {
+        self.judges = Some(judges);
         self
     }
 
@@ -170,7 +180,7 @@ impl ModelLabels {
     }
 
     /// Set the state of every model whose labels come from `repo` at
-    /// `revision`. Known labels go to the catalog too.
+    /// `revision`. Known labels go to the catalog and the judges too.
     pub(crate) fn set_repo_state(&self, repo: &str, revision: &str, state: &LabelState) {
         let mut models = self
             .models
@@ -185,8 +195,14 @@ impl ModelLabels {
             names.extend(label.parse::<ModelName>().ok());
         }
         drop(models);
-        if let (LabelState::Known(labels), Some(catalog)) = (state, &self.catalog) {
+        let LabelState::Known(labels) = state else {
+            return;
+        };
+        if let Some(catalog) = &self.catalog {
             catalog.labels_arrived(&names, labels);
+        }
+        if let Some(judges) = &self.judges {
+            judges.labels_arrived(&names, labels);
         }
     }
 

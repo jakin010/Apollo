@@ -2,10 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::TaskState;
+use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_engine::{Lifecycle, Step};
+use apollo_storage::store::{BlocklistStore, TaskStore};
+use apollo_storage::testing::{SqliteScratch, StorageTestExt};
 use tokio::sync::mpsc;
 
-use super::setup::{config_in, run_in, until};
+use super::setup::{JUDGE, config_in, judging, model_in, run_in, until};
+use crate::Failure;
+use crate::daemon::PidFile;
 use crate::ext::{EngineExt, LifecycleExt};
 #[cfg(unix)]
 use crate::status::Client;
@@ -268,4 +274,144 @@ async fn readiness_waits_for_a_pinned_model_to_load() {
     }
     assert_eq!(get(addr, "/readyz").await, (200, "ok\n".into()));
     lc.stopping();
+}
+
+#[tokio::test]
+async fn a_start_without_a_usable_subject_secret_fails_before_it_opens_anything() {
+    const MARKER: &str = "marker-of-the-secret";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("short"), MARKER).unwrap();
+    let model = model_in(&dir);
+    // Taken, so a start that gets as far as its port fails on that.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let names = |file: &str| {
+        let path = dir.path().join(file);
+        format!("privacy.subject_key_secret_file `{}`: ", path.display())
+    };
+    let unset = "judge `profiles` needs a subject secret: set `[privacy].subject_key_secret_file`";
+    for (rest, file, message) in [
+        (JUDGE, None, unset.to_string()),
+        (JUDGE, Some("gone"), names("gone")),
+        (JUDGE, Some("short"), names("short")),
+        (model.as_str(), Some("gone"), names("gone")),
+    ] {
+        let config = judging(&dir, port, rest, file);
+        let started = run_in(&dir, None).serve(config, Lifecycle::new());
+        let error = started.await.unwrap_err();
+        assert!(format!("{error:#}").starts_with(&message), "{error:#}");
+        assert!(
+            !format!("{error:#} {error:?}").contains(MARKER),
+            "{error:?}"
+        );
+        assert_eq!(Failure::from(&error).code(), 78);
+        assert!(!dir.path().join("apollo.db").exists(), "{file:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_without_a_judge_takes_its_steps_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = SqliteScratch::create().await;
+    let store = scratch.store();
+    store.blocklist_create("known").await.unwrap();
+    // A version no list has: the header can't be read.
+    scratch.set_blocklist_header("known", u64::MAX, "e").await;
+    let task = Task::new("t", TaskKind::Classify, "rev", RunProfile::Normal, None);
+    store
+        .create_plain(&task, Input::Text("a".into()), None)
+        .await;
+
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let pid_file = dir.path().join("apollo.pid");
+    let held = PidFile::create_at(pid_file).unwrap();
+    // A start with the last `faults` steps of the order at fault.
+    let start = |faults: usize, lc: &Lifecycle| {
+        let database = if faults > 4 {
+            dir.path()
+        } else {
+            scratch.path()
+        };
+        let auth = if faults > 3 {
+            "public_key = \"no key\""
+        } else {
+            "enabled = false"
+        };
+        let port = if faults > 2 { port } else { 0 };
+        let toml = format!(
+            "[app]\nnode_id = \"n\"\ndevice = \"cpu\"\ncache_dir = \"{}\"\n\
+             endpoint = \"127.0.0.1\"\nport = {port}\n[auth]\n{auth}\n\
+             [database.sqlite]\npath = \"{}\"\n\
+             [models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\n\
+             list = \"known\"\ncategories = {{ 1 = \"known\" }}\n",
+            dir.path().display(),
+            database.display()
+        );
+        run_in(&dir, None).serve(toml.parse().unwrap(), lc.clone())
+    };
+    // Each fails on its first fault, so that step comes before the others.
+    let refused = async |faults: usize, message: &str| {
+        let error = start(faults, &Lifecycle::new()).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.starts_with(message), "{message}: {error}");
+        let (claim, _) = scratch.lease("t").await;
+        assert_eq!(claim, None, "{message}: the task was taken");
+    };
+    refused(5, "opening storage").await;
+    refused(4, "configuring authentication").await;
+    refused(3, &format!("binding 127.0.0.1:{port}")).await;
+    refused(2, "apollo is already running").await;
+    drop(held);
+    refused(1, "loading the blocklists from the database").await;
+
+    scratch.set_blocklist_header("known", 0, "e").await;
+    let lc = Lifecycle::new();
+    let (signal, signals) = mpsc::unbounded_channel();
+    lc.stop_on(signals);
+    let served = start(0, &lc);
+    let stopped = async {
+        until("never ready", Duration::from_secs(5), || lc.ready()).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while store.get_task("t").await.unwrap().unwrap().state == TaskState::Queued {
+            assert!(std::time::Instant::now() < deadline, "never recovered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        signal.send(()).unwrap();
+    };
+    let (ended, ()) = tokio::join!(served, stopped);
+    assert!(ended.is_ok(), "{ended:?}");
+}
+
+#[tokio::test]
+async fn a_start_with_a_judge_and_its_secret_serves_and_so_does_one_without_either() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret"), "1".repeat(32)).unwrap();
+    let model = model_in(&dir);
+    for (rest, file) in [(model.as_str(), None), (JUDGE, Some("secret"))] {
+        let config = judging(&dir, 0, rest, file);
+        let database = config.database.clone();
+        let lc = Lifecycle::new();
+        let (signal, signals) = mpsc::unbounded_channel();
+        lc.stop_on(signals);
+        let served = tokio::spawn(run_in(&dir, None).serve(config, lc.clone()));
+        until("never ready", Duration::from_secs(5), || {
+            lc.ready() || served.is_finished()
+        })
+        .await;
+        assert!(!served.is_finished(), "{:?}", served.await);
+        let db = apollo_storage::store::open(&database).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while db.secret_id().await.unwrap().is_some() != file.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{file:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        signal.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .expect("never stopped")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
+    }
 }

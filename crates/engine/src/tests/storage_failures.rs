@@ -1,15 +1,17 @@
 //! A store that fails under a run on the engine handle: finishes, step
 //! results, skips, cache hits and scan checkpoints. A run whose store failed
 //! is tried again under its claim, keeping the steps it stored; one that
-//! keeps failing fails its task.
+//! keeps failing fails its task, and one whose failure can't be stored either
+//! gives its claim up for a later pass.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, SkipReason, StepState, Task, TaskState};
+use apollo_domain::task::{RunProfile, SkipReason, StepState, Task, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, MediaKind};
 use apollo_storage::store::Storage;
 
@@ -74,6 +76,7 @@ async fn classify(engine: &Engine, plan: &str, kind: MediaKind, bytes: Vec<u8>) 
         plan: PlanChoice::Named(plan.into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -138,6 +141,32 @@ async fn a_finish_that_fails_for_a_moment_is_tried_again_and_completes_the_task(
     assert_eq!(steps(&task)["vit"], StepState::Done);
     assert_eq!(sink.finished(&task.id), [TaskState::Completed]);
     assert_eq!(engine.inspect().in_flight(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_sqlite_a_task_given_up_while_its_finish_fails_completes_without_a_restart() {
+    let scratch = Scratch::sqlite().await;
+    let (mut config, _folders) = config(&scratch, CLASSIFY);
+    config.database.lease_secs = 1;
+    // Each try of the first run and the finish that fails its task, then a
+    // try of the run after it.
+    let failing = FailFinish::new(scratch.store(), 5);
+    let failures = Arc::clone(&failing.failures);
+    let sink = Arc::new(Recorder::default());
+    let engine = handle(config, Arc::new(failing), Some(Arc::clone(&sink)));
+    assert_eq!(engine.recover().await.unwrap(), 0);
+
+    let task = classify(&engine, "classify", MediaKind::Image, ppm(8, 8, 1)).await;
+
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+    assert_eq!(steps(&task)["vit"], StepState::Done);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert_eq!(scratch.attempts(&task.id).await, 0);
+    assert_eq!(sink.finished(&task.id), [TaskState::Completed]);
+    let pending = scratch.store().pending_events().await.unwrap();
+    assert!(pending.is_empty(), "one event, sent: {pending:?}");
+    assert_eq!(engine.inspect().in_flight(), 0);
+    engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

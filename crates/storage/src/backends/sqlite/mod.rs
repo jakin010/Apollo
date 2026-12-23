@@ -1,14 +1,16 @@
 //! SQLite backend (sqlx): one file per concern of [`crate::store::Storage`].
 //!
-//! Schema: `tasks` 1—1 `task_inputs`, `tasks` 1—N `results`, `samples`, and
-//! 1—1 `outbox`, with `ON DELETE CASCADE` from `tasks`; `revisions`, `cache`,
-//! `url_cache`, blocklist and auth stand alone.
+//! Schema: `tasks` 1—1 `task_inputs`, `outbox` and `judgements`, and 1—N
+//! `results`, `samples` and `task_refs`, with `ON DELETE CASCADE` from `tasks`;
+//! `revisions`, `cache`, `url_cache`, blocklist, auth and `subject_secret`
+//! stand alone.
 
 mod auth;
 mod bind;
 mod blocklist;
 mod cache;
 mod clock;
+mod judgement;
 mod lease;
 mod outbox;
 mod result;
@@ -16,8 +18,11 @@ mod revision;
 mod sample;
 mod schema;
 mod sqlite_storage;
+mod subject;
+mod subject_secret;
 mod task;
 mod task_input;
+mod task_ref;
 #[cfg(test)]
 mod tests;
 

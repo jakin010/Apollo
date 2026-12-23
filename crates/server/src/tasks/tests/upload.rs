@@ -4,6 +4,7 @@ use apollo_domain::MediaKind;
 use apollo_proto::classify_chunk::Payload;
 use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{ClassifyChunk, source};
+use apollo_storage::TaskSpec;
 use futures::StreamExt;
 use tonic::{Code, Request, Status};
 
@@ -305,7 +306,7 @@ async fn a_classify_through_the_service_trait_stages_and_submits_inline_content(
         .into_inner();
     let input = f.store.task_input(&task.id).await.unwrap().unwrap();
     match input.input {
-        apollo_domain::Input::Bytes { path, kind } => {
+        TaskSpec::Input(apollo_domain::Input::Bytes { path, kind }) => {
             assert_eq!(kind, MediaKind::Image);
             assert_eq!(path.parent(), Some(f.engine.upload_dir().as_path()));
         }

@@ -87,6 +87,7 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use apollo_config::Config;
+    use apollo_domain::testing::DocsPage;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -177,5 +178,56 @@ mod tests {
         );
         assert!(report.tasks.is_some());
         assert_eq!(report.webhook.unwrap().pending, Some(0));
+    }
+
+    /// The metric families of `scrape` that no row of the page's tables names.
+    fn undocumented(scrape: &str, page: &DocsPage) -> Vec<String> {
+        // A row may name several, as in "`a` / `b`".
+        let rows = page
+            .text
+            .lines()
+            .filter(|line| line.starts_with("| `apollo_"));
+        let shown: Vec<&str> = rows
+            .filter_map(|row| row.split('|').nth(1))
+            .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+            .collect();
+        scrape
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE ")?.split(' ').next())
+            .filter(|family| !shown.contains(family))
+            .map(String::from)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_operations_page_has_a_row_for_every_metric() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "[app]\ncache_dir = \"{}\"\n[database.sqlite]\npath = \"{}\"\n\
+             [webhook]\nurl = \"http://127.0.0.1:1\"\n",
+            dir.path().display(),
+            dir.path().join("apollo.db").display()
+        );
+        let config = toml.parse::<Config>().unwrap();
+        let storage = apollo_storage::store::open(&config.database).await.unwrap();
+        let sink = config.webhook_sink().unwrap();
+        let engine =
+            apollo_engine::testing::offline_engine::offline_engine(Arc::new(config), storage, sink)
+                .unwrap();
+        assert_in(&engine, &dir);
+        let scrape = engine.metrics_text().await;
+        for judges in ["apollo_judge_state", "apollo_bulk_in_flight"] {
+            assert!(scrape.contains(&format!("# TYPE {judges} ")), "{scrape}");
+        }
+
+        let page = DocsPage::read("operations.md");
+        let missing = undocumented(&scrape, &page);
+        assert!(missing.is_empty(), "not on the page: {missing:?}");
+
+        let without = DocsPage {
+            text: page.text.replace("| `apollo_judge_queued` |", "| |"),
+            ..page
+        };
+        assert_eq!(undocumented(&scrape, &without), ["apollo_judge_queued"]);
     }
 }

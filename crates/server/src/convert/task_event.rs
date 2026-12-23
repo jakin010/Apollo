@@ -6,7 +6,8 @@ use super::View;
 use super::task::task_to_proto;
 
 /// A webhook event as `Webhook.Notify` sends it at `sent_at` (unix seconds):
-/// the task in the `DEFAULT` view, its `metadata` included.
+/// the task in the `DEFAULT` view, its `metadata` included, and the
+/// `passthrough`, which no other reply shows.
 pub(crate) fn task_event_to_proto(event: &TaskEvent, sent_at: i64) -> pb::TaskEvent {
     let kind = match event.kind {
         EventKind::Progress => pb::TaskEventType::Progress,
@@ -20,5 +21,6 @@ pub(crate) fn task_event_to_proto(event: &TaskEvent, sent_at: i64) -> pb::TaskEv
             seconds: sent_at,
             nanos: 0,
         }),
+        passthrough: event.passthrough.clone(),
     }
 }

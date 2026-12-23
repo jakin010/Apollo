@@ -196,3 +196,19 @@ fn media_kinds_map_and_unknown_ones_are_refused() {
         Err("unknown media kind 42".into())
     );
 }
+
+#[test]
+fn debug_of_a_source_shows_the_size_of_its_data_or_text_not_the_content() {
+    let data = content(source(
+        pb::MediaKind::Image,
+        Content::Data(vec![201, 202, 203]),
+        "",
+    ));
+    assert_eq!(format!("{data:?}"), "Data { kind: Image, bytes: 3 }");
+    let text = content(source(
+        pb::MediaKind::Text,
+        Content::Text("s3cret".into()),
+        "",
+    ));
+    assert_eq!(format!("{text:?}"), "Input(Text(6 bytes))");
+}

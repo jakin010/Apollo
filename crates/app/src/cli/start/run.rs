@@ -77,6 +77,14 @@ impl Run {
             .ok_or_else(|| anyhow!("no address for {}:{}", config.app.endpoint, config.app.port))?;
         let metrics_allow = config.metrics.allowed()?;
 
+        let secret = config.privacy.subject_secret()?;
+        let secret = config.require_subject_secret(secret)?.map(|file| {
+            if let Some(warning) = file.permission_warning() {
+                tracing::warn!("{warning}");
+            }
+            file.secret
+        });
+
         // open() runs migrations internally.
         let Some(storage) = lc
             .unless_stopped(apollo_storage::store::open(&config.database))
@@ -94,7 +102,8 @@ impl Run {
         let config = Arc::new(config);
         // Kept for the shared auth key and revocations.
         let db = Arc::clone(&storage);
-        let engine = Engine::with_lifecycle(config.clone(), storage, webhook, node, lc.clone())?;
+        let engine =
+            Engine::with_lifecycle(config.clone(), storage, webhook, node, lc.clone(), secret)?;
         // The allow lists in force, replaced by each reload.
         let (published, rules) = watch::channel(Published {
             generation: engine.config_generation().0,

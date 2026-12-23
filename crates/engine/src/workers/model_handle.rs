@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
@@ -15,6 +15,7 @@ use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, WorkerSpec};
 use crate::dto::WorkerSnapshot;
 use crate::error::EngineError;
+use crate::ext::CancelTokenExt;
 use crate::metrics::ModelDevice;
 
 /// Async-side handle to a model worker.
@@ -83,14 +84,16 @@ impl ModelHandle {
         self.stats.preload_attempted.load(Ordering::SeqCst)
     }
 
-    /// The labels the model's weights were loaded with, once they have been,
-    /// when they are the model's labels (`LoadedModel::known_labels`).
-    pub(crate) fn labels(&self) -> Option<&[Label]> {
-        self.stats.labels.get().map(Vec::as_slice)
+    /// The labels the model's weights were last loaded with, once they have
+    /// been, when they are the model's labels (`LoadedModel::known_labels`).
+    pub(crate) fn labels(&self) -> Option<Vec<Label>> {
+        let labels = self.stats.labels.lock();
+        labels.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Wait until the model's weights are loaded and return its input shape.
-    /// Cheap when already resident.
+    /// Cheap when already resident. A cancel ends the wait; a load already
+    /// begun goes on in the worker.
     pub(crate) async fn ensure_loaded(
         &self, cancel: &CancelToken,
     ) -> Result<InputShape, EngineError> {
@@ -101,7 +104,10 @@ impl ModelHandle {
                 reply,
             })
             .map_err(|_| EngineError::WorkerGone)?;
-        rx.await.map_err(|_| EngineError::WorkerGone)?
+        cancel
+            .unless_fired(rx)
+            .await?
+            .map_err(|_| EngineError::WorkerGone)?
     }
 
     #[cfg(test)]

@@ -9,21 +9,26 @@ use apollo_config::Config;
 use apollo_domain::TaskState;
 use apollo_domain::model::DeviceSpec;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
-use apollo_domain::{BlockedHash, MediaKind};
+use apollo_domain::task::{RunProfile, WorkClass};
+use apollo_domain::{BlockedHash, Label, MediaKind};
+use apollo_policy::Policy;
 
-use crate::dto::BlocklistStatus;
+use super::judge::{POLICY, judge_as, setup, started};
 use crate::dto::model_status::ModelStatus;
+use crate::dto::{BlocklistStatus, JudgeStatus};
 use crate::error::EngineError;
+use crate::judge::JudgeState;
 use crate::lifecycle::{Engine, Lifecycle};
+use crate::live::LabelState;
 use crate::submit::{ClassifySubmission, Content};
-use crate::testing::config::{CLASSIFY, config_in};
+use crate::testing::config::{CLASSIFY, JUDGED, config_in, policy_with};
 use crate::testing::fixture::Fixture;
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::recorder::Recorder;
 use crate::testing::stalled::Stalled;
-use crate::testing::{HeldLoad, ppm, wait_within};
+use crate::testing::store::Scratch;
+use crate::testing::{HeldLoad, judging, ppm, secret, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -60,6 +65,7 @@ async fn classify(engine: &Engine) -> String {
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -249,5 +255,229 @@ async fn status_shows_each_list_s_copy_its_version_in_the_database_and_its_faile
         engine.status_with_stored().await.blocklists,
         known(Some(1), 1, Some(1), 1)
     );
+    engine.shutdown().await;
+}
+
+/// Added to [`JUDGED`]: judges on models whose labels come from a repo, one on
+/// a database list, and a plan that every policy here has a warning about.
+const MORE_JUDGES: &str = r#"
+    [blocklist]
+    poll_secs = 3600
+
+    [models.late]
+    architecture = "vit"
+    repo = "test/late"
+    [models.renamed]
+    architecture = "vit"
+    repo = "test/renamed"
+    [models.hash]
+    architecture = "pdq"
+    hash_source = "database"
+    list = "known"
+    emit_hashes = true
+    categories = { 1 = "known" }
+    max_distance = 31
+    [models.first]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+
+    [[plans.gated.stages]]
+    steps = [{ model = "first", stop_if = { labels = [1], threshold = 0.7 } }]
+    [[plans.gated.stages]]
+    steps = [{ model = "vit" }]
+
+    [judges.waiting]
+    policy = "waiting.toml"
+    [judges.failed]
+    policy = "failed.toml"
+    [judges.listed]
+    policy = "listed.toml"
+"#;
+
+fn judge<'a>(judges: &'a [JudgeStatus], name: &str) -> &'a JudgeStatus {
+    judges.iter().find(|j| j.name == name).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_shows_each_judge_s_state_reason_revision_and_warnings() {
+    let folders = tiny();
+    let mut config = tiny_config(&folders, &format!("{JUDGED}{MORE_JUDGES}"));
+    let nsfw_of = |model: &str| {
+        policy_with(
+            "model = \"vit\", label = \"nsfw\"",
+            &format!("model = \"{model}\", label = \"nsfw\""),
+        )
+    };
+    let with_hash = policy_with(
+        "require = [{ model = \"vit\" }]",
+        "require = [{ model = \"vit\" }, { model = \"hash\" }]",
+    );
+    for (name, policy) in [
+        ("waiting", nsfw_of("late")),
+        ("failed", nsfw_of("renamed")),
+        ("listed", with_hash),
+    ] {
+        config.judges.get_mut(name).unwrap().set_policy_text(policy);
+    }
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = judging(config.clone(), Arc::clone(&store), secret("1"));
+    let ready = || judge(&engine.status().judges, "profiles").state == JudgeState::Ready;
+    assert!(wait_within(WAIT, ready).await);
+    let labels = Label::indexed(&["normal".to_string(), "nude".to_string()]);
+    engine
+        .live()
+        .labels
+        .set_repo_state("test/renamed", "main", &LabelState::Known(labels));
+
+    let judges = engine.status().judges;
+    assert_eq!(engine.status_with_stored().await.judges, judges);
+    let shown: Vec<_> = judges
+        .iter()
+        .map(|j| (j.name.as_str(), j.state.clone()))
+        .collect();
+    let unavailable = |reason: &str| JudgeState::Unavailable(reason.into());
+    assert_eq!(
+        shown,
+        [
+            (
+                "failed",
+                unavailable(
+                    "failed.toml: sets[0].labels[0].evidence[0].label: model `renamed` has no \
+                     label `nsfw`"
+                )
+            ),
+            ("listed", unavailable("blocklist `known` isn't loaded")),
+            ("profiles", JudgeState::Ready),
+            (
+                "waiting",
+                unavailable("the policy waits for the labels of `late`")
+            ),
+        ]
+    );
+    for status in &judges {
+        let live = engine.live();
+        let running = live.judges.get(&status.name.parse().unwrap()).unwrap();
+        let revision = running.policy().map(Policy::revision);
+        assert_eq!(status.policy_revision, revision, "{}", status.name);
+        let compiled = matches!(status.name.as_str(), "listed" | "profiles");
+        assert_eq!(status.policy_revision.is_some(), compiled, "{status:?}");
+        assert_eq!(status.warnings.len(), usize::from(compiled), "{status:?}");
+    }
+    let warning = &judge(&judges, "profiles").warnings[0];
+    assert!(warning.contains("plan `gated` can stop"), "{warning}");
+
+    // Another secret comes before every other reason.
+    let other = judging(config, store, secret("2"));
+    let differs = unavailable(&format!(
+        "the subject secret (key id `{}`) isn't the one the database remembers (key id `{}`); \
+         run `apollo accept-secret` to accept it",
+        secret("2").id().as_str(),
+        secret("1").id().as_str()
+    ));
+    let refused = || {
+        let judges = other.status().judges;
+        judges.len() == 4 && judges.iter().all(|j| j.state == differs)
+    };
+    assert!(wait_within(WAIT, refused).await, "{:?}", other.status());
+    engine.shutdown().await;
+    other.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_s_revision_changes_with_its_policy() {
+    let folders = tiny();
+    let mut config = tiny_config(&folders, JUDGED);
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = judging(config.clone(), store, secret("1"));
+    let revision = || {
+        judge(&engine.status().judges, "profiles")
+            .policy_revision
+            .clone()
+    };
+    let before = revision();
+    assert!(before.is_some());
+    engine.reload(config.clone()).await.unwrap();
+    assert_eq!(revision(), before);
+
+    let profiles = config.judges.get_mut("profiles").unwrap();
+    profiles.set_policy_text(policy_with("severity = 50", "severity = 55"));
+    engine.reload(config).await.unwrap();
+    assert!(revision().is_some());
+    assert_ne!(revision(), before);
+    engine.shutdown().await;
+}
+
+/// Waits for a load sample with the judges `engine`'s status shows now, and
+/// asserts that they and the metrics count `[queued, running, done, failed,
+/// cancelled, deadline misses]` for the judge `profiles`.
+async fn agree_on(engine: &Engine, counts: [u64; 6]) {
+    let judges = engine.status().judges;
+    let sampled = || engine.lifecycle().load().judges == judges;
+    assert!(
+        wait_within(WAIT, sampled).await,
+        "{judges:?}, sampled {:?}",
+        engine.lifecycle().load().judges
+    );
+    let j = judge(&judges, "profiles");
+    let (queued, running) = (j.queued as u64, j.running as u64);
+    assert_eq!(
+        [
+            queued, running, j.done, j.failed, j.cancelled, j.deadline_misses
+        ],
+        counts
+    );
+    let text = engine.metrics_text().await;
+    for (series, count) in [
+        r#"apollo_judge_queued{judge="profiles"}"#,
+        r#"apollo_judge_running{judge="profiles"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="done"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="failed"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="cancelled"}"#,
+        r#"apollo_judge_deadline_misses_total{judge="profiles"}"#,
+    ]
+    .into_iter()
+    .zip(counts)
+    {
+        let line = format!("{series} {count}");
+        assert!(text.lines().any(|l| l == line), "no {line} in\n{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_the_metrics_and_the_load_agree_on_a_judge_s_counts() {
+    let (_folders, config) = setup(POLICY);
+    let scratch = Scratch::sqlite().await;
+    let (store, gate) = Stalled::new(scratch.store());
+    let engine = started(&config, Arc::new(store), secret("1")).await;
+    let done = judge_as(&engine, "done", &[], None).await;
+    engine.inspect().finished(&done).await;
+    engine.inspect().idle().await;
+    agree_on(&engine, [0, 0, 1, 0, 0, 0]).await;
+
+    // Held at its first read, a task is queued until its deadline.
+    gate.hold_call("results");
+    let late = judge_as(&engine, "late", &[], Some(1)).await;
+    engine.inspect().finished(&late).await;
+    engine.inspect().idle().await;
+    let held = judge_as(&engine, "held", &[], None).await;
+    let queued = || judge(&engine.status().judges, "profiles").queued == 1;
+    assert!(wait_within(WAIT, queued).await, "{:?}", engine.status());
+    agree_on(&engine, [1, 0, 1, 1, 0, 1]).await;
+
+    gate.release_call();
+    engine.inspect().finished(&held).await;
+    engine.inspect().idle().await;
+    agree_on(&engine, [0, 0, 2, 1, 0, 1]).await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_without_judges_shows_none() {
+    let folders = tiny();
+    let engine = Fixture::engine(tiny_config(&folders, CLASSIFY), None)
+        .await
+        .unwrap();
+    assert_eq!(engine.status().judges, []);
     engine.shutdown().await;
 }

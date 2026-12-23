@@ -1,15 +1,18 @@
-//! The fresh schema. Times are unix seconds, except lease and claim expiries,
-//! which are milliseconds on the database clock.
+//! The schema, and what brings an older database up to it. Times are unix
+//! seconds, except deadlines and lease and claim expiries, which are
+//! milliseconds on the database clock.
 
 /// Tables of the item-era store. A database that holds one was written by the
 /// legacy store, which this schema does not migrate.
 pub(super) const LEGACY_TABLES: &[&str] = &["items", "model_results", "frames"];
 
-pub(super) const SCHEMA: &[&str] = &[
+pub(super) const TABLES: &[&str] = &[
     // `revision` is the hash of the compiled plan the task runs (a
     // `revisions` row). `changes` counts the writes a watcher is told about.
     // Lease: the claim token, who holds it, until when, and the node a
-    // node-local input pins the task to.
+    // node-local input pins the task to. The last four columns are also in
+    // `ADDED_COLUMNS`. `secret_id` names the secret that made the row's keyed
+    // hashes.
     "CREATE TABLE IF NOT EXISTS tasks (
         id                TEXT PRIMARY KEY,
         kind              TEXT NOT NULL,
@@ -32,16 +35,12 @@ pub(super) const SCHEMA: &[&str] = &[
         changes           INTEGER NOT NULL DEFAULT 0,
         created_at        INTEGER NOT NULL,
         updated_at        INTEGER NOT NULL,
-        finished_at       INTEGER
+        finished_at       INTEGER,
+        judge             TEXT,
+        class             TEXT NOT NULL DEFAULT 'interactive',
+        subject_key_hash  TEXT,
+        secret_id         TEXT
     )",
-    // One request id per owner. SQLite counts NULLs as distinct in a unique
-    // index, so tasks without an owner get an index of their own.
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_owner_request
-        ON tasks(owner, request_id) WHERE owner IS NOT NULL AND request_id IS NOT NULL",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_anonymous_request
-        ON tasks(request_id) WHERE owner IS NULL AND request_id IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state)",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
     "CREATE TABLE IF NOT EXISTS task_inputs (
         task_id          TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
         spec_json        TEXT NOT NULL,
@@ -75,7 +74,6 @@ pub(super) const SCHEMA: &[&str] = &[
         steps_completed INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (task_id, unit, step)
     )",
-    "CREATE INDEX IF NOT EXISTS idx_results_content ON results(content_hash)",
     // `start_secs` and `end_secs` are seconds into the media (`end` is an SQL
     // keyword).
     "CREATE TABLE IF NOT EXISTS samples (
@@ -100,7 +98,29 @@ pub(super) const SCHEMA: &[&str] = &[
         delivered   INTEGER NOT NULL DEFAULT 0,
         created_at  INTEGER NOT NULL
     )",
-    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(delivered, created_at)",
+    // What a judge task concluded.
+    "CREATE TABLE IF NOT EXISTS judgements (
+        task_id        TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        judgement_json TEXT NOT NULL,
+        created_at     INTEGER NOT NULL
+    )",
+    // The tasks a judge's subject refers to, by the part's index in the
+    // request, with a copy of their results (`NULL`: the source was deleted).
+    // `source_id` has no foreign key: a source may expire first.
+    "CREATE TABLE IF NOT EXISTS task_refs (
+        task_id   TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        part      INTEGER NOT NULL,
+        source_id TEXT NOT NULL,
+        copy_json TEXT,
+        PRIMARY KEY (task_id, part)
+    )",
+    // The id of the subject secret the instances accept, never the secret.
+    "CREATE TABLE IF NOT EXISTS subject_secret (
+        slot       TEXT PRIMARY KEY CHECK (slot = 'current'),
+        key_id     TEXT NOT NULL,
+        created_by TEXT,
+        created_at INTEGER NOT NULL
+    )",
     "CREATE TABLE IF NOT EXISTS cache (
         content_hash TEXT NOT NULL,
         model        TEXT NOT NULL,
@@ -117,9 +137,6 @@ pub(super) const SCHEMA: &[&str] = &[
         created_at   INTEGER NOT NULL,
         PRIMARY KEY (url_hash, model, sr1)
     )",
-    // URL hints by the content they point at (removed with a deleted task's
-    // content).
-    "CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash)",
     // Shared auth (used only where instances share the database, which
     // SQLite never is): the public key, and token revocations.
     "CREATE TABLE IF NOT EXISTS auth_key (
@@ -156,6 +173,51 @@ pub(super) const SCHEMA: &[&str] = &[
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (list, hash)
     )",
+];
+
+/// Columns of `tasks` that older databases lack, and the statement that adds
+/// each. `CREATE TABLE tasks` has them last, in this order, so a new and an
+/// upgraded table are alike.
+pub(super) const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("judge", "ALTER TABLE tasks ADD COLUMN judge TEXT"),
+    (
+        "class",
+        "ALTER TABLE tasks ADD COLUMN class TEXT NOT NULL DEFAULT 'interactive'",
+    ),
+    (
+        "subject_key_hash",
+        "ALTER TABLE tasks ADD COLUMN subject_key_hash TEXT",
+    ),
+    ("secret_id", "ALTER TABLE tasks ADD COLUMN secret_id TEXT"),
+];
+
+/// Created after [`ADDED_COLUMNS`], which some of them are on.
+pub(super) const INDEXES: &[&str] = &[
+    // One request id per owner. SQLite counts NULLs as distinct in a unique
+    // index, so tasks without an owner get an index of their own.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_owner_request
+        ON tasks(owner, request_id) WHERE owner IS NOT NULL AND request_id IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_anonymous_request
+        ON tasks(request_id) WHERE owner IS NULL AND request_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
+    "CREATE INDEX IF NOT EXISTS idx_results_content ON results(content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(delivered, created_at)",
+    // URL hints by the content they point at (removed with a deleted task's
+    // content).
+    "CREATE INDEX IF NOT EXISTS idx_url_cache_content ON url_cache(content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_pdq_entry_version ON pdq_entry(list, version, hash)",
     "CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)",
+    "CREATE INDEX IF NOT EXISTS idx_task_refs_source ON task_refs(source_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_subject_key ON tasks(subject_key_hash)
+        WHERE subject_key_hash IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_secret ON tasks(secret_id)
+        WHERE secret_id IS NOT NULL",
 ];
+
+/// Clears what older versions left on a deleted Classify task: its hash is
+/// unkeyed. A deleted judge task keeps its keyed one.
+pub(super) const CLEAR_OLD_TOMBSTONES: &str = "
+    UPDATE tasks SET request_hash = NULL, error = NULL, threshold_version = NULL
+    WHERE state = 'deleted' AND kind = 'classify'
+      AND (request_hash IS NOT NULL OR error IS NOT NULL OR threshold_version IS NOT NULL)";

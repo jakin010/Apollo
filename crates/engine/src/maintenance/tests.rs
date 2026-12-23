@@ -10,9 +10,9 @@ use apollo_domain::SystemTimeExt;
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::value::{TextOutput, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
-use apollo_storage::{Delivery, Fence};
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Delivery, Fence, Finished};
 
 use super::maintenance::cutoff_before;
 use super::{Maintenance, UploadSweep};
@@ -44,25 +44,21 @@ fn config(edit: impl FnOnce(&mut Config)) -> Config {
 /// Stores the unfinished task `id` reading `input`.
 async fn create(store: &dyn Storage, id: &str, input: Input) {
     let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), None, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, None).await;
 }
 
 async fn finish(store: &dyn Storage, id: &str) {
-    assert!(
+    assert_eq!(
         store
-            .finish_task(
+            .finish_plain(
                 id,
                 TaskState::Completed,
-                None,
                 Some(0),
                 Fence::Unchecked,
                 Delivery::Off
             )
-            .await
-            .unwrap()
+            .await,
+        Finished::Written
     );
 }
 
@@ -295,7 +291,7 @@ async fn a_spawned_maintenance_runs_its_first_pass_at_once() {
     let orphan = upload(dir.path(), "orphan", OLD);
     let maintenance = maintenance(scratch.store(), config(|_| {}), dir.path());
 
-    let running = maintenance.spawn();
+    let running = maintenance.spawn(false);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while orphan.exists() {
         assert!(
@@ -304,6 +300,30 @@ async fn a_spawned_maintenance_runs_its_first_pass_at_once() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_spawned_maintenance_of_its_own_uploads_only_leaves_orphans_alone() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let dir = tempfile::tempdir().unwrap();
+    let orphan = upload(dir.path(), "orphan", OLD);
+    create(store.as_ref(), "running", bytes(&dir.path().join("read"))).await;
+    let maintenance = maintenance(store, config(|_| {}), dir.path());
+
+    let running = maintenance.spawn(true);
+    // The sweep notes the uploads tasks read just before it removes files.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while maintenance.uploads.known().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first pass never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(orphan.exists(), "a task of another database may read it");
     running.abort();
 }
 

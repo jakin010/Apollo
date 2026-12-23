@@ -1,6 +1,8 @@
 mod blocklist;
 mod budget;
+mod bulk;
 mod disabled_plan;
+mod judge;
 mod load;
 mod memory;
 mod model;
@@ -13,7 +15,9 @@ mod webhook;
 
 pub(crate) use blocklist::Blocklist;
 pub(crate) use budget::Budget;
+pub(crate) use bulk::Bulk;
 pub(crate) use disabled_plan::DisabledPlan;
+pub(crate) use judge::Judge;
 pub(crate) use load::Load;
 pub(crate) use memory::Memory;
 pub(crate) use model::Model;

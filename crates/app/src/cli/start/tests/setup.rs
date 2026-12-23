@@ -36,6 +36,41 @@ pub(super) fn model_in(dir: &tempfile::TempDir) -> String {
     )
 }
 
+/// A judge over a classifier whose labels the config gives.
+pub(super) const JUDGE: &str = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n\
+                     id2label = { 0 = \"normal\", 1 = \"nsfw\" }\n\
+                     [judges.profiles]\npolicy = \"policy.toml\"\n";
+
+const POLICY: &str = r#"
+[screens.image]
+require = [{ model = "nsfw" }]
+
+[[sets]]
+id = "conduct"
+kind = "multi"
+about = "content"
+
+[[sets.labels]]
+id = "nudity"
+severity = 50
+evidence = [{ model = "nsfw", label = "nsfw", trigger = 0.85 }]
+"#;
+
+/// The config on `port` with `rest`, and the secret file `secret` when named,
+/// read from a file in `dir` as a start does.
+pub(super) fn judging(
+    dir: &tempfile::TempDir, port: u16, rest: &str, secret: Option<&str>,
+) -> Config {
+    let secret = secret.map_or(String::new(), |file| {
+        format!("[privacy]\nsubject_key_secret_file = \"{file}\"\n")
+    });
+    let app = format!("endpoint = \"127.0.0.1\"\nport = {port}\n");
+    let path = dir.path().join("apollo.toml");
+    std::fs::write(&path, config_in(dir, &app, &format!("{secret}{rest}"))).unwrap();
+    std::fs::write(dir.path().join("policy.toml"), POLICY).unwrap();
+    Config::load(Some(&path)).unwrap()
+}
+
 /// A [`Run`] whose PID file and status socket are in `dir`, which reads
 /// `dir/apollo.toml` on reload, and which leaves SIGHUP alone.
 pub(super) fn run_in(dir: &tempfile::TempDir, health: Option<Bound>) -> Run {

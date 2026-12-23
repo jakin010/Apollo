@@ -32,6 +32,8 @@ message TaskEvent {
   // Delivery attempt for this event, starting at 1.
   uint32 attempt = 3;
   google.protobuf.Timestamp sent_at = 4;
+  // A Judge request's `passthrough`, unchanged. No other call returns it.
+  map<string, string> passthrough = 5;
 }
 
 enum TaskEventType {

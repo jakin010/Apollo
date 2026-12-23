@@ -165,6 +165,7 @@ async fn a_signed_event_reaches_the_handler_with_the_task_its_metadata_and_resul
         }),
         attempt: 2,
         sent_at: None,
+        passthrough: Default::default(),
     };
     client
         .notify(request(&event, &event, unix_now()))

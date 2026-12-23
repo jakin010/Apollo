@@ -8,13 +8,11 @@
 //! [`Planner::refine`] adds the `refine` steps' frames around ambiguous scores,
 //! indexed after the plan.
 
-mod confirm;
 mod picker;
 mod planner;
 
 #[cfg(test)]
 mod tests;
 
-pub use confirm::Confirm;
 pub use picker::DEDUPE_TOLERANCE;
 pub use planner::{MAX_PLANNED_FRAMES, Planner};

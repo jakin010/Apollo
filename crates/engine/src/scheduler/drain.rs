@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_storage::ClaimMode;
-use apollo_storage::dto::Held;
+use apollo_storage::dto::{ClaimQuery, Held};
 use tokio::task::JoinHandle;
 
 use super::Scheduler;
@@ -86,7 +86,8 @@ impl Scheduler {
     /// this node reports stays current while it takes no work over.
     pub(super) async fn keep_in_touch(&self) {
         // The read notes the contact itself; its answer isn't needed.
-        let _ = self.candidates(ClaimMode::Open, &[], None, 1).await;
+        let query = ClaimQuery::new(ClaimMode::Open, &self.shared.node, self.pin_grace(), 1);
+        let _ = self.candidates(&query).await;
     }
 
     /// A stop's drain, once the lifecycle drains (its claim passes take
@@ -95,8 +96,10 @@ impl Scheduler {
     /// staged on this node, and those waiting to be handed back, so another
     /// instance may take them; then it waits for the runs to end. A task
     /// pinned here, and every task on a database only this process uses,
-    /// nobody else could take: its run is kept and waited for. Tasks
-    /// submitted meanwhile still run, and are waited for. All of it takes `wait` at most (`None`: as long as it takes), and
+    /// nobody else could take: its run is kept and waited for. Only a judge's
+    /// run that waits for its subject secret hands its own claim back, on
+    /// every database. Tasks submitted meanwhile still run, and are waited
+    /// for. All of it takes `wait` at most (`None`: as long as it takes), and
     /// a forced stop cuts it short. Returns whether every run ended.
     ///
     /// The runs still going on are handed back by the stop's

@@ -23,8 +23,8 @@ pub(crate) type RepoRevision = (String, String);
 /// previous config at a reload and stopped at shutdown by the engine handle.
 /// Each result goes into the current snapshot, written under the handle's
 /// reload lock so a reload neither loses nor overtakes it; known labels
-/// reach the snapshot's catalog, which checks the `stop_if`s waiting for
-/// them. Cheap to clone.
+/// reach the snapshot's catalog and judges, which check the `stop_if`s and
+/// the policies waiting for them. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct LabelFetch {
     inner: Arc<Inner>,
@@ -199,7 +199,7 @@ impl LabelFetch {
             return;
         }
         live.labels
-            .set_repo_state(repo, revision, &LabelState::Known(labels.to_vec()));
+            .set_repo_state(repo, revision, &LabelState::Known(labels));
         if let Some(fetch) = self.fetches().remove(&key) {
             fetch.abort();
         }

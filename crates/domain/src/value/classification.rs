@@ -24,6 +24,11 @@ pub struct Classification {
     /// its `aggregated` result carries none. `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_version: Option<u64>,
+    /// Beside `list_version`: that list's epoch (see `ListHeader::epoch`). A
+    /// list deleted and created again can reach the same version with other
+    /// entries. `None` also for a result stored before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_epoch: Option<String>,
     /// From a `pdq` model: for each category it matched, the list entry that
     /// matched best (see [`ListMatch`]), by category. A scan's frames each
     /// carry their own (at 0: the frame's time is the sample's); its
@@ -47,6 +52,10 @@ pub struct Classification {
 }
 
 impl Classification {
+    /// How many predictions [`Classification::from_top`] returns whatever their
+    /// scores.
+    pub const TOP_COUNT: usize = 5;
+
     /// Predictions without hashes.
     pub fn new(predictions: Vec<Prediction>) -> Self {
         Self {
@@ -64,7 +73,7 @@ impl Classification {
             predictions
                 .into_iter()
                 .enumerate()
-                .filter(|(i, p)| *i < 5 || p.score > 0.90)
+                .filter(|(i, p)| *i < Self::TOP_COUNT || p.score > 0.90)
                 .map(|(_, p)| p)
                 .collect(),
         )

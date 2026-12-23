@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use apollo_config::Config;
 use apollo_inference::testing::{
     TEXT_VOCAB, text_config, text_weights, tiny_paddleocr_vl_repo, tiny_vit_config,
     tiny_vit_weights,
@@ -11,6 +12,7 @@ use apollo_inference::testing::{
 use tempfile::TempDir;
 
 use super::config::config_in;
+use super::recorder::RECORDER_TARGET;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::live::Live;
@@ -42,6 +44,13 @@ impl TinyLive {
         Self::build(toml, Some(hook)).unwrap_or_else(|e| panic!("building the snapshot: {e}"))
     }
 
+    /// The snapshot with webhooks on, going to the
+    /// [`Recorder`](super::recorder::Recorder)'s receiver.
+    pub(crate) fn with_webhooks(mut self) -> Self {
+        self.live.webhook_target = Some(RECORDER_TARGET.to_string());
+        self
+    }
+
     fn build(toml: &str, load_hook: Option<&LoadHook>) -> Result<Self, EngineError> {
         let models = tempfile::tempdir().unwrap();
         write_models(models.path());
@@ -62,6 +71,31 @@ impl TinyLive {
             dir,
             _models: models,
         })
+    }
+
+    /// A new snapshot of its config after `change`, which nothing validates
+    /// again.
+    pub(crate) fn rebuilt(&self, change: impl FnOnce(&mut Config)) -> Result<Live, EngineError> {
+        Self::reloaded(&self.live, self.dir(), change)
+    }
+
+    /// The snapshot after `previous`, of its config after `change`, with the
+    /// Hub cache in `cache_dir`.
+    pub(crate) fn reloaded(
+        previous: &Live, cache_dir: &Path, change: impl FnOnce(&mut Config),
+    ) -> Result<Live, EngineError> {
+        let mut config = Config::clone(&previous.config);
+        change(&mut config);
+        let cache_dir = PathBuf::from(cache_dir);
+        let env = WorkerEnv {
+            cache_dir: Some(&cache_dir),
+            idle_ms: &Arc::new(AtomicU64::new(0)),
+            metrics: &Metrics::new(),
+            preloaded: &Arc::default(),
+            load_hook: None,
+        };
+        let generation = previous.generation + 1;
+        Live::build(Arc::new(config), &env, Some(previous), generation).map(|(live, _)| live)
     }
 
     /// Where the config's database and cache directory are.

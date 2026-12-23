@@ -1,6 +1,6 @@
-# Operations — exit codes, devices, metrics, health checks, live reload, calibration
+# Operations — exit codes, devices, metrics, health checks, judges, live reload, calibration
 
-This page covers running Apollo day to day: what its exit codes mean, where its models run and the memory each device holds, scraping its metrics, health checks for load balancers, how a stop drains and how to take an instance out of rotation, changing its config without a restart, choosing thresholds from labelled examples, and the memory allocator its builds use. For the server's live state at a glance, see `apollo status` in [configuration.md → CLI reference](./configuration.md#cli-reference).
+This page covers running Apollo day to day: what its exit codes mean, where its models run and the memory each device holds, scraping its metrics, health checks for load balancers, how a stop drains and how to take an instance out of rotation, running judges, changing its config without a restart, choosing thresholds from labelled examples, and the memory allocator its builds use. For the server's live state at a glance, see `apollo status` in [configuration.md → CLI reference](./configuration.md#cli-reference).
 
 ---
 
@@ -9,8 +9,9 @@ This page covers running Apollo day to day: what its exit codes mean, where its 
 | Status | When |
 |--------|------|
 | `0` | A clean stop, or a command that succeeded. |
-| `78` (`EX_CONFIG`) | The config can't be used: it doesn't load or validate, a plan doesn't compile, a `path` folder can't be read, or a model's device can't be opened. `apollo start` checks all of this before any model loads, and before it binds the gRPC port. Other commands that read the config (`calibrate`, `config`, …) exit 78 for a bad config too. |
-| `1` | Any other fatal error: a database that can't be opened, a port already in use, a config without models, … |
+| `78` (`EX_CONFIG`) | The config can't be used: it doesn't load or validate, a plan doesn't compile, a `path` folder can't be read, or a model's device can't be opened. `apollo start` checks all of this before any model loads, and before it binds the gRPC port. Other commands that read the config (`calibrate`, `config`, …) exit 78 for a bad config too, `judge try` also for a policy that can't be used. `policy check` exits 78 for a policy with errors, and `accept-secret` for a config that gives no usable secret. |
+| `1` | Any other fatal error: a database that can't be opened, a port already in use, a config without models, a subject that `judge try` couldn't judge, … |
+| `2` | Wrong arguments on the command line. |
 | `3` | `apollo status` only: no server is running. |
 | `75` | Reserved for a later startup check; nothing exits with it yet. |
 
@@ -73,11 +74,13 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_database_up` | gauge | | 1 while in touch with a shared database, 0 while contact is stale. Only with a shared database (SurrealDB). |
 | `apollo_database_last_contact_seconds` | gauge | | Seconds since a shared database last answered. It grows to about a third of a lease between the calls of an idle instance, so alert on it above a lease or so. Only with a shared database. |
 | `apollo_submissions_total` | counter | `outcome` | Submissions: `accepted`, `existing` (a repeated `request_id`), `invalid` (with it, a repeat whose task was deleted while the request came in; one whose task was deleted before is refused earlier, and isn't counted), `overloaded` (backpressure), `error`. |
-| `apollo_submissions_overloaded_total` | counter | `reason` | Overloaded submissions by the limit that refused them: `queue` (`[app].max_pending`), `memory` (`[app].max_memory`), `model` (a model's `max_pending`). |
+| `apollo_submissions_overloaded_total` | counter | `reason` | Overloaded submissions by the limit that refused them: `queue` (`[app].max_pending`), `memory` (`[app].max_memory`), `model` (a model's `max_pending`), `bulk` (`[app].max_pending_bulk`), `judge` (a judge's `max_queued`). |
 | `apollo_metrics_database_ok` | gauge | | 1 when the database answered this scrape's counts in time; 0 when `apollo_tasks` and `apollo_webhooks_pending` are left out. |
 | `apollo_tasks` | gauge | `state` | Tasks in the database by state: `queued`, `processing`, `completed`, `failed`, `cancelled`, `deleted` (the tombstones `Tasks.Delete` leaves), until [retention](./database.md#retention) purges them. Left out when the database doesn't answer in time. |
-| `apollo_items_in_flight` | gauge | | Tasks accepted and not finished. |
+| `apollo_items_in_flight` | gauge | | Interactive tasks accepted and not finished. |
 | `apollo_max_pending` | gauge | | `[app].max_pending` (0 = no limit). |
+| `apollo_bulk_in_flight` | gauge | | Bulk Classify tasks accepted and not finished. Judge tasks are in `apollo_judge_queued` and `apollo_judge_running`. |
+| `apollo_max_pending_bulk` | gauge | | `[app].max_pending_bulk` (0 = no limit). |
 | `apollo_memory_bytes` / `apollo_memory_limit_bytes` | gauge | | Memory in use (as for `max_memory`) and the cap, when known / set. |
 | `apollo_memory_budget_limit_bytes` / `apollo_memory_budget_footprint_bytes` | gauge | `budget` | Each [memory budget](#devices-and-memory-budgets)'s limit and what it holds now: `unified`, `cpu` or `cuda:N`. A figure that can't be read is left out. |
 | `apollo_memory_budget_metal_bytes` / `apollo_memory_budget_metal_limit_bytes` | gauge | `budget` | The `unified` budget's Metal part: what the Metal device has allocated, and its `recommendedMaxWorkingSetSize`. Only while a model has Metal open. |
@@ -91,7 +94,7 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_model_device` | gauge | `model`, `device` | 1 for the device the model's worker has open, with `auto` resolved (`cpu`, `metal`, `cuda:1`, …). |
 | `apollo_model_loaded` | gauge | `model` | 1 while the model's weights are in memory. |
 | `apollo_model_queued_jobs` | gauge | `model` | Requests waiting for the model's worker. |
-| `apollo_model_items_admitted` | gauge | `model` | Tasks accepted and not finished that run the model (what its `max_pending` is checked against). |
+| `apollo_model_items_admitted` | gauge | `model` | Interactive tasks accepted and not finished that run the model (what its `max_pending` is checked against). |
 | `apollo_model_utilization` | gauge | `model` | `apollo_model_items_admitted` over the model's `max_pending`, for models with one. |
 | `apollo_model_inferences_total` | counter | `model` | Images (and video frames) classified. |
 | `apollo_model_failures_total` | counter | `model` | Images whose forward pass failed. |
@@ -106,6 +109,11 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_blocklist_entries` | gauge | `list` | Entries in the instance's copy of the list. |
 | `apollo_blocklist_sync_failures_total` | counter | `list` | Syncs with the database that failed, polls and writes through the instance that couldn't bring its copy up alike: the copy stayed as it was. A rising count means the instance matches against an older version of the list (or, after a diverged list is logged, one it no longer follows until a restart). |
 | `apollo_blocklist_unknown_category_total` | counter | `list` | Entries loaded with a category none of the instance's models names, each counted when it is read (a full load reads them all again); they still match, under their id. |
+| `apollo_judge_state` | gauge | `judge`, `state` | 1 for the state the [judge](#judges) is in: `ready`, `loading` or `unavailable`. |
+| `apollo_judge_queued` | gauge | `judge` | Judge tasks accepted here and not judged yet, those whose texts are being screened included. |
+| `apollo_judge_running` | gauge | `judge` | Judge tasks being judged, or whose judgement is being stored. |
+| `apollo_judge_deadline_misses_total` | counter | `judge` | Judge tasks that failed because their deadline passed. |
+| `apollo_judgements_total` | counter | `judge`, `outcome` | Judge tasks this instance finished: `done`, `failed` or `cancelled`. It can miss a finish whose answer from the database was lost. |
 
 Some useful queries:
 
@@ -118,6 +126,8 @@ histogram_quantile(0.95, sum by (le, model) (rate(apollo_model_batch_seconds_buc
 rate(apollo_model_batch_size_sum[5m]) / rate(apollo_model_batch_size_count[5m])
 # Share of submissions shed by backpressure.
 rate(apollo_submissions_total{outcome="overloaded"}[5m]) / rate(apollo_submissions_total[5m])
+# Judges that can't take work: alert when it lasts.
+apollo_judge_state{state="unavailable"} == 1
 ```
 
 ---
@@ -202,19 +212,24 @@ A degraded server stays in rotation. `/readyz` and `/readyz/strict` (when it pas
 {"phase":"serving","ready":true,"ready_strict":true,"drained":false,"degraded":[],
  "utilization":0.42,"weight":60,
  "items":{"in_flight":21,"max_pending":50,"free":29},
- "slots":{"total":8,"busy":8,"waiting":13},
+ "slots":{"total":8,"busy":6,"waiting":15},
+ "bulk":{"in_flight":40,"max_pending":1024,"slots_busy":2,"slots_waiting":42},
+ "judges":{"queued":3,"running":1,"deadline_misses":0},
  "memory":{"utilization":0.31},"database":"ok","sampled_ms_ago":412}
 ```
 
-- `utilization`: how close the server is to refusing work, from 0 to 1. It is the larger of `in_flight / [app].max_pending` and the memory in use over `[app].max_memory`; with no `max_pending`, the tasks running or waiting for a slot over `[app].max_concurrent` stand in for the queue. A server at its limit (tasks resumed after a restart can take it past) counts as 1. It rises at once and falls over about 5 s (an exponential decay, τ = 5 s), so a burst that just ended still counts for a moment.
+- `utilization`: how close the server is to refusing work, from 0 to 1. It is the larger of `in_flight / [app].max_pending` and the memory in use over `[app].max_memory`; with no `max_pending`, the interactive tasks running or waiting for a slot over `[app].max_concurrent` stand in for the queue. A server at its limit (tasks resumed after a restart can take it past) counts as 1. It rises at once and falls over about 5 s (an exponential decay, τ = 5 s), so a burst that just ended still counts for a moment.
 - `weight`: `5 × round(20 × (1 − utilization))`, from 100 when idle down to 1 in steps of 5; 1 while the database contact is stale, and 0 when not ready. For a balancer that takes weights.
 - `ready`, `ready_strict`: what `/readyz` and `/readyz/strict` answer. `drained`: taken out of rotation with [`apollo drain`](#taking-an-instance-out-of-rotation). `degraded`: the [reasons](#degraded), `[]` when none.
-- `items`: tasks accepted and not finished, `[app].max_pending` (0 = no limit), and the room left (`null` with no limit). `slots`: `[app].max_concurrent`, the tasks running, and those waiting for a slot.
+- `items`: interactive tasks accepted and not finished, `[app].max_pending` (0 = no limit), and the room left (`null` with no limit). `slots`: `[app].max_concurrent`, the interactive tasks running, and those waiting for a slot.
+- `bulk`: the bulk Classify tasks accepted and not finished, and `[app].max_pending_bulk` (0 = no limit). `slots_busy` and `slots_waiting` count the slots of all bulk work, Judge tasks included.
+- `judges`: the Judge tasks queued and running, and the deadlines missed since the start, over all judges.
+- **Bulk work and judges don't lower the weight,** and don't raise `utilization`, except through the memory they use. They wait behind interactive work, so an instance full of them still has room for it.
 - `memory.utilization`: memory in use over `[app].max_memory`; `null` with no cap, or when memory use can't be read.
 - `database`: `ok` or `stale` for a shared database, `n/a` for SQLite (or before the database opens).
 - `sampled_ms_ago`: the age of the sample, taken every second; `null` before the first one.
 
-The figure covers the whole server. It names no models and no node; per-model load is in [Details for local tools](#details-for-local-tools) and `apollo_model_utilization`.
+The figure covers the whole server. It names no models, no judges and no node; the load of each is in [Details for local tools](#details-for-local-tools) and `apollo_model_utilization`.
 
 ### The HAProxy agent
 
@@ -261,12 +276,15 @@ backend apollo
 ```json
 {"phase":"starting","step":"loading models","since_secs":41,"reasons":["starting (loading models, 41s)"],
  "models":[{"model":"nsfw","pinned":true,"preload":"loading","admitted":0,"max_pending":4}],
+ "judges":[{"judge":"profiles","state":"unavailable","reason":"the policy waits for the labels of `toxicity`",
+            "policy_revision":null,"queued":0,"max_queued":64,"running":0,"deadline_misses":0,"warnings":[]}],
  "database":{"state":"n/a","last_contact_secs":null},"load":{…},
  "config_generation":1,"restart_required":[]}
 ```
 
 - `step` is `null` outside `starting`, and `since_secs` is how long the phase (or the step) has run. `reasons` says why the server isn't ready, and why `/readyz/strict` fails when it does.
-- For each model: whether it has `keep_in_memory` (`pinned`), its first load (`lazy` without `keep_in_memory`, else `loading`, `loaded` or `failed`), the tasks admitted that run it, and its `max_pending` (`null` without one).
+- For each model: whether it has `keep_in_memory` (`pinned`), its first load (`lazy` without `keep_in_memory`, else `loading`, `loaded` or `failed`), the interactive tasks admitted that run it, and its `max_pending` (`null` without one).
+- For each judge: its [state](#states-of-a-judge) and the `reason` when it is unavailable, the revision of its policy (`null` while it has none), its tasks and limit, and its policy's warnings.
 - `load` is the `/load` body. `config_generation` counts configs applied since start (as `apollo_config_generation`), and `restart_required` lists the settings the last reload left at their running values until a restart (such as `app.port`).
 
 Only local tools get them. `?verbose` is honoured when the peer is exactly `127.0.0.1` or `::1` (an IPv4-mapped `::ffff:127.0.0.1` counts as `127.0.0.1`), the request has none of the headers `Forwarded`, `X-Forwarded-For`, `X-Real-IP` and `Via`, and `[health].allow`, when set, admits the peer. Anyone else gets the plain answer, as if the query weren't there. A proxy on the same host connects from loopback too, so make it add one of those headers.
@@ -430,13 +448,17 @@ With Apollo on several servers, a busy instance refuses work it can't start soon
 
 **What "busy" means.** A refusal is `RESOURCE_EXHAUSTED` with metadata `apollo-overloaded`, whose value says which limit was reached:
 
-- `queue`: `[app].max_pending` tasks are in flight;
+- `queue`: `[app].max_pending` interactive tasks are in flight;
 - `memory`: the process is over `[app].max_memory`;
-- `model`: a model's own `[models.<label>].max_pending` is reached.
+- `model`: a model's own `[models.<label>].max_pending` is reached;
+- `bulk`: `[app].max_pending_bulk` bulk Classify tasks are in flight;
+- `judge`: the judge has `max_queued` unfinished tasks here.
+
+`queue` and `model` count interactive tasks only, and refuse only those. `memory` refuses every kind.
 
 Nothing is kept when a request is refused as overloaded, so the same request can be sent again elsewhere. It's usually refused before any content arrives (at a `ClassifyStream` init frame, or before inline content is written to disk). But if the instance fills up while an upload is arriving, the refusal comes after it, and the received bytes are discarded. Size limits are different: every instance would refuse them, so they carry `grpc-retry-pushback-ms: -1` and no tag.
 
-Free slots alone don't show how busy a server is. Each model works through its inputs one batch at a time, and OCR reads one image at a time. So set `max_pending` on heavy models: for OCR on a CPU, `max_pending = 2` refuses a third OCR task while two are unfinished (one being read, one waiting), even if the server has free slots for other models. A task counts toward each model of its plan from when it's accepted until it finishes, including the steps a `stop_if` may skip. A cancelled task stops counting at once. Keep `[app].max_pending` at about 3–4× `[app].max_concurrent`, so a full server refuses early rather than queueing minutes of work. `apollo_model_items_admitted` and `apollo_model_queued_jobs` show which model is the bottleneck.
+Free slots alone don't show how busy a server is. Each model works through its inputs one batch at a time, and OCR reads one image at a time. So set `max_pending` on heavy models: for OCR on a CPU, `max_pending = 2` refuses a third OCR task while two are unfinished (one being read, one waiting), even if the server has free slots for other models. An interactive task counts toward each model of its plan from when it's accepted until it finishes, including the steps a `stop_if` may skip. A cancelled task stops counting at once. Keep `[app].max_pending` at about 3–4× `[app].max_concurrent`, so a full server refuses early rather than queueing minutes of work. `apollo_model_items_admitted` and `apollo_model_queued_jobs` show which model is the bottleneck.
 
 **A proxy.** Balance every request separately with an HTTP/2-aware proxy. With an L4 or DNS balancer, one client's connection stays on one server. Classify returns at once, so open-request counts say little about load; retrying refusals is what moves the work. An Envoy route might look like this (a sketch: the `apollo` cluster needs HTTP/2, and TLS when the servers are on other hosts):
 
@@ -505,6 +527,80 @@ Envoy resends only a request that still fits its buffer: `request_body_buffer_li
 
 ---
 
+## Judges
+
+A judge scores a whole subject by a policy. [policy.md](./policy.md) is about writing the policy, [configuration.md → `[judges.<name>]`](./configuration.md#judgesname--judging-a-subject-by-a-policy) about its settings. This section is about running it.
+
+### Before the first Judge
+
+- **Upgrade every instance first.** An older Apollo can't read Judge tasks, so one that shares the database fails on them. There is no way back either: once the database holds Judge tasks, don't start an older version on it. If you may need to go back, keep a copy of the database from before.
+- **Make the subject secret,** and put the same file on every instance on the database (see [The subject secret](#the-subject-secret)).
+- **Give the result cache an end.** Cached results are kept by content and don't know their task. With a judge and `[cache]` on, Apollo warns at start and on reload when `[cache].ttl_secs` is unset or longer than `[database].retention`: results of a subject's media can then stay after its tasks are deleted or have expired. It refuses nothing. Set `ttl_secs` to at most the retention.
+- **Put the judge in the config** and restart. Judges are added at a start, not by a reload.
+
+### States of a judge
+
+`apollo status`, `/readyz?verbose`, `Catalog.Get` and `apollo_judge_state` show each judge's state. A judge that isn't `ready` refuses new requests with `UNAVAILABLE`, saying why. For a policy error the caller reads only `its policy doesn't fit its models' labels`; `apollo status` and the log have the full error, with the file, key and label. It doesn't make the server unready: Classify goes on.
+
+| State | Reason | What to do |
+|-------|--------|------------|
+| `ready` | | It takes work. |
+| `loading` | | Its language model loads again. No judge has one yet, so this doesn't occur. |
+| `unavailable` | `the subject secret hasn't been compared with the database yet` | Wait for the database. |
+| | ``the subject secret (key id `…`) isn't the one the database remembers (key id `…`); run `apollo accept-secret` to accept it`` | Put the right file on this instance and restart it, or accept the new secret if you changed it on purpose. |
+| | ``the policy waits for the labels of `toxicity` `` | Nothing, usually: the labels come with the repo's `config.json`. If it stays, look in the log for the failed download, or set `id2label`. |
+| | a policy error, such as ``… model `toxicity` has no label `spam` ``. A caller reads `its policy doesn't fit its models' labels` | The labels arrived and the policy doesn't fit them. Correct it and reload. |
+| | ``blocklist `known` isn't loaded`` | Wait for the next poll, or create the list. |
+
+### The subject secret
+
+Judge tasks store the subject's key and the request only as hashes, keyed with a secret from a file. A server with a judge doesn't start without it. The database remembers which secret it accepts, by a key id that says nothing of the secret. [configuration.md → `[privacy]`](./configuration.md#privacy--the-secret-for-subject-hashes) has the rules for the file.
+
+**Making it.** Once, for all instances on one database. Keep a backup:
+
+```bash
+openssl rand -hex 32 > subject-key.secret
+chmod 600 subject-key.secret
+```
+
+**Changing it:**
+
+1. Put the new file on every instance.
+2. Restart them all. Their judges are unavailable now, and Classify goes on.
+3. Run this once, on any of them:
+
+   ```bash
+   apollo accept-secret
+   ```
+
+The instances see it within a third of `[database].lease_secs` (10 s by default), or at their next Judge, and their judges are ready again without another restart. An instance that still has the old file refuses `Judge` and `DeleteSubject` until it gets the new one and is restarted.
+
+**What is lost.** Judge tasks made under the old secret stay readable by their ids, but:
+
+- `DeleteSubject` can't find them by their key any more. Its reply counts them in `earlier_secret_tasks`. Delete the subjects that asked for it before you change the secret, and the rest by their ids.
+- A repeat of one of their requests is refused. Send it with a new `request_id`.
+
+`apollo accept-secret` prints how many such tasks there are.
+
+**Going back.** Put the old file on every instance, restart them, and run `apollo accept-secret` again. The tasks of the old secret are found again, and those made under the new one no longer are.
+
+### Judges and reload
+
+- **A changed policy file** applies on reload, as do `max_queued` and the deadlines. An error in a policy refuses the reload, and the running policy stays, with one exception (next point). A task already accepted keeps the policy it was accepted with.
+- **An error against labels from a repo** doesn't refuse the reload, even when the labels are cached: the new policy replaces the running one, and the judge becomes `unavailable` with the error as its reason. This concerns a `vit` or text model with a `repo` and neither `id2label` nor `labels_file`; `apollo policy check` lists it under `not checked`. Set one of the two to have the check and the reload find such errors, or look at `apollo status` after a reload.
+- **An added or removed judge** waits for a restart. The reload reports it as `judges.<name>`, and a removed one goes on with its running policy until then. The other changes apply.
+- **Removing a judge together with a model.** A reload that drops a model the running judge still uses is refused. Remove the judge and the model from the config and restart, without a reload. Or remove the judge first, restart, and then remove the model with a reload.
+- **A changed model setting** can make earlier results stale, so that Judge requests over media classified before are refused or have low coverage: see [policy.md → When earlier results go stale](./policy.md#when-earlier-results-go-stale).
+- **The subject secret** stays as it is until a restart. The reload checks the file the new config names, and is refused when the next start couldn't use it.
+
+A Judge task whose judge is on no instance any more fails with `ERROR_TYPE_MODEL_UNAVAILABLE`: on a shared database once no instance has held it for ten leases.
+
+**Changed labels.** A Judge task keeps the policy it was accepted with, which holds each label as id and name. When the task runs on an instance whose text model has another name or id for a label that policy uses, for example after a restart with another `id2label` or a load of another commit of its repo, the task fails with `ERROR_TYPE_MODEL_UNAVAILABLE` and needs a new request. The caller reads only the model's name. The log has a warning with the model, the label's id, and its name then and now. To avoid it, let the Judge tasks finish before you change the labels of a text model, and change them on every instance that shares the database. For a model that takes its labels from a `repo`, set `revision` to a commit. If a running instance loads such a model anew from another commit, its judges keep the labels known before, and each request fails this way until a reload or a restart.
+
+**A blocklist that was deleted and created again** is another list to a running instance. It keeps matching with its old copy, for Classify and judges alike, and logs that it no longer follows the list, until it is restarted.
+
+---
+
 ## Live config reload
 
 Edit the config file, then apply it to the running server:
@@ -525,7 +621,7 @@ config reloaded (generation 3)
 
 The new config is read the way `start` read it, with the same file and the same `--endpoint` / `--port` / `--webhook-url` / `--health-port` / `--metrics-port` overrides. It is validated first; an invalid config (or one without models) is rejected with its errors, and **the running config stays**. `apollo status` shows the generation and when the running config was applied.
 
-**What applies at once:** thresholds and `trigger` (for results from then on: a result keeps what it fired on when it ran), `scan`, strategies, plans, model `timeout` and `max_pending`, each model's `device`, `[auth.scopes]`, `[limits]` except `max_request_bytes`, `[cache]`, `max_retries`, `max_pending`, `max_memory`, `idle_timeout`, `drain_delay_secs`, `drain_timeout_secs`, `database.retention`, `database.timeout` (for calls from then on), `metrics.allow`, `health.degraded_at`, and `log_level` (unless `RUST_LOG` is set, which keeps winning). A `metrics.allow` that can't match the running listener's address rejects the reload, and so does a plan that doesn't compile, a device that can't open, or a `path` folder that can't be read.
+**What applies at once:** thresholds and `trigger` (for results from then on: a result keeps what it fired on when it ran), `scan`, strategies, plans, model `timeout` and `max_pending`, each model's `device`, `[auth.scopes]`, a judge's policy file, `max_queued` and deadlines (see [Judges and reload](#judges-and-reload)), `[limits]` except `max_request_bytes`, `[cache]`, `max_retries`, `max_pending`, `max_pending_bulk`, `max_memory`, `idle_timeout`, `drain_delay_secs`, `drain_timeout_secs`, `database.retention`, `database.timeout` (for calls from then on), `metrics.allow`, `health.degraded_at`, and `log_level` (unless `RUST_LOG` is set, which keeps winning). A `metrics.allow` that can't match the running listener's address rejects the reload, and so does a plan that doesn't compile, a device that can't open, or a `path` folder that can't be read.
 
 **Models:** each model's worker is kept, loaded weights and device included, while nothing but its `timeout`, `max_pending`, `video_strategy` and `trigger` changed, and the files it loads from are the same (a taxonomy's or hash list's contents, a `path` folder's files). Any other change, its `device` included, gives it a new worker, which opens its device, and loads on first use (or at once with `keep_in_memory`); the other models' workers are kept. Added or newly enabled models get a worker. Removed or disabled models are rejected for new requests at once; their workers finish the work they have, then unload. A change to any setting that changes outputs (including the video strategy, `scan` and a list's contents) starts new result-cache entries, even when the worker is kept.
 
@@ -537,7 +633,7 @@ The new config is read the way `start` read it, with the same file and the same 
 
 **Tasks already running** finish on the config they started with, so a scan is not switched to a different strategy halfway, and a task runs the plan revision it was submitted with. New submissions use the new config.
 
-**Restart-only:** `app.endpoint`, `app.port`, `app.device`, `app.cache_dir`, `app.max_concurrent`, `app.node_id`, `app.max_connection_age_secs`, `app.max_connection_age_grace_secs`, `inference.cpu_threads`, `limits.max_request_bytes`, `[webhook]`, `[tls]`, `[auth]` except `[auth.scopes]` (reported as `auth`), `[database]` except `retention` and `timeout` (`backend`, `lease_secs` and the backend's own section), `metrics.enabled`, `metrics.endpoint`, `metrics.port`, and `[health]` except `degraded_at` (`enabled`, `endpoint`, `port`, `allow`, `agent_port`). A reload reports these and keeps their running values until the next restart; `/readyz?verbose` lists them too. Uploads are read only from the current `app.cache_dir`, so uploaded inputs still waiting when it changes fail: let them finish first.
+**Restart-only:** `app.endpoint`, `app.port`, `app.device`, `app.cache_dir`, `app.max_concurrent`, `app.max_concurrent_bulk`, `app.node_id`, `app.max_connection_age_secs`, `app.max_connection_age_grace_secs`, `inference.cpu_threads`, `limits.max_request_bytes`, `privacy.subject_key_secret_file`, added and removed judges (reported as `judges.<name>`), `[webhook]`, `[tls]`, `[auth]` except `[auth.scopes]` (reported as `auth`), `[database]` except `retention` and `timeout` (`backend`, `lease_secs` and the backend's own section), `metrics.enabled`, `metrics.endpoint`, `metrics.port`, and `[health]` except `degraded_at` (`enabled`, `endpoint`, `port`, `allow`, `agent_port`). A reload reports these and keeps their running values until the next restart; `/readyz?verbose` lists them too. Uploads are read only from the current `app.cache_dir`, so uploaded inputs still waiting when it changes fail: let them finish first.
 
 The request goes over the same owner-only local socket as `apollo status`, so only the OS user running the server can reload it.
 

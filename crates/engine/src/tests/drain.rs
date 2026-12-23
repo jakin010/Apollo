@@ -7,8 +7,8 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{ClaimMode, Lease};
 
 use crate::Database;
@@ -42,10 +42,7 @@ async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: &Lease<'_>
         kind: MediaKind::Image,
     };
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), Some(lease), None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, Some(lease)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -62,6 +59,7 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
             None,
             "node-a".into(),
             lifecycle.clone(),
+            None,
         )
         .unwrap();
         // A task a crash left, which a start takes over.
@@ -88,7 +86,8 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
             store
                 .claim_task("left", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1),
             "{name}"
         );

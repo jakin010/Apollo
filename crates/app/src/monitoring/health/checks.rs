@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, head
 use serde_json::{Value, json};
 
 use crate::ext::{DatabaseExt, PhaseExt};
+use crate::status::dto::Judge;
 
 /// The methods every path answers.
 const ALLOW: &str = "GET, HEAD, OPTIONS";
@@ -120,8 +121,8 @@ impl Checks {
         local && !FORWARDING.iter().any(|name| headers.contains_key(*name))
     }
 
-    /// The `/load` body: the instance's load figure, without model names or the
-    /// node id.
+    /// The `/load` body: the instance's load figure, without model or judge
+    /// names or the node id.
     fn load_body(&self, load: &LoadSnapshot) -> Value {
         // One reading of the state, so the fields agree.
         let (phase, drained) = (self.lc.phase(), self.lc.drained());
@@ -144,6 +145,17 @@ impl Checks {
                 "busy": load.slots_busy,
                 "waiting": load.slots_waiting,
             },
+            "bulk": {
+                "in_flight": load.bulk.in_flight,
+                "max_pending": load.bulk.max_pending,
+                "slots_busy": load.bulk.slots_busy,
+                "slots_waiting": load.bulk.slots_waiting,
+            },
+            "judges": {
+                "queued": load.judges.iter().map(|j| j.queued).sum::<usize>(),
+                "running": load.judges.iter().map(|j| j.running).sum::<usize>(),
+                "deadline_misses": load.judges.iter().map(|j| j.deadline_misses).sum::<u64>(),
+            },
             "memory": { "utilization": load.memory.map(rounded) },
             "database": load.database.name(),
             "sampled_ms_ago": load.sampled_at.map(|at| at.elapsed().as_millis() as u64),
@@ -151,7 +163,7 @@ impl Checks {
     }
 
     /// The `?verbose` body: why it isn't ready (`reasons`), each model's load,
-    /// the database, the load figure and the config in force.
+    /// each judge, the database, the load figure and the config in force.
     fn verbose_body(&self, load: &LoadSnapshot, reasons: &[&String]) -> Value {
         let phase = self.lc.phase();
         let models: Vec<Value> = load
@@ -167,6 +179,25 @@ impl Checks {
                 })
             })
             .collect();
+        let judges: Vec<Value> = load
+            .judges
+            .iter()
+            .cloned()
+            .map(Judge::from)
+            .map(|j| {
+                json!({
+                    "judge": j.name,
+                    "state": j.state,
+                    "reason": j.reason,
+                    "policy_revision": j.policy_revision,
+                    "queued": j.queued,
+                    "max_queued": j.max_queued,
+                    "running": j.running,
+                    "deadline_misses": j.deadline_misses,
+                    "warnings": j.warnings,
+                })
+            })
+            .collect();
         let sampled = load.sampled_at.is_some();
         json!({
             "phase": phase.name(),
@@ -177,6 +208,7 @@ impl Checks {
             "since_secs": self.lc.since().elapsed().as_secs(),
             "reasons": reasons,
             "models": models,
+            "judges": judges,
             "database": {
                 "state": load.database.name(),
                 "last_contact_secs": load.database.last_contact().map(|at| at.elapsed().as_secs()),

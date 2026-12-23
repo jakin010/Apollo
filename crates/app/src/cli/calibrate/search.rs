@@ -1,5 +1,7 @@
 use apollo_domain::Architecture;
 
+use crate::cli::curve::Curve;
+
 /// Low thresholds, for labels scored far below 0.05.
 const FINE: [f32; 8] = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02];
 
@@ -31,7 +33,7 @@ impl Search {
         } else {
             Vec::new()
         };
-        out.extend((1..=19).map(|i| (i * 5) as f32 / 100.0));
+        out.extend(Curve::twentieths());
         out
     }
 

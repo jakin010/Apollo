@@ -1,6 +1,7 @@
 //! The `Catalog` service on the new engine handle.
 //!
-//! - `catalog_service` — [`CatalogService`]: `Get`, the configured models
+//! - `catalog_service` — [`CatalogService`]: `Get`, the configured models and
+//!   judges
 
 mod catalog_service;
 

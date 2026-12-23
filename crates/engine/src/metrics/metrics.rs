@@ -10,7 +10,8 @@ use crate::Overload;
 pub(crate) struct Metrics {
     /// By outcome: `accepted`, `existing`, `invalid`, `overloaded`, `error`.
     pub(crate) submissions: CounterVec,
-    /// Overloaded submissions, by the limit that refused them.
+    /// Overloaded submissions, by the limit that refused them: `queue`,
+    /// `memory`, `model`, `bulk`, `judge`.
     pub(crate) overloaded: CounterVec,
     /// Bytes fetched for remote and local-file inputs (not uploads).
     pub(crate) fetch_bytes: AtomicU64,

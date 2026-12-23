@@ -157,6 +157,7 @@ mod tests {
             kind: EventKind::Finished,
             task,
             attempt: 2,
+            passthrough: [("case".to_string(), "7".to_string())].into(),
         }
     }
 
@@ -191,6 +192,11 @@ mod tests {
         let t = other.task.as_mut().unwrap();
         t.state = apollo_proto::TaskState::Cancelled as i32;
         assert_eq!(t.id, "t1");
+        assert!(check("s3cret", &other.encode_to_vec()).is_err());
+        // Nor does a changed passthrough.
+        let mut other = request.get_ref().clone();
+        let entry = other.passthrough.insert("case".into(), "8".into());
+        assert_eq!(entry.as_deref(), Some("7"));
         assert!(check("s3cret", &other.encode_to_vec()).is_err());
         assert!(check("wrong", &payload).is_err());
     }
@@ -235,6 +241,7 @@ mod tests {
         assert_eq!(event.r#type(), apollo_proto::TaskEventType::Finished);
         assert_eq!(event.attempt, 2);
         assert!(event.sent_at.is_some());
+        assert_eq!(event.passthrough["case"], "7");
         let delivered = event.task.unwrap();
         assert_eq!(delivered.id, "ok");
         assert_eq!(delivered.metadata["ref"], "42");

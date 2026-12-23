@@ -1,8 +1,8 @@
 # Database & persistence
 
-Apollo stores the **whole task lifecycle**, so work survives restarts and interrupted video scans resume from where they stopped. A task's results are stored per **slot**, one step over one unit (a Classify task has one unit, part 0), so a run that stops part-way doesn't redo the steps it finished, and the classified samples of a video scan are checkpointed as they come, so a resumed scan doesn't classify them again. The same store holds the compiled plans tasks run, the FINISHED webhook events still to send, the optional result cache, the PDQ blocklists and the shared auth tables.
+Apollo stores the **whole task lifecycle**, so work survives restarts and interrupted video scans resume from where they stopped. A task's results are stored per **slot**, one step over one unit (a Classify task has one unit, part 0), so a run that stops part-way doesn't redo the steps it finished, and the classified samples of a video scan are checkpointed as they come, so a resumed scan doesn't classify them again. A Judge task is stored the same way, with a slot for each of its texts and text models, and with what it concluded. The same store holds the compiled plans and policies tasks run, the FINISHED webhook events still to send, the optional result cache, the PDQ blocklists and the shared auth tables.
 
-The store is the `Storage` trait of `apollo-storage`, which combines one trait per concern (`TaskStore`, `TaskInputStore`, `RevisionStore`, `ResultStore`, `SampleStore`, `LeaseStore`, `OutboxStore`, `CacheStore`, `BlocklistStore`, `AuthStore`; `crates/storage/src/store/`). Each backend implements every concern in a file of its own (`crates/storage/src/backends/{sqlite,surreal}/<concern>.rs`), with its schema in `schema.rs`. The `[database].backend` setting selects the backend at startup, and opening it creates the schema before the server begins serving.
+The store is the `Storage` trait of `apollo-storage`, which combines one trait per concern (`TaskStore`, `TaskInputStore`, `RevisionStore`, `ResultStore`, `SampleStore`, `LeaseStore`, `OutboxStore`, `CacheStore`, `BlocklistStore`, `AuthStore`, `JudgementStore`, `TaskRefStore`, `SubjectStore`, `SubjectSecretStore`; `crates/storage/src/store/`). Each backend implements every concern in a file of its own (`crates/storage/src/backends/{sqlite,surreal}/<concern>.rs`), with its schema in `schema.rs`. The `[database].backend` setting selects the backend at startup, and opening it creates the schema before the server begins serving.
 
 ---
 
@@ -32,7 +32,11 @@ max_connections = 5
 
 ## Schema creation
 
-Opening the store creates the schema with `IF NOT EXISTS` guards, in one transaction on SQLite, before the gRPC server starts. There is no separate migrate command and no schema‑version table: starting against a database that has the schema changes nothing.
+Opening the store creates the schema with `IF NOT EXISTS` guards, in one transaction on SQLite, before the gRPC server starts. There is no separate migrate command and no schema‑version table.
+
+A database made before Apollo had judges is brought up to date by the same step: it gets the tables and columns it lacks, and its tasks stay as they are. Every start also clears the `request_hash`, `error` and `threshold_version` that older versions left on the tombstones of Classify tasks. Otherwise, starting against a database that has the schema changes nothing.
+
+**Upgrade every instance before the first Judge.** An older Apollo can't read a Judge task, so one that shares the database fails on it. There is no way back either: once the database holds Judge tasks, don't start an older version on it. If you may need to go back, keep a copy of the database from before.
 
 The schema is fresh: it does not read or migrate the tables of earlier Apollo versions. A database that holds one of the item-era tables (`items`, `model_results` or `frames` on SQLite; `item`, `model_result` or `frame` on SurrealDB) is refused at startup (``the database holds the item-era table `items`; the store needs a new database``). Point `[database.sqlite].path`, or the SurrealDB namespace or database, at a new one; the old one can be kept for its results, or removed.
 
@@ -45,7 +49,7 @@ Values are stored in backend‑native columns where queries need them (ids, stat
 - **States** are stored as lowercase tokens: a task's `queued`, `processing`, `completed`, `failed`, `cancelled` or `deleted`; a step's `queued`, `running`, `done`, `failed`, `skipped` or `cancelled`. A skipped step's reason is `gated:<step>`, the step whose `stop_if` gate fired.
 - **Values** (`Classification`, `Scan`, `Text`) are stored as JSON, a scan without its samples (they have their own table).
 - **Errors** (a category and a message) are stored as JSON; a value that doesn't parse is read back as an uncategorized error carrying the raw text.
-- **Times** are unix seconds, except lease and claim expiries: milliseconds on the database's clock in SQLite, datetimes on the database's clock in SurrealDB.
+- **Times** are unix seconds, except lease and claim expiries and a judge's deadline: milliseconds on the database's clock in SQLite, datetimes on the database's clock in SurrealDB.
 
 ---
 
@@ -56,31 +60,34 @@ The tables are the same in both backends, with the same columns (SurrealDB's are
 | Table | Holds | Concern |
 |-------|-------|---------|
 | [`tasks`](#tasks) | One row per task: who submitted it, its request, its state, the plan revision it runs, its lease. | task, lease |
-| [`task_inputs`](#task_inputs) | The task's input: a URL, inline text, or a staged upload's path. | task_input |
-| [`revisions`](#revisions) | Compiled plans, by hash. | revision |
+| [`task_inputs`](#task_inputs) | The task's input: a URL, inline text, a staged upload's path, or a judge's subject. | task_input |
+| [`revisions`](#revisions) | Compiled plans and policies, by hash. | revision |
 | [`results`](#results) | One row per slot: a step's state, value, what fired, its model revision. | result |
 | [`samples`](#samples) | The classified samples of a scan, its checkpoint. | sample |
 | [`outbox`](#outbox) | The task's one FINISHED webhook event, with its delivery claim. | outbox |
+| [`judgements`](#judgements) | What a Judge task concluded. | judgement |
+| [`task_refs`](#task_refs) | The sources of a Judge task, with the copies of their results. | task_ref |
+| [`subject_secret`](#subject_secret) | Which subject secret the database accepts, by its id. | subject_secret |
 | [`cache`, `url_cache`](#cache-and-url_cache) | The result cache, and URL hints. | cache |
 | [`auth_key`, `revocations`](#auth_key-and-revocations) (`revocation` on SurrealDB) | The shared public key and token revocations. | auth |
 | [`pdq_list`, `pdq_entry`](#pdq_list-and-pdq_entry) | The PDQ blocklists. | blocklist |
 
-On SQLite, `task_inputs`, `results`, `samples` and `outbox` reference `tasks(id)` with `ON DELETE CASCADE`; SurrealDB has no foreign keys, so removing a task removes those records itself. `revisions`, the caches, the auth tables and the blocklists are independent of any task.
+On SQLite, `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task_refs` reference `tasks(id)` with `ON DELETE CASCADE`; SurrealDB has no foreign keys, so removing a task removes those records itself. `revisions`, the caches, the auth tables, the blocklists and `subject_secret` are independent of any task.
 
 ### `tasks`
 
 | Column | Type | Notes |
 |--------|------|-------|
 | `id` | TEXT | Primary key (the task id, a random UUID). |
-| `kind` | TEXT | `classify`. |
+| `kind` | TEXT | `classify` or `judge`. |
 | `owner` | TEXT | Subject of the token that submitted the task (`NULL` when auth was disabled). Only that subject or an `admin`-scope caller can read, cancel, delete or list it. |
 | `request_id` | TEXT | The client's idempotency key, if any. Unique per owner (`idx_tasks_owner_request`; tasks without an owner have `idx_tasks_anonymous_request`), so two submissions with one key store one task. |
-| `request_hash` | TEXT | Lowercase-hex BLAKE3 of the canonical request, which tells a repeat of the `request_id` from a request with other content ([grpc-api.md → Idempotency](./grpc-api.md#idempotency)). |
+| `request_hash` | TEXT | Lowercase-hex BLAKE3 of the canonical request, which tells a repeat of the `request_id` from a request with other content ([grpc-api.md → Idempotency](./grpc-api.md#idempotency)). For a Judge task the hash is keyed with the subject secret. `NULL` on the tombstone of a Classify task. |
 | `state` | TEXT | The task's state token. `deleted` marks a [tombstone](#deleted-tasks). |
-| `revision` | TEXT | The hash of the compiled plan the task runs, a [`revisions`](#revisions) row. |
+| `revision` | TEXT | The hash of the compiled plan or policy the task runs, a [`revisions`](#revisions) row. |
 | `profile` | TEXT | `normal` or `calibration`. |
 | `metadata_json` | TEXT | The client's `metadata` as a JSON object (`NULL` when empty). |
-| `deadline_at` | INTEGER | Reserved; not written yet. |
+| `deadline_at` | INTEGER | When a Judge task that hasn't finished fails, on the database's clock; `NULL` for a Classify task. |
 | `cancel_requested` | INTEGER | 0/1 — `Cancel` asked for it; a run stops at its next check, and an instance that claims it finishes it cancelled. |
 | `attempts` | INTEGER | Takeovers of a claim that was never handed back (its runner crashed). A task whose holders crashed more than 3 times is failed as poison (`task interrupted by 3 crashes; giving up`). A graceful stop hands claims back, so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
 | `error` | TEXT | Why the task failed, as JSON, when `failed`. |
@@ -92,18 +99,22 @@ On SQLite, `task_inputs`, `results`, `samples` and `outbox` reference `tasks(id)
 | `changes` | INTEGER | Counts the writes a watcher is told about; a watch on another instance reads it to see that the task moved on. |
 | `created_at` / `updated_at` | INTEGER | Unix seconds. |
 | `finished_at` | INTEGER | When the task finished; `NULL` until then, and on a tombstone (its `updated_at` is when it was deleted). |
+| `judge` | TEXT | The judge a Judge task runs; `NULL` for a Classify task. |
+| `class` | TEXT | `interactive` or `bulk`. A SurrealDB record without it is interactive. |
+| `subject_key_hash` | TEXT | A Judge task's `subject_key`, as a hash keyed with the subject secret. The key itself is not stored. |
+| `secret_id` | TEXT | The id of the subject secret the two keyed hashes were made with. |
 
-Also indexed on `state` (`idx_tasks_state`), for recovery and takeover passes, and on `(created_at, id)` (`idx_tasks_created`), for `List`.
+Also indexed on `state` (`idx_tasks_state`), for recovery and takeover passes, on `(created_at, id)` (`idx_tasks_created`), for `List`, and on `subject_key_hash` (`idx_tasks_subject_key`) and `secret_id` (`idx_tasks_secret`), for `DeleteSubject`.
 
 ### `task_inputs`
 
 | Column | Type | Notes |
 |--------|------|-------|
 | `task_id` | TEXT | Primary key, → `tasks(id)`. |
-| `spec_json` | TEXT | The input as JSON: its kind and URL (with its fallback), its text, or the path of its staged upload. An upload is read, and removed, only from the server's own upload directory (`[app].cache_dir/uploads`), whatever path the row holds. |
-| `passthrough_json` | TEXT | Reserved; `NULL` for a Classify task. |
+| `spec_json` | TEXT | The input as JSON: its kind and URL (with its fallback), its text, or the path of its staged upload. An upload is read, and removed, only from the server's own upload directory (`[app].cache_dir/uploads`), whatever path the row holds. For a Judge task: the subject, with its fields, parts and attributes. |
+| `passthrough_json` | TEXT | A Judge request's `passthrough` as a JSON object; `NULL` when empty, and for a Classify task. |
 
-The input is not sent back to clients.
+The input is not sent back to clients. The `passthrough` goes out only in the FINISHED webhook event.
 
 ### `revisions`
 
@@ -112,6 +123,8 @@ The input is not sent back to clients.
 | `hash` | TEXT | Primary key: the lowercase-hex BLAKE3 of the plan as stored (`Task.revision`). |
 | `plan` | BLOB | The compiled plan (JSON): its stages, and each step's name, model, what it reads (`from`) and its `stop_if`. |
 | `created_at` | INTEGER | Unix seconds. |
+
+For a Judge task the row holds its compiled policy in the same column, under the policy's hash. It holds nothing of a caller.
 
 Each plan is stored once, when the first task that runs it is submitted, written create-if-absent: a row already under the hash counts as success, as the same hash is the same plan. A task stores only the hash. After a restart or a takeover, any instance runs the task by its stored plan, whatever its own config says now. Rows are shared by every task that runs the plan, so neither a delete nor retention removes them.
 
@@ -122,7 +135,7 @@ One row per slot. `PRIMARY KEY (task_id, unit, step)`.
 | Column | Type | Notes |
 |--------|------|-------|
 | `task_id` | TEXT | → `tasks(id)`. |
-| `unit` | TEXT | The unit the step ran over: `part:0` for a Classify task. |
+| `unit` | TEXT | The unit the step ran over: `part:0` for a Classify task. For a Judge task `part:<i>`, the part's index in the request, or `field:<i>`, the field's index in the policy's list. |
 | `step` | TEXT | The step's name in the plan. |
 | `model` | TEXT | The model it ran. |
 | `from_model` | TEXT | The model of the step whose value it read; `NULL` when it read the task's input. |
@@ -170,6 +183,31 @@ The task's one FINISHED webhook event ([webhooks.md](./webhooks.md)). The row is
 | `created_at` | INTEGER | Unix seconds. |
 
 PROGRESS events are not stored: they are sent best-effort as the task moves on.
+
+### `judgements`
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `task_id` | TEXT | Primary key, → `tasks(id)`. |
+| `judgement_json` | TEXT | The judgement as JSON. It also holds what clients are not sent, such as the margins and the chance of an audit. |
+| `created_at` | INTEGER | Unix seconds. |
+
+Written in the transaction that finishes the task.
+
+### `task_refs`
+
+One row per part of a Judge task that names a source. `PRIMARY KEY (task_id, part)`, indexed on `source_id` (`idx_task_refs_source`), so deleting a source finds the copies.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `task_id` | TEXT | The Judge task, → `tasks(id)`. |
+| `part` | INTEGER | The part's index in the request. |
+| `source_id` | TEXT | The id of the source. Not a foreign key: a source may expire before the judge does. |
+| `copy_json` | TEXT | The copy of the results the policy needs, as made when the Judge was accepted: their states and scores, never the source's URL. `NULL` once the source was deleted. |
+
+### `subject_secret`
+
+One row (`slot = 'current'`) with the id of the subject secret the database accepts: `key_id`, `created_by` and `created_at`. It never holds the secret. The first server started with a secret writes it, and `apollo accept-secret` replaces it (see [configuration.md → `[privacy]`](./configuration.md#privacy--the-secret-for-subject-hashes)).
 
 ### `cache` and `url_cache`
 
@@ -228,10 +266,10 @@ Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_li
 
 ## SurrealDB
 
-The SurrealDB backend has the same tables, `SCHEMALESS`, whose fields are the SQLite columns with the same names. Flags are bools, and lease and claim expiries are datetimes on the database's clock.
+The SurrealDB backend has the same tables, `SCHEMALESS`, whose fields are the SQLite columns with the same names. Flags are bools, and lease and claim expiries and a judge's deadline are datetimes on the database's clock.
 
-- **Record ids** are the tables' keys, so a record is read by its id without an index: `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`, `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`, `outbox:⟨task_id⟩`, `cache:[content_hash, model, sr1]`, `url_cache:[url_hash, model, sr1]`, `auth_key:current`, `revocation:[kind, value]`, `pdq_list:⟨list⟩` and `pdq_entry:[list, hash]`. The key's parts are stored as fields too.
-- **Indexes:** `tasks(owner, request_id)` unique, and `tasks(anonymous_request)` unique (a field that holds the `request_id` of a task without an owner, since a unique index skips records with a missing field), `tasks(state)`, `tasks(created_at)`, `results(task_id)`, `results(content_hash)`, `samples(task_id, unit, step)`, `outbox(delivered, created_at)`, `cache(content_hash)`, `url_cache(content_hash)`, `pdq_entry(list, version, hash)`, `pdq_entry(list, reference)`.
+- **Record ids** are the tables' keys, so a record is read by its id without an index: `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`, `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`, `outbox:⟨task_id⟩`, `judgements:⟨task_id⟩`, `task_refs:[task_id, part]`, `subject_secret:current`, `cache:[content_hash, model, sr1]`, `url_cache:[url_hash, model, sr1]`, `auth_key:current`, `revocation:[kind, value]`, `pdq_list:⟨list⟩` and `pdq_entry:[list, hash]`. The key's parts are stored as fields too.
+- **Indexes:** `tasks(owner, request_id)` unique, and `tasks(anonymous_request)` unique (a field that holds the `request_id` of a task without an owner, since a unique index skips records with a missing field), `tasks(state)`, `tasks(created_at)`, `tasks(subject_key_hash)`, `tasks(secret_id)`, `task_refs(task_id)`, `task_refs(source_id)`, `results(task_id)`, `results(content_hash)`, `samples(task_id, unit, step)`, `outbox(delivered, created_at)`, `cache(content_hash)`, `url_cache(content_hash)`, `pdq_entry(list, version, hash)`, `pdq_entry(list, reference)`.
 
 A `tasks` record also has a `touch` (a random UUID), set by the sample and cache writes of the run that has claimed it, and read by nothing: writing it makes those writes conflict with a takeover or a delete of the task, so none lands after one. (It is random because SurrealDB leaves out an update that changes nothing.) A blocklist write is one transaction that bumps its list's record, so writes to one list from several instances at once conflict: SurrealDB refuses all but one, and the others are retried a little later (up to 8 times) and get the following versions. `RemoveByReference` is one transaction like a write, retried the same way. Only a conflict is retried: a write that fails for any other reason (say, a list record edited by hand) fails at once with SurrealDB's own error. Reading the changes after `(version, hash)` is two ranges of the `pdq_entry(list, version, hash)` index (the rest of that version, then the later versions), each read in index order only as far as the limit, so an instance polling a list that hasn't changed reads nothing. Reading a list's active entries in hash order is a range of `pdq_entry` record ids, for the same reason.
 
@@ -254,18 +292,27 @@ Upgrading a 3.x server to 4.0 (see SurrealDB's [3.x to 4.x guide](https://surrea
 
 ## Resume & recovery
 
-Every task is run under a **claim** held by the instance that runs it, with a lease it renews every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own. On startup the engine resumes the unfinished tasks: on SQLite (one process per file) every one; on SurrealDB the ones nobody holds (handed back by a graceful stop), and, every third of the lease from then on, also the ones whose lease lapsed (their runner stopped), but only once it has itself been in touch with the database for a whole lease, and only up to its free room and for tasks whose models it has (a task whose input is local to it, it takes back whatever its room). A task cancelled while its runner was gone is taken over too, and finished as cancelled without running.
+Every task is run under a **claim** held by the instance that runs it, with a lease it renews every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own. On startup the engine resumes the unfinished tasks: on SQLite (one process per file) every one; on SurrealDB the ones nobody holds (handed back by a graceful stop).
 
-A resumed task runs its stored plan revision, and reads back the slots an earlier run finished: those steps are not run again, and later steps read their values. A scan resumes from its stored samples whose `mr1` is the model's current one. Recovery relies on:
+Every third of the lease from then on it looks for more, on both databases:
+
+- **On SQLite**, tasks nobody holds: those a run here handed back or gave up.
+- **On SurrealDB**, those, and also the ones whose lease lapsed (their runner stopped), but only once the instance has itself been in touch with the database for a whole lease.
+
+It takes only tasks whose models or judge it has, and only as many as it has room for. Room is counted per class: interactive tasks under `[app].max_pending` and the models' `max_pending`, bulk Classify tasks under `[app].max_pending_bulk`, and Judge tasks under their judge's `max_queued`. A class without room doesn't hold up the others. A task whose input is local to the instance is taken back whatever its room. So is one that only has to be ended: a task cancelled while its runner was gone finishes as cancelled without running, and a Judge task whose deadline passed fails with a timeout, or as cancelled if it was cancelled as well.
+
+A resumed task runs its stored plan revision, and reads back the slots an earlier run finished (for a Judge task, the texts already read): those steps are not run again, and later steps read their values. A scan resumes from its stored samples whose `mr1` is the model's current one. Recovery relies on:
 
 - `tasks.state` (indexed) to find unfinished work,
 - `tasks.claim` and `lease_until` to tell held tasks from lapsed ones,
-- `tasks.revision` and `revisions` for the plan to run,
+- `tasks.revision` and `revisions` for the plan or policy to run,
 - `results` and `samples` to skip finished steps and classified samples,
 - `tasks.attempts` (bumped by a takeover of a claim never handed back) to **fail a poison task** instead of crash‑looping: its FINISHED event is written, and its staged upload removed,
 - `outbox.delivered` to send any FINISHED event a crash left unsent, and `outbox.claim` / `claim_until` so only one instance at a time sends it.
 
-A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once its lease has lapsed for ten leases. A task that no instance has held for ten leases and that the instance looking at it can't run is failed too, saying why. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving; the hourly ones after it look only at this node's uploads.
+A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once its lease has lapsed for ten leases. A task that no instance has held for ten leases and that the instance looking at it can't run is failed too, saying why. A Judge task without a holder is taken by an instance that has its judge after half that time, even when the judge's queue there is full. On SQLite, where no other instance could run it, a task whose model or judge is gone from the config is failed at once. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving; the hourly ones after it look only at this node's uploads.
+
+A Judge task waits, without failing, while the instance's subject secret isn't the one the database accepts. Its deadline goes on.
 
 The finish is a write that applies only to a task still `queued` or `processing`, under its claim, and writes the outbox row in the same transaction: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or write a second FINISHED event.
 
@@ -285,7 +332,11 @@ So an instance that alone has lost the database gets almost no new work, while a
 
 ## Retention
 
-If `[database].retention` is set (e.g. `"30d"`), an hourly pass deletes **finished** tasks whose `updated_at` is older than the cutoff, with their input, results, samples and outbox rows. Omit `retention` to keep finished tasks forever. Plan revisions stay, and the cache is governed separately by its own TTL.
+If `[database].retention` is set (e.g. `"30d"`), an hourly pass deletes **finished** tasks whose `updated_at` is older than the cutoff, with their input, results, samples and outbox rows, and for a Judge task its subject, copies and judgement. Omit `retention` to keep finished tasks forever. Plan revisions stay, and the cache is governed separately by its own TTL. A judge keeps its copies of a source that expired, until it expires itself.
+
+**Set `retention` when you run a judge.** It is unset by default, which keeps every subject's texts forever.
+
+**Cached results outlive it.** Retention doesn't touch the [result cache](#result-cache), which holds what the models said of the subject's texts and media, and the text read from images as it stands. Once the tasks have expired, `DeleteSubject` can't find those entries either: it finds them through the tasks. Only `[cache].ttl_secs` removes them. So with judges and the cache on, set `ttl_secs` no longer than `retention`. Apollo warns at start and on reload when a server with a judge has `[cache].ttl_secs` unset, or longer than a `retention` that is set.
 
 The [tombstones](#deleted-tasks) of deleted tasks go the same way, counted from when they were deleted. Until then their `request_id` is refused; from then on it makes a new task. With no `retention`, tombstones stay forever.
 
@@ -293,14 +344,36 @@ The [tombstones](#deleted-tasks) of deleted tasks go the same way, counted from 
 
 `Delete` removes one task's data without waiting for retention:
 
-- its `task_inputs`, `results`, `samples` and `outbox` rows (so a pending FINISHED event is never sent);
-- every `cache` row under the content hashes of its results, and the `url_cache` rows pointing to that content. Other tasks with the same content keep their own results.
+- its `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task_refs` rows (so a pending FINISHED event is never sent);
+- the copies judges have of its results (`copy_json` of their `task_refs` rows). Judgements already finished keep their scores;
+- every `cache` row under the content hashes of its results, and the `url_cache` rows pointing to that content; also those of text read from its media, whole and per part, and of a judge's own texts. Other tasks with the same content keep their own results.
 
-The `tasks` row stays as a **tombstone**: state `deleted`, keeping its other columns (`id`, `owner`, `request_id`, `request_hash`, `revision`, `created_at`, `attempts`, and a finished task's `error` and `threshold_version`); `metadata_json`, `claim`, `claimed_by`, `lease_until`, `pin` and `finished_at` are cleared, and `updated_at` is when it was deleted. Its `request_id` still finds it, so a resend never runs the task again. A tombstone can't be claimed, resumed or taken over, and reads as having no results.
+The `tasks` row stays as a **tombstone** in state `deleted`:
 
-SQLite does all of it in one transaction. SurrealDB takes two steps. The first only turns the `tasks` record into the tombstone: a write small enough to land between a running scan's writes, which also write that record. The second removes the data and the cache entries in one transaction. Either is tried again on a write conflict (up to 8 times). If the second can't finish, the call answers `UNAVAILABLE`; sending it again removes the rest.
+| | Columns |
+|---|---------|
+| Kept | `id`, `kind`, `owner`, `request_id`, `revision`, `profile`, `attempts`, `judge`, `class`, `created_at`, and the bookkeeping flags; `updated_at` is when it was deleted |
+| Kept for a Judge task only | `request_hash`, `subject_key_hash` and `secret_id`: hashes keyed with the subject secret, and its id |
+| Cleared | `metadata_json`, `error`, `threshold_version`, `claim`, `claimed_by`, `lease_until`, `pin`, `deadline_at`, `finished_at`, and the `request_hash` of a Classify task, which isn't keyed |
+
+So nothing of the caller's content stays but the `request_id`, as it was sent. Don't put personal data in one. Its `request_id` still finds it, so a resend never runs the task again. A tombstone can't be claimed, resumed or taken over, and reads as having no results.
+
+SQLite does all of it in one transaction. It overwrites deleted content in the file (`secure_delete`), so deleted text doesn't linger in the file's free space. The write-ahead log beside it (`-wal`) can still hold old pages until SQLite's next checkpoint has moved them and the log is written over. Copies and backups you made are yours to clean.
+
+SurrealDB takes two steps. The first only turns the `tasks` record into the tombstone: a write small enough to land between a running scan's writes, which also write that record. The second removes the data and the cache entries in one transaction. Either is tried again on a write conflict (up to 8 times). If the second can't finish, the call answers `UNAVAILABLE`; sending it again removes the rest.
 
 Clearing the claim fences out a runner: none of its writes land, samples included, and neither do its cache entries: a result is cached only once it is stored under the claim. The runner stops at once on the instance that did the delete, otherwise at its next renewal. Its upload is removed by the instance that has the file: by the delete when it is that instance, otherwise by its upload sweep.
+
+### Deleting a subject
+
+[`DeleteSubject`](./grpc-api.md#deletesubjectdeletesubjectrequest--deletesubjectreply) finds the Judge tasks of a subject by the keyed hash of its key. It first turns all of them into tombstones in one write, which fences their runs. Then, for each, it deletes the sources its `task_refs` name, unless the caller keeps them, and its own data. Each source and task goes as `Delete` does it, and leaves a tombstone. When a source can't be deleted, the Judge task's `task_refs` stay, so the next call finds the source again.
+
+These stay:
+
+- the tombstones, with the columns above, until retention;
+- the judgements of other subjects that used the same sources, with their scores;
+- blocklist entries added from the tasks;
+- sources and Judge tasks it can't find by the key ([grpc-api.md](./grpc-api.md#deletesubjectdeletesubjectrequest--deletesubjectreply) lists them), and cached results of tasks that expired before ([Retention](#retention)).
 
 ---
 

@@ -219,3 +219,231 @@ mod result_hashes {
         assert!(e.to_string().contains("hashes[0] is not among"));
     }
 }
+
+mod run_list {
+    use std::sync::Arc;
+
+    use apollo_domain::{Classification, ListMatch, PerceptualHash, Prediction};
+    use apollo_inference::{PdqHash, PdqHashIndex, PdqListEntry};
+
+    use crate::blocklist::RunList;
+    use crate::error::EngineError;
+
+    /// The stored hash of most results here.
+    const STORED: PdqHash = PdqHash([0; 4]);
+
+    /// The hash `bits` (at most 64) away from [`STORED`].
+    fn at(bits: u32) -> PdqHash {
+        PdqHash([u64::MAX.checked_shr(64 - bits).unwrap_or(0), 0, 0, 0])
+    }
+
+    /// A run against version 5 of the list with epoch `new`, by a model with
+    /// these extra config lines.
+    fn run_list_with(extra: &str, entries: &[(PdqHash, u32)]) -> RunList {
+        let model = format!(
+            "[models.m]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"l\"\n\
+             emit_hashes = true\ncategories = {{ 1 = \"one\", 2 = \"two\" }}\n{extra}"
+        )
+        .parse::<apollo_config::Config>()
+        .unwrap()
+        .models
+        .remove("m")
+        .unwrap();
+        let mut entries: Vec<PdqListEntry> = entries
+            .iter()
+            .map(|&(hash, category)| PdqListEntry { hash, category })
+            .collect();
+        entries.sort_by_key(|e| e.hash);
+        RunList {
+            model: Arc::new(model),
+            copy: Arc::new(PdqHashIndex::new(5, "new", entries)),
+        }
+    }
+
+    fn run_list(entries: &[(PdqHash, u32)]) -> RunList {
+        run_list_with("", entries)
+    }
+
+    /// A stored result of `hash`, matched against `list` (version, epoch),
+    /// with these matches: entry, category, distance.
+    fn stored(
+        hash: PdqHash, list: (Option<u64>, Option<&str>), matches: &[(PdqHash, u32, u32)],
+    ) -> Classification {
+        Classification {
+            predictions: matches
+                .iter()
+                .map(|&(_, category, distance)| prediction(category, distance))
+                .collect(),
+            hashes: vec![PerceptualHash {
+                hash: hash.to_string(),
+                quality: 100,
+                at: 0.0,
+            }],
+            list_version: list.0,
+            list_epoch: list.1.map(str::to_string),
+            matches: matches
+                .iter()
+                .map(|&(entry, category, distance)| ListMatch {
+                    hash: entry.to_string(),
+                    category,
+                    distance,
+                    at: 0.0,
+                })
+                .collect(),
+            ..Classification::default()
+        }
+    }
+
+    fn prediction(category: u32, distance: u32) -> Prediction {
+        let name = if category == 1 { "one" } else { "two" };
+        Prediction::new(category, name, 1.0 - distance as f32 / 256.0)
+    }
+
+    const CURRENT: (Option<u64>, Option<&str>) = (Some(5), Some("new"));
+    const OLDER: (Option<u64>, Option<&str>) = (Some(4), Some("new"));
+
+    #[tokio::test]
+    async fn a_result_of_this_list_and_version_is_not_matched_again() {
+        // The copy would drop its match and find another.
+        let current = stored(STORED, CURRENT, &[(at(9), 1, 9)]);
+        let out = run_list(&[(at(2), 2)])
+            .rematch(vec![current.clone()])
+            .await
+            .unwrap();
+        assert_eq!(out, [current]);
+    }
+
+    #[tokio::test]
+    async fn a_result_of_another_version_or_epoch_or_without_one_is_matched_again() {
+        let list = run_list(&[(at(2), 2)]);
+        for from in [
+            // Recreated under the same name, and at the same version by now.
+            (Some(5), Some("old")),
+            OLDER,
+            (Some(6), Some("new")),
+            (Some(5), None),
+            (None, None),
+        ] {
+            let out = list
+                .rematch(vec![stored(STORED, from, &[(at(9), 1, 9)])])
+                .await
+                .unwrap();
+            assert_eq!(out, [stored(STORED, CURRENT, &[(at(2), 2, 2)])], "{from:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_added_and_moved_entries_change_a_stored_result() {
+        let matched = stored(STORED, OLDER, &[(at(3), 1, 3)]);
+        for (entries, want) in [
+            (vec![], vec![]),
+            (
+                vec![(at(3), 1), (at(4), 2)],
+                vec![(at(3), 1, 3), (at(4), 2, 4)],
+            ),
+            (vec![(at(3), 2)], vec![(at(3), 2, 3)]),
+        ] {
+            let out = run_list(&entries)
+                .rematch(vec![matched.clone()])
+                .await
+                .unwrap();
+            assert_eq!(out, [stored(STORED, CURRENT, &want)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_entries_match_within_the_models_distance() {
+        let entries = [(at(31), 1), (at(32), 2)];
+        for (extra, want) in [
+            ("", vec![(at(31), 1, 31)]),
+            ("max_distance = 30\n", vec![]),
+            (
+                "max_distance = 32\n",
+                vec![(at(31), 1, 31), (at(32), 2, 32)],
+            ),
+        ] {
+            let out = run_list_with(extra, &entries)
+                .rematch(vec![stored(STORED, OLDER, &[])])
+                .await
+                .unwrap();
+            assert_eq!(out, [stored(STORED, CURRENT, &want)], "{extra}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mix_keeps_its_order_and_low_quality_results_stay_unmatched() {
+        let low = Classification {
+            low_quality: true,
+            list_version: Some(4),
+            list_epoch: Some("old".into()),
+            ..Classification::default()
+        };
+        let current = stored(STORED, CURRENT, &[(at(9), 1, 9)]);
+        let far = PdqHash([0, 0, 0, u64::MAX]);
+        let out = run_list(&[(at(2), 2)])
+            .rematch(vec![
+                stored(far, OLDER, &[]),
+                low.clone(),
+                stored(STORED, OLDER, &[]),
+                current.clone(),
+                stored(far, (None, None), &[]),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            [
+                stored(far, CURRENT, &[]),
+                low,
+                stored(STORED, CURRENT, &[(at(2), 2, 2)]),
+                current,
+                stored(far, CURRENT, &[]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn results_with_one_hash_keep_their_own_surviving_matches() {
+        // Matched through a rotated variant: too far from the stored hash to
+        // be found by it.
+        let (a, b) = (PdqHash([0, 0, 0, u64::MAX]), PdqHash([0, 0, u64::MAX, 0]));
+        let out = run_list(&[(a, 1), (b, 2)])
+            .rematch(vec![
+                stored(STORED, OLDER, &[(a, 1, 6)]),
+                stored(STORED, OLDER, &[(b, 2, 7)]),
+                stored(STORED, OLDER, &[]),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            [
+                stored(STORED, CURRENT, &[(a, 1, 6)]),
+                stored(STORED, CURRENT, &[(b, 2, 7)]),
+                stored(STORED, CURRENT, &[]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_without_one_valid_hash_is_an_error_that_does_not_repeat_it() {
+        let mut broken = stored(STORED, OLDER, &[]);
+        broken.hashes[0].hash = "nonsense".into();
+        let mut none = stored(STORED, OLDER, &[]);
+        none.hashes.clear();
+        let mut two = stored(STORED, OLDER, &[]);
+        two.hashes.push(two.hashes[0].clone());
+        for (result, want) in [
+            (broken, "isn't valid"),
+            (none, "has 0 PDQ hashes"),
+            (two, "has 2 PDQ hashes"),
+        ] {
+            let e = run_list(&[]).rematch(vec![result]).await.unwrap_err();
+            assert!(matches!(e, EngineError::Inference(_)), "{e:?}");
+            let text = e.to_string();
+            assert!(text.contains(want), "{text}");
+            assert!(!text.contains("nonsense"), "{text}");
+            assert!(!text.contains(&STORED.to_string()), "{text}");
+        }
+    }
+}

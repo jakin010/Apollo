@@ -8,7 +8,7 @@ use pasetors::claims::Claims;
 use tokio::net::TcpStream;
 use tonic::Code;
 
-use super::setup::{config_in, model_in, reloader_in};
+use super::setup::{JUDGE, config_in, judging, model_in, reloader_in};
 use crate::auth::Keypair;
 use crate::testing::{ask, health_config};
 
@@ -141,6 +141,83 @@ async fn a_reload_keeps_the_running_webhook_and_warns_of_one_the_next_start_refu
     assert_eq!(outcome.restart_required, ["webhook"]);
     assert_eq!(outcome.warnings, Vec::<String>::new());
     assert_eq!(running().as_deref(), Some("http://127.0.0.1:1"));
+}
+
+#[tokio::test]
+async fn a_reload_refuses_a_secret_file_the_next_start_cannot_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("apollo.toml");
+    let model = model_in(&dir);
+    for name in ["one", "two"] {
+        std::fs::write(dir.path().join(name), name.repeat(16)).unwrap();
+    }
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let toml = |name: &str| {
+        let secret = path(name);
+        let rest = format!("[privacy]\nsubject_key_secret_file = \"{secret}\"\n{model}");
+        config_in(&dir, "port = 1\n", &rest)
+    };
+    let reloader = reloader_in(&dir, &toml("one"), None).await;
+    let first = reloader.engine.config_generation().0;
+
+    std::fs::write(&file, toml("gone")).unwrap();
+    let error = format!("{:#}", reloader.reload().await.unwrap_err());
+    let named = format!("privacy.subject_key_secret_file `{}`: ", path("gone"));
+    assert!(error.contains(&named), "{error}");
+    assert_eq!(reloader.engine.config_generation().0, first);
+
+    std::fs::write(&file, toml("two")).unwrap();
+    let outcome = reloader.reload().await.unwrap();
+    assert_eq!(
+        outcome.restart_required,
+        ["privacy.subject_key_secret_file"]
+    );
+    let running = reloader.engine.config();
+    assert_eq!(running.privacy.subject_key_secret_file, Some(path("one")));
+}
+
+#[tokio::test]
+async fn a_reload_warns_of_a_subject_secret_the_next_start_will_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("short"), "short").unwrap();
+    std::fs::write(dir.path().join("good"), "1".repeat(32)).unwrap();
+    let model = model_in(&dir);
+    let app = "endpoint = \"127.0.0.1\"\nport = 1\n";
+    let reloader = reloader_in(&dir, &config_in(&dir, app, &model), None).await;
+    let names = |file: &str| {
+        let path = dir.path().join(file);
+        format!("privacy.subject_key_secret_file `{}`: ", path.display())
+    };
+    let judge = "judges.profiles";
+    let file = "privacy.subject_key_secret_file";
+    let unset = "judge `profiles` needs a subject secret: set `[privacy].subject_key_secret_file`";
+    for (rest, secret, restart, problem) in [
+        (JUDGE, None, vec![judge], Some(unset.to_string())),
+        (JUDGE, Some("gone"), vec![file, judge], Some(names("gone"))),
+        (
+            JUDGE,
+            Some("short"),
+            vec![file, judge],
+            Some(names("short")),
+        ),
+        (JUDGE, Some("good"), vec![file, judge], None),
+        (&model, Some("gone"), vec![file], Some(names("gone"))),
+        (&model, None, vec![], None),
+    ] {
+        judging(&dir, 1, rest, secret);
+        let outcome = reloader.reload().await.unwrap();
+        assert_eq!(outcome.restart_required, restart, "{secret:?}");
+        let warnings = outcome.warnings;
+        assert_eq!(
+            warnings.len(),
+            usize::from(problem.is_some()),
+            "{warnings:?}"
+        );
+        if let Some(problem) = problem {
+            let fails = format!("the next start will fail: {problem}");
+            assert!(warnings[0].starts_with(&fails), "{warnings:?}");
+        }
+    }
 }
 
 /// `CreateList` of the list `known`, authorized by `token`.

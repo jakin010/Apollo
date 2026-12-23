@@ -8,6 +8,7 @@ What earlier tasks taught, so the next one doesn't repeat it. Design belongs in
 | [pitfalls.md](pitfalls.md) | What applies to every task, then tool and environment traps |
 | [lessons/2026-12-17-model-labels.md](lessons/2026-12-17-model-labels.md) | F-002: labels before the weights download (config, inference, engine, docs) |
 | [lessons/2026-12-22-classify-rewrite.md](lessons/2026-12-22-classify-rewrite.md) | F-004: new task model, store, engine and API, a device per model, the Mac (every crate, tests, CI) |
+| [lessons/2026-12-23-rule-judge.md](lessons/2026-12-23-rule-judge.md) | F-005: judging a subject by a policy, deadlines, bulk work, deleting a subject, private logs (policy, engine, storage, server, client, app) |
 
 ## Adding a lesson
 

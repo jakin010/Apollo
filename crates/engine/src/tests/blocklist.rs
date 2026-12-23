@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskState};
+use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskState, WorkClass};
 use apollo_domain::value::{Classification, Value};
 use apollo_domain::{
     BlockedHash, DecodedImage, ErrorKind, ListMatch, MediaKind, PerceptualHash, Prediction,
@@ -64,6 +64,7 @@ impl Node {
             plan: PlanChoice::Models(models.iter().map(|m| m.parse().unwrap()).collect()),
             content: Content::Data(upload),
             profile: RunProfile::Normal,
+            class: WorkClass::Interactive,
             request_id: None,
             metadata: BTreeMap::new(),
             expected_blake3: None,
@@ -788,6 +789,7 @@ async fn a_reload_while_a_database_list_model_loads_still_matches_its_hashes() {
         plan: PlanChoice::Models(vec!["hash".parse().unwrap()]),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -854,6 +856,7 @@ async fn a_scan_matches_every_frame_against_the_list_it_started_with() {
                 plan: PlanChoice::Models(vec!["hash".parse().unwrap()]),
                 content: Content::Data(upload),
                 profile: RunProfile::Normal,
+                class: WorkClass::Interactive,
                 request_id: None,
                 metadata: BTreeMap::new(),
                 expected_blake3: None,

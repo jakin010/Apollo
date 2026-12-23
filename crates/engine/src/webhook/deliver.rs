@@ -1,10 +1,13 @@
 //! Sending a FINISHED event this instance holds the claim on, and renewing
 //! the claims of the events being sent.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use apollo_domain::TaskState;
+use apollo_domain::task::{Task, TaskKind};
+use apollo_storage::StorageError;
 use apollo_storage::dto::PendingEvent;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -111,8 +114,9 @@ impl OutboxDelivery {
     }
 
     /// Sends the task as it is stored now, as `Tasks.Get` returns it in the
-    /// DEFAULT view, as its FINISHED event. A deleted task gets none: its
-    /// data is gone, and the client asked for it to be.
+    /// DEFAULT view, as its FINISHED event, a judge's with its passthrough. A
+    /// deleted task gets none, also when it is deleted while it is read; only
+    /// one deleted once the sending has begun may still go out.
     async fn attempt(&self, task_id: &str, attempt: u32) -> Sent {
         let store = self.inner.store.as_ref();
         let mut task = match store.get_task(task_id).await {
@@ -123,14 +127,37 @@ impl OutboxDelivery {
                 return Sent::Failed;
             }
         };
-        if let Err(e) = ResultReader::new(store).fill(&mut task).await {
-            tracing::warn!(task = %task_id, error = %e, "webhook: could not read the task's results");
-            return Sent::Failed;
+        match ResultReader::new(store).fill(&mut task).await {
+            Ok(true) if task.state != TaskState::Deleted => {}
+            Ok(_) => return Sent::Done,
+            Err(e) => {
+                tracing::warn!(task = %task_id, error = %e, "webhook: could not read the task's results");
+                return Sent::Failed;
+            }
+        }
+        let passthrough = match self.passthrough(&task).await {
+            Ok(Some(passthrough)) => passthrough,
+            Ok(None) => return Sent::Done,
+            Err(e) => {
+                tracing::warn!(task = %task_id, error = %e, "webhook: could not read the task's passthrough");
+                return Sent::Failed;
+            }
+        };
+        // A fenced task keeps its data for a while, and a deleted Classify
+        // reads as one without results.
+        match store.get_task(task_id).await {
+            Ok(Some(now)) if now.state != TaskState::Deleted => {}
+            Ok(_) => return Sent::Done,
+            Err(e) => {
+                tracing::warn!(task = %task_id, error = %e, "webhook: could not read the task again");
+                return Sent::Failed;
+            }
         }
         let event = TaskEvent {
             kind: EventKind::Finished,
             task,
             attempt,
+            passthrough,
         };
         let delivered = self.inner.sink.deliver(&event).await;
         self.inner.metrics.webhook("finished", delivered.is_ok());
@@ -140,6 +167,17 @@ impl OutboxDelivery {
                 tracing::warn!(task = %task_id, attempt, error = %e, "webhook delivery failed");
                 Sent::Failed
             }
+        }
+    }
+
+    /// What `task`'s FINISHED event carries beside it: empty for a Classify,
+    /// and `None` for a judge deleted or purged since its row was read.
+    async fn passthrough(
+        &self, task: &Task,
+    ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
+        match task.kind {
+            TaskKind::Classify => Ok(Some(BTreeMap::new())),
+            TaskKind::Judge => self.inner.store.passthrough(&task.id).await,
         }
     }
 

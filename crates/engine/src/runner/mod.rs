@@ -1,14 +1,21 @@
-//! Running a task's compiled plan.
+//! Running a task.
 //!
-//! - `plan_run`    — [`PlanRun`]: the stages of the task's stored plan over
+//! - `task_run`    — [`TaskRun`]: a run of either kind, and what this
+//!   instance lacks for it
+//! - `plan_run`    — `PlanRun`: the stages of the task's stored plan over
 //!   part 0, each result written under the run's fence
+//! - `judge_run`   — `JudgeRun`: a judge task's screens under its stored
+//!   policy, and the judgement over them and its sources' copies
 //! - `part_run`    — one media part: its fetch, once, and its slots
 //! - `run_services` — [`RunServices`]: what the runs on a node share besides
-//!   their snapshot (blocklist copies, label downloads, counters)
+//!   their snapshot (blocklist copies, label downloads, the subject secret,
+//!   counters)
 //! - `finish`      — finishing the task as its run ended, with its
 //!   `threshold_version` and its one FINISHED event
 //! - `cache`       — the content cache by `(content_hash, model, sr1)`, and
 //!   the URL fast path
+//! - `screen_run`  — `ScreenRun`: a policy's text screens over the fields and
+//!   text parts of a subject
 //! - `retry`       — `Retry`: the tries after a transient failure, up to
 //!   `[app].max_retries`
 //! - `still_image` — a decoded still and its copies at the models' sizes
@@ -19,19 +26,23 @@
 
 mod cache;
 mod finish;
+mod judge_run;
 mod part_run;
 mod plan_run;
 mod retry;
 mod run_services;
 mod scan;
+mod screen_run;
 mod step;
 mod still_image;
 mod stop_if;
+mod task_run;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use finish::THRESHOLD_VERSION;
-pub(crate) use plan_run::{PlanRun, RunEnd};
+pub(crate) use plan_run::RunEnd;
 pub(crate) use run_services::RunServices;
 pub(crate) use scan::{ScanAssembly, ScanView};
+pub(crate) use task_run::{Missing, TaskRun};

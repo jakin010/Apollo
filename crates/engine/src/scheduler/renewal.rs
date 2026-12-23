@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use apollo_storage::dto::{Held, Renewal};
 use tokio::task::JoinHandle;
 
-use super::{RunLease, Scheduler};
+use super::{RunLease, Scheduler, StopCause};
 
 impl Scheduler {
     /// How often claims are renewed, and how long one renewal may take at
@@ -93,9 +93,8 @@ impl Scheduler {
             match renewal {
                 Renewal::Held(state) => {
                     run.confirm(sent);
-                    if state.is_terminal() && !run.cancel.is_cancelled() {
+                    if state.is_terminal() && run.stop(StopCause::Cancelled) {
                         tracing::info!(task = %run.task_id, state = state.as_str(), "task finished or cancelled elsewhere; stopping it");
-                        run.cancel.cancel();
                     }
                 }
                 Renewal::Unknown => {}

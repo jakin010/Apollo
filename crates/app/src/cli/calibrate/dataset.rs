@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
 
-use super::{Example, Kind};
+use super::Example;
+use crate::cli::file_kind::FileKind;
 use crate::ext::DirFilesExt;
 
 /// Subdirectory names that mean "none of the labels".
@@ -45,7 +46,7 @@ impl Dataset {
                 vec![name]
             };
             for path in dir.files_below()? {
-                match Kind::of(&path) {
+                match FileKind::of(&path) {
                     Some(kind) => examples.push(Example {
                         path,
                         kind,
@@ -89,7 +90,7 @@ impl Dataset {
                     )),
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            match Kind::of(&file) {
+            match FileKind::of(&file) {
                 Some(kind) => examples.push(Example {
                     path: file,
                     kind,

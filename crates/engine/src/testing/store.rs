@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use apollo_config::{Backend, DatabaseConfig};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{Dump, SqliteScratch, SurrealScratch};
 
 /// A fresh database on the new store's schema for one test: a SQLite temp
 /// file, removed on drop, or a database in the SurrealDB namespace
@@ -80,6 +80,26 @@ impl Scratch {
         }
     }
 
+    /// Every row of every table.
+    pub(crate) async fn dump(&self) -> Dump {
+        match self {
+            Self::Sqlite(scratch) => scratch.dump().await,
+            Self::Surreal(scratch) => scratch.dump().await,
+        }
+    }
+
+    /// The database's file as text, what isn't text replaced. `None` on
+    /// SurrealDB, whose files belong to its server.
+    pub(crate) async fn file(&self) -> Option<String> {
+        match self {
+            Self::Sqlite(scratch) => {
+                let bytes = scratch.file().await;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Self::Surreal(_) => None,
+        }
+    }
+
     /// How many times the task has been claimed.
     pub(crate) async fn attempts(&self, task_id: &str) -> u32 {
         match self {
@@ -103,6 +123,15 @@ impl Scratch {
         match self {
             Self::Sqlite(scratch) => scratch.expire_lease(task_id, ago).await,
             Self::Surreal(scratch) => scratch.expire_lease(task_id, ago).await,
+        }
+    }
+
+    /// Sets the task's deadline to `ago` before the database's now, whether
+    /// it had one or not.
+    pub(crate) async fn pass_deadline(&self, task_id: &str, ago: Duration) {
+        match self {
+            Self::Sqlite(scratch) => scratch.pass_deadline(task_id, ago).await,
+            Self::Surreal(scratch) => scratch.pass_deadline(task_id, ago).await,
         }
     }
 

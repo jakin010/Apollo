@@ -1,6 +1,7 @@
 use super::Tasks;
 use crate::error::EngineError;
 use crate::live::Live;
+use crate::scheduler::StopCause;
 
 impl Tasks {
     /// Requests the cancel of task `task_id`. Idempotent: a no-op returning
@@ -8,9 +9,10 @@ impl Tasks {
     ///
     /// The cancel is stored first, in a write that touches only an
     /// unfinished task, so a task that finished meanwhile stays finished.
-    /// Then a run of it here is stopped at its next check (between frames,
-    /// bands and windows) and finishes the task `Cancelled`, and its places
-    /// in this node's admission are given back. A run elsewhere learns of the
+    /// Then a run of it here is stopped, at once while it waits for a run slot
+    /// or a model's load and else at its next check (between frames, bands
+    /// and windows), and finishes the task `Cancelled`. Its places in this
+    /// node's admission are given back. A run elsewhere learns of the
     /// cancel at its next lease renewal; a claim taken after it finishes the
     /// task as cancelled without running it.
     pub(crate) async fn cancel(&self, live: &Live, task_id: &str) -> Result<(), EngineError> {
@@ -29,7 +31,7 @@ impl Tasks {
             return Ok(());
         }
         if let Some(run) = self.scheduler.run_of(id) {
-            run.cancel.cancel();
+            run.stop(StopCause::Cancelled);
         }
         self.scheduler.admission().release(id);
         tracing::info!(task = %id, "task cancellation requested");

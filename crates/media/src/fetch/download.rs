@@ -117,7 +117,7 @@ impl LocalMedia {
         if let (Some(max), Some(len)) = (limits.max_download_bytes, resp.content_length())
             && len > max
         {
-            return Err(MediaError::Refused(format!(
+            return Err(MediaError::TooLarge(format!(
                 "{shown}: content-length {len} exceeds limit of {max} bytes"
             )));
         }
@@ -145,7 +145,7 @@ impl LocalMedia {
             if let Some(max) = limits.max_download_bytes
                 && written > max
             {
-                return Err(MediaError::Refused(format!(
+                return Err(MediaError::TooLarge(format!(
                     "{shown}: download exceeds limit of {max} bytes"
                 )));
             }

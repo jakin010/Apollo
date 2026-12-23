@@ -14,15 +14,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use apollo_config::Config;
+use apollo_config::{Config, ModelConfig};
 use apollo_inference::{FileHashCache, InferenceError, ModelFiles};
 use apollo_media::FetchLimits;
 
 use crate::catalog::PlanCatalog;
 use crate::dto::RegistryChanges;
 use crate::ext::ConfigExt;
+use crate::judge::Judges;
 use crate::live::ModelLabels;
-use crate::workers::{self, WorkerEnv};
+use crate::workers::{self, ModelHandle, WorkerEnv};
 use crate::{EngineError, Overload};
 
 /// One config and everything derived from it.
@@ -35,6 +36,9 @@ pub(crate) struct Live {
     /// The models' catalog and the compiled plans, which `labels` tells of
     /// labels from the repo as they arrive.
     pub(crate) catalog: Arc<PlanCatalog>,
+    /// The judges, their policies compiled against `config`, which `labels`
+    /// tells of labels from the repo too.
+    pub(crate) judges: Arc<Judges>,
     /// The receiver the engine's webhook sink delivers to, if it has one
     /// (see [`WebhookSink::target`](crate::webhook::WebhookSink::target)).
     pub(crate) webhook_target: Option<String>,
@@ -44,8 +48,10 @@ pub(crate) struct Live {
     pub(crate) max_pixels: Option<u64>,
     /// Soft memory cap in bytes (see [`crate::limits::memory`]); `None` disables it.
     pub(crate) max_memory_bytes: Option<u64>,
-    /// Max items queued or in flight before submissions are rejected; `0` = off.
+    /// Max interactive tasks in flight before submissions are rejected; `0` = off.
     pub(crate) max_pending: usize,
+    /// Max bulk tasks in flight before bulk work is rejected; `0` = off.
+    pub(crate) max_pending_bulk: usize,
     /// 1 for the startup config, then one more per reload.
     pub(crate) generation: u64,
     pub(crate) loaded_at: SystemTime,
@@ -57,9 +63,10 @@ impl Live {
     /// The snapshot of `config`: its workers (each carrying over those of
     /// `previous` whose load key is unchanged; a worker whose device fails
     /// refuses the config) and its models' labels, all
-    /// from one read of each model's files, and its compiled plans. A plan
-    /// that doesn't compile, or an enabled `path` model whose folder or
-    /// files can't be read, refuses the config before any worker is built.
+    /// from one read of each model's files, its compiled plans and its
+    /// judges. A plan or a judge's policy that doesn't compile, or an enabled
+    /// `path` model whose folder or files can't be read, refuses the config
+    /// before any worker is built.
     pub(crate) fn build(
         config: Arc<Config>, env: &WorkerEnv<'_>, previous: Option<&Live>, generation: u64,
     ) -> Result<(Self, RegistryChanges), EngineError> {
@@ -91,11 +98,19 @@ impl Live {
             previous.map(|p| &p.labels),
         );
         let catalog = Arc::new(PlanCatalog::build(&config, &labels)?);
-        let labels = labels.with_catalog(Arc::clone(&catalog));
+        let judges = Arc::new(Judges::build(
+            &config,
+            &labels,
+            catalog.plans(),
+            previous.map(|p| p.judges.as_ref()),
+        )?);
+        let labels = labels
+            .with_catalog(Arc::clone(&catalog))
+            .with_judges(Arc::clone(&judges));
         let (workers, changes) =
             workers::Registry::build(&config, files, env, previous.map(|p| &p.workers))?;
         Ok((
-            Self::new(config, workers, labels, catalog, generation),
+            Self::new(config, workers, labels, catalog, judges, generation),
             changes,
         ))
     }
@@ -127,7 +142,7 @@ impl Live {
 
     fn new(
         config: Arc<Config>, workers: workers::Registry, labels: ModelLabels,
-        catalog: Arc<PlanCatalog>, generation: u64,
+        catalog: Arc<PlanCatalog>, judges: Arc<Judges>, generation: u64,
     ) -> Self {
         let limits = &config.limits;
         let fetch_limits = FetchLimits {
@@ -145,9 +160,11 @@ impl Live {
             max_pixels: (limits.max_pixels != 0).then_some(limits.max_pixels),
             max_memory_bytes: config.app.max_memory_bytes(),
             max_pending: config.app.max_pending as usize,
+            max_pending_bulk: config.app.max_pending_bulk as usize,
             workers,
             labels,
             catalog,
+            judges,
             webhook_target: None,
             generation,
             loaded_at: SystemTime::now(),
@@ -156,8 +173,18 @@ impl Live {
         }
     }
 
-    /// Refuse an item when one of its `models` already has its own `max_pending`
-    /// items admitted.
+    /// `label`'s worker, which may not have loaded yet, and its config.
+    pub(crate) fn worker(
+        &self, label: &str,
+    ) -> Result<(Arc<ModelHandle>, &ModelConfig), EngineError> {
+        match (self.workers.get(label), self.config.models.get(label)) {
+            (Some(handle), Some(model)) => Ok((handle, model)),
+            _ => Err(EngineError::UnknownModel(label.to_string())),
+        }
+    }
+
+    /// Refuse an interactive task when one of its `models` already has its
+    /// own `max_pending` such tasks admitted.
     pub(crate) fn check_models(
         &self, admitted: &HashMap<String, usize>, models: &[String],
     ) -> Result<(), EngineError> {

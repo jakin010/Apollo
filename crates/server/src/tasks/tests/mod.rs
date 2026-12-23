@@ -1,7 +1,10 @@
 mod access;
 mod database;
 mod delete;
+mod delete_subject;
 mod get;
+mod judge;
+mod judge_subject;
 mod node;
 mod submit;
 mod upload;

@@ -1,33 +1,45 @@
 //! [`FailFinish`]: the new [`Storage`] failing its finishes, content-hash
-//! writes and deletes on demand.
+//! writes, deletes and fences on demand.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use apollo_domain::slot::Slot;
+use apollo_domain::judgement::Judgement;
+use apollo_domain::model::ModelName;
+use apollo_domain::privacy::{KeyedHash, SecretId};
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
-use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskError, TaskState};
+use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claimable, DeletedTask, Held, ListVersion, PendingEvent, Renewal, RequestMatch, SharedKey,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
+    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskInput,
+    TaskPage, TaskQuery, TaskRef, Update,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
-    SampleStore, Storage, TaskInputStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
+    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
+    TaskRefStore, TaskStore,
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
 /// A store that fails the next `failures` finishes of a task, as when the
 /// database drops the connection then; the next `hash_failures` result
-/// batches that carry a content hash; and the next `delete_failures` deletes,
-/// once they have landed. Everything else goes to `inner`.
+/// batches that carry a content hash; and the next `delete_failures` deletes
+/// and `fence_failures` fences of a subject, once they have landed. Of the
+/// deletes only the next `deletes_through` reach the database, all of them to
+/// begin with; each one after those fails and changes nothing. Everything else
+/// goes to `inner`.
 pub struct FailFinish {
     pub inner: Arc<dyn Storage>,
     pub failures: Arc<AtomicU32>,
     pub hash_failures: Arc<AtomicU32>,
     pub delete_failures: Arc<AtomicU32>,
+    pub deletes_through: Arc<AtomicU32>,
+    pub fence_failures: Arc<AtomicU32>,
 }
 
 impl FailFinish {
@@ -37,12 +49,14 @@ impl FailFinish {
             failures: Arc::new(AtomicU32::new(failures)),
             hash_failures: Arc::default(),
             delete_failures: Arc::default(),
+            deletes_through: Arc::new(AtomicU32::new(u32::MAX)),
+            fence_failures: Arc::default(),
         }
     }
 }
 
-/// Whether to fail this time: one fewer left to fail.
-fn fails(left: &AtomicU32) -> bool {
+/// Whether one of `left` calls was left, which is one fewer now.
+fn took_one(left: &AtomicU32) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
 }
@@ -50,9 +64,10 @@ fn fails(left: &AtomicU32) -> bool {
 #[async_trait::async_trait]
 impl TaskStore for FailFinish {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<(), StorageError> {
-        self.inner.create_task(task, input, lease, pin).await
+        self.inner.create_task(task, input, judge, lease, pin).await
     }
     async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {
         self.inner.get_task(id).await
@@ -77,19 +92,19 @@ impl TaskStore for FailFinish {
         self.inner.request_cancel(id).await
     }
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool, StorageError> {
-        if fails(&self.failures) {
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished, StorageError> {
+        if took_one(&self.failures) {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
-        self.inner
-            .finish_task(id, state, error, threshold_version, fence, delivery)
-            .await
+        self.inner.finish_task(id, fence, delivery, finish).await
     }
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
+        if !took_one(&self.deletes_through) {
+            return Err(StorageError::Surreal("Connection reset".into()));
+        }
         let deleted = self.inner.delete_task(id).await;
-        if fails(&self.delete_failures) {
+        if took_one(&self.delete_failures) {
             return Err(StorageError::Contended("write conflict".into()));
         }
         deleted
@@ -103,6 +118,79 @@ impl TaskStore for FailFinish {
 impl TaskInputStore for FailFinish {
     async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>, StorageError> {
         self.inner.task_input(task_id).await
+    }
+    async fn passthrough(
+        &self, task_id: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
+        self.inner.passthrough(task_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskRefStore for FailFinish {
+    async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
+        self.inner.task_refs(task_id).await
+    }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.source_ids(task_id, scope).await
+    }
+    async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
+        self.inner.source_heads(ids).await
+    }
+    async fn source_results(
+        &self, ids: &[String], models: &[ModelName],
+    ) -> Result<BTreeMap<String, Vec<SourceStep>>, StorageError> {
+        self.inner.source_results(ids, models).await
+    }
+}
+
+#[async_trait::async_trait]
+impl JudgementStore for FailFinish {
+    async fn judgement(&self, task_id: &str) -> Result<Option<Judgement>, StorageError> {
+        self.inner.judgement(task_id).await
+    }
+    async fn judgements(
+        &self, task_ids: &[String],
+    ) -> Result<BTreeMap<String, Judgement>, StorageError> {
+        self.inner.judgements(task_ids).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SubjectStore for FailFinish {
+    async fn fence_subject(
+        &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        let fenced = self.inner.fence_subject(hash, judge, scope).await;
+        if took_one(&self.fence_failures) {
+            return Err(StorageError::Contended("write conflict".into()));
+        }
+        fenced
+    }
+    async fn subject_tasks(
+        &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.subject_tasks(hash, judge, scope).await
+    }
+    async fn tasks_under_other_secrets(
+        &self, secret_id: &SecretId, scope: &OwnerScope,
+    ) -> Result<u64, StorageError> {
+        self.inner.tasks_under_other_secrets(secret_id, scope).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SubjectSecretStore for FailFinish {
+    async fn secret_id(&self) -> Result<Option<SecretId>, StorageError> {
+        self.inner.secret_id().await
+    }
+    async fn publish_secret_id(&self, id: &SecretId, node: &str) -> Result<SecretId, StorageError> {
+        self.inner.publish_secret_id(id, node).await
+    }
+    async fn replace_secret_id(&self, id: &SecretId, node: &str) -> Result<(), StorageError> {
+        self.inner.replace_secret_id(id, node).await
     }
 }
 
@@ -124,10 +212,15 @@ impl ResultStore for FailFinish {
         let hashes = updates
             .iter()
             .any(|(_, update)| update.content_hash.is_some());
-        if hashes && fails(&self.hash_failures) {
+        if hashes && took_one(&self.hash_failures) {
             return Err(StorageError::Surreal("write conflict".into()));
         }
         self.inner.write_batch(task_id, fence, updates).await
+    }
+    async fn clear_results(
+        &self, task_id: &str, fence: Fence<'_>, units: &[Unit],
+    ) -> Result<bool, StorageError> {
+        self.inner.clear_results(task_id, fence, units).await
     }
     async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>, StorageError> {
         self.inner.results(task_id).await
@@ -155,17 +248,12 @@ impl LeaseStore for FailFinish {
     fn shared(&self) -> bool {
         self.inner.shared()
     }
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>, StorageError> {
-        self.inner
-            .claimable_tasks(mode, node, skip, grace, after, limit)
-            .await
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
+        self.inner.claimable_tasks(query).await
     }
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>, StorageError> {
+    ) -> Result<Option<Claim>, StorageError> {
         self.inner.claim_task(id, lease, mode, grace).await
     }
     async fn renew_claims(
@@ -215,6 +303,13 @@ impl CacheStore for FailFinish {
     ) -> Result<Option<Value>, StorageError> {
         self.inner
             .cache_lookup(content_hash, model, sr1, fresh_after)
+            .await
+    }
+    async fn cache_lookup_many(
+        &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<BTreeMap<String, Value>, StorageError> {
+        self.inner
+            .cache_lookup_many(content_hashes, model, sr1, fresh_after)
             .await
     }
     async fn cache_store(

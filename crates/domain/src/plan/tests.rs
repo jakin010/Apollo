@@ -197,6 +197,18 @@ fn a_plan_names_each_of_its_models_once_in_step_order() {
     });
     let models: Vec<&str> = plan.models().into_iter().map(ModelName::as_str).collect();
     assert_eq!(models, ["ocr", "toxicity", "nsfw", "general"]);
+    assert_eq!(plan.model_labels(), models);
+}
+
+#[test]
+fn a_plan_gives_the_model_whose_output_is_read() {
+    let mut plan = plan();
+    plan.stages[0].steps[0] = step("text", "ocr", "input");
+    let read = |from: &str| plan.model_read(&from.parse().unwrap());
+    assert_eq!(read("text"), Some(&"ocr".parse().unwrap()));
+    for from in ["input", "input_audio", "ocr"] {
+        assert_eq!(read(from), None, "{from}");
+    }
 }
 
 #[test]

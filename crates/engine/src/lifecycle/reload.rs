@@ -18,7 +18,11 @@ impl Engine {
     /// first; an invalid one, or one whose plans or models can't be used, is
     /// refused and the running config stays. Restart-only settings keep
     /// their running values and are reported, `[webhook]` among them (the
-    /// sink the engine was built with keeps delivering). Tasks running keep
+    /// sink the engine was built with keeps delivering), and so are added and
+    /// removed judges: a removed one goes on with its running policy, so a
+    /// config without a model it uses is refused. When the running
+    /// config names a subject secret file, one the next start couldn't use
+    /// is refused too; the running secret stays. Tasks running keep
     /// the snapshot they started with. The label downloads follow the new
     /// models. Reloads are serialized.
     pub async fn reload(&self, config: Config) -> Result<ReloadReport, EngineError> {
@@ -33,6 +37,15 @@ impl Engine {
         let inner = &self.inner;
         let _serialized = inner.reloading.lock().await;
         let current = self.live();
+        if current.config.privacy.subject_key_secret_file.is_some() {
+            let privacy = config.privacy.clone();
+            let secret = tokio::task::spawn_blocking(move || privacy.subject_secret())
+                .await
+                .map_err(|e| EngineError::Join(e.to_string()))?;
+            secret
+                .and_then(|secret| config.require_subject_secret(secret))
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+        }
         let (mut config, mut restart_required) = config.keep_restart_only(&current.config);
         if config.webhook != current.config.webhook {
             restart_required.push("webhook".to_string());
@@ -74,6 +87,9 @@ impl Engine {
                 settings = ?restart_required,
                 "changed settings take effect after a restart"
             );
+        }
+        if let Some(warning) = live.config.cache_outlives_subjects() {
+            tracing::warn!("{warning}");
         }
         Ok(ReloadReport {
             generation,

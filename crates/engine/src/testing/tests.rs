@@ -11,7 +11,8 @@ use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind};
 use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::{TaskInput, Update};
 use apollo_storage::store::{LeaseStore, ResultStore, SampleStore, Storage, TaskStore};
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{ClaimMode, Delivery, Fence, Finish, Finished, Lease, StorageError};
 
 use super::config::{CLASSIFY, GATED, OCR, PDQ};
 use super::fail_finish::FailFinish;
@@ -45,20 +46,17 @@ fn lease() -> Lease<'static> {
 /// Creates the task `id`, claimed as [`TOKEN`].
 async fn claimed(store: &dyn Storage, id: &str) {
     store
-        .create_task(&task(id), &input(), Some(&lease()), None)
-        .await
-        .unwrap();
+        .create_plain(&task(id), input().input, Some(&lease()))
+        .await;
 }
 
-async fn finish(store: &dyn Storage, id: &str) -> Result<bool, StorageError> {
+async fn finish(store: &dyn Storage, id: &str) -> Result<Finished, StorageError> {
     store
         .finish_task(
             id,
-            TaskState::Completed,
-            None,
-            None,
             Fence::Claim(TOKEN),
             Delivery::Off,
+            &Finish::new(TaskState::Completed),
         )
         .await
 }
@@ -262,10 +260,9 @@ async fn the_scratch_reads_and_expires_leases_and_outbox_claims() {
         assert_eq!(scratch.attempts("t1").await, attempts + 1, "{name}");
 
         let finished = store
-            .finish_task(
+            .finish_plain(
                 "t1",
                 TaskState::Completed,
-                None,
                 None,
                 Fence::Claim("claim-2"),
                 Delivery::Claim {
@@ -274,9 +271,8 @@ async fn the_scratch_reads_and_expires_leases_and_outbox_claims() {
                     ttl: Duration::from_secs(60),
                 },
             )
-            .await
-            .unwrap();
-        assert!(finished, "{name}");
+            .await;
+        assert_eq!(finished, Finished::Written, "{name}");
         let sender = Some("sender".to_string());
         assert_eq!(
             scratch.outbox_claim("t1").await,
@@ -301,7 +297,12 @@ async fn fail_finish_fails_a_finish_once_then_lets_it_land() {
         assert!(finish(&store, "t1").await.is_err(), "{}", scratch.name());
         let task = store.get_task("t1").await.unwrap().unwrap();
         assert!(!task.state.is_terminal(), "{}", scratch.name());
-        assert!(finish(&store, "t1").await.unwrap(), "{}", scratch.name());
+        assert_eq!(
+            finish(&store, "t1").await.unwrap(),
+            Finished::Written,
+            "{}",
+            scratch.name()
+        );
     })
     .await;
 }
@@ -348,13 +349,13 @@ async fn held_create_holds_a_create_until_it_is_released() {
         let held = Arc::new(held);
         let create = tokio::spawn({
             let held = Arc::clone(&held);
-            async move { held.create_task(&task("t1"), &input(), None, None).await }
+            async move { held.create_plain(&task("t1"), input().input, None).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!create.is_finished(), "{}", scratch.name());
         assert!(held.get_task("t1").await.unwrap().is_none());
         release.add_permits(1);
-        create.await.unwrap().unwrap();
+        create.await.unwrap();
         assert!(held.get_task("t1").await.unwrap().is_some());
     })
     .await;
@@ -365,7 +366,9 @@ async fn held_create_fails_a_released_create_when_told_to() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (held, release) = HeldCreate::new(scratch.store(), true);
         release.add_permits(1);
-        let created = held.create_task(&task("t1"), &input(), None, None).await;
+        let created = held
+            .create_task(&task("t1"), &input(), None, None, None)
+            .await;
         assert!(created.is_err(), "{}", scratch.name());
         assert!(held.get_task("t1").await.unwrap().is_none());
     })

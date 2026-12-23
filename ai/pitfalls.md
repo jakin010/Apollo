@@ -14,7 +14,9 @@ comes back in review after the tests have passed.
   transactions at the same moment. Each flow can be right alone and wrong
   together.
 - **Run an adversarial review before calling it done**, with a skeptic
-  checking each finding.
+  checking each finding. Use readers who didn't write the code, each with a
+  question of their own; in a long feature do it per epic and once more over
+  the whole change.
 - **Decide edge semantics once** (an empty result, what a failure blocks),
   write them in the docs and apply them everywhere at the same time. In a
   feature, settle each call's edge answers (unknown, deleted, denied,
@@ -39,6 +41,11 @@ comes back in review after the tests have passed.
   of each. A key nothing reads still parses and a metric nothing counts
   still shows 0, so no test fails. A ported test keeps every assertion, and
   can still fail.
+- **See each new test fail once**, before the fix or with the code broken on
+  purpose. An assertion that compares a value with its own copy never can.
+- **Every wait needs an end, and every timeout a late success:** test what a
+  stop, a cancel and a deadline do to a run that waits, and what is left when
+  a write lands after its caller gave up.
 - **When a check starts reading a field, update everything that writes the
   rows:** seed data, test helpers, hand-made fixtures.
 - **Before writing a helper, grep for copies** and place it as CLAUDE.md's
@@ -53,7 +60,8 @@ comes back in review after the tests have passed.
   types. A reusable library's docs name no particular program.
 - **Another agent in the same checkout:** ask which files it touches and
   stay out of them, and skip any build-cache clean-up. Share one build
-  folder; a build folder per agent can fill the disk.
+  folder; a build folder per agent can fill the disk. Only one of them
+  builds at a time.
 - **Rounds of agents:** before each round, check the usage limits, free
   disk, and that external services are up. An agent the limit stopped is
   resumed with its context, not started again. Tickets that edit the same
@@ -77,6 +85,13 @@ comes back in review after the tests have passed.
   before a build, and say the size cost before a release or profiling
   build: profiling builds carry full debug info, so each experiment binary
   is several hundred MB.
+- Run one cargo command at a time on the development Mac, over all worktrees
+  and agents: two builds side by side froze it. Use `nice` and a lower `-j`
+  while someone works on it.
+- A test run that was stopped or timed out can leave its test program
+  running; one wrote hundreds of GB over many hours. Look with
+  `pgrep -fl target/debug/deps` afterwards, and stop the one you started by
+  its process id.
 - Don't assume `target/release` or `target/profiling` binaries exist; the
   user cleans `target/`. Check first, and don't rebuild only to restore
   what was cleaned.
@@ -111,6 +126,19 @@ comes back in review after the tests have passed.
 - Plain `cargo test` stops at the first test program that fails, and later
   ones never run. `bin/check` passes `--no-fail-fast`; add it to a test
   command whose log someone has to fetch.
+- `cargo test -p apollo-storage` alone skips the backend tests without a word:
+  add `--features test-util`. `--workspace` turns the feature on by itself.
+- `bin/check` runs clippy with `--all-targets`, where an import that only tests
+  use counts as used. Run `cargo clippy --workspace -- -D warnings` too.
+
+## Logs and serde_json
+
+- Dependencies log content at `trace`: `tokenizers` every text, `tungstenite`
+  every websocket message. Both use the `log` crate, whose `max_level_debug`
+  feature leaves those lines out of the build. Check a new dependency that sees
+  user text at `trace` too, with a marker in the text.
+- `serde_json` can read an `f64` back with another last bit. Where the exact
+  value matters, parse the number's own text (`raw_value`), as `Sample` does.
 
 ## GitHub Actions
 

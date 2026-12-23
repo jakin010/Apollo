@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::sampling_step::{SamplingKind, SamplingStep};
 use apollo_domain::Aggregation;
+use apollo_domain::value::Confirm;
 
 /// `[strategies.<name>]` — how an image-classifier is applied to a video.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -41,6 +42,14 @@ pub struct StrategyConfig {
 impl StrategyConfig {
     /// Largest `confirm`.
     pub const MAX_CONFIRM: u32 = 8;
+
+    /// The strategy's rule, or `None` when it trusts single frames.
+    pub fn confirm(&self) -> Option<Confirm> {
+        (self.confirm > 0).then_some(Confirm {
+            frames: self.confirm.min(Self::MAX_CONFIRM),
+            window: self.confirm_window,
+        })
+    }
 
     /// The sampling steps, each on its own and against the others' numbers.
     pub(crate) fn check_sampling(&self, name: &str, errs: &mut Vec<String>) {

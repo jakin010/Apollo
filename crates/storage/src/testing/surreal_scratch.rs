@@ -12,6 +12,7 @@ use surrealdb::opt::auth::Root;
 use apollo_config::SurrealdbConfig;
 use apollo_domain::SystemTimeExt;
 
+use super::Dump;
 use crate::StorageError;
 use crate::backends::SurrealStorage;
 
@@ -126,6 +127,10 @@ impl SurrealScratch {
         &self.client
     }
 
+    pub async fn dump(&self) -> Dump {
+        Dump::of_surreal(&self.client).await
+    }
+
     /// A task's attempts.
     pub async fn attempts(&self, task_id: &str) -> u32 {
         let attempts: Option<i64> = self
@@ -174,6 +179,24 @@ impl SurrealScratch {
             .take(0)
             .expect("expiring a lease");
         assert_eq!(expired.len(), 1, "the task record");
+    }
+
+    /// Set a task's deadline to `ago` ago on the database clock, whether it
+    /// had one or not.
+    pub async fn pass_deadline(&self, task_id: &str, ago: Duration) {
+        let passed: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET deadline_at = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("passing a deadline")
+            .take(0)
+            .expect("passing a deadline");
+        assert_eq!(passed.len(), 1, "the task record");
     }
 
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and

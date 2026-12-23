@@ -5,17 +5,19 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::TaskState;
-use apollo_storage::{ClaimMode, Lease};
+use apollo_domain::task::{TaskState, WorkClass};
+use apollo_storage::{ClaimMode, ClaimQuery, Lease};
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, scheduler, shared_store, stalled, tiny,
-    until,
+    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, judging, plant, plant_pinned_judge, scheduler,
+    screened_by, shared_store, stalled, tiny, until, watched_secret,
 };
 use crate::lifecycle::Lifecycle;
 use crate::scheduler::Scheduler;
 use crate::scheduler::claim::{PAGE, PASS_PAGES};
 use crate::submit::{Claim, RunsSubmitted};
+use crate::testing::config::JUDGED;
+use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
 
 /// A short lease, so the takeover loop ticks every 200 ms.
@@ -27,7 +29,7 @@ const GRACE: Duration = Duration::from_secs(600);
 /// Whether a claim of the tasks nobody holds, by another node, finds `id`.
 async fn nobodys(store: &dyn apollo_storage::store::Storage, id: &str) -> bool {
     store
-        .claimable_tasks(ClaimMode::Open, OTHER_NODE, &[], GRACE, None, 10)
+        .claimable_tasks(&ClaimQuery::new(ClaimMode::Open, OTHER_NODE, GRACE, 10))
         .await
         .unwrap()
         .iter()
@@ -290,11 +292,15 @@ async fn submitted(
     let pin = pinned.then_some(NODE);
     plant(store, live, folders, id, Some(&lease), pin).await;
     let admission = scheduler.admission();
-    admission.hold(id, admission.admit_resumed(&["vit".to_string()]));
+    admission.hold(
+        id,
+        admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+    );
     Claim {
         token,
         claimed_at,
         pinned_here: pinned,
+        deadline_in: None,
     }
 }
 
@@ -352,7 +358,10 @@ async fn a_drain_hands_back_the_runs_not_started_and_waits_for_the_started_ones(
             None,
         )
         .await;
-        admission.hold("unstarted", admission.admit_resumed(&["vit".to_string()]));
+        admission.hold(
+            "unstarted",
+            admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+        );
         let unstarted = scheduler.register("unstarted", "waiting".into(), Instant::now(), false);
         assert_eq!(admission.in_flight(), 2);
 
@@ -452,6 +461,48 @@ async fn a_drain_keeps_the_runs_not_started_whose_input_is_staged_here_and_hands
 }
 
 #[tokio::test]
+async fn a_drain_without_a_limit_hands_back_a_judge_that_waits_for_its_secret() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = TinyLive::new(JUDGED).into_shared();
+        let store = scratch.store();
+        watched_secret(Arc::clone(&store), "1").await;
+        let policy = screened_by(&live, &["bert"]);
+        // Its run waits before the drain begins, or gets there after it.
+        for waits_first in [true, false] {
+            let case = format!("{}, waits first: {waits_first}", scratch.name());
+            let id = format!("judged-{waits_first}");
+            let secret = watched_secret(Arc::clone(&store), "2").await;
+            assert!(secret.1.problem().is_some());
+            let lifecycle = Lifecycle::new();
+            let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG)
+                .with_lifecycle(lifecycle.clone());
+            let scheduler = judging(scheduler, secret);
+            let ours = Lease::new("submitted", NODE, PROCESS, LONG);
+            plant_pinned_judge(store.as_ref(), &id, &policy, Some(&ours)).await;
+            let registered = scheduler.register(&id, ours.token.into(), Instant::now(), false);
+            let mut registered = Some(registered);
+            if waits_first {
+                drop(scheduler.spawn_run(registered.take().unwrap()));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(scheduler.runs().len(), 1, "{case}");
+            }
+            assert!(lifecycle.drain());
+            if let Some(registered) = registered {
+                drop(scheduler.spawn_run(registered));
+            }
+
+            let drained = tokio::time::timeout(Duration::from_secs(30), scheduler.drain(None));
+            assert!(drained.await.expect(&case), "{case}");
+            let task = store.get_task(&id).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Queued, "{case}");
+            assert_eq!(scratch.lease(&id).await.0, None, "{case}");
+            assert_eq!(scratch.attempts(&id).await, 0, "{case}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_drain_gives_up_waiting_after_its_limit_or_at_a_forced_stop() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
@@ -503,7 +554,8 @@ async fn a_drain_gives_up_waiting_after_its_limit_or_at_a_forced_stop() {
             inner
                 .claim_task("slow", &next, ClaimMode::Open, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(0),
             "a hand-back is no crash"
         );
@@ -589,7 +641,8 @@ async fn a_stop_hands_back_only_its_own_claims_and_those_waiting_for_it() {
                 store
                     .claim_task(id, &later, ClaimMode::Force, GRACE)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .map(|claim| claim.attempts),
                 Some(0),
                 "{}: {id}",
                 scratch.name()
@@ -601,7 +654,8 @@ async fn a_stop_hands_back_only_its_own_claims_and_those_waiting_for_it() {
             store
                 .claim_task("theirs", &next, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1)
         );
     })
@@ -637,7 +691,8 @@ async fn a_stop_on_a_stalled_database_gives_up_after_its_limit() {
             inner
                 .claim_task("mine", &later, ClaimMode::Force, GRACE)
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.attempts),
             Some(1)
         );
     })

@@ -14,9 +14,10 @@ use apollo_domain::MediaKind;
 use apollo_domain::SystemTimeExt;
 use apollo_domain::Url;
 use apollo_domain::plan::PlanChoice;
+use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::Slot;
-use apollo_domain::task::{Input, RunProfile, Task};
-use apollo_storage::dto::Update;
+use apollo_domain::task::{Input, RunProfile, Task, WorkClass};
+use apollo_storage::dto::{OwnerScope, Update};
 use apollo_storage::store::Storage;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -25,12 +26,14 @@ use crate::Submitted;
 use crate::admission::Admission;
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
+use crate::judge::SecretWatch;
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::live::Live;
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::Metrics;
+use crate::runner::RunServices;
 use crate::scheduler::Scheduler;
-use crate::submit::{Classified, ClassifySubmission, Content, Submit};
+use crate::submit::{Classified, ClassifySubmission, Content, JudgeSubmission, Submit};
 use crate::tasks::Tasks;
 use crate::uploads::Uploads;
 use crate::watch::progress_watch::{ProgressWatch, WatchBump};
@@ -104,7 +107,16 @@ impl Fixture {
         // `APOLLO_TEST_METAL=0` makes test configs resolve `auto` to the CPU.
         apollo_inference::testing::AutoOnCpu::turn_on_when_metal_is_off();
         let store = apollo_storage::store::open(&config.database).await?;
-        Engine::new(Arc::new(config), store, sink)
+        let secret = Self::secret(&config);
+        let node = uuid::Uuid::new_v4().to_string();
+        let lifecycle = Lifecycle::new();
+        lifecycle.serving();
+        Engine::with_lifecycle(Arc::new(config), store, sink, node, lifecycle, secret)
+    }
+
+    /// The subject secret judges need; none for a config without judges.
+    fn secret(config: &Config) -> Option<SubjectSecret> {
+        (!config.judges.is_empty()).then(SubjectSecret::for_try)
     }
 
     /// The new path over `config`, on `store` (opened and migrated; the
@@ -146,6 +158,19 @@ impl Fixture {
             lease_ttl,
         )
         .with_lifecycle(lifecycle.clone());
+        let secret = Self::secret(&config);
+        let secret_watch = match &secret {
+            Some(secret) => {
+                let id = secret.id().clone();
+                let watch = SecretWatch::new(id, Arc::clone(&store), &node, lease_ttl);
+                watch.refresh().await?;
+                Some(Arc::new(watch))
+            }
+            None => None,
+        };
+        let services =
+            RunServices::default().with_subject_secret(secret.clone(), secret_watch.clone());
+        scheduler = scheduler.with_services(services);
         let mut background = Vec::new();
         let webhooks = match sink {
             Some(sink) => {
@@ -172,7 +197,8 @@ impl Fixture {
             None => None,
         };
         background.push(scheduler.spawn_renewal());
-        let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone());
+        let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone())
+            .with_secret(secret.clone(), secret_watch.clone());
         let config_now = Arc::clone(&live.config);
         let maintenance = Maintenance::new(
             Arc::clone(&store),
@@ -188,7 +214,8 @@ impl Fixture {
             PROCESS,
             lease_ttl,
             Arc::clone(&scheduler) as _,
-        );
+        )
+        .with_judges(secret, secret_watch, Arc::default());
         Ok(Self {
             store,
             live,
@@ -255,6 +282,13 @@ impl Fixture {
             .into())
     }
 
+    /// Submits a Judge of nobody's, whose sources may be anyone's.
+    pub async fn judge(&self, submission: JudgeSubmission) -> Result<Submitted, EngineError> {
+        let scope = OwnerScope::All;
+        let judged = self.submit.judge(&self.live, submission, None, &scope);
+        Ok(judged.await?.into())
+    }
+
     async fn submit_content(
         &self, plan: PlanChoice, content: Content, request_id: Option<String>,
         owner: Option<String>,
@@ -263,6 +297,7 @@ impl Fixture {
             plan,
             content,
             profile: RunProfile::Normal,
+            class: WorkClass::Interactive,
             request_id,
             metadata: BTreeMap::new(),
             expected_blake3: None,
@@ -345,10 +380,17 @@ impl Fixture {
         self.scheduler.runs().len()
     }
 
+    /// The run of task `id` going on here, if any.
+    #[cfg(test)]
+    pub(crate) fn run_of(&self, id: &str) -> Option<Arc<crate::scheduler::RunLease>> {
+        self.scheduler.run_of(id)
+    }
+
     /// Startup recovery, as a server runs it once before serving: sends the
     /// FINISHED events a crash stranded, resumes the unfinished tasks this
-    /// node may take (on SQLite every one) and, on a shared database, starts
-    /// the takeover loop, which runs until [`Fixture::stop`] or the end of
+    /// node may take (on SQLite every one), then starts the takeover loop,
+    /// which keeps looking for tasks nobody holds (on a shared database also
+    /// for those whose lease lapsed) until [`Fixture::stop`] or the end of
     /// the runtime. Returns how many tasks it resumed.
     pub async fn recover(&self) -> Result<usize, EngineError> {
         self.scheduler.recover().await

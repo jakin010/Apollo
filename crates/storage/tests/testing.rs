@@ -3,7 +3,6 @@
 // Test-only crate: a failed unwrap is a failed test.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use surrealdb::Surreal;
@@ -11,11 +10,11 @@ use surrealdb::engine::any::Any;
 
 use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
-use apollo_storage::dto::TaskInput;
+use apollo_storage::dto::{ClaimQuery, TaskInput};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::NAMESPACE;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::testing::{Dump, SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{NAMESPACE, StorageTestExt};
+use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
 
 const TTL: Duration = Duration::from_secs(60);
 const AGO: Duration = Duration::from_secs(5);
@@ -32,11 +31,8 @@ fn lease(node: &str) -> Lease<'_> {
 /// Creates the task `id`, claimed by node `n1`.
 async fn claimed_task(store: &dyn Storage, id: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
-    let input = TaskInput::new(Input::Text("t".into()));
-    store
-        .create_task(&task, &input, Some(&lease("n1")), None)
-        .await
-        .unwrap();
+    let input = Input::Text("t".into());
+    store.create_plain(&task, input, Some(&lease("n1"))).await;
 }
 
 /// Node `n2`'s claim on `id`, in the mode that takes only lapsed leases.
@@ -45,6 +41,7 @@ async fn take_over(store: &dyn Storage, id: &str) -> Option<u32> {
         .claim_task(id, &lease("n2"), ClaimMode::Expired, Duration::ZERO)
         .await
         .unwrap()
+        .map(|claim| claim.attempts)
 }
 
 /// Creates the task `id` and finishes it, its event claimed by `n1/p1`.
@@ -56,17 +53,52 @@ async fn finished_task(store: &dyn Storage, id: &str) {
         ttl: TTL,
     };
     let finished = store
-        .finish_task(
+        .finish_plain(
             id,
             TaskState::Completed,
-            None,
             Some(0),
             Fence::Unchecked,
             delivery,
         )
-        .await
-        .unwrap();
-    assert!(finished);
+        .await;
+    assert_eq!(finished, Finished::Written);
+}
+
+/// Creates and finishes a task with [`StorageTestExt`] and reads it back.
+async fn exercise_plain_create_and_finish(store: &dyn Storage) {
+    let task = Task::new("p1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    let input = Input::Text("plain".into());
+    store
+        .create_plain(&task, input.clone(), Some(&lease("n1")))
+        .await;
+    let created = store.get_task("p1").await.unwrap().unwrap();
+    assert_eq!(created.state, TaskState::Queued);
+    assert_eq!(
+        store.task_input("p1").await.unwrap(),
+        Some(TaskInput::new(input))
+    );
+
+    let finish = async |state, fence| {
+        store
+            .finish_plain("p1", state, Some(3), fence, Delivery::Off)
+            .await
+    };
+    assert_eq!(
+        finish(TaskState::Completed, Fence::Claim("n2")).await,
+        Finished::NotHeld
+    );
+    assert_eq!(
+        finish(TaskState::Completed, Fence::Claim("n1")).await,
+        Finished::Written
+    );
+    assert_eq!(
+        finish(TaskState::Cancelled, Fence::Unchecked).await,
+        Finished::NotHeld
+    );
+    let finished = store.get_task("p1").await.unwrap().unwrap();
+    assert_eq!(finished.state, TaskState::Completed);
+    assert_eq!(finished.threshold_version, Some(3));
+    assert_eq!(finished.error, None);
 }
 
 /// The task ids `n2/p1` claims for delivery, taking only lapsed claims.
@@ -77,28 +109,6 @@ async fn claim_events(store: &dyn Storage) -> Vec<String> {
         .unwrap()
         .into_iter()
         .map(|e| e.task_id)
-        .collect()
-}
-
-async fn sqlite_tables(scratch: &SqliteScratch) -> BTreeSet<String> {
-    sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    )
-    .fetch_all(scratch.pool())
-    .await
-    .unwrap()
-    .into_iter()
-    .collect()
-}
-
-async fn surreal_tables(client: &Surreal<Any>) -> BTreeSet<String> {
-    client
-        .query("RETURN object::keys((INFO FOR DB).tables)")
-        .await
-        .unwrap()
-        .take::<Vec<String>>(0)
-        .unwrap()
-        .into_iter()
         .collect()
 }
 
@@ -114,18 +124,18 @@ async fn surreal_databases(client: &Surreal<Any>) -> Vec<String> {
 #[tokio::test]
 async fn a_sqlite_scratch_is_migrated_and_its_pool_sees_the_schema() {
     let scratch = SqliteScratch::create().await;
-    let tables = sqlite_tables(&scratch).await;
+    let tables = Dump::sqlite_tables(scratch.pool()).await;
     assert!(tables.contains("tasks"), "{tables:?}");
     scratch.store().migrate().await.unwrap();
-    assert_eq!(sqlite_tables(&scratch).await, tables);
+    assert_eq!(Dump::sqlite_tables(scratch.pool()).await, tables);
 }
 
 #[tokio::test]
 async fn an_empty_sqlite_scratch_has_no_tables_until_its_store_migrates() {
     let scratch = SqliteScratch::create_empty().await;
-    assert!(sqlite_tables(&scratch).await.is_empty());
+    assert!(Dump::sqlite_tables(scratch.pool()).await.is_empty());
     scratch.store().migrate().await.unwrap();
-    assert!(sqlite_tables(&scratch).await.contains("tasks"));
+    assert!(Dump::sqlite_tables(scratch.pool()).await.contains("tasks"));
 }
 
 #[tokio::test]
@@ -190,10 +200,10 @@ async fn a_surreal_scratch_is_migrated_in_the_test_namespace() {
         .remove_after(async {
             let config = scratch.config();
             assert_eq!(config.namespace, NAMESPACE);
-            let tables = surreal_tables(scratch.client()).await;
+            let tables = Dump::surreal_tables(scratch.client()).await;
             assert!(tables.contains("tasks"), "{tables:?}");
             scratch.store().migrate().await.unwrap();
-            assert_eq!(surreal_tables(scratch.client()).await, tables);
+            assert_eq!(Dump::surreal_tables(scratch.client()).await, tables);
         })
         .await;
 }
@@ -205,9 +215,13 @@ async fn an_empty_surreal_scratch_has_no_tables_until_its_store_migrates() {
     };
     scratch
         .remove_after(async {
-            assert!(surreal_tables(scratch.client()).await.is_empty());
+            assert!(Dump::surreal_tables(scratch.client()).await.is_empty());
             scratch.store().migrate().await.unwrap();
-            assert!(surreal_tables(scratch.client()).await.contains("tasks"));
+            assert!(
+                Dump::surreal_tables(scratch.client())
+                    .await
+                    .contains("tasks")
+            );
         })
         .await;
 }
@@ -413,6 +427,51 @@ async fn an_expired_surreal_outbox_claim_lets_another_holder_claim_the_event() {
                 scratch.outbox_claim("t1").await,
                 (Some("n2/p1".into()), true)
             );
+        })
+        .await;
+}
+
+/// The task `t1`, stored without a deadline, is overdue once `pass` gave it
+/// one.
+async fn exercise_a_passed_deadline(store: &dyn Storage, pass: impl Future<Output = ()>) {
+    claimed_task(store, "t1").await;
+    let overdue = async || {
+        let query = ClaimQuery::new(ClaimMode::Force, "n2", Duration::ZERO, 10);
+        let page = store.claimable_tasks(&query).await.unwrap();
+        page.iter().map(|c| c.past_deadline).collect::<Vec<_>>()
+    };
+    assert_eq!(overdue().await, [false]);
+    pass.await;
+    assert_eq!(overdue().await, [true]);
+}
+
+#[tokio::test]
+async fn a_scratch_passes_the_deadline_of_a_task_on_every_backend() {
+    let sqlite = SqliteScratch::create().await;
+    exercise_a_passed_deadline(sqlite.store().as_ref(), sqlite.pass_deadline("t1", AGO)).await;
+
+    let Some(surreal) = SurrealScratch::create().await else {
+        return;
+    };
+    surreal
+        .remove_after(async {
+            let store = surreal.store();
+            exercise_a_passed_deadline(store.as_ref(), surreal.pass_deadline("t1", AGO)).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_plain_create_and_finish_read_back_on_every_backend() {
+    let sqlite = SqliteScratch::create().await;
+    exercise_plain_create_and_finish(sqlite.store().as_ref()).await;
+
+    let Some(surreal) = SurrealScratch::create().await else {
+        return;
+    };
+    surreal
+        .remove_after(async {
+            exercise_plain_create_and_finish(surreal.store().as_ref()).await;
         })
         .await;
 }

@@ -10,8 +10,9 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind, TaskState};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease};
 
 use crate::lifecycle::Engine;
@@ -51,10 +52,7 @@ async fn plant(
         kind: MediaKind::Image,
     };
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    store
-        .create_task(&task, &TaskInput::new(input), lease, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, lease).await;
     task
 }
 

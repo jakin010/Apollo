@@ -14,12 +14,18 @@ mod auth;
 mod blocklist;
 mod cache;
 mod deletes;
+mod judge_deletes;
+mod judge_reads;
+mod judges;
 mod leases;
+mod migration;
 mod open;
 mod outbox;
 mod results;
 mod revisions;
 mod samples;
+mod subject_secret;
+mod subjects;
 mod surreal_outage;
 mod tasks;
 
@@ -34,7 +40,7 @@ use surrealdb::engine::any::Any;
 use apollo_storage::StorageError;
 use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{Dump, SqliteScratch, SurrealScratch};
 
 /// One backend's new, migrated store, and what a test needs to look under it.
 pub(crate) struct Backend {
@@ -92,30 +98,36 @@ impl Backend {
     /// The tables the schema created.
     pub(crate) async fn tables(&self) -> BTreeSet<String> {
         match &self.raw {
-            Raw::Sqlite { pool, .. } => sqlx::query_scalar(
-                "SELECT name FROM sqlite_master
-                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .collect(),
-            Raw::Surreal { client, .. } => surreal_tables(client).await,
+            Raw::Sqlite { pool, .. } => Dump::sqlite_tables(pool).await,
+            Raw::Surreal { client, .. } => Dump::surreal_tables(client).await,
         }
     }
-}
 
-/// The tables of the database `client` is on.
-async fn surreal_tables(client: &Surreal<Any>) -> BTreeSet<String> {
-    client
-        .query("RETURN object::keys((INFO FOR DB).tables)")
-        .await
-        .unwrap()
-        .take::<Vec<String>>(0)
-        .unwrap()
-        .into_iter()
-        .collect()
+    pub(crate) async fn dump(&self) -> Dump {
+        match &self.raw {
+            Raw::Sqlite { pool, .. } => Dump::of_sqlite(pool).await,
+            Raw::Surreal { client, .. } => Dump::of_surreal(client).await,
+        }
+    }
+
+    /// Runs the statement of this database, as nothing in the store would.
+    pub(crate) async fn execute(&self, sqlite: &str, surreal: &str) {
+        match &self.raw {
+            Raw::Sqlite { pool, .. } => {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sqlite.to_string()))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            Raw::Surreal { client, .. } => {
+                client
+                    .query(surreal.to_string())
+                    .await
+                    .and_then(surrealdb::IndexedResults::check)
+                    .unwrap();
+            }
+        }
+    }
 }
 
 /// The item-era store's SQLite tables; the store refuses a database that
@@ -154,16 +166,16 @@ where
         .await;
 }
 
-/// The M1 tables, and blocklist and auth as before (SurrealDB's revocations
-/// table has always been `revocation`).
-fn m1_tables(backend: &Backend) -> BTreeSet<String> {
+/// Every table of the schema (SurrealDB's revocations table is `revocation`).
+fn schema_tables(backend: &Backend) -> BTreeSet<String> {
     let revocations = match backend.raw {
         Raw::Sqlite { .. } => "revocations",
         Raw::Surreal { .. } => "revocation",
     };
     [
-        "tasks", "task_inputs", "revisions", "results", "samples", "outbox", "cache", "url_cache",
-        "auth_key", revocations, "pdq_list", "pdq_entry",
+        "tasks", "task_inputs", "revisions", "results", "samples", "outbox", "judgements",
+        "task_refs", "subject_secret", "cache", "url_cache", "auth_key", revocations, "pdq_list",
+        "pdq_entry",
     ]
     .iter()
     .map(ToString::to_string)
@@ -171,9 +183,9 @@ fn m1_tables(backend: &Backend) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-async fn migrate_creates_exactly_the_m1_tables_and_can_run_again() {
+async fn migrate_creates_exactly_the_schemas_tables_and_can_run_again() {
     on_every_backend(|backend| async move {
-        let expected = m1_tables(&backend);
+        let expected = schema_tables(&backend);
         assert_eq!(backend.tables().await, expected, "{}", backend.name);
         backend.migrate().await;
         backend.migrate().await;
@@ -192,7 +204,7 @@ async fn the_store_can_be_shared_across_threads() {
 }
 
 #[tokio::test]
-async fn sqlite_tables_have_the_m1_keys_and_no_m2_columns() {
+async fn sqlite_tables_have_their_keys_and_tasks_has_the_judge_columns() {
     on_every_backend(|backend| async move {
         let Raw::Sqlite { pool, .. } = &backend.raw else {
             return;
@@ -204,6 +216,9 @@ async fn sqlite_tables_have_the_m1_keys_and_no_m2_columns() {
             ("results", &["task_id", "unit", "step"]),
             ("samples", &["task_id", "unit", "step", "idx"]),
             ("outbox", &["task_id"]),
+            ("judgements", &["task_id"]),
+            ("task_refs", &["task_id", "part"]),
+            ("subject_secret", &["slot"]),
             ("cache", &["content_hash", "model", "sr1"]),
             ("url_cache", &["url_hash", "model", "sr1"]),
         ] {
@@ -216,16 +231,20 @@ async fn sqlite_tables_have_the_m1_keys_and_no_m2_columns() {
             .unwrap();
             assert_eq!(columns, key, "primary key of `{table}`");
         }
-        let columns: Vec<String> = sqlx::query_scalar(
-            "SELECT p.name FROM sqlite_master m, pragma_table_info(m.name) p
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
              WHERE m.type = 'table'",
         )
         .fetch_all(pool)
         .await
         .unwrap();
-        for m2 in ["judge", "judge_revision", "class", "subject_key_hash"] {
-            assert!(!columns.iter().any(|c| c == m2), "column `{m2}` is M2");
+        for column in ["judge", "class", "subject_key_hash", "secret_id"] {
+            assert!(
+                columns.iter().any(|(t, c)| t == "tasks" && c == column),
+                "`tasks` has no column `{column}`"
+            );
         }
+        assert!(!columns.iter().any(|(_, c)| c == "judge_revision"));
     })
     .await;
 }
@@ -282,7 +301,7 @@ async fn sqlite_migrate_refuses_a_database_the_item_era_store_wrote() {
 }
 
 #[tokio::test]
-async fn surreal_record_ids_have_the_shape_of_the_m1_keys() {
+async fn surreal_record_ids_have_the_shape_of_the_tables_keys() {
     on_every_backend(|backend| async move {
         let Raw::Surreal { client, .. } = &backend.raw else {
             return;
@@ -294,6 +313,9 @@ async fn surreal_record_ids_have_the_shape_of_the_m1_keys() {
             ("results", "['t1', 'u', 's']", "['t1', 'u']"),
             ("samples", "['t1', 'u', 's', 0]", "['t1', 'u', 's', '0']"),
             ("outbox", "'t1'", "['t1']"),
+            ("judgements", "'t1'", "['t1']"),
+            ("task_refs", "['t1', 0]", "['t1', '0']"),
+            ("subject_secret", "'current'", "'other'"),
             ("cache", "['c', 'm', 'r']", "'c'"),
             ("url_cache", "['u', 'm', 'r']", "['u', 'm', 'r', 'x']"),
         ] {
@@ -391,7 +413,7 @@ async fn surreal_migrate_refuses_a_database_the_item_era_store_wrote() {
                     matches!(&error, StorageError::Corrupt(message) if message.contains(&format!("`{table}`"))),
                     "{error}"
                 );
-                let tables = surreal_tables(scratch.client()).await;
+                let tables = Dump::surreal_tables(scratch.client()).await;
                 assert_eq!(tables, BTreeSet::from([table.to_string()]), "migrate defined nothing");
             })
             .await;

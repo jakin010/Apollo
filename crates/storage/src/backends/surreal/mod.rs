@@ -16,14 +16,18 @@ mod blocklist;
 mod cache;
 mod conflict;
 mod dto;
+mod judgement;
 mod lease;
 mod outbox;
 mod result;
 mod revision;
 mod sample;
 mod schema;
+mod subject;
+mod subject_secret;
 mod surreal_storage;
 mod task;
 mod task_input;
+mod task_ref;
 
 pub use surreal_storage::SurrealStorage;

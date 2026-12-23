@@ -158,7 +158,7 @@ async fn a_stop_hands_back_the_tasks_still_running() {
     use std::sync::Arc;
 
     use apollo_domain::plan::PlanChoice;
-    use apollo_domain::task::RunProfile;
+    use apollo_domain::task::{RunProfile, WorkClass};
     use apollo_domain::{Input, Url};
     use apollo_engine::submit::{ClassifySubmission, Content};
 
@@ -191,6 +191,7 @@ async fn a_stop_hands_back_the_tasks_still_running() {
             fallback: None,
         })),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -225,7 +226,8 @@ async fn a_stop_hands_back_the_tasks_still_running() {
         storage
             .claim_task(&id, &next, apollo_storage::ClaimMode::Force, Duration::ZERO)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|claim| claim.attempts),
         Some(0),
         "the stop left its claim to lapse"
     );
@@ -237,7 +239,7 @@ async fn a_second_signal_while_starting_skips_the_hand_back() {
     use std::sync::Arc;
 
     use apollo_domain::plan::PlanChoice;
-    use apollo_domain::task::RunProfile;
+    use apollo_domain::task::{RunProfile, WorkClass};
     use apollo_domain::{Input, Url};
     use apollo_engine::submit::{ClassifySubmission, Content};
     use apollo_engine::testing::stalled::Stalled;
@@ -269,6 +271,7 @@ async fn a_second_signal_while_starting_skips_the_hand_back() {
             fallback: None,
         })),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

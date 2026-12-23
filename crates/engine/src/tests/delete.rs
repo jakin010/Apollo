@@ -1,6 +1,6 @@
-//! Deleting tasks through the engine handle: the tombstone and its key, a
-//! run stopped, a delete that fails halfway, and runs and submissions that
-//! meet a task deleted elsewhere.
+//! Deleting tasks through the engine handle: the tombstone and its key, the
+//! cached results of a video's texts, a run stopped, a delete that fails
+//! halfway, and runs and submissions that meet a task deleted elsewhere.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
-use apollo_domain::{Input, MediaKind, Url};
-use apollo_storage::StorageError;
-use apollo_storage::dto::{TaskInput, TaskQuery};
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, TaskState, WorkClass};
+use apollo_domain::{Classification, Input, MediaKind, TextOutput, Url, Value};
+use apollo_storage::dto::{TaskQuery, Update};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Delivery, Fence, Finished, StorageError};
 
 use crate::error::EngineError;
 use crate::lifecycle::Engine;
@@ -59,6 +61,7 @@ async fn submission(engine: &Engine, seed: u8, request_id: Option<&str>) -> Clas
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: request_id.map(str::to_string),
         metadata: BTreeMap::from([("record".to_string(), "7".to_string())]),
         expected_blake3: None,
@@ -172,6 +175,80 @@ async fn a_deleted_task_keeps_its_owner_and_request_id_and_refuses_its_key() {
             "{metrics}"
         );
         inspect.idle().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_video_task_leaves_no_cached_result_of_its_frame_texts() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let folders = folders();
+        let store = scratch.store();
+        let engine = handle(
+            config(&folders, scratch, CLASSIFY),
+            Arc::clone(&store),
+            None,
+        );
+        let task = Task::new("clip", TaskKind::Classify, "rev", RunProfile::Normal, None);
+        let input = Input::Video(Url {
+            main: "http://127.0.0.1:1/a.mp4".into(),
+            fallback: None,
+        });
+        store.create_plain(&task, input, None).await;
+        let text = TextOutput::from_frames([(0.0, "first caption"), (1.0, "second caption")]);
+        let slot = Slot::Unit {
+            unit: Unit::Part(0),
+            step: "ocr".parse().unwrap(),
+        };
+        let read = Update {
+            model: "ocr".parse().unwrap(),
+            from_model: None,
+            state: StepState::Done,
+            value: Some(Value::Text(text.clone())),
+            triggered: Vec::new(),
+            content_hash: Some("video".into()),
+            low_quality: false,
+            mr1: None,
+            complete: true,
+            basis: None,
+            error: None,
+            retries: 0,
+        };
+        let unchecked = Fence::Unchecked;
+        assert!(
+            store
+                .write_batch("clip", unchecked, &[(slot, read)])
+                .await
+                .unwrap()
+        );
+        let result = Value::Classification(Classification::default());
+        for part in &text.parts {
+            let hash = part.content_hash();
+            assert!(
+                store
+                    .cache_store("clip", &hash, "toxicity", "sr1", &result, unchecked)
+                    .await
+                    .unwrap()
+            );
+        }
+        let off = Delivery::Off;
+        assert_eq!(
+            store
+                .finish_plain("clip", TaskState::Completed, None, unchecked, off)
+                .await,
+            Finished::Written
+        );
+
+        let tomb = engine.delete_task("clip").await.unwrap();
+        assert_eq!(tomb.state, TaskState::Deleted, "{name}");
+        for part in &text.parts {
+            let entry = store
+                .cache_lookup(&part.content_hash(), "toxicity", "sr1", 0)
+                .await
+                .unwrap();
+            assert_eq!(entry, None, "{name}: {}", part.text);
+        }
     })
     .await;
 }
@@ -359,8 +436,9 @@ async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
         // to store its own.
         let inspect = engine.inspect();
         assert!(until(async || inspect.in_flight() == 1).await, "{name}");
-        // Meanwhile another instance stores the key's task, and it is
-        // deleted.
+        // Meanwhile another instance stores the same request's task, and it
+        // is deleted: its hash is gone, and the submission is refused for
+        // the delete, not as other content.
         let mut earlier = Task::new(
             "earlier",
             TaskKind::Classify,
@@ -374,10 +452,7 @@ async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
             main: "http://127.0.0.1:1/a.png".into(),
             fallback: None,
         });
-        inner
-            .create_task(&earlier, &TaskInput::new(input), None, None)
-            .await
-            .unwrap();
+        inner.create_plain(&earlier, input, None).await;
         inner.delete_task("earlier").await.unwrap().unwrap();
 
         release.add_permits(1);

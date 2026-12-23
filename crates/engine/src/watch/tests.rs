@@ -5,12 +5,15 @@ use tokio::sync::broadcast;
 
 use apollo_domain::TaskState;
 use apollo_domain::plan::ValueRef;
+use apollo_domain::privacy::{KeyedHash, SubjectSecret};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, Progress, RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_storage::dto::{TaskInput, Update};
-use apollo_storage::store::Storage;
-use apollo_storage::{Delivery, Fence};
+use apollo_storage::dto::{NewJudge, OwnerScope, TaskInput, Update};
+use apollo_storage::store::{ResultStore, Storage, SubjectStore};
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Delivery, Fence, Finished};
 
+use super::bumping::Bumping;
 use super::progress_watch::{ProgressWatch, WatchBump};
 use crate::testing::stalled::{StallGate, Stalled};
 use crate::testing::store::Scratch;
@@ -23,9 +26,8 @@ const SOON: Duration = Duration::from_millis(500);
 async fn create(store: &dyn Storage) {
     let task = Task::new(ID, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
-        .create_task(&task, &TaskInput::new(Input::Text("t".into())), None, None)
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), None)
+        .await;
 }
 
 fn update(part: u32, step: &str, state: StepState) -> (Slot, Update) {
@@ -239,18 +241,17 @@ async fn the_watch_ends_after_yielding_the_task_finished() {
 
         write(&*store, &bumps, &[update(0, "a", StepState::Done)]).await;
         next_soon(&mut watch).await;
-        assert!(
+        assert_eq!(
             store
-                .finish_task(
+                .finish_plain(
                     ID,
                     TaskState::Completed,
-                    None,
                     None,
                     Fence::Unchecked,
                     Delivery::Off
                 )
-                .await
-                .unwrap()
+                .await,
+            Finished::Written
         );
         bumps.send(WatchBump::task(ID)).unwrap();
         assert_eq!(
@@ -331,4 +332,84 @@ async fn when_bumps_end_the_watch_reads_the_task_once_more_and_ends() {
 
     drop(bumps);
     assert_eq!(next_soon(&mut watch).await, None);
+}
+
+#[tokio::test]
+async fn a_clear_of_results_sends_one_bump_of_the_task() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (bumps, mut received) = broadcast::channel(16);
+        let store = Bumping::new(scratch.store(), bumps);
+        create(&store).await;
+        let done = [
+            update(0, "a", StepState::Done),
+            update(1, "a", StepState::Done),
+        ];
+        assert!(
+            store
+                .write_batch(ID, Fence::Unchecked, &done)
+                .await
+                .unwrap()
+        );
+        assert_eq!(received.try_recv().unwrap().slots.len(), 2);
+
+        let units = [Unit::Part(0), Unit::Part(1)];
+        let refused = store.clear_results(ID, Fence::Claim("other"), &units).await;
+        assert!(!refused.unwrap());
+        assert!(received.try_recv().is_err(), "{}", scratch.name());
+
+        let cleared = store.clear_results(ID, Fence::Unchecked, &units).await;
+        assert!(cleared.unwrap());
+        let bump = received.try_recv().unwrap();
+        assert_eq!(&*bump.task_id, ID, "{}", scratch.name());
+        assert!(bump.slots.is_empty(), "{}", scratch.name());
+        assert!(received.try_recv().is_err(), "{}", scratch.name());
+    })
+    .await;
+}
+
+/// A judge task named [`ID`] of the subject `hash`.
+async fn create_judge(store: &dyn Storage, hash: &KeyedHash) {
+    let task = Task {
+        judge: Some("spam".parse().unwrap()),
+        ..Task::new(ID, TaskKind::Judge, "policy-1", RunProfile::Normal, None)
+    };
+    let judge = NewJudge {
+        subject_key_hash: hash.clone(),
+        secret_id: SubjectSecret::for_try().id().clone(),
+        deadline: Duration::from_secs(60),
+        refs: Vec::new(),
+    };
+    let input = TaskInput::new(Input::Text("t".into()));
+    store
+        .create_task(&task, &input, Some(&judge), None, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_watch_of_a_task_whose_subject_is_fenced_ends() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let hash = SubjectSecret::for_try().subject_key_hash("user-1");
+        let (bumps, mut received) = broadcast::channel(16);
+        let store = Bumping::new(scratch.store(), bumps.clone());
+        create_judge(&store, &hash).await;
+        let (mut watch, _gate) = watch(scratch.store(), &bumps);
+        next_soon(&mut watch).await;
+
+        let fenced = store.fence_subject(&hash, None, &OwnerScope::All).await;
+        assert_eq!(fenced.unwrap(), [ID], "{}", scratch.name());
+        assert_eq!(&*received.try_recv().unwrap().task_id, ID);
+        assert_eq!(
+            next_soon(&mut watch).await.map(|p| p.state),
+            Some(TaskState::Deleted),
+            "{}",
+            scratch.name()
+        );
+        assert_eq!(next_soon(&mut watch).await, None, "{}", scratch.name());
+
+        let again = store.fence_subject(&hash, None, &OwnerScope::All).await;
+        assert_eq!(again.unwrap(), [""; 0], "{}", scratch.name());
+        assert!(received.try_recv().is_err(), "{}", scratch.name());
+    })
+    .await;
 }

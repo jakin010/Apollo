@@ -10,7 +10,7 @@ use apollo_config::Config;
 use apollo_domain::model::{ModelLabels, ModelName};
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
-use apollo_domain::task::{RunProfile, StepState};
+use apollo_domain::task::{RunProfile, StepState, WorkClass};
 use apollo_domain::value::{TextOutput, Value};
 use apollo_domain::{Input, MediaKind, TaskState};
 use apollo_storage::dto::Update;
@@ -49,6 +49,7 @@ fn submission(plan: PlanChoice, content: Content) -> ClassifySubmission {
         plan,
         content,
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,

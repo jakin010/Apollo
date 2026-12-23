@@ -2,13 +2,17 @@
 
 use std::time::Duration;
 
-use apollo_domain::TaskError;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Basis, Input, RunProfile, SkipReason, StepState, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
-use apollo_storage::dto::{TaskInput, Update};
-use apollo_storage::{ClaimMode, Fence, Lease};
+use apollo_domain::{TaskError, TaskState};
+use apollo_storage::dto::Update;
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{ClaimMode, Fence, Lease, StorageError};
 
+use super::deletes::plant_output;
+use super::judges::race;
+use super::tasks::assert_hides;
 use super::{Backend, Raw, on_every_backend};
 
 pub(crate) const TOKEN: &str = "claim-1";
@@ -27,19 +31,20 @@ pub(crate) async fn claimed_task(backend: &Backend, id: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     backend
         .store
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("t".into())),
-            Some(&lease(TOKEN)),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("t".into()), Some(&lease(TOKEN)))
+        .await;
 }
 
 pub(crate) fn slot(part: u32, step: &str) -> Slot {
     Slot::Unit {
         unit: Unit::Part(part),
+        step: step.parse().unwrap(),
+    }
+}
+
+pub(crate) fn field_slot(field: u32, step: &str) -> Slot {
+    Slot::Unit {
+        unit: Unit::Field(field),
         step: step.parse().unwrap(),
     }
 }
@@ -226,6 +231,40 @@ async fn a_batch_writes_every_slot_and_reads_back_in_slot_order() {
             "{}",
             backend.name
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
+    const MARKER: &str = "secret words";
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &[(slot(0, "nsfw"), done(0.5))])
+            .await
+            .unwrap();
+        for (json, expected) in [
+            (
+                format!(r#"{{"Text":"{MARKER}"}}"#),
+                "serialization error: JSON of the wrong shape at line 1 column 22",
+            ),
+            (
+                format!(r#"{{"Text":{{"text":"{MARKER}"}},"#),
+                "serialization error: invalid JSON syntax at line 1 column 31",
+            ),
+            (
+                format!(r#"{{"Text":{{"text":"{MARKER}"#),
+                "serialization error: JSON that ends early at line 1 column 29",
+            ),
+        ] {
+            plant_output(&backend, "t1", 0, "nsfw", &json).await;
+            let error = backend.store.results("t1").await.unwrap_err();
+            assert_eq!(error.to_string(), expected, "{}: {json}", backend.name);
+            assert!(matches!(error, StorageError::Serde(_)), "{error:?}");
+            assert_hides(&error, MARKER);
+        }
     })
     .await;
 }
@@ -623,6 +662,174 @@ async fn a_takeover_racing_a_batch_leaves_it_all_or_nothing() {
         } else {
             assert_eq!(stored, 0, "{}", backend.name);
             assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+        }
+    })
+    .await;
+}
+
+/// Finished, failed, skipped and running slots of parts 0, 1 and 10 and of
+/// fields 0 and 1, in slot order.
+fn screens() -> Vec<(Slot, Update)> {
+    vec![
+        (slot(0, "a"), done(0.1)),
+        (slot(0, "b"), failed("part 0")),
+        (slot(0, "c"), skipped("a")),
+        (slot(0, "d"), update(StepState::Running)),
+        (slot(1, "a"), done(0.2)),
+        (slot(10, "a"), done(0.3)),
+        (field_slot(0, "a"), done(0.4)),
+        (field_slot(1, "a"), done(0.5)),
+        (field_slot(1, "b"), failed("field 1")),
+        (field_slot(1, "c"), skipped("a")),
+    ]
+}
+
+#[tokio::test]
+async fn a_clear_removes_every_result_of_its_units_and_no_other() {
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        for id in ["t1", "t2"] {
+            claimed_task(&backend, id).await;
+            assert!(store.write_batch(id, fence, &screens()).await.unwrap());
+        }
+        set_updated_at(&backend, "t1", 0).await;
+
+        let units = [Unit::Part(0), Unit::Field(1), Unit::Part(0), Unit::Part(7)];
+        assert!(store.clear_results("t1", fence, &units).await.unwrap());
+
+        let mut left = screens();
+        left.retain(|(Slot::Unit { unit, .. }, _)| !units.contains(unit));
+        assert_eq!(left.len(), 3);
+        assert_eq!(store.results("t1").await.unwrap(), left, "{}", backend.name);
+        assert_eq!(
+            store.results("t2").await.unwrap(),
+            screens(),
+            "{}",
+            backend.name
+        );
+        // One step of the marker for the batch, one for the clear.
+        let (count, updated_at) = changes(&backend, "t1").await;
+        assert_eq!(count, 2, "{}", backend.name);
+        assert!(updated_at > 0, "{}", backend.name);
+        assert_eq!(changes(&backend, "t2").await.0, 1, "{}", backend.name);
+
+        // Units without results: the claim holds, so the answer is `true`.
+        assert!(store.clear_results("t1", fence, &units).await.unwrap());
+        assert_eq!(store.results("t1").await.unwrap(), left);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cleared_slot_takes_a_new_finish() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        let first = [(slot(0, "a"), done(0.1)), (slot(1, "a"), done(0.2))];
+        let second = [(slot(0, "a"), done(0.8)), (slot(1, "a"), done(0.9))];
+        store.write_batch("t1", fence, &first).await.unwrap();
+        store
+            .clear_results("t1", fence, &[Unit::Part(0)])
+            .await
+            .unwrap();
+        store.write_batch("t1", fence, &second).await.unwrap();
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            [second[0].clone(), first[1].clone()],
+            "{}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_clear_with_a_stale_cleared_or_missing_claim_removes_nothing_and_says_so() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        let units = [Unit::Part(0), Unit::Field(1)];
+        store.write_batch("t1", fence, &screens()).await.unwrap();
+        for (id, fence, units) in [
+            ("t1", Fence::Claim("other"), &units[..]),
+            ("none", fence, &units),
+            ("none", Fence::Unchecked, &units),
+            ("t1", fence, &[]),
+        ] {
+            assert!(
+                !store.clear_results(id, fence, units).await.unwrap(),
+                "{}: {id}, {} units",
+                backend.name,
+                units.len()
+            );
+        }
+        clear_claim(&backend, "t1").await;
+        assert!(!store.clear_results("t1", fence, &units).await.unwrap());
+        assert_eq!(
+            store.results("t1").await.unwrap(),
+            screens(),
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
+
+        // Unchecked clears whatever the claim.
+        assert!(
+            store
+                .clear_results("t1", Fence::Unchecked, &units)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.results("t1").await.unwrap().len(),
+            3,
+            "{}",
+            backend.name
+        );
+        assert_eq!(changes(&backend, "t1").await.0, 2, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_racing_a_delete_never_changes_the_tombstone() {
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        // A clear that lands on a tombstone fails.
+        backend
+            .execute(
+                "CREATE TRIGGER tombstone_changed BEFORE UPDATE OF changes ON tasks
+                 WHEN OLD.state = 'deleted'
+                 BEGIN SELECT RAISE(ABORT, 'a tombstone changed'); END",
+                "DEFINE EVENT tombstone_changed ON tasks
+                 WHEN $before.state = 'deleted' AND $before.changes != $after.changes
+                 THEN { THROW 'a tombstone changed' }",
+            )
+            .await;
+        let units = [Unit::Part(0), Unit::Field(1)];
+        for round in 0..20u64 {
+            let id = format!("race-{round}");
+            claimed_task(&backend, &id).await;
+            let fence = Fence::Claim(TOKEN);
+            store.write_batch(&id, fence, &screens()).await.unwrap();
+            let (cleared, deleted) = race(
+                round,
+                store.clear_results(&id, fence, &units),
+                store.delete_task(&id),
+            )
+            .await;
+            let context = format!("{} round {round}", backend.name);
+            // One step of the marker for the batch, one for a clear that landed.
+            let expected = if cleared.unwrap() { 2 } else { 1 };
+            assert!(deleted.unwrap().unwrap().deleted_now, "{context}");
+            assert_eq!(changes(&backend, &id).await.0, expected, "{context}");
+            let state = store.get_task(&id).await.unwrap().unwrap().state;
+            assert_eq!(state, TaskState::Deleted, "{context}");
+            assert!(store.results(&id).await.unwrap().is_empty(), "{context}");
+            assert!(!store.clear_results(&id, fence, &units).await.unwrap());
         }
     })
     .await;

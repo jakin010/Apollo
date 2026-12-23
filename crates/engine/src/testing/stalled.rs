@@ -1,21 +1,28 @@
 //! [`Stalled`] and its [`StallGate`]: the new [`Storage`] that waits while
 //! the database is unreachable, or fails chosen calls.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use apollo_domain::slot::Slot;
+use apollo_domain::judgement::Judgement;
+use apollo_domain::model::ModelName;
+use apollo_domain::privacy::{KeyedHash, SecretId};
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
-use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskError, TaskState};
+use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claimable, DeletedTask, Held, ListVersion, PendingEvent, Renewal, RequestMatch, SharedKey,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
+    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskInput,
+    TaskPage, TaskQuery, TaskRef, Update,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
-    SampleStore, Storage, TaskInputStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
+    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
+    TaskRefStore, TaskStore,
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
@@ -103,9 +110,9 @@ impl StallGate {
             .held_calls
             .send_modify(|held| held.retain(|h| *h != call));
     }
-    /// Let the next `pass` calls of `call` (`write_batch` or `load_samples`)
-    /// through, then fail the `fail` after them, as when the database drops
-    /// the connection.
+    /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
+    /// `cache_lookup_many` or `passthrough`) through, then fail the `fail`
+    /// after them, as when the database drops the connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
         *self.0.failing.lock().unwrap() = Some(Failing {
             call,
@@ -222,11 +229,12 @@ impl Stalled {
 #[async_trait::async_trait]
 impl TaskStore for Stalled {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<(), StorageError> {
         self.call(
             "create_task",
-            self.inner.create_task(task, input, lease, pin),
+            self.inner.create_task(task, input, judge, lease, pin),
         )
         .await
     }
@@ -263,13 +271,11 @@ impl TaskStore for Stalled {
             .await
     }
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool, StorageError> {
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished, StorageError> {
         self.call(
             "finish_task",
-            self.inner
-                .finish_task(id, state, error, threshold_version, fence, delivery),
+            self.inner.finish_task(id, fence, delivery, finish),
         )
         .await
     }
@@ -289,6 +295,94 @@ impl TaskStore for Stalled {
 impl TaskInputStore for Stalled {
     async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>, StorageError> {
         self.call("task_input", self.inner.task_input(task_id))
+            .await
+    }
+    async fn passthrough(
+        &self, task_id: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
+        self.failable("passthrough", &[], self.inner.passthrough(task_id))
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskRefStore for Stalled {
+    async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
+        self.call("task_refs", self.inner.task_refs(task_id)).await
+    }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.call("source_ids", self.inner.source_ids(task_id, scope))
+            .await
+    }
+    async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
+        self.call("source_heads", self.inner.source_heads(ids))
+            .await
+    }
+    async fn source_results(
+        &self, ids: &[String], models: &[ModelName],
+    ) -> Result<BTreeMap<String, Vec<SourceStep>>, StorageError> {
+        self.call("source_results", self.inner.source_results(ids, models))
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl JudgementStore for Stalled {
+    async fn judgement(&self, task_id: &str) -> Result<Option<Judgement>, StorageError> {
+        self.call("judgement", self.inner.judgement(task_id)).await
+    }
+    async fn judgements(
+        &self, task_ids: &[String],
+    ) -> Result<BTreeMap<String, Judgement>, StorageError> {
+        self.call("judgements", self.inner.judgements(task_ids))
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SubjectStore for Stalled {
+    async fn fence_subject(
+        &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.call(
+            "fence_subject",
+            self.inner.fence_subject(hash, judge, scope),
+        )
+        .await
+    }
+    async fn subject_tasks(
+        &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.call(
+            "subject_tasks",
+            self.inner.subject_tasks(hash, judge, scope),
+        )
+        .await
+    }
+    async fn tasks_under_other_secrets(
+        &self, secret_id: &SecretId, scope: &OwnerScope,
+    ) -> Result<u64, StorageError> {
+        self.call(
+            "tasks_under_other_secrets",
+            self.inner.tasks_under_other_secrets(secret_id, scope),
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SubjectSecretStore for Stalled {
+    async fn secret_id(&self) -> Result<Option<SecretId>, StorageError> {
+        self.call("secret_id", self.inner.secret_id()).await
+    }
+    async fn publish_secret_id(&self, id: &SecretId, node: &str) -> Result<SecretId, StorageError> {
+        self.call("publish_secret_id", self.inner.publish_secret_id(id, node))
+            .await
+    }
+    async fn replace_secret_id(&self, id: &SecretId, node: &str) -> Result<(), StorageError> {
+        self.call("replace_secret_id", self.inner.replace_secret_id(id, node))
             .await
     }
 }
@@ -314,6 +408,15 @@ impl ResultStore for Stalled {
             "write_batch",
             &models,
             self.inner.write_batch(task_id, fence, updates),
+        )
+        .await
+    }
+    async fn clear_results(
+        &self, task_id: &str, fence: Fence<'_>, units: &[Unit],
+    ) -> Result<bool, StorageError> {
+        self.call(
+            "clear_results",
+            self.inner.clear_results(task_id, fence, units),
         )
         .await
     }
@@ -347,20 +450,13 @@ impl LeaseStore for Stalled {
     fn shared(&self) -> bool {
         self.shared || self.inner.shared()
     }
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>, StorageError> {
-        self.call(
-            "claimable_tasks",
-            self.inner
-                .claimable_tasks(mode, node, skip, grace, after, limit),
-        )
-        .await
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
+        self.call("claimable_tasks", self.inner.claimable_tasks(query))
+            .await
     }
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>, StorageError> {
+    ) -> Result<Option<Claim>, StorageError> {
         self.call("claim_task", self.inner.claim_task(id, lease, mode, grace))
             .await
     }
@@ -432,6 +528,17 @@ impl CacheStore for Stalled {
             "cache_lookup",
             self.inner
                 .cache_lookup(content_hash, model, sr1, fresh_after),
+        )
+        .await
+    }
+    async fn cache_lookup_many(
+        &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<BTreeMap<String, Value>, StorageError> {
+        self.failable(
+            "cache_lookup_many",
+            &[model],
+            self.inner
+                .cache_lookup_many(content_hashes, model, sr1, fresh_after),
         )
         .await
     }

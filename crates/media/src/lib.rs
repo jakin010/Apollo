@@ -33,10 +33,10 @@ pub mod testing;
 
 pub use dto::{FetchLimits, FrameRef, FrameRequest, ShareStats};
 pub use error::MediaError;
-pub use ext::DecodedImageExt;
+pub use ext::{ConfirmExt, DecodedImageExt};
 pub use fetch::LocalMedia;
 pub use ffmpeg::{
     VideoInfo, extract_frame, extract_frames, extract_frames_scaled, extract_frames_sized,
 };
 pub use share::{VideoShare, Warmup};
-pub use strategy::{Confirm, DEDUPE_TOLERANCE, MAX_PLANNED_FRAMES, Planner};
+pub use strategy::{DEDUPE_TOLERANCE, MAX_PLANNED_FRAMES, Planner};

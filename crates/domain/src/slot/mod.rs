@@ -1,5 +1,5 @@
-//! Where a task's results live: the `Unit` a plan runs over, and the `Slot` of
-//! one step's run on it.
+//! Where a task's results live: the `Unit` a step runs over (a part or a
+//! named field), and the `Slot` of one step's run on it.
 
 mod slot;
 mod unit;

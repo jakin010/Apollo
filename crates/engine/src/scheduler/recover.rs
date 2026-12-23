@@ -20,11 +20,14 @@ impl Scheduler {
     ///    so a crash's events are sent even with `redelivery_secs = 0`;
     /// 2. resumes the unfinished tasks this node may take ([`Scheduler::claim_pass`]):
     ///    on a database only this process uses (SQLite) every one, as resumed
-    ///    whatever the limits; on a shared one those nobody holds, and from
-    ///    then on, every third of the lease, also those whose holder stopped
-    ///    renewing its lease ([`Scheduler::spawn_takeover`]). A claim never
-    ///    handed back counts a resume attempt; a stop that handed it back
-    ///    counts none.
+    ///    whatever the limits; on a shared one those nobody holds;
+    /// 3. from then on looks again every third of the lease
+    ///    ([`Scheduler::spawn_takeover`]): for the tasks nobody holds, such as
+    ///    one whose run gave its claim up, and on a shared database also for
+    ///    those whose holder stopped renewing its lease.
+    ///
+    /// A claim never handed back counts a resume attempt; one handed back, by
+    /// a stop or by its run, counts none.
     ///
     /// A node that drains before its recovery takes nothing, so the next
     /// taker counts the crash's attempt. Returns how many tasks were resumed.
@@ -45,9 +48,7 @@ impl Scheduler {
             self.redeliver_stranded(outbox).await;
         }
         let resumed = self.claim_pass().await?;
-        if self.shared.store.shared() {
-            self.keep_loop(self.spawn_takeover());
-        }
+        self.keep_loop(self.spawn_takeover());
         Ok(resumed.len())
     }
 

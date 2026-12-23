@@ -13,12 +13,14 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::{TaskInput, Update};
+use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::{Fence, Lease};
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Fence, Lease, TaskSpec};
 
 use crate::error::EngineError;
-use crate::runner::{PlanRun, RunEnd, RunServices};
+use crate::runner::plan_run::PlanRun;
+use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
 
@@ -78,22 +80,22 @@ pub(super) fn upload(tiny: &TinyLive, file: &str, bytes: &[u8], kind: MediaKind)
 
 /// Stores `plan` as a revision, and a task `id` running it over `input`,
 /// claimed as [`TOKEN`].
-pub(super) async fn planted(store: &dyn Storage, id: &str, plan: &Plan, input: Input) -> Task {
+pub(super) async fn planted(
+    store: &dyn Storage, id: &str, plan: &Plan, input: impl Into<TaskSpec> + Send,
+) -> Task {
     planted_as(store, id, plan, input, RunProfile::Normal).await
 }
 
 /// [`planted`] with the run profile `profile`.
 pub(super) async fn planted_as(
-    store: &dyn Storage, id: &str, plan: &Plan, input: Input, profile: RunProfile,
+    store: &dyn Storage, id: &str, plan: &Plan, input: impl Into<TaskSpec> + Send,
+    profile: RunProfile,
 ) -> Task {
     let bytes = serde_json::to_vec(plan).unwrap();
     let revision = blake3::hash(&bytes).to_hex().to_string();
     store.put_revision(&revision, &bytes).await.unwrap();
     let task = Task::new(id, TaskKind::Classify, revision, profile, None);
-    store
-        .create_task(&task, &TaskInput::new(input), Some(&lease()), None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, Some(&lease())).await;
     task
 }
 

@@ -26,8 +26,13 @@ impl EngineErrorExt for EngineError {
             | EngineError::UploadMismatch(_) => Status::invalid_argument(self.to_string()),
             // A `request_id` whose task was made from another request: it
             // stays so, wherever it is sent.
-            EngineError::RequestConflict(_) => Status::failed_precondition(self.to_string()),
-            EngineError::UnknownTask(_) => Status::not_found(self.to_string()),
+            EngineError::RequestConflict { .. } => Status::failed_precondition(self.to_string()),
+            EngineError::UnknownTask(_) | EngineError::UnknownSource(_) => {
+                Status::not_found(self.to_string())
+            }
+            // An instance with another config may have it.
+            EngineError::UnknownJudge(_) => Status::failed_precondition(self.to_string()),
+            EngineError::JudgeUnavailable(_) => Status::unavailable(self.to_string()),
             // Blocklists: a list no model here matches against, one not created
             // yet, a write refused before anything was written, and one that kept
             // conflicting with other writers (nothing written; worth retrying).
@@ -66,6 +71,7 @@ impl EngineErrorExt for EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apollo_engine::Overload;
     use std::time::Duration;
 
     #[test]
@@ -74,6 +80,33 @@ mod tests {
         assert_eq!(timeout.into_status().code(), tonic::Code::Unavailable);
         let other = EngineError::Storage(StorageError::Surreal("boom".into()));
         assert_eq!(other.into_status().code(), tonic::Code::Internal);
+    }
+
+    #[test]
+    fn an_unknown_source_or_judge_and_an_unavailable_judge_map_to_their_codes() {
+        let source = EngineError::UnknownSource("parts[0] (`p1`): task not found".into());
+        let judge = EngineError::JudgeUnavailable("blocklist `x` isn't loaded".into());
+        let unknown = EngineError::UnknownJudge("profiles".parse().unwrap());
+        for (error, code, message) in [
+            (
+                unknown,
+                tonic::Code::FailedPrecondition,
+                "judge `profiles` is not configured",
+            ),
+            (
+                source,
+                tonic::Code::NotFound,
+                "parts[0] (`p1`): task not found",
+            ),
+            (
+                judge,
+                tonic::Code::Unavailable,
+                "judge unavailable: blocklist `x` isn't loaded",
+            ),
+        ] {
+            let status = error.into_status();
+            assert_eq!((status.code(), status.message()), (code, message));
+        }
     }
 
     #[test]
@@ -119,6 +152,25 @@ mod tests {
         );
         assert_eq!(full.metadata().get("grpc-retry-pushback-ms").unwrap(), "-1");
         assert!(full.metadata().get(OVERLOADED_HEADER).is_none());
+    }
+
+    #[test]
+    fn an_overloaded_refusal_is_resource_exhausted_and_names_its_limit() {
+        for (reason, name) in [
+            (Overload::Queue, "queue"),
+            (Overload::Memory, "memory"),
+            (Overload::Model, "model"),
+            (Overload::Bulk, "bulk"),
+            (Overload::Judge, "judge"),
+        ] {
+            let error = EngineError::Overloaded {
+                reason,
+                message: "limit 1".into(),
+            };
+            let status = error.into_status();
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{name}");
+            assert_eq!(status.metadata().get(OVERLOADED_HEADER).unwrap(), name);
+        }
     }
 
     #[test]

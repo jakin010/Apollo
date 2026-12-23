@@ -45,10 +45,10 @@ enum TaskState {
   TASK_STATE_FAILED = 4;
   // Cancelled by a client.
   TASK_STATE_CANCELLED = 5;
-  // Removed with Delete: a tombstone, without results, metadata or
-  // finished_at. It keeps the id, kind, revision, request_id, attempts and
-  // created_at, and updated_at is when it was deleted; a task that had
-  // finished also keeps its threshold_version, and a failed one its error.
+  // Removed with Delete: a tombstone, without results, metadata, error,
+  // threshold_version or finished_at. It keeps the id, kind, revision,
+  // request_id, attempts and created_at, and updated_at is when it was
+  // deleted.
   TASK_STATE_DELETED = 6;
 }
 
@@ -91,11 +91,13 @@ message Error {
 enum ErrorType {
   ERROR_TYPE_UNSPECIFIED = 0;        // uncategorized / custom (see message)
   ERROR_TYPE_FETCH = 1;              // the input could not be fetched
-  ERROR_TYPE_DECODE = 2;             // fetched, but could not be decoded
+  ERROR_TYPE_DECODE = 2;             // fetched, but could not be decoded, or over a size limit
   ERROR_TYPE_INFERENCE = 3;          // a model failed during inference
   ERROR_TYPE_TIMEOUT = 4;            // an operation exceeded its deadline
   ERROR_TYPE_CANCELLED = 5;          // the task was cancelled
-  ERROR_TYPE_MODEL_UNAVAILABLE = 6;  // a model could not be loaded
+  // a model could not be loaded, or a Judge task's judge is gone or a label it
+  // uses changed: such a Judge needs a new request_id
+  ERROR_TYPE_MODEL_UNAVAILABLE = 6;
   ERROR_TYPE_INTERNAL = 7;           // an unexpected server error
 }
 
@@ -195,6 +197,18 @@ enum TaskKind {
   TASK_KIND_UNSPECIFIED = 0;
   // One plan over one input.
   TASK_KIND_CLASSIFY = 1;
+  // One judge over one subject: its text fields, parts and attributes.
+  TASK_KIND_JUDGE = 2;
+}
+
+// Which tasks go first when many wait.
+enum WorkClass {
+  WORK_CLASS_UNSPECIFIED = 0;
+  // Goes first.
+  WORK_CLASS_INTERACTIVE = 1;
+  // Work that can wait: only so much of it runs at once. Every Judge task is
+  // BULK.
+  WORK_CLASS_BULK = 2;
 }
 
 enum StepState {
@@ -214,18 +228,17 @@ enum StepState {
 
 // One submitted request and everything known about it.
 message Task {
-  // The `judgement` of a Judge task, which comes with subject judgement.
-  reserved 6;
-  reserved "judgement";
-
   string id = 1;
   TaskKind kind = 2;
   TaskState state = 3;
   // The revision of the plan the task runs: the hash of its compiled steps.
+  // For a Judge task, the hash of its compiled policy.
   string revision = 4;
   // One entry per step and unit, in plan order; values appear as steps
-  // finish.
+  // finish. Those of a Judge task come only in the FULL view.
   repeated StepResult results = 5;
+  // What a Judge task concluded; unset until it has.
+  Judgement judgement = 6;
   // The step whose `stop_if` gate fired, which made the later steps SKIPPED.
   // Empty when no gate fired (or before one did).
   string stopped_by = 7;
@@ -247,6 +260,12 @@ message Task {
   // DELETED).
   google.protobuf.Timestamp finished_at = 15;
   Progress progress = 16;
+  // The judge a Judge task runs, by its configured name; empty for Classify.
+  string judge = 17;
+  WorkClass class = 18;
+  // When a Judge task that has not finished fails with ERROR_TYPE_TIMEOUT;
+  // unset for Classify.
+  google.protobuf.Timestamp deadline_at = 19;
 }
 
 // How far a task has come.
@@ -259,15 +278,13 @@ message Progress {
   uint32 queue_position = 4;
 }
 
-// The part of a request a step ran over.
+// The part or named field of a request a step ran over.
 message Unit {
-  // A named field of a Judge request, which comes with subject judgement.
-  reserved 2;
-  reserved "field";
-
   oneof kind {
     // The index of a media or text part; a Classify task has part 0.
     uint32 part = 1;
+    // The name of a field of a Judge request.
+    string field = 2;
   }
 }
 
@@ -333,4 +350,180 @@ message Value {
   // hash). A video has each list entry any sampled frame matched, once.
   // Ordered by category, then distance. In every view.
   repeated ListMatch matches = 6;
+}
+
+// -------------------------------- judgements ---------------------------------
+
+// What a judge concluded about one subject.
+message Judgement {
+  // In the policy's order.
+  repeated JudgedSet sets = 1;
+  // Every field and part, the first to look at first.
+  repeated ReviewEntry review = 2;
+  // Empty when no tier was reached.
+  string tier = 3;
+  // Too much of the subject went unread. It stands beside the tier, never
+  // instead of it.
+  bool low_coverage = 4;
+  Coverage coverage = 5;
+  string policy_revision = 6;
+  // The LLM's; empty for a rule judge.
+  string model_revision = 7;
+  // Empty for a rule judge.
+  string judge_revision = 8;
+}
+
+// How many labels of a set can hold at once.
+enum SetKind {
+  SET_KIND_UNSPECIFIED = 0;
+  // Exactly one.
+  SET_KIND_SINGLE = 1;
+  // Any number.
+  SET_KIND_MULTI = 2;
+}
+
+// What a set's labels describe.
+enum SetAbout {
+  SET_ABOUT_UNSPECIFIED = 0;
+  // Who or what the subject is.
+  SET_ABOUT_SUBJECT = 1;
+  // What the subject's fields and parts show or say.
+  SET_ABOUT_CONTENT = 2;
+}
+
+// Why a label or a whole set has no score.
+enum AbstainReason {
+  ABSTAIN_REASON_UNSPECIFIED = 0;
+  // The label has evidence, but no reading of it.
+  ABSTAIN_REASON_NO_SIGNAL = 1;
+  // Only an LLM can score it, and the judge has none.
+  ABSTAIN_REASON_NEEDS_MODEL = 2;
+  // The LLM would have seen too little of the subject.
+  ABSTAIN_REASON_LOW_COVERAGE = 3;
+  // The LLM couldn't decide.
+  ABSTAIN_REASON_UNSURE = 4;
+}
+
+// One of the policy's label sets.
+message JudgedSet {
+  string id = 1;
+  SetKind kind = 2;
+  SetAbout about = 3;
+  // In the policy's order; a single set's abstain label comes last.
+  repeated JudgedLabel labels = 4;
+  // Why a single set abstained; it does so as a whole.
+  AbstainReason abstained = 5;
+}
+
+// One label of a set, as the judge decided it.
+message JudgedLabel {
+  string id = 1;
+  // Unset when the label abstained.
+  optional float score = 2;
+  bool triggered = 3;
+  // Scored by the LLM.
+  bool provisional = 4;
+  AbstainReason abstained = 5;
+  bool floor_hit = 6;
+  // Not triggered, and some of its evidence is partial.
+  bool partial = 7;
+  // Unset for an LLM score.
+  DecidingEvidence evidence = 8;
+  // In the audit sample.
+  bool audited = 9;
+}
+
+// The reading a label's score comes from.
+message DecidingEvidence {
+  UnitRef unit = 1;
+  string model = 2;
+  // The model's label, not the policy's.
+  string label = 3;
+  // The scan stopped early, so a later sample could have scored higher.
+  bool partial = 4;
+}
+
+// A field or part of the subject, by the name the request gave it.
+message UnitRef {
+  oneof kind {
+    string field = 1;
+    string part_id = 2;
+  }
+}
+
+// A field or part's place in the order to review the subject in.
+message ReviewEntry {
+  UnitRef unit = 1;
+  // The unit has a hit, or a label worth a look. The others follow by age.
+  bool ranked = 2;
+  bool blocklist_hit = 3;
+  bool floor_hit = 4;
+  // Triggered, or high enough for a reviewer to look at; highest first.
+  repeated ReviewLabel labels = 5;
+  // Not a label of a set: its `set` is empty.
+  optional ReviewLabel injection = 6;
+}
+
+// A label's reading on one unit.
+message ReviewLabel {
+  string set = 1;
+  string label = 2;
+  float score = 3;
+  bool triggered = 4;
+  // The scan stopped early, so a later sample could have scored higher.
+  bool partial = 5;
+  // For a video, where the score was reached, in seconds.
+  optional double start = 6;
+  optional double end = 7;
+}
+
+// How many of the subject's fields and parts were read. A unit counts once
+// under each state one of its results has, so the counts can add up to more
+// than `total`.
+message Coverage {
+  uint32 total = 1;
+  uint32 read = 2;
+  uint32 empty = 3;
+  // Some of the unit's text was left out of what the LLM was shown.
+  uint32 cut = 4;
+  // Kept from the LLM, because its text wasn't cleared of injection.
+  uint32 withheld = 5;
+  uint32 not_checked = 6;
+  uint32 failed = 7;
+  uint32 stale = 8;
+  uint32 missing = 9;
+  uint32 stopped = 10;
+  // The results that were not checked, failed, stale, missing or stopped.
+  repeated Unread unread = 11;
+}
+
+// A result the policy needs and couldn't use.
+message Unread {
+  UnitRef unit = 1;
+  // Empty when the part's source was deleted.
+  string model = 2;
+  // The model whose output `model` reads; empty when it reads the unit
+  // itself.
+  string from = 3;
+  ReadState state = 4;
+  // A fixed phrase for each case.
+  string reason = 5;
+  // The step whose gate kept the result from being made.
+  string stopped_by = 6;
+}
+
+// Why a result can't be used.
+enum ReadState {
+  READ_STATE_UNSPECIFIED = 0;
+  // The model never looked at the content, or couldn't.
+  READ_STATE_NOT_CHECKED = 1;
+  // The model's step failed.
+  READ_STATE_FAILED = 2;
+  // Made under other settings than those in force.
+  READ_STATE_STALE = 3;
+  // There is no such result.
+  READ_STATE_MISSING = 4;
+  // Not made, because an earlier step already triggered something the policy
+  // uses.
+  READ_STATE_STOPPED = 5;
 }

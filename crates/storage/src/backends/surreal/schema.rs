@@ -1,17 +1,20 @@
-//! The fresh schema. Tables are schemaless; their fields are the columns of
-//! the SQLite schema, with the same names. Flags are bools; times are unix
-//! seconds, except lease and claim expiries, which are datetimes on the
-//! database clock.
+//! The schema, and what brings an older database up to it. Tables are
+//! schemaless; their fields are the columns of the SQLite schema, with the same
+//! names. Flags are bools; times are unix seconds, except deadlines and lease
+//! and claim expiries, which are datetimes on the database clock. A task
+//! without a `class` is `interactive`.
 //!
 //! The record id is the table's key, and its `id` field fixes the key's shape:
 //! `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`,
 //! `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`,
-//! `outbox:⟨task_id⟩`, `cache:[content_hash, model, sr1]` and
+//! `outbox:⟨task_id⟩`, `judgements:⟨task_id⟩`, `task_refs:[task_id, part]`,
+//! `subject_secret:current`, `cache:[content_hash, model, sr1]` and
 //! `url_cache:[url_hash, model, sr1]`. The key's parts are stored as fields
 //! too, so queries select them back without parsing record ids.
 //!
-//! There are no foreign keys: a task's delete removes its `task_inputs`,
-//! `results`, `samples` and `outbox` records itself.
+//! There are no foreign keys: a task's delete and purge remove its
+//! `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task_refs`
+//! records themselves.
 
 /// Tables of the item-era store. A database that holds one was written by the
 /// legacy store, which this schema does not migrate.
@@ -30,7 +33,7 @@ macro_rules! auth_schema {
 /// Only the shared auth tables, for the CLI, which runs no full migration.
 pub(super) const AUTH_SCHEMA: &str = auth_schema!();
 
-/// `IF NOT EXISTS` makes running it again a no-op.
+/// Running it again changes nothing.
 pub(super) const SCHEMA: &str = concat!(
     auth_schema!(),
     "
@@ -46,6 +49,14 @@ pub(super) const SCHEMA: &str = concat!(
         FIELDS anonymous_request UNIQUE;
     DEFINE INDEX IF NOT EXISTS tasks_state ON TABLE tasks FIELDS state;
     DEFINE INDEX IF NOT EXISTS tasks_created ON TABLE tasks FIELDS created_at;
+    DEFINE INDEX IF NOT EXISTS tasks_subject_key ON TABLE tasks FIELDS subject_key_hash;
+    DEFINE INDEX IF NOT EXISTS tasks_secret ON TABLE tasks FIELDS secret_id;
+    -- Clears what older versions left on a deleted Classify task: its hash is
+    -- unkeyed. A deleted judge task keeps its keyed one.
+    UPDATE tasks SET request_hash = NONE, error = NONE, threshold_version = NONE
+        WHERE state = 'deleted' AND kind = 'classify'
+            AND (request_hash != NONE OR error != NONE OR threshold_version != NONE)
+        RETURN NONE;
 
     DEFINE TABLE IF NOT EXISTS task_inputs SCHEMALESS;
     DEFINE FIELD IF NOT EXISTS id ON TABLE task_inputs TYPE string;
@@ -67,6 +78,21 @@ pub(super) const SCHEMA: &str = concat!(
     DEFINE TABLE IF NOT EXISTS outbox SCHEMALESS;
     DEFINE FIELD IF NOT EXISTS id ON TABLE outbox TYPE string;
     DEFINE INDEX IF NOT EXISTS outbox_pending ON TABLE outbox FIELDS delivered, created_at;
+
+    -- What a judge task concluded.
+    DEFINE TABLE IF NOT EXISTS judgements SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE judgements TYPE string;
+
+    -- The tasks a judge's subject refers to, by the part's index in the
+    -- request, with a copy of their results (none: the source was deleted).
+    DEFINE TABLE IF NOT EXISTS task_refs SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE task_refs TYPE [string, int];
+    DEFINE INDEX IF NOT EXISTS task_refs_task ON TABLE task_refs FIELDS task_id;
+    DEFINE INDEX IF NOT EXISTS task_refs_source ON TABLE task_refs FIELDS source_id;
+
+    -- The id of the subject secret the instances accept, never the secret.
+    DEFINE TABLE IF NOT EXISTS subject_secret SCHEMALESS;
+    DEFINE FIELD IF NOT EXISTS id ON TABLE subject_secret TYPE 'current';
 
     DEFINE TABLE IF NOT EXISTS cache SCHEMALESS;
     DEFINE FIELD IF NOT EXISTS id ON TABLE cache TYPE [string, string, string];

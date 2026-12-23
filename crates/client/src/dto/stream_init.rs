@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use apollo_proto::classify_stream_init::Plan;
-use apollo_proto::{ClassifyStreamInit, MediaKind, ModelList, RunProfile};
+use apollo_proto::{ClassifyStreamInit, MediaKind, ModelList, RunProfile, WorkClass};
 
 /// Opening parameters for a [`Client::classify_stream`] /
 /// [`Client::classify_stream_bytes`] call: what the bytes are, what to run on
@@ -26,6 +26,8 @@ pub struct StreamInit {
     /// `Calibration` needs the `calibrator` scope of the server's
     /// `[auth.scopes]`.
     pub profile: RunProfile,
+    /// `Bulk` marks work that can wait. `Unspecified` is interactive.
+    pub class: WorkClass,
     /// Echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
     /// Idempotency key: resubmitting with it returns the existing task. A
@@ -56,6 +58,7 @@ impl StreamInit {
             models: models.into_iter().map(Into::into).collect(),
             plan: None,
             profile: RunProfile::Normal,
+            class: WorkClass::Unspecified,
             metadata: BTreeMap::new(),
             request_id: None,
             wait_seconds: 0,
@@ -101,6 +104,7 @@ impl From<StreamInit> for ClassifyStreamInit {
             metadata: init.metadata,
             expected_blake3: init.expected_blake3.map(Vec::from).unwrap_or_default(),
             expected_size: init.expected_size.unwrap_or_default(),
+            class: init.class as i32,
         }
     }
 }
@@ -121,6 +125,7 @@ mod tests {
             }))
         );
         assert_eq!(proto.profile(), RunProfile::Normal);
+        assert_eq!(proto.class(), WorkClass::Unspecified);
     }
 
     #[test]
@@ -144,6 +149,7 @@ mod tests {
         let mut init = StreamInit::plan(MediaKind::Video, "moderation");
         init.models = vec!["ignored".into()];
         init.profile = RunProfile::Calibration;
+        init.class = WorkClass::Bulk;
         init.request_id = Some("r".into());
         init.wait_seconds = 30;
         init.metadata.insert("ref".into(), "42".into());
@@ -151,6 +157,7 @@ mod tests {
         assert_eq!(proto.plan, Some(Plan::PlanName("moderation".into())));
         assert_eq!(proto.kind(), MediaKind::Video);
         assert_eq!(proto.profile(), RunProfile::Calibration);
+        assert_eq!(proto.class(), WorkClass::Bulk);
         assert_eq!(proto.request_id, "r");
         assert_eq!(proto.wait_seconds, 30);
         assert_eq!(proto.metadata.get("ref").map(String::as_str), Some("42"));

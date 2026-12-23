@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::plan::{Plan, Stage, Step, StepName};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepResult, StepState};
+use apollo_domain::value::text_hash;
 use apollo_domain::{DecodedImage, Input, MediaKind, Modality, TaskError, Url};
 use apollo_media::{DecodedImageExt, LocalMedia, MediaError};
 use apollo_storage::dto::Update;
@@ -18,10 +19,8 @@ use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
 use crate::error::EngineError;
+use crate::ext::{CancelTokenExt, StepResultExt};
 use crate::live::Live;
-
-/// How often a download looks at its run's cancel token.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// One media part of a task: its input, fetched once when the first step
 /// that reads it starts, and the results of its steps (its slots).
@@ -86,7 +85,8 @@ impl<'a> PartRun<'a> {
         task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a Path,
         cancel: &'a CancelToken, services: &'a RunServices,
     ) -> Self {
-        let Unit::Part(part) = unit;
+        // A field is text, which has no frames to place: its seed is never read.
+        let (Unit::Part(index) | Unit::Field(index)) = unit;
         Self {
             unit,
             input,
@@ -94,7 +94,7 @@ impl<'a> PartRun<'a> {
             uploads,
             cancel,
             services,
-            seed: scan_seed(task_id, part),
+            seed: scan_seed(task_id, index),
             fetched: OnceCell::new(),
             slots: BTreeMap::new(),
         }
@@ -102,12 +102,7 @@ impl<'a> PartRun<'a> {
 
     /// A queued result of `step` in this part.
     pub(super) fn queued(&self, step: &Step) -> StepResult {
-        StepResult::queued(
-            self.unit,
-            step.name.clone(),
-            step.model.clone(),
-            step.from.clone(),
-        )
+        StepResult::queued_for(self.unit, step)
     }
 
     /// `step`'s result in this part as running.
@@ -129,18 +124,7 @@ impl<'a> PartRun<'a> {
             if unit != self.unit || !update.state.is_finished() || update.model != step.model {
                 continue;
             }
-            let mut result = self.queued(step);
-            result.state = update.state;
-            result.value = update.value;
-            result.triggered = update.triggered;
-            result.content_hash = update.content_hash;
-            result.low_quality = update.low_quality;
-            result.mr1 = update.mr1;
-            result.complete = update.complete;
-            result.basis = update.basis;
-            result.error = update.error;
-            result.retries = update.retries;
-            self.record(result);
+            self.record(StepResult::from_stored(unit, step, update));
         }
     }
 
@@ -292,7 +276,7 @@ impl<'a> PartRun<'a> {
                 text.len()
             ))));
         }
-        let content_hash = blake3_hex(text.as_bytes());
+        let content_hash = text_hash(&text);
         Ok(Fetched::Text { text, content_hash })
     }
 
@@ -301,31 +285,11 @@ impl<'a> PartRun<'a> {
     /// had stored.
     async fn download(&self, url: &Url) -> Result<LocalMedia, EngineError> {
         let started = Instant::now();
-        let media = self.download_until_cancelled(url).await?;
+        let download = LocalMedia::fetch(url, &self.live.fetch_limits);
+        let media = self.cancel.unless_fired(download).await??;
         let bytes = std::fs::metadata(media.path()).map_or(0, |meta| meta.len());
         self.services.fetched(bytes, started.elapsed());
         Ok(media)
-    }
-
-    async fn download_until_cancelled(&self, url: &Url) -> Result<LocalMedia, EngineError> {
-        let download = LocalMedia::fetch(url, &self.live.fetch_limits);
-        tokio::pin!(download);
-        let mut poll = tokio::time::interval(CANCEL_POLL);
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            tokio::select! {
-                // Both can land together; the cancel wins.
-                media = &mut download => {
-                    if self.cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    return Ok(media?);
-                }
-                _ = poll.tick() => {}
-            }
-        }
     }
 
     /// `media` decoded as an image, and the hash of its bytes.

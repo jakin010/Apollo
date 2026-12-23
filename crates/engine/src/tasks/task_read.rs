@@ -7,7 +7,7 @@ use apollo_storage::dto::TaskInput;
 pub struct TaskRead {
     /// With its results, one per step and unit, in plan order.
     pub task: Task,
-    /// Its input, in the `Full` view only; `None` in the others, and for a
-    /// task whose input is gone (a tombstone).
+    /// Its input, in the `Full` view only; `None` in the others, for a judge,
+    /// and for a task whose input is gone (a tombstone).
     pub input: Option<TaskInput>,
 }

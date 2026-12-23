@@ -22,7 +22,8 @@ const UNITS: [(&str, u64); 13] = [
 /// decimals like `1.5gb` are accepted. Zero in any spelling (`0`, `0mb`,
 /// `0.0gb`) means "no limit" and gives `Ok(None)`.
 ///
-/// The error says why the text is not a size; the caller names the key.
+/// The error says why the text is not a size; the caller names the key, and
+/// says what `0` does there.
 pub(crate) fn parse_size(s: &str) -> Result<Option<u64>, String> {
     let text = s.trim().to_ascii_lowercase();
     let (number, multiplier) = UNITS
@@ -32,7 +33,7 @@ pub(crate) fn parse_size(s: &str) -> Result<Option<u64>, String> {
     let not_a_size = || {
         format!(
             "`{s}` is not a size; use a number with an optional unit b, kb, mb, gb or tb \
-             (e.g. `512mb`), or `0` for no limit"
+             (e.g. `512mb`)"
         )
     };
     if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
@@ -57,7 +58,7 @@ pub(crate) fn parse_size(s: &str) -> Result<Option<u64>, String> {
         bytes as u64
     };
     if bytes == 0 {
-        return Err(format!("`{s}` is less than one byte; use `0` for no limit"));
+        return Err(format!("`{s}` is less than one byte"));
     }
     Ok(Some(bytes))
 }

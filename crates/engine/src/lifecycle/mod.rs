@@ -46,6 +46,8 @@ mod watch;
 mod tests;
 
 pub use blocklist::BLOCKLIST_WRITE_MAX;
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use build::BuildHooks;
 pub use engine::Engine;
 pub use lifecycle::{HAND_BACK_LIMIT, Lifecycle};
 pub use phase::Phase;

@@ -1,10 +1,13 @@
 //! Reading, listing, cancelling and deleting stored tasks.
 
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::Task;
-use apollo_storage::dto::{TaskPage, TaskQuery};
+use apollo_storage::dto::{OwnerScope, TaskPage, TaskQuery};
 
 use super::Engine;
+use crate::dto::DeletedSubject;
 use crate::error::EngineError;
+use crate::submit::SubjectKey;
 use crate::tasks::{TaskRead, TaskView};
 
 impl Engine {
@@ -32,5 +35,24 @@ impl Engine {
     /// Idempotent.
     pub async fn delete_task(&self, id: &str) -> Result<Task, EngineError> {
         self.inner.tasks.delete(&self.live(), id).await
+    }
+
+    /// Deletes the judge tasks about `subject_key` in `scope` (backs
+    /// `DeleteSubject`), of `judge` or of every judge, configured or not, and
+    /// unless `keep_sources` their sources in `scope`, also those another
+    /// judge used. Repeat it after an error, and while the answer says
+    /// [`more`](DeletedSubject::more). A key nothing is stored about deletes
+    /// nothing.
+    ///
+    /// Refused without a subject secret, or while the database remembers
+    /// another one.
+    pub async fn delete_subject(
+        &self, subject_key: &SubjectKey, judge: Option<JudgeName>, keep_sources: bool,
+        scope: &OwnerScope,
+    ) -> Result<DeletedSubject, EngineError> {
+        self.inner
+            .tasks
+            .delete_subject(&self.live(), subject_key, judge, keep_sources, scope)
+            .await
     }
 }

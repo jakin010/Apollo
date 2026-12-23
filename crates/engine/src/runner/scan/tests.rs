@@ -6,11 +6,10 @@ use apollo_domain::Input;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::value::{
-    Aggregation, Classification, ListMatch, PerceptualHash, Prediction, Sample, Scan,
+    Aggregation, Classification, Confirm, ListMatch, PerceptualHash, Prediction, Sample, Scan,
 };
 use apollo_inference::PdqHash;
-use apollo_media::Confirm;
-use apollo_storage::dto::TaskInput;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease};
 
 use super::scan_checkpoint::ScanCheckpoint;
@@ -221,7 +220,7 @@ fn a_frames_view_takes_the_strategys_aggregation_and_rule() {
     let strategy = &config.strategies["s"];
     let frames = ScanView::frames(strategy, 9.0);
     assert_eq!(frames.aggregation, Aggregation::Mean);
-    assert_eq!(frames.rule, Confirm::from_strategy(strategy));
+    assert_eq!(frames.rule, strategy.confirm());
     assert!(frames.rule.is_some());
     assert_eq!(frames.duration, 9.0);
     assert_eq!(ScanView::segments(3.0), view(Aggregation::Max, None, 3.0));
@@ -550,14 +549,8 @@ async fn claimed(scratch: &Scratch, id: &str) {
     };
     scratch
         .store()
-        .create_task(
-            &task,
-            &TaskInput::new(Input::Text("hi".into())),
-            Some(&lease),
-            None,
-        )
-        .await
-        .unwrap();
+        .create_plain(&task, Input::Text("hi".into()), Some(&lease))
+        .await;
 }
 
 fn slot() -> Slot {

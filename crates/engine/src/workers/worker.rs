@@ -1,6 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use candle_core::Device;
@@ -32,10 +32,10 @@ pub(super) struct WorkerStats {
     pub(super) classified: AtomicU64,
     /// Unix milliseconds of the last run (0 = never).
     pub(super) last_used_ms: AtomicU64,
-    /// The labels of the first successful load, set before its reply, unless
-    /// they are not the model's labels ([`LoadedModel::known_labels`]). A
-    /// worker's loader never changes, so neither do they.
-    pub(super) labels: OnceLock<Vec<Label>>,
+    /// The [`LoadedModel::known_labels`] of the latest successful load, set
+    /// before its reply. A repo without a fixed revision can give a later load
+    /// other ones.
+    pub(super) labels: Mutex<Option<Vec<Label>>>,
     /// Times the worker synchronized its Metal device after dropping a model.
     pub(super) synchronizes: AtomicU64,
     /// The device the worker has open.
@@ -281,9 +281,11 @@ impl Worker {
             "model loaded"
         );
         let shape = InputShape::from(&m);
-        if let Some(labels) = m.known_labels() {
-            self.stats.labels.get_or_init(|| labels.to_vec());
-        }
+        *self
+            .stats
+            .labels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = m.known_labels().map(<[Label]>::to_vec);
         self.model = Some(m);
         self.stats.input_size.store(shape.size, Ordering::Relaxed);
         self.stats.loads.fetch_add(1, Ordering::Relaxed);

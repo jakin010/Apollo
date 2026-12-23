@@ -1,4 +1,10 @@
-use crate::{AuthScopes, Backend, Config, Overrides, SamplingKind};
+use apollo_domain::testing::DocsPage;
+use apollo_policy::{Compiled, PolicyFile};
+
+use crate::{
+    AuthScopes, Backend, Config, ConfigError, JudgeConfig, Overrides, PolicyText, SamplingKind,
+    SubjectSecretFile,
+};
 
 #[test]
 fn parses_and_validates_example() {
@@ -244,6 +250,22 @@ fn defaults_apply_to_minimal_model() {
 }
 
 #[test]
+fn bulk_work_gets_half_of_the_places_and_a_queue_of_1024_by_default() {
+    let app = |toml: &str| format!("[app]\n{toml}\n").parse::<Config>().unwrap().app;
+    assert_eq!(app("").max_concurrent, 20);
+    for (toml, cap) in [
+        ("", 10),
+        ("max_concurrent = 1", 1),
+        ("max_concurrent = 3", 1),
+        ("max_concurrent_bulk = 7", 7),
+    ] {
+        assert_eq!(app(toml).max_concurrent_bulk(), cap, "{toml}");
+    }
+    assert_eq!(app("").max_pending_bulk, 1024);
+    assert_eq!(app("max_pending_bulk = 0").max_pending_bulk, 0);
+}
+
+#[test]
 fn app_device_defaults_to_auto() {
     use apollo_domain::model::DeviceSpec;
 
@@ -315,6 +337,36 @@ fn max_request_bytes_defaults_to_4_mib() {
         .parse::<Config>()
         .unwrap();
     assert_eq!(set.limits.request_bytes_limit(), Some(32 << 20));
+}
+
+#[test]
+fn a_subject_defaults_to_300_parts_and_1_mib() {
+    for toml in ["", "[limits]\n"] {
+        let limits = toml.parse::<Config>().unwrap().limits;
+        assert_eq!(limits.max_subject_parts, 300);
+        assert_eq!(limits.max_subject_bytes, "1mb");
+        assert_eq!(limits.max_subject_bytes(), 1_048_576);
+    }
+    let set = "[limits]\nmax_subject_parts = 50\nmax_subject_bytes = \"2mb\"\n"
+        .parse::<Config>()
+        .unwrap();
+    assert_eq!(set.limits.max_subject_parts, 50);
+    assert_eq!(set.limits.max_subject_bytes(), 2 << 20);
+}
+
+#[test]
+fn the_example_shows_the_default_subject_limits() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    let lines: Vec<&str> = example
+        .lines()
+        .filter_map(|line| line.strip_prefix("# "))
+        .filter(|line| line.starts_with("max_subject_"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let shown = format!("[limits]\n{}\n", lines.join("\n"))
+        .parse::<Config>()
+        .unwrap();
+    assert_eq!(shown.limits, "".parse::<Config>().unwrap().limits);
 }
 
 #[test]
@@ -741,5 +793,327 @@ fn a_reload_of_a_config_with_a_bad_model_source_is_refused_naming_the_model() {
             err.contains("model 'k'") && err.contains(&needle),
             "{model}: {err}"
         );
+    }
+}
+
+#[test]
+fn a_judge_with_only_a_policy_has_the_defaults() {
+    assert!("".parse::<Config>().unwrap().judges.is_empty());
+    let cfg = "[judges.profiles]\npolicy = \"p.toml\"\n"
+        .parse::<Config>()
+        .unwrap();
+    let judge = &cfg.judges["profiles"];
+    assert_eq!(judge.policy, "p.toml");
+    assert_eq!(judge.max_queued, 64);
+    assert_eq!(judge.default_deadline_seconds, 600);
+    assert_eq!(judge.max_deadline_seconds, 3600);
+    assert_eq!(judge.policy_text(), &PolicyText::Unread);
+}
+
+#[test]
+fn a_judge_without_a_policy_or_with_an_unknown_key_fails_to_load_naming_the_key() {
+    for (keys, needle) in [
+        ("max_queued = 3", "missing field `policy`"),
+        ("policy = \"p\"\nmodel = \"m\"", "unknown field `model`"),
+        ("policy = \"p\"\nmax_queue = 3", "unknown field `max_queue`"),
+        (
+            "policy = \"p\"\npolicy_text = \"x\"",
+            "unknown field `policy_text`",
+        ),
+    ] {
+        let err = format!("[judges.profiles]\n{keys}\n")
+            .parse::<Config>()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "{keys}: {err}");
+    }
+}
+
+#[test]
+fn a_judges_policy_is_read_from_the_config_dir_or_an_absolute_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("policies")).unwrap();
+    std::fs::write(dir.join("policies/a.toml"), "# relative").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let absolute = elsewhere.path().join("b.toml");
+    std::fs::write(&absolute, "# absolute").unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[judges.a]\npolicy = \"policies/a.toml\"\n[judges.b]\npolicy = {:?}\n",
+            absolute.display().to_string()
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    let (a, b) = (&cfg.judges["a"], &cfg.judges["b"]);
+    assert_eq!(
+        std::path::Path::new(&a.policy),
+        dir.join("policies/a.toml").as_path()
+    );
+    assert_eq!(a.policy_text(), &PolicyText::Text("# relative".into()));
+    assert_eq!(std::path::Path::new(&b.policy), absolute.as_path());
+    assert_eq!(b.policy_text(), &PolicyText::Text("# absolute".into()));
+}
+
+#[test]
+fn a_changed_policy_file_makes_the_reloaded_config_unequal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let policy = dir.path().join("p.toml");
+    std::fs::write(&path, "[judges.profiles]\npolicy = \"p.toml\"\n").unwrap();
+    std::fs::write(&policy, "# one").unwrap();
+    let first = Config::load_from(&path).unwrap();
+    assert_eq!(Config::load_from(&path).unwrap(), first);
+    std::fs::write(&policy, "# two").unwrap();
+    assert_ne!(Config::load_from(&path).unwrap(), first);
+}
+
+#[test]
+fn an_unreadable_policy_fails_validation_and_not_the_load() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    std::fs::write(dir.path().join("binary"), b"secret\xff\xfe").unwrap();
+    let path = dir.path().join("config.toml");
+    for file in ["missing", "folder", "binary"] {
+        std::fs::write(&path, format!("[judges.profiles]\npolicy = \"{file}\"\n")).unwrap();
+        let cfg = Config::load_from(&path).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        let start = format!(
+            "judges.profiles.policy `{}` can't be read: ",
+            dir.path().join(file).display()
+        );
+        assert!(err.contains(&start), "{file}: {err}");
+        assert!(!err.contains("secret"), "{file}: {err}");
+    }
+}
+
+#[test]
+fn a_policys_text_is_neither_serialized_nor_shown_by_debug() {
+    let mut cfg = "[judges.profiles]\npolicy = \"p.toml\"\n"
+        .parse::<Config>()
+        .unwrap();
+    cfg.judges
+        .get_mut("profiles")
+        .unwrap()
+        .set_policy_text("hunter2");
+    let written = toml::to_string(&cfg).unwrap();
+    assert!(written.contains("[judges.profiles]"), "{written}");
+    for shown in [written, format!("{cfg:?}")] {
+        assert!(
+            !shown.contains("hunter2") && shown.contains("p.toml"),
+            "{shown}"
+        );
+    }
+}
+
+/// A config folder whose `[privacy]` names `subject.secret`, with that file's path.
+fn secret_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[privacy]\nsubject_key_secret_file = \"subject.secret\"\n",
+    )
+    .unwrap();
+    let file = dir.path().join("subject.secret");
+    (dir, file)
+}
+
+fn load_secret(dir: &tempfile::TempDir) -> Result<Option<SubjectSecretFile>, ConfigError> {
+    Config::load_from(&dir.path().join("config.toml"))
+        .unwrap()
+        .privacy
+        .subject_secret()
+}
+
+#[test]
+fn without_the_privacy_section_or_its_key_there_is_no_subject_secret() {
+    for text in ["", "[privacy]\n"] {
+        let cfg = text.parse::<Config>().unwrap();
+        assert!(cfg.privacy.subject_secret().unwrap().is_none(), "{text}");
+    }
+}
+
+#[test]
+fn an_unknown_privacy_key_is_refused_by_name() {
+    let err = "[privacy]\nsubject_key_secret = \"x\"\n"
+        .parse::<Config>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `subject_key_secret`"), "{err}");
+}
+
+#[test]
+fn the_subject_secret_file_resolves_from_the_config_dir_or_is_absolute() {
+    let (dir, file) = secret_dir();
+    std::fs::write(&file, [b'a'; 32]).unwrap();
+    let path = dir.path().join("config.toml");
+    let relative = Config::load_from(&path).unwrap();
+    let named = |cfg: &Config| cfg.privacy.subject_key_secret_file.clone().unwrap();
+    assert_eq!(std::path::Path::new(&named(&relative)), file);
+    assert!(relative.privacy.subject_secret().unwrap().is_some());
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let absolute = elsewhere.path().join("b.secret").display().to_string();
+    std::fs::write(
+        &path,
+        format!("[privacy]\nsubject_key_secret_file = {absolute:?}\n"),
+    )
+    .unwrap();
+    assert_eq!(named(&Config::load_from(&path).unwrap()), absolute);
+}
+
+#[test]
+fn one_final_newline_is_not_part_of_the_subject_secret() {
+    let (dir, file) = secret_dir();
+    let id = |end: &str| {
+        std::fs::write(&file, format!("{}{end}", "a".repeat(32))).unwrap();
+        load_secret(&dir).unwrap().unwrap().secret.id().clone()
+    };
+    let plain = id("");
+    assert_eq!(id("\n"), plain);
+    assert_eq!(id("\r\n"), plain);
+    assert_ne!(id("\n\n"), plain);
+}
+
+#[test]
+fn a_subject_secret_needs_32_bytes_without_its_final_newline() {
+    let (dir, file) = secret_dir();
+    // The bytes are used as they are, so they needn't be text.
+    for (bytes, passes) in [(0, false), (31, false), (32, true)] {
+        for end in ["", "\n"] {
+            let content = [&vec![0xff; bytes][..], end.as_bytes()].concat();
+            std::fs::write(&file, content).unwrap();
+            assert_eq!(load_secret(&dir).is_ok(), passes, "{bytes} {end:?}");
+        }
+    }
+}
+
+#[test]
+fn a_subject_secret_file_that_cannot_be_used_is_named_without_its_content() {
+    let refused = |dir: &tempfile::TempDir, file: &std::path::Path| {
+        let err = load_secret(dir).unwrap_err();
+        assert!(matches!(err, ConfigError::SecretFile(..)), "{err:?}");
+        let shown = err.to_string();
+        let start = format!("privacy.subject_key_secret_file `{}`: ", file.display());
+        assert!(shown.starts_with(&start), "{shown}");
+        (shown[start.len()..].to_string(), format!("{err:?}"))
+    };
+    let (dir, file) = secret_dir();
+    let (missing, _) = refused(&dir, &file);
+    assert!(missing.starts_with("can't be read: "), "{missing}");
+
+    std::fs::write(&file, "hunter2\n").unwrap();
+    let (short, debug) = refused(&dir, &file);
+    assert!(
+        short.contains("7 bytes") && short.contains("at least 32"),
+        "{short}"
+    );
+    for shown in [short, debug] {
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (folder, _) = refused(&dir, &file);
+    assert!(folder.starts_with("can't be read: "), "{folder}");
+}
+
+#[test]
+fn debug_of_a_subject_secret_file_hides_the_secret() {
+    let (dir, file) = secret_dir();
+    let content = "hunter2-".repeat(4);
+    std::fs::write(&file, &content).unwrap();
+    let shown = format!("{:?}", load_secret(&dir).unwrap().unwrap());
+    let bytes = format!("{:?}", content.as_bytes());
+    assert!(shown.contains("readable_by_others"), "{shown}");
+    assert!(
+        !shown.contains("hunter2") && !shown.contains(bytes.trim_matches(['[', ']'])),
+        "{shown}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subject_secret_file_that_group_or_others_may_read_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, file) = secret_dir();
+    std::fs::write(&file, [b'a'; 32]).unwrap();
+    for (mode, readable) in [
+        (0o600, false),
+        (0o400, false),
+        (0o611, false),
+        (0o640, true),
+        (0o604, true),
+        (0o644, true),
+    ] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let read = load_secret(&dir).unwrap().unwrap();
+        assert_eq!(read.permission_warning().is_some(), readable, "{mode:o}");
+    }
+}
+
+#[test]
+fn the_example_validates_with_its_judge_block_and_the_small_policy_of_the_docs() {
+    let example = std::fs::read_to_string("../../config.example.toml").unwrap();
+    assert!(example.parse::<Config>().unwrap().judges.is_empty());
+    let block = commented_block(&example, "# [privacy]\n");
+    let small = DocsPage::read("policy.md")
+        .blocks("toml")
+        .into_iter()
+        .find(|block| block.text.starts_with("# A small policy"))
+        .expect("the page has a small policy");
+    let dir = example_dir();
+    std::fs::create_dir(dir.path().join("policies")).unwrap();
+    std::fs::write(dir.path().join("policies/profiles.toml"), &small.text).unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, format!("{example}\n{block}\n")).unwrap();
+    let cfg = Config::load_from(&path).unwrap();
+    // The secret file doesn't exist, which validation doesn't look at.
+    cfg.validate().unwrap();
+    assert_eq!(
+        cfg.privacy
+            .subject_key_secret_file
+            .as_deref()
+            .map(std::path::Path::new),
+        Some(dir.path().join("subject-key.secret").as_path())
+    );
+
+    // The commented values are the defaults, and the policy is ready at once.
+    let policy: PolicyFile = small.text.parse().unwrap();
+    let judge = &cfg.judges["profiles"];
+    let defaults = JudgeConfig::new(judge.policy.clone(), small.text);
+    assert_eq!(judge, &defaults);
+    let compiled = policy.compile(&cfg.model_facts(), None).unwrap();
+    assert!(matches!(compiled, Compiled::Ready(_)), "{compiled:?}");
+}
+
+#[test]
+fn a_config_with_a_judge_is_valid_without_its_subject_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("p.toml"),
+        "[[sets]]\nid = \"conduct\"\nkind = \"multi\"\nabout = \"content\"\n\
+         [[sets.labels]]\nid = \"harassment\"\nseverity = 60\n\
+         evidence = [{ model = \"toxicity\", label = \"threat\", trigger = 0.8 }]\n",
+    )
+    .unwrap();
+    let path = dir.path().join("config.toml");
+    for privacy in [
+        "",
+        "[privacy]\nsubject_key_secret_file = \"missing.secret\"\n",
+    ] {
+        std::fs::write(
+            &path,
+            format!(
+                "{privacy}[models.toxicity]\narchitecture = \"bert\"\nrepo = \"a/b\"\n\
+                 [judges.profiles]\npolicy = \"p.toml\"\n"
+            ),
+        )
+        .unwrap();
+        Config::load_from(&path).unwrap().validate().unwrap();
     }
 }

@@ -8,11 +8,14 @@ use crate::ffmpeg::SHORT_TIMEOUT;
 pub enum MediaError {
     /// Every source (`main`, then `fallback`) failed. `transient` is set when at
     /// least one source failed in a way a retry could fix (network error, 5xx).
+    /// `too_large` is set when a source was over the size limit and `transient`
+    /// isn't set.
     #[error("all sources failed for '{input}': {}", .errors.join("; "))]
     AllSourcesFailed {
         input: String,
         errors: Vec<String>,
         transient: bool,
+        too_large: bool,
     },
 
     #[error("io error: {0}")]
@@ -23,10 +26,14 @@ pub enum MediaError {
     #[error("http error: {0}")]
     Http(String),
 
-    /// Refused by policy (scheme, SSRF guard, local-file gate, size cap) or a
+    /// Refused by policy (scheme, SSRF guard, local-file gate) or a
     /// non-retryable HTTP status. Retrying the same request cannot succeed.
     #[error("refused: {0}")]
     Refused(String),
+
+    /// A download over [`max_download_bytes`](crate::dto::FetchLimits::max_download_bytes).
+    #[error("too large: {0}")]
+    TooLarge(String),
 
     #[error("could not decode the input: {0}")]
     Decode(String),
@@ -71,6 +78,7 @@ impl MediaError {
                 ErrorKind::NotFound | ErrorKind::PermissionDenied
             ),
             MediaError::Refused(_)
+            | MediaError::TooLarge(_)
             | MediaError::Decode(_)
             | MediaError::Ffmpeg(_)
             | MediaError::Parse(_)
@@ -78,13 +86,19 @@ impl MediaError {
         }
     }
 
-    /// Whether the input was retrieved but its content could not be decoded,
-    /// probed, or accepted (as opposed to not being retrieved at all).
+    /// Whether the input could be reached but its content could not be decoded,
+    /// probed, or accepted (as opposed to a failed fetch).
     pub fn is_content_error(&self) -> bool {
-        matches!(
-            self,
-            MediaError::Decode(_) | MediaError::Ffmpeg(_) | MediaError::Parse(_)
-        )
+        match self {
+            MediaError::AllSourcesFailed { too_large, .. } => *too_large,
+            _ => matches!(
+                self,
+                MediaError::TooLarge(_)
+                    | MediaError::Decode(_)
+                    | MediaError::Ffmpeg(_)
+                    | MediaError::Parse(_)
+            ),
+        }
     }
 }
 

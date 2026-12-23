@@ -4,10 +4,11 @@
 //! - `lifecycle` — starting, serving, draining and stopping, and the engine's
 //!   handle ([`Engine`]): build, submit, tasks, watch, catalog, status,
 //!   uploads, metrics, load, reload, shutdown and the blocklists
-//! - `submit`    — submissions: the plan resolved and stored as a revision,
-//!   the `request_id` checked, the task stored with its input
-//! - `admission` — the places a task takes under `max_pending`, overall and
-//!   per model, until it finishes
+//! - `submit`    — submissions: the `request_id` checked, the plan or policy
+//!   stored as a revision, the task stored with its input
+//! - `admission` — the place a task takes until it finishes: an interactive
+//!   Classify under `max_pending`, overall and per model, a bulk one under a
+//!   limit of its own, a judge's task only under its judge's `max_queued`
 //! - `uploads`   — uploads: staged to a private folder, hashed and checked
 //!   against what the request expected
 //! - `scheduler` — which tasks this node runs, each under its claim, renewed
@@ -20,10 +21,11 @@
 //!   a `stop_if` that the labels arriving later fail
 //! - `live`      — the reloadable part of the engine: the snapshot and the
 //!   models' labels
+//! - `judge`     — the judges: their policies, limits and states
 //! - `models`    — what the engine knows of its models beyond their workers:
 //!   label downloads and the memory budgets they share
 //! - `tasks`     — requests on stored tasks: read in a view, list, cancel,
-//!   and delete leaving a tombstone
+//!   delete leaving a tombstone, and delete a subject's judge tasks
 //! - `watch`     — task change notifications (`Tasks.Watch`, `Classify`'s
 //!   `wait_seconds`)
 //! - `webhook`   — webhooks: the sink, its `TaskEvent`, FINISHED events
@@ -48,6 +50,7 @@ mod catalog;
 pub mod dto;
 mod error;
 mod ext;
+mod judge;
 pub mod lifecycle;
 mod limits;
 mod live;
@@ -72,13 +75,15 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
-pub use apollo_storage::{ListVersion, StorageError, TaskCursor, TaskQuery};
+pub use apollo_storage::{ListVersion, OwnerScope, StorageError, TaskCursor, TaskQuery};
 pub use dto::{
-    BlocklistStatus, BudgetStatus, CatalogEntry, Database, EngineStatus, EventKind, ModelLoad,
-    ModelStatus, Preload, RegistryChanges, ReloadReport, StoredCounts, Submitted, TaskCounts,
+    BlocklistStatus, BudgetStatus, CatalogEntry, CatalogJudge, CatalogSet, Database,
+    DeletedSubject, EngineStatus, EventKind, JudgeStatus, ModelLoad, ModelStatus, Preload,
+    RegistryChanges, ReloadReport, StoredCounts, Submitted, TaskCounts,
 };
 pub use error::{EngineError, Overload};
+pub use judge::JudgeState;
 pub use lifecycle::{BLOCKLIST_WRITE_MAX, Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step};
-pub use load_signal::{DEGRADED, LoadSnapshot};
+pub use load_signal::{BulkLoad, DEGRADED, LoadSnapshot};
 pub use webhook::dto::TaskEvent;
 pub use webhook::{WebhookError, WebhookSink};

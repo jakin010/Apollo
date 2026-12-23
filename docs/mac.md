@@ -131,6 +131,14 @@ launchctl print gui/$(id -u)/dev.apollo.server     # state, pid, last exit code
   `drain_delay_secs + drain_timeout_secs + 5`, the time Apollo logs at
   startup.
 
+## Judges
+
+A judge of today decides by rules over the scores of the other models, without
+a language model of its own, so it needs nothing special on a Mac: no device,
+no memory budget and no setting
+([operations.md → Judges](./operations.md#judges)). The models its policy names
+run as their own `device` says.
+
 ## App Nap and sleep
 
 A Mac that sleeps or naps stops serving. Turn both off on a Mac that serves:

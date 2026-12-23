@@ -117,13 +117,22 @@ async fn answer(mut stream: TcpStream, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io;
     use std::time::Instant;
 
-    use apollo_engine::LoadSnapshot;
+    use apollo_config::Config;
+    use apollo_domain::MediaKind;
+    use apollo_domain::plan::PlanChoice;
+    use apollo_domain::privacy::SubjectSecret;
+    use apollo_domain::subject::{Subject, SubjectField};
+    use apollo_domain::task::{RunProfile, WorkClass};
+    use apollo_engine::submit::{ClassifySubmission, Content, JudgeSubmission};
+    use apollo_engine::testing::{Stalled, offline_engine_with_secret};
+    use apollo_engine::{Engine, JudgeState, LoadSnapshot, OwnerScope};
 
     use super::*;
-    use crate::testing::{closed, engine_in, health_config, start_with_agent};
+    use crate::testing::{closed, db_in, engine_in, health_config, start_with_agent};
 
     /// Serve the agent for `lc` on a loopback port, to everyone.
     async fn spawn(lc: &Lifecycle) -> SocketAddr {
@@ -192,6 +201,116 @@ mod tests {
         assert_eq!(ask(addr, b"hello\n").await, "up ready 60%\n");
         assert!(lc.drain());
         assert_eq!(ask(addr, b"").await, "drain\n");
+    }
+
+    /// `profiles` judges a field that `bert` screens, whose folder `{dir}`
+    /// holds no model: it is never loaded.
+    const JUDGED: &str = r#"
+        [app]
+        max_memory = "0"
+        max_pending = 2
+        max_pending_bulk = 1
+        [models.bert]
+        architecture = "bert"
+        path = "{dir}"
+        id2label = { 0 = "ok", 1 = "toxic" }
+        [[plans.classify.stages]]
+        steps = [{ model = "bert" }]
+        [judges.profiles]
+        policy = "profiles.toml"
+        max_queued = 1
+    "#;
+
+    const POLICY: &str = r#"
+        fields = ["bio"]
+        [[screens.text.stages]]
+        steps = [{ model = "bert" }]
+        [[sets]]
+        id = "conduct"
+        kind = "multi"
+        about = "content"
+        [[sets.labels]]
+        id = "harassment"
+        severity = 60
+        review_from = 0.5
+        evidence = [{ model = "bert", label = "toxic", trigger = 0.8 }]
+    "#;
+
+    /// Classify of a text by the plan `classify` as work of `class`.
+    async fn classify(engine: &Engine, class: WorkClass) {
+        let text = engine.uploads().stage(MediaKind::Text, b"hello".to_vec());
+        let submission = ClassifySubmission {
+            plan: PlanChoice::Named("classify".into()),
+            content: Content::Data(text.await.unwrap()),
+            profile: RunProfile::Normal,
+            class,
+            request_id: None,
+            metadata: BTreeMap::new(),
+            expected_blake3: None,
+            expected_size: None,
+        };
+        engine.classify(submission, None).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_bulk_and_judge_limits_keep_the_line_at_100() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = JUDGED.replace("{dir}", &dir.path().to_string_lossy());
+        let mut config = toml.parse::<Config>().unwrap();
+        config.app.cache_dir = Some(dir.path().to_string_lossy().into_owned());
+        let judge = config.judges.get_mut("profiles").unwrap();
+        judge.set_policy_text(POLICY);
+        config.validate().unwrap();
+        let (store, gate) = Stalled::new(Arc::new(db_in(dir.path()).await));
+        // Every run waits before it reaches a model.
+        gate.hold_call("results");
+        let lc = Lifecycle::new();
+        lc.serving();
+        let secret = SubjectSecret::from_file_bytes("1".repeat(32).as_bytes()).unwrap();
+        let engine = offline_engine_with_secret(
+            Arc::new(config),
+            Arc::new(store),
+            None,
+            "n".into(),
+            lc.clone(),
+            Some(secret),
+        )
+        .unwrap();
+        let addr = spawn(&lc).await;
+        let mut load = lc.subscribe_load();
+        let ready = |l: &Arc<LoadSnapshot>| l.judges[0].state == JudgeState::Ready;
+        load.wait_for(ready).await.unwrap();
+
+        classify(&engine, WorkClass::Bulk).await;
+        let bio = SubjectField {
+            name: "bio".parse().unwrap(),
+            text: "hello".into(),
+        };
+        let judged = JudgeSubmission {
+            judge: "profiles".parse().unwrap(),
+            subject_key: "user-1".to_string().try_into().unwrap(),
+            subject: Subject {
+                fields: vec![bio],
+                ..Subject::default()
+            },
+            metadata: BTreeMap::new(),
+            passthrough: BTreeMap::new(),
+            request_id: None,
+            deadline_seconds: None,
+        };
+        let judged = engine.judge(judged, None, &OwnerScope::All).await;
+        judged.unwrap();
+        let full = |l: &Arc<LoadSnapshot>| {
+            l.bulk.in_flight == l.bulk.max_pending && l.judges[0].queued == l.judges[0].max_queued
+        };
+        let sample = load.wait_for(full).await.unwrap().clone();
+        assert!(!sample.overloaded);
+        assert_eq!(ask(addr, b"").await, "up ready 100%\n");
+
+        // One interactive task of the two it may have.
+        classify(&engine, WorkClass::Interactive).await;
+        load.wait_for(|l| l.in_flight == 1).await.unwrap();
+        assert_eq!(ask(addr, b"").await, "up ready 50%\n");
     }
 
     #[tokio::test]

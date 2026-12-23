@@ -6,6 +6,7 @@ use anyhow::{Context, anyhow};
 
 use super::process::is_alive;
 use super::state_dir::pid_path;
+use crate::ext::IoErrorExt;
 
 /// Holds the PID file for as long as the server runs: an exclusive lock on
 /// it tells a second start that this one is alive, and dropping it removes
@@ -49,7 +50,7 @@ impl PidFile {
             match locked {
                 Ok(()) => {}
                 Err(fs::TryLockError::WouldBlock) => return Err(Self::held_by_another(&path)),
-                Err(fs::TryLockError::Error(e)) if Self::locks_unsupported(&e) => {
+                Err(fs::TryLockError::Error(e)) if e.locks_unsupported() => {
                     tracing::warn!(
                         pid_file = %path.display(),
                         error = %e,
@@ -106,7 +107,7 @@ impl PidFile {
             Ok(()) => false,
             Err(fs::TryLockError::WouldBlock) => true,
             // Without locks, the PID is all there is.
-            Err(fs::TryLockError::Error(e)) if Self::locks_unsupported(&e) => {
+            Err(fs::TryLockError::Error(e)) if e.locks_unsupported() => {
                 return Ok(Self::read_at(path)?.filter(|&pid| is_alive(pid)));
             }
             Err(fs::TryLockError::Error(e)) => {
@@ -151,16 +152,6 @@ impl PidFile {
                 path.display()
             ),
         }
-    }
-
-    /// Whether `e` says the file system can't lock files at all (no `flock`,
-    /// or NFS without a lock daemon), rather than that this lock failed.
-    fn locks_unsupported(e: &std::io::Error) -> bool {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ENOLCK) {
-            return true;
-        }
-        e.kind() == std::io::ErrorKind::Unsupported
     }
 
     /// The PID recorded at `path`, if the file exists and holds a valid one.

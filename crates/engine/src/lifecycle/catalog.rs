@@ -1,10 +1,13 @@
-//! The configured models, for `Catalog.Get`.
+//! The configured models and judges, for `Catalog.Get`.
+
+use std::sync::Arc;
 
 use apollo_domain::MediaKind;
 use apollo_domain::model::{ModelInput, ModelLabels};
 
 use super::Engine;
 use crate::dto::catalog_entry::CatalogEntry;
+use crate::dto::catalog_judge::CatalogJudge;
 
 impl Engine {
     /// Every configured model, by name: its architecture, what it reads,
@@ -40,6 +43,21 @@ impl Engine {
                         .get(name)
                         .and_then(|worker| worker.device().spec()),
                 }
+            })
+            .collect()
+    }
+
+    /// Every judge that runs, by name: its state and what its policy file says
+    /// a request can hold, also while the policy waits for labels.
+    pub fn catalog_judges(&self) -> Vec<CatalogJudge> {
+        let secret = self.secret_watch().map(Arc::as_ref);
+        self.live()
+            .judges
+            .all()
+            .into_iter()
+            .map(|(name, judge)| {
+                let state = judge.state(secret, &self.inner.blocklists);
+                CatalogJudge::new(name, state, judge.file())
             })
             .collect()
     }

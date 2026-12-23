@@ -9,7 +9,10 @@ use apollo_engine::lifecycle::Engine;
 use clap::Args;
 
 use super::dto::LabelReport;
-use super::{CalibrationConfig, Curve, Dataset, Example, Labels, Report, Scratch, Search};
+use super::{CalibrationConfig, Dataset, Example, Labels, Report, Search};
+use crate::cli::curve::Curve;
+use crate::cli::logging::init_logging;
+use crate::cli::scratch::Scratch;
 use crate::ext::{InferenceConfigExt, RuntimeBuilderExt};
 
 #[derive(Args)]
@@ -78,18 +81,18 @@ impl CalibrateArgs {
         }
         let roots = dataset.roots();
 
-        let scratch = Scratch::create()?;
+        let scratch = Scratch::create("calibrate")?;
         let cfg = CalibrationConfig::new(
             &config,
             &self.model,
-            &scratch.0,
+            &scratch.path,
             roots.into_iter().collect(),
         )?;
 
         let storage = apollo_storage::store::open(&cfg.0.database)
             .await
             .context("opening the calibration database")?;
-        let engine = Engine::new(Arc::new(cfg.0), storage, None)?;
+        let engine = Engine::for_command(Arc::new(cfg.0), storage, None)?;
         eprintln!("loading {}…", self.model);
         let labels = Labels::load(&engine, &self.model).await?;
 
@@ -189,13 +192,4 @@ fn parse_fraction(s: &str) -> Result<f64, String> {
         Ok(v) if (0.0..=1.0).contains(&v) => Ok(v),
         _ => Err(format!("'{s}' is not a number from 0 to 1")),
     }
-}
-
-fn init_logging() {
-    use tracing_subscriber::{EnvFilter, fmt};
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
 }

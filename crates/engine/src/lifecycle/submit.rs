@@ -1,11 +1,13 @@
-//! Taking a Classify request in.
+//! Taking a Classify or Judge request in.
 
 use std::sync::Arc;
+
+use apollo_storage::OwnerScope;
 
 use super::Engine;
 use crate::Submitted;
 use crate::error::EngineError;
-use crate::submit::ClassifySubmission;
+use crate::submit::{Classified, ClassifySubmission, JudgeSubmission};
 use crate::webhook::ProgressPush;
 
 impl Engine {
@@ -21,6 +23,27 @@ impl Engine {
     ) -> Result<Submitted, EngineError> {
         let live = self.live();
         let classified = self.inner.submit.classify(&live, submission, owner).await;
+        self.submitted(classified)
+    }
+
+    /// Stores `submission` as a Judge task of `owner`, whose sources must be in
+    /// `scope`, and returns its id at once; the rest is as for
+    /// [`Engine::classify`]. A repeat of `owner`'s `request_id` is answered
+    /// before the judge, the policy and the sources are looked at.
+    pub async fn judge(
+        &self, submission: JudgeSubmission, owner: Option<String>, scope: &OwnerScope,
+    ) -> Result<Submitted, EngineError> {
+        let live = self.live();
+        let submit = &self.inner.submit;
+        let judged = submit.judge(&live, submission, owner, scope).await;
+        self.submitted(judged)
+    }
+
+    /// Counts what a submission came to, and pushes a new task's PROGRESS
+    /// events.
+    fn submitted(
+        &self, classified: Result<Classified, EngineError>,
+    ) -> Result<Submitted, EngineError> {
         self.count_submission(classified.as_ref().map(|c| c.existing));
         let classified = classified?;
         if let Some(sink) = self.inner.sink.as_ref().filter(|_| !classified.existing) {
@@ -53,12 +76,14 @@ impl Engine {
             Err(
                 EngineError::UnknownModel(_)
                 | EngineError::UnknownPlan(_)
+                | EngineError::UnknownJudge(_)
+                | EngineError::UnknownSource(_)
                 | EngineError::PlanDisabled(_)
                 | EngineError::Incompatible(_)
                 | EngineError::Config(_)
                 | EngineError::Invalid(_)
                 | EngineError::Precondition(_)
-                | EngineError::RequestConflict(_)
+                | EngineError::RequestConflict { .. }
                 | EngineError::UploadMismatch(_),
             ) => "invalid",
             Err(_) => "error",

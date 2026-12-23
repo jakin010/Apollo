@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use apollo_config::SqliteConfig;
 
+use super::Dump;
 use crate::backends::SqliteStorage;
 
 /// Now on the database's clock, in milliseconds, as the store keeps lease and
@@ -86,6 +87,21 @@ impl SqliteScratch {
         &self.pool
     }
 
+    pub async fn dump(&self) -> Dump {
+        Dump::of_sqlite(&self.pool).await
+    }
+
+    /// The bytes of the database file, once all that was written is in it and
+    /// the write-ahead log is empty.
+    pub async fn file(&self) -> Vec<u8> {
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&self.pool)
+            .await
+            .expect("checkpointing the database");
+        assert_eq!(busy, 0, "a connection kept the checkpoint from finishing");
+        std::fs::read(&self.path).expect("reading the database file")
+    }
+
     /// A task's attempts.
     pub async fn attempts(&self, task_id: &str) -> u32 {
         let attempts: Option<i64> = sqlx::query_scalar("SELECT attempts FROM tasks WHERE id = ?")
@@ -125,6 +141,22 @@ impl SqliteScratch {
         .await
         .expect("expiring a lease");
         assert_eq!(expired.rows_affected(), 1, "the task row");
+    }
+
+    /// Set a task's deadline to `ago` ago on the database clock, whether it
+    /// had one or not.
+    pub async fn pass_deadline(&self, task_id: &str, ago: Duration) {
+        let passed = sqlx::query(concat!(
+            "UPDATE tasks SET deadline_at = ",
+            now_ms!(),
+            " - ? WHERE id = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .expect("passing a deadline");
+        assert_eq!(passed.rows_affected(), 1, "the task row");
     }
 
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and

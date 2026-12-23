@@ -14,9 +14,6 @@ use crate::error::InferenceError;
 use crate::model::ModelSource;
 use crate::{DeviceNumerics, ImageClassifier, ModelFiles};
 
-/// Per-label keep threshold for flat mode when the config doesn't set one.
-const DEFAULT_THRESHOLD: f32 = 0.5;
-
 /// A loaded SigLIP classifier: the model, the precomputed (L2-normalized) prompt
 /// embeddings, the learned scale/bias, and the selection mode.
 pub(crate) struct SiglipClassifier {
@@ -69,10 +66,7 @@ impl SiglipClassifier {
                 (
                     tax.prompts.clone(),
                     Mode::Taxonomy {
-                        // Unlike flat mode (where the threshold is the selection
-                        // mechanism), taxonomy historically returned every child; an
-                        // unset threshold preserves that (0.0 keeps everything).
-                        threshold: cfg.score_threshold.unwrap_or(0.0),
+                        threshold: cfg.score_threshold(),
                         max_results: cfg.max_results,
                         children: tax.children.clone(),
                     },
@@ -94,7 +88,7 @@ impl SiglipClassifier {
                 (
                     Self::build_prompts(&cfg.labels, cfg.prompt_template.as_deref()),
                     Mode::Flat {
-                        threshold: cfg.score_threshold.unwrap_or(DEFAULT_THRESHOLD),
+                        threshold: cfg.score_threshold(),
                         max_results: cfg.max_results,
                     },
                     Label::indexed(&cfg.labels),

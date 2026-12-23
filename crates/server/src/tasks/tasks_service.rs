@@ -1,10 +1,12 @@
 //! gRPC `Tasks` service: `Classify` and `ClassifyStream` (one input, one
-//! task), `Get`, `Watch`, `List`, `Cancel` and `Delete`.
+//! task), `Judge` (one subject, one task), `Get`, `Watch`, `List`, `Cancel`,
+//! `Delete` and `DeleteSubject` (the judge tasks about one subject).
 //!
 //! With authentication enabled, a task belongs to the token subject that
 //! submitted it: reads, cancels and deletes from any other subject (unless
 //! it is in the `admin` scope) answer `NOT_FOUND`, exactly as for an unknown
-//! id; `List` lists only the caller's own tasks.
+//! id, and so does a source of another subject on `Judge`; `List` lists and
+//! `DeleteSubject` deletes only the caller's own tasks.
 
 use std::pin::Pin;
 use std::time::Duration;
@@ -17,12 +19,13 @@ use apollo_engine::EngineError;
 use apollo_engine::lifecycle::Engine;
 use apollo_proto::tasks_server::{Tasks, TasksServer};
 use apollo_proto::{
-    CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteTaskRequest, GetTaskRequest,
-    ListTasksReply, ListTasksRequest, Task, WatchEvent, WatchTaskRequest,
+    CancelTaskRequest, ClassifyChunk, ClassifyRequest, DeleteSubjectReply, DeleteSubjectRequest,
+    DeleteTaskRequest, GetTaskRequest, JudgeRequest, ListTasksReply, ListTasksRequest, Task,
+    WatchEvent, WatchTaskRequest,
 };
 
 use crate::auth::AuthInterceptor;
-use crate::convert::{ListRequest, View, task_to_proto};
+use crate::convert::{self, ListRequest, View, deleted_subject_to_proto, task_to_proto};
 use crate::ext::{EngineErrorExt, RequestExt};
 
 /// How long `Cancel` waits for the task to finish before answering with it
@@ -58,6 +61,16 @@ impl Tasks for TasksService {
         let caller = request.caller();
         let task = self.classify_chunks(caller, request.into_inner()).await?;
         tracing::info!(task = %task.id, "accepted ClassifyStream");
+        Ok(Response::new(task))
+    }
+
+    async fn judge(&self, request: Request<JudgeRequest>) -> Result<Response<Task>, Status> {
+        let caller = request.caller();
+        let scope = request.owner_scope();
+        let task = self
+            .judge_request(caller, &scope, request.into_inner())
+            .await?;
+        tracing::info!(task = %task.id, "accepted Judge");
         Ok(Response::new(task))
     }
 
@@ -126,6 +139,26 @@ impl Tasks for TasksService {
             .await
             .map_err(EngineError::into_status)?;
         Ok(Response::new(task_to_proto(tombstone, View::Default, 0)))
+    }
+
+    async fn delete_subject(
+        &self, request: Request<DeleteSubjectRequest>,
+    ) -> Result<Response<DeleteSubjectReply>, Status> {
+        let scope = request.owner_scope();
+        let convert::DeleteSubjectRequest {
+            subject_key,
+            judge,
+            keep_sources,
+        } = request
+            .into_inner()
+            .try_into()
+            .map_err(Status::invalid_argument)?;
+        let deleted = self
+            .engine
+            .delete_subject(&subject_key, judge, keep_sources, &scope)
+            .await
+            .map_err(EngineError::into_status)?;
+        Ok(Response::new(deleted_subject_to_proto(deleted)))
     }
 }
 

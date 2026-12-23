@@ -14,8 +14,13 @@ pub(crate) trait TaskExt {
     /// The stored form of a `threshold_version`.
     fn threshold_version_to_column(version: Option<u64>) -> Result<Option<i64>>;
 
-    /// A stored `metadata_json` read back: empty when `None`.
-    fn metadata_from_stored(json: Option<&str>) -> Result<BTreeMap<String, String>>;
+    /// A stored deadline, in milliseconds, as [`Task::deadline_at`]: the
+    /// nearest second.
+    fn deadline_from_stored(ms: i64) -> i64;
+
+    /// The stored `metadata_json` of the task `task_id` read back: empty when
+    /// `None`.
+    fn metadata_from_stored(task_id: &str, json: Option<&str>) -> Result<BTreeMap<String, String>>;
 }
 
 impl TaskExt for Task {
@@ -38,9 +43,14 @@ impl TaskExt for Task {
             .map_err(|_| StorageError::Invalid("`threshold_version` is too large to store".into()))
     }
 
-    fn metadata_from_stored(json: Option<&str>) -> Result<BTreeMap<String, String>> {
+    fn deadline_from_stored(ms: i64) -> i64 {
+        ms.saturating_add(500).div_euclid(1000)
+    }
+
+    fn metadata_from_stored(task_id: &str, json: Option<&str>) -> Result<BTreeMap<String, String>> {
         match json {
-            Some(json) => Ok(serde_json::from_str(json)?),
+            Some(json) => serde_json::from_str(json)
+                .map_err(|_| StorageError::unreadable(task_id, "metadata")),
             None => Ok(BTreeMap::new()),
         }
     }

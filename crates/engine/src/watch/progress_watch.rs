@@ -25,7 +25,7 @@ pub(crate) type QueuePosition = Arc<dyn Fn(&Task) -> u32 + Send + Sync>;
 
 /// A stored change to a task, announced to its watchers once per write: the
 /// slots one `write_batch` wrote, each with whether it has finished, or none
-/// for a change to the task row alone (a state move, a cancel, a finish).
+/// for any other change (a state move, a cancel, a finish, cleared results).
 #[derive(Debug, Clone)]
 pub(crate) struct WatchBump {
     pub(crate) task_id: Arc<str>,
@@ -44,7 +44,7 @@ impl WatchBump {
         }
     }
 
-    /// The bump of a write to the task row alone.
+    /// The bump of a change that wrote no slot.
     pub(crate) fn task(task_id: &str) -> Self {
         Self {
             task_id: Arc::from(task_id),

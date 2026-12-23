@@ -20,6 +20,8 @@ pub(super) enum Call {
     FinishTask(String, TaskState, bool),
     /// With whether this call deleted it.
     DeleteTask(String, bool),
+    /// The judge tasks of a subject made tombstones (logged when any were).
+    FenceSubject(Vec<String>),
     /// A claim of the task, with its attempts if it won.
     Claim(String, Option<u32>),
     /// Claims handed back, with how many were still held.
@@ -42,6 +44,9 @@ pub(super) enum Call {
     /// A value of the task stored in the content cache, with whether it was
     /// written.
     CacheStore(String, bool),
+    /// A read of the task's sources and their copies, which a judge makes
+    /// before it finishes (holdable; not logged).
+    TaskRefs(String),
     /// A read of this blocklist's header, which every load and sync pass of
     /// the list starts with (holdable; not logged).
     BlocklistHeader(String),
@@ -61,18 +66,20 @@ impl Call {
             | Call::MarkDelivered(id, _)
             | Call::ReleaseEvent(id, _)
             | Call::Webhook(id, ..)
-            | Call::CacheStore(id, _) => Some(id),
+            | Call::CacheStore(id, _)
+            | Call::TaskRefs(id) => Some(id),
             Call::Release(_)
             | Call::Renew(_)
             | Call::Claimable
             | Call::ClaimEvents(_)
+            | Call::FenceSubject(_)
             | Call::CacheLookup(..)
             | Call::BlocklistHeader(_) => None,
         }
     }
 
-    /// Whether `task` was written, claimed or delivered by this call: a
-    /// create, or a write, claim or delivery that landed.
+    /// Whether `task` was written, fenced, claimed or delivered by this call:
+    /// a create, or a write, fence, claim or delivery that landed.
     pub(super) fn changed(&self, task: &str) -> bool {
         let landed = match self {
             Call::CreateTask(_) => true,
@@ -84,13 +91,16 @@ impl Call {
             | Call::MarkDelivered(_, written)
             | Call::CacheStore(_, written) => *written,
             Call::Claim(_, attempts) => attempts.is_some(),
-            Call::ClaimEvents(ids) => return ids.iter().any(|id| id == task),
+            Call::ClaimEvents(ids) | Call::FenceSubject(ids) => {
+                return ids.iter().any(|id| id == task);
+            }
             Call::Release(_)
             | Call::Renew(_)
             | Call::Claimable
             | Call::ReleaseEvent(..)
             | Call::Webhook(..)
             | Call::CacheLookup(..)
+            | Call::TaskRefs(_)
             | Call::BlocklistHeader(_) => false,
         };
         landed && self.task() == Some(task)

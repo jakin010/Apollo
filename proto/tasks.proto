@@ -10,11 +10,14 @@ import "google/protobuf/timestamp.proto";
 //
 // A Classify task runs one plan over one input: a configured plan (by name),
 // or a list of models that run together as one stage. Each step of the plan
-// gives one StepResult. Requests the server can check at once (an unknown
-// plan or model, a model that cannot take the input's kind, bad metadata) are
-// refused with INVALID_ARGUMENT before anything is queued. Failures while the
-// task runs (an unfetchable URL, an inference error) are reported on the task
-// and its results instead.
+// gives one StepResult. A Judge task runs one configured judge over one
+// subject, such as a profile with its posts, and gives a Judgement.
+//
+// Requests the server can check at once (an unknown plan or model, a model that
+// cannot take the input's kind, a field or role the judge doesn't declare, bad
+// metadata) are refused with INVALID_ARGUMENT before anything is queued.
+// Failures while the task runs (an unfetchable URL, an inference error) are
+// reported on the task and its results instead.
 //
 // With authentication enabled, a task belongs to the token subject that
 // submitted it; other callers (except admins) get NOT_FOUND for it, exactly as
@@ -30,6 +33,15 @@ service Tasks {
   // `init`; every following one carries `data` in order. Returns like
   // Classify.
   rpc ClassifyStream (stream ClassifyChunk) returns (Task);
+
+  // Submit one subject to a judge. Its media are given as finished Classify
+  // tasks, which the caller must be able to read: another one is NOT_FOUND.
+  // Returns like Classify. FAILED_PRECONDITION: the judge isn't configured, a
+  // source hasn't ended or lacks a result the judge's policy insists on, or the
+  // request_id can't be used again. UNAVAILABLE: the judge can't take work for
+  // now. RESOURCE_EXHAUSTED: the judge has too many unfinished tasks, or the
+  // server is short of memory.
+  rpc Judge (JudgeRequest) returns (Task);
 
   // A task's state and results.
   rpc Get (GetTaskRequest) returns (Task);
@@ -49,6 +61,26 @@ service Tasks {
   // tombstone (state DELETED, no results) keeping the task id and
   // request_id. Deleting a deleted task returns the tombstone again.
   rpc Delete (DeleteTaskRequest) returns (Task);
+
+  // Delete your Judge tasks about one subject, as Delete does each of them:
+  // those of one judge, also one that is no longer configured, or of every
+  // judge. Admins delete every caller's. The sources of those tasks are
+  // deleted too, also ones another Judge task used, unless `keep_sources` is
+  // set. An unknown key deletes nothing and is no error.
+  //
+  // Repeat a call that gave no answer or an error such as UNAVAILABLE, and one
+  // whose reply has `more` set.
+  //
+  // These can't be found by the key, so delete them by their task ids: sources
+  // an earlier call kept, sources of a Judge task that was deleted with Delete
+  // or has expired, and media whose Judge request was refused or never sent.
+  // Nor can Judge tasks made under an earlier subject secret of the server,
+  // which `earlier_secret_tasks` counts.
+  //
+  // FAILED_PRECONDITION: the server has no subject secret. UNAVAILABLE: its
+  // secret isn't the one the database accepts, or the database didn't answer in
+  // time.
+  rpc DeleteSubject (DeleteSubjectRequest) returns (DeleteSubjectReply);
 }
 
 // ---------------------------------- enums ------------------------------------
@@ -68,12 +100,15 @@ enum RunProfile {
 enum TaskView {
   // Same as DEFAULT.
   TASK_VIEW_UNSPECIFIED = 0;
-  // Every result, a scan's per-sample results left out.
+  // Every result, a scan's per-sample results left out. A Judge task comes
+  // with its judgement and without results.
   TASK_VIEW_DEFAULT = 1;
-  // Everything, including every classified sample.
+  // Everything, including every classified sample, and a Judge task's results:
+  // one per classifier that ran over a text.
   TASK_VIEW_FULL = 2;
   // As DEFAULT, with `triggered` and `segments` worked out again against the
-  // thresholds in force now instead of those the task finished under.
+  // thresholds in force now instead of those the task finished under. A Judge
+  // task is as in DEFAULT.
   TASK_VIEW_CURRENT_THRESHOLDS = 3;
 }
 
@@ -101,6 +136,13 @@ message ClassifyRequest {
   // Echoed back unchanged on the task and in webhooks, e.g. your own record
   // id. At most 16 entries; keys up to 64 bytes, values up to 512.
   map<string, string> metadata = 7;
+  // BULK is for work that can wait, such as classifying the media of a
+  // subject before judging it. Waiting interactive work mostly starts first,
+  // and only so much bulk work runs at once. Bulk work is queued under a limit
+  // of its own, so a full bulk queue refuses no interactive request. Unset is
+  // INTERACTIVE. Every caller may set it. A repeat of a request_id with
+  // another class is a repeat with other content.
+  WorkClass class = 8;
 }
 
 // One input: what kind it is, and where its content comes from. Text cannot
@@ -149,6 +191,8 @@ message ClassifyStreamInit {
   // fewer once the stream ends, refuse it with INVALID_ARGUMENT. 0 = not
   // checked.
   uint64 expected_size = 9;
+  // As in ClassifyRequest: BULK for work that can wait, unset is INTERACTIVE.
+  WorkClass class = 10;
 }
 
 // One message of a ClassifyStream: `init` first, then `data` chunks in order.
@@ -157,6 +201,72 @@ message ClassifyChunk {
     ClassifyStreamInit init = 1;
     bytes data = 2;
   }
+}
+
+// One subject to judge: its text fields, its parts, and facts about it.
+message JudgeRequest {
+  // The judge to run, by its configured name.
+  string judge = 1;
+  // Your key for the subject; DeleteSubjectRequest takes the same. Required.
+  string subject_key = 2;
+  // In your order, which breaks ties in the review order.
+  repeated SubjectField fields = 3;
+  repeated Part parts = 4;
+  map<string, AttributeValue> attributes = 5;
+  // Echoed back unchanged on the task and in webhooks.
+  map<string, string> metadata = 6;
+  // Returned in webhooks only.
+  map<string, string> passthrough = 7;
+  // Idempotency key, as in ClassifyRequest.
+  string request_id = 8;
+  // Wait up to this many seconds for the task to finish before returning, as
+  // in ClassifyRequest.
+  uint32 wait_seconds = 9;
+  // The task fails when it has not finished after this many seconds. 0 = the
+  // judge's default.
+  uint32 deadline_seconds = 10;
+}
+
+// A text of the subject, under a name the judge's policy declares.
+message SubjectField {
+  string name = 1;
+  string text = 2;
+}
+
+// Something that belongs to the subject, such as a post, a comment or a
+// photo.
+message Part {
+  // Your id for the part.
+  string id = 1;
+  // A role the judge's policy declares.
+  string role = 2;
+  // The part this one belongs to, by its id; empty for none.
+  string parent_id = 3;
+  google.protobuf.Timestamp created_at = 4;
+  oneof content {
+    string text = 5;
+    // The id of a finished Classify task of an image or a video.
+    string task_ref = 6;
+  }
+}
+
+// A typed fact about the subject.
+message AttributeValue {
+  oneof value {
+    int64 integer = 1;
+    double number = 2;
+    bool boolean = 3;
+    string text = 4;
+  }
+}
+
+message DeleteSubjectRequest {
+  // The key the Judge requests gave: 1 to 256 bytes.
+  string subject_key = 1;
+  // Empty = every judge.
+  string judge = 2;
+  // Delete only Judge tasks, not the Classify tasks their parts refer to.
+  bool keep_sources = 3;
 }
 
 message GetTaskRequest {
@@ -198,6 +308,18 @@ message ListTasksReply {
   repeated Task tasks = 1;
   // Pass as `page_token` for the next page; empty on the last page.
   string next_page_token = 2;
+}
+
+message DeleteSubjectReply {
+  // The Judge tasks this call deleted.
+  repeated string task_ids = 1;
+  // The sources this call deleted.
+  repeated string source_ids = 2;
+  // Something was left: call again.
+  bool more = 3;
+  // How many of the caller's Judge tasks were made under an earlier secret, so
+  // they can't be matched to a key.
+  uint64 earlier_secret_tasks = 4;
 }
 
 // One message of a Watch stream.

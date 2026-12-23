@@ -10,7 +10,8 @@ use super::Engine;
 use super::engine::Inner;
 use crate::dto::{ModelLoad, Preload};
 use crate::limits::memory;
-use crate::load_signal::{Contact, Inputs, Sampler};
+use crate::load_signal::{BulkLoad, Contact, Inputs, Sampler};
+use crate::status::StatusReader;
 
 /// How often the load is sampled.
 const PERIOD: Duration = Duration::from_secs(1);
@@ -60,10 +61,12 @@ impl Engine {
     }
 
     /// What the sampler reads, with `memory_used` bytes in use: the new
-    /// path's tasks in flight overall and by model, the pinned models'
-    /// first loads, and on a shared database the contact with it, counted
-    /// as in touch since `started` until a call to it first answers or
-    /// fails, and the `[app].max_concurrent` run slots.
+    /// path's interactive tasks in flight overall and by model, the pinned
+    /// models' first loads, and on a shared database the contact with it,
+    /// counted as in touch since `started` until a call to it first answers or
+    /// fails, the `[app].max_concurrent` run slots and what interactive runs
+    /// take of them, the bulk work apart, and the judges as [`Engine::status`]
+    /// shows them.
     pub(super) fn load_inputs(
         &self, memory_used: Option<u64>, started: std::time::Instant,
     ) -> Inputs {
@@ -107,14 +110,30 @@ impl Engine {
                 })
             })
             .collect();
+        let slots = inner.scheduler.run_slots().snapshot();
+        let counters = inner.metrics.counters();
+        let judges = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
+            .with_secret_watch(self.secret_watch())
+            .judges(&taken);
         Inputs {
             in_flight: taken.in_flight,
             max_pending: live.max_pending,
-            slots: inner.scheduler.run_slots().snapshot(),
+            slots: (
+                slots.total,
+                slots.interactive.busy,
+                slots.interactive.waiting,
+            ),
+            bulk: BulkLoad {
+                in_flight: taken.bulk,
+                max_pending: live.max_pending_bulk,
+                slots_busy: slots.bulk.busy,
+                slots_waiting: slots.bulk.waiting,
+            },
             memory,
             degraded_at: live.config.health.degraded_at,
             contact,
             models,
+            judges,
             generation: live.generation,
             restart_required: live.restart_required.clone(),
         }

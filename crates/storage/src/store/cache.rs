@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 
 use apollo_domain::value::Value;
@@ -23,6 +25,13 @@ pub trait CacheStore: Send + Sync {
     async fn cache_lookup(
         &self, content_hash: &str, model: &str, sr1: &str, fresh_after: i64,
     ) -> Result<Option<Value>>;
+
+    /// The hits of [`CacheStore::cache_lookup`] for each of `content_hashes`,
+    /// by content hash, in one read. A miss is absent; an empty list reads
+    /// nothing. One output that can't be read fails the call.
+    async fn cache_lookup_many(
+        &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<BTreeMap<String, Value>>;
 
     /// Stores `output` under the key while `task_id`'s claim is `fence`.
     /// Returns whether it wrote: `false` for a stale or cleared claim, or a

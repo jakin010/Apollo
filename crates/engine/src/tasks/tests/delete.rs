@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::TaskInput;
+use apollo_storage::testing::StorageTestExt;
 
 use super::fixture::{NODE, finished, idle, node, plant, ppm, processing, stalled, tiny};
 use crate::error::EngineError;
@@ -116,10 +116,7 @@ async fn a_delete_leaves_an_upload_outside_this_nodes_upload_folder() {
         path: elsewhere.clone(),
         kind: MediaKind::Image,
     };
-    store
-        .create_task(&task, &TaskInput::new(input), None, None)
-        .await
-        .unwrap();
+    store.create_plain(&task, input, None).await;
     let (_scheduler, tasks) = node(
         Arc::clone(&store),
         Arc::clone(&store),

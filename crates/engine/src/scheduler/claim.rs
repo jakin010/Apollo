@@ -1,24 +1,31 @@
 //! Claiming the tasks nobody holds, and running a claimed task.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::task::{Task, TaskState};
+use apollo_domain::cancel::CancelToken;
+use apollo_domain::subject::JudgeName;
+use apollo_domain::task::{Task, TaskKind, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, TaskError};
-use apollo_storage::dto::{Claimable, PendingEvent, TaskCursor};
+use apollo_storage::dto::{Claim, ClaimQuery, Claimable, PendingEvent, TaskCursor};
 use apollo_storage::{ClaimMode, Delivery, Fence, StorageError};
 use tokio::task::JoinHandle;
 
 use super::drain::Scope;
-use super::{Registered, Scheduler};
+use super::takeover::PassTime;
+use super::{Registered, RunLease, RunSlot, Scheduler, StopCause};
+use crate::admission::Reservation;
 use crate::error::{EngineError, Overload};
+use crate::judge::Judge;
+use crate::lifecycle::Phase;
 use crate::live::Live;
-use crate::runner::{PlanRun, RunEnd};
+use crate::runner::{RunEnd, TaskRun};
 
 /// Candidates read per page of a claim pass.
 pub(super) const PAGE: usize = 64;
 
-/// Pages a claim pass reads at most on a shared database (a forced one reads
-/// them all).
+/// Pages a claim pass reads at most (a forced one, at a start on SQLite,
+/// reads them all).
 pub(super) const PASS_PAGES: usize = 4;
 
 /// How often a run whose store failed is tried, its claim kept, before its
@@ -32,34 +39,60 @@ const RETRY_AFTER: Duration = Duration::from_millis(250);
 enum Taken {
     Yes,
     No,
-    /// No room for more work: the pass ends.
-    Full,
+    /// No room for tasks of this class: the pass goes on for the other.
+    NoRoom(WorkClass),
+    /// Memory in use is over its limit, or a drain began: the pass ends.
+    End,
 }
 
 impl Scheduler {
-    /// One claim pass: claims and starts the tasks this node may take,
-    /// oldest first, up to its room, and returns the ids taken. On a shared
-    /// database those are the tasks never claimed or handed back and, once
-    /// this node is settled (see [`Scheduler::claim_mode`]), those whose
-    /// lease lapsed: a takeover. Such a pass reads [`PASS_PAGES`] pages at
-    /// most, each read waiting a lease at most, and leaves another node's
-    /// pinned task to its node for the pin's grace. On a database only this
-    /// process uses (SQLite, at startup) every unfinished task is taken,
-    /// whoever held it. One pass runs at a time.
+    /// The claim pass of a start: claims and starts the tasks this node may
+    /// take, oldest first, up to its room, and returns the ids taken. On a
+    /// database only this process uses (SQLite) those are all the unfinished
+    /// ones, whoever held them, so no claim may be this process's own yet.
+    /// On a shared one it is a [`Scheduler::later_pass`].
+    ///
+    /// A later pass takes the tasks never claimed or handed back and, on a
+    /// shared database once this node is settled (see
+    /// [`Scheduler::claim_mode`]), those whose lease lapsed: a takeover. It
+    /// reads [`PASS_PAGES`] pages at most, each read waiting a lease at most,
+    /// and leaves another node's pinned task to its node for the pin's grace
+    /// ([`Scheduler::pin_grace`]). One pass runs at a time.
     ///
     /// A task this node takes that it didn't admit takes a place in its
-    /// admission: under the limits for new work on a shared database, unless
-    /// its input is local here (it was admitted here before), its cancel was
-    /// requested, or the takeover fails it; as resumed, whatever the limits,
-    /// after a restart.
+    /// admission: under the limits for new work, unless its input is local
+    /// here (it was admitted here before), its cancel was requested, or the
+    /// takeover fails it; as resumed, whatever the limits, at a start on a
+    /// database only this process uses.
+    ///
+    /// Every pass starts out asking for both classes of work. At the first
+    /// refusal by a class's limit it stops asking for that class: later pages
+    /// leave its tasks out, and those on the page at hand are left unread,
+    /// except the ones that may need no room. It goes on with neither class
+    /// too: a task whose cancel was requested, say, still comes back. A
+    /// model's limit only leaves the task at hand, unless `[app].max_pending`
+    /// is reached too, and the memory limit ends the pass.
+    ///
+    /// A judge's task takes a place under its judge's own limit only, and the
+    /// tasks of a judge that is full, or can't run here because the database
+    /// doesn't accept this node's subject secret, are left out; other work goes
+    /// on, and a page that holds nothing else doesn't count as one read. On a
+    /// shared database this node takes such a task all the same once nobody has
+    /// held it for half the grace, so no instance without the judge fails it.
     ///
     /// A takeover reruns the task under its stored revision, keeping the
     /// steps an earlier run finished. It fails the task instead when its
     /// input is local to a node gone for longer than the pin's grace, when
     /// it crashed its holders more than [`MAX_RESUME_ATTEMPTS`] times, or
     /// when nobody has held it for that long and this node lacks a model it
-    /// needs; a task this node lacks a model for is otherwise left out of
-    /// its passes for a while, for an instance that has it.
+    /// needs or its judge; a task this node lacks one for is otherwise left
+    /// out of its passes for a while, for an instance that has it, unless its
+    /// cancel is requested or its deadline passes meanwhile. A passed deadline
+    /// fails the task before any of these is looked at, and a requested cancel
+    /// comes before the deadline. Where no other instance exists, a task
+    /// whose judge is missing fails at once, one that lacks a model runs up to
+    /// it, and an input pinned to another node is read like any other: it is
+    /// this machine's, under an earlier name.
     ///
     /// A node that drains or stops takes nothing, and one drained by hand
     /// only its own pinned tasks, reading every page for them: nobody else
@@ -70,15 +103,26 @@ impl Scheduler {
     ///
     /// [`MAX_RESUME_ATTEMPTS`]: super::takeover::MAX_RESUME_ATTEMPTS
     pub(crate) async fn claim_pass(&self) -> Result<Vec<String>, EngineError> {
+        self.pass(PassTime::Start).await
+    }
+
+    /// A claim pass at any time after the start's
+    /// ([`Scheduler::claim_pass`]): it takes no claim this process may hold.
+    pub(super) async fn later_pass(&self) -> Result<Vec<String>, EngineError> {
+        self.pass(PassTime::Later).await
+    }
+
+    async fn pass(&self, time: PassTime) -> Result<Vec<String>, EngineError> {
         let _pass = self.shared.takeover.pass.lock().await;
         let mut taken = Vec::new();
         let Some(scope) = self.scope() else {
             return Ok(taken);
         };
-        let mode = self.claim_mode();
+        let mode = self.claim_mode(time);
         let mut after: Option<TaskCursor> = None;
         let mut looked_again = false;
         let mut pages = 0;
+        let mut full: Vec<WorkClass> = Vec::new();
         // A pinned pass leaves out what it won't take, so it reads to the
         // end: its own tasks may sit behind more than a pass's pages.
         let all_pages = mode == ClaimMode::Force || scope == Scope::Pinned;
@@ -86,12 +130,25 @@ impl Scheduler {
             if (!all_pages && pages == PASS_PAGES) || !self.taking(scope) {
                 break;
             }
-            let mut skip = self.unrunnable_tasks();
-            skip.extend(self.runs().iter().map(|r| r.task_id.clone()));
+            let judges = self.live().judges.all();
+            let query = ClaimQuery {
+                running: self.runs().iter().map(|r| r.task_id.clone()).collect(),
+                unrunnable: self.unrunnable_tasks(),
+                after: after.clone(),
+                interactive: !full.contains(&WorkClass::Interactive),
+                bulk: !full.contains(&WorkClass::Bulk),
+                judges_with_room: judges
+                    .iter()
+                    .filter(|(name, judge)| self.judge_has_room(name, judge))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+                judges_here: judges.into_iter().map(|(name, _)| name).collect(),
+                ..ClaimQuery::new(mode, &self.shared.node, self.pin_grace(), PAGE)
+            };
             let sent = Instant::now();
             // Only a read, so a drain may drop it.
             let page = tokio::select! {
-                page = self.candidates(mode, &skip, after.as_ref(), PAGE) => page?,
+                page = self.candidates(&query) => page?,
                 () = self.until_not_taking(scope) => return Ok(taken),
             };
             // A read that took this long may have waited out an outage, and a
@@ -107,7 +164,10 @@ impl Scheduler {
                     () = self.until_not_taking(scope) => return Ok(taken),
                 }
             }
-            pages += 1;
+            // With no other instance a full judge's tasks come back as well.
+            if !page.iter().all(|c| self.waits_for_judge(c, mode)) {
+                pages += 1;
+            }
             let Some(last) = page.last() else { break };
             after = Some(TaskCursor {
                 created_at: last.created_at,
@@ -121,10 +181,17 @@ impl Scheduler {
                 if scope == Scope::Pinned && !candidate.pinned_here {
                     continue;
                 }
+                if full.contains(&candidate.class) && self.needs_room(&candidate) {
+                    continue;
+                }
+                if self.waits_for_judge(&candidate, mode) {
+                    continue;
+                }
                 match self.claim(&candidate, mode, scope).await {
                     Taken::Yes => taken.push(candidate.id),
                     Taken::No => {}
-                    Taken::Full => return Ok(taken),
+                    Taken::NoRoom(class) => full.push(class),
+                    Taken::End => return Ok(taken),
                 }
             }
             if last_page {
@@ -134,12 +201,76 @@ impl Scheduler {
         Ok(taken)
     }
 
+    /// Whether `candidate` is only taken with room for its class, as far as
+    /// its row tells: a Classify to run, not to end (cancelled, overdue), that
+    /// wasn't admitted here before. On a shared database one nobody has held
+    /// for the grace may need none: its input may be gone, or its model
+    /// missing everywhere, and it is then failed.
+    fn needs_room(&self, candidate: &Claimable) -> bool {
+        let may_only_fail =
+            self.shared.store.shared() && (candidate.stale || candidate.abandoned_pin.is_some());
+        candidate.kind == TaskKind::Classify
+            && candidate.state != TaskState::Cancelled
+            && !candidate.past_deadline
+            && !candidate.pinned_here
+            && !may_only_fail
+    }
+
+    /// Whether this node can take one more task of `judge`, named `name`. An
+    /// accepted task brings its policy and copies along, so a problem with the
+    /// judge's policy or blocklists doesn't matter.
+    fn judge_has_room(&self, name: &JudgeName, judge: &Judge) -> bool {
+        self.services.secret_accepted() && !self.shared.admission.judge_full(name, judge)
+    }
+
+    /// Whether `candidate` is left because its judge, configured here, has no
+    /// room for it now.
+    fn waits_for_judge(&self, candidate: &Claimable, mode: ClaimMode) -> bool {
+        let needs_none = mode == ClaimMode::Force
+            || candidate.state == TaskState::Cancelled
+            || candidate.past_deadline
+            || self.long_unheld(candidate);
+        let Some(name) = candidate.judge.as_ref().filter(|_| !needs_none) else {
+            return false;
+        };
+        let judge = self.live().judges.get(name);
+        judge.is_some_and(|judge| !self.judge_has_room(name, &judge))
+    }
+
+    /// Whether `candidate` is a judge's task that others may soon fail for want
+    /// of its judge.
+    fn long_unheld(&self, candidate: &Claimable) -> bool {
+        self.shared.store.shared() && candidate.kind == TaskKind::Judge && candidate.half_grace
+    }
+
+    /// The place `task` takes in the admission on `live`: whatever the limits
+    /// when `resumed`.
+    fn admit(
+        &self, live: &Live, task: &Task, models: &[String], resumed: bool,
+    ) -> Result<Reservation, EngineError> {
+        let admission = &self.shared.admission;
+        let Some(name) = &task.judge else {
+            // One of a judge that names none is only failed by its run.
+            return if resumed || task.kind == TaskKind::Judge {
+                Ok(admission.admit_resumed(task.class, models))
+            } else {
+                admission.admit(live, task.class, models)
+            };
+        };
+        match live.judges.get(name).filter(|_| !resumed) {
+            Some(judge) => admission.admit_judge(live, name, &judge),
+            None => Ok(admission.admit_resumed_judge(name)),
+        }
+    }
+
     /// Claims and starts one candidate, if this node may, or fails it if a
     /// takeover can only fail it. A drain (see [`Scheduler::claim_pass`])
-    /// ends it with [`Taken::Full`].
+    /// ends it with [`Taken::End`].
     async fn claim(&self, candidate: &Claimable, mode: ClaimMode, scope: Scope) -> Taken {
         let shared = &self.shared;
         let force = mode == ClaimMode::Force;
+        // Whether another instance may have what this one lacks.
+        let others = shared.store.shared();
         // A cancelled task only needs finishing, as cancelled: no plan, input
         // or room needed.
         let finishing = candidate.state == TaskState::Cancelled;
@@ -147,11 +278,11 @@ impl Scheduler {
         let abandoned = candidate
             .abandoned_pin
             .as_deref()
-            .filter(|_| !force && !finishing);
+            .filter(|_| others && !finishing);
         // Only a read, so a drain may drop it.
         let read = tokio::select! {
             read = shared.store.get_task(&candidate.id) => read,
-            () = self.until_not_taking(scope) => return Taken::Full,
+            () = self.until_not_taking(scope) => return Taken::End,
         };
         let task = match read {
             Ok(Some(task)) => task,
@@ -161,81 +292,80 @@ impl Scheduler {
                 return Taken::No;
             }
         };
-        let cancel = apollo_domain::cancel::CancelToken::new();
+        let cancel = CancelToken::new();
         let live = self.live();
-        let reading = PlanRun::new(
-            shared.store.as_ref(),
-            &live,
-            &task,
-            Fence::Unchecked,
-            &cancel,
-            &shared.uploads,
-            &self.services,
-        );
+        let reading = self.task_run(Arc::clone(&live), &task, Fence::Unchecked, &cancel);
+        // Only ended, whatever it needs.
+        let ending = finishing || candidate.past_deadline || abandoned.is_some();
         // A plan that can't be read takes a place for the task alone, and
         // its run fails the task.
-        let plan = if finishing || abandoned.is_some() {
+        let plan = if ending {
             None
         } else {
-            match reading.plan().await {
-                Ok(plan) => Some(plan),
-                Err(e) => {
-                    tracing::warn!(task = %task.id, error = %e, "could not read a task's plan");
+            reading.plan().await.unwrap_or_else(|e| {
+                tracing::warn!(task = %task.id, error = %e, "could not read a task's plan");
+                None
+            })
+        };
+        // Something the task needs is not here: left for an instance that has
+        // it, unless nobody has held it for longer than the grace (none has,
+        // then) or there is no other instance.
+        let missing = if ending {
+            None
+        } else {
+            match reading.missing(plan.as_ref(), others).await {
+                Ok(missing) => missing,
+                Err(e) if Self::fails_the_task(&e) => {
+                    tracing::warn!(task = %task.id, error = %e, "a task can't run anywhere; its run will fail it");
                     None
                 }
-            }
-        };
-        // A task nobody can run here: left for an instance that can, unless
-        // nobody has held it for longer than the grace (none can, then).
-        let mut unrunnable = None;
-        if let Some(plan) = plan.as_ref().filter(|_| !force) {
-            match reading.missing_model(plan).await {
-                Ok(None) => {}
-                Ok(Some(model)) if !candidate.stale => {
-                    tracing::info!(task = %task.id, model, "a model the task needs is not configured here; leaving it for another instance");
-                    self.leave_unrunnable(&task.id);
-                    return Taken::No;
-                }
-                Ok(Some(model)) => unrunnable = Some(model),
                 Err(e) => {
                     tracing::warn!(task = %task.id, error = %e, "could not read a task's results to claim it");
                     return Taken::No;
                 }
             }
+        };
+        if let Some(missing) = missing.as_ref().filter(|_| others && !candidate.stale) {
+            tracing::info!(task = %task.id, %missing, "what the task needs is not configured here; leaving it for another instance");
+            self.leave_unrunnable(&task.id);
+            return Taken::No;
         }
-        let models: Vec<String> = plan
-            .as_ref()
-            .map(|plan| plan.models().into_iter().map(ToString::to_string).collect())
-            .unwrap_or_default();
+        let models = reading.models(plan.as_ref());
         let resumed = force
-            || finishing
-            || abandoned.is_some()
-            || unrunnable.is_some()
-            || candidate.pinned_here;
-        let reservation = if resumed {
-            shared.admission.admit_resumed(&models)
-        } else {
-            match shared.admission.admit(&live, &models) {
-                Ok(reservation) => reservation,
-                Err(EngineError::Overloaded {
-                    reason: Overload::Model,
-                    ..
-                }) => return Taken::No,
-                Err(_) => return Taken::Full,
+            || ending
+            || missing.is_some()
+            || candidate.pinned_here
+            || self.long_unheld(candidate);
+        let reservation = match self.admit(&live, &task, &models, resumed) {
+            Ok(reservation) => reservation,
+            Err(EngineError::Overloaded { reason, .. }) => {
+                return match reason {
+                    Overload::Queue | Overload::Bulk => Taken::NoRoom(task.class),
+                    // A full model is reported ahead of a full queue.
+                    Overload::Model if shared.admission.taken().interactive_full(&live) => {
+                        Taken::NoRoom(task.class)
+                    }
+                    Overload::Model | Overload::Judge => Taken::No,
+                    Overload::Memory => Taken::End,
+                };
             }
+            Err(_) => return Taken::End,
         };
         // Not once a drain has begun meanwhile.
         if !self.taking(scope) {
-            return Taken::Full;
+            return Taken::End;
         }
         let token = uuid::Uuid::new_v4().to_string();
         let sent = Instant::now();
-        let attempts = match shared
+        let Claim {
+            attempts,
+            deadline_in,
+        } = match shared
             .store
             .claim_task(&task.id, &self.lease(&token), mode, self.pin_grace())
             .await
         {
-            Ok(Some(attempts)) => attempts,
+            Ok(Some(claim)) => claim,
             // Claimed by another first, or changed meanwhile.
             Ok(None) => return Taken::No,
             Err(e) => {
@@ -244,18 +374,24 @@ impl Scheduler {
             }
         };
         shared.admission.hold(&task.id, reservation);
-        let registered = self.register(&task.id, token, sent, candidate.pinned_here);
+        let mut registered = self.register(&task.id, token, sent, candidate.pinned_here);
+        // The cancel comes before the deadline: the first cause stays.
         if finishing {
-            registered.lease.cancel.cancel();
-        } else if let Some(error) = self
-            .takeover_failure(&task, abandoned, unrunnable.as_deref(), attempts)
-            .await
+            registered.lease.stop(StopCause::Cancelled);
+        }
+        if let Some(left) = deadline_in {
+            registered.arm_deadline(left);
+        }
+        if !finishing
+            && let Some(error) = self
+                .takeover_failure(&registered.lease, &task, abandoned, missing, attempts)
+                .await
         {
             if !self.taking(scope) {
                 // Failing it takes a few writes: once draining, it is handed
                 // back instead, for the next taker to fail.
                 self.hand_back_later(&registered.lease);
-                return Taken::Full;
+                return Taken::End;
             }
             self.fail_taken(&registered, &task, error).await;
             return Taken::No;
@@ -270,7 +406,7 @@ impl Scheduler {
         tokio::spawn(async move { scheduler.run(registered).await })
     }
 
-    /// Runs the claimed task as a [`PlanRun`] of its stored revision under
+    /// Runs the claimed task as a [`TaskRun`] of its stored revision under
     /// its claim, and finishes it as the run ended. Its places in the
     /// admission are given back however the run ends.
     ///
@@ -326,12 +462,25 @@ impl Scheduler {
     async fn run_task(&self, registered: &Registered, task: &Task) -> Result<(), EngineError> {
         let shared = &self.shared;
         let lease = &registered.lease;
-        // One of the `[app].max_concurrent` slots, held until the task is
-        // finished; a run cancelled (or whose claim is lost) while it waits
-        // needs none. The task stays queued meanwhile, its claim renewed, so
-        // a drain hands it back as a run that hasn't begun.
-        let _slot = self.run_slots.acquire(&lease.cancel).await;
-        if !lease.cancel.is_cancelled()
+        // The secret a judge needs, then one of the `[app].max_concurrent`
+        // slots, which the run holds until
+        // its task is finished; a run stopped while it waits leaves its line
+        // and needs none. The task stays queued meanwhile, its claim renewed,
+        // so a drain hands it back as a run that hasn't begun.
+        let slot = tokio::select! {
+            biased;
+            () = lease.stopped() => None,
+            slot = self.run_slot(task) => {
+                if slot.is_none() {
+                    tracing::info!(task = %task.id, "draining: handing back a judge's task that waits for its subject secret");
+                    // The drain waits for this run, so for the hand-back too.
+                    let _ = self.hand_back_now(lease.held()).await;
+                    return Ok(());
+                }
+                slot
+            }
+        };
+        if lease.stop_cause().is_none()
             && !shared
                 .store
                 .set_task_state(&task.id, TaskState::Processing, lease.fence())
@@ -344,27 +493,17 @@ impl Scheduler {
         lease.start();
         // The run starts and finishes on one snapshot, whatever a reload
         // swaps in meanwhile.
-        let live = self.live();
-        let run = PlanRun::new(
-            shared.store.as_ref(),
-            &live,
-            task,
-            lease.fence(),
-            &lease.cancel,
-            &shared.uploads,
-            &self.services,
-        );
-        // A task cancelled before its run is finished as cancelled without
+        let run = self
+            .task_run(self.live(), task, lease.fence(), &lease.cancel)
+            .with_slot(slot);
+        // A task cancelled or overdue before its run is finished without
         // reading its plan or input.
-        let outcome = if lease.cancel.is_cancelled() {
+        let outcome = if lease.stop_cause().is_some() {
             Ok(RunEnd::Cancelled)
         } else {
-            run.run().await
+            run.run(lease.stopped()).await
         };
         let end = match outcome {
-            // Stopped because the claim is gone: whatever it ended as, it
-            // has nothing to finish.
-            Ok(_) if lease.lost() => RunEnd::Lost,
             Ok(end) => end,
             Err(e) if Self::fails_the_task(&e) => {
                 tracing::warn!(task = %task.id, error = %e, "the task can't run anywhere; failing it");
@@ -372,41 +511,83 @@ impl Scheduler {
             }
             Err(e) => return Err(e),
         };
-        self.finish(registered, task, end, &live).await
+        self.finish(lease, &run, end).await
+    }
+
+    /// A run slot for `task`. A judge's waits first until the database accepts
+    /// this node's subject secret, and holds no slot meanwhile; one whose judge
+    /// isn't configured here only fails, and needs no secret. `None` when a
+    /// stop's drain began while it waits for the secret, which may never come.
+    async fn run_slot(&self, task: &Task) -> Option<RunSlot> {
+        let judge = task.judge.as_ref();
+        let judges = judge.is_some_and(|name| self.live().judges.get(name).is_some());
+        loop {
+            if judges {
+                tokio::select! {
+                    biased;
+                    () = self.services.until_secret_accepted() => {}
+                    () = self.lifecycle.reached(Phase::Draining) => return None,
+                }
+            }
+            let slot = self.run_slots.acquire(task.class).await;
+            // Another secret may have been accepted while it stood in line.
+            if !judges || self.services.secret_accepted() {
+                return Some(slot);
+            }
+        }
+    }
+
+    /// A run of `task` on `live`, without a slot.
+    fn task_run<'a>(
+        &'a self, live: Arc<Live>, task: &'a Task, fence: Fence<'a>, cancel: &'a CancelToken,
+    ) -> TaskRun<'a> {
+        let shared = &self.shared;
+        TaskRun::new(
+            shared.store.as_ref(),
+            live,
+            task,
+            fence,
+            cancel,
+            &shared.uploads,
+            &self.services,
+        )
     }
 
     /// Finishes `task`, claimed under `registered`, as its run `end`ed, and
     /// delivers its FINISHED event from here when this node claimed it. A
     /// finish that fails hands the claim back.
     pub(super) async fn finish_run(&self, registered: &Registered, task: &Task, end: RunEnd) {
-        if let Err(e) = self.finish(registered, task, end, &self.live()).await {
+        let lease = &registered.lease;
+        let run = self.task_run(self.live(), task, lease.fence(), &lease.cancel);
+        if let Err(e) = self.finish(lease, &run, end).await {
             tracing::warn!(task = %task.id, error = %e, "could not finish a task; handing it back");
             self.give_up(registered);
         }
     }
 
-    /// [`Scheduler::finish_run`] on `live`, the error left to the caller.
+    /// [`Scheduler::finish_run`] on `run`, held under `lease`, the error left
+    /// to the caller. Every end of a run goes through here, so a lost claim
+    /// and a passed deadline ([`RunLease::end`]) hold for all of them, and a
+    /// judge's outcomes and deadline misses are counted once, where the finish
+    /// was written.
     async fn finish(
-        &self, registered: &Registered, task: &Task, end: RunEnd, live: &Live,
+        &self, lease: &RunLease, run: &TaskRun<'_>, end: RunEnd,
     ) -> Result<(), EngineError> {
-        let shared = &self.shared;
-        let lease = &registered.lease;
-        let run = PlanRun::new(
-            shared.store.as_ref(),
-            live,
-            task,
-            lease.fence(),
-            &lease.cancel,
-            &shared.uploads,
-            &self.services,
-        );
-        let delivery = self.delivery(live);
-        let finished = run.finish(end, &shared.admission, delivery).await?;
+        let end = lease.end(run.task(), end);
+        let expired = matches!(end, RunEnd::Expired(_));
+        let delivery = self.delivery(run.live());
+        let finished = run.finish(end, &self.shared.admission, delivery).await?;
+        if let Some(state) = finished
+            && let Some(name) = &run.task().judge
+            && let Some(judge) = run.live().judges.get(name)
+        {
+            judge.cell.count_finish(state, expired);
+        }
         if let (Some(state), Some(outbox), Delivery::Claim { .. }) =
             (finished, &self.outbox, delivery)
         {
             drop(outbox.deliver(PendingEvent {
-                task_id: task.id.clone(),
+                task_id: run.task().id.clone(),
                 state,
             }));
         }

@@ -18,16 +18,20 @@
 //! ```
 
 mod blocklist;
+mod bulk;
 mod cache;
 mod call;
 mod cancel;
 mod config;
 mod contact;
 mod data;
+mod deadline;
+mod delete_subject;
 mod drain;
 mod fleet;
 mod hold;
 mod instance;
+mod judge;
 mod log;
 mod origin;
 mod probe;
@@ -40,7 +44,7 @@ mod wait;
 mod webhooks;
 
 use call::Call;
-use config::{LEASE, NodeConfig, SHORT_LEASE};
+use config::{JUDGES, LEASE, NodeConfig, SHORT_LEASE};
 use fleet::{Fleet, fleet_test, scratch_fleet_test, shared_fleet_test};
 use hold::{Hold, Holds};
 use instance::Instance;

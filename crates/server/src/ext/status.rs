@@ -1,7 +1,8 @@
 use tonic::Status;
 use tonic::metadata::MetadataValue;
 
-/// Response metadata on an overloaded refusal: `queue`, `memory` or `model`.
+/// Response metadata on an overloaded refusal: `queue`, `memory`, `model`,
+/// `bulk` or `judge`.
 pub(crate) const OVERLOADED_HEADER: &str = "apollo-overloaded";
 
 pub(crate) trait StatusExt {

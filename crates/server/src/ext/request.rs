@@ -1,3 +1,4 @@
+use apollo_engine::OwnerScope;
 use tonic::{Request, Status};
 
 use crate::auth::Caller;
@@ -15,6 +16,11 @@ pub(crate) trait RequestExt {
     /// task (an `admin`-scope caller, or authentication disabled), else the
     /// caller's own.
     fn listed_owner(&self) -> Option<Option<String>>;
+
+    /// The tasks this caller may read, as `Caller::may_access` says of one
+    /// task: every task for an `admin`-scope caller or with authentication
+    /// disabled, else its own.
+    fn owner_scope(&self) -> OwnerScope;
 }
 
 impl<T> RequestExt for Request<T> {
@@ -38,6 +44,44 @@ impl<T> RequestExt for Request<T> {
         match self.extensions().get::<Caller>() {
             Some(c) if !c.scopes.admin => Some(Some(c.subject.clone())),
             _ => None,
+        }
+    }
+
+    fn owner_scope(&self) -> OwnerScope {
+        match self.extensions().get::<Caller>() {
+            Some(c) if !c.scopes.admin => OwnerScope::Owner(c.subject.clone()),
+            _ => OwnerScope::All,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use apollo_domain::task::{RunProfile, Task, TaskKind};
+
+    use super::*;
+    use crate::testing::as_caller;
+
+    #[test]
+    fn a_callers_scope_reaches_the_tasks_it_may_access() {
+        let task = |owner: Option<&str>| {
+            let owner = owner.map(str::to_string);
+            Task::new("t", TaskKind::Classify, "r", RunProfile::Normal, owner)
+        };
+        for (subject, admin, scope) in [
+            (None, false, OwnerScope::All),
+            (Some("ops"), true, OwnerScope::All),
+            (Some("alice"), false, OwnerScope::Owner("alice".into())),
+        ] {
+            let request = as_caller((), subject, admin);
+            assert_eq!(request.owner_scope(), scope, "{subject:?}");
+            for owner in [Some("alice"), Some("bob"), None] {
+                let reached = request.owner_scope().reaches(owner);
+                let may = request
+                    .caller()
+                    .is_none_or(|caller| caller.may_access(&task(owner)));
+                assert_eq!(reached, may, "{subject:?} and {owner:?}");
+            }
         }
     }
 }

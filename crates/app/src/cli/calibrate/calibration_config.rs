@@ -34,6 +34,7 @@ impl CalibrationConfig {
         m.max_pending = 0;
         cfg.models = BTreeMap::from([(model.to_string(), m)]);
         cfg.plans.clear();
+        cfg.judges.clear();
         cfg.webhook = None;
         cfg.metrics.enabled = false;
         cfg.app.max_pending = 0;

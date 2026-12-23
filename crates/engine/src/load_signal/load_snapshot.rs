@@ -1,6 +1,6 @@
 use tokio::time::Instant;
 
-use crate::dto::{Database, ModelLoad};
+use crate::dto::{Database, JudgeStatus, ModelLoad};
 
 /// The reasons an instance can be degraded, in the order they are listed.
 pub const DEGRADED: [&str; 2] = ["load", "database"];
@@ -10,31 +10,50 @@ pub const DEGRADED: [&str; 2] = ["load", "database"];
 pub struct LoadSnapshot {
     /// When it was taken; `None` until the engine takes the first.
     pub sampled_at: Option<Instant>,
-    /// 0 to 1: how close the instance is to refusing work.
+    /// 0 to 1: how close the instance is to refusing interactive work.
     pub utilization: f64,
-    /// Inputs accepted and not finished.
+    /// Interactive tasks accepted and not finished.
     pub in_flight: usize,
     /// `[app].max_pending`; 0 = no limit.
     pub max_pending: usize,
-    /// Concurrency slots: all of them, those in use, and the inputs waiting.
+    /// Concurrency slots: all of them, those interactive runs hold, and the
+    /// interactive runs waiting for one.
     pub slots_total: usize,
     pub slots_busy: usize,
     pub slots_waiting: usize,
-    /// Memory in use over `[app].max_memory`, when both are known.
+    pub bulk: BulkLoad,
+    /// Memory in use over `[app].max_memory`, whatever work uses it, when both
+    /// are known.
     pub memory: Option<f64>,
     /// Degraded for load: utilization reached `[health].degraded_at`.
     pub overloaded: bool,
     pub database: Database,
     /// The models with a worker.
     pub models: Vec<ModelLoad>,
+    /// The judges configured now.
+    pub judges: Vec<JudgeStatus>,
     /// The running config's generation, and the changed settings that wait
     /// for a restart.
     pub generation: u64,
     pub restart_required: Vec<String>,
 }
 
+/// The bulk work of a sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkLoad {
+    /// Bulk Classify tasks accepted and not finished; judges have limits of
+    /// their own.
+    pub in_flight: usize,
+    /// `[app].max_pending_bulk`; 0 = no limit.
+    pub max_pending: usize,
+    /// The slots that bulk Classify tasks and judges hold, and their runs
+    /// waiting for one.
+    pub slots_busy: usize,
+    pub slots_waiting: usize,
+}
+
 impl LoadSnapshot {
-    /// Inputs it would still accept; `None` without a `max_pending`.
+    /// Interactive tasks it would still accept; `None` without a `max_pending`.
     pub fn free(&self) -> Option<usize> {
         (self.max_pending > 0).then(|| self.max_pending.saturating_sub(self.in_flight))
     }

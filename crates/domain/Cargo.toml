@@ -3,11 +3,14 @@ name = "apollo-domain"
 version.workspace = true
 edition.workspace = true
 
-[dependencies]
-serde = { version = "1", features = ["derive"] }
+[features]
+test-util = []
 
-[dev-dependencies]
-serde_json = "1"
+[dependencies]
+blake3 = "1.8"
+serde = { version = "1", features = ["derive"] }
+# `raw_value` gives the text of a stored number, which is then read exactly.
+serde_json = { version = "1", features = ["raw_value"] }
 
 [lints]
 workspace = true

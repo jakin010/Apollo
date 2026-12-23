@@ -1,8 +1,10 @@
+use apollo_domain::TaskState;
 use apollo_domain::task::Task;
-use apollo_domain::{TaskError, TaskState};
 use async_trait::async_trait;
 
-use crate::dto::{DeletedTask, RequestMatch, TaskInput, TaskPage, TaskQuery};
+use crate::dto::{
+    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskInput, TaskPage, TaskQuery,
+};
 use crate::error::Result;
 use crate::{Delivery, Fence, Lease};
 
@@ -21,15 +23,22 @@ pub trait TaskStore: Send + Sync {
     /// [`StorageError::RequestExists`](crate::StorageError::RequestExists)
     /// when its owner already has a task with its `request_id`; a create that
     /// fails leaves the `request_id` free.
+    ///
+    /// `judge` is given for a Judge task only. Its deadline counts from now on
+    /// the database's clock; `task.deadline_at` isn't read. Its refs are
+    /// stored in the same transaction: one whose source is deleted by then
+    /// without its copy, and one whose source is gone (purged) with it. The
+    /// sources' `updated_at` stays.
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<()>;
 
     /// The task without its results (`results` is empty).
     async fn get_task(&self, id: &str) -> Result<Option<Task>>;
 
     /// The task `owner` created with `request_id` (`owner` is `None` for
-    /// tasks submitted without authentication), with its `request_hash`.
+    /// tasks submitted without authentication), also when it is a tombstone.
     async fn task_by_request(
         &self, owner: Option<&str>, request_id: &str,
     ) -> Result<Option<RequestMatch>>;
@@ -57,30 +66,44 @@ pub trait TaskStore: Send + Sync {
     async fn request_cancel(&self, id: &str) -> Result<bool>;
 
     /// Finishes a task that is still `Queued` or `Processing`, while it is
-    /// claimed as `fence` says: sets `state` (`Completed`, `Failed` or
-    /// `Cancelled`), `error`, `threshold_version` and `finished_at`, counts
-    /// one change for its watchers, and writes its one FINISHED outbox row as
-    /// `delivery` says, all in one transaction. With [`Delivery::Off`] the
-    /// row is stored as delivered, so nothing is pending. The first finish
-    /// wins: a task that has finished keeps its state and its row, so a later
-    /// finish (a stale runner, another instance, a cancel) writes nothing.
-    /// Returns whether it was written. Any other `state` is refused with
-    /// [`StorageError::Invalid`](crate::StorageError::Invalid). The claim
-    /// stays until its holder hands it back.
+    /// claimed as `fence` says and the conditions of `finish` hold: sets its
+    /// state, error, threshold version and `finished_at`, stores its
+    /// judgement, counts one change for its watchers, and writes its one
+    /// FINISHED outbox row as `delivery` says, all in one transaction. With
+    /// [`Delivery::Off`] the row is stored as delivered, so nothing is
+    /// pending. The first finish wins: a task that has finished keeps its
+    /// state, judgement and row, so a later finish (a stale runner, another
+    /// instance, a cancel) writes nothing. Anything but
+    /// [`Finished::Written`] wrote nothing. A state a task doesn't finish in
+    /// is refused with [`StorageError::Invalid`](crate::StorageError::Invalid).
+    /// The claim stays until its holder hands it back.
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool>;
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished>;
 
-    /// Deletes a task: removes its input, results, samples and outbox row,
-    /// and the cache entries (content entries and URL hints) of its results'
-    /// content hashes. The task row stays as a tombstone: state
-    /// [`TaskState::Deleted`], keeping its id, owner, request id and
-    /// `created_at`; its metadata, claim, pin and `finished_at` cleared, and
-    /// `updated_at` now (when it was deleted, which retention goes by). With
-    /// its claim cleared, no runner's fenced write lands any more. `None`
-    /// when there is no such task. Idempotent: a tombstone is left as it is
-    /// (`deleted_now: false`).
+    /// Deletes a task: removes its input, results, samples, outbox row,
+    /// judgement and refs, and the cache entries (content entries and URL
+    /// hints) of its results' content hashes, of the texts its results hold
+    /// (the whole text and each part read from a video's frames) and of its
+    /// subject's texts. A stored subject that can't be read is logged and
+    /// doesn't stop the delete.
+    ///
+    /// Every judge the task is a source of loses its copy of it, so a judge
+    /// still running can't finish with that copy
+    /// ([`Finished::CopyGone`]). Those judges change in nothing else: one that
+    /// has finished keeps its judgement and `updated_at`.
+    ///
+    /// The task row stays as a tombstone: state [`TaskState::Deleted`],
+    /// keeping its id, kind, owner, request id, class, revision, profile,
+    /// attempts and `created_at`, and of a Judge task also its judge, its
+    /// subject key hash, its secret id and its request hash, which are keyed.
+    /// Its metadata, error, `threshold_version`, claim, pin, deadline and
+    /// `finished_at` are cleared, and so is a Classify's request hash;
+    /// `updated_at` is now (when it was deleted, which retention goes by).
+    /// With its claim cleared, no runner's fenced write lands any more. `None`
+    /// when there is no such task. Idempotent: the row of a tombstone is left
+    /// as it is, and data still stored for it is removed (`deleted_now: false`
+    /// when there was none).
     ///
     /// SQLite does it in one transaction. SurrealDB makes the tombstone
     /// first, in a small write that a run's frequent writes can't keep
@@ -91,8 +114,9 @@ pub trait TaskStore: Send + Sync {
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>>;
 
     /// Removes finished tasks, and tombstones of deleted ones, last updated
-    /// before `cutoff_unix_secs`, with their input, results, samples and
-    /// outbox rows. Cache entries and plan revisions stay. Returns the number
+    /// before `cutoff_unix_secs`, with their input, results, samples,
+    /// outbox row, judgement and refs. Cache entries, plan revisions and the
+    /// copies judges have of a removed task stay. Returns the number
     /// of tasks removed.
     async fn purge_finished_before(&self, cutoff_unix_secs: i64) -> Result<u64>;
 }

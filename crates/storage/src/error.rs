@@ -1,5 +1,7 @@
 //! Storage error type.
 
+use serde_json::error::Category;
+
 pub(crate) type Result<T> = std::result::Result<T, StorageError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -7,8 +9,10 @@ pub enum StorageError {
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 
+    /// What is wrong with a JSON text and where, without serde's own message:
+    /// that one can quote the value.
     #[error("serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    Serde(String),
 
     #[error("surrealdb error: {0}")]
     Surreal(String),
@@ -52,6 +56,26 @@ pub enum StorageError {
 }
 
 impl StorageError {
+    /// The stored JSON of the task's `part` ("input") doesn't parse. Serde's
+    /// error is left out, as it can quote the stored text.
+    pub(crate) fn unreadable(task_id: &str, part: &str) -> Self {
+        Self::Corrupt(format!("task `{task_id}`: its stored {part} can't be read"))
+    }
+
+    /// The stored id of the subject secret isn't one.
+    pub(crate) fn unreadable_subject_secret_id() -> Self {
+        Self::Corrupt("the stored id of the subject secret can't be read".into())
+    }
+
+    /// This error from reading the task's `part`: JSON that doesn't parse names
+    /// both.
+    pub(crate) fn while_reading(self, task_id: &str, part: &str) -> Self {
+        match self {
+            Self::Serde(_) => Self::unreadable(task_id, part),
+            other => other,
+        }
+    }
+
     /// [`crate::store::TaskStore::set_task_state`] was asked for a terminal
     /// state, which only finishing a task sets.
     pub(crate) fn terminal_state(state: apollo_domain::TaskState) -> Self {
@@ -71,9 +95,45 @@ impl StorageError {
     }
 }
 
+impl From<serde_json::Error> for StorageError {
+    fn from(e: serde_json::Error) -> Self {
+        let what = match e.classify() {
+            Category::Io => "an I/O error",
+            Category::Syntax => "invalid JSON syntax",
+            Category::Data => "JSON of the wrong shape",
+            Category::Eof => "JSON that ends early",
+        };
+        Self::Serde(format!("{what} at line {} column {}", e.line(), e.column()))
+    }
+}
+
 impl From<apollo_domain::BlocklistWriteError> for StorageError {
     fn from(e: apollo_domain::BlocklistWriteError) -> Self {
         Self::Invalid(e.to_string())
+    }
+}
+
+impl From<apollo_domain::task::ParseTaskKindError> for StorageError {
+    fn from(e: apollo_domain::task::ParseTaskKindError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::task::ParseWorkClassError> for StorageError {
+    fn from(e: apollo_domain::task::ParseWorkClassError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::task::ParseRunProfileError> for StorageError {
+    fn from(e: apollo_domain::task::ParseRunProfileError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::subject::ParseJudgeNameError> for StorageError {
+    fn from(e: apollo_domain::subject::ParseJudgeNameError) -> Self {
+        Self::Corrupt(e.to_string())
     }
 }
 

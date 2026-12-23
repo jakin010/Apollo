@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use crate::model::Modality;
 
 /// A submitted input, tagged by modality. URL-bearing inputs carry a [`Url`]
 /// (with optional fallback); `Text` is inline and has neither.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum Input {
     Image(Url),
     Video(Url),
@@ -35,6 +36,17 @@ pub enum MediaKind {
     Text,
 }
 
+impl MediaKind {
+    pub fn modality(self) -> Modality {
+        match self {
+            Self::Image => Modality::Image,
+            Self::Video => Modality::Video,
+            Self::Audio => Modality::Audio,
+            Self::Text => Modality::Text,
+        }
+    }
+}
+
 impl Input {
     /// The modality this input represents.
     pub fn modality(&self) -> Modality {
@@ -43,12 +55,27 @@ impl Input {
             Input::Video(_) => Modality::Video,
             Input::Text(_) => Modality::Text,
             Input::Audio(_) => Modality::Audio,
-            Input::Bytes { kind, .. } => match kind {
-                MediaKind::Image => Modality::Image,
-                MediaKind::Video => Modality::Video,
-                MediaKind::Audio => Modality::Audio,
-                MediaKind::Text => Modality::Text,
-            },
+            Input::Bytes { kind, .. } => kind.modality(),
+        }
+    }
+}
+
+// The text is the caller's: only its size is shown.
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Image(url) => f.debug_tuple("Image").field(url).finish(),
+            Self::Video(url) => f.debug_tuple("Video").field(url).finish(),
+            Self::Text(text) => f
+                .debug_tuple("Text")
+                .field(&format_args!("{} bytes", text.len()))
+                .finish(),
+            Self::Audio(url) => f.debug_tuple("Audio").field(url).finish(),
+            Self::Bytes { path, kind } => f
+                .debug_struct("Bytes")
+                .field("path", path)
+                .field("kind", kind)
+                .finish(),
         }
     }
 }

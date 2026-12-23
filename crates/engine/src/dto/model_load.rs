@@ -7,7 +7,8 @@ pub struct ModelLoad {
     /// `keep_in_memory`: loaded at startup, and readiness waits for it.
     pub pinned: bool,
     pub preload: Preload,
-    /// Inputs in flight that run it, and its `max_pending` (0 = none).
+    /// Interactive inputs in flight that run it, and its `max_pending`
+    /// (0 = none).
     pub admitted: usize,
     pub max_pending: usize,
 }

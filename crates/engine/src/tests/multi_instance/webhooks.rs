@@ -3,6 +3,7 @@
 //! a delivery claim on the database; by another once that instance crashes
 //! and its claim lapses, or once it gave up.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use apollo_domain::TaskState;
@@ -250,6 +251,7 @@ async fn a_refusing_sink_takes_progress_sends_without_using_a_refusal() {
         kind,
         task: task.clone(),
         attempt: 1,
+        passthrough: BTreeMap::new(),
     };
 
     let progress = sink.deliver(&event(EventKind::Progress)).await;

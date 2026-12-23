@@ -2,27 +2,36 @@
 
 use std::time::Duration;
 
+use apollo_domain::subject::JudgeName;
+use apollo_domain::task::TaskKind;
 use apollo_domain::{ErrorKind, TaskError};
 use apollo_media::MediaError;
 
 /// Which limit refused a submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overload {
-    /// `[app].max_pending` inputs are already in flight.
+    /// `[app].max_pending` interactive tasks are already in flight.
     Queue,
     /// The process is over `[app].max_memory`.
     Memory,
-    /// A model's `max_pending` inputs are already in flight.
+    /// A model's `max_pending` interactive tasks are already in flight.
     Model,
+    /// The limit on bulk tasks in flight is reached.
+    Bulk,
+    /// A judge's `max_queued` tasks are already unfinished here.
+    Judge,
 }
 
 impl Overload {
-    /// The name clients and metrics see (`queue`, `memory`, `model`).
+    /// The name clients and metrics see (`queue`, `memory`, `model`,
+    /// `bulk`, `judge`).
     pub fn as_str(self) -> &'static str {
         match self {
             Overload::Queue => "queue",
             Overload::Memory => "memory",
             Overload::Model => "model",
+            Overload::Bulk => "bulk",
+            Overload::Judge => "judge",
         }
     }
 }
@@ -55,6 +64,18 @@ pub enum EngineError {
 
     #[error("unknown task '{0}'")]
     UnknownTask(String),
+
+    /// A source of a subject that isn't stored or that the caller may not
+    /// use; the two read the same.
+    #[error("{0}")]
+    UnknownSource(String),
+
+    #[error("judge `{0}` is not configured")]
+    UnknownJudge(JudgeName),
+
+    /// A judge can't judge for now (say, a blocklist it needs isn't loaded).
+    #[error("judge unavailable: {0}")]
+    JudgeUnavailable(String),
 
     /// Refused for capacity, before anything was stored, so the same request
     /// may be sent to another instance.
@@ -111,9 +132,10 @@ pub enum EngineError {
     #[error("plan `{}` is disabled: {}", .0.plan, .0.problem)]
     PlanDisabled(apollo_config::PlanError),
 
-    /// A repeat of a `request_id` whose task was made from another request.
-    #[error("request_id `{0}` belongs to a classify task with other content")]
-    RequestConflict(String),
+    /// A repeat of a `request_id` whose task, of `kind`, was made from another
+    /// request.
+    #[error("request_id `{request_id}` belongs to a {} task with other content", .kind.as_str())]
+    RequestConflict { request_id: String, kind: TaskKind },
 
     /// An upload whose size or BLAKE3 is not what the request expected.
     #[error("{0}")]
@@ -152,6 +174,24 @@ impl EngineError {
         }
     }
 
+    /// Refused: `limit` bulk tasks are in flight.
+    pub(crate) fn bulk_queue_full(in_flight: usize, limit: usize) -> Self {
+        Self::Overloaded {
+            reason: Overload::Bulk,
+            message: format!("bulk queue full ({in_flight} bulk tasks in flight, limit {limit})"),
+        }
+    }
+
+    /// Refused: the judge has `limit` tasks unfinished here, or more.
+    pub(crate) fn judge_full(judge: &JudgeName, unfinished: usize, limit: usize) -> Self {
+        Self::Overloaded {
+            reason: Overload::Judge,
+            message: format!(
+                "judge `{judge}` is full ({unfinished} tasks unfinished, limit {limit})"
+            ),
+        }
+    }
+
     /// Whether the database didn't answer in time (it may be unreachable).
     pub fn is_storage_timeout(&self) -> bool {
         matches!(
@@ -181,6 +221,9 @@ impl EngineError {
             EngineError::UnknownModel(_)
             | EngineError::Incompatible(_)
             | EngineError::UnknownTask(_)
+            | EngineError::UnknownSource(_)
+            | EngineError::UnknownJudge(_)
+            | EngineError::JudgeUnavailable(_)
             | EngineError::Overloaded { .. }
             | EngineError::Cancelled
             | EngineError::Config(_)
@@ -190,7 +233,7 @@ impl EngineError {
             | EngineError::Precondition(_)
             | EngineError::UnknownPlan(_)
             | EngineError::PlanDisabled(_)
-            | EngineError::RequestConflict(_)
+            | EngineError::RequestConflict { .. }
             | EngineError::UploadMismatch(_)
             | EngineError::ShuttingDown => false,
         }

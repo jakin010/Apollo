@@ -11,6 +11,7 @@ use apollo_proto::{Task, WatchTaskRequest, watch_event};
 use futures::StreamExt;
 use tonic::{Code, Request, Response, Status};
 
+use super::judge::{classified_photo, judge_photo};
 use super::node::{CONFIG, Database, Node};
 use crate::auth::Scopes;
 use crate::testing::{as_caller, as_caller_with};
@@ -138,6 +139,58 @@ async fn another_subjects_task_is_not_found_and_open_to_its_owner_and_the_admin_
             .await
             .unwrap();
         assert_eq!(deleted.get_ref().state(), apollo_proto::TaskState::Deleted);
+        node.idle().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_task_and_a_judges_sources_are_open_to_their_owner_and_the_admin_scope() {
+    Database::on_every_backend(async |db: &Database| {
+        let node = db.judging();
+        let source = classified_photo(&node, Some("alice")).await;
+        let judge = async |request_id: &str, source: &str, subject, admin| {
+            let mut request = judge_photo(request_id, source);
+            request.wait_seconds = 60;
+            node.svc.judge(as_caller(request, subject, admin)).await
+        };
+        let judged = judge("r", &source, Some("alice"), false).await;
+        let judged = judged.unwrap().into_inner();
+        assert_eq!(judged.state(), apollo_proto::TaskState::Completed);
+
+        // Another subject's source reads as one that doesn't exist.
+        let others = judge("r", &source, Some("bob"), false).await.unwrap_err();
+        let missing = judge("r", "no-such", Some("bob"), false).await.unwrap_err();
+        assert_eq!(others.code(), Code::NotFound, "{}", db.name);
+        assert_eq!(others.message(), missing.message());
+        let not_admin = Scopes {
+            admin: false,
+            blocklist: true,
+            calibrator: true,
+        };
+        assert_eq!(
+            refusals(&node, &judged.id, "bob", not_admin).await,
+            [Code::NotFound; 4],
+            "{}",
+            db.name
+        );
+        assert_eq!(state(&node, &judged.id).await, TaskState::Completed);
+        let list = as_caller(ListTasksRequest::default(), Some("bob"), false);
+        let bobs = node.svc.list(list).await.unwrap().into_inner().tasks;
+        assert_eq!(bobs, [], "{}: a refusal stores nothing", db.name);
+
+        // An admin gets the task and uses the source, and so does anyone with
+        // authentication disabled.
+        let got = node.svc.get(as_caller(get(&judged.id), Some("ops"), true));
+        assert_eq!(got.await.unwrap().into_inner(), judged);
+        for (subject, admin) in [(Some("ops"), true), (None, false)] {
+            let task = judge("r", &source, subject, admin).await.unwrap();
+            assert_ne!(id_of(Ok(task)), judged.id);
+        }
+        let request = as_caller(delete(&judged.id), Some("ops"), true);
+        let deleted = node.svc.delete(request).await.unwrap().into_inner();
+        assert_eq!(deleted.state(), apollo_proto::TaskState::Deleted);
+        assert_eq!(deleted.judgement, None);
         node.idle().await;
     })
     .await;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use apollo_config::Config;
 use apollo_domain::model::ModelName;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::RunProfile;
+use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{Input, Label, Url};
 use apollo_engine::lifecycle::{Engine, Lifecycle};
 use apollo_engine::submit::{ClassifySubmission, Content};
@@ -16,9 +16,11 @@ use apollo_inference::testing::{
     REPO, add_to_cache, cache_with, tiny_vit_config, tiny_vit_weights,
 };
 
-use super::dto::{LabelReport, Point};
+use super::dto::LabelReport;
 use super::write::toml_threshold;
-use super::{CalibrationConfig, Curve, Dataset, Example, Kind, Labels, Report, Search};
+use super::{CalibrationConfig, Dataset, Example, Labels, Report, Search};
+use crate::cli::curve::{Curve, Point};
+use crate::cli::file_kind::FileKind;
 
 #[test]
 fn calibration_lifts_the_admission_limits() {
@@ -91,6 +93,29 @@ fn a_plan_naming_another_model_does_not_stop_calibration() {
 }
 
 #[test]
+fn a_judge_whose_policy_names_another_model_does_not_stop_calibration() {
+    let mut config = "[models.nsfw]\narchitecture = \"vit\"\nrepo = \"a/b\"\n\
+    [models.toxicity]\narchitecture = \"bert\"\nrepo = \"c/d\"\n\
+    [judges.profiles]\npolicy = \"policy.toml\"\n"
+        .parse::<Config>()
+        .unwrap();
+    config.judges.get_mut("profiles").unwrap().set_policy_text(
+        "fields = [\"bio\"]\n\
+         [[screens.text.stages]]\nsteps = [{ model = \"toxicity\" }]\n\
+         [[sets]]\nid = \"conduct\"\nkind = \"multi\"\nabout = \"content\"\n\
+         [[sets.labels]]\nid = \"harassment\"\nseverity = 60\n\
+         evidence = [{ model = \"toxicity\", label = \"threat\", trigger = 0.8 }]\n",
+    );
+    config.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CalibrationConfig::new(&config, "nsfw", dir.path(), Vec::new())
+        .unwrap()
+        .0;
+    assert!(cfg.judges.is_empty());
+    cfg.validate().unwrap();
+}
+
+#[test]
 fn a_model_matching_a_database_list_is_refused() {
     let config =
         "[models.hash]\narchitecture = \"pdq\"\nhash_source = \"database\"\nlist = \"known\"\n\
@@ -109,30 +134,14 @@ fn a_model_matching_a_database_list_is_refused() {
 }
 
 #[test]
-fn the_curve_counts_and_rates() {
+fn an_exact_search_adds_the_examples_own_scores() {
     // Positives at 0.9 and 0.6; negatives at 0.7 and 0.1.
     let scored = [(0.9, true), (0.6, true), (0.7, false), (0.1, false)];
-    let points = Curve::new(&scored, &Search::Exact.grid(&scored)).0;
     assert_eq!(
-        points.len(),
+        Search::Exact.grid(&scored).len(),
         19,
         "no fine grid: no positive scores below 0.05"
     );
-    let at = |t: f32| points.iter().find(|p| p.threshold == t).unwrap();
-
-    let p = at(0.5);
-    assert_eq!((p.tp, p.fp, p.fn_, p.tn), (2, 1, 0, 1));
-    assert!((p.precision.unwrap() - 2.0 / 3.0).abs() < 1e-9);
-    assert_eq!(p.recall, Some(1.0));
-    assert_eq!(p.fpr, Some(0.5));
-
-    let p = at(0.8);
-    assert_eq!((p.tp, p.fp, p.fn_, p.tn), (1, 0, 1, 2));
-    assert_eq!(p.precision, Some(1.0));
-    // Exactly at the threshold counts as positive.
-    assert_eq!(at(0.6).tp, 2);
-    // Nothing at or above 0.95 is predicted positive: precision is undefined.
-    assert_eq!(at(0.95).precision, None);
 
     // The search adds the examples' own scores. 0.75 is the lowest
     // threshold that leaves out the negative at 0.7. F1 is highest (0.8)
@@ -293,7 +302,7 @@ fn datasets_load_from_directories_and_manifests() {
     }
     let Dataset { examples, skipped } = Dataset::load(root).unwrap();
     assert_eq!(skipped, 1);
-    let got: Vec<(String, Kind, Vec<String>)> = examples
+    let got: Vec<(String, FileKind, Vec<String>)> = examples
         .iter()
         .map(|e| {
             let name = e.path.file_name().unwrap().to_string_lossy().into_owned();
@@ -303,10 +312,18 @@ fn datasets_load_from_directories_and_manifests() {
     assert_eq!(
         got,
         [
-            ("c.png".to_string(), Kind::Image, vec![]),
-            ("d.txt".to_string(), Kind::Text, vec![]),
-            ("a.jpg".to_string(), Kind::Image, vec!["nsfw".to_string()]),
-            ("b.MP4".to_string(), Kind::Video, vec!["nsfw".to_string()]),
+            ("c.png".to_string(), FileKind::Image, vec![]),
+            ("d.txt".to_string(), FileKind::Text, vec![]),
+            (
+                "a.jpg".to_string(),
+                FileKind::Image,
+                vec!["nsfw".to_string()]
+            ),
+            (
+                "b.MP4".to_string(),
+                FileKind::Video,
+                vec!["nsfw".to_string()]
+            ),
         ]
     );
 
@@ -320,7 +337,7 @@ fn datasets_load_from_directories_and_manifests() {
     assert_eq!(skipped, 0);
     assert_eq!(examples[0].path, root.join("nsfw/a.jpg"));
     assert_eq!(examples[0].labels, ["nsfw", "3"]);
-    assert_eq!(examples[1].kind, Kind::Video);
+    assert_eq!(examples[1].kind, FileKind::Video);
     assert!(examples[1].labels.is_empty());
 }
 
@@ -425,6 +442,7 @@ async fn classify(engine: &Engine, path: &Path, profile: RunProfile) {
             fallback: None,
         })),
         profile,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -480,12 +498,12 @@ async fn a_calibration_run_reads_no_cache_entry_even_when_one_exists() {
         examples: vec![
             Example {
                 path: image.clone(),
-                kind: Kind::Image,
+                kind: FileKind::Image,
                 labels: vec!["nsfw".into()],
             },
             Example {
                 path: data.path().join("gone.ppm"),
-                kind: Kind::Image,
+                kind: FileKind::Image,
                 labels: Vec::new(),
             },
         ],

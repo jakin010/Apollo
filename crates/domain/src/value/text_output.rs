@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Text a model read (OCR) from an image or a video.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextOutput {
     /// All of it: an image's text, or a video's parts joined by newlines.
     pub text: String,
@@ -21,7 +24,7 @@ pub struct TextOutput {
 }
 
 /// Text seen from `start` to `end`: on consecutive sampled frames of a video.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimedText {
     /// First and last sample it was read on, in seconds.
     pub start: f64,
@@ -79,6 +82,62 @@ impl TextOutput {
             blank,
         }
     }
+
+    /// Lowercase-hex BLAKE3 of the whole text.
+    pub fn content_hash(&self) -> String {
+        text_hash(&self.text)
+    }
+
+    /// The hashes results made from this text are cached under: the whole
+    /// text's and each part's (see [`TimedText::content_hash`]).
+    pub fn content_hashes(&self) -> BTreeSet<String> {
+        std::iter::once(self.content_hash())
+            .chain(self.parts.iter().map(TimedText::content_hash))
+            .collect()
+    }
+}
+
+impl TimedText {
+    /// Lowercase-hex BLAKE3 of the text, its times aside.
+    pub fn content_hash(&self) -> String {
+        text_hash(&self.text)
+    }
+}
+
+// The text is what a model read off the subject: only sizes and counts are
+// shown.
+impl fmt::Debug for TextOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            text,
+            language,
+            parts,
+            blank,
+        } = self;
+        f.debug_struct("TextOutput")
+            .field("text", &format_args!("{} bytes", text.len()))
+            .field("language", language)
+            .field("parts", &parts.len())
+            .field("blank", &blank.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for TimedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { start, end, text } = self;
+        f.debug_struct("TimedText")
+            .field("start", start)
+            .field("end", end)
+            .field("text", &format_args!("{} bytes", text.len()))
+            .finish()
+    }
+}
+
+/// Lowercase-hex BLAKE3 of `text`. Cache entries are stored under it, so
+/// another value would orphan them.
+pub fn text_hash(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
 /// `text` with each run of whitespace made one space (a newline stays one

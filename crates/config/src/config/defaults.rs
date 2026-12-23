@@ -80,6 +80,9 @@ pub(crate) fn max_memory() -> String {
 pub(crate) fn max_pending() -> u32 {
     1024
 }
+pub(crate) fn max_pending_bulk() -> u32 {
+    1024
+}
 pub(crate) fn max_download() -> String {
     "512mb".to_string()
 }
@@ -156,10 +159,30 @@ pub(crate) fn max_request_bytes() -> String {
     "4mb".to_string()
 }
 
+pub(crate) fn max_subject_parts() -> u32 {
+    300
+}
+
+pub(crate) fn max_subject_bytes() -> String {
+    "1mb".to_string()
+}
+
 pub(crate) fn blocklist_poll_secs() -> u32 {
     2
 }
 
 pub(crate) fn blocklist_max_entries() -> u64 {
     5_000_000
+}
+
+pub(crate) fn judge_max_queued() -> u32 {
+    64
+}
+
+pub(crate) fn judge_default_deadline_seconds() -> u32 {
+    600
+}
+
+pub(crate) fn judge_max_deadline_seconds() -> u32 {
+    3600
 }

@@ -1,8 +1,12 @@
 mod blocklist;
+mod catalog_judge;
 mod catalog_model;
 mod catalog_reply;
 mod classify_request;
 mod classify_stream_init;
+mod delete_subject;
+mod judge_request;
+mod judgement;
 mod label;
 mod list_request;
 mod progress;

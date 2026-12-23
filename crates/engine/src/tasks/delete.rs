@@ -1,4 +1,6 @@
 use apollo_domain::task::{Task, TaskState};
+use apollo_storage::StorageError;
+use apollo_storage::dto::DeletedTask;
 
 use super::Tasks;
 use crate::error::EngineError;
@@ -22,16 +24,28 @@ impl Tasks {
     }
 
     async fn delete_now(&self, id: &str) -> Result<Task, EngineError> {
+        if self.remove(id).await?.is_none() {
+            return Err(EngineError::UnknownTask(id.to_string()));
+        }
+        self.store
+            .get_task(id)
+            .await?
+            .ok_or_else(|| EngineError::UnknownTask(id.to_string()))
+    }
+
+    /// Deletes the task `id` in the store, stops a run of it here and removes
+    /// its upload staged here. `None` when there is no such task.
+    pub(super) async fn remove(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
         let deleted = match self.store.delete_task(id).await {
             Ok(Some(deleted)) => deleted,
-            Ok(None) => return Err(EngineError::UnknownTask(id.to_string())),
+            Ok(None) => return Ok(None),
             Err(e) => {
                 // It may be a tombstone already, with data left that a repeat
                 // removes: its run here stops now all the same.
                 if self.is_deleted(id).await {
                     self.stop_run(id);
                 }
-                return Err(e.into());
+                return Err(e);
             }
         };
         self.stop_run(id);
@@ -41,22 +55,19 @@ impl Tasks {
         if deleted.deleted_now {
             tracing::info!(task = %id, cache_entries = deleted.cache_entries, "task deleted");
         }
-        self.store
-            .get_task(id)
-            .await?
-            .ok_or_else(|| EngineError::UnknownTask(id.to_string()))
+        Ok(Some(deleted))
     }
 
     /// Stops a run of the deleted task `id` here, and gives back its places
     /// in this node's admission.
-    fn stop_run(&self, id: &str) {
+    pub(super) fn stop_run(&self, id: &str) {
         self.scheduler.lose_run(id);
         self.scheduler.admission().release(id);
     }
 
     /// Whether task `id` is a tombstone, or gone. `false` when the database
     /// can't say.
-    async fn is_deleted(&self, id: &str) -> bool {
+    pub(super) async fn is_deleted(&self, id: &str) -> bool {
         match self.store.get_task(id).await {
             Ok(Some(task)) => task.state == TaskState::Deleted,
             Ok(None) => true,

@@ -31,8 +31,14 @@ pub(crate) trait ConfigExt: Sized {
     /// folder, or the temp folder when there is none, joined with `apollo`.
     fn cache_base(&self) -> PathBuf;
 
+    /// What to warn of when cached results of a judged subject can stay after
+    /// its tasks are gone, where deleting the subject no longer finds them.
+    /// `None` without a judge, with the cache off, or when they can't.
+    fn cache_outlives_subjects(&self) -> Option<String>;
+
     /// `self` with every restart-only setting set back to its value in `running`,
-    /// and the names of those that differed.
+    /// and the names of those that differed. Of `[judges]` that is which judges
+    /// there are; a judge in both configs is the new one.
     fn keep_restart_only(self, running: &Self) -> (Self, Vec<String>);
 }
 
@@ -101,6 +107,28 @@ impl ConfigExt for Config {
         }
     }
 
+    fn cache_outlives_subjects(&self) -> Option<String> {
+        let cache = self.cache.as_ref().filter(|cache| cache.enabled)?;
+        if self.judges.is_empty() {
+            return None;
+        }
+        let Some(ttl) = cache.ttl_secs else {
+            return Some(
+                "`[cache].ttl_secs` is unset: cached results of a judged subject stay after its \
+                 tasks are deleted or expire"
+                    .to_string(),
+            );
+        };
+        let retention = self.database.retention.as_deref()?;
+        let window: apollo_config::Duration = retention.parse().ok()?;
+        (ttl > window.as_secs()).then(|| {
+            format!(
+                "`[cache].ttl_secs` ({ttl} s) is longer than `[database].retention` \
+                 ({retention}): cached results of a judged subject outlive its tasks"
+            )
+        })
+    }
+
     fn keep_restart_only(mut self, running: &Self) -> (Self, Vec<String>) {
         let mut changed = Vec::new();
         macro_rules! keep {
@@ -116,6 +144,7 @@ impl ConfigExt for Config {
         keep!(app.device, "app.device");
         keep!(app.cache_dir, "app.cache_dir");
         keep!(app.max_concurrent, "app.max_concurrent");
+        keep!(app.max_concurrent_bulk, "app.max_concurrent_bulk");
         keep!(app.node_id, "app.node_id");
         keep!(app.config_file, "app.config_file");
         keep!(app.max_connection_age_secs, "app.max_connection_age_secs");
@@ -125,6 +154,10 @@ impl ConfigExt for Config {
         );
         keep!(inference.cpu_threads, "inference.cpu_threads");
         keep!(limits.max_request_bytes, "limits.max_request_bytes");
+        keep!(
+            privacy.subject_key_secret_file,
+            "privacy.subject_key_secret_file"
+        );
         keep!(tls, "tls");
         // `[auth.scopes]` applies on reload; the rest of `[auth]` waits.
         let auth = AuthConfig {
@@ -148,6 +181,22 @@ impl ConfigExt for Config {
         keep!(health.port, "health.port");
         keep!(health.allow, "health.allow");
         keep!(health.agent_port, "health.agent_port");
+        let added = self
+            .judges
+            .keys()
+            .filter(|name| !running.judges.contains_key(*name));
+        let removed = running
+            .judges
+            .keys()
+            .filter(|name| !self.judges.contains_key(*name));
+        let waiting: BTreeSet<String> = added.chain(removed).cloned().collect();
+        for name in waiting {
+            changed.push(format!("judges.{name}"));
+            match running.judges.get(&name) {
+                Some(judge) => self.judges.insert(name, judge.clone()),
+                None => self.judges.remove(&name),
+            };
+        }
         (self, changed)
     }
 }
@@ -182,6 +231,25 @@ mod tests {
         assert_eq!(applied.app.max_concurrent, running.app.max_concurrent);
         // Live settings are applied.
         assert_eq!(applied.app.max_retries, running.app.max_retries + 1);
+    }
+
+    #[test]
+    fn the_bulk_cap_waits_for_a_restart_and_the_bulk_limit_applies() {
+        let unset = "".parse::<Config>().unwrap();
+        let [four, five] = [4, 5].map(|cap| {
+            format!("[app]\nmax_concurrent_bulk = {cap}\nmax_pending_bulk = {cap}\n")
+                .parse::<Config>()
+                .unwrap()
+        });
+        for (new, running) in [(&five, &four), (&four, &unset), (&unset, &four)] {
+            let (applied, changed) = new.clone().keep_restart_only(running);
+            assert_eq!(changed, ["app.max_concurrent_bulk"]);
+            assert_eq!(
+                applied.app.max_concurrent_bulk,
+                running.app.max_concurrent_bulk
+            );
+            assert_eq!(applied.app.max_pending_bulk, new.app.max_pending_bulk);
+        }
     }
 
     #[test]
@@ -262,6 +330,91 @@ mod tests {
             (changed, applied.inference.cpu_threads),
             (vec!["inference.cpu_threads".to_string()], Some(2))
         );
+    }
+
+    #[test]
+    fn the_subject_secret_file_waits_for_a_restart() {
+        let unset = "".parse::<Config>().unwrap();
+        let [one, two] = ["one", "two"].map(|file| {
+            format!("[privacy]\nsubject_key_secret_file = \"{file}\"\n")
+                .parse::<Config>()
+                .unwrap()
+        });
+        for (new, running) in [(&two, &one), (&one, &unset), (&unset, &one)] {
+            let (applied, changed) = new.clone().keep_restart_only(running);
+            assert_eq!(changed, ["privacy.subject_key_secret_file"]);
+            assert_eq!(applied.privacy, running.privacy);
+        }
+        let (_, changed) = one.clone().keep_restart_only(&one);
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    /// Judges `(name, max_queued)`, the policy text differing with it.
+    fn with_judges(judges: &[(&str, u32)]) -> Config {
+        let toml: String = judges
+            .iter()
+            .map(|(name, max)| {
+                format!("[judges.{name}]\npolicy = \"p.toml\"\nmax_queued = {max}\n")
+            })
+            .collect();
+        let mut config = toml.parse::<Config>().unwrap();
+        for judge in config.judges.values_mut() {
+            judge.set_policy_text(format!("policy {}", judge.max_queued));
+        }
+        config
+    }
+
+    #[test]
+    fn a_judge_is_added_or_removed_at_a_restart_and_a_kept_one_changes_at_once() {
+        let running = with_judges(&[("b", 1), ("d", 1)]);
+        for (new, applied, names) in [
+            (vec![("b", 2), ("d", 1)], vec![("b", 2), ("d", 1)], vec![]),
+            (
+                vec![("a", 1), ("b", 2), ("e", 1)],
+                vec![("b", 2), ("d", 1)],
+                vec!["judges.a", "judges.d", "judges.e"],
+            ),
+            (
+                vec![],
+                vec![("b", 1), ("d", 1)],
+                vec!["judges.b", "judges.d"],
+            ),
+        ] {
+            let (config, changed) = with_judges(&new).keep_restart_only(&running);
+            assert_eq!(changed, names, "{new:?}");
+            assert_eq!(config.judges, with_judges(&applied).judges, "{new:?}");
+        }
+        let (config, changed) = running.keep_restart_only(&with_judges(&[]));
+        assert_eq!(changed, ["judges.b", "judges.d"]);
+        assert!(config.judges.is_empty());
+    }
+
+    #[test]
+    fn cached_results_that_can_outlive_a_subject_s_tasks_are_warned_of() {
+        const UNSET: &str = "`[cache].ttl_secs` is unset: cached results of a judged subject \
+                             stay after its tasks are deleted or expire";
+        const LONGER: &str = "`[cache].ttl_secs` (86400 s) is longer than `[database].retention` \
+                              (1h): cached results of a judged subject outlive its tasks";
+        const JUDGE: &str = "[judges.profiles]\npolicy = \"profiles.toml\"\n";
+        const HOUR: &str = "[database]\nretention = \"1h\"\n";
+        for (cache, database, warning) in [
+            ("[cache]\n", "", Some(UNSET)),
+            ("[cache]\n", HOUR, Some(UNSET)),
+            ("[cache]\nttl_secs = 86400\n", HOUR, Some(LONGER)),
+            ("[cache]\nttl_secs = 3600\n", HOUR, None),
+            ("[cache]\nttl_secs = 60\n", HOUR, None),
+            ("[cache]\nttl_secs = 86400\n", "", None),
+            ("[cache]\nenabled = false\n", HOUR, None),
+            ("", HOUR, None),
+        ] {
+            let judged = format!("{cache}{database}{JUDGE}")
+                .parse::<Config>()
+                .unwrap();
+            let given = judged.cache_outlives_subjects();
+            assert_eq!(given.as_deref(), warning, "{cache}{database}");
+            let plain = format!("{cache}{database}").parse::<Config>().unwrap();
+            assert_eq!(plain.cache_outlives_subjects(), None, "{cache}{database}");
+        }
     }
 
     fn with_app_device(device: &str, models: &str) -> Config {

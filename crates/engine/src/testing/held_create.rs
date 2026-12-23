@@ -1,20 +1,27 @@
 //! [`HeldCreate`]: the new [`Storage`] holding its task creates until a test
 //! lets them through.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apollo_domain::slot::Slot;
+use apollo_domain::judgement::Judgement;
+use apollo_domain::model::ModelName;
+use apollo_domain::privacy::{KeyedHash, SecretId};
+use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
-use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskError, TaskState};
+use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claimable, DeletedTask, Held, ListVersion, PendingEvent, Renewal, RequestMatch, SharedKey,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
+    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskInput,
+    TaskPage, TaskQuery, TaskRef, Update,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, RevisionStore,
-    SampleStore, Storage, TaskInputStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
+    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
+    TaskRefStore, TaskStore,
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
@@ -43,14 +50,15 @@ impl HeldCreate {
 #[async_trait::async_trait]
 impl TaskStore for HeldCreate {
     async fn create_task(
-        &self, task: &Task, input: &TaskInput, lease: Option<&Lease<'_>>, pin: Option<&str>,
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
     ) -> Result<(), StorageError> {
         // One permit per write: consumed, not returned.
         self.release.acquire().await.unwrap().forget();
         if self.fail {
             return Err(StorageError::Surreal("create failed".into()));
         }
-        self.inner.create_task(task, input, lease, pin).await
+        self.inner.create_task(task, input, judge, lease, pin).await
     }
     async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {
         self.inner.get_task(id).await
@@ -75,12 +83,9 @@ impl TaskStore for HeldCreate {
         self.inner.request_cancel(id).await
     }
     async fn finish_task(
-        &self, id: &str, state: TaskState, error: Option<&TaskError>,
-        threshold_version: Option<u64>, fence: Fence<'_>, delivery: Delivery<'_>,
-    ) -> Result<bool, StorageError> {
-        self.inner
-            .finish_task(id, state, error, threshold_version, fence, delivery)
-            .await
+        &self, id: &str, fence: Fence<'_>, delivery: Delivery<'_>, finish: &Finish,
+    ) -> Result<Finished, StorageError> {
+        self.inner.finish_task(id, fence, delivery, finish).await
     }
     async fn delete_task(&self, id: &str) -> Result<Option<DeletedTask>, StorageError> {
         self.inner.delete_task(id).await
@@ -94,6 +99,75 @@ impl TaskStore for HeldCreate {
 impl TaskInputStore for HeldCreate {
     async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>, StorageError> {
         self.inner.task_input(task_id).await
+    }
+    async fn passthrough(
+        &self, task_id: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
+        self.inner.passthrough(task_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskRefStore for HeldCreate {
+    async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>, StorageError> {
+        self.inner.task_refs(task_id).await
+    }
+    async fn source_ids(
+        &self, task_id: &str, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.source_ids(task_id, scope).await
+    }
+    async fn source_heads(&self, ids: &[String]) -> Result<Vec<SourceHead>, StorageError> {
+        self.inner.source_heads(ids).await
+    }
+    async fn source_results(
+        &self, ids: &[String], models: &[ModelName],
+    ) -> Result<BTreeMap<String, Vec<SourceStep>>, StorageError> {
+        self.inner.source_results(ids, models).await
+    }
+}
+
+#[async_trait::async_trait]
+impl JudgementStore for HeldCreate {
+    async fn judgement(&self, task_id: &str) -> Result<Option<Judgement>, StorageError> {
+        self.inner.judgement(task_id).await
+    }
+    async fn judgements(
+        &self, task_ids: &[String],
+    ) -> Result<BTreeMap<String, Judgement>, StorageError> {
+        self.inner.judgements(task_ids).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SubjectStore for HeldCreate {
+    async fn fence_subject(
+        &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.fence_subject(hash, judge, scope).await
+    }
+    async fn subject_tasks(
+        &self, hash: &KeyedHash, judge: Option<&JudgeName>, scope: &OwnerScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.subject_tasks(hash, judge, scope).await
+    }
+    async fn tasks_under_other_secrets(
+        &self, secret_id: &SecretId, scope: &OwnerScope,
+    ) -> Result<u64, StorageError> {
+        self.inner.tasks_under_other_secrets(secret_id, scope).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SubjectSecretStore for HeldCreate {
+    async fn secret_id(&self) -> Result<Option<SecretId>, StorageError> {
+        self.inner.secret_id().await
+    }
+    async fn publish_secret_id(&self, id: &SecretId, node: &str) -> Result<SecretId, StorageError> {
+        self.inner.publish_secret_id(id, node).await
+    }
+    async fn replace_secret_id(&self, id: &SecretId, node: &str) -> Result<(), StorageError> {
+        self.inner.replace_secret_id(id, node).await
     }
 }
 
@@ -113,6 +187,11 @@ impl ResultStore for HeldCreate {
         &self, task_id: &str, fence: Fence<'_>, updates: &[(Slot, Update)],
     ) -> Result<bool, StorageError> {
         self.inner.write_batch(task_id, fence, updates).await
+    }
+    async fn clear_results(
+        &self, task_id: &str, fence: Fence<'_>, units: &[Unit],
+    ) -> Result<bool, StorageError> {
+        self.inner.clear_results(task_id, fence, units).await
     }
     async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>, StorageError> {
         self.inner.results(task_id).await
@@ -140,17 +219,12 @@ impl LeaseStore for HeldCreate {
     fn shared(&self) -> bool {
         self.inner.shared()
     }
-    async fn claimable_tasks(
-        &self, mode: ClaimMode, node: &str, skip: &[String], grace: Duration,
-        after: Option<&TaskCursor>, limit: usize,
-    ) -> Result<Vec<Claimable>, StorageError> {
-        self.inner
-            .claimable_tasks(mode, node, skip, grace, after, limit)
-            .await
+    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
+        self.inner.claimable_tasks(query).await
     }
     async fn claim_task(
         &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<u32>, StorageError> {
+    ) -> Result<Option<Claim>, StorageError> {
         self.inner.claim_task(id, lease, mode, grace).await
     }
     async fn renew_claims(
@@ -200,6 +274,13 @@ impl CacheStore for HeldCreate {
     ) -> Result<Option<Value>, StorageError> {
         self.inner
             .cache_lookup(content_hash, model, sr1, fresh_after)
+            .await
+    }
+    async fn cache_lookup_many(
+        &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
+    ) -> Result<BTreeMap<String, Value>, StorageError> {
+        self.inner
+            .cache_lookup_many(content_hashes, model, sr1, fresh_after)
             .await
     }
     async fn cache_store(

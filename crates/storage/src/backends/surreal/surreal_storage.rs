@@ -51,9 +51,9 @@ impl SurrealStorage {
         }
     }
 
-    /// Define the schema where it is missing. Idempotent. Fails with
-    /// [`StorageError::Corrupt`], defining nothing, on a database the
-    /// item-era store wrote: there is no migration from it.
+    /// Define the schema where it is missing and bring an older database up to
+    /// it. Idempotent. Fails with [`StorageError::Corrupt`], defining nothing,
+    /// on a database the item-era store wrote: there is no migration from it.
     pub async fn migrate(&self) -> Result<()> {
         let tables = self.tables().await?;
         if let Some(table) = LEGACY_TABLES

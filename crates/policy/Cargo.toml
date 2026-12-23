@@ -1,0 +1,22 @@
+[package]
+name = "apollo-policy"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-util = []
+
+[dependencies]
+apollo-domain = { path = "../domain" }
+blake3 = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+thiserror = "2"
+
+[dev-dependencies]
+# The pages of docs/, for the test of their samples.
+apollo-domain = { path = "../domain", features = ["test-util"] }
+
+[lints]
+workspace = true

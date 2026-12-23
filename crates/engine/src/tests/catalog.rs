@@ -1,19 +1,27 @@
 //! The engine handle's catalog: each configured model with its labels,
-//! from the config, a labels file, the Hub cache, or pending.
+//! from the config, a labels file, the Hub cache, or pending, and each judge
+//! with what a request to it can hold.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::MediaKind;
+use apollo_domain::judgement::{SetAbout, SetKind};
 use apollo_domain::model::{Architecture, ModelLabels};
+use apollo_domain::subject::AttributeType;
 use apollo_inference::testing::{REPO, cache_with};
 use apollo_inference::{Hub, LabelDownloadError};
 
 use crate::dto::catalog_entry::CatalogEntry;
+use crate::dto::catalog_judge::{CatalogJudge, CatalogSet};
+use crate::judge::JudgeState;
 use crate::lifecycle::Engine;
-use crate::testing::config::config_in;
+use crate::testing::config::{CLASSIFY, JUDGED, config_in, policy_with};
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::{judging, secret, wait_within};
 
 /// The config.json of [`REPO`], with labels 0 = normal and 1 = nsfw.
 const REPO_CONFIG: &[u8] = br#"{"id2label": {"0": "normal", "1": "nsfw"}, "hidden_size": 8}"#;
@@ -266,4 +274,223 @@ async fn test_engines_download_labels_from_a_hub_that_never_reaches_the_network(
         "{fetched:?}"
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A policy over the models of [`JUDGED`] that uses every key the catalog
+/// shows. No list in it is in alphabetical order.
+const EVERY_KEY: &str = r#"
+    fields = ["username", "bio"]
+    roles = ["post", "avatar", "comment"]
+
+    [attributes]
+    verified = "boolean"
+    followers = "integer"
+    signup_country = "text"
+    reply_rate = "number"
+
+    [[screens.text.stages]]
+    steps = [{ model = "bert" }]
+    [screens.image]
+    require = [{ model = "vit" }]
+
+    [[tiers]]
+    name = "review"
+    min_severity = 30
+
+    [[sets]]
+    id = "conduct"
+    kind = "multi"
+    about = "content"
+    [[sets.labels]]
+    id = "nudity"
+    severity = 50
+    review_from = 0.5
+    evidence = [{ model = "vit", label = "nsfw", trigger = 0.85 }]
+    [[sets.labels]]
+    id = "harassment"
+    severity = 60
+    review_from = 0.6
+    evidence = [{ model = "bert", label = "toxic", trigger = 0.8 }]
+
+    [[sets]]
+    id = "account_type"
+    kind = "single"
+    about = "subject"
+    abstain = { id = "unclear", definition = "There is not enough to tell." }
+    [[sets.labels]]
+    id = "person"
+    definition = "One person, posting for themselves."
+    [[sets.labels]]
+    id = "business"
+    definition = "A shop or other company."
+"#;
+
+/// Added to [`JUDGED`]: a judge that waits for labels, one on a database list,
+/// and their models.
+const NOT_READY: &str = r#"
+    [blocklist]
+    poll_secs = 3600
+
+    [models.late]
+    architecture = "vit"
+    repo = "test/late"
+    [models.hash]
+    architecture = "pdq"
+    hash_source = "database"
+    list = "known"
+    emit_hashes = true
+    categories = { 1 = "known" }
+    max_distance = 31
+
+    [judges.waiting]
+    policy = "waiting.toml"
+    [judges.listed]
+    policy = "listed.toml"
+"#;
+
+fn set_policy(config: &mut Config, judge: &str, policy: &str) {
+    config
+        .judges
+        .get_mut(judge)
+        .unwrap()
+        .set_policy_text(policy);
+}
+
+/// The engine over `config` with a subject secret, once the judge `profiles`
+/// is ready.
+async fn judging_engine(config: Config) -> Engine {
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = judging(config, store, secret("1"));
+    let ready = || {
+        let judges = engine.catalog_judges();
+        let profiles = judges.iter().find(|j| j.name.as_str() == "profiles");
+        profiles.unwrap().state == JudgeState::Ready
+    };
+    assert!(wait_within(Duration::from_secs(60), ready).await);
+    engine
+}
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(ToString::to_string).collect()
+}
+
+/// The judge `name` in `state`, under `testing::config::PROFILES_POLICY`.
+fn of_profiles_policy(name: &str, state: JudgeState) -> CatalogJudge {
+    CatalogJudge {
+        name: name.parse().unwrap(),
+        state,
+        fields: vec!["bio".parse().unwrap()],
+        roles: strings(&["post"]),
+        attributes: BTreeMap::new(),
+        sets: vec![CatalogSet {
+            id: "conduct".into(),
+            kind: SetKind::Multi,
+            about: SetAbout::Content,
+            label_ids: strings(&["nudity", "harassment"]),
+            abstain_id: None,
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalog_lists_everything_a_judge_takes_and_answers_with() {
+    let folders = tiny();
+    let mut config = tiny_config(&folders, None, JUDGED);
+    set_policy(&mut config, "profiles", EVERY_KEY);
+    let engine = judging_engine(config).await;
+
+    let expected = CatalogJudge {
+        name: "profiles".parse().unwrap(),
+        state: JudgeState::Ready,
+        fields: vec!["username".parse().unwrap(), "bio".parse().unwrap()],
+        roles: strings(&["post", "avatar", "comment"]),
+        attributes: BTreeMap::from([
+            ("followers".into(), AttributeType::Integer),
+            ("reply_rate".into(), AttributeType::Number),
+            ("signup_country".into(), AttributeType::Text),
+            ("verified".into(), AttributeType::Boolean),
+        ]),
+        sets: vec![
+            CatalogSet {
+                id: "conduct".into(),
+                kind: SetKind::Multi,
+                about: SetAbout::Content,
+                label_ids: strings(&["nudity", "harassment"]),
+                abstain_id: None,
+            },
+            CatalogSet {
+                id: "account_type".into(),
+                kind: SetKind::Single,
+                about: SetAbout::Subject,
+                label_ids: strings(&["person", "business"]),
+                abstain_id: Some("unclear".into()),
+            },
+        ],
+    };
+    assert_eq!(engine.catalog_judges(), [expected]);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_that_waits_for_labels_or_a_blocklist_is_listed_in_full() {
+    let folders = tiny();
+    let mut config = tiny_config(&folders, None, &format!("{JUDGED}{NOT_READY}"));
+    let waiting = policy_with(
+        "model = \"vit\", label = \"nsfw\"",
+        "model = \"late\", label = \"nsfw\"",
+    );
+    set_policy(&mut config, "waiting", &waiting);
+    let listed = policy_with(
+        "require = [{ model = \"vit\" }]",
+        "require = [{ model = \"vit\" }, { model = \"hash\" }]",
+    );
+    set_policy(&mut config, "listed", &listed);
+    let engine = judging_engine(config).await;
+
+    let unavailable = |reason: &str| JudgeState::Unavailable(reason.into());
+    assert_eq!(
+        engine.catalog_judges(),
+        [
+            of_profiles_policy("listed", unavailable("blocklist `known` isn't loaded")),
+            of_profiles_policy("profiles", JudgeState::Ready),
+            of_profiles_policy(
+                "waiting",
+                unavailable("the policy waits for the labels of `late`")
+            ),
+        ]
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_lists_a_judge_s_new_sets_and_no_added_judge() {
+    let folders = tiny();
+    let engine = judging_engine(tiny_config(&folders, None, JUDGED)).await;
+    let before = of_profiles_policy("profiles", JudgeState::Ready);
+    assert_eq!(engine.catalog_judges(), [before]);
+
+    let with_added = format!("{JUDGED}[judges.added]\npolicy = \"added.toml\"\n");
+    let mut config = tiny_config(&folders, None, &with_added);
+    set_policy(&mut config, "profiles", EVERY_KEY);
+    let report = engine.reload(config).await.unwrap();
+    assert_eq!(report.restart_required, ["judges.added"]);
+
+    let judges = engine.catalog_judges();
+    let names: Vec<_> = judges.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(names, ["profiles"]);
+    let sets: Vec<_> = judges[0].sets.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(sets, ["conduct", "account_type"]);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_without_judges_lists_none() {
+    let folders = tiny();
+    let engine = engine(&folders, None, CLASSIFY).await;
+    assert_eq!(engine.catalog_judges(), []);
+    assert_eq!(
+        listed(&engine.catalog()),
+        [("vit", Some(vec![(0, "normal"), (1, "nsfw")]))]
+    );
+    engine.shutdown().await;
 }

@@ -3,11 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::privacy::SubjectSecret;
 use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 
 use crate::error::EngineError;
 use crate::ext::JoinHandleExt;
+use crate::judge::SecretWatch;
 use crate::scheduler::Scheduler;
 use crate::uploads::Uploads;
 
@@ -19,6 +21,9 @@ pub(crate) struct Tasks {
     pub(super) store: Arc<dyn Storage>,
     pub(super) scheduler: Scheduler,
     pub(super) uploads: Uploads,
+    /// The subject secret and the watch on it; `None` on an instance without
+    /// one, which finds no subject.
+    pub(super) secret: Option<(SubjectSecret, Arc<SecretWatch>)>,
 }
 
 impl Tasks {
@@ -27,7 +32,17 @@ impl Tasks {
             store,
             scheduler,
             uploads,
+            secret: None,
         }
+    }
+
+    /// Finds subjects by their keys, hashed with `secret`, which `watch`
+    /// compares with the database's.
+    pub(crate) fn with_secret(
+        mut self, secret: Option<SubjectSecret>, watch: Option<Arc<SecretWatch>>,
+    ) -> Self {
+        self.secret = secret.zip(watch);
+        self
     }
 
     /// `work`, run in a task of its own so a caller that stops waiting

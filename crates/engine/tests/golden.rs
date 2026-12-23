@@ -65,7 +65,8 @@ use apollo_domain::plan::PlanChoice;
 use apollo_engine::testing::fixture::Fixture;
 use apollo_engine::testing::offline_engine;
 use apollo_inference::testing::{
-    AutoOnCpu, COMMIT, DeviceTestRules, TEXT_VOCAB, TestDevice, text_config, text_weights,
+    AutoOnCpu, COMMIT, DeviceTestRules, TEXT_VOCAB, TestDevice, mark_missing, text_config,
+    text_weights,
 };
 use candle_core::Device;
 
@@ -183,13 +184,9 @@ fn add_repo(cache: &Path, repo: &str, files: &Files) {
     for (name, bytes) in files {
         std::fs::write(snapshot.join(name), bytes).unwrap();
     }
-    let missing = folder.join(".no_exist").join(COMMIT);
-    std::fs::create_dir_all(&missing).unwrap();
-    for name in OPTIONAL_FILES {
-        if files.iter().all(|(file, _)| *file != name) {
-            std::fs::write(missing.join(name), b"").unwrap();
-        }
-    }
+    let mut missing = OPTIONAL_FILES.to_vec();
+    missing.retain(|name| files.iter().all(|(file, _)| file != name));
+    mark_missing(cache, repo, &missing);
 }
 
 /// A tiny text model of `architecture` with two outputs: `config.json`,

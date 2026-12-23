@@ -24,7 +24,8 @@ mod weights;
 
 pub use device::{AutoOnCpu, DeviceTestRules, DeviceVerdict, TestDevice};
 pub use fake_hub::{
-    COMMIT, DROP_CONNECTION, FakeHub, REPO, add_to_cache, cache_with, classifier, model,
+    COMMIT, DROP_CONNECTION, FakeHub, REPO, add_to_cache, cache_with, classifier, mark_missing,
+    model,
 };
 pub use folder::{folder_classifier, model_folder};
 pub use paddleocr_vl::{

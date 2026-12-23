@@ -77,24 +77,40 @@ impl StatusReport {
 
         line(String::new());
         let q = &self.queue;
-        let limit = if q.max_pending == 0 {
-            "unlimited".to_string()
-        } else {
-            format!("limit {}", thousands(q.max_pending as u64))
-        };
-        // An older server's report has no slots.
+        // No slots in an older server's report or before the first load sample.
         let slots = if q.slots_total == 0 {
             String::new()
         } else {
             format!(
-                "; {} of {} slots busy, {} waiting",
+                "; {} of {} slots busy with them, {} waiting",
                 q.slots_busy, q.slots_total, q.slots_waiting
             )
         };
         line(format!(
-            "queue      {} items in flight ({limit}){slots}",
+            "queue      {} {}items in flight ({}){slots}",
             thousands(q.items_in_flight as u64),
+            if self.bulk.is_some() {
+                "interactive "
+            } else {
+                ""
+            },
+            limit(q.max_pending)
         ));
+        if let Some(b) = &self.bulk {
+            let slots = if q.slots_total == 0 {
+                String::new()
+            } else {
+                format!(
+                    "; {} of {} slots busy with them and judges, {} waiting",
+                    b.slots_busy, q.slots_total, b.slots_waiting
+                )
+            };
+            line(format!(
+                "bulk       {} items in flight ({}){slots}",
+                thousands(b.items_in_flight as u64),
+                limit(b.max_pending)
+            ));
+        }
         if let Some(l) = &self.load {
             let degraded = if l.degraded.is_empty() {
                 String::new()
@@ -144,6 +160,42 @@ impl StatusReport {
                 n => format!("; {} failed syncs", thousands(n)),
             };
             line(format!("blocklist  {} — {copy}{stored}{failures}", b.list));
+        }
+        for j in &self.judges {
+            let reason = match &j.reason {
+                Some(reason) => format!(": {reason}"),
+                None => String::new(),
+            };
+            let policy = match &j.policy_revision {
+                Some(revision) => format!(", policy {}", revision.get(..8).unwrap_or(revision)),
+                None => String::new(),
+            };
+            let misses = match j.deadline_misses {
+                0 => String::new(),
+                1 => ", 1 deadline miss".to_string(),
+                n => format!(", {} deadline misses", thousands(n)),
+            };
+            // An older server's report has no counts.
+            let tasks = if j.max_queued == 0 {
+                String::new()
+            } else {
+                format!(
+                    "{} {} queued (limit {}), {} running{misses}",
+                    if j.reason.is_some() { ';' } else { ',' },
+                    thousands(j.queued as u64),
+                    thousands(j.max_queued as u64),
+                    thousands(j.running as u64)
+                )
+            };
+            line(format!(
+                "judge      {} — {}{reason}{tasks}{policy}",
+                j.name, j.state
+            ));
+        }
+        for j in &self.judges {
+            for warning in &j.warnings {
+                line(format!("judge      {} — warning: {warning}", j.name));
+            }
         }
         for p in &self.disabled_plans {
             line(format!("plan       {} — disabled: {}", p.name, p.reason));
@@ -260,6 +312,14 @@ fn used_of(used: Option<u64>, limit: Option<u64>) -> String {
 
 /// What `apollo status` shows for counts the database did not answer in time.
 const UNAVAILABLE: &str = "database unavailable";
+
+/// `limit 1,024`, or `unlimited` for 0.
+fn limit(max_pending: usize) -> String {
+    match max_pending {
+        0 => "unlimited".to_string(),
+        n => format!("limit {}", thousands(n as u64)),
+    }
+}
 
 /// Images per second: one decimal below 100, whole numbers above.
 fn rate(r: f64) -> String {

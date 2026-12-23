@@ -5,15 +5,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, StepState, TaskState};
+use apollo_domain::task::{RunProfile, StepState, TaskState, WorkClass};
 use apollo_domain::{ErrorKind, MediaKind};
 use apollo_storage::Lease;
 use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_revision, ppm, result_states,
-    scheduler, shared_store, stalled, tiny, tiny_with_webhooks, until,
+    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, judging, places, plant, plant_bulk,
+    plant_pinned_judge, plant_revision, ppm, result_states, scheduler, screened_by, shared_store,
+    stalled, submit_to, tiny, tiny_with_webhooks, until, watched_secret,
 };
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
@@ -21,6 +22,9 @@ use crate::live::Live;
 use crate::metrics::Metrics;
 use crate::scheduler::Scheduler;
 use crate::submit::{ClassifySubmission, Content, Submit};
+use crate::testing::config::{CLASSIFY, JUDGED};
+use crate::testing::live::TinyLive;
+use crate::testing::plant_judge;
 use crate::testing::recorder::Recorder;
 use crate::testing::store::Scratch;
 use crate::uploads::Uploads;
@@ -34,22 +38,13 @@ fn submit_and_scheduler(store: &Arc<dyn Storage>, live: &Arc<Live>) -> (Submit, 
     let scheduler = Scheduler::new(
         Arc::clone(store),
         Arc::clone(live),
-        admission.clone(),
+        admission,
         uploads.dir().to_path_buf(),
         NODE,
         PROCESS,
         LONG,
     );
-    let submit = Submit::new(
-        Arc::clone(store),
-        uploads,
-        admission,
-        NODE,
-        PROCESS,
-        LONG,
-        Arc::new(scheduler.clone()),
-    );
-    (submit, scheduler)
+    (submit_to(store, live, &scheduler), scheduler)
 }
 
 async fn image_submission(submit: &Submit) -> ClassifySubmission {
@@ -62,6 +57,7 @@ async fn image_submission(submit: &Submit) -> ClassifySubmission {
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(staged),
         profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
@@ -92,6 +88,40 @@ async fn a_submitted_task_runs_under_the_claim_its_submission_took() {
             "its place is given back"
         );
         assert_eq!(scratch.attempts(&classified.id).await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pass_leaves_a_submission_that_is_stored_and_not_registered_yet() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, _folders) = tiny("");
+        let inner = scratch.store();
+        let (_, scheduler) = submit_and_scheduler(&inner, &live);
+        // The create lands, and its answer is late.
+        let (store, gate) = stalled(Arc::clone(&inner), false);
+        let submit = submit_to(&store, &live, &scheduler);
+        let submission = image_submission(&submit).await;
+        gate.shut_after("create_task", true);
+        let classifying = tokio::spawn({
+            let live = Arc::clone(&live);
+            async move { submit.classify(&live, submission, None).await }
+        });
+        assert!(until(Duration::from_secs(30), || gate.is_shut()).await);
+        let states = inner.count_tasks_by_state().await.unwrap();
+        assert!(states.contains(&(TaskState::Queued, 1)), "{states:?}");
+        assert!(scheduler.runs().is_empty());
+
+        assert!(scheduler.later_pass().await.unwrap().is_empty());
+        assert!(scheduler.runs().is_empty(), "{}", scratch.name());
+
+        gate.open();
+        let classified = classifying.await.unwrap().unwrap();
+        let task = finished(inner.as_ref(), &classified.id).await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        assert_eq!(scratch.attempts(&classified.id).await, 0);
+        idle(&scheduler).await;
+        assert_eq!(scheduler.admission().in_flight(), 0);
     })
     .await;
 }
@@ -422,9 +452,15 @@ async fn a_task_claimed_after_a_restart_takes_a_resumed_place_until_it_finishes(
     let scheduler = scheduler(store, &live, &folders, NODE, LONG);
     let admission = scheduler.admission().clone();
     // The one place for new work is taken.
-    let busy = admission.admit(&live, &["vit".to_string()]).unwrap();
+    let busy = admission
+        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+        .unwrap();
     admission.hold("busy", busy);
-    assert!(admission.admit(&live, &["vit".to_string()]).is_err());
+    assert!(
+        admission
+            .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+            .is_err()
+    );
 
     gate.hold_call("write_batch");
     assert_eq!(scheduler.claim_pass().await.unwrap(), ["resumed"]);
@@ -452,7 +488,9 @@ async fn a_claim_on_a_shared_database_waits_for_room_for_new_work() {
     plant(store.as_ref(), &live, &folders, "waiting", None, None).await;
     let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
     let admission = scheduler.admission().clone();
-    let busy = admission.admit(&live, &["vit".to_string()]).unwrap();
+    let busy = admission
+        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
+        .unwrap();
     admission.hold("busy", busy);
 
     assert!(scheduler.claim_pass().await.unwrap().is_empty());
@@ -469,4 +507,115 @@ async fn a_claim_on_a_shared_database_waits_for_room_for_new_work() {
     assert_eq!(task.state, TaskState::Completed);
     idle(&scheduler).await;
     assert_eq!(admission.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_bulk_task_without_room_is_left_and_the_pass_goes_on() {
+    let scratch = Scratch::sqlite().await;
+    let mut tiny = TinyLive::new(CLASSIFY);
+    tiny.live.max_pending_bulk = 1;
+    let (live, folders) = tiny.into_shared();
+    let (store, _gate) = shared_store(&scratch);
+    plant(store.as_ref(), &live, &folders, "a-first", None, None).await;
+    plant_bulk(store.as_ref(), &live, &folders, "b-bulk", None).await;
+    plant(store.as_ref(), &live, &folders, "c-last", None, None).await;
+    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
+    let admission = scheduler.admission().clone();
+    admission.hold(
+        "busy",
+        admission.admit(&live, WorkClass::Bulk, &[]).unwrap(),
+    );
+
+    assert_eq!(scheduler.claim_pass().await.unwrap(), ["a-first", "c-last"]);
+    assert_eq!(
+        scratch.lease("b-bulk").await.0,
+        None,
+        "claimed without room"
+    );
+    assert_eq!(admission.taken().bulk, 1, "a refused claim takes no place");
+
+    assert!(admission.release("busy"));
+    assert_eq!(scheduler.claim_pass().await.unwrap(), ["b-bulk"]);
+    let task = finished(store.as_ref(), "b-bulk").await;
+    assert_eq!(task.state, TaskState::Completed);
+    idle(&scheduler).await;
+    assert_eq!(admission.taken().bulk, 0);
+}
+
+#[tokio::test]
+async fn a_run_waits_for_its_slot_in_the_line_of_its_tasks_class() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny("");
+    let store = scratch.store();
+    let ours = Lease::new("submitted", NODE, PROCESS, LONG);
+    plant_judge(
+        store.as_ref(),
+        "bulk",
+        Some("gone"),
+        "policy-1",
+        Some(&ours),
+    )
+    .await;
+    plant(
+        store.as_ref(),
+        &live,
+        &folders,
+        "interactive",
+        Some(&ours),
+        None,
+    )
+    .await;
+    let scheduler =
+        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+    let slots = scheduler.run_slots();
+    let held = slots.acquire(WorkClass::Interactive).await;
+
+    // The bulk task asks first and still runs last.
+    let register = |id: &str| scheduler.register(id, ours.token.into(), Instant::now(), false);
+    let bulk = scheduler.spawn_run(register("bulk"));
+    assert!(until(LONG, || slots.snapshot().both() == (1, 1, 1)).await);
+    let interactive = scheduler.spawn_run(register("interactive"));
+    assert!(until(LONG, || slots.snapshot().both() == (1, 1, 2)).await);
+    drop(held);
+    bulk.await.unwrap();
+    let first = store.get_task("interactive").await.unwrap().unwrap();
+    assert_eq!(first.state, TaskState::Completed);
+    interactive.await.unwrap();
+    assert_eq!(slots.snapshot().both(), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_judge_task_is_queued_until_it_is_evaluated_and_running_until_it_finished() {
+    let (live, folders) = TinyLive::new(JUDGED).into_shared();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), false);
+        let secret = watched_secret(Arc::clone(&inner), "1").await;
+        let scheduler = judging(scheduler(store, &live, &folders, NODE, LONG), secret);
+        let policy = screened_by(&live, &["bert"]);
+        plant_pinned_judge(inner.as_ref(), "judged", &policy, None).await;
+        let counts = || {
+            let places = places(&scheduler);
+            (places.queued(), places.running)
+        };
+
+        // Screened, and about to read what it is judged over.
+        gate.hold_call("task_refs");
+        gate.hold_also("finish_task");
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["judged"]);
+        while result_states(inner.as_ref(), "judged").await.get("bert") != Some(&StepState::Done) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(counts(), (1, 0), "{}", scratch.name());
+
+        gate.release_only("task_refs");
+        assert!(until(LONG, || counts() == (0, 1)).await, "{:?}", counts());
+
+        gate.release_call();
+        let task = finished(inner.as_ref(), "judged").await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        idle(&scheduler).await;
+        assert_eq!(counts(), (0, 0), "{}", scratch.name());
+    })
+    .await;
 }

@@ -4,7 +4,7 @@ use apollo_domain::model::DeviceSpec;
 
 use super::budget_status::BudgetStatus;
 use super::model_status::ModelStatus;
-use super::{BlocklistStatus, StoredCounts};
+use super::{BlocklistStatus, JudgeStatus, StoredCounts};
 
 /// The new path's engine state.
 #[derive(Debug, Clone, PartialEq)]
@@ -12,10 +12,15 @@ pub struct EngineStatus {
     /// The configured `[app].device`: the default of models without their
     /// own (each model's resolved device is in [`ModelStatus::device`]).
     pub device: DeviceSpec,
-    /// Tasks admitted and not finished.
+    /// Interactive tasks admitted and not finished.
     pub in_flight: usize,
     /// Backpressure limit on `in_flight` (`0` = unlimited).
     pub max_pending: usize,
+    /// Bulk Classify tasks admitted and not finished; judge tasks are in
+    /// `judges`.
+    pub bulk_in_flight: usize,
+    /// Backpressure limit on `bulk_in_flight` (`0` = unlimited).
+    pub max_pending_bulk: usize,
     /// Memory the process is using (`phys_footprint` on macOS, the resident
     /// set size elsewhere), when the platform reports it.
     pub memory_bytes: Option<u64>,
@@ -26,6 +31,8 @@ pub struct EngineStatus {
     pub budgets: Vec<BudgetStatus>,
     /// One per list the models match against, in name order.
     pub blocklists: Vec<BlocklistStatus>,
+    /// The configured judges, in name order.
+    pub judges: Vec<JudgeStatus>,
     /// The plans a failed `stop_if` check disabled, by name, each with the
     /// reason.
     pub disabled_plans: BTreeMap<String, String>,

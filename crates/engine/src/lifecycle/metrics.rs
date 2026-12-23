@@ -40,7 +40,9 @@ impl Engine {
         // One snapshot for the status and the text, so they agree.
         let live = self.live();
         let counters = inner.metrics.counters();
-        let status = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters).read();
+        let status = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
+            .with_secret_watch(self.secret_watch())
+            .read();
         inner
             .metrics
             .text_within(&live, &status, &*inner.store, &inner.blocklists, limit)

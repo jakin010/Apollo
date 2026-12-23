@@ -40,7 +40,7 @@ pub(crate) struct Scheduler {
     pub(super) services: RunServices,
     /// The `[app].max_concurrent` run slots: a run waits for one before it
     /// begins its task.
-    pub(super) run_slots: Arc<RunSlots>,
+    pub(super) run_slots: RunSlots,
 }
 
 pub(super) struct Shared {
@@ -109,7 +109,7 @@ impl Scheduler {
             outbox: None,
             lifecycle: Lifecycle::new(),
             services: RunServices::default(),
-            run_slots: Arc::new(RunSlots::unlimited()),
+            run_slots: RunSlots::unlimited(),
         }
     }
 
@@ -138,11 +138,14 @@ impl Scheduler {
         self
     }
 
-    /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`);
-    /// the others wait for a slot, their claims renewed. Without it as many
-    /// run as are claimed. Set it before handing out clones.
-    pub(crate) fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
-        self.run_slots = Arc::new(RunSlots::new(max_concurrent));
+    /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`),
+    /// `max_concurrent_bulk` of them bulk work; the others wait for a slot,
+    /// their claims renewed. Without it as many run as are claimed. Set it
+    /// before handing out clones.
+    pub(crate) fn with_max_concurrent(
+        mut self, max_concurrent: u32, max_concurrent_bulk: u32,
+    ) -> Self {
+        self.run_slots = RunSlots::new(max_concurrent, max_concurrent_bulk);
         self
     }
 
@@ -218,9 +221,15 @@ impl Scheduler {
     }
 
     /// How long another node's pinned task waits before it counts as
-    /// abandoned.
+    /// abandoned, and a task this node can't run before it counts as one no
+    /// instance can. No time at all on a database only this process uses:
+    /// there is no other instance to wait for.
     pub(super) fn pin_grace(&self) -> Duration {
-        self.shared.lease_ttl * PIN_GRACE_LEASES
+        if self.shared.store.shared() {
+            self.shared.lease_ttl * PIN_GRACE_LEASES
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// What a finish of this node records about its FINISHED event: claimed
@@ -258,7 +267,8 @@ impl Scheduler {
 
     /// [`Scheduler::register`], unless the scheduler is stopping: `None`
     /// then. Checked under the lock a hand-back of every run reads the runs
-    /// under, so a run is either among those it hands back, or refused.
+    /// under, so a run is either among those it hands back, or refused. The
+    /// run stops once the claim's deadline has gone by from now.
     pub(super) fn register_unless_closing(
         &self, task_id: &str, claim: Claim,
     ) -> Option<Registered> {
@@ -272,7 +282,11 @@ impl Scheduler {
             }
             runs.insert(task_id.to_string(), Arc::clone(&lease))
         };
-        Some(self.registered(lease, earlier))
+        let mut registered = self.registered(lease, earlier);
+        if let Some(left) = claim.deadline_in {
+            registered.arm_deadline(left);
+        }
+        Some(registered)
     }
 
     fn registered(&self, lease: Arc<RunLease>, earlier: Option<Arc<RunLease>>) -> Registered {
@@ -285,6 +299,7 @@ impl Scheduler {
         Registered {
             shared: Arc::clone(&self.shared),
             lease,
+            deadline_timer: None,
         }
     }
 
@@ -319,6 +334,13 @@ impl RunsSubmitted for Scheduler {
             Some(registered) => drop(self.spawn_run(registered)),
             None => drop(self.hand_back_now(held)),
         }
+    }
+
+    fn give_up(&self, task_id: &str, token: String) {
+        self.shared.hand_back().push(Held {
+            task_id: task_id.to_string(),
+            token,
+        });
     }
 }
 
