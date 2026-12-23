@@ -1,4 +1,4 @@
-use crate::status::dto::{Budget, DisabledPlan, Load, Memory, Model, Queue, Tasks, Webhook};
+use crate::status::dto::{Budget, Bulk, DisabledPlan, Load, Memory, Model, Queue, Tasks, Webhook};
 use crate::status::{ReloadOutcome, StatusReport};
 
 pub(super) fn sample() -> StatusReport {
@@ -31,6 +31,12 @@ pub(super) fn sample() -> StatusReport {
             slots_busy: 2,
             slots_waiting: 1,
         },
+        bulk: Some(Bulk {
+            items_in_flight: 1200,
+            max_pending: 5000,
+            slots_busy: 10,
+            slots_waiting: 50,
+        }),
         load: Some(Load {
             utilization: 0.42,
             weight: 60,
@@ -73,7 +79,7 @@ pub(super) fn sample() -> StatusReport {
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// A report without slots (an older server's), and models on their own
+/// A report without slots and bulk work (an older server's), and models on their own
 /// devices.
 fn new_engine(device: &str, budgets: Vec<Budget>, models: Vec<Model>) -> StatusReport {
     let base = sample();
@@ -89,6 +95,7 @@ fn new_engine(device: &str, budgets: Vec<Budget>, models: Vec<Model>) -> StatusR
             slots_waiting: 0,
             ..base.queue.clone()
         },
+        bulk: None,
         models,
         ..base
     }

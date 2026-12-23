@@ -1,5 +1,6 @@
 //! The handle's load samples: the pinned models' first loads, resumed tasks
-//! past the limit, a reload, and memory read only under a cap.
+//! past the limit, bulk work and judges apart, a reload, and memory read only
+//! under a cap.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -9,17 +10,21 @@ use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
+use apollo_storage::dto::OwnerScope;
 
+use super::judge::{POLICY, setup, submission};
 use crate::dto::{Database, ModelLoad, Preload};
+use crate::error::{EngineError, Overload};
+use crate::judge::JudgeState;
 use crate::lifecycle::{Engine, Lifecycle};
-use crate::load_signal::LoadSnapshot;
+use crate::load_signal::{BulkLoad, LoadSnapshot};
 use crate::submit::{ClassifySubmission, Content};
-use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, config_in};
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::ppm;
+use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
+use crate::testing::{HeldLoad, judging, ppm, secret, secret_accepted};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -76,8 +81,14 @@ fn model<'a>(load: &'a LoadSnapshot, label: &str) -> &'a ModelLoad {
     load.models.iter().find(|m| m.label == label).unwrap()
 }
 
-/// Classify of a tiny image under the plan `classify`; the task's id.
+/// Interactive Classify of a tiny image under the plan `classify`; the task's
+/// id.
 async fn classify(engine: &Engine) -> String {
+    classify_as(engine, WorkClass::Interactive).await.unwrap()
+}
+
+/// [`classify`] as work of `class`.
+async fn classify_as(engine: &Engine, class: WorkClass) -> Result<String, EngineError> {
     let upload = engine
         .uploads()
         .stage(MediaKind::Image, ppm(8, 8, 1))
@@ -87,13 +98,14 @@ async fn classify(engine: &Engine) -> String {
         plan: PlanChoice::Named("classify".into()),
         content: Content::Data(upload),
         profile: RunProfile::Normal,
-        class: WorkClass::Interactive,
+        class,
         request_id: None,
         metadata: BTreeMap::new(),
         expected_blake3: None,
         expected_size: None,
     };
-    engine.classify(submission, None).await.unwrap().id
+    let submitted = engine.classify(submission, None).await?;
+    Ok(submitted.id)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -196,6 +208,115 @@ async fn resumed_tasks_past_the_limit_count_as_full_load() {
     let inspect = engine.inspect();
     inspect.idle().await;
     inspect.in_flight_drops_to_zero().await;
+    engine.shutdown().await;
+}
+
+/// What the weight and `degraded` come from, and `items` and `slots`.
+fn interactive(load: &LoadSnapshot) -> (f64, u32, bool, usize, [usize; 3]) {
+    (
+        load.utilization,
+        load.weight(true),
+        load.overloaded,
+        load.in_flight,
+        [load.slots_total, load.slots_busy, load.slots_waiting],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_bulk_and_judge_limits_leave_the_load_as_when_idle() {
+    for max_pending in [4, 0] {
+        let (_folders, mut config) = setup(POLICY);
+        config.app.max_memory = "0".into();
+        config.app.max_pending = max_pending;
+        config.app.max_concurrent = 4;
+        config.app.max_concurrent_bulk = Some(2);
+        config.app.max_pending_bulk = 2;
+        config.judges.get_mut("profiles").unwrap().max_queued = 2;
+        let store = apollo_storage::store::open(&config.database).await.unwrap();
+        let (store, gate) = Stalled::new(store);
+        let engine = judging(config, Arc::new(store), secret("1"));
+        secret_accepted(&engine).await;
+        let lifecycle = engine.lifecycle();
+        let idle = interactive(&lifecycle.load());
+        assert_eq!(idle, (0.0, 100, false, 0, [4, 0, 0]));
+
+        // A bulk task and a judge run, held as they finish, then one of each
+        // waits.
+        gate.hold_call("finish_task");
+        let mut ids = Vec::new();
+        for (n, request) in [(1, "first"), (2, "second")] {
+            ids.push(classify_as(&engine, WorkClass::Bulk).await.unwrap());
+            let judged = engine.judge(submission(request, &[]), None, &OwnerScope::All);
+            ids.push(judged.await.unwrap().id);
+            sample_until(lifecycle, |load| {
+                let running: usize = load.judges.iter().map(|judge| judge.running).sum();
+                load.bulk.in_flight == n && load.bulk.slots_busy == 2 && running == 1
+            })
+            .await;
+        }
+        let refused = classify_as(&engine, WorkClass::Bulk).await;
+        assert_eq!(overload(refused), Overload::Bulk);
+        let refused = engine.judge(submission("third", &[]), None, &OwnerScope::All);
+        assert_eq!(overload(refused.await), Overload::Judge);
+
+        let full = sample_until(lifecycle, |load| load.bulk.slots_waiting == 2).await;
+        assert_eq!(interactive(&full), idle);
+        assert_eq!(full.degraded(), Vec::<&str>::new());
+        assert_eq!(model(&full, "vit").admitted, 0);
+        let bulk = BulkLoad {
+            in_flight: 2,
+            max_pending: 2,
+            slots_busy: 2,
+            slots_waiting: 2,
+        };
+        assert_eq!(full.bulk, bulk);
+        assert_eq!((full.judges[0].queued, full.judges[0].running), (1, 1));
+
+        ids.push(classify(&engine).await);
+        let load = sample_until(lifecycle, |load| load.slots_busy == 1).await;
+        assert_eq!(interactive(&load), (0.25, 75, false, 1, [4, 1, 0]));
+        assert_eq!(model(&load, "vit").admitted, 1);
+        assert_eq!(load.bulk, bulk);
+
+        gate.release_call();
+        for id in &ids {
+            let task = engine.wait_for(id, WAIT).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Completed, "{task:?}");
+        }
+        engine.shutdown().await;
+    }
+}
+
+/// Why `refused` was refused.
+fn overload<T>(refused: Result<T, EngineError>) -> Overload {
+    match refused {
+        Err(EngineError::Overloaded { reason, .. }) => reason,
+        Err(other) => panic!("not refused by a limit: {other}"),
+        Ok(_) => panic!("not refused"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_that_becomes_unavailable_leaves_the_load_and_readiness_as_they_were() {
+    let (_folders, mut config) = setup(POLICY);
+    config.app.max_memory = "0".into();
+    let store = apollo_storage::store::open(&config.database).await.unwrap();
+    let engine = judging(config, Arc::clone(&store), secret("1"));
+    secret_accepted(&engine).await;
+    let lifecycle = engine.lifecycle();
+    let ready = |load: &LoadSnapshot| load.judges[0].state == JudgeState::Ready;
+    let before = sample_until(lifecycle, ready).await;
+    assert!(lifecycle.ready() && lifecycle.ready_strict());
+
+    let theirs = secret("2");
+    store.replace_secret_id(theirs.id(), "n").await.unwrap();
+    assert!(!engine.secret_watch().unwrap().refresh().await.unwrap());
+    let after = sample_until(lifecycle, |load| !ready(load)).await;
+    assert!(matches!(after.judges[0].state, JudgeState::Unavailable(_)));
+    assert_eq!(interactive(&after), interactive(&before));
+    assert_eq!(after.degraded(), before.degraded());
+    assert!(lifecycle.ready() && lifecycle.ready_strict());
+    assert_eq!(lifecycle.weight(), 100);
     engine.shutdown().await;
 }
 

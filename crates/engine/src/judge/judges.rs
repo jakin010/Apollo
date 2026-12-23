@@ -33,9 +33,11 @@ impl Judges {
     /// gives (inline, a file, a `path` folder), and the first judge, by name,
     /// whose policy has errors refuses the config. Labels from a model's repo
     /// that are already known come after that, so a policy they fail makes
-    /// its judge unavailable, as a download would.
+    /// its judge unavailable, as a download would. A judge that `previous` has
+    /// too goes on with its counts.
     pub(crate) fn build(
         config: &Arc<Config>, labels: &ModelLabels, plans: BTreeMap<String, Plan>,
+        previous: Option<&Judges>,
     ) -> Result<Self, EngineError> {
         if config.judges.is_empty() {
             return Ok(Self::default());
@@ -61,7 +63,10 @@ impl Judges {
             .map(|(name, judge)| {
                 let refused = |e: String| EngineError::Config(format!("judge `{name}`: {e}"));
                 let key: JudgeName = name.parse().map_err(|e| refused(format!("{e}")))?;
-                Ok((key, Judge::build(config, judge, &facts).map_err(refused)?))
+                let kept = previous.and_then(|judges| judges.get(&key));
+                let cell = kept.map_or_else(Arc::default, |judge| Arc::clone(&judge.cell));
+                let judge = Judge::build(config, judge, &facts, cell).map_err(refused)?;
+                Ok((key, judge))
             })
             .collect::<Result<BTreeMap<_, _>, EngineError>>()?;
 

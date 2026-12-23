@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::{Config, JudgeConfig};
-use apollo_domain::Label;
 use apollo_domain::model::ModelLabels;
+use apollo_domain::{Label, TaskState};
 use apollo_inference::PdqHashIndex;
 use apollo_inference::testing::{REPO, cache_with, tiny_vit_config};
 use apollo_policy::{Compiled, Policy, PolicyFile};
@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use tracing::Level;
 
 use super::judge::Judge;
-use super::{JudgeState, SecretWatch};
+use super::{JudgeCell, JudgeState, SecretWatch};
 use crate::EngineError;
 use crate::blocklist::Blocklists;
 use crate::live::{LabelState, Live};
@@ -776,4 +776,69 @@ async fn waiting_for_the_secret_ends_once_the_database_is_seen_to_accept_it() {
     assert!(watch.refresh().await.unwrap());
     timeout(WAIT, waiting).await.unwrap();
     timeout(WAIT, watch.accepted()).await.unwrap();
+}
+
+#[test]
+fn a_finish_counts_as_its_outcome_and_only_an_expired_failure_as_a_miss() {
+    for (state, expired, counts) in [
+        (TaskState::Completed, false, [1, 0, 0, 0]),
+        (TaskState::Failed, false, [0, 1, 0, 0]),
+        (TaskState::Failed, true, [0, 1, 0, 1]),
+        (TaskState::Cancelled, false, [0, 0, 1, 0]),
+        (TaskState::Cancelled, true, [0, 0, 1, 0]),
+        (TaskState::Deleted, false, [0; 4]),
+    ] {
+        let cell = JudgeCell::default();
+        cell.count_finish(state, expired);
+        let counted = [
+            cell.done(),
+            cell.failed(),
+            cell.cancelled(),
+            cell.deadline_misses(),
+        ];
+        assert_eq!(counted, counts, "{state:?}, {expired}");
+    }
+}
+
+#[tokio::test]
+async fn a_judge_that_stays_keeps_its_counts_and_a_new_one_starts_its_own() {
+    let tiny = TinyLive::new(JUDGED);
+    let first = judge(&tiny.live, "profiles");
+    first.cell.count_finish(TaskState::Failed, true);
+
+    let live = tiny
+        .rebuilt(|config| {
+            labels_from_repo(config, "vit");
+            let policy = policy_with("severity = 50", "severity = 55");
+            judge_config(config, "profiles").set_policy_text(policy);
+            let other = config.judges["profiles"].clone();
+            config.judges.insert("other".into(), other);
+        })
+        .unwrap();
+    let kept = judge(&live, "profiles");
+    assert!(Arc::ptr_eq(&kept.cell, &first.cell));
+    let other = judge(&live, "other");
+    assert!(!Arc::ptr_eq(&other.cell, &first.cell));
+    assert_eq!(other.cell.deadline_misses(), 0);
+
+    // Its policy compiled again, it is still the same judge.
+    arrive(&live, "vit", &["normal", "nsfw"]);
+    let ready = judge(&live, "profiles");
+    assert!(!Arc::ptr_eq(&ready, &kept));
+    assert!(Arc::ptr_eq(&ready.cell, &first.cell));
+    assert_eq!((ready.cell.failed(), ready.cell.deadline_misses()), (1, 1));
+
+    // One that was away starts over.
+    let without = TinyLive::reloaded(&live, tiny.dir(), |config| {
+        config.judges.remove("profiles");
+    })
+    .unwrap();
+    assert_eq!(without.judges.all().len(), 1);
+    let mut profiles = live.config.judges["profiles"].clone();
+    profiles.max_queued = 1;
+    let back = TinyLive::reloaded(&without, tiny.dir(), |config| {
+        config.judges.insert("profiles".into(), profiles);
+    })
+    .unwrap();
+    assert_eq!(judge(&back, "profiles").cell.deadline_misses(), 0);
 }

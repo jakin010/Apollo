@@ -158,8 +158,7 @@ impl Node {
     fn places(&self) -> usize {
         let taken = self.submit.admission.taken();
         assert!(taken.in_flight <= 1 && taken.bulk == 0);
-        let places = taken.judges.get(&"profiles".parse().unwrap());
-        places.copied().unwrap_or(0)
+        taken.of_judge(&"profiles".parse().unwrap()).held
     }
 }
 

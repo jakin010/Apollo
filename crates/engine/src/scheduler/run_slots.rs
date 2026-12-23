@@ -50,12 +50,20 @@ impl RunSlots {
         }
     }
 
-    /// `(total, busy, waiting)`: all the slots, those held, and the runs
-    /// waiting for one, of both classes.
-    pub(crate) fn snapshot(&self) -> (usize, usize, usize) {
+    /// The slots as they are now, read under one lock.
+    pub(crate) fn snapshot(&self) -> SlotCounts {
         let lines = self.lines();
-        let waiting = lines.interactive.len() + lines.bulk.len();
-        (lines.total, lines.busy, waiting)
+        SlotCounts {
+            total: lines.total,
+            interactive: ClassSlots {
+                busy: lines.busy - lines.busy_bulk,
+                waiting: lines.interactive.len(),
+            },
+            bulk: ClassSlots {
+                busy: lines.busy_bulk,
+                waiting: lines.bulk.len(),
+            },
+        }
     }
 
     /// Joins the line of `class`, and hands out what is free.
@@ -90,6 +98,38 @@ impl RunSlots {
 
     fn lines(&self) -> MutexGuard<'_, Lines> {
         self.lines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The [`RunSlots`] of one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotCounts {
+    pub(crate) total: usize,
+    pub(crate) interactive: ClassSlots,
+    pub(crate) bulk: ClassSlots,
+}
+
+/// The slots held by the work of one class, and its runs waiting for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClassSlots {
+    pub(crate) busy: usize,
+    pub(crate) waiting: usize,
+}
+
+#[cfg(test)]
+impl SlotCounts {
+    /// `(total, busy, waiting)` of both classes together.
+    pub(crate) fn both(self) -> (usize, usize, usize) {
+        let Self {
+            total,
+            interactive,
+            bulk,
+        } = self;
+        (
+            total,
+            interactive.busy + bulk.busy,
+            interactive.waiting + bulk.waiting,
+        )
     }
 }
 

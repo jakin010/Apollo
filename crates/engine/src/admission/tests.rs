@@ -356,7 +356,7 @@ fn admit_judge(
 /// The unfinished tasks of `profiles` and `other`.
 fn judged(admission: &Admission) -> (usize, usize) {
     let taken = admission.taken();
-    let of = |name: &str| taken.judges.get(&judge(name)).copied().unwrap_or(0);
+    let of = |name: &str| taken.of_judge(&judge(name)).held;
     (of("profiles"), of("other"))
 }
 
@@ -450,7 +450,7 @@ fn a_resumed_judge_task_passes_a_full_limit_and_new_ones_wait_until_it_is_below(
 fn a_judge_without_tasks_is_not_listed() {
     let admission = Admission::default();
     let gone = admission.admit_resumed_judge(&judge("gone"));
-    assert_eq!(admission.taken().judges.get(&judge("gone")), Some(&1));
+    assert_eq!(admission.taken().of_judge(&judge("gone")).held, 1);
     drop(gone);
     assert!(admission.taken().judges.is_empty());
 }
@@ -487,4 +487,101 @@ fn concurrent_admissions_never_take_more_than_a_judges_last_place() {
     });
     assert_eq!(admitted.len(), 1);
     assert_eq!(judged(&admission), (2, 0));
+}
+
+/// The queued and running tasks of `profiles`, which together are all it holds.
+fn queued_and_running(admission: &Admission) -> (usize, usize) {
+    let places = admission.taken().of_judge(&judge("profiles"));
+    assert_eq!(places.queued() + places.running, places.held);
+    (places.queued(), places.running)
+}
+
+#[test]
+fn a_judge_task_counts_as_running_while_it_is_marked_and_as_queued_otherwise() {
+    let admission = Admission::default();
+    for id in ["t1", "t2"] {
+        admission.hold(id, admission.admit_resumed_judge(&judge("profiles")));
+    }
+    assert_eq!(queued_and_running(&admission), (2, 0));
+    let first = admission.start_running("t1").unwrap();
+    assert_eq!(queued_and_running(&admission), (1, 1));
+    assert!(admission.start_running("t1").is_none(), "marked already");
+    assert_eq!(queued_and_running(&admission), (1, 1));
+    let second = admission.start_running("t2").unwrap();
+    assert_eq!(queued_and_running(&admission), (0, 2));
+
+    // Dropped before its place is given back, and marked again.
+    drop(first);
+    assert_eq!(queued_and_running(&admission), (1, 1));
+    let first = admission.start_running("t1").unwrap();
+    assert_eq!(queued_and_running(&admission), (0, 2));
+
+    // The place first: it gives both counts back, and the mark nothing more.
+    assert!(admission.release("t2"));
+    assert_eq!(queued_and_running(&admission), (0, 1));
+    drop(second);
+    assert_eq!(queued_and_running(&admission), (0, 1));
+
+    // A mark left over from an earlier place doesn't touch the next one.
+    assert!(admission.release("t1"));
+    assert!(admission.taken().judges.is_empty());
+    admission.hold("t1", admission.admit_resumed_judge(&judge("profiles")));
+    let again = admission.start_running("t1").unwrap();
+    drop(first);
+    assert_eq!(queued_and_running(&admission), (0, 1));
+    drop(again);
+    assert_eq!(queued_and_running(&admission), (1, 0));
+}
+
+#[test]
+fn only_a_held_judge_task_can_be_marked_as_running() {
+    let admission = Admission::default();
+    for class in [WorkClass::Interactive, WorkClass::Bulk] {
+        admission.hold(class.as_str(), admission.admit_resumed(class, &[]));
+        assert!(admission.start_running(class.as_str()).is_none());
+    }
+    assert!(admission.start_running("unknown").is_none());
+    assert!(admission.taken().judges.is_empty());
+}
+
+#[test]
+fn marks_and_places_given_back_at_the_same_moment_leave_no_count() {
+    let admission = Admission::default();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..4)
+            .map(|run| {
+                let admission = &admission;
+                scope.spawn(move || {
+                    let id = format!("t{run}");
+                    for round in 0..500 {
+                        admission.hold(&id, admission.admit_resumed_judge(&judge("profiles")));
+                        let mark = admission.start_running(&id).unwrap();
+                        if round % 2 == 0 {
+                            drop(mark);
+                            admission.release(&id);
+                        } else {
+                            std::thread::scope(|both| {
+                                both.spawn(|| admission.release(&id));
+                                drop(mark);
+                            });
+                        }
+                    }
+                })
+            })
+            .collect();
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let (queued, running) = queued_and_running(&admission);
+                assert!(queued + running <= 4);
+            }
+        });
+        let ended: Vec<_> = runs
+            .into_iter()
+            .map(std::thread::ScopedJoinHandle::join)
+            .collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(ended.iter().all(Result::is_ok));
+    });
+    assert!(admission.taken().judges.is_empty());
 }

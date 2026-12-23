@@ -5,8 +5,9 @@ use tokio::time::Instant;
 use super::contact::ContactState;
 use super::load_snapshot::weight;
 use super::sampler::{HYSTERESIS, Overload, clears_below, smooth};
-use super::{Contact, Inputs, LoadSnapshot, Sampler};
-use crate::dto::Database;
+use super::{BulkLoad, Contact, Inputs, LoadSnapshot, Sampler};
+use crate::dto::{Database, JudgeStatus};
+use crate::judge::JudgeState;
 
 const SEC: Duration = Duration::from_secs(1);
 
@@ -15,10 +16,12 @@ fn inputs(in_flight: usize, max_pending: usize) -> Inputs {
         in_flight,
         max_pending,
         slots: (4, 0, 0),
+        bulk: BulkLoad::default(),
         memory: None,
         degraded_at: 0.9,
         contact: None,
         models: Vec::new(),
+        judges: Vec::new(),
         generation: 1,
         restart_required: Vec::new(),
     }
@@ -51,6 +54,78 @@ fn utilization_comes_from_the_queue_or_memory_and_falls_back_to_the_slots() {
     // No limit, no free count.
     let snapshot = Sampler::default().sample(inputs(30, 0), Instant::now());
     assert_eq!(snapshot.free(), None);
+}
+
+/// `inputs` on an instance full of bulk work and judges.
+fn with_bulk(inputs: Inputs) -> Inputs {
+    let judge = JudgeStatus {
+        name: "profiles".into(),
+        state: JudgeState::Ready,
+        policy_revision: None,
+        warnings: Vec::new(),
+        queued: 60,
+        max_queued: 64,
+        running: 4,
+        done: 20,
+        failed: 5,
+        cancelled: 1,
+        deadline_misses: 3,
+    };
+    Inputs {
+        bulk: BulkLoad {
+            in_flight: 9,
+            max_pending: 9,
+            slots_busy: 4,
+            slots_waiting: 69,
+        },
+        judges: vec![judge],
+        ..inputs
+    }
+}
+
+#[test]
+fn bulk_work_and_judges_change_neither_the_utilization_nor_the_weight() {
+    let start = Instant::now();
+    // `(in flight, max_pending, slots)`: by the queue, then by the slots.
+    for (in_flight, max_pending, slots, utilization, weight) in [
+        (0, 12, (4, 0, 0), 0.0, 100),
+        (3, 12, (4, 3, 0), 0.25, 75),
+        (12, 12, (4, 4, 8), 1.0, 1),
+        (0, 0, (4, 0, 0), 0.0, 100),
+        (1, 0, (4, 1, 0), 0.25, 75),
+        (4, 0, (4, 2, 2), 1.0, 1),
+    ] {
+        let read = || Inputs {
+            slots,
+            ..inputs(in_flight, max_pending)
+        };
+        assert_eq!(read().raw(), utilization);
+        assert_eq!(with_bulk(read()).raw(), utilization);
+        let (mut alone, mut beside_bulk) = (Sampler::default(), Sampler::default());
+        let load = beside_bulk.sample(with_bulk(read()), start);
+        assert_eq!((load.utilization, load.weight(true)), (utilization, weight));
+        assert_eq!(load.utilization, alone.sample(read(), start).utilization);
+        // And as it falls again, while the bulk work stays.
+        let idle = || inputs(0, max_pending);
+        let falling = beside_bulk.sample(with_bulk(idle()), start + SEC);
+        let expected = alone.sample(idle(), start + SEC);
+        assert_eq!(falling.utilization, expected.utilization);
+        assert_eq!(falling.weight(true), expected.weight(true));
+        assert_eq!(falling.overloaded, expected.overloaded);
+    }
+}
+
+#[test]
+fn memory_near_the_cap_lowers_the_weight_while_all_work_is_bulk() {
+    for max_pending in [12, 0] {
+        let full = Inputs {
+            memory: Some(0.95),
+            ..with_bulk(inputs(0, max_pending))
+        };
+        let load = Sampler::default().sample(full, Instant::now());
+        assert_eq!((load.utilization, load.weight(true)), (0.95, 5));
+        assert!(load.overloaded);
+    }
 }
 
 #[test]

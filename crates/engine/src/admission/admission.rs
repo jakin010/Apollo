@@ -1,12 +1,12 @@
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::WorkClass;
 
-use super::Reservation;
 use super::reservation::Place;
+use super::{Reservation, RunningMark};
 use crate::error::{EngineError, Overload};
 use crate::judge::Judge;
 use crate::limits::memory;
@@ -28,13 +28,28 @@ pub(super) struct Counters(Mutex<Taken>);
 
 /// The counts of one moment: the interactive tasks in flight, per model that
 /// runs any, those that run it, the bulk Classify tasks in flight, and per
-/// judge that has any, its unfinished tasks.
+/// judge that has any, its places.
 #[derive(Clone, Default)]
 pub(crate) struct Taken {
     pub(crate) in_flight: usize,
     pub(crate) models: HashMap<String, usize>,
     pub(crate) bulk: usize,
-    pub(crate) judges: HashMap<JudgeName, usize>,
+    pub(crate) judges: HashMap<JudgeName, JudgePlaces>,
+}
+
+/// The unfinished tasks of one judge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JudgePlaces {
+    pub(crate) held: usize,
+    /// Those of `held` whose judge is judging (see [`Admission::start_running`]).
+    pub(crate) running: usize,
+}
+
+impl JudgePlaces {
+    /// Those not judged yet, one that is screening included.
+    pub(crate) fn queued(self) -> usize {
+        self.held.saturating_sub(self.running)
+    }
 }
 
 impl Counters {
@@ -45,6 +60,10 @@ impl Counters {
     pub(super) fn give_back(&self, place: &Place) {
         self.lock().give_back(place);
     }
+
+    pub(super) fn stop_running(&self, name: &JudgeName, running: &AtomicBool) {
+        self.lock().stop_running(name, running);
+    }
 }
 
 impl Taken {
@@ -53,9 +72,9 @@ impl Taken {
         live.max_pending > 0 && self.in_flight >= live.max_pending
     }
 
-    /// The unfinished tasks of the judge `name`.
-    fn of_judge(&self, name: &JudgeName) -> usize {
-        self.judges.get(name).copied().unwrap_or(0)
+    /// The places of the judge `name`.
+    pub(crate) fn of_judge(&self, name: &JudgeName) -> JudgePlaces {
+        self.judges.get(name).copied().unwrap_or_default()
     }
 
     fn take(&mut self, place: &Place) {
@@ -67,7 +86,7 @@ impl Taken {
                 }
             }
             Place::Bulk => self.bulk += 1,
-            Place::Judge(name) => *self.judges.entry(name.clone()).or_default() += 1,
+            Place::Judge { name, .. } => self.judges.entry(name.clone()).or_default().held += 1,
         }
     }
 
@@ -76,21 +95,43 @@ impl Taken {
             Place::Interactive { models } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 for label in models {
-                    Self::take_one_off(&mut self.models, label);
+                    if let Some(n) = self.models.get_mut(label) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            self.models.remove(label);
+                        }
+                    }
                 }
             }
             Place::Bulk => self.bulk = self.bulk.saturating_sub(1),
-            Place::Judge(name) => Self::take_one_off(&mut self.judges, name),
+            Place::Judge { name, running } => {
+                self.stop_running(name, running);
+                if let Some(places) = self.judges.get_mut(name) {
+                    places.held = places.held.saturating_sub(1);
+                    if places.held == 0 {
+                        self.judges.remove(name);
+                    }
+                }
+            }
         }
     }
 
-    /// Counts one less under `key`, which isn't listed at 0.
-    fn take_one_off<K: Eq + Hash>(counts: &mut HashMap<K, usize>, key: &K) {
-        if let Some(n) = counts.get_mut(key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                counts.remove(key);
-            }
+    /// Counts the place `running` belongs to, one of the judge `name`, as
+    /// running; `false` when it was already.
+    fn start_running(&mut self, name: &JudgeName, running: &AtomicBool) -> bool {
+        let started = !running.swap(true, Ordering::Relaxed);
+        if started {
+            self.judges.entry(name.clone()).or_default().running += 1;
+        }
+        started
+    }
+
+    /// Takes [`Taken::start_running`] back, unless that was done already.
+    fn stop_running(&mut self, name: &JudgeName, running: &AtomicBool) {
+        if running.swap(false, Ordering::Relaxed)
+            && let Some(places) = self.judges.get_mut(name)
+        {
+            places.running = places.running.saturating_sub(1);
         }
     }
 }
@@ -135,18 +176,18 @@ impl Admission {
     ) -> Result<Reservation, EngineError> {
         Self::check_memory(live)?;
         let mut taken = self.counters.lock();
-        let unfinished = taken.of_judge(name);
+        let unfinished = taken.of_judge(name).held;
         let limit = judge.max_queued as usize;
         if unfinished >= limit {
             return Err(EngineError::judge_full(name, unfinished, limit));
         }
-        Ok(self.take(&mut taken, Place::Judge(name.clone())))
+        Ok(self.take(&mut taken, Place::judge(name)))
     }
 
     /// Whether `judge`, named `name`, has as many unfinished tasks here as it
     /// may.
     pub(crate) fn judge_full(&self, name: &JudgeName, judge: &Judge) -> bool {
-        self.counters.lock().of_judge(name) >= judge.max_queued as usize
+        self.counters.lock().of_judge(name).held >= judge.max_queued as usize
     }
 
     /// A place for a Classify of `class` admitted before (resumed after a
@@ -158,7 +199,7 @@ impl Admission {
     /// [`Admission::admit_resumed`] for a task of the judge `name`, which may
     /// not be configured here.
     pub(crate) fn admit_resumed_judge(&self, name: &JudgeName) -> Reservation {
-        self.take(&mut self.counters.lock(), Place::Judge(name.clone()))
+        self.take(&mut self.counters.lock(), Place::judge(name))
     }
 
     /// Keeps `reservation` for the stored task `task_id` until
@@ -174,6 +215,23 @@ impl Admission {
         // Taken out first: dropping it locks the counters.
         let released = self.held().remove(task_id);
         released.is_some()
+    }
+
+    /// Counts the judge task `task_id` as running, no longer as queued, until
+    /// the mark drops or the task's place is given back. `None` when it holds
+    /// no place here or is marked already.
+    pub(crate) fn start_running(&self, task_id: &str) -> Option<RunningMark> {
+        // Locked until the end, so the place can't be given back meanwhile.
+        let held = self.held();
+        let Place::Judge { name, running } = &held.get(task_id)?.place else {
+            return None;
+        };
+        let started = self.counters.lock().start_running(name, running);
+        started.then(|| RunningMark {
+            counters: Arc::clone(&self.counters),
+            name: name.clone(),
+            running: Arc::clone(running),
+        })
     }
 
     /// The places taken now, read under one lock, so all of them are of one

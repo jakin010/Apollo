@@ -9,8 +9,9 @@ use super::{Histogram, ListMetrics, Metrics, ModelMetrics, Writer};
 use crate::blocklist::Blocklists;
 use crate::dto::budget_status::BudgetStatus;
 use crate::dto::engine_status::EngineStatus;
-use crate::dto::{StoredCounts, TaskCounts};
+use crate::dto::{JudgeStatus, StoredCounts, TaskCounts};
 use crate::ext::ConfigExt;
+use crate::judge::JudgeState;
 use crate::live::Live;
 use crate::{DEGRADED, Database, EngineError, Lifecycle, Phase};
 
@@ -37,6 +38,36 @@ const BUDGET_GAUGES: [BudgetGauge; 4] = [
         "apollo_memory_budget_metal_limit_bytes",
         "The Metal device's recommendedMaxWorkingSetSize, which the Metal part is held to.",
         |b| b.metal_limit_bytes,
+    ),
+];
+
+/// A judge's metric with no other label: its name, its type, its help and the
+/// figure it shows.
+type JudgeFigure = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&JudgeStatus) -> u64,
+);
+
+const JUDGE_FIGURES: [JudgeFigure; 3] = [
+    (
+        "apollo_judge_queued",
+        "gauge",
+        "Judge tasks accepted and not judged yet, those being screened included.",
+        |j| j.queued as u64,
+    ),
+    (
+        "apollo_judge_running",
+        "gauge",
+        "Judge tasks being judged, or whose judgement is being stored.",
+        |j| j.running as u64,
+    ),
+    (
+        "apollo_judge_deadline_misses_total",
+        "counter",
+        "Judge tasks this instance failed for their deadline.",
+        |j| j.deadline_misses,
     ),
 ];
 
@@ -82,6 +113,7 @@ impl EngineMetrics {
         self.fetch_metrics(&mut out);
         self.delivery_metrics(&mut out, stored.as_ref());
         self.model_metrics(&mut out, status, live);
+        Self::judge_metrics(&mut out, status);
         Self::budget_metrics(&mut out, status);
         self.blocklist_metrics(&mut out, live, blocklists);
         out.0
@@ -183,7 +215,7 @@ impl EngineMetrics {
         );
         out.gauge(
             "apollo_utilization",
-            "How close the instance is to refusing work, from 0 to 1 (rises at once, falls over about 5 s).",
+            "How close the instance is to refusing interactive work, from 0 to 1 (rises at once, falls over about 5 s).",
             load.utilization,
         );
         out.gauge(
@@ -270,6 +302,16 @@ impl EngineMetrics {
             "apollo_max_pending",
             "Limit on interactive tasks in flight before submissions are rejected (0 = none).",
             status.max_pending as f64,
+        );
+        out.gauge(
+            "apollo_bulk_in_flight",
+            "Bulk Classify tasks accepted and not finished (judge tasks are in apollo_judge_queued and apollo_judge_running).",
+            status.bulk_in_flight as f64,
+        );
+        out.gauge(
+            "apollo_max_pending_bulk",
+            "Limit on bulk Classify tasks in flight before more are rejected (0 = none).",
+            status.max_pending_bulk as f64,
         );
         if let Some(used) = status.memory_bytes {
             out.gauge(
@@ -467,6 +509,48 @@ impl EngineMetrics {
             "Duration of a weight load, including download and warm-up.",
             &hist(|mm| &mm.load_seconds),
         );
+    }
+
+    /// The configured judges: their states, tasks and outcomes. The reason of an
+    /// unavailable one is left out: it is free text.
+    fn judge_metrics(out: &mut Writer, status: &EngineStatus) {
+        out.family(
+            "apollo_judge_state",
+            "gauge",
+            "1 for the state the judge is in: ready, loading or unavailable.",
+        );
+        for judge in &status.judges {
+            for state in JudgeState::NAMES {
+                let v = if state == judge.state.name() {
+                    1.0
+                } else {
+                    0.0
+                };
+                let labels = [("judge", judge.name.as_str()), ("state", state)];
+                out.sample("apollo_judge_state", &labels, v);
+            }
+        }
+        for (name, kind, help, value) in JUDGE_FIGURES {
+            out.family(name, kind, help);
+            for judge in &status.judges {
+                out.sample(name, &[("judge", &judge.name)], value(judge) as f64);
+            }
+        }
+        out.family(
+            "apollo_judgements_total",
+            "counter",
+            "Judge tasks this instance finished, by outcome (done, failed, cancelled).",
+        );
+        for judge in &status.judges {
+            for (outcome, n) in [
+                ("done", judge.done),
+                ("failed", judge.failed),
+                ("cancelled", judge.cancelled),
+            ] {
+                let labels = [("judge", judge.name.as_str()), ("outcome", outcome)];
+                out.sample("apollo_judgements_total", &labels, n as f64);
+            }
+        }
     }
 
     /// Each memory budget's limit, footprint and Metal part.

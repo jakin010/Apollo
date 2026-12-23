@@ -13,21 +13,36 @@ pub(crate) struct Judge {
     pub policy_revision: Option<String>,
     /// What is likely wrong in the policy.
     pub warnings: Vec<String>,
+    /// Its unfinished tasks here that aren't running.
+    #[serde(default)]
+    pub queued: usize,
+    /// 0 from an older server, which counts none of its tasks.
+    #[serde(default)]
+    pub max_queued: usize,
+    #[serde(default)]
+    pub running: usize,
+    /// The tasks failed for their deadline since the server started.
+    #[serde(default)]
+    pub deadline_misses: u64,
 }
 
 impl From<JudgeStatus> for Judge {
     fn from(status: JudgeStatus) -> Self {
-        let (state, reason) = match status.state {
-            JudgeState::Ready => ("ready", None),
-            JudgeState::Loading => ("loading", None),
-            JudgeState::Unavailable(reason) => ("unavailable", Some(reason)),
+        let state = status.state.name().to_string();
+        let reason = match status.state {
+            JudgeState::Ready | JudgeState::Loading => None,
+            JudgeState::Unavailable(reason) => Some(reason),
         };
         Self {
             name: status.name,
-            state: state.to_string(),
+            state,
             reason,
             policy_revision: status.policy_revision,
             warnings: status.warnings,
+            queued: status.queued,
+            max_queued: status.max_queued,
+            running: status.running,
+            deadline_misses: status.deadline_misses,
         }
     }
 }

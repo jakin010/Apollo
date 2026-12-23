@@ -24,14 +24,15 @@ use prost_types::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorSet,
     field_descriptor_proto::{Label, Type},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
 // Descriptor helpers
 // ---------------------------------------------------------------------------
 
-/// Decode every service descriptor set and index every top-level message by
-/// its full name (`apollo.v1.Task`, `google.protobuf.Timestamp`).
+/// Decode every service descriptor set and index every message by its full
+/// name (`apollo.v1.Task`, `google.protobuf.Timestamp`), nested ones too
+/// (`apollo.v1.Task.MetadataEntry`).
 fn all_messages() -> BTreeMap<String, DescriptorProto> {
     let mut out = BTreeMap::new();
     for bytes in [
@@ -42,8 +43,14 @@ fn all_messages() -> BTreeMap<String, DescriptorProto> {
     ] {
         for file in files(bytes) {
             let package = file.package().to_string();
-            for msg in file.message_type {
-                let name = format!("{package}.{}", msg.name());
+            let mut open: Vec<_> = file
+                .message_type
+                .into_iter()
+                .map(|msg| (package.clone(), msg))
+                .collect();
+            while let Some((parent, msg)) = open.pop() {
+                let name = format!("{parent}.{}", msg.name());
+                open.extend(msg.nested_type.iter().map(|m| (name.clone(), m.clone())));
                 out.entry(name).or_insert(msg);
             }
         }
@@ -966,8 +973,27 @@ fn judgement_messages() {
     assert_eq!(u.len(), 6);
 }
 
+/// The messages a caller or a webhook's receiver can read: the reply types of
+/// `Tasks`, `Catalog` and `Webhook`, and what a webhook sends.
+fn readable() -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (service, bytes) in [
+        ("apollo.v1.Tasks", TASKS_DESCRIPTOR_SET),
+        ("apollo.v1.Catalog", CATALOG_DESCRIPTOR_SET),
+        ("apollo.v1.Webhook", WEBHOOK_DESCRIPTOR_SET),
+    ] {
+        for (input, output, ..) in services(bytes)[service].values() {
+            out.insert(output.trim_start_matches('.').to_string());
+            if service == "apollo.v1.Webhook" {
+                out.insert(input.trim_start_matches('.').to_string());
+            }
+        }
+    }
+    out
+}
+
 #[test]
-fn a_judgement_and_the_catalog_never_tell_where_a_judge_draws_its_lines() {
+fn a_judgement_and_a_catalog_judge_lead_only_to_these_messages() {
     let msgs = all_messages();
     for (root, parts) in [
         (
@@ -988,15 +1014,51 @@ fn a_judgement_and_the_catalog_never_tell_where_a_judge_draws_its_lines() {
             .map(|name| name.trim_start_matches("apollo.v1."))
             .collect();
         assert_eq!(names, parts, "{root}");
-        for (name, msg) in found {
+    }
+}
+
+#[test]
+fn no_reply_or_webhook_tells_where_a_policy_draws_its_lines() {
+    let msgs = all_messages();
+    let roots = readable();
+    let roots: Vec<_> = roots.iter().map(String::as_str).collect();
+    assert_eq!(
+        roots,
+        [
+            "apollo.v1.Ack",
+            "apollo.v1.CatalogReply",
+            "apollo.v1.DeleteSubjectReply",
+            "apollo.v1.ListTasksReply",
+            "apollo.v1.Task",
+            "apollo.v1.TaskEvent",
+            "apollo.v1.WatchEvent",
+        ]
+    );
+    let mut telling = BTreeSet::new();
+    for root in roots {
+        for (name, msg) in reachable(&msgs, root) {
             for field in msg.field.iter().map(FieldDescriptorProto::name) {
-                let telling = ["threshold", "trigger", "margin", "severity", "probability"]
-                    .iter()
-                    .any(|word| field.contains(word));
-                assert!(!telling || field == "triggered", "{name}.{field}");
+                let tells = [
+                    "threshold", "margin", "severity", "probability", "trigger", "evidence_rule",
+                ]
+                .iter()
+                .any(|word| field.contains(word));
+                if tells {
+                    telling.insert(format!("{name}.{field}"));
+                }
             }
         }
     }
+    // What came out of a rule, or the version of one, never the rule itself.
+    assert_eq!(
+        telling.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "apollo.v1.JudgedLabel.triggered",
+            "apollo.v1.ReviewLabel.triggered",
+            "apollo.v1.StepResult.triggered",
+            "apollo.v1.Task.threshold_version",
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------

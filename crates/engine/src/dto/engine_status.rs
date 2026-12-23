@@ -16,6 +16,11 @@ pub struct EngineStatus {
     pub in_flight: usize,
     /// Backpressure limit on `in_flight` (`0` = unlimited).
     pub max_pending: usize,
+    /// Bulk Classify tasks admitted and not finished; judge tasks are in
+    /// `judges`.
+    pub bulk_in_flight: usize,
+    /// Backpressure limit on `bulk_in_flight` (`0` = unlimited).
+    pub max_pending_bulk: usize,
     /// Memory the process is using (`phys_footprint` on macOS, the resident
     /// set size elsewhere), when the platform reports it.
     pub memory_bytes: Option<u64>,

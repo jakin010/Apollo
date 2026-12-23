@@ -83,10 +83,12 @@ impl Sampler {
             slots_total,
             slots_busy,
             slots_waiting,
+            bulk: inputs.bulk,
             memory: inputs.memory,
             overloaded,
             database,
             models: inputs.models,
+            judges: inputs.judges,
             generation: inputs.generation,
             restart_required: inputs.restart_required,
         }

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use apollo_policy::Policy;
 
-use crate::admission::Admission;
+use crate::admission::{Admission, Taken};
 use crate::blocklist::Blocklists;
 use crate::dto::budget_status::BudgetStatus;
 use crate::dto::engine_status::EngineStatus;
@@ -90,12 +90,14 @@ impl<'a> StatusReader<'a> {
             device: live.config.app.device,
             in_flight: taken.in_flight,
             max_pending: live.max_pending,
+            bulk_in_flight: taken.bulk,
+            max_pending_bulk: live.max_pending_bulk,
             memory_bytes: memory::current_memory_bytes(),
             max_memory_bytes: live.max_memory_bytes,
             models,
             budgets: self.budgets(),
             blocklists: self.blocklists(),
-            judges: self.judges(),
+            judges: self.judges(&taken),
             disabled_plans: live
                 .catalog
                 .disabled()
@@ -131,16 +133,27 @@ impl<'a> StatusReader<'a> {
             .collect()
     }
 
-    fn judges(&self) -> Vec<JudgeStatus> {
+    /// Every configured judge, its tasks counted in `taken`.
+    pub(crate) fn judges(&self, taken: &Taken) -> Vec<JudgeStatus> {
         self.live
             .judges
             .all()
             .into_iter()
-            .map(|(name, judge)| JudgeStatus {
-                name: name.to_string(),
-                state: judge.state(self.secret_watch.map(Arc::as_ref), self.blocklists),
-                policy_revision: judge.policy().map(Policy::revision),
-                warnings: judge.warnings().iter().map(ToString::to_string).collect(),
+            .map(|(name, judge)| {
+                let places = taken.of_judge(&name);
+                JudgeStatus {
+                    name: name.to_string(),
+                    state: judge.state(self.secret_watch.map(Arc::as_ref), self.blocklists),
+                    policy_revision: judge.policy().map(Policy::revision),
+                    warnings: judge.warnings().iter().map(ToString::to_string).collect(),
+                    queued: places.queued(),
+                    max_queued: judge.max_queued as usize,
+                    running: places.running,
+                    done: judge.cell.done(),
+                    failed: judge.cell.failed(),
+                    cancelled: judge.cell.cancelled(),
+                    deadline_misses: judge.cell.deadline_misses(),
+                }
             })
             .collect()
     }

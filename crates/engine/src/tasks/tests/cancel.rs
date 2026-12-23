@@ -165,17 +165,17 @@ async fn a_cancel_ends_the_wait_for_a_slot_while_another_run_holds_it() {
         let busy = slots.acquire(WorkClass::Interactive).await;
         assert_eq!(scheduler.claim_pass().await.unwrap(), ["queued"]);
         let run = scheduler.run_of("queued").expect("the run");
-        assert!(until(async || slots.snapshot() == (1, 1, 1)).await);
+        assert!(until(async || slots.snapshot().both() == (1, 1, 1)).await);
 
         tasks.cancel(&live, "queued").await.unwrap();
         assert_eq!(run.stop_cause(), Some(StopCause::Cancelled));
         let task = finished(store.as_ref(), "queued").await;
         assert_eq!(task.state, TaskState::Cancelled, "{}", scratch.name());
-        assert_eq!(slots.snapshot(), (1, 1, 0));
+        assert_eq!(slots.snapshot().both(), (1, 1, 0));
         assert!(store.results("queued").await.unwrap().is_empty());
         idle(&scheduler).await;
         drop(busy);
-        assert_eq!(slots.snapshot(), (1, 0, 0));
+        assert_eq!(slots.snapshot().both(), (1, 0, 0));
     })
     .await;
 }

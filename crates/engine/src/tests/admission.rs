@@ -387,9 +387,12 @@ async fn submit(engine: &Engine, model: &str, class: WorkClass) -> Result<String
     Ok(submitted.id)
 }
 
-/// Waits until `n` runs are in line for a run slot.
+/// Waits until `n` runs of either class are in line for a run slot.
 async fn in_line(engine: &Engine, n: usize) {
-    let waiting = || engine.lifecycle().load().slots_waiting;
+    let waiting = || {
+        let load = engine.lifecycle().load();
+        load.slots_waiting + load.bulk.slots_waiting
+    };
     assert!(
         wait_within(WAIT, || waiting() == n).await,
         "{} runs wait for a slot, not {n}",

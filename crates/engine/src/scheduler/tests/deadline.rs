@@ -16,9 +16,9 @@ use apollo_storage::store::Storage;
 
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PAST_THE_GRACE, crash_too_often, crashed, fill, finished, idle, judged,
-    judging, one_place_each, plant, plant_due, plant_lapsed, plant_pinned_judge, result_states,
-    scheduler, screened_by, settled, shared_store, stalled, submit_to, take_over, tiny,
-    tiny_with_webhooks, until, waiting_for_slot, watched_secret,
+    judging, misses, one_place_each, plant, plant_due, plant_lapsed, plant_pinned_judge,
+    result_states, scheduler, screened_by, settled, shared_store, stalled, submit_to, take_over,
+    tiny, tiny_with_webhooks, until, waiting_for_slot, watched_secret,
 };
 use crate::live::Live;
 use crate::runner::RunEnd;
@@ -135,7 +135,7 @@ async fn a_task_whose_deadline_passes_while_it_waits_for_a_slot_fails_before_it_
         gate.hold_also("revision");
 
         assert_expired(inner.as_ref(), &scheduler, &due).await;
-        assert_eq!(scheduler.run_slots().snapshot(), (1, 1, 0));
+        assert_eq!(scheduler.run_slots().snapshot().both(), (1, 1, 0));
         assert!(
             result_states(inner.as_ref(), "queued").await.is_empty(),
             "{}",
@@ -237,11 +237,12 @@ async fn a_judge_stopped_whatever_it_waits_for_ends_at_once() {
                 if wait == JudgeWait::Read {
                     gate.hold_call("results");
                 }
+                let missed = misses(&live);
                 let registered = scheduler.register(&id, ours.token.into(), Instant::now(), false);
                 let run = Arc::clone(&registered.lease);
                 let ended = scheduler.spawn_run(registered);
 
-                let slots = || scheduler.run_slots().snapshot();
+                let slots = || scheduler.run_slots().snapshot().both();
                 let waiting = match wait {
                     JudgeWait::Secret => {
                         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -281,8 +282,12 @@ async fn a_judge_stopped_whatever_it_waits_for_ends_at_once() {
                     StopCause::Expired => {
                         assert_eq!(task.state, TaskState::Failed, "{case}");
                         assert_eq!(task.error, Some(due.deadline_error()), "{case}");
+                        assert_eq!(misses(&live), missed + 1, "{case}");
                     }
-                    _ => assert_eq!(task.state, TaskState::Cancelled, "{case}"),
+                    _ => {
+                        assert_eq!(task.state, TaskState::Cancelled, "{case}");
+                        assert_eq!(misses(&live), missed, "{case}");
+                    }
                 }
                 assert!(store.judgement(&id).await.unwrap().is_none(), "{case}");
                 gate.release_call();
@@ -758,6 +763,62 @@ async fn a_pass_leaves_this_nodes_own_overdue_run_to_its_timer() {
         gate.release_call();
         assert_expired(store.as_ref(), &scheduler, &due).await;
         assert_eq!(scratch.attempts("own").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deadline_counts_as_missed_only_where_its_failure_is_written_for_a_judge_here() {
+    let (live, folders) = TinyLive::new(JUDGED).into_shared();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let secret = watched_secret(Arc::clone(&store), "1").await;
+        let scheduler =
+            scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
+        let scheduler = judging(scheduler, secret);
+        let _busy = scheduler.run_slots().acquire(WorkClass::Bulk).await;
+        let before = misses(&live);
+
+        // Another instance finishes the task.
+        let policy = screened_by(&live, &["bert"]);
+        plant_pinned_judge(store.as_ref(), "lost", &policy, None).await;
+        let run = waiting_for_slot(&scheduler, "lost").await;
+        take_over(store.as_ref(), "lost").await;
+        assert!(run.stop(StopCause::Expired));
+        idle(&scheduler).await;
+        let lost = store.get_task("lost").await.unwrap().unwrap();
+        assert!(!lost.state.is_terminal(), "{}", scratch.name());
+        assert_eq!(misses(&live), before, "{}", scratch.name());
+
+        // On SQLite the passes below would take it from its holder.
+        store.delete_task("lost").await.unwrap().unwrap();
+
+        // A cancel this run hasn't learnt of was stored first.
+        plant_pinned_judge(store.as_ref(), "cancelled", &policy, None).await;
+        let run = waiting_for_slot(&scheduler, "cancelled").await;
+        assert!(store.request_cancel("cancelled").await.unwrap());
+        assert!(run.stop(StopCause::Expired));
+        let cancelled = finished(store.as_ref(), "cancelled").await;
+        assert_eq!(cancelled.state, TaskState::Cancelled, "{}", scratch.name());
+        idle(&scheduler).await;
+        assert_eq!(misses(&live), before, "{}", scratch.name());
+
+        // Neither a Classify nor a task of a judge that isn't here.
+        plant_due(store.as_ref(), &live, &folders, "plain", "classify", FAR).await;
+        assert!(
+            waiting_for_slot(&scheduler, "plain")
+                .await
+                .stop(StopCause::Expired)
+        );
+        plant_judge(store.as_ref(), "elsewhere", Some("gone"), "policy-1", None).await;
+        overdue(scratch, "elsewhere").await;
+        scheduler.claim_pass().await.unwrap();
+        for id in ["plain", "elsewhere"] {
+            let task = finished(store.as_ref(), id).await;
+            assert_eq!(task.error.unwrap().kind, ErrorKind::Timeout, "{id}");
+        }
+        idle(&scheduler).await;
+        assert_eq!(misses(&live), before, "{}", scratch.name());
     })
     .await;
 }

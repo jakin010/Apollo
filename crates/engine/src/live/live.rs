@@ -98,7 +98,12 @@ impl Live {
             previous.map(|p| &p.labels),
         );
         let catalog = Arc::new(PlanCatalog::build(&config, &labels)?);
-        let judges = Arc::new(Judges::build(&config, &labels, catalog.plans())?);
+        let judges = Arc::new(Judges::build(
+            &config,
+            &labels,
+            catalog.plans(),
+            previous.map(|p| p.judges.as_ref()),
+        )?);
         let labels = labels
             .with_catalog(Arc::clone(&catalog))
             .with_judges(Arc::clone(&judges));

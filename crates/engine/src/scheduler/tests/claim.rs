@@ -12,8 +12,9 @@ use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, plant, plant_bulk, plant_revision, ppm,
-    result_states, scheduler, shared_store, stalled, submit_to, tiny, tiny_with_webhooks, until,
+    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, judging, places, plant, plant_bulk,
+    plant_pinned_judge, plant_revision, ppm, result_states, scheduler, screened_by, shared_store,
+    stalled, submit_to, tiny, tiny_with_webhooks, until, watched_secret,
 };
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
@@ -21,7 +22,7 @@ use crate::live::Live;
 use crate::metrics::Metrics;
 use crate::scheduler::Scheduler;
 use crate::submit::{ClassifySubmission, Content, Submit};
-use crate::testing::config::CLASSIFY;
+use crate::testing::config::{CLASSIFY, JUDGED};
 use crate::testing::live::TinyLive;
 use crate::testing::plant_judge;
 use crate::testing::recorder::Recorder;
@@ -572,13 +573,49 @@ async fn a_run_waits_for_its_slot_in_the_line_of_its_tasks_class() {
     // The bulk task asks first and still runs last.
     let register = |id: &str| scheduler.register(id, ours.token.into(), Instant::now(), false);
     let bulk = scheduler.spawn_run(register("bulk"));
-    assert!(until(LONG, || slots.snapshot() == (1, 1, 1)).await);
+    assert!(until(LONG, || slots.snapshot().both() == (1, 1, 1)).await);
     let interactive = scheduler.spawn_run(register("interactive"));
-    assert!(until(LONG, || slots.snapshot() == (1, 1, 2)).await);
+    assert!(until(LONG, || slots.snapshot().both() == (1, 1, 2)).await);
     drop(held);
     bulk.await.unwrap();
     let first = store.get_task("interactive").await.unwrap().unwrap();
     assert_eq!(first.state, TaskState::Completed);
     interactive.await.unwrap();
-    assert_eq!(slots.snapshot(), (1, 0, 0));
+    assert_eq!(slots.snapshot().both(), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_judge_task_is_queued_until_it_is_evaluated_and_running_until_it_finished() {
+    let (live, folders) = TinyLive::new(JUDGED).into_shared();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), false);
+        let secret = watched_secret(Arc::clone(&inner), "1").await;
+        let scheduler = judging(scheduler(store, &live, &folders, NODE, LONG), secret);
+        let policy = screened_by(&live, &["bert"]);
+        plant_pinned_judge(inner.as_ref(), "judged", &policy, None).await;
+        let counts = || {
+            let places = places(&scheduler);
+            (places.queued(), places.running)
+        };
+
+        // Screened, and about to read what it is judged over.
+        gate.hold_call("task_refs");
+        gate.hold_also("finish_task");
+        assert_eq!(scheduler.claim_pass().await.unwrap(), ["judged"]);
+        while result_states(inner.as_ref(), "judged").await.get("bert") != Some(&StepState::Done) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(counts(), (1, 0), "{}", scratch.name());
+
+        gate.release_only("task_refs");
+        assert!(until(LONG, || counts() == (0, 1)).await, "{:?}", counts());
+
+        gate.release_call();
+        let task = finished(inner.as_ref(), "judged").await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        idle(&scheduler).await;
+        assert_eq!(counts(), (0, 0), "{}", scratch.name());
+    })
+    .await;
 }

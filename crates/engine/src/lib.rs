@@ -84,6 +84,6 @@ pub use dto::{
 pub use error::{EngineError, Overload};
 pub use judge::JudgeState;
 pub use lifecycle::{BLOCKLIST_WRITE_MAX, Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step};
-pub use load_signal::{DEGRADED, LoadSnapshot};
+pub use load_signal::{BulkLoad, DEGRADED, LoadSnapshot};
 pub use webhook::dto::TaskEvent;
 pub use webhook::{WebhookError, WebhookSink};

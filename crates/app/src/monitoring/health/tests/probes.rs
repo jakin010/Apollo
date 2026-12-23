@@ -1,6 +1,8 @@
 use std::net::IpAddr;
 
-use apollo_engine::{Database, Lifecycle, LoadSnapshot, ModelLoad, Preload, Step};
+use apollo_engine::{
+    BulkLoad, Database, JudgeState, JudgeStatus, Lifecycle, LoadSnapshot, ModelLoad, Preload, Step,
+};
 use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -171,6 +173,23 @@ async fn ready_answers_say_degraded_and_strict_readiness_follows_the_database() 
     }
 }
 
+/// The judge `name` with as many queued and running tasks and deadline misses.
+fn judge(name: &str, [queued, running, misses]: [usize; 3]) -> JudgeStatus {
+    JudgeStatus {
+        name: name.into(),
+        state: JudgeState::Unavailable(format!("no list of {name}")),
+        policy_revision: None,
+        warnings: vec![format!("{name} is likely wrong")],
+        queued,
+        max_queued: 64,
+        running,
+        done: 0,
+        failed: misses as u64,
+        cancelled: 0,
+        deadline_misses: misses as u64,
+    }
+}
+
 #[tokio::test]
 async fn load_answers_200_in_every_phase_with_only_its_fields() {
     let lc = Lifecycle::new();
@@ -181,8 +200,8 @@ async fn load_answers_200_in_every_phase_with_only_its_fields() {
         keys
     };
     let expected = [
-        "database", "degraded", "drained", "items", "memory", "phase", "ready", "ready_strict",
-        "sampled_ms_ago", "slots", "utilization", "weight",
+        "bulk", "database", "degraded", "drained", "items", "judges", "memory", "phase", "ready",
+        "ready_strict", "sampled_ms_ago", "slots", "utilization", "weight",
     ];
 
     // Before the engine's first sample.
@@ -197,6 +216,14 @@ async fn load_answers_200_in_every_phase_with_only_its_fields() {
         (&body["database"], &body["sampled_ms_ago"]),
         (&json!("n/a"), &Value::Null)
     );
+    // Without judges, and without a limit on bulk work.
+    assert_eq!(
+        (&body["judges"], &body["bulk"]["max_pending"]),
+        (
+            &json!({ "queued": 0, "running": 0, "deadline_misses": 0 }),
+            &json!(0)
+        )
+    );
 
     let sample = LoadSnapshot {
         sampled_at: Some(tokio::time::Instant::now()),
@@ -206,7 +233,17 @@ async fn load_answers_200_in_every_phase_with_only_its_fields() {
         slots_total: 4,
         slots_busy: 2,
         slots_waiting: 1,
+        bulk: BulkLoad {
+            in_flight: 5,
+            max_pending: 9,
+            slots_busy: 1,
+            slots_waiting: 6,
+        },
         memory: Some(0.5),
+        judges: vec![
+            judge("judge-marker-a", [2, 1, 3]),
+            judge("judge-marker-b", [4, 1, 5]),
+        ],
         models: vec![ModelLoad {
             label: "nsfw".into(),
             pinned: true,
@@ -234,13 +271,17 @@ async fn load_answers_200_in_every_phase_with_only_its_fields() {
             "weight": 60,
             "items": { "in_flight": 3, "max_pending": 10, "free": 7 },
             "slots": { "total": 4, "busy": 2, "waiting": 1 },
+            "bulk": { "in_flight": 5, "max_pending": 9, "slots_busy": 1, "slots_waiting": 6 },
+            "judges": { "queued": 6, "running": 2, "deadline_misses": 8 },
             "memory": { "utilization": 0.5 },
             "database": "n/a",
             "sampled_ms_ago": null,
         })
     );
-    // No model names, no node id.
-    assert!(!body.to_string().contains("nsfw"), "{body}");
+    // No model or judge names, no node id.
+    for name in ["nsfw", "marker"] {
+        assert!(!body.to_string().contains(name), "{body}");
+    }
 
     // A stale database: ready but not strictly, weight 1.
     lc.publish_load(LoadSnapshot {
@@ -386,6 +427,10 @@ fn verbose_details_go_only_to_a_local_peer_no_proxy_forwarded_for() {
     }
 }
 
+/// Why a judge is unavailable while its secret isn't the remembered one.
+const SECRET_DIFFERS: &str = "the subject secret (key id `0a1b`) isn't the one the database \
+                              remembers (key id `2c3d`); run `apollo accept-secret` to accept it";
+
 #[tokio::test]
 async fn verbose_details_over_a_connection() {
     let lc = Lifecycle::new();
@@ -402,6 +447,19 @@ async fn verbose_details_over_a_connection() {
             admitted: 1,
             max_pending: 0,
         }],
+        judges: vec![
+            JudgeStatus {
+                state: JudgeState::Ready,
+                policy_revision: Some("5f0c".into()),
+                warnings: vec![],
+                ..judge("listings", [0, 0, 0])
+            },
+            JudgeStatus {
+                state: JudgeState::Unavailable(SECRET_DIFFERS.into()),
+                policy_revision: Some("a81e".into()),
+                ..judge("profiles", [4, 2, 3])
+            },
+        ],
         generation: 3,
         restart_required: vec!["app.port".into()],
         ..LoadSnapshot::default()
@@ -422,9 +480,43 @@ async fn verbose_details_over_a_connection() {
             "max_pending": null,
         }])
     );
+    assert_eq!(
+        body["judges"],
+        json!([
+            {
+                "judge": "listings",
+                "state": "ready",
+                "reason": null,
+                "policy_revision": "5f0c",
+                "queued": 0,
+                "max_queued": 64,
+                "running": 0,
+                "deadline_misses": 0,
+                "warnings": [],
+            },
+            {
+                "judge": "profiles",
+                "state": "unavailable",
+                "reason": SECRET_DIFFERS,
+                "policy_revision": "a81e",
+                "queued": 4,
+                "max_queued": 64,
+                "running": 2,
+                "deadline_misses": 3,
+                "warnings": ["profiles is likely wrong"],
+            },
+        ])
+    );
     assert_eq!(body["database"]["state"], "stale");
     assert_eq!(body["database"]["last_contact_secs"], 47);
     assert_eq!(body["load"]["weight"], 1);
+    let (_, mut load) = json_at(addr, "/load").await;
+    load["sampled_ms_ago"] = body["load"]["sampled_ms_ago"].clone();
+    assert_eq!(body["load"], load);
+    assert_eq!(
+        load["judges"],
+        json!({ "queued": 4, "running": 2, "deadline_misses": 3 })
+    );
     assert_eq!(body["config_generation"], 3);
     assert_eq!(body["restart_required"], json!(["app.port"]));
     let (status, body) = json_at(addr, "/readyz?verbose").await;
@@ -438,4 +530,87 @@ async fn verbose_details_over_a_connection() {
         fetch(addr, "/readyz?verbose", "x-forwarded-for: 192.0.2.7\r\n").await;
     assert_plain(&head);
     assert_eq!((status, body.as_str()), (200, "ok degraded: database\n"));
+}
+
+#[tokio::test]
+async fn without_judges_the_verbose_details_have_an_empty_list() {
+    let lc = Lifecycle::new();
+    let addr = spawn(&lc, Limits::default()).await;
+    let (status, body) = json_at(addr, "/readyz?verbose").await;
+    assert_eq!((status, &body["judges"]), (503, &json!([])));
+    lc.serving();
+    lc.publish_load(LoadSnapshot::default());
+    let (status, body) = json_at(addr, "/readyz?verbose").await;
+    assert_eq!((status, &body["judges"]), (200, &json!([])));
+}
+
+#[tokio::test]
+async fn no_judge_is_named_to_a_caller_who_does_not_get_the_details() {
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let remote: IpAddr = "192.0.2.7".parse().unwrap();
+    let mut callers = vec![(remote, None)];
+    callers.extend(FORWARDING.map(|name| (local, Some(name))));
+
+    let lc = Lifecycle::new();
+    lc.publish_load(LoadSnapshot {
+        overloaded: true,
+        database: Database::Stale {
+            last_contact: ago(47),
+        },
+        judges: vec![judge("judge-marker", [2, 1, 3])],
+        ..LoadSnapshot::default()
+    });
+    let answer = async |peer, header: Option<&'static str>, method: &Method, path: &str| {
+        let mut headers = HeaderMap::new();
+        if let Some(name) = header {
+            headers.insert(name, HeaderValue::from_static("192.0.2.7"));
+        }
+        let checks = Checks {
+            lc: lc.clone(),
+            peer,
+        };
+        let (head, body) = checks
+            .respond(method, &path.parse().unwrap(), &headers)
+            .into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        format!("{:?} {}", head.headers, String::from_utf8_lossy(&body))
+    };
+    let phases: [&dyn Fn(); 3] = [&|| {}, &|| lc.serving(), &|| lc.stopping()];
+    for enter in phases {
+        enter();
+        for path in ["/livez", "/readyz", "/", "/readyz/strict", "/load", "/nope"] {
+            for method in [Method::GET, Method::OPTIONS, Method::POST] {
+                for (peer, header) in &callers {
+                    let verbose = format!("{path}?verbose");
+                    let got = answer(*peer, *header, &method, &verbose).await;
+                    assert!(!got.contains("marker"), "{method} {path} {header:?}: {got}");
+                }
+                // A local peer that doesn't ask for them.
+                let got = answer(local, None, &method, path).await;
+                assert!(!got.contains("marker"), "{method} {path}: {got}");
+            }
+        }
+        let details = answer(local, None, &Method::GET, "/readyz?verbose").await;
+        assert!(details.contains("judge-marker"), "{details}");
+    }
+}
+
+#[tokio::test]
+async fn an_instance_whose_judges_are_all_unavailable_is_live_and_ready() {
+    let lc = Lifecycle::new();
+    lc.serving();
+    lc.publish_load(LoadSnapshot {
+        judges: vec![judge("listings", [0, 0, 0]), judge("profiles", [0, 0, 7])],
+        ..LoadSnapshot::default()
+    });
+    let addr = spawn(&lc, Limits::default()).await;
+    for path in ["/livez", "/readyz", "/", "/readyz/strict"] {
+        assert_eq!(
+            probe(addr, path).await,
+            (200, "ok\n".into(), false),
+            "{path}"
+        );
+    }
+    let (status, body) = json_at(addr, "/readyz?verbose").await;
+    assert_eq!((status, &body["reasons"]), (200, &json!([])));
 }

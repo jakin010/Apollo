@@ -11,9 +11,14 @@
 //! | `/readyz/strict` | ready, and the database isn't stale | otherwise, with why |
 //! | `/load` | always: the load figure as JSON | never |
 //!
+//! `/load` shows bulk work and the totals over all judges, which it doesn't
+//! name, apart from the interactive work.
+//!
 //! A ready answer while degraded (load, database) says so, with
 //! `x-envoy-degraded: 1`. `?verbose` on a readiness path answers with the
-//! details as JSON, only to a local peer that no proxy forwarded for.
+//! details as JSON, each judge by name with its state and counts among them,
+//! only to a local peer that no proxy forwarded for. No judge's state changes
+//! whether the instance is ready.
 //!
 //! With `agent_port`, the HAProxy agent ([`crate::monitoring::agent`]) starts beside it,
 //! for the same peers.

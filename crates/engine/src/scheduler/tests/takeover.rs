@@ -20,7 +20,7 @@ use apollo_storage::{Delivery, Fence, Finish, Finished, Lease};
 
 use super::fixture::{
     CRASHED, LONG, NODE, OTHER_NODE, PAST_THE_GRACE, PROCESS, crash_too_often, crashed, fill,
-    fill_judge, finished, idle, judged, judging, one_judge_place, one_place_each, plant,
+    fill_judge, finished, idle, judged, judging, misses, one_judge_place, one_place_each, plant,
     plant_bulk, plant_lapsed, plant_lapsed_judge, plant_pinned_judge, plant_plan, result_states,
     scheduler, screened_by, settled, shared_store, stalled, tiny, tiny_with_webhooks, until,
     waiting_for_slot, watched_secret,
@@ -663,7 +663,7 @@ async fn a_judge_task_that_reaches_its_run_fails_there_and_gives_its_slot_back()
     let registered = scheduler.register("judged", ours.token.into(), Instant::now(), false);
     scheduler.spawn_run(registered).await.unwrap();
     failed_without_its_judge(store.as_ref(), "judged").await;
-    assert_eq!(scheduler.run_slots().snapshot(), (1, 0, 0));
+    assert_eq!(scheduler.run_slots().snapshot().both(), (1, 0, 0));
 }
 
 #[tokio::test]
@@ -1302,7 +1302,7 @@ async fn a_judge_whose_secret_is_replaced_while_it_stands_in_line_gives_its_slot
         .unwrap();
     assert!(!watch.refresh().await.unwrap());
     drop(busy);
-    let slots = || scheduler.run_slots().snapshot();
+    let slots = || scheduler.run_slots().snapshot().both();
     // Long enough for a run that kept its slot to have finished.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(slots(), (1, 0, 0));
@@ -1414,6 +1414,7 @@ async fn cancelled_and_overdue_tasks_of_a_full_judge_are_ended() {
         assert_eq!(state("a-cancelled").await, TaskState::Cancelled);
         assert_eq!(state("b-overdue").await, TaskState::Failed);
         assert_eq!(state("c-waiting").await, TaskState::Queued);
+        assert_eq!(misses(&live), 1, "{}", scratch.name());
         assert_eq!(judged(&scheduler), 1);
     })
     .await;

@@ -2,6 +2,7 @@ use apollo_domain::task::TaskKind;
 use apollo_domain::{Input, TaskState};
 use apollo_storage::{Delivery, Finish, Finished, TaskSpec};
 
+use super::judge_run::Outcome;
 use super::plan_run::RunEnd;
 use super::task_run::TaskRun;
 use crate::admission::Admission;
@@ -45,7 +46,7 @@ impl TaskRun<'_> {
     pub(crate) async fn finish(
         &self, end: RunEnd, admission: &Admission, delivery: Delivery<'_>,
     ) -> Result<Option<TaskState>, EngineError> {
-        let finished = self.finish_task(end, delivery).await;
+        let finished = self.finish_task(end, admission, delivery).await;
         admission.release(&self.task.id);
         if let Ok(Some(_)) = finished {
             self.remove_upload().await;
@@ -70,16 +71,17 @@ impl TaskRun<'_> {
     }
 
     async fn finish_task(
-        &self, end: RunEnd, delivery: Delivery<'_>,
+        &self, end: RunEnd, admission: &Admission, delivery: Delivery<'_>,
     ) -> Result<Option<TaskState>, EngineError> {
         let task_id = self.task.id.as_str();
-        let Some(mut finish) = self.outcome(&end).await? else {
+        let Some(mut outcome) = self.outcome(&end, admission).await? else {
             return Ok(None);
         };
         loop {
+            let finish = &outcome.finish;
             let finished = self
                 .store
-                .finish_task(task_id, self.fence, delivery, &finish);
+                .finish_task(task_id, self.fence, delivery, finish);
             match finished.await? {
                 Finished::Written => return Ok(Some(finish.state)),
                 Finished::NotHeld => {
@@ -91,28 +93,33 @@ impl TaskRun<'_> {
                 }
                 Finished::CancelRequested => {
                     tracing::info!(task = %task_id, "the task was cancelled before its deadline's failure was stored; finishing it cancelled");
-                    finish = Finish {
+                    outcome = Outcome::from(Finish {
                         threshold_version: finish.threshold_version,
                         ..Finish::new(TaskState::Cancelled)
-                    };
+                    });
                 }
                 Finished::CopyGone => {
                     tracing::info!(task = %task_id, "a source was deleted while the task was judged; judging it again");
-                    let Some(again) = self.outcome(&end).await? else {
+                    // It isn't judged while its copies are read again.
+                    drop(outcome);
+                    let Some(again) = self.outcome(&end, admission).await? else {
                         return Ok(None);
                     };
-                    finish = again;
+                    outcome = again;
                 }
             }
         }
     }
 
     /// What the finish of a run that `end`ed so stores; `None` for a lost one.
-    async fn outcome(&self, end: &RunEnd) -> Result<Option<Finish>, EngineError> {
+    async fn outcome(
+        &self, end: &RunEnd, admission: &Admission,
+    ) -> Result<Option<Outcome>, EngineError> {
         let (state, error) = match end {
             RunEnd::Done { .. } => (TaskState::Completed, None),
             RunEnd::Screened(screened) => {
-                return self.judge_run().conclude(screened).await.map(Some);
+                let run = self.judge_run();
+                return run.conclude(screened, admission).await.map(Some);
             }
             RunEnd::Failed(error) | RunEnd::Expired(error) => {
                 (TaskState::Failed, Some(error.clone()))
@@ -120,7 +127,7 @@ impl TaskRun<'_> {
             RunEnd::Cancelled => (TaskState::Cancelled, None),
             RunEnd::Lost => return Ok(None),
         };
-        Ok(Some(Finish {
+        Ok(Some(Outcome::from(Finish {
             error,
             threshold_version: match self.task.kind {
                 TaskKind::Classify => Some(THRESHOLD_VERSION),
@@ -128,6 +135,6 @@ impl TaskRun<'_> {
             },
             unless_cancelled: matches!(end, RunEnd::Expired(_)),
             ..Finish::new(state)
-        }))
+        })))
     }
 }

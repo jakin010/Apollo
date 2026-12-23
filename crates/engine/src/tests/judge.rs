@@ -198,12 +198,18 @@ fn subject(sources: &[&str]) -> Subject {
 }
 
 pub(super) async fn judge(engine: &Engine, sources: &[&str]) -> String {
-    judge_as(engine, "r", sources).await
+    judge_as(engine, "r", sources, None).await
 }
 
-/// [`judge`] under another `request_id`.
-async fn judge_as(engine: &Engine, request_id: &str, sources: &[&str]) -> String {
-    let submission = submission(request_id, sources);
+/// [`judge`] under another `request_id`, to be answered within `deadline`
+/// seconds.
+pub(super) async fn judge_as(
+    engine: &Engine, request_id: &str, sources: &[&str], deadline: Option<u32>,
+) -> String {
+    let submission = JudgeSubmission {
+        deadline_seconds: deadline,
+        ..submission(request_id, sources)
+    };
     let judged = engine.judge(submission, None, &OwnerScope::All).await;
     judged.unwrap().id
 }
@@ -329,7 +335,7 @@ async fn a_screen_that_fails_for_good_fails_the_task_by_name_or_counts_as_failed
             let (folders, config) = setup(&policy);
             std::fs::write(folders.models().join("bert/model.safetensors"), "broken").unwrap();
             let engine = started(&config, scratch.store(), secret("1")).await;
-            let id = judge_as(&engine, on_missing, &[]).await;
+            let id = judge_as(&engine, on_missing, &[], None).await;
             let task = engine.inspect().finished(&id).await;
             let results = screens(&*store, &id).await;
             assert_eq!(results.len(), 2, "{on_missing}");
@@ -542,6 +548,40 @@ async fn a_task_accepted_under_another_secret_waits_for_this_one_and_is_judged_u
         gate.release_call();
         second.shutdown().await;
         first.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_judged_again_for_a_deleted_source_is_queued_while_its_copies_are_read() {
+    let (_folders, config) = setup(&partial());
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let inner = scratch.store();
+        let (store, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(store), secret("1")).await;
+        let photo = classify_image(&engine).await;
+        engine.inspect().idle().await;
+        let counts = || {
+            let judge = &engine.status().judges[0];
+            (judge.queued, judge.running)
+        };
+
+        gate.hold_call("finish_task");
+        let id = judge(&engine, &[&photo]).await;
+        assert!(wait_within(WAIT, || counts() == (0, 1)).await);
+        inner.delete_task(&photo).await.unwrap().unwrap();
+        gate.hold_also("task_refs");
+        gate.release_only("finish_task");
+        assert!(wait_within(WAIT, || counts() == (1, 0)).await);
+        gate.hold_call("finish_task");
+        assert!(wait_within(WAIT, || counts() == (0, 1)).await);
+
+        gate.release_call();
+        let task = engine.inspect().finished(&id).await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        engine.inspect().idle().await;
+        assert_eq!(counts(), (0, 0), "{}", scratch.name());
+        engine.shutdown().await;
     })
     .await;
 }

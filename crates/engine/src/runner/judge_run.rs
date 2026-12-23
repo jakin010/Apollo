@@ -11,6 +11,7 @@ use apollo_storage::{Fence, Finish, StorageError, TaskSpec};
 use super::plan_run::RunEnd;
 use super::run_services::RunServices;
 use super::screen_run::{ScreenRun, ScreenStop};
+use crate::admission::{Admission, RunningMark};
 use crate::error::EngineError;
 use crate::live::Live;
 use crate::submit::UnreadParts;
@@ -24,6 +25,22 @@ pub(super) struct JudgeRun<'a> {
     fence: Fence<'a>,
     cancel: &'a CancelToken,
     services: &'a RunServices,
+}
+
+/// What a run finishes its task with. A judged task counts as running until
+/// this drops.
+pub(super) struct Outcome {
+    pub(super) finish: Finish,
+    _running: Option<RunningMark>,
+}
+
+impl From<Finish> for Outcome {
+    fn from(finish: Finish) -> Self {
+        Self {
+            finish,
+            _running: None,
+        }
+    }
 }
 
 /// A judge task's policy and subject, and the result of every text screen.
@@ -84,8 +101,11 @@ impl<'a> JudgeRun<'a> {
     /// What the task finishes with: its judgement over the copies its sources
     /// still have now, or, when its policy takes no missing result, the failure
     /// that names each field and part with one. The finish only applies while
-    /// the task has as many copies; otherwise conclude again.
-    pub(super) async fn conclude(&self, screened: &ScreenedSubject) -> Result<Finish, EngineError> {
+    /// the task has as many copies; otherwise conclude again. The task counts
+    /// as running in `admission` from its evaluation until the outcome drops.
+    pub(super) async fn conclude(
+        &self, screened: &ScreenedSubject, admission: &Admission,
+    ) -> Result<Outcome, EngineError> {
         let ScreenedSubject {
             policy,
             subject,
@@ -103,6 +123,7 @@ impl<'a> JudgeRun<'a> {
             copies += u32::from(source.copy.is_some());
             sources.push((part.id.clone(), source.copy));
         }
+        let running = admission.start_running(&self.task.id);
         let evaluation = policy.evaluate(&JudgeInput {
             subject,
             screens,
@@ -111,9 +132,12 @@ impl<'a> JudgeRun<'a> {
         if policy.on_missing == OnMissing::Fail {
             let unread = UnreadParts::of_coverage(subject, &evaluation.coverage);
             if !unread.is_empty() {
-                return Ok(Finish {
-                    error: Some(TaskError::new(ErrorKind::Internal, unread.to_string())),
-                    ..Finish::new(TaskState::Failed)
+                return Ok(Outcome {
+                    finish: Finish {
+                        error: Some(TaskError::new(ErrorKind::Internal, unread.to_string())),
+                        ..Finish::new(TaskState::Failed)
+                    },
+                    _running: running,
                 });
             }
         }
@@ -121,10 +145,13 @@ impl<'a> JudgeRun<'a> {
             EngineError::Precondition("this instance has no subject secret to judge with".into())
         })?;
         let audit_key = AuditKey::from(secret.audit_key());
-        Ok(Finish {
-            judgement: Some(evaluation.finish(None, &audit_key, secret.id(), &self.task.id)),
-            copies: Some(copies),
-            ..Finish::new(TaskState::Completed)
+        Ok(Outcome {
+            finish: Finish {
+                judgement: Some(evaluation.finish(None, &audit_key, secret.id(), &self.task.id)),
+                copies: Some(copies),
+                ..Finish::new(TaskState::Completed)
+            },
+            _running: running,
         })
     }
 

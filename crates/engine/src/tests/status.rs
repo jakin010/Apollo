@@ -13,6 +13,7 @@ use apollo_domain::task::{RunProfile, WorkClass};
 use apollo_domain::{BlockedHash, Label, MediaKind};
 use apollo_policy::Policy;
 
+use super::judge::{POLICY, judge_as, setup, started};
 use crate::dto::model_status::ModelStatus;
 use crate::dto::{BlocklistStatus, JudgeStatus};
 use crate::error::EngineError;
@@ -26,6 +27,7 @@ use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::recorder::Recorder;
 use crate::testing::stalled::Stalled;
+use crate::testing::store::Scratch;
 use crate::testing::{HeldLoad, judging, ppm, secret, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -403,6 +405,70 @@ async fn a_judge_s_revision_changes_with_its_policy() {
     engine.reload(config).await.unwrap();
     assert!(revision().is_some());
     assert_ne!(revision(), before);
+    engine.shutdown().await;
+}
+
+/// Waits for a load sample with the judges `engine`'s status shows now, and
+/// asserts that they and the metrics count `[queued, running, done, failed,
+/// cancelled, deadline misses]` for the judge `profiles`.
+async fn agree_on(engine: &Engine, counts: [u64; 6]) {
+    let judges = engine.status().judges;
+    let sampled = || engine.lifecycle().load().judges == judges;
+    assert!(
+        wait_within(WAIT, sampled).await,
+        "{judges:?}, sampled {:?}",
+        engine.lifecycle().load().judges
+    );
+    let j = judge(&judges, "profiles");
+    let (queued, running) = (j.queued as u64, j.running as u64);
+    assert_eq!(
+        [
+            queued, running, j.done, j.failed, j.cancelled, j.deadline_misses
+        ],
+        counts
+    );
+    let text = engine.metrics_text().await;
+    for (series, count) in [
+        r#"apollo_judge_queued{judge="profiles"}"#,
+        r#"apollo_judge_running{judge="profiles"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="done"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="failed"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="cancelled"}"#,
+        r#"apollo_judge_deadline_misses_total{judge="profiles"}"#,
+    ]
+    .into_iter()
+    .zip(counts)
+    {
+        let line = format!("{series} {count}");
+        assert!(text.lines().any(|l| l == line), "no {line} in\n{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_the_metrics_and_the_load_agree_on_a_judge_s_counts() {
+    let (_folders, config) = setup(POLICY);
+    let scratch = Scratch::sqlite().await;
+    let (store, gate) = Stalled::new(scratch.store());
+    let engine = started(&config, Arc::new(store), secret("1")).await;
+    let done = judge_as(&engine, "done", &[], None).await;
+    engine.inspect().finished(&done).await;
+    engine.inspect().idle().await;
+    agree_on(&engine, [0, 0, 1, 0, 0, 0]).await;
+
+    // Held at its first read, a task is queued until its deadline.
+    gate.hold_call("results");
+    let late = judge_as(&engine, "late", &[], Some(1)).await;
+    engine.inspect().finished(&late).await;
+    engine.inspect().idle().await;
+    let held = judge_as(&engine, "held", &[], None).await;
+    let queued = || judge(&engine.status().judges, "profiles").queued == 1;
+    assert!(wait_within(WAIT, queued).await, "{:?}", engine.status());
+    agree_on(&engine, [1, 0, 1, 1, 0, 1]).await;
+
+    gate.release_call();
+    engine.inspect().finished(&held).await;
+    engine.inspect().idle().await;
+    agree_on(&engine, [0, 0, 2, 1, 0, 1]).await;
     engine.shutdown().await;
 }
 

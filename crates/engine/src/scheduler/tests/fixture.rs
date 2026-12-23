@@ -15,7 +15,7 @@ use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::{ClaimMode, Lease};
 
-use crate::admission::Admission;
+use crate::admission::{Admission, JudgePlaces};
 use crate::judge::SecretWatch;
 use crate::live::Live;
 use crate::runner::RunServices;
@@ -199,7 +199,9 @@ pub(super) async fn waiting_for_slot(scheduler: &Scheduler, id: &str) -> Arc<Run
     assert_eq!(scheduler.claim_pass().await.unwrap(), [id]);
     let slots = scheduler.run_slots();
     assert!(
-        until(Duration::from_secs(30), || slots.snapshot() == (1, 1, 1)).await,
+        until(Duration::from_secs(30), || slots.snapshot().both()
+            == (1, 1, 1))
+        .await,
         "the run never waited for a slot"
     );
     scheduler.run_of(id).expect("the run")
@@ -368,11 +370,21 @@ pub(super) fn fill_judge(admission: &Admission, live: &Live) {
     admission.hold("judge", admission.admit_judge(live, &name, &judge).unwrap());
 }
 
+/// The places of the judge `profiles`.
+pub(super) fn places(scheduler: &Scheduler) -> JudgePlaces {
+    let taken = scheduler.admission().taken();
+    taken.of_judge(&"profiles".parse().unwrap())
+}
+
+/// The deadline misses of `live`'s judge `profiles`.
+pub(super) fn misses(live: &Live) -> u64 {
+    let judge = live.judges.get(&"profiles".parse().unwrap()).unwrap();
+    judge.cell.deadline_misses()
+}
+
 /// The unfinished tasks of the judge `profiles`.
 pub(super) fn judged(scheduler: &Scheduler) -> usize {
-    let taken = scheduler.admission().taken();
-    let count = taken.judges.get(&"profiles".parse().unwrap());
-    count.copied().unwrap_or(0)
+    places(scheduler).held
 }
 
 /// Stores `policy`, and the task `id` of the judge `profiles` over the field

@@ -567,13 +567,22 @@ impl Scheduler {
 
     /// [`Scheduler::finish_run`] on `run`, held under `lease`, the error left
     /// to the caller. Every end of a run goes through here, so a lost claim
-    /// and a passed deadline ([`RunLease::end`]) hold for all of them.
+    /// and a passed deadline ([`RunLease::end`]) hold for all of them, and a
+    /// judge's outcomes and deadline misses are counted once, where the finish
+    /// was written.
     async fn finish(
         &self, lease: &RunLease, run: &TaskRun<'_>, end: RunEnd,
     ) -> Result<(), EngineError> {
         let end = lease.end(run.task(), end);
+        let expired = matches!(end, RunEnd::Expired(_));
         let delivery = self.delivery(run.live());
         let finished = run.finish(end, &self.shared.admission, delivery).await?;
+        if let Some(state) = finished
+            && let Some(name) = &run.task().judge
+            && let Some(judge) = run.live().judges.get(name)
+        {
+            judge.cell.count_finish(state, expired);
+        }
         if let (Some(state), Some(outbox), Delivery::Claim { .. }) =
             (finished, &self.outbox, delivery)
         {

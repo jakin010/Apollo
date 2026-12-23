@@ -1,5 +1,5 @@
-//! The engine handle's metrics text: its format, the lifecycle it shows,
-//! and what it leaves out while the database hangs.
+//! The engine handle's metrics text: its format, the lifecycle it shows, the
+//! outcomes of the judges, and what it leaves out while the database hangs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,16 +8,21 @@ use std::time::{Duration, Instant};
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, WorkClass};
-use apollo_domain::{Input, MediaKind, Url};
+use apollo_domain::{Input, MediaKind, TaskState, Url};
+use apollo_storage::dto::OwnerScope;
 
+use super::judge::{
+    POLICY, classify_image, judge_as, partial, setup, started, submission, unreached,
+};
 use crate::lifecycle::Engine;
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::{CLASSIFY, OCR, config_in};
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::ppm;
 use crate::testing::recorder::Recorder;
 use crate::testing::stalled::Stalled;
+use crate::testing::store::Scratch;
+use crate::testing::{WAIT, ppm, secret, wait_within};
 
 /// The tiny models' folders, holding the database too.
 fn tiny() -> TinyFolders {
@@ -398,5 +403,173 @@ async fn a_video_text_scan_counts_its_scan_and_each_frame_it_read() {
             "apollo_fetch_bytes_total 0",
         ],
     );
+    engine.shutdown().await;
+}
+
+/// `engine`'s judgements `[done, failed, cancelled]`, then its deadline misses.
+async fn outcomes(engine: &Engine) -> [f64; 4] {
+    let text = engine.metrics_text().await;
+    [
+        r#"apollo_judgements_total{judge="profiles",outcome="done"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="failed"}"#,
+        r#"apollo_judgements_total{judge="profiles",outcome="cancelled"}"#,
+        r#"apollo_judge_deadline_misses_total{judge="profiles"}"#,
+    ]
+    .map(|series| sample(&text, series))
+}
+
+#[tokio::test]
+async fn each_judge_task_counts_as_its_outcome_and_no_line_holds_anything_of_its_subject() {
+    let (_folders, config) = setup(POLICY);
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let inner = scratch.store();
+        let (store, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(store), secret("1")).await;
+        let photo = classify_image(&engine).await;
+        let done = judge_as(&engine, "request-done", &[], None).await;
+        engine.inspect().finished(&done).await;
+        engine.inspect().idle().await;
+        assert_eq!(outcomes(&engine).await, [1.0, 0.0, 0.0, 0.0], "{name}");
+
+        // The runs below wait for their first read, so their tasks are queued.
+        gate.hold_call("results");
+        let failed = judge_as(&engine, "request-failed", &[&photo], None).await;
+        inner.delete_task(&photo).await.unwrap().unwrap();
+        let cancelled = judge_as(&engine, "request-cancelled", &[], None).await;
+        let deleted = judge_as(&engine, "request-deleted", &[], None).await;
+        let late = judge_as(&engine, "request-late", &[], Some(1)).await;
+        engine.cancel(&cancelled).await.unwrap();
+        engine.delete_task(&deleted).await.unwrap();
+        let held = || engine.inspect().runs();
+        assert!(wait_within(WAIT, || held() == 1).await, "{name}");
+        assert_eq!(outcomes(&engine).await, [1.0, 1.0, 1.0, 1.0], "{name}");
+        gate.release_call();
+        engine.inspect().finished(&failed).await;
+        engine.inspect().idle().await;
+
+        for (id, state) in [
+            (&done, TaskState::Completed),
+            (&failed, TaskState::Failed),
+            (&cancelled, TaskState::Cancelled),
+            (&late, TaskState::Failed),
+        ] {
+            let task = inner.get_task(id).await.unwrap().unwrap();
+            assert_eq!(task.state, state, "{name}");
+        }
+        assert_eq!(outcomes(&engine).await, [1.0, 2.0, 1.0, 1.0], "{name}");
+
+        // A cancel of a finished task finishes it no second time.
+        engine.cancel(&done).await.unwrap();
+        assert_eq!(outcomes(&engine).await, [1.0, 2.0, 1.0, 1.0], "{name}");
+
+        let text = engine.metrics_text().await;
+        for private in ["user-1", "s3cret", "bio", "request-", &photo, &done, &late] {
+            assert!(!text.contains(private), "{name}: {private} in {text}");
+        }
+        engine.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_judged_again_for_a_deleted_source_counts_one_outcome() {
+    let (_folders, config) = setup(&partial());
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let inner = scratch.store();
+        let (store, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(store), secret("1")).await;
+        let photo = classify_image(&engine).await;
+        engine.inspect().idle().await;
+
+        gate.hold_call("finish_task");
+        let id = judge_as(&engine, "r", &[&photo], None).await;
+        let running = || engine.status().judges[0].running == 1;
+        assert!(wait_within(WAIT, running).await, "{}", scratch.name());
+        inner.delete_task(&photo).await.unwrap().unwrap();
+        gate.release_call();
+        let task = engine.inspect().finished(&id).await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        engine.inspect().idle().await;
+        let counted = outcomes(&engine).await;
+        assert_eq!(counted, [1.0, 0.0, 0.0, 0.0], "{}", scratch.name());
+        engine.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_two_instances_finish_counts_only_where_the_finish_was_written() {
+    let (_folders, config) = setup(&unreached());
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (store, gate) = Stalled::new(scratch.store());
+        let first = started(&config, Arc::new(store), secret("1")).await;
+        gate.hold_call("finish_task");
+        let id = judge_as(&first, "r", &[], None).await;
+        let running = || first.status().judges[0].running == 1;
+        assert!(wait_within(WAIT, running).await, "{}", scratch.name());
+        assert!(first.hand_back().await);
+
+        let second = started(&config, scratch.store(), secret("1")).await;
+        second.recover().await.unwrap();
+        let task = second.inspect().finished(&id).await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        second.inspect().idle().await;
+        gate.release_call();
+        first.inspect().idle().await;
+
+        assert_eq!(outcomes(&second).await, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(outcomes(&first).await, [0.0; 4], "{}", scratch.name());
+        second.shutdown().await;
+        first.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_item_in_flight() {
+    let (_folders, mut config) = setup(POLICY);
+    config.app.max_pending_bulk = 1;
+    config.judges.get_mut("profiles").unwrap().max_queued = 1;
+    let scratch = Scratch::sqlite().await;
+    let (store, gate) = Stalled::new(scratch.store());
+    let engine = started(&config, Arc::new(store), secret("1")).await;
+    gate.hold_call("results");
+
+    let bulk = async || {
+        let bytes = ppm(8, 8, 1);
+        let upload = engine.uploads().stage(MediaKind::Image, bytes).await;
+        let submission = ClassifySubmission {
+            plan: PlanChoice::Named("classify".into()),
+            content: Content::Data(upload.unwrap()),
+            profile: RunProfile::Normal,
+            class: WorkClass::Bulk,
+            request_id: None,
+            metadata: BTreeMap::new(),
+            expected_blake3: None,
+            expected_size: None,
+        };
+        engine.classify(submission, None).await
+    };
+    bulk().await.unwrap();
+    judge_as(&engine, "first", &[], None).await;
+    assert!(bulk().await.is_err());
+    let second = engine.judge(submission("second", &[]), None, &OwnerScope::All);
+    assert!(second.await.is_err());
+
+    has_lines(
+        &engine.metrics_text().await,
+        &[
+            "apollo_submissions_overloaded_total{reason=\"bulk\"} 1",
+            "apollo_submissions_overloaded_total{reason=\"judge\"} 1",
+            "apollo_items_in_flight 0",
+            "apollo_bulk_in_flight 1",
+            "apollo_max_pending_bulk 1",
+            "apollo_judge_queued{judge=\"profiles\"} 1",
+            "apollo_judge_running{judge=\"profiles\"} 0",
+        ],
+    );
+    gate.release_call();
+    engine.inspect().idle().await;
     engine.shutdown().await;
 }

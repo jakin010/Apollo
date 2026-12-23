@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 use super::ServerInfo;
-use super::dto::{Blocklist, DisabledPlan, Judge, Load, Memory, Model, Queue, Tasks, Webhook};
+use super::dto::{
+    Blocklist, Bulk, DisabledPlan, Judge, Load, Memory, Model, Queue, Tasks, Webhook,
+};
 
 /// Everything `apollo status` shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +46,9 @@ pub(crate) struct StatusReport {
     pub device: String,
     pub memory: Memory,
     pub queue: Queue,
+    /// Unset from older servers, whose `queue` counts all work.
+    #[serde(default)]
+    pub bulk: Option<Bulk>,
     /// What load balancers see. Unset from older servers.
     #[serde(default)]
     pub load: Option<Load>,
@@ -103,6 +108,12 @@ impl StatusReport {
                 slots_busy: load.slots_busy,
                 slots_waiting: load.slots_waiting,
             },
+            bulk: Some(Bulk {
+                items_in_flight: s.bulk_in_flight,
+                max_pending: s.max_pending_bulk,
+                slots_busy: load.bulk.slots_busy,
+                slots_waiting: load.bulk.slots_waiting,
+            }),
             load: Some(Load {
                 utilization: load.utilization,
                 weight: load.weight(lc.ready()),

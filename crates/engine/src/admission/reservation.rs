@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::WorkClass;
@@ -20,8 +21,13 @@ pub(super) enum Place {
     Interactive { models: Vec<String> },
     /// A bulk Classify.
     Bulk,
-    /// A task of this judge.
-    Judge(JudgeName),
+    /// A task of the judge `name`.
+    Judge {
+        name: JudgeName,
+        /// Whether it counts as running. Changed only while the counters are
+        /// locked.
+        running: Arc<AtomicBool>,
+    },
 }
 
 impl Place {
@@ -34,10 +40,32 @@ impl Place {
             WorkClass::Bulk => Self::Bulk,
         }
     }
+
+    /// The place of a task of the judge `name` that doesn't run yet.
+    pub(super) fn judge(name: &JudgeName) -> Self {
+        Self::Judge {
+            name: name.clone(),
+            running: Arc::default(),
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.counters.give_back(&self.place);
+    }
+}
+
+/// A judge task counted as running, until this drops or its place is given
+/// back, whichever comes first.
+pub(crate) struct RunningMark {
+    pub(super) counters: Arc<Counters>,
+    pub(super) name: JudgeName,
+    pub(super) running: Arc<AtomicBool>,
+}
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        self.counters.stop_running(&self.name, &self.running);
     }
 }

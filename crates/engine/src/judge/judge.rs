@@ -8,7 +8,7 @@ use apollo_domain::plan::Plan;
 use apollo_domain::subject::JudgeName;
 use apollo_policy::{Compiled, ModelFactsMap, Policy, PolicyError, PolicyFile, PolicyWarning};
 
-use super::{JudgeState, SecretWatch};
+use super::{JudgeCell, JudgeState, SecretWatch};
 use crate::EngineError;
 use crate::blocklist::Blocklists;
 use crate::ext::ModelConfigExt;
@@ -32,14 +32,15 @@ pub(crate) struct Judge {
     /// How long a request may take when it names no deadline.
     pub(crate) default_deadline: Duration,
     pub(crate) max_deadline: Duration,
+    pub(crate) cell: Arc<JudgeCell>,
 }
 
 impl Judge {
     /// The judge that `config` sets up as `judge`, its policy compiled against
-    /// `facts` and not yet checked for warnings. Fails with every error of the
-    /// policy, one per line.
+    /// `facts` and not yet checked for warnings, counting in `cell`. Fails with
+    /// every error of the policy, one per line.
     pub(super) fn build(
-        config: &Arc<Config>, judge: &JudgeConfig, facts: &ModelFactsMap,
+        config: &Arc<Config>, judge: &JudgeConfig, facts: &ModelFactsMap, cell: Arc<JudgeCell>,
     ) -> Result<Self, String> {
         let path = &judge.policy;
         let text = match judge.policy_text() {
@@ -68,6 +69,7 @@ impl Judge {
             max_queued: judge.max_queued,
             default_deadline: Duration::from_secs(judge.default_deadline_seconds.into()),
             max_deadline: Duration::from_secs(judge.max_deadline_seconds.into()),
+            cell,
         })
     }
 

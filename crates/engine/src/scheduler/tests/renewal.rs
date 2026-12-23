@@ -221,7 +221,7 @@ async fn a_claim_lost_while_the_run_waits_for_a_slot_ends_the_run() {
         scheduler.renew().await;
         assert_eq!(run.stop_cause(), Some(StopCause::Lost));
         idle(&scheduler).await;
-        assert_eq!(scheduler.run_slots().snapshot(), (1, 1, 0));
+        assert_eq!(scheduler.run_slots().snapshot().both(), (1, 1, 0));
         let task = inner.get_task("queued").await.unwrap().unwrap();
         assert_eq!(task.state, TaskState::Queued, "{}", scratch.name());
         assert!(result_states(inner.as_ref(), "queued").await.is_empty());

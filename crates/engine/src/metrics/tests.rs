@@ -68,12 +68,15 @@ mod engine_metrics {
     use crate::Lifecycle;
     use crate::admission::Admission;
     use crate::blocklist::Blocklists;
+    use crate::dto::JudgeStatus;
     use crate::dto::budget_status::BudgetStatus;
     use crate::dto::engine_status::EngineStatus;
     use crate::dto::model_status::ModelStatus;
     use crate::error::EngineError;
+    use crate::judge::JudgeState;
     use crate::metrics::EngineMetrics;
     use crate::status::StatusReader;
+    use crate::testing::config::JUDGED;
     use crate::testing::live::TinyLive;
     use crate::testing::stalled::Stalled;
     use crate::testing::store::Scratch;
@@ -126,6 +129,8 @@ mod engine_metrics {
             device: DeviceSpec::Auto,
             in_flight: 3,
             max_pending: 10,
+            bulk_in_flight: 4,
+            max_pending_bulk: 20,
             memory_bytes: Some(2048),
             max_memory_bytes: Some(4096),
             models: vec![
@@ -164,7 +169,7 @@ mod engine_metrics {
             metrics.counters().model("vit");
             let text = text(&metrics, &tiny, &*scratch.store(), &Blocklists::default()).await;
 
-            for family in [
+            let families = [
                 "apollo_build_info",
                 "apollo_config_generation",
                 "apollo_config_loaded_timestamp_seconds",
@@ -181,6 +186,8 @@ mod engine_metrics {
                 "apollo_tasks",
                 "apollo_items_in_flight",
                 "apollo_max_pending",
+                "apollo_bulk_in_flight",
+                "apollo_max_pending_bulk",
                 "apollo_memory_bytes",
                 "apollo_memory_limit_bytes",
                 "apollo_fetch_bytes_total",
@@ -203,6 +210,11 @@ mod engine_metrics {
                 "apollo_model_batch_size",
                 "apollo_model_batch_seconds",
                 "apollo_model_load_seconds",
+                "apollo_judge_state",
+                "apollo_judge_queued",
+                "apollo_judge_running",
+                "apollo_judge_deadline_misses_total",
+                "apollo_judgements_total",
                 "apollo_memory_budget_limit_bytes",
                 "apollo_memory_budget_footprint_bytes",
                 "apollo_memory_budget_metal_bytes",
@@ -211,12 +223,12 @@ mod engine_metrics {
                 "apollo_blocklist_entries",
                 "apollo_blocklist_sync_failures_total",
                 "apollo_blocklist_unknown_category_total",
-            ] {
-                assert!(
-                    text.contains(&format!("# TYPE {family} ")),
-                    "{family} in {text}"
-                );
-            }
+            ];
+            let shown: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("# TYPE ")?.split(' ').next())
+                .collect();
+            assert_eq!(shown, families);
             for gone in [
                 "apollo_items_finished_total",
                 "apollo_slots",
@@ -235,6 +247,8 @@ mod engine_metrics {
                 "apollo_tasks{state=\"deleted\"} 0\n",
                 "apollo_items_in_flight 3\n",
                 "apollo_max_pending 10\n",
+                "apollo_bulk_in_flight 4\n",
+                "apollo_max_pending_bulk 20\n",
                 "apollo_memory_bytes 2048\n",
                 "apollo_memory_limit_bytes 4096\n",
                 "apollo_model_device{model=\"vit\",device=\"metal:1\"} 1\n",
@@ -264,6 +278,132 @@ mod engine_metrics {
             );
         })
         .await;
+    }
+
+    /// The lines of the judge and bulk families in `text`, `# HELP` left out.
+    fn judge_and_bulk_lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| !line.starts_with("# HELP"))
+            .filter(|line| {
+                let name = line.strip_prefix("# TYPE ").unwrap_or(line);
+                ["apollo_judge", "apollo_bulk_", "apollo_max_pending_bulk"]
+                    .iter()
+                    .any(|family| name.starts_with(family))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_judge_shows_its_state_tasks_and_outcomes_and_never_a_reason() {
+        let scratch = Scratch::sqlite().await;
+        let tiny = TinyLive::new(MODELS);
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let mut status = sample_status();
+        status.judges = vec![
+            JudgeStatus {
+                name: "pro\"files".into(),
+                state: JudgeState::Ready,
+                policy_revision: Some("3f9a0c12".into()),
+                warnings: vec!["likely wrong".into()],
+                queued: 6,
+                max_queued: 64,
+                running: 2,
+                done: 9,
+                failed: 5,
+                cancelled: 3,
+                deadline_misses: 4,
+            },
+            JudgeStatus {
+                name: "second".into(),
+                state: JudgeState::Unavailable("no list `known`".into()),
+                policy_revision: None,
+                warnings: Vec::new(),
+                queued: 0,
+                max_queued: 64,
+                running: 0,
+                done: 0,
+                failed: 0,
+                cancelled: 0,
+                deadline_misses: 0,
+            },
+        ];
+        let blocklists = Blocklists::default();
+        let text = metrics
+            .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
+            .await;
+        assert_eq!(
+            judge_and_bulk_lines(&text),
+            [
+                "# TYPE apollo_bulk_in_flight gauge",
+                "apollo_bulk_in_flight 4",
+                "# TYPE apollo_max_pending_bulk gauge",
+                "apollo_max_pending_bulk 20",
+                "# TYPE apollo_judge_state gauge",
+                r#"apollo_judge_state{judge="pro\"files",state="ready"} 1"#,
+                r#"apollo_judge_state{judge="pro\"files",state="loading"} 0"#,
+                r#"apollo_judge_state{judge="pro\"files",state="unavailable"} 0"#,
+                r#"apollo_judge_state{judge="second",state="ready"} 0"#,
+                r#"apollo_judge_state{judge="second",state="loading"} 0"#,
+                r#"apollo_judge_state{judge="second",state="unavailable"} 1"#,
+                "# TYPE apollo_judge_queued gauge",
+                r#"apollo_judge_queued{judge="pro\"files"} 6"#,
+                r#"apollo_judge_queued{judge="second"} 0"#,
+                "# TYPE apollo_judge_running gauge",
+                r#"apollo_judge_running{judge="pro\"files"} 2"#,
+                r#"apollo_judge_running{judge="second"} 0"#,
+                "# TYPE apollo_judge_deadline_misses_total counter",
+                r#"apollo_judge_deadline_misses_total{judge="pro\"files"} 4"#,
+                r#"apollo_judge_deadline_misses_total{judge="second"} 0"#,
+                "# TYPE apollo_judgements_total counter",
+                r#"apollo_judgements_total{judge="pro\"files",outcome="done"} 9"#,
+                r#"apollo_judgements_total{judge="pro\"files",outcome="failed"} 5"#,
+                r#"apollo_judgements_total{judge="pro\"files",outcome="cancelled"} 3"#,
+                r#"apollo_judgements_total{judge="second",outcome="done"} 0"#,
+                r#"apollo_judgements_total{judge="second",outcome="failed"} 0"#,
+                r#"apollo_judgements_total{judge="second",outcome="cancelled"} 0"#,
+            ]
+        );
+        for left_out in ["no list", "likely wrong", "3f9a0c12"] {
+            assert!(!text.contains(left_out), "{left_out} in {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_judge_that_never_ran_shows_0_everywhere_and_no_judge_has_no_sample() {
+        let scratch = Scratch::sqlite().await;
+        let metrics = EngineMetrics::new(Lifecycle::new());
+        let blocklists = Blocklists::default();
+        for (toml, lines) in [
+            (
+                JUDGED,
+                vec![
+                    r#"apollo_judge_state{judge="profiles",state="ready"} 0"#,
+                    r#"apollo_judge_state{judge="profiles",state="loading"} 0"#,
+                    // Without a secret watch no judge is ready.
+                    r#"apollo_judge_state{judge="profiles",state="unavailable"} 1"#,
+                    r#"apollo_judge_queued{judge="profiles"} 0"#,
+                    r#"apollo_judge_running{judge="profiles"} 0"#,
+                    r#"apollo_judge_deadline_misses_total{judge="profiles"} 0"#,
+                    r#"apollo_judgements_total{judge="profiles",outcome="done"} 0"#,
+                    r#"apollo_judgements_total{judge="profiles",outcome="failed"} 0"#,
+                    r#"apollo_judgements_total{judge="profiles",outcome="cancelled"} 0"#,
+                ],
+            ),
+            (MODELS, Vec::new()),
+        ] {
+            let tiny = TinyLive::new(toml);
+            let admission = Admission::default();
+            let reader = StatusReader::new(&tiny.live, &admission, &blocklists, metrics.counters());
+            let status = reader.read();
+            let text = metrics
+                .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
+                .await;
+            let samples: Vec<&str> = judge_and_bulk_lines(&text)
+                .into_iter()
+                .filter(|line| line.starts_with("apollo_judge"))
+                .collect();
+            assert_eq!(samples, lines);
+        }
     }
 
     #[tokio::test]
@@ -377,6 +517,8 @@ mod engine_metrics {
         for sample in [
             "apollo_submissions_overloaded_total{reason=\"bulk\"} 1\n",
             "apollo_items_in_flight 1\n",
+            "apollo_bulk_in_flight 1\n",
+            "apollo_max_pending_bulk 1\n",
             "apollo_model_items_admitted{model=\"vit\"} 1\n",
         ] {
             assert!(text.contains(sample), "{sample:?} in {text}");

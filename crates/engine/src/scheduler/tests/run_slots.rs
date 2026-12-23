@@ -25,7 +25,7 @@ impl Waiter {
 async fn a_run_past_the_slots_waits_counted_until_one_is_given_back() {
     let slots = RunSlots::new(1, 1);
     let first = slots.acquire(Interactive).await;
-    assert_eq!(slots.snapshot(), (1, 1, 0));
+    assert_eq!(slots.snapshot().both(), (1, 1, 0));
 
     let waiter = {
         let slots = slots.clone();
@@ -33,12 +33,12 @@ async fn a_run_past_the_slots_waits_counted_until_one_is_given_back() {
             drop(slots.acquire(Interactive).await);
         })
     };
-    while slots.snapshot() != (1, 1, 1) {
+    while slots.snapshot().both() != (1, 1, 1) {
         tokio::task::yield_now().await;
     }
     drop(first);
     waiter.await.unwrap();
-    assert_eq!(slots.snapshot(), (1, 0, 0));
+    assert_eq!(slots.snapshot().both(), (1, 0, 0));
 }
 
 #[tokio::test]
@@ -56,14 +56,14 @@ async fn a_cancel_ends_the_wait_for_a_slot_and_leaves_the_slot_free() {
                 }
             })
         };
-        while slots.snapshot() != (1, 1, 1) {
+        while slots.snapshot().both() != (1, 1, 1) {
             tokio::task::yield_now().await;
         }
         cancel.send(()).unwrap();
         assert!(waiter.await.unwrap());
-        assert_eq!(slots.snapshot(), (1, 1, 0));
+        assert_eq!(slots.snapshot().both(), (1, 1, 0));
         drop(held);
-        assert_eq!(slots.snapshot(), (1, 0, 0));
+        assert_eq!(slots.snapshot().both(), (1, 0, 0));
     }
 }
 
@@ -154,14 +154,14 @@ fn bulk_never_holds_more_than_its_cap_and_takes_no_slot_from_interactive_work() 
     let mut bulk: Vec<_> = (0..30).map(|_| slots.join(Bulk)).collect();
     let mut held: Vec<_> = bulk.iter_mut().filter_map(Waiter::handed).collect();
     assert_eq!(held.len(), 10);
-    assert_eq!(slots.snapshot(), (20, 10, 20));
+    assert_eq!(slots.snapshot().both(), (20, 10, 20));
 
     let _interactive: Vec<_> = (0..10).map(|_| slots.take(Interactive)).collect();
-    assert_eq!(slots.snapshot(), (20, 20, 20));
+    assert_eq!(slots.snapshot().both(), (20, 20, 20));
     held.pop();
     held.extend(bulk.iter_mut().filter_map(Waiter::handed));
     assert_eq!(held.len(), 10);
-    assert_eq!(slots.snapshot(), (20, 20, 19));
+    assert_eq!(slots.snapshot().both(), (20, 20, 19));
 }
 
 #[test]
@@ -170,18 +170,18 @@ fn a_class_gets_its_slots_in_the_order_it_asked_leaving_out_who_left() {
         let slots = RunSlots::new(1, 1);
         let mut held = slots.take(class);
         let mut waiters: Vec<_> = (0..5).map(|_| slots.join(class)).collect();
-        assert_eq!(slots.snapshot(), (1, 1, 5));
+        assert_eq!(slots.snapshot().both(), (1, 1, 5));
         // One leaves from the middle, one from the front.
         waiters.remove(2);
         waiters.remove(0);
-        assert_eq!(slots.snapshot(), (1, 1, 3));
+        assert_eq!(slots.snapshot().both(), (1, 1, 3));
         while !waiters.is_empty() {
             drop(held);
             held = waiters.remove(0).handed().expect("the first in line");
             assert!(waiters.iter_mut().all(|w| w.handed().is_none()));
         }
         drop(held);
-        assert_eq!(slots.snapshot(), (1, 0, 0));
+        assert_eq!(slots.snapshot().both(), (1, 0, 0));
     }
 }
 
@@ -195,7 +195,7 @@ fn a_slot_given_to_a_waiter_that_went_away_goes_to_the_next() {
     gone.slot.close();
     drop(held);
     assert!(next.handed().is_some());
-    assert_eq!(slots.snapshot(), (1, 0, 0));
+    assert_eq!(slots.snapshot().both(), (1, 0, 0));
 
     // Gone after it was sent, before it was taken.
     let held = slots.take(Interactive);
@@ -205,7 +205,7 @@ fn a_slot_given_to_a_waiter_that_went_away_goes_to_the_next() {
     assert!(next.handed().is_none());
     drop(gone);
     assert!(next.handed().is_some());
-    assert_eq!(slots.snapshot(), (1, 0, 0));
+    assert_eq!(slots.snapshot().both(), (1, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -234,7 +234,7 @@ async fn a_waiter_dropped_as_its_slot_is_granted_loses_no_slot() {
         left.await.unwrap();
         given.await.unwrap();
         assert!(staying.handed().is_some(), "round {round}");
-        assert_eq!(slots.snapshot(), (1, 0, 0), "round {round}");
+        assert_eq!(slots.snapshot().both(), (1, 0, 0), "round {round}");
     }
 }
 
@@ -248,7 +248,7 @@ async fn a_run_that_panics_gives_its_slot_back() {
             panic!("the run fails");
         });
         assert!(run.await.unwrap_err().is_panic());
-        assert_eq!(slots.snapshot(), (2, 0, 0));
+        assert_eq!(slots.snapshot().both(), (2, 0, 0));
     }
     // The bulk count came back too.
     drop(slots.take(Bulk));
@@ -260,5 +260,23 @@ fn unlimited_slots_cap_neither_class() {
     let _held: Vec<_> = (0..500)
         .flat_map(|_| [slots.take(Bulk), slots.take(Interactive)])
         .collect();
-    assert_eq!(slots.snapshot().1, 1000);
+    assert_eq!(slots.snapshot().both().1, 1000);
+}
+
+#[test]
+fn a_snapshot_shows_the_slots_held_and_awaited_by_each_class() {
+    let slots = RunSlots::new(3, 1);
+    let bulk = slots.take(Bulk);
+    let _interactive = [slots.take(Interactive), slots.take(Interactive)];
+    let _bulk_line = slots.join(Bulk);
+    let _interactive_line = [(); 3].map(|()| slots.join(Interactive));
+    let counts = slots.snapshot();
+    assert_eq!(counts.total, 3);
+    assert_eq!(
+        (counts.interactive.busy, counts.interactive.waiting),
+        (2, 3)
+    );
+    assert_eq!((counts.bulk.busy, counts.bulk.waiting), (1, 1));
+    assert_eq!(counts.both(), (3, 3, 4));
+    drop(bulk);
 }
