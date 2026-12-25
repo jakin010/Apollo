@@ -8,15 +8,15 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepResult, StepState, Task};
 use apollo_domain::value::{Classification, Value};
 use apollo_domain::{ErrorKind, OutputKind, TaskError};
+use apollo_storage::StorageError;
 use apollo_storage::dto::Update;
-use apollo_storage::store::Storage;
-use apollo_storage::{Fence, StorageError};
 
 use super::cache::{CacheWrite, ContentCache};
 use super::judge_run::ScreenedSubject;
 use super::part_run::{Fetched, PartRun};
 use super::retry::Retry;
 use super::run_services::RunServices;
+use super::run_store::{RunStore, Written};
 use super::scan::{ScanCheckpoint, SegmentScan};
 use super::step::{ClassifyStep, ReadStep};
 use super::stop_if::StopIfGate;
@@ -26,13 +26,14 @@ use crate::live::Live;
 
 /// One run of a task's compiled plan over part 0 of its input: the plan of
 /// the task's stored revision, run stage by stage on `live`'s workers, the
-/// steps of a stage at the same time. Every result is written under `fence`;
-/// once a write finds the claim gone, the run stops without writing more.
+/// steps of a stage at the same time. Once a write to `store` finds the claim
+/// gone, the run stops without writing more.
 pub(super) struct PlanRun<'a> {
-    store: &'a dyn Storage,
+    store: &'a dyn RunStore,
+    /// None computes every step.
+    cache: Option<ContentCache<'a>>,
     live: &'a Live,
     task: &'a Task,
-    fence: Fence<'a>,
     cancel: &'a CancelToken,
     /// Where the server stages uploads.
     uploads: &'a Path,
@@ -62,14 +63,14 @@ pub(crate) enum RunEnd {
 
 impl<'a> PlanRun<'a> {
     pub(super) fn new(
-        store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
+        store: &'a dyn RunStore, cache: Option<ContentCache<'a>>, live: &'a Live, task: &'a Task,
         cancel: &'a CancelToken, uploads: &'a Path, services: &'a RunServices,
     ) -> Self {
         Self {
             store,
+            cache,
             live,
             task,
-            fence,
             cancel,
             uploads,
             services,
@@ -84,37 +85,29 @@ impl<'a> PlanRun<'a> {
     /// steps of every later stage. A step that failed or was cancelled ends
     /// the run after its stage, with the later stages' slots unwritten.
     ///
-    /// With the content cache on (the config's `[cache]`, and a profile that
-    /// uses it), a step whose value is cached for what it reads is not run,
-    /// and the values made are cached once their results are written. When
-    /// every unfinished step resolves through the part's URL (the URL fast
-    /// path, for plans without `stop_if`), their results are written in one
-    /// batch and nothing is downloaded.
+    /// With a content cache, a step whose value is cached for what it reads
+    /// is not run, and the values made are cached once their results are
+    /// written. When every unfinished step resolves through the part's URL
+    /// (the URL fast path, for plans without `stop_if`), their results are
+    /// written in one batch and nothing is downloaded.
     ///
     /// A step whose store failed under it (a frame scan's checkpoint that
     /// can't be read) ends the run with that error, its stage's results
     /// unwritten, so the scheduler tries the run again.
     pub(super) async fn run(&self) -> Result<RunEnd, EngineError> {
-        let plan = self.plan().await?;
-        let task_id = self.task.id.as_str();
-        let stored = self.store.task_input(task_id).await?;
-        let input = stored
-            .as_ref()
-            .and_then(|stored| stored.input.as_input())
-            .ok_or_else(|| {
-                EngineError::Precondition(format!("task `{task_id}` has no stored input"))
-            })?;
+        let plan = self.store.plan().await?;
+        let input = self.store.input().await?;
         let mut part = PartRun::new(
-            task_id,
+            &self.task.id,
             Unit::Part(0),
-            input,
+            &input,
             self.live,
             self.uploads,
             self.cancel,
             self.services,
         );
-        part.resume(&plan, self.store.results(task_id).await?);
-        let cache = ContentCache::for_part(self.store, self.live, self.task, self.fence, input);
+        part.resume(&plan, self.store.results().await?);
+        let cache = self.cache.as_ref().map(|cache| cache.for_input(&input));
         if let Some(cache) = &cache
             && let Some(end) = self.url_fast_path(&plan, &part, cache).await?
         {
@@ -132,7 +125,7 @@ impl<'a> PlanRun<'a> {
                 .collect();
             if !todo.is_empty() {
                 let running: Vec<StepResult> = todo.iter().map(|step| part.running(step)).collect();
-                if !self.write(&plan, &running).await? {
+                if self.write(&plan, &running).await? == Written::Gone {
                     return Ok(RunEnd::Lost);
                 }
                 let (results, writes): (Vec<StepResult>, Vec<CacheWrite>) =
@@ -145,7 +138,7 @@ impl<'a> PlanRun<'a> {
                     .collect::<Result<Vec<_>, EngineError>>()?
                     .into_iter()
                     .unzip();
-                if !self.write(&plan, &results).await? {
+                if self.write(&plan, &results).await? == Written::Gone {
                     return Ok(RunEnd::Lost);
                 }
                 // Cached only once their results are stored under the claim.
@@ -168,7 +161,7 @@ impl<'a> PlanRun<'a> {
                     .filter(|step| !part.is_finished(&step.name))
                     .map(|step| gate.skipped(part.queued(step)))
                     .collect();
-                if !skipped.is_empty() && !self.write(&plan, &skipped).await? {
+                if !skipped.is_empty() && self.write(&plan, &skipped).await? == Written::Gone {
                     return Ok(RunEnd::Lost);
                 }
                 return Ok(RunEnd::Done {
@@ -211,28 +204,12 @@ impl<'a> PlanRun<'a> {
         if results.is_empty() {
             return Ok(None);
         }
-        if !self.write(plan, &results).await? {
+        if self.write(plan, &results).await? == Written::Gone {
             return Ok(Some(RunEnd::Lost));
         }
         self.services.cache_hits(results.len() as u64);
         tracing::debug!(task = %self.task.id, steps = results.len(), "url cache hit");
         Ok(Some(RunEnd::Done { stopped_by: None }))
-    }
-
-    /// The compiled plan stored under the task's revision.
-    pub(super) async fn plan(&self) -> Result<Plan, EngineError> {
-        let revision = self.task.revision.as_str();
-        let bytes = self.store.revision(revision).await?.ok_or_else(|| {
-            EngineError::Precondition(format!(
-                "task `{}` runs the plan revision `{revision}`, which is not stored",
-                self.task.id
-            ))
-        })?;
-        serde_json::from_slice(&bytes).map_err(|e| {
-            EngineError::Storage(StorageError::Corrupt(format!(
-                "the plan revision `{revision}`: {e}"
-            )))
-        })
     }
 
     /// A model that a step of `plan` not finished yet needs and this run's
@@ -247,7 +224,7 @@ impl<'a> PlanRun<'a> {
         if missing.is_empty() {
             return Ok(None);
         }
-        let stored = self.store.results(&self.task.id).await?;
+        let stored = self.store.results().await?;
         let finished = |step: &Step| {
             stored.iter().any(|(slot, update)| {
                 let Slot::Unit { unit, step: name } = slot;
@@ -263,9 +240,8 @@ impl<'a> PlanRun<'a> {
             .map(|step| step.model.to_string()))
     }
 
-    /// Writes `results` in one batch under the run's fence; whether the
-    /// claim still held.
-    async fn write(&self, plan: &Plan, results: &[StepResult]) -> Result<bool, EngineError> {
+    /// Writes `results` in one batch.
+    async fn write(&self, plan: &Plan, results: &[StepResult]) -> Result<Written, EngineError> {
         let updates: Vec<_> = results
             .iter()
             .map(|result| {
@@ -273,10 +249,7 @@ impl<'a> PlanRun<'a> {
                 (result.slot(), Update::new(result, from_model))
             })
             .collect();
-        Ok(self
-            .store
-            .write_batch(&self.task.id, self.fence, &updates)
-            .await?)
+        self.store.write(&updates).await
     }
 
     /// `step`'s finished result: done with its value, failed with the error,
@@ -496,16 +469,14 @@ impl<'a> PlanRun<'a> {
         }
     }
 
-    /// Where `step`'s frame scan keeps its frames between runs, under the
-    /// run's fence: none when its model has no `mr1`.
+    /// Where `step`'s frame scan keeps its frames between runs: none when its
+    /// model has no `mr1`.
     fn checkpoint(&self, part: &PartRun<'_>, step: &Step) -> Option<ScanCheckpoint<'a>> {
         let mr1 = self.live.workers.mr1(step.model.as_str())?;
         Some(ScanCheckpoint::new(
             self.store,
-            &self.task.id,
             part.queued(step).slot(),
             mr1,
-            self.fence,
         ))
     }
 

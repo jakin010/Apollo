@@ -13,14 +13,14 @@ use apollo_storage::store::Storage;
 use super::part_run::{PartRun, blake3_hex};
 use crate::live::Live;
 
-/// The content cache of a task's run, for one part of its input or for a
-/// judge's texts: model outputs by `(content_hash, model, sr1)`, and the
-/// content a URL last resolved to. `sr1` is the model's settings revision in
-/// the run's registry; a model without one (a `pdq` model whose list is in the
-/// database, or one whose files couldn't be read) is never looked up or
-/// stored. A value made from a video part's own content is a scan or timed
-/// text, not what a still of the same bytes gives, so it is kept under its own
-/// key, as before.
+/// The content cache of a task's run, for a judge's texts or, from
+/// [`ContentCache::for_input`], for one part of its input: model outputs by
+/// `(content_hash, model, sr1)`, and the content a URL last resolved to. `sr1`
+/// is the model's settings revision in the run's registry; a model without one
+/// (a `pdq` model whose list is in the database, or one whose files couldn't be
+/// read) is never looked up or stored. A value made from a video part's own
+/// content is a scan or timed text, not what a still of the same bytes gives,
+/// so it is kept under its own key, as before.
 pub(super) struct ContentCache<'a> {
     store: &'a dyn Storage,
     live: &'a Live,
@@ -55,28 +55,9 @@ pub(super) struct UrlHit {
 }
 
 impl<'a> ContentCache<'a> {
-    /// The cache of `task`'s part with `input`: `None` when the config has
-    /// no enabled `[cache]` or the task's profile uses none.
-    pub(super) fn for_part(
-        store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>, input: &Input,
-    ) -> Option<Self> {
-        let texts = Self::for_texts(store, live, task, fence)?;
-        let url_hash = match input {
-            Input::Image(url) | Input::Video(url) if !LocalMedia::is_local_source(&url.main) => {
-                Some(blake3_hex(url.main.as_bytes()))
-            }
-            _ => None,
-        };
-        Some(Self {
-            url_hash,
-            video: input.modality() == Modality::Video,
-            ..texts
-        })
-    }
-
-    /// The cache of the texts `task` screens, which have no media input:
-    /// `None` as for [`ContentCache::for_part`].
-    pub(super) fn for_texts(
+    /// The cache of `task`, for texts: `None` when the config has no enabled
+    /// `[cache]` or the task's profile uses none.
+    pub(super) fn for_task(
         store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
     ) -> Option<Self> {
         let config = live.config.cache.as_ref().filter(|cache| cache.enabled)?;
@@ -97,6 +78,21 @@ impl<'a> ContentCache<'a> {
             url_hash: None,
             video: false,
         })
+    }
+
+    /// This cache for the part of the task with `input`.
+    pub(super) fn for_input(&self, input: &Input) -> Self {
+        let url_hash = match input {
+            Input::Image(url) | Input::Video(url) if !LocalMedia::is_local_source(&url.main) => {
+                Some(blake3_hex(url.main.as_bytes()))
+            }
+            _ => None,
+        };
+        Self {
+            url_hash,
+            video: input.modality() == Modality::Video,
+            ..*self
+        }
     }
 
     /// The `sr1` part of the key of `label`'s values: on the part's own

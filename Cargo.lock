@@ -330,6 +330,7 @@ dependencies = [
  "futures",
  "log",
  "rustls",
+ "serde",
  "serde_json",
  "sqlx",
  "surrealdb",

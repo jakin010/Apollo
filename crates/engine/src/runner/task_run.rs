@@ -10,9 +10,12 @@ use apollo_domain::{ErrorKind, TaskError};
 use apollo_storage::store::Storage;
 use apollo_storage::{Fence, StorageError};
 
+use super::cache::ContentCache;
+use super::claimed_task::ClaimedTask;
 use super::judge_run::JudgeRun;
 use super::plan_run::{PlanRun, RunEnd};
 use super::run_services::RunServices;
+use super::run_store::RunStore;
 use crate::error::EngineError;
 use crate::live::Live;
 use crate::scheduler::RunSlot;
@@ -74,7 +77,7 @@ impl<'a> TaskRun<'a> {
         &self, stopped: impl Future<Output = ()>,
     ) -> Result<RunEnd, EngineError> {
         match self.task.kind {
-            TaskKind::Classify => self.plan_run().run().await,
+            TaskKind::Classify => self.plan_run(&self.claimed_task()).run().await,
             TaskKind::Judge => {
                 if self.task.judge.is_none() {
                     return Err(StorageError::Corrupt(format!(
@@ -99,7 +102,7 @@ impl<'a> TaskRun<'a> {
     /// task, whose revision is a policy and isn't read.
     pub(crate) async fn plan(&self) -> Result<Option<Plan>, EngineError> {
         match self.task.kind {
-            TaskKind::Classify => self.plan_run().plan().await.map(Some),
+            TaskKind::Classify => self.claimed_task().plan().await.map(Some),
             TaskKind::Judge => Ok(None),
         }
     }
@@ -121,7 +124,8 @@ impl<'a> TaskRun<'a> {
     ) -> Result<Option<Missing>, EngineError> {
         match (self.task.kind, plan) {
             (TaskKind::Classify, Some(plan)) if others => {
-                let model = self.plan_run().missing_model(plan).await?;
+                let claimed = self.claimed_task();
+                let model = self.plan_run(&claimed).missing_model(plan).await?;
                 Ok(model.map(Missing::Model))
             }
             (TaskKind::Classify, _) => Ok(None),
@@ -149,9 +153,14 @@ impl<'a> TaskRun<'a> {
         )
     }
 
-    fn plan_run(&self) -> PlanRun<'_> {
+    fn claimed_task(&self) -> ClaimedTask<'_> {
+        ClaimedTask::new(self.store, self.task, self.fence)
+    }
+
+    fn plan_run<'r>(&'r self, claimed: &'r ClaimedTask<'r>) -> PlanRun<'r> {
+        let cache = ContentCache::for_task(self.store, &self.live, self.task, self.fence);
         PlanRun::new(
-            self.store, &self.live, self.task, self.fence, self.cancel, self.uploads, self.services,
+            claimed, cache, &self.live, self.task, self.cancel, self.uploads, self.services,
         )
     }
 }

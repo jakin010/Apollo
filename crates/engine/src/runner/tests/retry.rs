@@ -10,8 +10,7 @@ use apollo_domain::{Input, Url};
 use apollo_storage::Fence;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::fixture::{TOKEN, TWO_VITS, models_plan, planted, ppm, run_with, stored, uploads};
-use crate::runner::plan_run::PlanRun;
+use super::fixture::{TOKEN, TWO_VITS, models_plan, planted, ppm, run_until, run_with, stored};
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
@@ -174,20 +173,17 @@ async fn a_cancel_during_the_wait_for_the_next_fetch_ends_the_run_cancelled() {
         tokio::time::sleep(Duration::from_millis(400)).await;
         firing.cancel();
     });
-    let uploads = uploads(&tiny);
     let services = RunServices::default();
     let started = Instant::now();
 
-    let end = PlanRun::new(
+    let end = run_until(
         store.as_ref(),
-        &tiny.live,
+        &tiny,
         &task,
         Fence::Claim(TOKEN),
-        &cancel,
-        &uploads,
         &services,
+        &cancel,
     )
-    .run()
     .await;
 
     assert_eq!(end.unwrap(), RunEnd::Cancelled);

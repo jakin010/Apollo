@@ -39,7 +39,7 @@ impl Blocklists {
                 model: Arc::new(model.clone()),
                 copy,
             })),
-            None => Err(EngineError::ModelUnavailable(format!(
+            None => Err(EngineError::model_unavailable(format!(
                 "model '{label}': its blocklist '{list}' hasn't loaded from the database yet"
             ))),
         }

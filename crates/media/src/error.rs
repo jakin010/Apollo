@@ -1,5 +1,6 @@
 //! Media error type.
 
+use std::fmt::Display;
 use std::io::ErrorKind;
 
 use crate::ffmpeg::SHORT_TIMEOUT;
@@ -9,17 +10,25 @@ pub enum MediaError {
     /// Every source (`main`, then `fallback`) failed. `transient` is set when at
     /// least one source failed in a way a retry could fix (network error, 5xx).
     /// `too_large` is set when a source was over the size limit and `transient`
-    /// isn't set.
+    /// isn't set. `local_fault` is the first [`MediaError::local_fault`] among
+    /// the sources.
     #[error("all sources failed for '{input}': {}", .errors.join("; "))]
     AllSourcesFailed {
         input: String,
         errors: Vec<String>,
         transient: bool,
         too_large: bool,
+        local_fault: Option<ErrorKind>,
     },
 
-    #[error("io error: {0}")]
-    Io(String),
+    /// Reading a file, or writing the temp file of a download
+    /// (`writing_temp`).
+    #[error("io error: {message}")]
+    Io {
+        message: String,
+        kind: ErrorKind,
+        writing_temp: bool,
+    },
 
     /// A network-level failure (DNS, connect, TLS, body read) or a retryable HTTP
     /// status (5xx, 408, 429).
@@ -65,11 +74,43 @@ pub enum MediaError {
 }
 
 impl MediaError {
+    /// Reading the input `what` names failed.
+    pub(crate) fn reading(what: impl Display, error: &std::io::Error) -> Self {
+        Self::Io {
+            message: format!("{what}: {error}"),
+            kind: error.kind(),
+            writing_temp: false,
+        }
+    }
+
+    /// Writing a download to its temp file failed, at `what`.
+    pub(crate) fn writing_temp(what: impl Display, error: &std::io::Error) -> Self {
+        Self::Io {
+            message: format!("{what}: {error}"),
+            kind: error.kind(),
+            writing_temp: true,
+        }
+    }
+
+    /// What went wrong while Apollo wrote its own temp file: a fault of this
+    /// machine. A file of the caller that can't be read is none.
+    pub fn local_fault(&self) -> Option<ErrorKind> {
+        match self {
+            MediaError::AllSourcesFailed { local_fault, .. } => *local_fault,
+            MediaError::Io {
+                kind,
+                writing_temp: true,
+                ..
+            } => Some(*kind),
+            _ => None,
+        }
+    }
+
     /// Whether retrying the same request could plausibly succeed.
     pub fn is_transient(&self) -> bool {
         match self {
             MediaError::AllSourcesFailed { transient, .. } => *transient,
-            MediaError::Http(_) | MediaError::Io(_) => true,
+            MediaError::Http(_) | MediaError::Io { .. } => true,
             // A pass over a whole video that takes too long does so again.
             MediaError::Timeout { after, .. } => *after <= SHORT_TIMEOUT,
             // Too many processes passes; a program that isn't there doesn't.

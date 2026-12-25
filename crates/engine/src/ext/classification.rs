@@ -15,7 +15,7 @@ pub(crate) trait ClassificationExt {
 impl ClassificationExt for Classification {
     fn refuse_unmatched(&self, label: &str) -> Result<(), EngineError> {
         if !self.match_hashes.is_empty() {
-            return Err(EngineError::ModelUnavailable(format!(
+            return Err(EngineError::model_unavailable(format!(
                 "model '{label}' gave hashes for a database blocklist, but this run matches none \
                  (its config changed while it ran)"
             )));
@@ -45,7 +45,7 @@ mod tests {
         };
         let err = left.refuse_unmatched("hash").unwrap_err();
         assert!(
-            matches!(err, EngineError::ModelUnavailable(ref m) if m.contains("model 'hash'")),
+            matches!(err, EngineError::ModelUnavailable { message: ref m, .. } if m.contains("model 'hash'")),
             "{err:?}"
         );
 
@@ -56,7 +56,7 @@ mod tests {
         );
         let err = [clear, left].refuse_unmatched("hash").unwrap_err();
         assert!(
-            matches!(err, EngineError::ModelUnavailable(ref m) if m.contains("model 'hash'")),
+            matches!(err, EngineError::ModelUnavailable { message: ref m, .. } if m.contains("model 'hash'")),
             "{err:?}"
         );
     }

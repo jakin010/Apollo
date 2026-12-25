@@ -24,7 +24,7 @@ impl RunList {
         self.on_blocking_pool(classifications, |model, copy, classifications| {
             for c in classifications {
                 copy.match_hashes(model, c)
-                    .map_err(|e| EngineError::Inference(e.to_string()))?;
+                    .map_err(|e| EngineError::from_inference(&e))?;
             }
             Ok(())
         })
@@ -50,20 +50,20 @@ impl RunList {
                     continue;
                 }
                 let [stored] = c.hashes.as_slice() else {
-                    return Err(EngineError::Inference(format!(
+                    return Err(EngineError::inference(format!(
                         "a stored result has {} PDQ hashes to match again, not one",
                         c.hashes.len()
                     )));
                 };
                 // The parse error repeats the hash.
                 let hash: PdqHash = stored.hash.parse().map_err(|_| {
-                    EngineError::Inference("a stored result's PDQ hash isn't valid".into())
+                    EngineError::inference("a stored result's PDQ hash isn't valid")
                 })?;
                 let found = found
                     .entry(hash)
                     .or_insert_with(|| copy.matches(&[hash], max_distance));
                 copy.rematch(model, c, found)
-                    .map_err(|e| EngineError::Inference(e.to_string()))?;
+                    .map_err(|e| EngineError::from_inference(&e))?;
             }
             Ok(())
         })

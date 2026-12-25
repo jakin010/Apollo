@@ -222,7 +222,7 @@ async fn a_database_list_matches_what_was_written() {
     n.engine.load_blocklists().await.unwrap();
     assert_eq!(n.engine.blocklist_copy_version("known"), None);
     let e = matched(&n.engine, &image).await.unwrap_err();
-    assert!(matches!(e, EngineError::ModelUnavailable(_)), "{e:?}");
+    assert!(matches!(e, EngineError::ModelUnavailable { .. }), "{e:?}");
     assert!(e.to_string().contains("hasn't loaded"), "{e}");
 
     // Creating it through this instance loads it here.

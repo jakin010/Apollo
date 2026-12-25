@@ -67,11 +67,8 @@ impl LoadKey {
             }
             // A `path` model loads only the files its `sr1` and `mr1` were
             // hashed from.
-            files
-                .check_unchanged(&name, &config)
-                .map_err(|e| e.to_string())?;
+            files.check_unchanged(&name, &config)?;
             LoadedModel::load(&config, &files, device, cache_dir.as_deref())
-                .map_err(|e| e.to_string())
         });
         let spec = WorkerSpec {
             name: label.to_string(),

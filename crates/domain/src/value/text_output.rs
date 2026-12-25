@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ext::ExactNumber;
+
 /// Text a model read (OCR) from an image or a video.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextOutput {
@@ -19,7 +21,11 @@ pub struct TextOutput {
     /// read, in time order. Kept so that classifying the parts can tell a
     /// stretch without text from one that was not sampled (not part of the
     /// API).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "ExactNumber::deserialize"
+    )]
     pub blank: Vec<f64>,
 }
 
@@ -27,7 +33,9 @@ pub struct TextOutput {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimedText {
     /// First and last sample it was read on, in seconds.
+    #[serde(deserialize_with = "ExactNumber::deserialize")]
     pub start: f64,
+    #[serde(deserialize_with = "ExactNumber::deserialize")]
     pub end: f64,
     pub text: String,
 }

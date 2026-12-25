@@ -439,7 +439,7 @@ mod run_list {
             (two, "has 2 PDQ hashes"),
         ] {
             let e = run_list(&[]).rematch(vec![result]).await.unwrap_err();
-            assert!(matches!(e, EngineError::Inference(_)), "{e:?}");
+            assert!(matches!(e, EngineError::Inference { .. }), "{e:?}");
             let text = e.to_string();
             assert!(text.contains(want), "{text}");
             assert!(!text.contains("nonsense"), "{text}");

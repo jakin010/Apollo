@@ -170,7 +170,7 @@ impl<'a> ScreenRun<'a> {
         let plan = &policy.screens;
         let mut texts = ScreenedText::all_of(subject, policy)?;
         self.resume(plan, &mut texts).await?;
-        let cache = ContentCache::for_texts(self.store, self.live, self.task, self.fence);
+        let cache = ContentCache::for_task(self.store, self.live, self.task, self.fence);
         for (index, stage) in plan.stages.iter().enumerate() {
             self.unless_cancelled()?;
             self.unless_missing(stage, &texts)?;

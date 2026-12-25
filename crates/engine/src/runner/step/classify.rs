@@ -86,7 +86,7 @@ impl<'a> ClassifyStep<'a> {
                 .await?
                 .pop()
                 .ok_or_else(|| {
-                    EngineError::Inference(format!(
+                    EngineError::inference(format!(
                         "model '{}': matching its hash against the blocklist gave nothing",
                         self.label
                     ))

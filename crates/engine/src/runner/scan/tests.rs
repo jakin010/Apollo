@@ -17,6 +17,7 @@ use super::scan_seed;
 use super::scan_trigger::ScanTrigger;
 use super::scan_view::{ScanAssembly, ScanView};
 use crate::error::EngineError;
+use crate::runner::claimed_task::ClaimedTask;
 use crate::testing::store::Scratch;
 
 #[test]
@@ -538,9 +539,13 @@ fn a_scan_lists_a_match_its_confirm_rule_did_not_confirm() {
 
 const TOKEN: &str = "claim-1";
 
+fn task(id: &str) -> Task {
+    Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None)
+}
+
 /// A task `id`, stored and claimed as [`TOKEN`].
-async fn claimed(scratch: &Scratch, id: &str) {
-    let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
+async fn claimed(scratch: &Scratch, id: &str) -> Task {
+    let task = task(id);
     let lease = Lease {
         token: TOKEN,
         node: "node-a",
@@ -551,6 +556,7 @@ async fn claimed(scratch: &Scratch, id: &str) {
         .store()
         .create_plain(&task, Input::Text("hi".into()), Some(&lease))
         .await;
+    task
 }
 
 fn slot() -> Slot {
@@ -567,15 +573,10 @@ fn indices(frames: &[Sample]) -> Vec<u32> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_loads_the_frames_saved_under_its_mr1() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
-        claimed(scratch, "t-1").await;
+        let stored = claimed(scratch, "t-1").await;
         let store = scratch.store();
-        let checkpoint = ScanCheckpoint::new(
-            store.as_ref(),
-            "t-1",
-            slot(),
-            Arc::from("mr1-a"),
-            Fence::Claim(TOKEN),
-        );
+        let run = ClaimedTask::new(store.as_ref(), &stored, Fence::Claim(TOKEN));
+        let checkpoint = ScanCheckpoint::new(&run, slot(), Arc::from("mr1-a"));
         assert!(checkpoint.load().await.unwrap().is_empty());
         checkpoint
             .save(&[frame(0, 0.0, 0.1), frame(1, 1.0, 0.2)])
@@ -593,17 +594,10 @@ async fn a_checkpoint_loads_the_frames_saved_under_its_mr1() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_discards_frames_saved_under_another_mr1() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
-        claimed(scratch, "t-1").await;
+        let stored = claimed(scratch, "t-1").await;
         let store = scratch.store();
-        let at = |mr1: &str| {
-            ScanCheckpoint::new(
-                store.as_ref(),
-                "t-1",
-                slot(),
-                Arc::from(mr1),
-                Fence::Claim(TOKEN),
-            )
-        };
+        let run = ClaimedTask::new(store.as_ref(), &stored, Fence::Claim(TOKEN));
+        let at = |mr1: &str| ScanCheckpoint::new(&run, slot(), Arc::from(mr1));
         at("old")
             .save(&[frame(0, 0.0, 0.1), frame(1, 1.0, 0.2), frame(2, 2.0, 0.3)])
             .await
@@ -631,37 +625,23 @@ async fn a_checkpoint_discards_frames_saved_under_another_mr1() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_the_fence_refuses_stops_the_scan_and_writes_nothing() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
-        claimed(scratch, "t-1").await;
+        let stored = claimed(scratch, "t-1").await;
         let store = scratch.store();
-        let stale = ScanCheckpoint::new(
-            store.as_ref(),
-            "t-1",
-            slot(),
-            Arc::from("mr1-a"),
-            Fence::Claim("claim-0"),
-        );
+        let stale = ClaimedTask::new(store.as_ref(), &stored, Fence::Claim("claim-0"));
+        let stale = ScanCheckpoint::new(&stale, slot(), Arc::from("mr1-a"));
         assert!(matches!(
             stale.save(&[frame(0, 0.0, 0.1)]).await,
             Err(EngineError::Cancelled)
         ));
-        let gone = ScanCheckpoint::new(
-            store.as_ref(),
-            "t-gone",
-            slot(),
-            Arc::from("mr1-a"),
-            Fence::Claim(TOKEN),
-        );
+        let never_stored = task("t-gone");
+        let gone = ClaimedTask::new(store.as_ref(), &never_stored, Fence::Claim(TOKEN));
+        let gone = ScanCheckpoint::new(&gone, slot(), Arc::from("mr1-a"));
         assert!(matches!(
             gone.save(&[frame(0, 0.0, 0.1)]).await,
             Err(EngineError::Cancelled)
         ));
-        let held = ScanCheckpoint::new(
-            store.as_ref(),
-            "t-1",
-            slot(),
-            Arc::from("mr1-a"),
-            Fence::Claim(TOKEN),
-        );
+        let held = ClaimedTask::new(store.as_ref(), &stored, Fence::Claim(TOKEN));
+        let held = ScanCheckpoint::new(&held, slot(), Arc::from("mr1-a"));
         assert!(held.load().await.unwrap().is_empty(), "{}", scratch.name());
     })
     .await;

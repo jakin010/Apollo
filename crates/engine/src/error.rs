@@ -1,10 +1,12 @@
 //! Engine error type.
 
+use std::io::ErrorKind as IoErrorKind;
 use std::time::Duration;
 
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::TaskKind;
 use apollo_domain::{ErrorKind, TaskError};
+use apollo_inference::InferenceError;
 use apollo_media::MediaError;
 
 /// Which limit refused a submission.
@@ -36,6 +38,71 @@ impl Overload {
     }
 }
 
+/// What this machine couldn't do, as opposed to an input that is bad (see
+/// [`EngineError::machine_fault`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineFault {
+    /// CUDA or Metal failed, or has no memory left.
+    Device,
+    /// A model's weights don't download or load, or take too long to.
+    Load,
+    /// A model panicked.
+    Panic,
+    /// A model gave a score that isn't finite.
+    NonFinite,
+    /// A model took longer than its `timeout`.
+    TooSlow,
+    /// The temp file of a download can't be written.
+    Disk,
+    /// `ffmpeg` or `ffprobe` can't be started.
+    Tool,
+}
+
+impl MachineFault {
+    /// The fault behind a model's error: `Device`, or none that the error
+    /// itself tells.
+    pub(crate) fn from_inference(error: &InferenceError) -> Option<Self> {
+        let device = match error {
+            InferenceError::Device(_) => true,
+            InferenceError::Candle(error) => Self::is_device_error(error),
+            _ => false,
+        };
+        device.then_some(Self::Device)
+    }
+
+    /// Whether `error`, or one it wraps, came from CUDA or Metal.
+    fn is_device_error(error: &candle_core::Error) -> bool {
+        use candle_core::Error;
+        match error {
+            Error::Cuda(_) | Error::Metal(_) => true,
+            Error::Context { inner, .. }
+            | Error::WithPath { inner, .. }
+            | Error::WithBacktrace { inner, .. } => Self::is_device_error(inner),
+            Error::WrappedContext { wrapped, .. } => {
+                wrapped.is::<candle_core::MetalError>()
+                    || wrapped
+                        .downcast_ref::<Error>()
+                        .is_some_and(Self::is_device_error)
+            }
+            _ => false,
+        }
+    }
+
+    /// `Disk` for an error of a disk that is full, read-only or closed to
+    /// Apollo.
+    fn from_disk(kind: IoErrorKind) -> Option<Self> {
+        matches!(
+            kind,
+            IoErrorKind::StorageFull
+                | IoErrorKind::QuotaExceeded
+                | IoErrorKind::ReadOnlyFilesystem
+                | IoErrorKind::PermissionDenied
+                | IoErrorKind::OutOfMemory
+        )
+        .then_some(Self::Disk)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("storage error: {0}")]
@@ -48,13 +115,19 @@ pub enum EngineError {
     /// `#[from] InferenceError` because one failure is fanned out to every waiter
     /// in a batch (so the payload must be cheaply cloneable) and `InferenceError`
     /// is not `Clone`.
-    #[error("inference error: {0}")]
-    Inference(String),
+    #[error("inference error: {message}")]
+    Inference {
+        message: String,
+        fault: Option<MachineFault>,
+    },
 
     /// The model's weights could not be loaded (download, parse, or a panic
     /// while loading).
-    #[error("model unavailable: {0}")]
-    ModelUnavailable(String),
+    #[error("model unavailable: {message}")]
+    ModelUnavailable {
+        message: String,
+        fault: Option<MachineFault>,
+    },
 
     #[error("unknown or disabled model '{0}'")]
     UnknownModel(String),
@@ -88,6 +161,7 @@ pub enum EngineError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    /// A model took longer than its `timeout`.
     #[error("{0}")]
     Timeout(String),
 
@@ -151,12 +225,44 @@ impl EngineError {
         Self::Incompatible("audio inputs are not supported yet".into())
     }
 
+    /// A failure around a model that says nothing about this machine.
+    pub(crate) fn inference(message: impl Into<String>) -> Self {
+        Self::Inference {
+            message: message.into(),
+            fault: None,
+        }
+    }
+
+    /// A model's own error, with the fault it tells.
+    pub(crate) fn from_inference(error: &InferenceError) -> Self {
+        Self::Inference {
+            message: error.to_string(),
+            fault: MachineFault::from_inference(error),
+        }
+    }
+
+    /// The model can't answer, for a reason that isn't this machine's.
+    pub(crate) fn model_unavailable(message: impl Into<String>) -> Self {
+        Self::ModelUnavailable {
+            message: message.into(),
+            fault: None,
+        }
+    }
+
+    /// The model can't answer because of `fault`.
+    pub(crate) fn model_fault(message: impl Into<String>, fault: MachineFault) -> Self {
+        Self::ModelUnavailable {
+            message: message.into(),
+            fault: Some(fault),
+        }
+    }
+
     /// Model `label`'s weights did not load within `limit`.
     pub(crate) fn load_timed_out(label: &str, limit: Duration) -> Self {
-        Self::ModelUnavailable(format!(
-            "model '{label}' did not load within {}s",
-            limit.as_secs()
-        ))
+        Self::model_fault(
+            format!("model '{label}' did not load within {}s", limit.as_secs()),
+            MachineFault::Load,
+        )
     }
 
     /// The error for a list that isn't in the database.
@@ -192,6 +298,21 @@ impl EngineError {
         }
     }
 
+    /// What this machine couldn't do, when that is why the work failed. None
+    /// when the input or the config is to blame, or when the error doesn't
+    /// tell.
+    pub fn machine_fault(&self) -> Option<MachineFault> {
+        match self {
+            EngineError::Inference { fault, .. } | EngineError::ModelUnavailable { fault, .. } => {
+                *fault
+            }
+            EngineError::Timeout(_) => Some(MachineFault::TooSlow),
+            EngineError::Media(MediaError::Spawn { .. }) => Some(MachineFault::Tool),
+            EngineError::Media(error) => error.local_fault().and_then(MachineFault::from_disk),
+            _ => None,
+        }
+    }
+
     /// Whether the database didn't answer in time (it may be unreachable).
     pub fn is_storage_timeout(&self) -> bool {
         matches!(
@@ -211,8 +332,8 @@ impl EngineError {
                 apollo_storage::StorageError::NoSuchList(_)
                     | apollo_storage::StorageError::Invalid(_)
             ),
-            EngineError::Inference(_)
-            | EngineError::ModelUnavailable(_)
+            EngineError::Inference { .. }
+            | EngineError::ModelUnavailable { .. }
             | EngineError::Timeout(_)
             | EngineError::WorkerGone
             | EngineError::Blocklist(_)
@@ -259,9 +380,9 @@ impl EngineError {
     /// The client-facing error for a failure while running a model.
     pub(crate) fn to_model_error(&self) -> TaskError {
         let kind = match self {
-            EngineError::Inference(_) => ErrorKind::Inference,
+            EngineError::Inference { .. } => ErrorKind::Inference,
             EngineError::Timeout(_) => ErrorKind::Timeout,
-            EngineError::ModelUnavailable(_) | EngineError::WorkerGone => {
+            EngineError::ModelUnavailable { .. } | EngineError::WorkerGone => {
                 ErrorKind::ModelUnavailable
             }
             EngineError::Cancelled => ErrorKind::Cancelled,
@@ -273,5 +394,270 @@ impl EngineError {
             _ => ErrorKind::Internal,
         };
         TaskError::new(kind, self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use apollo_domain::model::{Architecture, DeviceSpec};
+    use apollo_inference::{DeviceOrigin, DeviceRule};
+    use candle_core::Error as CandleError;
+
+    use super::*;
+
+    fn cuda() -> CandleError {
+        CandleError::Cuda(Box::new(io::Error::other("out of memory")))
+    }
+
+    fn metal() -> candle_core::MetalError {
+        "no buffer".to_string().into()
+    }
+
+    fn shape() -> CandleError {
+        CandleError::OnlySingleDimension {
+            op: "squeeze",
+            dims: vec![1, 2],
+        }
+    }
+
+    /// `error` inside each wrapper of candle, and inside all of them.
+    fn wrapped(error: fn() -> CandleError) -> Vec<CandleError> {
+        let backtrace = |inner| CandleError::WithBacktrace {
+            inner: Box::new(inner),
+            backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
+        };
+        let in_context = |inner| CandleError::WrappedContext {
+            wrapped: Box::new(inner),
+            context: "a layer".into(),
+        };
+        vec![
+            error(),
+            error().context("a layer"),
+            error().with_path("weights"),
+            backtrace(error()),
+            in_context(error()),
+            backtrace(in_context(error().context("a layer").with_path("weights"))),
+        ]
+    }
+
+    fn device_error() -> InferenceError {
+        DeviceRule::for_architecture(Architecture::Vit)
+            .open("faces", DeviceSpec::Metal(99), DeviceOrigin::Model)
+            .unwrap_err()
+    }
+
+    fn writing_temp(kind: io::ErrorKind) -> MediaError {
+        MediaError::Io {
+            message: "writing \"input\": failed".into(),
+            kind,
+            writing_temp: true,
+        }
+    }
+
+    fn reading(kind: io::ErrorKind) -> MediaError {
+        MediaError::Io {
+            message: "reading \"a.png\": failed".into(),
+            kind,
+            writing_temp: false,
+        }
+    }
+
+    fn all_failed(transient: bool, local_fault: Option<io::ErrorKind>) -> MediaError {
+        MediaError::AllSourcesFailed {
+            input: "a".into(),
+            errors: vec!["main <a>: x".into(), "fallback <b>: y".into()],
+            transient,
+            too_large: !transient,
+            local_fault,
+        }
+    }
+
+    fn spawn(kind: io::ErrorKind) -> MediaError {
+        MediaError::Spawn {
+            program: "ffmpeg",
+            source: io::Error::new(kind, "no"),
+        }
+    }
+
+    /// The faults a worker gives (a failed load, a panic, a score that isn't
+    /// finite) start as real failures in `workers/tests.rs`.
+    #[test]
+    fn every_machine_fault_is_found_from_the_error_it_starts_as() {
+        use MachineFault::*;
+        let model = |error: CandleError| EngineError::from_inference(&error.into());
+        let mut rows: Vec<(EngineError, Option<MachineFault>)> = Vec::new();
+        for error in wrapped(cuda)
+            .into_iter()
+            .chain(wrapped(|| metal().into()))
+            .chain([CandleError::WrappedContext {
+                wrapped: Box::new(metal()),
+                context: "a layer".into(),
+            }])
+        {
+            rows.push((model(error), Some(Device)));
+        }
+        rows.push((EngineError::from_inference(&device_error()), Some(Device)));
+        rows.push((
+            EngineError::load_timed_out("faces", Duration::from_secs(5)),
+            Some(Load),
+        ));
+        for fault in [Load, Panic, NonFinite] {
+            rows.push((EngineError::model_fault("x", fault), Some(fault)));
+            let failed = EngineError::Inference {
+                message: "x".into(),
+                fault: Some(fault),
+            };
+            rows.push((failed, Some(fault)));
+        }
+        rows.push((
+            EngineError::Timeout("model timed out".into()),
+            Some(TooSlow),
+        ));
+        for kind in [
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::QuotaExceeded,
+            io::ErrorKind::ReadOnlyFilesystem,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::OutOfMemory,
+        ] {
+            rows.push((writing_temp(kind).into(), Some(Disk)));
+            rows.push((all_failed(true, Some(kind)).into(), Some(Disk)));
+            // The same error on a file of the caller.
+            rows.push((reading(kind).into(), None));
+        }
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::WouldBlock] {
+            rows.push((spawn(kind).into(), Some(Tool)));
+        }
+        for error in wrapped(shape) {
+            rows.push((model(error), None));
+        }
+        for error in [
+            EngineError::from_inference(&InferenceError::Preprocess("x".into())),
+            EngineError::inference("x"),
+            EngineError::model_unavailable("its blocklist hasn't loaded"),
+            EngineError::UnknownModel("faces".into()),
+            EngineError::Incompatible("too long".into()),
+            EngineError::Cancelled,
+            all_failed(true, None).into(),
+            writing_temp(io::ErrorKind::Interrupted).into(),
+            MediaError::TooLarge("x".into()).into(),
+            MediaError::Decode("x".into()).into(),
+            MediaError::Ffmpeg("x".into()).into(),
+            MediaError::Http("x".into()).into(),
+        ] {
+            rows.push((error, None));
+        }
+        for (error, want) in rows {
+            assert_eq!(error.machine_fault(), want, "{error}");
+        }
+    }
+
+    /// The texts, stored kinds and retries as they were before an error
+    /// carried its fault.
+    #[test]
+    fn an_error_with_a_fault_reads_and_retries_as_it_did() {
+        use ErrorKind::{Decode, Fetch, Inference, Internal, ModelUnavailable, Timeout};
+        let unavailable = || EngineError::model_unavailable("model 'a' is gone");
+        let load_fault = || EngineError::model_fault("model 'a' is gone", MachineFault::Load);
+        let gone = "model unavailable: model 'a' is gone";
+        // The error, its text, its kind from a fetch and from a model, and
+        // whether it is tried again.
+        let rows: Vec<(EngineError, &str, ErrorKind, ErrorKind, bool)> = vec![
+            (
+                EngineError::inference("boom"),
+                "inference error: boom",
+                Internal,
+                Inference,
+                true,
+            ),
+            (
+                EngineError::from_inference(&cuda().into()),
+                "inference error: candle error: out of memory",
+                Internal,
+                Inference,
+                true,
+            ),
+            (
+                EngineError::from_inference(&CandleError::from(metal()).into()),
+                "inference error: candle error: Metal error no buffer",
+                Internal,
+                Inference,
+                true,
+            ),
+            (unavailable(), gone, Internal, ModelUnavailable, true),
+            (load_fault(), gone, Internal, ModelUnavailable, true),
+            (
+                EngineError::load_timed_out("a", Duration::from_secs(600)),
+                "model unavailable: model 'a' did not load within 600s",
+                Internal,
+                ModelUnavailable,
+                true,
+            ),
+            (
+                EngineError::Timeout("model 'a' timed out classifying text".into()),
+                "model 'a' timed out classifying text",
+                Timeout,
+                Timeout,
+                true,
+            ),
+            (
+                writing_temp(io::ErrorKind::StorageFull).into(),
+                "media error: io error: writing \"input\": failed",
+                Fetch,
+                Fetch,
+                true,
+            ),
+            (
+                reading(io::ErrorKind::PermissionDenied).into(),
+                "media error: io error: reading \"a.png\": failed",
+                Fetch,
+                Fetch,
+                true,
+            ),
+            (
+                all_failed(true, Some(io::ErrorKind::StorageFull)).into(),
+                "media error: all sources failed for 'a': main <a>: x; fallback <b>: y",
+                Fetch,
+                Fetch,
+                true,
+            ),
+            (
+                all_failed(false, None).into(),
+                "media error: all sources failed for 'a': main <a>: x; fallback <b>: y",
+                Decode,
+                Decode,
+                false,
+            ),
+            (
+                spawn(io::ErrorKind::NotFound).into(),
+                "media error: could not start ffmpeg: no",
+                Internal,
+                Internal,
+                false,
+            ),
+            (
+                spawn(io::ErrorKind::WouldBlock).into(),
+                "media error: could not start ffmpeg: no",
+                Internal,
+                Internal,
+                true,
+            ),
+        ];
+        for (error, text, fetch, model, transient) in rows {
+            assert_eq!(error.to_string(), text);
+            assert_eq!(
+                error.to_fetch_error(),
+                TaskError::new(fetch, text),
+                "{text}"
+            );
+            assert_eq!(
+                error.to_model_error(),
+                TaskError::new(model, text),
+                "{text}"
+            );
+            assert_eq!(error.is_transient(), transient, "{text}");
+        }
     }
 }

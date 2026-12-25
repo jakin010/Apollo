@@ -3,7 +3,11 @@
 //! - `task_run`    — [`TaskRun`]: a run of either kind, and what this
 //!   instance lacks for it
 //! - `plan_run`    — `PlanRun`: the stages of the task's stored plan over
-//!   part 0, each result written under the run's fence
+//!   part 0, each result written to its `RunStore`
+//! - `run_store`   — `RunStore`: what a Classify run reads and writes of its
+//!   task, bound to one claim
+//! - `claimed_task` — `ClaimedTask`: the `RunStore` of a run beside the
+//!   database
 //! - `judge_run`   — `JudgeRun`: a judge task's screens under its stored
 //!   policy, and the judgement over them and its sources' copies
 //! - `part_run`    — one media part: its fetch, once, and its slots
@@ -25,12 +29,14 @@
 //!   segments
 
 mod cache;
+mod claimed_task;
 mod finish;
 mod judge_run;
 mod part_run;
 mod plan_run;
 mod retry;
 mod run_services;
+mod run_store;
 mod scan;
 mod screen_run;
 mod step;

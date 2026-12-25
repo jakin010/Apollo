@@ -19,6 +19,8 @@ use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Lease, TaskSpec};
 
 use crate::error::EngineError;
+use crate::runner::cache::ContentCache;
+use crate::runner::claimed_task::ClaimedTask;
 use crate::runner::plan_run::PlanRun;
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::OCR;
@@ -110,11 +112,22 @@ pub(super) async fn run(
 pub(super) async fn run_with(
     store: &dyn Storage, tiny: &TinyLive, task: &Task, fence: Fence<'_>, services: &RunServices,
 ) -> Result<RunEnd, EngineError> {
-    let cancel = CancelToken::new();
+    run_until(store, tiny, task, fence, services, &CancelToken::new()).await
+}
+
+/// [`run_with`], which `cancel` stops.
+pub(super) async fn run_until(
+    store: &dyn Storage, tiny: &TinyLive, task: &Task, fence: Fence<'_>, services: &RunServices,
+    cancel: &CancelToken,
+) -> Result<RunEnd, EngineError> {
+    let claimed = ClaimedTask::new(store, task, fence);
+    let cache = ContentCache::for_task(store, &tiny.live, task, fence);
     let uploads = uploads(tiny);
-    PlanRun::new(store, &tiny.live, task, fence, &cancel, &uploads, services)
-        .run()
-        .await
+    PlanRun::new(
+        &claimed, cache, &tiny.live, task, cancel, &uploads, services,
+    )
+    .run()
+    .await
 }
 
 /// The stored results of `task`, by step.

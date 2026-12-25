@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use apollo_domain::Url;
@@ -541,4 +543,91 @@ async fn refused_schemes_are_not_transient() {
         .err()
         .unwrap();
     assert!(!err.is_transient());
+}
+
+thread_local! {
+    /// What the next writes of downloads to their temp files fail with, the
+    /// last one first. A test's runtime runs on the test's own thread, so
+    /// tests don't meet here.
+    static WRITE_ERRORS: RefCell<Vec<ErrorKind>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The error a test planted for this write, once.
+pub(super) fn injected_write_error() -> std::io::Result<()> {
+    match WRITE_ERRORS.with_borrow_mut(Vec::pop) {
+        Some(kind) => Err(kind.into()),
+        None => Ok(()),
+    }
+}
+
+const OK_2: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+
+#[tokio::test]
+async fn a_full_disk_during_a_download_is_kept_when_every_source_failed() {
+    let refused = "ftp://example.com/a.png";
+    for full_first in [true, false] {
+        let served = format!("http://127.0.0.1:{}/a.png", serve_once(OK_2).await);
+        let (main, fallback) = if full_first {
+            (served, refused.to_string())
+        } else {
+            (refused.to_string(), served)
+        };
+        WRITE_ERRORS.set(vec![ErrorKind::StorageFull]);
+        let url = Url {
+            main,
+            fallback: Some(fallback),
+        };
+        let err = LocalMedia::fetch(&url, &loopback_limits())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.local_fault(), Some(ErrorKind::StorageFull), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("io error: writing \""), "{text}");
+        assert!(text.contains("input.png\": no storage space"), "{text}");
+        assert!(err.is_transient() && !err.is_content_error(), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn of_two_sources_with_a_local_fault_the_first_is_kept() {
+    let main = serve_once(OK_2).await;
+    let fallback = serve_once(OK_2).await;
+    WRITE_ERRORS.set(vec![ErrorKind::StorageFull, ErrorKind::QuotaExceeded]);
+    let url = Url {
+        main: format!("http://127.0.0.1:{main}/a.png"),
+        fallback: Some(format!("http://127.0.0.1:{fallback}/a.png")),
+    };
+    let err = LocalMedia::fetch(&url, &loopback_limits())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.local_fault(), Some(ErrorKind::QuotaExceeded), "{err}");
+}
+
+#[tokio::test]
+async fn a_missing_local_file_is_no_local_fault() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = FetchLimits {
+        allow_local_files: true,
+        local_roots: vec![root.path().to_path_buf()],
+        ..FetchLimits::default()
+    };
+    let missing = root.path().join("gone.png");
+    let err = fetch_one(missing.to_str().unwrap(), &limits).await;
+    assert_eq!(err.local_fault(), None, "{err}");
+
+    // Gone between opening and reading it.
+    let err = LocalMedia::adopt(missing).read_bytes().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MediaError::Io {
+                kind: ErrorKind::NotFound,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(err.local_fault(), None, "{err}");
 }
