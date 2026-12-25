@@ -53,14 +53,17 @@ pub fn cache_with(cached: &[(&str, &[u8])]) -> tempfile::TempDir {
 }
 
 /// Put `files` into the Hub cache `cache`, in [`REPO`]'s snapshot at
-/// [`COMMIT`], as a download of them would.
+/// [`COMMIT`], as a download of them would: each appears whole, also to a
+/// reader of the file it replaces.
 pub fn add_to_cache(cache: &Path, files: &[(&str, &[u8])]) {
     let snapshot = Cache::new(cache.to_path_buf())
         .repo(repo())
         .pointer_path(COMMIT);
     std::fs::create_dir_all(&snapshot).unwrap();
     for (name, bytes) in files {
-        std::fs::write(snapshot.join(name), bytes).unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(&snapshot).unwrap();
+        file.write_all(bytes).unwrap();
+        file.persist(snapshot.join(name)).unwrap();
     }
 }
 
