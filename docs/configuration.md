@@ -249,8 +249,8 @@ Guards applied to inputs: SSRF protection when fetching remote URLs, a gate on l
 | `max_video_seconds` | u32 | `3600` | Reject videos longer than this. `0` = unlimited. |
 | `block_private_ips` | bool | `true` | Refuse hosts resolving to private / loopback / link‑local addresses (SSRF guard). |
 | `allowed_schemes` | list | `["http", "https"]` | URL schemes permitted for remote fetches. |
-| `allow_local_files` | bool | `false` | Allow `file://` and bare local‑path inputs. Off by default; even when on, a path must resolve inside one of `local_roots`. |
-| `local_roots` | list | `[]` | Directories a local‑file input may resolve inside (checked after canonicalization, so `..`/symlinks can't escape). Empty means no local path is permitted, even with `allow_local_files = true`. |
+| `allow_local_files` | bool | `false` | Allow `file://` and bare local‑path inputs. Off by default; even when on, a path must resolve inside one of `local_roots`. A task with such an input, also as fallback, stays with the server that accepted it (its `[app].node_id`): no other one runs it. |
+| `local_roots` | list | `[]` | Directories a local‑file input may resolve inside (checked after canonicalization, so `..`/symlinks can't escape). Empty means no local path is permitted, even with `allow_local_files = true`. A task stays with the server that accepted it also when several servers share the folder. |
 | `max_pixels` | u64 | `50000000` | Max decoded image pixels (width × height), rejecting decompression bombs before the pixel buffer is allocated. `0` = unlimited. Applies to still images and to sampled video frames. |
 | `max_text` | size | `"100kb"` | Max size of a text input. Inline text over it is rejected at submit; uploaded text fails the task. `0` = unlimited. |
 | `max_request_bytes` | size | `"4mb"` | Largest gRPC request message the server decodes, inline content included (`0` = unlimited). A larger message is refused with `OUT_OF_RANGE`, before it reaches the service. On `ClassifyStream` each message is checked on its own, so stream large files in chunks below it. Restart-only. |

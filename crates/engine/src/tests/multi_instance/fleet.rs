@@ -12,7 +12,9 @@ use super::{Holds, Instance, Log, NodeConfig, Probe, Sink, SinkKind, wait_until}
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::offline_engine::{offline_engine, offline_engine_with_secret};
+use crate::testing::offline_engine::{
+    offline_engine, offline_engine_with_lifecycle, offline_engine_with_secret,
+};
 use crate::testing::store::Scratch;
 use crate::webhook::WebhookSink;
 
@@ -74,6 +76,27 @@ impl Fleet {
         self.launch(who, toml, None, SinkKind::Fleet, |config, store, sink| async move {
             offline_engine(Arc::new(config), store, sink).unwrap()
         })
+        .await
+    }
+
+    /// [`Fleet::start_handle`] as node `node`: a server that starts again keeps
+    /// its node id.
+    pub(super) async fn start_node(
+        &self, who: &'static str, toml: &str, node: &str,
+    ) -> Instance<Engine> {
+        let node = node.to_string();
+        self.launch(
+            who,
+            toml,
+            None,
+            SinkKind::Fleet,
+            |config, store, sink| async move {
+                let lifecycle = Lifecycle::new();
+                lifecycle.serving();
+                offline_engine_with_lifecycle(Arc::new(config), store, sink, node, lifecycle)
+                    .unwrap()
+            },
+        )
         .await
     }
 

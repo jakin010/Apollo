@@ -27,8 +27,9 @@ pub(crate) struct RunLease {
     pub(crate) task_id: String,
     /// The claim: fences the run's writes.
     pub(crate) token: String,
-    /// The task's input is an upload staged on this node: no other instance
-    /// can run it, so a drain keeps the run instead of handing it back.
+    /// The task's input is local to this node (an upload or a local file): no
+    /// other instance can run it, so a drain keeps the run instead of handing
+    /// it back.
     pub(crate) pinned_here: bool,
     /// Stops the run's steps at their next check. Only [`RunLease::stop`]
     /// fires it.
@@ -64,7 +65,7 @@ pub(crate) struct Registered {
 
 impl RunLease {
     /// The claim `token` on `task_id`, whose write was sent at `claimed_at`;
-    /// `pinned_here` when the task's input is staged on this node.
+    /// `pinned_here` when the task's input is local to this node.
     pub(super) fn new(
         task_id: &str, token: String, claimed_at: Instant, pinned_here: bool,
     ) -> Self {

@@ -93,7 +93,7 @@ impl Scheduler {
     /// A stop's drain, once the lifecycle drains (its claim passes take
     /// nothing from then on): on a shared database it hands back at once the
     /// claims of the runs that haven't begun their task, unless its input is
-    /// staged on this node, and those waiting to be handed back, so another
+    /// local to this node, and those waiting to be handed back, so another
     /// instance may take them; then it waits for the runs to end. A task
     /// pinned here, and every task on a database only this process uses,
     /// nobody else could take: its run is kept and waited for. Only a judge's
@@ -128,8 +128,8 @@ impl Scheduler {
     }
 
     /// Hands back the claims of the runs that haven't begun their task and
-    /// that another instance could take (their input isn't staged here), and
-    /// those waiting for it.
+    /// that another instance could take (their input isn't local to this
+    /// node), and those waiting for it.
     async fn hand_back_unstarted(&self) {
         // A claim pass going on ends at the drain; its runs are among these
         // if they haven't begun.

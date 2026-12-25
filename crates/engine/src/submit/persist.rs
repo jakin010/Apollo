@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use apollo_config::Config;
+use apollo_domain::Input;
 use apollo_domain::task::Task;
+use apollo_media::LocalMedia;
 use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::{Lease, StorageError};
 
@@ -24,6 +26,24 @@ pub(super) struct Stored {
     pub(super) reservation: Reservation,
 }
 
+impl Stored {
+    /// Whether the run may read a file on this node's disk, which no other
+    /// node may have: an upload, or a local file as main source or fallback.
+    fn reads_this_disk(&self) -> bool {
+        match self.input.input.as_input() {
+            Some(Input::Bytes { .. }) => true,
+            Some(Input::Image(url) | Input::Video(url) | Input::Audio(url)) => {
+                LocalMedia::is_local_source(&url.main)
+                    || url
+                        .fallback
+                        .as_deref()
+                        .is_some_and(LocalMedia::is_local_source)
+            }
+            Some(Input::Text(_)) | None => false,
+        }
+    }
+}
+
 impl Submit {
     /// Stores the revision and the task of `stored`, each within
     /// `[database].timeout` of `config`, the task with a lease for this node,
@@ -42,6 +62,7 @@ impl Submit {
     }
 
     async fn persist_now(self, config: &Config, stored: Stored) -> Result<Classified, EngineError> {
+        let pinned_here = stored.reads_this_disk();
         let Stored {
             task,
             revision,
@@ -58,8 +79,6 @@ impl Submit {
 
         let token = uuid::Uuid::new_v4().to_string();
         let lease = Lease::new(&token, &self.node, &self.process, self.lease_ttl);
-        // An upload is on this node's disk: only this node can run the task.
-        let pinned_here = upload.is_some();
         let pin = pinned_here.then_some(self.node.as_str());
         let claimed_at = Instant::now();
         let created = Submit::within(config, async {

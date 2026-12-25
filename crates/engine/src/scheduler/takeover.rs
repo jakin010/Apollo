@@ -188,7 +188,7 @@ impl Scheduler {
                 {
                     "was uploaded to"
                 }
-                Ok(Some(_)) => "is a local file on",
+                Ok(Some(_)) => "names a local file on",
                 _ => "is local to",
             };
             return Some(TaskError::fetch(format!(

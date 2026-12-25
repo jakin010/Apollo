@@ -1,13 +1,15 @@
-//! Uploads, which sit on one server's disk while their tasks are in the
-//! shared database: a task is pinned to the node its upload is on, only that
-//! node reads it, a dead node's upload fails elsewhere once its grace has
-//! passed, and no node reads or removes other files.
+//! Uploads and local files, which sit on one server's disk while their tasks
+//! are in the shared database: a task is pinned to the node its input is on,
+//! only that node reads it, a dead node's task fails elsewhere once its grace
+//! has passed, and no node reads or removes other files.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use apollo_domain::TaskState;
-use apollo_domain::task::{ErrorKind, Input, MediaKind, RunProfile, Task, TaskKind};
+use apollo_domain::task::{
+    ErrorKind, Input, MediaKind, RunProfile, Task, TaskKind, Url, WorkClass,
+};
 use apollo_storage::testing::StorageTestExt;
 
 use super::{Call, LEASE, Origin, Reply, SHORT_LEASE, fleet_test, shared_fleet_test, wait_until};
@@ -230,6 +232,226 @@ async fn a_task_row_cannot_name_a_file_outside_the_uploads() {
             "{backend}: B read a file outside its upload folder or removed it \
              (file kept, a value for it, refused): {finished:?}, {results:?}"
         );
+    })
+    .await;
+}
+
+/// `classify`, taking local files in `root`.
+fn local_files(root: &Path) -> String {
+    format!(
+        "[limits]\nallow_local_files = true\nlocal_roots = [\"{}\"]\n{CLASSIFY}",
+        root.display()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_with_a_local_file_waits_for_its_instance_and_runs_on_no_other() {
+    shared_fleet_test(async |fleet| {
+        let origin = Origin::start();
+        // Both servers may read this folder.
+        let shared = tempfile::tempdir().unwrap();
+        let file = shared.path().join("a.ppm");
+        std::fs::write(&file, ppm(8, 8, 1)).unwrap();
+        let path = file.to_str().unwrap().to_string();
+        // Ten leases of 3 s are far longer than A is away. One run at a time,
+        // so the tasks behind a running one haven't begun.
+        let toml = format!(
+            "[app]\nmax_concurrent = 1\n[database]\nlease_secs = 3\n{}",
+            local_files(shared.path())
+        );
+        let node = uuid::Uuid::new_v4().to_string();
+        let a = fleet.start_node("a", &toml, &node).await;
+
+        // A runs a task with a URL; behind it wait one with the file and one
+        // with the file as fallback.
+        let plain = a
+            .classify_url(&origin.url("/plain.ppm"), WorkClass::Interactive)
+            .await
+            .unwrap();
+        let _download = origin.next("a downloads the plain task's input").await;
+        let mut local = Vec::new();
+        for source in [
+            Url {
+                main: path.clone(),
+                fallback: None,
+            },
+            Url {
+                main: origin.url("/gone.ppm"),
+                fallback: Some(format!("file://{path}")),
+            },
+        ] {
+            let id = a.classify_image(source, WorkClass::Interactive).await;
+            local.push(id.unwrap());
+        }
+
+        // A stops cleanly. Its drain hands back only what others could run,
+        // which is nothing here: the plain task has begun.
+        let ended = a
+            .on(|e| async move { e.drain(Some(Duration::from_millis(200))).await })
+            .await;
+        let released = |n| move |who: &str, call: &Call| who == "a" && *call == Call::Release(n);
+        assert!(!ended, "the drain waits for the runs it keeps");
+        assert_eq!(a.runs(), 3, "the drain handed a local file's task back");
+        assert!(a.on(|e| async move { e.hand_back().await }).await);
+        assert_eq!(fleet.log.count(released(3)), 1, "A's hand-back");
+        drop(a);
+
+        // B takes the plain task at once, and leaves the others, however
+        // often it looks.
+        let b = fleet.start("b", &toml).await;
+        b.recover().await;
+        let download = origin.next("b takes the plain task").await;
+        assert_eq!(download.path, "/plain.ppm");
+        download.reply(Reply::Body(ppm(8, 8, 2)));
+        assert_eq!(fleet.finished(&plain).await.state, TaskState::Completed);
+        let looks = b.hold_storage(2, |c| matches!(c, Call::Claimable));
+        for _ in 0..2 {
+            looks.entered("b looks for tasks").await;
+            looks.release();
+        }
+        for id in &local {
+            let task = fleet.task(id).await;
+            assert_eq!(
+                (task.state, fleet.log.claims("b", id)),
+                (TaskState::Queued, 0),
+                "B took a task whose file is on A: {task:?}"
+            );
+        }
+
+        // A starts again and runs them.
+        let a = fleet.start_node("a", &toml, &node).await;
+        assert_eq!(a.recover().await, 2, "tasks A took back");
+        // The main source fails: the connection closes without an answer.
+        let gone = origin.next("a downloads the main source").await;
+        assert_eq!(gone.path, "/gone.ppm");
+        drop(gone);
+        for id in &local {
+            let task = fleet.finished(id).await;
+            assert_eq!(task.state, TaskState::Completed, "{task:?}");
+            fleet.delivered("a", id).await;
+            assert_eq!(fleet.log.finished(id), [("a", TaskState::Completed)]);
+            assert_eq!(fleet.log.claims("b", id), 0, "B's claims");
+        }
+        a.idle().await;
+        b.idle().await;
+        assert!(file.exists(), "a local file isn't removed as an upload is");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_instances_local_files_are_left_within_their_grace_and_failed_after_it() {
+    shared_fleet_test(async |fleet| {
+        let origin = Origin::start();
+        // B may read this folder too.
+        let shared = tempfile::tempdir().unwrap();
+        let file = shared.path().join("a.ppm");
+        std::fs::write(&file, ppm(8, 8, 1)).unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let toml = format!("{}{SHORT_LEASE}", local_files(shared.path()));
+        let b = fleet.start("b", &toml).await;
+        b.recover().await;
+        // A dies with a task on the file and one with the file as fallback.
+        let node = uuid::Uuid::new_v4().to_string();
+        let a = fleet.start_node("a", &toml, &node).await;
+        let start = a.hold_storage(1, |c| {
+            matches!(c, Call::SetTaskState(_, TaskState::Processing, _))
+        });
+        let main = Url {
+            main: path.clone(),
+            fallback: None,
+        };
+        let main = a.classify_image(main, WorkClass::Interactive).await;
+        start.entered("a starts the task on the file").await;
+        let fallback = Url {
+            main: origin.url("/slow.ppm"),
+            fallback: Some(path),
+        };
+        let fallback = a.classify_image(fallback, WorkClass::Interactive).await;
+        let _download = origin.next("a downloads the main source").await;
+        let local = [main.unwrap(), fallback.unwrap()];
+        a.crash();
+        let crashed = Instant::now();
+
+        // Three leases on, B has left both alone. A fixed wait, for something
+        // that must not happen.
+        tokio::time::sleep(3 * LEASE).await;
+        for id in &local {
+            let task = fleet.task(id).await;
+            assert!(
+                !task.state.is_terminal() && fleet.log.claims("b", id) == 0,
+                "B took over a task with a local file of A within its grace: {task:?}"
+            );
+        }
+
+        // Past the grace (ten leases, one of slack for A's last renewal) B
+        // fails both, though it could read the file.
+        for id in &local {
+            let task = fleet.finished(id).await;
+            let failed_after = crashed.elapsed();
+            assert!(
+                failed_after >= 9 * LEASE,
+                "B failed the task {failed_after:?} after A's crash, within its grace"
+            );
+            fleet.delivered("b", id).await;
+            let error = task.error.clone().expect("the task's error");
+            assert_eq!(
+                (task.state, error.kind, fleet.log.finished(id)),
+                (
+                    TaskState::Failed,
+                    ErrorKind::Fetch,
+                    vec![("b", TaskState::Failed)]
+                ),
+                "{error:?}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains(&format!("the input names a local file on node {node}")),
+                "{}",
+                error.message
+            );
+        }
+        b.idle().await;
+        assert!(file.exists(), "a local file isn't removed as an upload is");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_local_file_fails_its_task_on_the_instance_that_took_it() {
+    fleet_test(async |fleet| {
+        let backend = fleet.backend;
+        let (root, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = elsewhere.path().join("a.ppm");
+        std::fs::write(&file, ppm(8, 8, 1)).unwrap();
+        for (toml, refusal) in [
+            (CLASSIFY.to_string(), "local file inputs are disabled"),
+            (
+                local_files(root.path()),
+                "does not exist or is outside the permitted roots",
+            ),
+        ] {
+            let a = fleet.start("a", &toml).await;
+            let id = a.classify_url(file.to_str().unwrap()).await;
+            let task = fleet.finished(&id).await;
+            a.idle().await;
+            let error = task.error.clone().expect("the task's error");
+            assert_eq!(
+                (task.state, error.kind, fleet.log.finished(&id)),
+                (
+                    TaskState::Failed,
+                    ErrorKind::Fetch,
+                    vec![("a", TaskState::Failed)]
+                ),
+                "{backend}: {error:?}"
+            );
+            assert!(
+                error.message.contains(refusal),
+                "{backend}: {}",
+                error.message
+            );
+        }
     })
     .await;
 }

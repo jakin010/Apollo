@@ -252,7 +252,7 @@ impl Scheduler {
     }
 
     /// Registers a run of `task_id` under the claim `token`, whose write was
-    /// sent at `claimed_at`; `pinned_here` when its input is staged on this
+    /// sent at `claimed_at`; `pinned_here` when its input is local to this
     /// node.
     pub(crate) fn register(
         &self, task_id: &str, token: String, claimed_at: Instant, pinned_here: bool,

@@ -245,11 +245,23 @@ impl Instance<Engine> {
     pub(super) async fn classify_url(
         &self, url: &str, class: WorkClass,
     ) -> Result<String, EngineError> {
-        let input = Input::Image(Url {
-            main: url.to_string(),
-            fallback: None,
-        });
-        let submission = submission(plan(), Content::Input(input), class);
+        self.classify_image(
+            Url {
+                main: url.to_string(),
+                fallback: None,
+            },
+            class,
+        )
+        .await
+    }
+
+    /// Submits Classify of the image `source` names under the plan
+    /// `classify`, as work of `class`; its task's id.
+    pub(super) async fn classify_image(
+        &self, source: Url, class: WorkClass,
+    ) -> Result<String, EngineError> {
+        let content = Content::Input(Input::Image(source));
+        let submission = submission(plan(), content, class);
         self.on(|e| async move { e.classify(submission, None).await })
             .await
             .map(|submitted| submitted.id)

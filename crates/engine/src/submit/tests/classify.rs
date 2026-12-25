@@ -6,14 +6,15 @@ use apollo_domain::model::{ModelCatalog, ModelLabels};
 use apollo_domain::plan::{Plan, PlanChoice};
 use apollo_domain::task::{RunProfile, TaskKind, TaskState, WorkClass};
 use apollo_domain::{Architecture, Input, Label, MediaKind, Url};
-use apollo_storage::Fence;
 use apollo_storage::dto::TaskSpec;
 use apollo_storage::store::Storage;
+use apollo_storage::{ClaimMode, ClaimQuery, Fence};
 
 use crate::StorageError;
 use crate::admission::Admission;
 use crate::catalog::PlanCatalog;
 use crate::error::{EngineError, Overload};
+use crate::live::Live;
 use crate::submit::{Claim, Classified, ClassifySubmission, Content, RunsSubmitted, Submit};
 use crate::testing::held_create::HeldCreate;
 use crate::testing::live::TinyLive;
@@ -43,6 +44,20 @@ const MODELS: &str = r#"
 
     [[plans.classify.stages]]
     steps = [{ model = "vit" }]
+"#;
+
+/// The tiny vit `scan`, which also takes videos.
+const SCAN: &str = r#"
+    [models.scan]
+    architecture = "vit"
+    path = "{models}/vit"
+    id2label = { 0 = "normal", 1 = "nsfw" }
+    video_strategy = "s"
+    [strategies.s]
+    [[strategies.s.sampling]]
+    step = 1
+    method = "uniform"
+    count = 2
 "#;
 
 const NODE: &str = "node-a";
@@ -140,6 +155,30 @@ fn models(names: &[&str]) -> PlanChoice {
 fn with_plan(plan: PlanChoice, mut submission: ClassifySubmission) -> ClassifySubmission {
     submission.plan = plan;
     submission
+}
+
+/// `input` under the model `model` alone.
+fn over(model: &str, input: Input) -> ClassifySubmission {
+    ClassifySubmission {
+        content: Content::Input(input),
+        ..with_plan(models(&[model]), image("", "unused"))
+    }
+}
+
+/// Submits `submission` and returns the node its task is stored as tied to,
+/// after checking that the claim handed to the scheduler says the same.
+async fn tie(
+    scratch: &Scratch, submit: &Submit, live: &Live, submission: ClassifySubmission,
+) -> Option<String> {
+    let Classified { id, claim, .. } = submit.classify(live, submission, None).await.unwrap();
+    // Past its lease and without a grace, another node is told the pin.
+    scratch.expire_lease(&id, Duration::from_secs(1)).await;
+    let query = ClaimQuery::new(ClaimMode::Expired, "node-b", Duration::ZERO, 100);
+    let offered = scratch.store().claimable_tasks(&query).await.unwrap();
+    let task = offered.into_iter().find(|task| task.id == id).unwrap();
+    let pinned_here = claim.unwrap().pinned_here;
+    assert_eq!(pinned_here, task.abandoned_pin.is_some());
+    task.abandoned_pin
 }
 
 async fn staged(submit: &Submit, bytes: &[u8]) -> StagedUpload {
@@ -863,6 +902,90 @@ async fn a_stored_upload_stays_for_its_task_which_is_pinned_and_a_repeat_s_copy_
         let again = submit.classify(&tiny.live, repeat, None).await.unwrap();
         assert!(again.existing);
         assert_eq!(upload_files(&submit), 1, "only the task's upload is left");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_with_a_local_path_or_a_file_url_is_tied_to_this_node() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let tiny = TinyLive::new(&format!("{MODELS}{SCAN}"));
+        let submit = submit_to(scratch.store(), &tiny);
+        for source in ["/srv/media/a", "media/a", "a", "file:///srv/media/a"] {
+            for input in [Input::Image(url(source)), Input::Video(url(source))] {
+                let case = format!("{}: {input:?}", scratch.name());
+                let tied = tie(scratch, &submit, &tiny.live, over("scan", input)).await;
+                assert_eq!(tied.as_deref(), Some(NODE), "{case}");
+            }
+        }
+        // An upload, as before.
+        let upload = streamed(&submit, b"bytes").await;
+        let tied = tie(scratch, &submit, &tiny.live, upload).await;
+        assert_eq!(tied.as_deref(), Some(NODE), "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_with_a_local_fallback_behind_a_url_is_tied_to_this_node() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let tiny = TinyLive::new(&format!("{MODELS}{SCAN}"));
+        let submit = submit_to(scratch.store(), &tiny);
+        for fallback in ["/srv/media/a", "media/a", "file:///srv/media/a"] {
+            let source = Url {
+                main: "https://example.com/a".into(),
+                fallback: Some(fallback.into()),
+            };
+            for input in [Input::Image(source.clone()), Input::Video(source)] {
+                let case = format!("{}: {input:?}", scratch.name());
+                let tied = tie(scratch, &submit, &tiny.live, over("scan", input)).await;
+                assert_eq!(tied.as_deref(), Some(NODE), "{case}");
+            }
+        }
+        // A local main source with a URL behind it.
+        let source = Url {
+            main: "/srv/media/a".into(),
+            fallback: Some("https://example.com/a".into()),
+        };
+        let tied = tie(
+            scratch,
+            &submit,
+            &tiny.live,
+            over("scan", Input::Image(source)),
+        )
+        .await;
+        assert_eq!(tied.as_deref(), Some(NODE), "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_with_urls_only_or_inline_text_is_tied_to_no_node() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let tiny = TinyLive::new(&format!("{MODELS}{SCAN}"));
+        let submit = submit_to(scratch.store(), &tiny);
+        let both = Url {
+            main: "https://example.com/a".into(),
+            fallback: Some("http://example.com/b".into()),
+        };
+        for submission in [
+            over("scan", Input::Image(url("https://example.com/a"))),
+            over("scan", Input::Video(url("https://example.com/a"))),
+            over("scan", Input::Image(both.clone())),
+            over("scan", Input::Video(both)),
+            // Text is content, also when it looks like a path.
+            over("toxicity", Input::Text("/srv/a.txt".into())),
+        ] {
+            let Content::Input(input) = &submission.content else {
+                unreachable!();
+            };
+            let case = format!("{}: {input:?}", scratch.name());
+            assert_eq!(
+                tie(scratch, &submit, &tiny.live, submission).await,
+                None,
+                "{case}"
+            );
+        }
     })
     .await;
 }
