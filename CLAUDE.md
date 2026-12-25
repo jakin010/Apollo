@@ -50,7 +50,8 @@ planning to its last ticket, and several sessions can work side by side.
   [docs/workflow/feature-workflow.md](docs/workflow/feature-workflow.md). Read
   [docs/workflow/project-context.md](docs/workflow/project-context.md) first.
 - **To work on tickets,** follow
-  [docs/workflow/agent-workflow.md](docs/workflow/agent-workflow.md).
+  [docs/workflow/agent-workflow.md](docs/workflow/agent-workflow.md). A ticket
+  with `security: true` also goes through its review loop.
 - **Features live in `__features/`,** one folder per feature
   (`__features/F-001-<name>/`) holding its `spec.md`, `PLAN.md` and tickets,
   and an index in `__features/README.md`. Git ignores the folder (`__*`), so
