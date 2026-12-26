@@ -14,10 +14,10 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Held, LineQuery,
-    LineView, ListVersion, NewJudge, NewTask, Node, OwnerScope, PendingEvent, Renewal,
-    RequestMatch, SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery,
-    TaskRef, Update, WaitingTask,
+    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, FreeEnd, Freed, Held,
+    LineQuery, LineView, ListVersion, NewJudge, NewTask, Node, OwnerScope, PendingEvent, Renewal,
+    Renewed, RequestMatch, SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage,
+    TaskQuery, TaskRef, Update, WaitingTask,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
@@ -263,6 +263,20 @@ impl LineStore for HeldCreate {
         &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>, StorageError> {
         self.inner.take_to_end(task, lease, reason).await
+    }
+    async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>, StorageError> {
+        self.inner.renew(held, ttl).await
+    }
+    async fn start(&self, id: &str, token: &str) -> Result<bool, StorageError> {
+        self.inner.start(id, token).await
+    }
+    async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd, StorageError> {
+        self.inner.free(id, token, freed).await
+    }
+    async fn move_claim(
+        &self, id: &str, token: &str, lease: &TaskLease<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner.move_claim(id, token, lease).await
     }
 }
 

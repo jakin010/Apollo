@@ -12,7 +12,8 @@ use apollo_domain::task::{
     Input, Progress, RunProfile, StepResult, StepState, Task, TaskKind, WorkClass,
 };
 use apollo_storage::dto::{
-    EndReason, LineQuery, LineStart, NewJudge, NewTask, OwnerScope, QueriedLine, TaskInput, Update,
+    EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewJudge, NewTask, OwnerScope,
+    QueriedLine, Renewed, TaskInput, Update,
 };
 use apollo_storage::store::{LineStore, ResultStore, Storage, SubjectStore, TaskStore};
 use apollo_storage::testing::StorageTestExt;
@@ -504,6 +505,66 @@ async fn a_take_and_a_take_to_the_end_send_one_bump_of_the_task_each() {
             assert!(received.try_recv().is_err(), "{}", scratch.name());
         }
         assert_eq!(tasks.len(), 2, "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_free_and_a_moved_claim_send_one_bump_and_a_renewal_and_a_start_none() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (bumps, mut received) = broadcast::channel(16);
+        let store = Bumping::new(scratch.store(), bumps);
+        let holder = Holder::Main {
+            name: "main-a".into(),
+            process: "p1".into(),
+        };
+        let lease = |token| TaskLease {
+            token,
+            holder: &holder,
+            ttl: Duration::from_secs(60),
+        };
+        let new = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::from_secs(60),
+            head_start: Duration::ZERO,
+            pin: None,
+        };
+        let task = Task::new(ID, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+        let input = TaskInput::new(Input::Text("t".into()));
+        store
+            .store_task(&task, &input, None, &new, Some(&lease("k1")))
+            .await
+            .unwrap();
+
+        let held = Held {
+            task_id: ID.into(),
+            token: "k1".into(),
+        };
+        let renewed = store.renew(&[held], Duration::from_secs(60)).await.unwrap();
+        assert!(matches!(renewed[..], [Renewed::Held { .. }]));
+        assert!(store.start(ID, "k1").await.unwrap());
+        assert!(received.try_recv().is_err(), "{}", scratch.name());
+
+        for moved in [true, false] {
+            let done = store.move_claim(ID, "k1", &lease("k2")).await.unwrap();
+            assert_eq!(done, moved, "{}", scratch.name());
+            let bump = received.try_recv();
+            assert_eq!(bump.is_ok_and(|b| *b.task_id == *ID), moved);
+            assert!(received.try_recv().is_err(), "{}", scratch.name());
+        }
+        for end in [FreeEnd::Freed, FreeEnd::NotHeld] {
+            let freed = Freed::given_back(Place::Any);
+            assert_eq!(store.free(ID, "k2", &freed).await.unwrap(), end);
+            let bump = received.try_recv();
+            assert_eq!(
+                bump.is_ok_and(|b| *b.task_id == *ID),
+                end == FreeEnd::Freed,
+                "{}",
+                scratch.name()
+            );
+            assert!(received.try_recv().is_err(), "{}", scratch.name());
+        }
     })
     .await;
 }

@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use surrealdb::types::{Datetime, RecordId};
@@ -7,11 +7,13 @@ use apollo_domain::SystemTimeExt;
 
 use super::SurrealStorage;
 use super::conflict::retry_conflicts;
-use super::dto::{ClaimRow, EnteredRow, WaitingChangeRow, WaitingRow};
+use super::dto::{ClaimRow, EnteredRow, RenewedRow, WaitingChangeRow, WaitingRow};
 use crate::TaskLease;
-use crate::dto::{Claim, EndReason, LineQuery, LineView, WaitingTask};
+use crate::dto::{
+    Claim, EndReason, FreeEnd, Freed, Held, LineQuery, LineView, Renewed, WaitingTask,
+};
 use crate::error::{Result, StorageError};
-use crate::ext::SurrealDatetimeExt;
+use crate::ext::{SurrealDatetimeExt, SurrealErrorExt};
 use crate::store::LineStore;
 
 /// What entered the line in the last 20 s, in front of `$below`. Every write
@@ -51,6 +53,46 @@ const TAKE_TO_END: &str = take!(
     "(cancel_requested = true OR (deadline_at != NONE AND deadline_at <= time::now())
       OR changes = $changes)"
 );
+
+const START: &str = "UPDATE type::record('tasks', $id) SET started = true
+    WHERE claim = $claim AND state = 'processing' RETURN VALUE key";
+
+/// Frees a held task, or says why not. `$crash` is whether it can be a crash,
+/// `$lapsed` whether its claim must have lapsed, `$hand_over` whether it is a
+/// hand-over. One block, so the check and the write are one transaction. A
+/// missing `lease_until` is guarded explicitly: `NONE < $now` is true.
+const FREE: &str = "{
+    LET $now = time::now();
+    LET $task = (SELECT started, progressed, attempts, cancel_requested
+        FROM ONLY type::record('tasks', $id)
+        WHERE claim = $claim AND state = 'processing'
+            AND (!$lapsed OR (lease_until != NONE AND lease_until < $now)));
+    IF $task = NONE { RETURN 'not_held' };
+    IF $hand_over AND $task.cancel_requested { RETURN 'cancel_requested' };
+    LET $crashed = $crash AND $task.started AND !$task.progressed;
+    IF $crashed AND $task.attempts >= 2 { RETURN 'third_crash' };
+    UPDATE type::record('tasks', $id) SET claim = NONE, claimed_by = NONE, state = 'queued',
+        place = $place, lease_until = $now + $head_start,
+        attempts = IF $task.progressed { 0 } ELSE IF $crashed { $task.attempts + 1 }
+            ELSE { $task.attempts },
+        started = false, progressed = false, changes += 1, updated_at = $ts RETURN NONE;
+    RETURN 'freed';
+}";
+
+const MOVE_CLAIM: &str = "UPDATE type::record('tasks', $id) SET claim = $new_claim,
+        claimed_by = $holder, lease_until = time::now() + $ttl, started = false,
+        changes += 1, updated_at = $ts
+    WHERE claim = $claim AND state = 'processing' RETURN VALUE key";
+
+/// Renews the claim `claim`, by its number in the call.
+fn renew_sql(claim: usize) -> String {
+    format!(
+        "UPDATE type::record('tasks', $id{claim}) SET lease_until = time::now() + $ttl
+         WHERE claim = $claim{claim} AND state = 'processing'
+         RETURN cancel_requested AS cancelled,
+             (deadline_at != NONE AND deadline_at <= time::now()) AS overdue;"
+    )
+}
 
 /// The look at the line `line`, by its number in the query.
 fn look_sql(line: usize) -> String {
@@ -177,5 +219,84 @@ impl LineStore for SurrealStorage {
     ) -> Result<Option<Claim>> {
         self.take_if(TAKE_TO_END, task, lease, false, reason.unrunnable_at(task))
             .await
+    }
+
+    async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>> {
+        // One statement per claim: each runs, and may fail, on its own.
+        let mut renewed = Vec::with_capacity(held.len());
+        for chunk in held.chunks(64) {
+            let sql: String = (0..chunk.len()).map(renew_sql).collect();
+            let mut renewal = self.db.query(sql).bind(("ttl", ttl));
+            for (i, claim) in chunk.iter().enumerate() {
+                renewal = renewal
+                    .bind((format!("id{i}"), claim.task_id.clone()))
+                    .bind((format!("claim{i}"), claim.token.clone()));
+            }
+            let mut answer = renewal.await?;
+            for (i, claim) in chunk.iter().enumerate() {
+                renewed.push(match answer.take::<Option<RenewedRow>>(i) {
+                    Ok(row) => row.map_or(Renewed::Lost, Renewed::from),
+                    Err(error) => {
+                        if !error.is_conflict() {
+                            tracing::warn!(task = %claim.task_id, %error, "renewing a claim failed");
+                        }
+                        Renewed::Unknown
+                    }
+                });
+            }
+        }
+        Ok(renewed)
+    }
+
+    async fn start(&self, id: &str, token: &str) -> Result<bool> {
+        let started: Option<String> = retry_conflicts(|| async {
+            self.db
+                .query(START)
+                .bind(("id", id.to_string()))
+                .bind(("claim", token.to_string()))
+                .await?
+                .take(0)
+        })
+        .await?;
+        Ok(started.is_some())
+    }
+
+    async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd> {
+        let why = freed.why;
+        let word: Option<String> = retry_conflicts(|| async {
+            self.db
+                .query(FREE)
+                .bind(("id", id.to_string()))
+                .bind(("claim", token.to_string()))
+                .bind(("crash", why.is_crash()))
+                .bind(("lapsed", why.is_lapse()))
+                .bind(("hand_over", why.is_hand_over()))
+                .bind(("place", freed.place.to_string()))
+                .bind(("head_start", freed.head_start))
+                .bind(("ts", SystemTime::now().unix_secs()))
+                .await?
+                .take(0)
+        })
+        .await?;
+        let word =
+            word.ok_or_else(|| StorageError::Surreal("freeing a task gave no answer".into()))?;
+        FreeEnd::from_stored(&word)
+    }
+
+    async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool> {
+        let moved: Option<String> = retry_conflicts(|| async {
+            self.db
+                .query(MOVE_CLAIM)
+                .bind(("id", id.to_string()))
+                .bind(("claim", token.to_string()))
+                .bind(("new_claim", lease.token.to_string()))
+                .bind(("holder", lease.holder.to_string()))
+                .bind(("ttl", lease.ttl))
+                .bind(("ts", SystemTime::now().unix_secs()))
+                .await?
+                .take(0)
+        })
+        .await?;
+        Ok(moved.is_some())
     }
 }

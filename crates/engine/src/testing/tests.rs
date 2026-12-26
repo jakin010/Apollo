@@ -11,7 +11,8 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::{
-    EndReason, LineQuery, LineStart, NewTask, QueriedLine, TaskInput, Update,
+    EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewTask, QueriedLine, Renewed,
+    TaskInput, Update,
 };
 use apollo_storage::store::{LeaseStore, LineStore, ResultStore, SampleStore, Storage, TaskStore};
 use apollo_storage::testing::StorageTestExt;
@@ -596,6 +597,28 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
                 "store_task", "store_task", "waiting", "still_waiting", "take", "take_to_end"
             ]
         );
+
+        let ttl = Duration::from_secs(60);
+        let held = [("t1", TOKEN), ("t2", "old")].map(|(id, token)| Held {
+            task_id: id.into(),
+            token: token.into(),
+        });
+        let renewed = store.renew(&held, ttl).await.unwrap();
+        let still_held = Renewed::Held {
+            cancelled: false,
+            overdue: false,
+        };
+        assert_eq!(renewed, [still_held, Renewed::Lost], "{}", scratch.name());
+        assert!(store.start("t1", TOKEN).await.unwrap());
+        let lease = TaskLease {
+            token: "claim-2",
+            ..lease
+        };
+        assert!(store.move_claim("t1", TOKEN, &lease).await.unwrap());
+        let freed = Freed::given_back(Place::Any);
+        let end = store.free("t1", "claim-2", &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{}", scratch.name());
+        assert_eq!(gate.lines()[6..], ["renew", "start", "move_claim", "free"]);
     })
     .await;
 }

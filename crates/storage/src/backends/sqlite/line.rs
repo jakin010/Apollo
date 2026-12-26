@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use sqlx::Row;
@@ -10,7 +10,9 @@ use apollo_domain::subject::JudgeName;
 use super::SqliteStorage;
 use super::clock::now_ms;
 use crate::TaskLease;
-use crate::dto::{Claim, EndReason, LineQuery, LineView, QueriedLine, WaitingTask};
+use crate::dto::{
+    Claim, EndReason, FreeEnd, Freed, Held, LineQuery, LineView, QueriedLine, Renewed, WaitingTask,
+};
 use crate::error::Result;
 use crate::ext::StoredIntExt;
 use crate::store::LineStore;
@@ -66,6 +68,79 @@ const TAKE_TO_END: &str = take!(
     "(cancel_requested = 1 OR deadline_at <= ",
     now_ms!(),
     " OR changes = ?7)"
+);
+
+/// The claim ?2 of the task ?1.
+macro_rules! held {
+    () => {
+        "id = ?1 AND claim = ?2 AND state = 'processing'"
+    };
+}
+
+pub(super) const RENEW: &str = concat!(
+    "UPDATE tasks SET lease_until = ",
+    now_ms!(),
+    " + ?3 WHERE ",
+    held!(),
+    " RETURNING cancel_requested, COALESCE(deadline_at <= ",
+    now_ms!(),
+    ", 0)"
+);
+
+const START: &str = concat!("UPDATE tasks SET started = 1 WHERE ", held!());
+
+/// Whether a crash (?3) would be the third in a row.
+macro_rules! third_crash {
+    () => {
+        "(?3 = 1 AND started = 1 AND progressed = 0 AND attempts >= 2)"
+    };
+}
+
+/// Whether the claim may count as lapsed, if it has to have (?4).
+macro_rules! lapsed {
+    () => {
+        concat!("(?4 = 0 OR lease_until < ", now_ms!(), ")")
+    };
+}
+
+/// Frees a held task. ?3 is whether it can be a crash, ?4 whether its claim
+/// must have lapsed, ?5 whether it is a hand-over.
+pub(super) const FREE: &str = concat!(
+    "UPDATE tasks SET claim = NULL, claimed_by = NULL, state = 'queued', place = ?6,
+        lease_until = ",
+    now_ms!(),
+    " + ?7,
+        attempts = CASE WHEN progressed = 1 THEN 0
+                        WHEN ?3 = 1 AND started = 1 THEN attempts + 1
+                        ELSE attempts END,
+        started = 0, progressed = 0, changes = changes + 1, updated_at = ?8
+     WHERE ",
+    held!(),
+    " AND ",
+    lapsed!(),
+    " AND NOT ",
+    third_crash!(),
+    " AND (?5 = 0 OR cancel_requested = 0)"
+);
+
+/// Why [`FREE`] changed nothing, with the same first five binds. No row is
+/// "not held". So is a claim that lapsed only since: the next look finds it.
+pub(super) const NOT_FREED: &str = concat!(
+    "SELECT CASE WHEN ?5 = 1 AND cancel_requested = 1 THEN 'cancel_requested'
+                 WHEN ",
+    third_crash!(),
+    " THEN 'third_crash' ELSE 'not_held' END
+     FROM tasks WHERE ",
+    held!(),
+    " AND ",
+    lapsed!()
+);
+
+const MOVE_CLAIM: &str = concat!(
+    "UPDATE tasks SET claim = ?3, claimed_by = ?4, lease_until = ",
+    now_ms!(),
+    " + ?5, started = 0, changes = changes + 1, updated_at = ?6 WHERE ",
+    held!()
 );
 
 /// The look at `lines` lines. Binds: the pins, the ids to skip, the page, then
@@ -186,6 +261,86 @@ impl LineStore for SqliteStorage {
     ) -> Result<Option<Claim>> {
         self.take_if(TAKE_TO_END, task, lease, false, reason.unrunnable_at(task))
             .await
+    }
+
+    async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>> {
+        // One transaction, so a locked database is waited for once and not once
+        // per claim. A statement that fails undoes only itself.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut renewed = Vec::with_capacity(held.len());
+        for claim in held {
+            let found: std::result::Result<Option<(bool, bool)>, _> = sqlx::query_as(RENEW)
+                .bind(&claim.task_id)
+                .bind(&claim.token)
+                .bind(ttl.as_millis() as i64)
+                .fetch_optional(&mut *tx)
+                .await;
+            renewed.push(match found {
+                Ok(Some((cancelled, overdue))) => Renewed::Held { cancelled, overdue },
+                Ok(None) => Renewed::Lost,
+                Err(error) => {
+                    tracing::warn!(task = %claim.task_id, %error, "renewing a claim failed");
+                    Renewed::Unknown
+                }
+            });
+        }
+        tx.commit().await?;
+        Ok(renewed)
+    }
+
+    async fn start(&self, id: &str, token: &str) -> Result<bool> {
+        let started = sqlx::query(START)
+            .bind(id)
+            .bind(token)
+            .execute(&self.pool)
+            .await?;
+        Ok(started.rows_affected() > 0)
+    }
+
+    async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd> {
+        let why = freed.why;
+        // The first statement writes, so the transaction has the write lock
+        // from there on, also when it changed nothing.
+        let mut tx = self.pool.begin().await?;
+        let written = sqlx::query(FREE)
+            .bind(id)
+            .bind(token)
+            .bind(why.is_crash())
+            .bind(why.is_lapse())
+            .bind(why.is_hand_over())
+            .bind(freed.place.to_string())
+            .bind(freed.head_start_ms())
+            .bind(SystemTime::now().unix_secs())
+            .execute(&mut *tx)
+            .await?;
+        let end = if written.rows_affected() > 0 {
+            FreeEnd::Freed
+        } else {
+            let word: Option<String> = sqlx::query_scalar(NOT_FREED)
+                .bind(id)
+                .bind(token)
+                .bind(why.is_crash())
+                .bind(why.is_lapse())
+                .bind(why.is_hand_over())
+                .fetch_optional(&mut *tx)
+                .await?;
+            word.map_or(Ok(FreeEnd::NotHeld), |word| FreeEnd::from_stored(&word))?
+        };
+        tx.commit().await?;
+        Ok(end)
+    }
+
+    async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool> {
+        let moved = sqlx::query(MOVE_CLAIM)
+            .bind(id)
+            .bind(token)
+            .bind(lease.token)
+            .bind(lease.holder.to_string())
+            .bind(lease.ttl_ms())
+            .bind(SystemTime::now().unix_secs())
+            .execute(&self.pool)
+            .await?;
+        Ok(moved.rows_affected() > 0)
     }
 }
 

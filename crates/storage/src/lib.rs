@@ -27,10 +27,11 @@ pub mod testing;
 pub use backends::{SqliteStorage, SurrealStorage};
 pub(crate) use dto::{ChangeCursor, PageCursor};
 pub use dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Held, LineQuery,
-    LineStart, LineView, ListVersion, NewJudge, NewTask, Node, NodeKind, OwnerScope, PendingEvent,
-    QueriedLine, Renewal, RequestMatch, Room, SeenNode, SharedKey, SourceHead, SourceStep,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, TaskRef, TaskSpec, Update, WaitingTask,
+    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, FreeEnd, Freed,
+    FreedWhy, Held, LineQuery, LineStart, LineView, ListVersion, NewJudge, NewTask, Node, NodeKind,
+    OwnerScope, PendingEvent, QueriedLine, Renewal, Renewed, RequestMatch, Room, SeenNode,
+    SharedKey, SourceHead, SourceStep, TaskCursor, TaskInput, TaskPage, TaskQuery, TaskRef,
+    TaskSpec, Update, WaitingTask,
 };
 pub use error::StorageError;
 pub use lease::{ClaimMode, Delivery, Fence, Holder, Lease, ParseHolderError, TaskLease};

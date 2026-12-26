@@ -1,12 +1,19 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use crate::TaskLease;
-use crate::dto::{Claim, EndReason, LineQuery, LineView, WaitingTask};
+use crate::dto::{
+    Claim, EndReason, FreeEnd, Freed, Held, LineQuery, LineView, Renewed, WaitingTask,
+};
 use crate::error::Result;
 
-/// The line: the tasks that wait at a place, and taking them. A task waits
-/// exactly when it is `Queued`, and then nobody holds it. Every time is the
-/// database's.
+/// The line: the tasks that wait at a place, taking them, and what a holder
+/// does with its claim. A task waits exactly when it is `Queued`, and then
+/// nobody holds it; a claim counts only while it is `Processing`. Every time is
+/// the database's.
+///
+/// The position and the end time of a task never change here.
 ///
 /// It knows only tasks with a position and an end time, as
 /// [`TaskStore::store_task`](super::TaskStore::store_task) stores them.
@@ -55,4 +62,41 @@ pub trait LineStore: Send + Sync {
     async fn take_to_end(
         &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>>;
+
+    /// Renews each held claim for `ttl`, and says for each, in order, what it
+    /// found. A write that fails is [`Renewed::Unknown`] for its claim only.
+    /// An error means that nothing is known of any claim, though some may be
+    /// renewed. Doesn't count as a change to the task.
+    async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>>;
+
+    /// Notes that the holder has the task and began, so that a claim that
+    /// lapses counts as a crash. Returns whether `token` still holds it; again
+    /// is the same. Doesn't count as a change to the task.
+    ///
+    /// Fails with [`StorageError::Contended`](crate::StorageError::Contended)
+    /// when others kept writing the task at the same moment: nothing is noted.
+    async fn start(&self, id: &str, token: &str) -> Result<bool>;
+
+    /// Puts the task `id` back into the line, while `token` holds it. Its
+    /// count of crashes in a row
+    ///
+    /// - starts anew when something was stored under the claim;
+    /// - else grows by one when the holder had started, and its claim lapsed or
+    ///   was dropped. The third isn't written: see [`FreeEnd::ThirdCrash`];
+    /// - else stays.
+    ///
+    /// A lapse is asked again in the write, so a holder that renewed since
+    /// keeps its claim.
+    ///
+    /// Fails with [`StorageError::Contended`](crate::StorageError::Contended)
+    /// when others kept writing the task at the same moment: the claim stays.
+    async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd>;
+
+    /// Gives the claim `token` to the holder of `lease`, under its token. It
+    /// counts as not started. Returns whether `token` still held the task.
+    ///
+    /// Fails with [`StorageError::Contended`](crate::StorageError::Contended)
+    /// when others kept writing the task at the same moment: this call
+    /// moved nothing.
+    async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool>;
 }

@@ -8,7 +8,7 @@ use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
-use super::line::{ENTERED, STILL_WAITING, look_sql};
+use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
 use crate::dto::{ClaimQuery, Held, TaskInput, Update};
 use crate::store::{
     BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
@@ -612,6 +612,18 @@ async fn a_look_reads_each_line_in_order_from_its_index() {
         ),
         (
             STILL_WAITING,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+        (
+            RENEW,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+        (
+            FREE,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+        (
+            NOT_FREED,
             "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
         ),
     ] {

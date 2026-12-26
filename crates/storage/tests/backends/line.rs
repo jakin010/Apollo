@@ -1,5 +1,5 @@
 //! `LineStore` and `TaskStore::store_task`: storing a task for the line,
-//! looking at the line and taking from it.
+//! looking at the line, taking from it, and what a holder does with its claim.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -8,10 +8,11 @@ use apollo_domain::TaskState;
 use apollo_domain::place::{Place, RunOn};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::dto::{
-    Claim, EndReason, LineQuery, LineStart, LineView, NewJudge, NewTask, QueriedLine, TaskInput,
-    WaitingTask,
+    Claim, EndReason, Finish, Finished, FreeEnd, Freed, FreedWhy, Held, LineQuery, LineStart,
+    LineView, NewJudge, NewTask, QueriedLine, Renewed, TaskInput, WaitingTask,
 };
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::testing::Dump;
+use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
 
 use super::judges::{judge_task, new_judge};
 use super::{Backend, Raw, on_every_backend};
@@ -148,22 +149,25 @@ async fn set_ago(backend: &Backend, id: &str, column: &str, ago: Duration) {
     .await;
 }
 
-/// Frees a held task by writing its row: it waits again at `at`, from now on
-/// without a head start.
-async fn free(backend: &Backend, id: &str, at: &str) {
-    set(
-        backend,
-        id,
-        &format!(
-            "state = 'queued', claim = NULL, claimed_by = NULL, place = '{at}',
-             lease_until = {NOW}, started = 0, changes = changes + 1"
-        ),
-        &format!(
-            "state = 'queued', claim = NONE, claimed_by = NONE, place = '{at}',
-             lease_until = time::now(), started = false, changes += 1"
-        ),
-    )
-    .await;
+/// Frees the task, which `token` holds, without a head start.
+async fn free(backend: &Backend, id: &str, token: &str, at: &str) {
+    let end = free_as(backend, id, token, &Freed::after_fault(place(at))).await;
+    assert_eq!(end, FreeEnd::Freed, "{} {id}", backend.name);
+}
+
+async fn free_as(backend: &Backend, id: &str, token: &str, freed: &Freed) -> FreeEnd {
+    backend.store.free(id, token, freed).await.unwrap()
+}
+
+/// The five ways to free a task, to wait at `at`.
+fn ways(at: &str) -> [Freed; 5] {
+    [
+        Freed::handed_over(place(at)),
+        Freed::given_back(place(at)),
+        Freed::after_fault(place(at)),
+        Freed::lapsed(place(at)),
+        Freed::dropped(place(at)),
+    ]
 }
 
 async fn cancel(backend: &Backend, id: &str) {
@@ -639,13 +643,18 @@ async fn tasks_accepted_at_the_same_moment_come_by_id_and_page_by_page() {
 }
 
 #[tokio::test]
-async fn a_freed_task_comes_before_one_accepted_later() {
+async fn a_freed_or_handed_over_task_comes_before_one_accepted_later() {
     on_the_line(async |backend| {
         store_all(backend, &["first", "second"]).await;
         let first = seen(backend, "first").await;
         take(backend, &first, "k1").await.unwrap();
+        let second = seen(backend, "second").await;
+        take(backend, &second, "k2").await.unwrap();
         store(backend, "third", INTERACTIVE, &new_task("any")).await;
-        free(backend, "first", "any").await;
+        free(backend, "first", "k1", "any").await;
+        let handed_over = Freed::handed_over(Place::Any);
+        let end = free_as(backend, "second", "k2", &handed_over).await;
+        assert_eq!(end, FreeEnd::Freed, "{}", backend.name);
         let view = look(backend, &any_from(LineStart::Start)).await;
         assert_eq!(
             ids(&view.tasks),
@@ -825,7 +834,7 @@ async fn a_task_that_was_taken_moved_and_freed_since_the_look_isnt_taken() {
         let old = seen(backend, "t1").await;
         take(backend, &old, "k1").await.unwrap();
         assert_eq!(take(backend, &old, "k2").await, None, "{}", backend.name);
-        free(backend, "t1", "only:gpu").await;
+        free(backend, "t1", "k1", "only:gpu").await;
 
         let before = row(backend, "t1").await;
         assert_eq!(take(backend, &old, "k2").await, None, "{}", backend.name);
@@ -1044,7 +1053,7 @@ async fn a_task_freed_by_another_store_in_front_of_the_bound_is_named() {
         let freed = seen(backend, "freed").await;
         take(backend, &freed, "k1").await.unwrap();
         assert_eq!(entered(backend, bound).await, None, "{}", backend.name);
-        free(backend, "freed", "any").await;
+        free(backend, "freed", "k1", "any").await;
         assert_eq!(
             entered(backend, bound).await,
             Some(freed.queued_at),
@@ -1052,7 +1061,9 @@ async fn a_task_freed_by_another_store_in_front_of_the_bound_is_named() {
             backend.name
         );
         // Of two the oldest.
-        free(backend, "older", "any").await;
+        let older = seen(backend, "older").await;
+        take(backend, &older, "k1").await.unwrap();
+        free(backend, "older", "k1", "any").await;
         let older = seen(backend, "older").await.queued_at;
         assert_eq!(entered(backend, bound).await, Some(older));
         // At the bound or behind it nothing entered in front of it.
@@ -1249,7 +1260,7 @@ async fn only_tasks_that_wait_unchanged_are_still_waiting() {
         for task in &tasks[1..4] {
             take(backend, task, "k1").await.unwrap();
         }
-        free(backend, "freed", "any").await;
+        free(backend, "freed", "k1", "any").await;
         set(
             backend,
             "finished",
@@ -1274,6 +1285,601 @@ async fn only_tasks_that_wait_unchanged_are_still_waiting() {
         let freed = seen(backend, "freed").await;
         let now = [(freed.id, freed.changes)];
         assert_eq!(still(&now).await, now, "{name}");
+    })
+    .await;
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// Takes the task under `token`, as its holder that begins at once.
+async fn hold(backend: &Backend, id: &str, token: &str) {
+    let task = seen(backend, id).await;
+    take(backend, &task, token).await.expect("a waiting task");
+}
+
+/// Marks that something new was stored under the task's claim.
+async fn progress(backend: &Backend, id: &str) {
+    set(backend, id, "progressed = 1", "progressed = true").await;
+}
+
+/// Frees the task of a holder that is dead, a minute after its claim ran out.
+async fn crash(backend: &Backend, id: &str, token: &str, freed: &Freed) -> FreeEnd {
+    set_ago(backend, id, "lease_until", MINUTE).await;
+    free_as(backend, id, token, freed).await
+}
+
+async fn attempts(backend: &Backend, id: &str) -> u32 {
+    let task = backend.store.get_task(id).await.unwrap().unwrap();
+    task.attempts
+}
+
+async fn finish(backend: &Backend, id: &str, token: &str) {
+    let finished = backend
+        .store
+        .finish_task(
+            id,
+            Fence::Claim(token),
+            Delivery::Off,
+            &Finish::new(TaskState::Failed),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished, Finished::Written, "{} {id}", backend.name);
+}
+
+fn held(id: &str, token: &str) -> Held {
+    Held {
+        task_id: id.into(),
+        token: token.into(),
+    }
+}
+
+async fn renew(backend: &Backend, claims: &[Held]) -> Vec<Renewed> {
+    backend.store.renew(claims, TTL).await.unwrap()
+}
+
+const RENEWED: Renewed = Renewed::Held {
+    cancelled: false,
+    overdue: false,
+};
+
+/// The whole database, without these columns of `tasks`.
+async fn all_but(backend: &Backend, columns: &[&str]) -> Dump {
+    let mut dump = backend.dump().await;
+    for row in dump.tables.get_mut("tasks").unwrap() {
+        row.retain(|column, _| !columns.contains(&column.as_str()));
+    }
+    dump
+}
+
+/// Stores a bulk task at `any` that was accepted two minutes ago and has
+/// crashed once, and lets `k1` hold it.
+async fn store_held(backend: &Backend, id: &str) {
+    let new = NewTask {
+        run_on: Some(RunOn::OnlyMain),
+        ..new_task("any")
+    };
+    store(backend, id, BULK, &new).await;
+    set_ago(backend, id, "queued_at", MINUTE * 2).await;
+    hold(backend, id, "k1").await;
+    let values = "attempts = 1, pin = 'main-a', updated_at = 1";
+    set(backend, id, values, values).await;
+}
+
+#[tokio::test]
+async fn each_way_to_free_a_task_writes_exactly_its_columns() {
+    on_the_line(async |backend| {
+        for freed in ways("only:gpu") {
+            for (started, progressed) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let why = freed.why;
+                let case = format!("{} {why:?} {started} {progressed}", backend.name);
+                let id = format!("{why:?}-{started}-{progressed}");
+                store_held(backend, &id).await;
+                let flags = format!("started = {started}, progressed = {progressed}");
+                set(backend, &id, &flags, &flags).await;
+                if why == FreedWhy::Lapsed {
+                    set_ago(backend, &id, "lease_until", MINUTE).await;
+                }
+                let written = [
+                    "state", "claim", "claimed_by", "place", "lease_until", "attempts", "started",
+                    "progressed", "changes", "updated_at",
+                ];
+                let rest = all_but(backend, &written).await;
+
+                let end = free_as(backend, &id, "k1", &freed).await;
+                assert_eq!(end, FreeEnd::Freed, "{case}");
+                let head_start = match why {
+                    FreedWhy::HandedOver | FreedWhy::GivenBack => "10s",
+                    FreedWhy::Fault | FreedWhy::Lapsed | FreedWhy::Dropped => "0s",
+                };
+                let crash = matches!(why, FreedWhy::Lapsed | FreedWhy::Dropped);
+                let attempts = match (progressed, crash && started) {
+                    (true, _) => 0,
+                    (false, true) => 2,
+                    (false, false) => 1,
+                };
+                assert_eq!(
+                    row(backend, &id).await,
+                    format!(
+                        "queued - - {head_start} {attempts} false false 2 -120s 3600s only:gpu \
+                         only:main main-a bulk false"
+                    ),
+                    "{case}"
+                );
+                assert_eq!(all_but(backend, &written).await, rest, "{case}");
+                let stored = backend.store.get_task(&id).await.unwrap().unwrap();
+                assert!(stored.updated_at > 1, "{case}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_renewal_a_start_and_a_move_write_exactly_their_columns() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_held(backend, "t1").await;
+        let flags = "started = false, progressed = true";
+        set(backend, "t1", flags, flags).await;
+        set_ago(backend, "t1", "lease_until", MINUTE).await;
+        let rest = "-120s 3600s any only:main main-a bulk false";
+
+        let before = all_but(backend, &["lease_until"]).await;
+        assert_eq!(renew(backend, &[held("t1", "k1")]).await, [RENEWED]);
+        let renewed = format!("processing k1 main:main-a/p1 600s 1 false true 1 {rest}");
+        assert_eq!(row(backend, "t1").await, renewed, "{name}");
+        assert_eq!(all_but(backend, &["lease_until"]).await, before, "{name}");
+
+        let before = all_but(backend, &["started"]).await;
+        for _ in 0..2 {
+            assert!(backend.store.start("t1", "k1").await.unwrap(), "{name}");
+            let started = format!("processing k1 main:main-a/p1 600s 1 true true 1 {rest}");
+            assert_eq!(row(backend, "t1").await, started, "{name}");
+        }
+        assert_eq!(all_but(backend, &["started"]).await, before, "{name}");
+
+        let written = [
+            "claim", "claimed_by", "lease_until", "started", "changes", "updated_at",
+        ];
+        let before = all_but(backend, &written).await;
+        let main = Holder::Main {
+            name: "main-b".into(),
+            process: "p2".into(),
+        };
+        let lease = TaskLease {
+            ttl: MINUTE,
+            ..lease("k2", &main)
+        };
+        let store = &backend.store;
+        assert!(store.move_claim("t1", "k1", &lease).await.unwrap());
+        let moved = format!("processing k2 main:main-b/p2 60s 1 false true 2 {rest}");
+        assert_eq!(row(backend, "t1").await, moved, "{name}");
+        assert_eq!(all_but(backend, &written).await, before, "{name}");
+        let stored = store.get_task("t1").await.unwrap().unwrap();
+        assert!(stored.updated_at > 1, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn three_crashes_without_progress_are_reported_and_two_are_not() {
+    on_the_line(async |backend| {
+        for freed in [Freed::lapsed(Place::Any), Freed::dropped(Place::Any)] {
+            let case = format!("{} {:?}", backend.name, freed.why);
+            let id = format!("{:?}", freed.why);
+            store_all(backend, &[&id]).await;
+            for crashes in 1..=2 {
+                hold(backend, &id, "k1").await;
+                assert_eq!(crash(backend, &id, "k1", &freed).await, FreeEnd::Freed);
+                assert_eq!(attempts(backend, &id).await, crashes, "{case}");
+            }
+            hold(backend, &id, "k1").await;
+            set_ago(backend, &id, "lease_until", MINUTE).await;
+            let before = backend.dump().await;
+            for _ in 0..2 {
+                let end = free_as(backend, &id, "k1", &freed).await;
+                assert_eq!(end, FreeEnd::ThirdCrash, "{case}");
+            }
+            assert_eq!(backend.dump().await, before, "{case}");
+            // The caller fails it with the dead holder's token.
+            finish(backend, &id, "k1").await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_crash_after_progress_starts_the_count_anew() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_all(backend, &["t1"]).await;
+        let lapsed = Freed::lapsed(Place::Any);
+        for (progressed, count) in [(false, 1), (false, 2), (true, 0), (false, 1), (false, 2)] {
+            hold(backend, "t1", "k1").await;
+            if progressed {
+                progress(backend, "t1").await;
+            }
+            let end = crash(backend, "t1", "k1", &lapsed).await;
+            assert_eq!(end, FreeEnd::Freed, "{name}");
+            assert_eq!(attempts(backend, "t1").await, count, "{name}");
+        }
+        hold(backend, "t1", "k1").await;
+        let end = crash(backend, "t1", "k1", &lapsed).await;
+        assert_eq!(end, FreeEnd::ThirdCrash, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn clean_hand_backs_and_faults_count_nothing() {
+    on_the_line(async |backend| {
+        store_all(backend, &["t1"]).await;
+        // Also not for a task whose next crash would be the third.
+        for before in [0, 2] {
+            let count = format!("attempts = {before}");
+            set(backend, "t1", &count, &count).await;
+            for _ in 0..3 {
+                for freed in [
+                    Freed::handed_over(Place::Any),
+                    Freed::given_back(Place::Any),
+                    Freed::after_fault(Place::Any),
+                ] {
+                    hold(backend, "t1", "k1").await;
+                    let end = crash(backend, "t1", "k1", &freed).await;
+                    assert_eq!(end, FreeEnd::Freed, "{} {:?}", backend.name, freed.why);
+                    assert_eq!(attempts(backend, "t1").await, before, "{}", backend.name);
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_claim_that_never_started_lapses_three_times_and_counts_nothing() {
+    on_the_line(async |backend| {
+        store_all(backend, &["t1"]).await;
+        for before in [0, 2] {
+            let count = format!("attempts = {before}");
+            set(backend, "t1", &count, &count).await;
+            for freed in [Freed::lapsed(Place::Any), Freed::dropped(Place::Any)] {
+                for _ in 0..3 {
+                    let task = seen(backend, "t1").await;
+                    let (store, holder) = (&backend.store, holder());
+                    let taken = store.take(&task, &lease("k1", &holder), false).await;
+                    assert!(taken.unwrap().is_some(), "{}", backend.name);
+                    let end = crash(backend, "t1", "k1", &freed).await;
+                    assert_eq!(end, FreeEnd::Freed, "{} {:?}", backend.name, freed.why);
+                    assert_eq!(attempts(backend, "t1").await, before, "{}", backend.name);
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn progress_and_then_a_clean_hand_back_sets_the_count_to_zero() {
+    on_the_line(async |backend| {
+        store_all(backend, &["t1"]).await;
+        for _ in 0..2 {
+            hold(backend, "t1", "k1").await;
+            let end = crash(backend, "t1", "k1", &Freed::lapsed(Place::Any)).await;
+            assert_eq!(end, FreeEnd::Freed, "{}", backend.name);
+        }
+        assert_eq!(attempts(backend, "t1").await, 2, "{}", backend.name);
+        hold(backend, "t1", "k1").await;
+        progress(backend, "t1").await;
+        let end = free_as(backend, "t1", "k1", &Freed::given_back(Place::Any)).await;
+        assert_eq!(end, FreeEnd::Freed, "{}", backend.name);
+        assert_eq!(attempts(backend, "t1").await, 0, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hand_over_with_a_cancel_stored_says_so_and_changes_nothing() {
+    on_the_line(async |backend| {
+        for freed in ways("only:gpu") {
+            let case = format!("{} {:?}", backend.name, freed.why);
+            let id = format!("{:?}", freed.why);
+            store_all(backend, &[&id]).await;
+            hold(backend, &id, "k1").await;
+            cancel(backend, &id).await;
+            set_ago(backend, &id, "lease_until", MINUTE).await;
+            let before = backend.dump().await;
+            let end = free_as(backend, &id, "k1", &freed).await;
+            if freed.why == FreedWhy::HandedOver {
+                assert_eq!(end, FreeEnd::CancelRequested, "{case}");
+                assert_eq!(backend.dump().await, before, "{case}");
+            } else {
+                assert_eq!(end, FreeEnd::Freed, "{case}");
+                let found = row(backend, &id).await;
+                assert!(
+                    found.starts_with("queued - - ") && found.ends_with(" true"),
+                    "{case}: {found}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_claim_that_runs_on_isnt_freed_as_lapsed_whatever_its_count() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_all(backend, &["t1"]).await;
+        hold(backend, "t1", "k1").await;
+        let lapsed = Freed::lapsed(Place::Any);
+        for count in ["attempts = 0", "attempts = 2"] {
+            set(backend, "t1", count, count).await;
+            // Found as lapsed, and renewed before the write.
+            set_ago(backend, "t1", "lease_until", MINUTE).await;
+            assert_eq!(renew(backend, &[held("t1", "k1")]).await, [RENEWED]);
+            let before = backend.dump().await;
+            let end = free_as(backend, "t1", "k1", &lapsed).await;
+            assert_eq!(end, FreeEnd::NotHeld, "{name} {count}");
+            assert_eq!(backend.dump().await, before, "{name} {count}");
+        }
+        // A claim without an end doesn't lapse.
+        set(backend, "t1", "lease_until = NULL", "lease_until = NONE").await;
+        let end = free_as(backend, "t1", "k1", &lapsed).await;
+        assert_eq!(end, FreeEnd::NotHeld, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_end_time_and_the_position_are_the_same_after_every_way_to_free() {
+    on_the_line(async |backend| {
+        store_all(backend, &["t1"]).await;
+        // To the last digit the database keeps.
+        let times = async || {
+            let mut dump = backend.dump().await;
+            let mut row = dump.tables.remove("tasks").unwrap().remove(0);
+            [
+                row.remove("queued_at").unwrap(),
+                row.remove("deadline_at").unwrap(),
+            ]
+        };
+        let before = times().await;
+        for freed in ways("any") {
+            let case = format!("{} {:?}", backend.name, freed.why);
+            hold(backend, "t1", "k1").await;
+            assert_eq!(renew(backend, &[held("t1", "k1")]).await, [RENEWED]);
+            let holder = holder();
+            let moved = backend
+                .store
+                .move_claim("t1", "k1", &lease("k2", &holder))
+                .await;
+            assert!(moved.unwrap(), "{case}");
+            assert!(backend.store.start("t1", "k2").await.unwrap(), "{case}");
+            assert_eq!(times().await, before, "{case}");
+            let end = crash(backend, "t1", "k2", &freed).await;
+            assert_eq!(end, FreeEnd::Freed, "{case}");
+            assert_eq!(times().await, before, "{case}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_renewal_and_a_lapse_at_once_leave_one_holder_or_none() {
+    on_the_line(async |backend| {
+        for round in 0..100 {
+            let id = format!("t{round}");
+            store_all(backend, &[&id]).await;
+            hold(backend, &id, "k1").await;
+            set_ago(backend, &id, "lease_until", Duration::from_millis(5)).await;
+            let claims = [held(&id, "k1")];
+            let lapsed = Freed::lapsed(Place::Any);
+            // Sent at the same moment, the renewal wins every time.
+            let late_renewal = async {
+                if round % 2 == 1 {
+                    tokio::time::sleep(Duration::from_micros(100 * round)).await;
+                }
+                renew(backend, &claims).await
+            };
+            let (renewed, end) = tokio::join!(late_renewal, free_as(backend, &id, "k1", &lapsed));
+            let case = format!("{} round {round}: {renewed:?} {end:?}", backend.name);
+            let found = row(backend, &id).await;
+            match end {
+                FreeEnd::Freed => {
+                    assert_ne!(renewed, [RENEWED], "{case}");
+                    assert!(found.starts_with("queued - - 0s 1 "), "{case}: {found}");
+                }
+                _ => {
+                    assert_eq!((renewed, end), (vec![RENEWED], FreeEnd::NotHeld), "{case}");
+                    let held = "processing k1 main:main-a/p1 600s 0 ";
+                    assert!(found.starts_with(held), "{case}: {found}");
+                }
+            }
+            backend.store.delete_task(&id).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_machines_that_free_the_same_lapsed_claim_count_one_crash() {
+    on_the_line(async |backend| {
+        for round in 0..100 {
+            let id = format!("t{round}");
+            store_all(backend, &[&id]).await;
+            hold(backend, &id, "k1").await;
+            set_ago(backend, &id, "lease_until", MINUTE).await;
+            let lapsed = Freed::lapsed(Place::Any);
+            let (one, two) = tokio::join!(
+                free_as(backend, &id, "k1", &lapsed),
+                free_as(backend, &id, "k1", &lapsed)
+            );
+            let case = format!("{} round {round}: {one:?} {two:?}", backend.name);
+            assert!(
+                matches!(
+                    (one, two),
+                    (FreeEnd::Freed, FreeEnd::NotHeld) | (FreeEnd::NotHeld, FreeEnd::Freed)
+                ),
+                "{case}"
+            );
+            let found = row(backend, &id).await;
+            let freed = "queued - - 0s 1 false false 2 ";
+            assert!(found.starts_with(freed), "{case}: {found}");
+            backend.store.delete_task(&id).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_old_token_renews_starts_frees_and_moves_nothing() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        let ids = ["retaken", "waits", "finished", "deleted"];
+        store_all(backend, &ids).await;
+        for id in ids {
+            hold(backend, id, "k1").await;
+        }
+        free(backend, "retaken", "k1", "any").await;
+        hold(backend, "retaken", "k2").await;
+        free(backend, "waits", "k1", "any").await;
+        // Every other reason holds as well: a cancel, a lapse, a third crash.
+        for id in ids {
+            cancel(backend, id).await;
+            let count = "attempts = 2, started = true";
+            set(backend, id, count, count).await;
+            set_ago(backend, id, "lease_until", MINUTE).await;
+        }
+        // A finished task keeps its claim.
+        finish(backend, "finished", "k1").await;
+        backend.store.delete_task("deleted").await.unwrap();
+
+        let before = backend.dump().await;
+        let holder = holder();
+        for id in ids.into_iter().chain(["unknown"]) {
+            let case = format!("{name} {id}");
+            let renewed = renew(backend, &[held(id, "k1")]).await;
+            assert_eq!(renewed, [Renewed::Lost], "{case}");
+            assert!(!backend.store.start(id, "k1").await.unwrap(), "{case}");
+            for freed in ways("only:gpu") {
+                let end = free_as(backend, id, "k1", &freed).await;
+                assert_eq!(end, FreeEnd::NotHeld, "{case} {:?}", freed.why);
+            }
+            let lease = lease("k3", &holder);
+            let moved = backend.store.move_claim(id, "k1", &lease).await;
+            assert!(!moved.unwrap(), "{case}");
+        }
+        assert_eq!(backend.dump().await, before, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_renewal_tells_of_a_cancel_and_of_the_end_time() {
+    on_the_line(async |backend| {
+        let ids = ["neither", "cancelled", "overdue", "both", "endless"];
+        store_all(backend, &ids).await;
+        for id in ids {
+            hold(backend, id, "k1").await;
+        }
+        for id in ["cancelled", "both"] {
+            cancel(backend, id).await;
+        }
+        for id in ["overdue", "both"] {
+            set_ago(backend, id, "deadline_at", Duration::from_secs(1)).await;
+        }
+        set(
+            backend, "endless", "deadline_at = NULL", "deadline_at = NONE",
+        )
+        .await;
+        let told = |cancelled, overdue| Renewed::Held { cancelled, overdue };
+        // In the order asked, also around one that is lost.
+        let claims = ["both", "gone", "overdue", "endless", "cancelled", "neither"];
+        assert_eq!(
+            renew(backend, &claims.map(|id| held(id, "k1"))).await,
+            [
+                told(true, true),
+                Renewed::Lost,
+                told(false, true),
+                told(false, false),
+                told(true, false),
+                told(false, false),
+            ],
+            "{}",
+            backend.name
+        );
+        assert_eq!(renew(backend, &[]).await, [], "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn of_two_hundred_renewals_a_lost_and_a_failed_one_change_no_other() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        let ids: Vec<String> = (0..200).map(|i| format!("t{i:03}")).collect();
+        let (store, holder) = (&backend.store, holder());
+        for id in &ids {
+            let lease = TaskLease {
+                ttl: MINUTE,
+                ..lease("k1", &holder)
+            };
+            let task = task(id, INTERACTIVE);
+            store
+                .store_task(&task, &input(), None, &new_task("any"), Some(&lease))
+                .await
+                .unwrap();
+        }
+        free(backend, "t070", "k1", "any").await;
+        backend
+            .execute(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON tasks WHEN NEW.id = 't130'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                "DEFINE EVENT refuse ON tasks WHEN $after.key = 't130' THEN { THROW 'refused' }",
+            )
+            .await;
+        let claims: Vec<Held> = ids.iter().map(|id| held(id, "k1")).collect();
+        let renewed = renew(backend, &claims).await;
+        assert_eq!(renewed.len(), 200, "{name}");
+        for (id, renewed) in ids.iter().zip(renewed) {
+            let (expected, row_start) = match id.as_str() {
+                "t070" => (Renewed::Lost, "queued - - 0s "),
+                "t130" => (Renewed::Unknown, "processing k1 main:main-a/p1 60s "),
+                _ => (RENEWED, "processing k1 main:main-a/p1 600s "),
+            };
+            assert_eq!(renewed, expected, "{name} {id}");
+            let found = row(backend, id).await;
+            assert!(found.starts_with(row_start), "{name} {id}: {found}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_moved_claim_counts_no_crash_when_its_new_holder_dies() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        for (id, progressed, count) in [("read", false, 2), ("stored", true, 0)] {
+            store_all(backend, &[id]).await;
+            hold(backend, id, "k1").await;
+            set(backend, id, "attempts = 2", "attempts = 2").await;
+            if progressed {
+                progress(backend, id).await;
+            }
+            let holder = holder();
+            let lease = lease("k2", &holder);
+            let moved = backend.store.move_claim(id, "k1", &lease).await;
+            assert!(moved.unwrap(), "{name} {id}");
+            let lapsed = Freed::lapsed(Place::Any);
+            let old = crash(backend, id, "k1", &lapsed).await;
+            assert_eq!(old, FreeEnd::NotHeld, "{name} {id}");
+            let end = crash(backend, id, "k2", &lapsed).await;
+            assert_eq!(end, FreeEnd::Freed, "{name} {id}");
+            assert_eq!(attempts(backend, id).await, count, "{name} {id}");
+        }
     })
     .await;
 }
