@@ -22,9 +22,11 @@ use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
 use crate::runner::claimed_task::ClaimedTask;
 use crate::runner::plan_run::PlanRun;
+use crate::runner::upload_source::UploadSource;
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
+use crate::uploads::Uploads;
 
 pub(super) const TOKEN: &str = "claim-1";
 
@@ -122,12 +124,10 @@ pub(super) async fn run_until(
 ) -> Result<RunEnd, EngineError> {
     let claimed = ClaimedTask::new(store, task, fence);
     let cache = ContentCache::for_task(store, &tiny.live, task, fence);
-    let uploads = uploads(tiny);
-    PlanRun::new(
-        &claimed, cache, &tiny.live, task, cancel, &uploads, services,
-    )
-    .run()
-    .await
+    let uploads = UploadSource::Folder(Uploads::new(uploads(tiny)));
+    PlanRun::new(&claimed, cache, &tiny.live, task, cancel, uploads, services)
+        .run()
+        .await
 }
 
 /// The stored results of `task`, by step.

@@ -24,16 +24,19 @@ use crate::runner::claimed_task::ClaimedTask;
 use crate::runner::plan_run::PlanRun;
 use crate::runner::run_store::RunStore;
 use crate::runner::scan::ScanCheckpoint;
+use crate::runner::upload_source::UploadSource;
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::Logs;
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
+use crate::uploads::Uploads;
 
 /// Runs `task` on `store`, without a content cache.
 async fn run_on(store: &dyn RunStore, tiny: &TinyLive, task: &Task) -> Result<RunEnd, EngineError> {
-    let (cancel, uploads, services) = (CancelToken::new(), uploads(tiny), RunServices::default());
-    PlanRun::new(store, None, &tiny.live, task, &cancel, &uploads, &services)
+    let (cancel, services) = (CancelToken::new(), RunServices::default());
+    let uploads = UploadSource::Folder(Uploads::new(uploads(tiny)));
+    PlanRun::new(store, None, &tiny.live, task, &cancel, uploads, &services)
         .run()
         .await
 }

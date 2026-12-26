@@ -503,6 +503,41 @@ async fn a_drain_without_a_limit_hands_back_a_judge_that_waits_for_its_secret() 
 }
 
 #[tokio::test]
+async fn a_judge_on_a_node_without_a_subject_secret_never_asks_for_a_slot_and_a_drain_hands_it_back()
+ {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = TinyLive::new(JUDGED).into_shared();
+        let store = scratch.store();
+        let policy = screened_by(&live, &["bert"]);
+        let lifecycle = Lifecycle::new();
+        let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG)
+            .with_lifecycle(lifecycle.clone())
+            .with_max_concurrent(1, 1);
+        let slots = || scheduler.run_slots().snapshot().both();
+        // With the only slot taken, a run that asks for one stays in line.
+        let busy = scheduler.run_slots().acquire(WorkClass::Bulk).await;
+        let ours = Lease::new("submitted", NODE, PROCESS, LONG);
+        plant_pinned_judge(store.as_ref(), "judged", &policy, Some(&ours)).await;
+        let registered = scheduler.register("judged", ours.token.into(), Instant::now(), false);
+
+        drop(scheduler.spawn_run(registered));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(scheduler.runs().len(), 1, "{}", scratch.name());
+        assert_eq!(slots(), (1, 1, 0), "{}", scratch.name());
+        drop(busy);
+        assert!(lifecycle.drain());
+        let drained = tokio::time::timeout(Duration::from_secs(30), scheduler.drain(None));
+        assert!(drained.await.expect("the drain"), "{}", scratch.name());
+        assert_eq!(slots(), (1, 0, 0), "{}", scratch.name());
+        let task = store.get_task("judged").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Queued, "{}", scratch.name());
+        assert_eq!(scratch.lease("judged").await.0, None, "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_drain_gives_up_waiting_after_its_limit_or_at_a_forced_stop() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");

@@ -19,7 +19,7 @@ use crate::error::{EngineError, Overload};
 use crate::judge::Judge;
 use crate::lifecycle::Phase;
 use crate::live::Live;
-use crate::runner::{RunEnd, TaskRun};
+use crate::runner::{JudgeSecret, RunEnd, TaskRun};
 
 /// Candidates read per page of a claim pass.
 pub(super) const PAGE: usize = 64;
@@ -220,7 +220,23 @@ impl Scheduler {
     /// accepted task brings its policy and copies along, so a problem with the
     /// judge's policy or blocklists doesn't matter.
     fn judge_has_room(&self, name: &JudgeName, judge: &Judge) -> bool {
-        self.services.secret_accepted() && !self.shared.admission.judge_full(name, judge)
+        self.secret_accepted() && !self.shared.admission.judge_full(name, judge)
+    }
+
+    /// Whether this node has a subject secret and the database accepts it.
+    fn secret_accepted(&self) -> bool {
+        self.judge_secret
+            .as_ref()
+            .is_some_and(JudgeSecret::accepted)
+    }
+
+    /// Ends once [`Scheduler::secret_accepted`] holds: never on a node
+    /// without a subject secret.
+    async fn until_secret_accepted(&self) {
+        match &self.judge_secret {
+            Some(secret) => secret.until_accepted().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Whether `candidate` is left because its judge, configured here, has no
@@ -525,13 +541,13 @@ impl Scheduler {
             if judges {
                 tokio::select! {
                     biased;
-                    () = self.services.until_secret_accepted() => {}
+                    () = self.until_secret_accepted() => {}
                     () = self.lifecycle.reached(Phase::Draining) => return None,
                 }
             }
             let slot = self.run_slots.acquire(task.class).await;
             // Another secret may have been accepted while it stood in line.
-            if !judges || self.services.secret_accepted() {
+            if !judges || self.secret_accepted() {
                 return Some(slot);
             }
         }
@@ -551,6 +567,7 @@ impl Scheduler {
             &shared.uploads,
             &self.services,
         )
+        .with_judge_secret(self.judge_secret.as_ref())
     }
 
     /// Finishes `task`, claimed under `registered`, as its run `end`ed, and

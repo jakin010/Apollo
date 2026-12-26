@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,6 +17,7 @@ use super::retry::Retry;
 use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
+use super::upload_source::UploadSource;
 use crate::error::EngineError;
 use crate::ext::{CancelTokenExt, StepResultExt};
 use crate::live::Live;
@@ -28,8 +28,7 @@ pub(super) struct PartRun<'a> {
     unit: Unit,
     input: &'a Input,
     live: &'a Live,
-    /// Where the server stages uploads: an upload anywhere else is refused.
-    uploads: &'a Path,
+    uploads: &'a UploadSource,
     cancel: &'a CancelToken,
     /// Counts fetches, and the ones that failed.
     services: &'a RunServices,
@@ -82,7 +81,7 @@ impl Fetched {
 impl<'a> PartRun<'a> {
     /// Part `unit` of task `task_id`'s `input`.
     pub(super) fn new(
-        task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a Path,
+        task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a UploadSource,
         cancel: &'a CancelToken, services: &'a RunServices,
     ) -> Self {
         // A field is text, which has no frames to place: its seed is never read.
@@ -230,13 +229,7 @@ impl<'a> PartRun<'a> {
             Input::Image(url) => self.image(self.download(url).await?).await,
             Input::Text(text) => self.text(Arc::from(text.as_str())),
             Input::Bytes { path, kind } => {
-                if !self.is_staged_upload(path) {
-                    return Err(EngineError::Media(MediaError::Refused(format!(
-                        "{} is not an upload this server staged",
-                        path.display()
-                    ))));
-                }
-                let media = LocalMedia::adopt(path.clone());
+                let media = self.uploads.open(path)?;
                 match kind {
                     MediaKind::Image => self.image(media).await,
                     MediaKind::Text => {
@@ -255,15 +248,6 @@ impl<'a> PartRun<'a> {
             Input::Video(url) => self.video(self.download(url).await?).await,
             Input::Audio(_) => Err(EngineError::audio_unsupported()),
         }
-    }
-
-    /// Whether `path` is a file directly in the upload folder. A task's
-    /// upload path is read from the database, which other instances (or
-    /// anyone who can write to it) share, so a file anywhere else is never
-    /// read.
-    fn is_staged_upload(&self, path: &Path) -> bool {
-        path.parent() == Some(self.uploads)
-            && matches!(path.components().next_back(), Some(Component::Normal(_)))
     }
 
     /// A text input, checked against `[limits].max_text`, and hashed.

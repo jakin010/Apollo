@@ -10,10 +10,12 @@
 //!   database
 //! - `judge_run`   — `JudgeRun`: a judge task's screens under its stored
 //!   policy, and the judgement over them and its sources' copies
+//! - `judge_secret` — [`JudgeSecret`]: the subject secret judges run under, and
+//!   whether the database accepts it
 //! - `part_run`    — one media part: its fetch, once, and its slots
+//! - `upload_source` — `UploadSource`: where a run opens its task's upload
 //! - `run_services` — [`RunServices`]: what the runs on a node share besides
-//!   their snapshot (blocklist copies, label downloads, the subject secret,
-//!   counters)
+//!   their snapshot (blocklist copies, label downloads, counters)
 //! - `finish`      — finishing the task as its run ended, with its
 //!   `threshold_version` and its one FINISHED event
 //! - `cache`       — the content cache by `(content_hash, model, sr1)`, and
@@ -32,6 +34,7 @@ mod cache;
 mod claimed_task;
 mod finish;
 mod judge_run;
+mod judge_secret;
 mod part_run;
 mod plan_run;
 mod retry;
@@ -43,11 +46,13 @@ mod step;
 mod still_image;
 mod stop_if;
 mod task_run;
+mod upload_source;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use finish::THRESHOLD_VERSION;
+pub(crate) use judge_secret::JudgeSecret;
 pub(crate) use plan_run::RunEnd;
 pub(crate) use run_services::RunServices;
 pub(crate) use scan::{ScanAssembly, ScanView};

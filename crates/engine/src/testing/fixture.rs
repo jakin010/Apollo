@@ -31,7 +31,7 @@ use crate::lifecycle::{Engine, Lifecycle};
 use crate::live::Live;
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::Metrics;
-use crate::runner::RunServices;
+use crate::runner::JudgeSecret;
 use crate::scheduler::Scheduler;
 use crate::submit::{Classified, ClassifySubmission, Content, JudgeSubmission, Submit};
 use crate::tasks::Tasks;
@@ -168,9 +168,9 @@ impl Fixture {
             }
             None => None,
         };
-        let services =
-            RunServices::default().with_subject_secret(secret.clone(), secret_watch.clone());
-        scheduler = scheduler.with_services(services);
+        let judge_secret = secret.clone().zip(secret_watch.clone());
+        scheduler = scheduler
+            .with_judge_secret(judge_secret.map(|(secret, watch)| JudgeSecret::new(secret, watch)));
         let mut background = Vec::new();
         let webhooks = match sink {
             Some(sink) => {

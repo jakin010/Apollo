@@ -42,6 +42,7 @@
 
 mod blocklists;
 mod list_handle;
+mod list_matcher;
 pub mod result_hashes;
 mod run_list;
 
@@ -50,4 +51,5 @@ mod tests;
 
 pub(crate) use blocklists::Blocklists;
 pub(crate) use list_handle::ListHandle;
+pub(crate) use list_matcher::ListMatcher;
 pub(crate) use run_list::RunList;

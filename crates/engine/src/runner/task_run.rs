@@ -13,12 +13,15 @@ use apollo_storage::{Fence, StorageError};
 use super::cache::ContentCache;
 use super::claimed_task::ClaimedTask;
 use super::judge_run::JudgeRun;
+use super::judge_secret::JudgeSecret;
 use super::plan_run::{PlanRun, RunEnd};
 use super::run_services::RunServices;
 use super::run_store::RunStore;
+use super::upload_source::UploadSource;
 use crate::error::EngineError;
 use crate::live::Live;
 use crate::scheduler::RunSlot;
+use crate::uploads::Uploads;
 
 /// One run of a task, whatever its kind: the one place that decides what a
 /// Classify and a Judge task run as. It holds its snapshot and, when it runs,
@@ -33,6 +36,8 @@ pub(crate) struct TaskRun<'a> {
     /// Where the server stages uploads.
     pub(super) uploads: &'a Path,
     services: &'a RunServices,
+    /// For a judge's run only: a Classify's gets none of it.
+    judge_secret: Option<&'a JudgeSecret>,
     _slot: Option<RunSlot>,
 }
 
@@ -49,8 +54,16 @@ impl<'a> TaskRun<'a> {
             cancel,
             uploads,
             services,
+            judge_secret: None,
             _slot: None,
         }
+    }
+
+    /// Judges under `secret`, which only a judge's run keeps. Without one, a
+    /// judge's run can't conclude.
+    pub(crate) fn with_judge_secret(mut self, secret: Option<&'a JudgeSecret>) -> Self {
+        self.judge_secret = secret.filter(|_| self.task.kind == TaskKind::Judge);
+        self
     }
 
     /// Holds `slot` until the run is dropped; `None` for a run stopped
@@ -150,6 +163,7 @@ impl<'a> TaskRun<'a> {
     pub(super) fn judge_run(&self) -> JudgeRun<'_> {
         JudgeRun::new(
             self.store, &self.live, self.task, self.fence, self.cancel, self.services,
+            self.judge_secret,
         )
     }
 
@@ -159,8 +173,9 @@ impl<'a> TaskRun<'a> {
 
     fn plan_run<'r>(&'r self, claimed: &'r ClaimedTask<'r>) -> PlanRun<'r> {
         let cache = ContentCache::for_task(self.store, &self.live, self.task, self.fence);
+        let uploads = UploadSource::Folder(Uploads::new(self.uploads.to_path_buf()));
         PlanRun::new(
-            claimed, cache, &self.live, self.task, self.cancel, self.uploads, self.services,
+            claimed, cache, &self.live, self.task, self.cancel, uploads, self.services,
         )
     }
 }
@@ -193,5 +208,47 @@ impl From<Missing> for TaskError {
             }
         };
         Self::new(ErrorKind::ModelUnavailable, message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use apollo_domain::task::RunProfile;
+
+    use super::*;
+    use crate::judge::SecretWatch;
+    use crate::testing::config::JUDGED;
+    use crate::testing::live::TinyLive;
+    use crate::testing::secret;
+    use crate::testing::store::Scratch;
+
+    #[tokio::test]
+    async fn only_a_judges_run_keeps_the_subject_secret() {
+        let scratch = Scratch::sqlite().await;
+        let store = scratch.store();
+        let (live, folders) = TinyLive::new(JUDGED).into_shared();
+        let key = secret("1");
+        let id = key.id().clone();
+        let watch = SecretWatch::new(id, scratch.store(), "node", Duration::from_secs(1));
+        let judge_secret = JudgeSecret::new(key, Arc::new(watch));
+        let (cancel, services) = (CancelToken::new(), RunServices::default());
+
+        for (kind, keeps) in [(TaskKind::Classify, false), (TaskKind::Judge, true)] {
+            let task = Task::new("t", kind, "revision", RunProfile::Normal, None);
+            let run = TaskRun::new(
+                store.as_ref(),
+                Arc::clone(&live),
+                &task,
+                Fence::Claim("claim"),
+                &cancel,
+                folders.dir(),
+                &services,
+            )
+            .with_judge_secret(Some(&judge_secret));
+
+            assert_eq!(run.judge_secret.is_some(), keeps, "{kind:?}");
+        }
     }
 }

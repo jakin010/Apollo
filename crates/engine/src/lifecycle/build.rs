@@ -21,7 +21,7 @@ use crate::live::Live;
 use crate::maintenance::{Maintenance, UploadSweep};
 use crate::metrics::EngineMetrics;
 use crate::models::LabelFetch;
-use crate::runner::RunServices;
+use crate::runner::{JudgeSecret, RunServices};
 use crate::scheduler::Scheduler;
 use crate::submit::Submit;
 use crate::tasks::Tasks;
@@ -188,14 +188,14 @@ impl Engine {
             let id = secret.id().clone();
             Arc::new(SecretWatch::new(id, Arc::clone(&store), &node, every))
         });
-        scheduler = scheduler.with_services(
-            RunServices::new(
+        let judge_secret = secret.clone().zip(secret_watch.clone());
+        scheduler = scheduler
+            .with_services(RunServices::new(
                 Arc::clone(&blocklists),
                 label_fetch.clone(),
                 Arc::clone(metrics.counters()),
-            )
-            .with_subject_secret(secret.clone(), secret_watch.clone()),
-        );
+            ))
+            .with_judge_secret(judge_secret.map(|(secret, watch)| JudgeSecret::new(secret, watch)));
         let mut background = Vec::new();
         if let Some(sink) = &webhook {
             let outbox = OutboxDelivery::new(

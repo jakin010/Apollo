@@ -5,7 +5,7 @@ use apollo_config::{ModelConfig, StrategyConfig};
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::value::Value;
 
-use crate::blocklist::RunList;
+use crate::blocklist::ListMatcher;
 use crate::error::EngineError;
 use crate::ext::ClassificationExt;
 use crate::runner::run_services::RunServices;
@@ -25,9 +25,10 @@ pub(in crate::runner) struct ClassifyStep<'a> {
     cancel: &'a CancelToken,
     /// Images keep every label's score (a calibration run).
     keeps_every_score: bool,
-    /// The copy of the database list the model's hashes are matched
-    /// against; without one, a hash left unmatched fails the step.
-    list: Option<&'a RunList>,
+    /// One version of the database list, the same for the whole step, that the
+    /// model's hashes are matched against; without one, a hash left unmatched
+    /// fails the step.
+    list: Option<&'a dyn ListMatcher>,
     /// Where a video scan is counted; none counts nothing.
     services: Option<&'a RunServices>,
 }
@@ -64,9 +65,9 @@ impl<'a> ClassifyStep<'a> {
     }
 
     /// The step, matching the hashes its model leaves for a database list
-    /// against `list`, the copy taken for this step (see
-    /// [`RunList::match_hashes`]).
-    pub(in crate::runner) fn matching(mut self, list: Option<&'a RunList>) -> Self {
+    /// against `list`, taken for this step (see
+    /// [`ListMatcher::match_hashes`]).
+    pub(in crate::runner) fn matching(mut self, list: Option<&'a dyn ListMatcher>) -> Self {
         self.list = list;
         self
     }

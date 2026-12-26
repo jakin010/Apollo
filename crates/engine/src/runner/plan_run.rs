@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use apollo_config::{ModelConfig, StrategyConfig};
@@ -20,6 +19,7 @@ use super::run_store::{RunStore, Written};
 use super::scan::{ScanCheckpoint, SegmentScan};
 use super::step::{ClassifyStep, ReadStep};
 use super::stop_if::StopIfGate;
+use super::upload_source::UploadSource;
 use crate::error::EngineError;
 use crate::ext::StepResultExt;
 use crate::live::Live;
@@ -35,8 +35,7 @@ pub(super) struct PlanRun<'a> {
     live: &'a Live,
     task: &'a Task,
     cancel: &'a CancelToken,
-    /// Where the server stages uploads.
-    uploads: &'a Path,
+    uploads: UploadSource,
     services: &'a RunServices,
 }
 
@@ -64,7 +63,7 @@ pub(crate) enum RunEnd {
 impl<'a> PlanRun<'a> {
     pub(super) fn new(
         store: &'a dyn RunStore, cache: Option<ContentCache<'a>>, live: &'a Live, task: &'a Task,
-        cancel: &'a CancelToken, uploads: &'a Path, services: &'a RunServices,
+        cancel: &'a CancelToken, uploads: UploadSource, services: &'a RunServices,
     ) -> Self {
         Self {
             store,
@@ -102,7 +101,7 @@ impl<'a> PlanRun<'a> {
             Unit::Part(0),
             &input,
             self.live,
-            self.uploads,
+            &self.uploads,
             self.cancel,
             self.services,
         );
@@ -342,10 +341,10 @@ impl<'a> PlanRun<'a> {
                 let (handle, shape, model) =
                     self.services.load(self.live, label, self.cancel).await?;
                 let reads_text = model.architecture.output() == OutputKind::Text;
-                // One copy of a database list for the whole step (every frame
+                // One version of a database list for the whole step (every frame
                 // of a scan), taken once the worker loaded with the config
                 // that says whether its hashes are left for it.
-                let list = self.services.run_list(model, label)?;
+                let list = self.services.list_matcher(model, label)?;
                 let value = match fetched {
                     Fetched::Image { still, .. } if reads_text => {
                         ReadStep::new(label, model, &handle, self.cancel)
@@ -355,7 +354,7 @@ impl<'a> PlanRun<'a> {
                     Fetched::Image { still, .. } => {
                         ClassifyStep::new(label, model, &handle, shape, self.cancel)
                             .keeping_every_score(self.task.profile.keeps_every_score())
-                            .matching(list.as_ref())
+                            .matching(list.as_deref())
                             .image(still)
                             .await?
                     }
@@ -382,7 +381,7 @@ impl<'a> PlanRun<'a> {
                         let end = ClassifyStep::new(label, model, &handle, shape, self.cancel)
                             .with_services(self.services)
                             .keeping_every_score(self.task.profile.keeps_every_score())
-                            .matching(list.as_ref())
+                            .matching(list.as_deref())
                             .video(
                                 video,
                                 strategy,

@@ -14,7 +14,7 @@ use super::{Registered, RunLease, RunSlots};
 use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
 use crate::live::Live;
-use crate::runner::RunServices;
+use crate::runner::{JudgeSecret, RunServices};
 use crate::submit::{Claim, RunsSubmitted};
 use crate::webhook::OutboxDelivery;
 
@@ -38,6 +38,8 @@ pub(crate) struct Scheduler {
     pub(super) lifecycle: Lifecycle,
     /// What its runs share besides their snapshot.
     pub(super) services: RunServices,
+    /// `None` on a node without a subject secret, which has no judges.
+    pub(super) judge_secret: Option<JudgeSecret>,
     /// The `[app].max_concurrent` run slots: a run waits for one before it
     /// begins its task.
     pub(super) run_slots: RunSlots,
@@ -109,6 +111,7 @@ impl Scheduler {
             outbox: None,
             lifecycle: Lifecycle::new(),
             services: RunServices::default(),
+            judge_secret: None,
             run_slots: RunSlots::unlimited(),
         }
     }
@@ -135,6 +138,12 @@ impl Scheduler {
     /// labels, and counts on its own. Set it before handing out clones.
     pub(crate) fn with_services(mut self, services: RunServices) -> Self {
         self.services = services;
+        self
+    }
+
+    /// Runs judges too, under `secret`. Set it before handing out clones.
+    pub(crate) fn with_judge_secret(mut self, secret: Option<JudgeSecret>) -> Self {
+        self.judge_secret = secret;
         self
     }
 

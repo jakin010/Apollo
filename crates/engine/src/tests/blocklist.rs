@@ -20,6 +20,7 @@ use apollo_domain::{
 use apollo_media::DecodedImageExt;
 use apollo_storage::store::Storage;
 
+use crate::blocklist::ListMatcher;
 use crate::blocklist::result_hashes::ResultHashes;
 use crate::error::EngineError;
 use crate::lifecycle::Engine;

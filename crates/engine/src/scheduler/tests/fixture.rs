@@ -18,7 +18,7 @@ use apollo_storage::{ClaimMode, Lease};
 use crate::admission::{Admission, JudgePlaces};
 use crate::judge::SecretWatch;
 use crate::live::Live;
-use crate::runner::RunServices;
+use crate::runner::JudgeSecret;
 use crate::scheduler::takeover::MAX_RESUME_ATTEMPTS;
 use crate::scheduler::{RunLease, Scheduler};
 use crate::submit::Submit;
@@ -359,8 +359,7 @@ pub(super) async fn watched_secret(
 pub(super) fn judging(
     scheduler: Scheduler, (secret, watch): (SubjectSecret, Arc<SecretWatch>),
 ) -> Scheduler {
-    let services = RunServices::default().with_subject_secret(Some(secret), Some(watch));
-    scheduler.with_services(services)
+    scheduler.with_judge_secret(Some(JudgeSecret::new(secret, watch)))
 }
 
 /// Takes one place of the judge `profiles`, as the running task `judge`.

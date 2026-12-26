@@ -8,6 +8,7 @@ use apollo_policy::{AuditKey, JudgeInput, OnMissing, Policy};
 use apollo_storage::store::Storage;
 use apollo_storage::{Fence, Finish, StorageError, TaskSpec};
 
+use super::judge_secret::JudgeSecret;
 use super::plan_run::RunEnd;
 use super::run_services::RunServices;
 use super::screen_run::{ScreenRun, ScreenStop};
@@ -25,6 +26,8 @@ pub(super) struct JudgeRun<'a> {
     fence: Fence<'a>,
     cancel: &'a CancelToken,
     services: &'a RunServices,
+    /// `None` on an instance without one, which has no judges.
+    secret: Option<&'a JudgeSecret>,
 }
 
 /// What a run finishes its task with. A judged task counts as running until
@@ -70,7 +73,7 @@ impl fmt::Debug for ScreenedSubject {
 impl<'a> JudgeRun<'a> {
     pub(super) fn new(
         store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
-        cancel: &'a CancelToken, services: &'a RunServices,
+        cancel: &'a CancelToken, services: &'a RunServices, secret: Option<&'a JudgeSecret>,
     ) -> Self {
         Self {
             store,
@@ -79,6 +82,7 @@ impl<'a> JudgeRun<'a> {
             fence,
             cancel,
             services,
+            secret,
         }
     }
 
@@ -141,7 +145,7 @@ impl<'a> JudgeRun<'a> {
                 });
             }
         }
-        let secret = self.services.subject_secret().ok_or_else(|| {
+        let secret = self.secret.map(JudgeSecret::secret).ok_or_else(|| {
             EngineError::Precondition("this instance has no subject secret to judge with".into())
         })?;
         let audit_key = AuditKey::from(secret.audit_key());
