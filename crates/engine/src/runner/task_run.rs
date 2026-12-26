@@ -12,6 +12,7 @@ use apollo_storage::{Fence, StorageError};
 
 use super::cache::ContentCache;
 use super::claimed_task::ClaimedTask;
+use super::faults::Faults;
 use super::judge_run::JudgeRun;
 use super::judge_secret::JudgeSecret;
 use super::plan_run::{PlanRun, RunEnd};
@@ -175,8 +176,15 @@ impl<'a> TaskRun<'a> {
         let cache = ContentCache::for_task(self.store, &self.live, self.task, self.fence);
         let uploads = UploadSource::Folder(Uploads::new(self.uploads.to_path_buf()));
         PlanRun::new(
-            claimed, cache, &self.live, self.task, self.cancel, uploads, self.services,
+            claimed,
+            &self.live,
+            self.task,
+            self.cancel,
+            uploads,
+            Faults::Stored,
+            self.services,
         )
+        .with_cache(cache)
     }
 }
 

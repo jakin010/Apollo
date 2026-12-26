@@ -35,7 +35,7 @@ pub(super) struct PartRun<'a> {
     /// Places the `random` frames of every scan of this part.
     seed: u64,
     /// The fetch's outcome, and the retries it took.
-    fetched: OnceCell<(Result<Fetched, TaskError>, u32)>,
+    fetched: OnceCell<(Result<Fetched, EngineError>, u32)>,
     slots: BTreeMap<StepName, StepResult>,
 }
 
@@ -171,14 +171,14 @@ impl<'a> PartRun<'a> {
     /// The part's content, fetched on the first call. A transient failure
     /// is fetched again, up to `[app].max_retries` times. Every step that
     /// reads it shares the one fetch, and its failure. Each failed try is
-    /// counted, unless a cancel stopped it.
-    pub(super) async fn fetched(&self) -> Result<&Fetched, TaskError> {
+    /// counted, unless a cancel stopped it. A cancel that came before the
+    /// failure wins: the error is then the cancel.
+    pub(super) async fn fetched(&self) -> Result<&Fetched, &EngineError> {
         self.fetched
             .get_or_init(|| self.fetch_with_retries())
             .await
             .0
             .as_ref()
-            .map_err(Clone::clone)
     }
 
     /// The retries the part's fetch took: 0 before it ran.
@@ -186,7 +186,7 @@ impl<'a> PartRun<'a> {
         self.fetched.get().map_or(0, |(_, retries)| *retries)
     }
 
-    async fn fetch_with_retries(&self) -> (Result<Fetched, TaskError>, u32) {
+    async fn fetch_with_retries(&self) -> (Result<Fetched, EngineError>, u32) {
         let mut retry = Retry::new(self.live.config.app.max_retries, self.cancel);
         loop {
             let error = match self.fetch().await {
@@ -194,7 +194,7 @@ impl<'a> PartRun<'a> {
                 Err(error) => error,
             };
             if matches!(error, EngineError::Cancelled) {
-                return (Err(error.to_fetch_error()), retry.made());
+                return (Err(error), retry.made());
             }
             self.services.fetch_failed(error.is_transient());
             if retry.again(error.is_transient()).await {
@@ -209,7 +209,7 @@ impl<'a> PartRun<'a> {
             } else {
                 error
             };
-            return (Err(error.to_fetch_error()), retry.made());
+            return (Err(error), retry.made());
         }
     }
 

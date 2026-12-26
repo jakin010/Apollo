@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use apollo_domain::judgement::Judgement;
@@ -39,7 +38,8 @@ pub struct Stalled {
 /// What a [`Stalled`] store and its [`StallGate`] share.
 struct Gate {
     open: tokio::sync::watch::Sender<bool>,
-    calls: AtomicUsize,
+    /// Every call so far, as a line (see [`StallGate::lines`]).
+    lines: std::sync::Mutex<Vec<String>>,
     /// Shut the gate once this call has run, holding its answer or not (see
     /// [`StallGate::shut_after`]).
     shut_after: std::sync::Mutex<Option<(&'static str, bool)>>,
@@ -77,7 +77,13 @@ impl StallGate {
     }
     /// Calls made to the store so far (`shared` aside), waiting or not.
     pub fn calls(&self) -> usize {
-        self.0.calls.load(Ordering::SeqCst)
+        self.0.lines.lock().unwrap().len()
+    }
+    /// The calls counted by [`StallGate::calls`], in order: each the name of
+    /// its [`Storage`] method, a `write_batch` with the state it gives each
+    /// step (`write_batch vit=done`).
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lines.lock().unwrap().clone()
     }
     /// Shut the gate as soon as the next `call` (a [`Storage`] method, by
     /// name, such as `"claim_task"`) has run on `inner`: the calls after it
@@ -147,7 +153,7 @@ impl Stalled {
         let (open, _) = tokio::sync::watch::channel(true);
         let gate = Arc::new(Gate {
             open,
-            calls: AtomicUsize::new(0),
+            lines: std::sync::Mutex::default(),
             shut_after: std::sync::Mutex::new(None),
             held_calls: tokio::sync::watch::channel(Vec::new()).0,
             failing: std::sync::Mutex::new(None),
@@ -178,7 +184,16 @@ impl Stalled {
 
     /// `call`, the method `name`, once the gate is open.
     async fn call<T>(&self, name: &'static str, call: impl std::future::Future<Output = T>) -> T {
-        self.gate.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(name);
+        self.answer(name, call).await
+    }
+
+    fn record(&self, line: impl Into<String>) {
+        self.gate.lines.lock().unwrap().push(line.into());
+    }
+
+    /// [`Stalled::call`], recorded already.
+    async fn answer<T>(&self, name: &'static str, call: impl std::future::Future<Output = T>) -> T {
         let mut held = self.gate.held_calls.subscribe();
         let _ = held.wait_for(|held| !held.contains(&name)).await;
         self.until_open().await;
@@ -201,11 +216,13 @@ impl Stalled {
     }
 
     /// [`Stalled::call`], or an error when [`StallGate::fail_call`] says so.
-    /// `models` are the models whose results the call stores, if any.
+    /// It is recorded as `line`; `models` are the models whose results it
+    /// stores, if any.
     async fn failable<T>(
-        &self, name: &'static str, models: &[&str],
+        &self, name: &'static str, line: &str, models: &[&str],
         call: impl std::future::Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
+        self.record(line);
         let fails = match &mut *self.gate.failing.lock().unwrap() {
             Some(f) if f.call != name || f.model.is_some_and(|m| !models.contains(&m)) => false,
             Some(f) if f.pass > 0 => {
@@ -219,10 +236,9 @@ impl Stalled {
             _ => false,
         };
         if fails {
-            self.gate.calls.fetch_add(1, Ordering::SeqCst);
             return Err(StorageError::Surreal("Connection reset".into()));
         }
-        self.call(name, call).await
+        self.answer(name, call).await
     }
 }
 
@@ -300,8 +316,13 @@ impl TaskInputStore for Stalled {
     async fn passthrough(
         &self, task_id: &str,
     ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
-        self.failable("passthrough", &[], self.inner.passthrough(task_id))
-            .await
+        self.failable(
+            "passthrough",
+            "passthrough",
+            &[],
+            self.inner.passthrough(task_id),
+        )
+        .await
     }
 }
 
@@ -404,8 +425,13 @@ impl ResultStore for Stalled {
         &self, task_id: &str, fence: Fence<'_>, updates: &[(Slot, Update)],
     ) -> Result<bool, StorageError> {
         let models: Vec<&str> = updates.iter().map(|(_, u)| u.model.as_str()).collect();
+        let states: Vec<String> = updates
+            .iter()
+            .map(|(Slot::Unit { step, .. }, u)| format!("{step}={}", u.state.as_str()))
+            .collect();
         self.failable(
             "write_batch",
+            &format!("write_batch {}", states.join(" ")),
             &models,
             self.inner.write_batch(task_id, fence, updates),
         )
@@ -440,8 +466,13 @@ impl SampleStore for Stalled {
     async fn load_samples(
         &self, task_id: &str, slot: &Slot,
     ) -> Result<Vec<(Sample, Option<String>)>, StorageError> {
-        self.failable("load_samples", &[], self.inner.load_samples(task_id, slot))
-            .await
+        self.failable(
+            "load_samples",
+            "load_samples",
+            &[],
+            self.inner.load_samples(task_id, slot),
+        )
+        .await
     }
 }
 
@@ -535,6 +566,7 @@ impl CacheStore for Stalled {
         &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
     ) -> Result<BTreeMap<String, Value>, StorageError> {
         self.failable(
+            "cache_lookup_many",
             "cache_lookup_many",
             &[model],
             self.inner

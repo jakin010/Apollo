@@ -12,12 +12,17 @@ pub(super) enum UploadSource {
 
 impl UploadSource {
     /// The upload at `path`. Refused when it isn't staged there (see
-    /// [`Uploads::is_staged`]) or is no regular file, such as a link to a file
-    /// elsewhere. One that is gone fails when it is read.
+    /// [`Uploads::is_staged`]), is no regular file, such as a link to a file
+    /// elsewhere, or has a `%` in its name: ffmpeg reads `%d.png` as a pattern
+    /// and opens `1.png`, which nothing checked. One that is gone fails when it
+    /// is read.
     pub(super) fn open(&self, path: &Path) -> Result<LocalMedia, MediaError> {
         match self {
             Self::Folder(uploads)
                 if uploads.is_staged(path)
+                    && !path
+                        .file_name()
+                        .is_some_and(|name| name.as_encoded_bytes().contains(&b'%'))
                     && !path.symlink_metadata().is_ok_and(|found| !found.is_file()) =>
             {
                 Ok(LocalMedia::adopt(path.to_path_buf()))
@@ -70,6 +75,23 @@ mod tests {
         }
         let gone = source.open(&folder.join("gone.ppm")).unwrap();
         assert!(matches!(gone.read_bytes(), Err(MediaError::Io { .. })));
+    }
+
+    #[test]
+    fn a_name_ffmpeg_reads_as_a_pattern_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only the name counts: the folder is the server's own choice.
+        let folder = dir.path().join("100%d");
+        std::fs::create_dir(&folder).unwrap();
+        let source = UploadSource::Folder(Uploads::new(folder.clone()));
+        std::fs::write(folder.join("1.png"), b"another file").unwrap();
+        std::fs::write(folder.join("%02d.png"), b"there itself").unwrap();
+
+        for name in ["%d.png", "%02d.png", "a%*.png"] {
+            let opened = source.open(&folder.join(name));
+            assert!(matches!(opened, Err(MediaError::Refused(_))), "{name}");
+        }
+        assert!(source.open(&folder.join("1.png")).is_ok());
     }
 
     #[test]

@@ -21,6 +21,7 @@ use super::fixture::{
 use super::recorded_store::RecordedStore;
 use crate::error::EngineError;
 use crate::runner::claimed_task::ClaimedTask;
+use crate::runner::faults::Faults;
 use crate::runner::plan_run::PlanRun;
 use crate::runner::run_store::RunStore;
 use crate::runner::scan::ScanCheckpoint;
@@ -36,7 +37,8 @@ use crate::uploads::Uploads;
 async fn run_on(store: &dyn RunStore, tiny: &TinyLive, task: &Task) -> Result<RunEnd, EngineError> {
     let (cancel, services) = (CancelToken::new(), RunServices::default());
     let uploads = UploadSource::Folder(Uploads::new(uploads(tiny)));
-    PlanRun::new(store, None, &tiny.live, task, &cancel, uploads, &services)
+    let faults = Faults::Stored;
+    PlanRun::new(store, &tiny.live, task, &cancel, uploads, faults, &services)
         .run()
         .await
 }
@@ -50,7 +52,7 @@ fn vit_video() -> TinyLive {
 }
 
 /// Stores the step `first` of `plan` as done by an earlier run of `id`.
-async fn first_is_done(store: &dyn Storage, id: &str, plan: &Plan) {
+pub(super) async fn first_is_done(store: &dyn Storage, id: &str, plan: &Plan) {
     let first = plan.step(&name("first")).unwrap();
     let mut earlier = StepResult::queued(
         Unit::Part(0),
@@ -67,9 +69,8 @@ async fn first_is_done(store: &dyn Storage, id: &str, plan: &Plan) {
     assert!(written.unwrap());
 }
 
-// The calls are those the runner made straight to the database before it had a
-// `RunStore`: `revision`, `task_input`, `results`, `write_batch`,
-// `load_samples` and `append_samples`.
+// On a main each call is one to the database: `revision`, `task_input`,
+// `results`, `write_batch`, `load_samples` and `append_samples`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_asks_its_store_in_the_order_it_did() {
     let whole = three_stages(1.0);

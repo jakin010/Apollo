@@ -554,8 +554,8 @@ mod tests {
         }
     }
 
-    /// The texts, stored kinds and retries as they were before an error
-    /// carried its fault.
+    /// The fault an error carries changes neither its text, nor its stored
+    /// kind, nor whether it is tried again.
     #[test]
     fn an_error_with_a_fault_reads_and_retries_as_it_did() {
         use ErrorKind::{Decode, Fetch, Inference, Internal, ModelUnavailable, Timeout};

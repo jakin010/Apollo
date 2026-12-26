@@ -22,6 +22,8 @@
 //!   the URL fast path
 //! - `screen_run`  — `ScreenRun`: a policy's text screens over the fields and
 //!   text parts of a subject
+//! - `faults`      — `Faults`: what becomes of the error a step is left with
+//!   after its retries
 //! - `retry`       — `Retry`: the tries after a transient failure, up to
 //!   `[app].max_retries`
 //! - `still_image` — a decoded still and its copies at the models' sizes
@@ -32,6 +34,7 @@
 
 mod cache;
 mod claimed_task;
+mod faults;
 mod finish;
 mod judge_run;
 mod judge_secret;

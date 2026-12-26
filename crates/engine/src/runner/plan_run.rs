@@ -6,11 +6,12 @@ use apollo_domain::plan::{Plan, Step, StepName, ValueRef};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepResult, StepState, Task};
 use apollo_domain::value::{Classification, Value};
-use apollo_domain::{ErrorKind, OutputKind, TaskError};
+use apollo_domain::{OutputKind, TaskError};
 use apollo_storage::StorageError;
 use apollo_storage::dto::Update;
 
 use super::cache::{CacheWrite, ContentCache};
+use super::faults::{Fault, Faults};
 use super::judge_run::ScreenedSubject;
 use super::part_run::{Fetched, PartRun};
 use super::retry::Retry;
@@ -36,6 +37,7 @@ pub(super) struct PlanRun<'a> {
     task: &'a Task,
     cancel: &'a CancelToken,
     uploads: UploadSource,
+    faults: Faults,
     services: &'a RunServices,
 }
 
@@ -62,18 +64,24 @@ pub(crate) enum RunEnd {
 
 impl<'a> PlanRun<'a> {
     pub(super) fn new(
-        store: &'a dyn RunStore, cache: Option<ContentCache<'a>>, live: &'a Live, task: &'a Task,
-        cancel: &'a CancelToken, uploads: UploadSource, services: &'a RunServices,
+        store: &'a dyn RunStore, live: &'a Live, task: &'a Task, cancel: &'a CancelToken,
+        uploads: UploadSource, faults: Faults, services: &'a RunServices,
     ) -> Self {
         Self {
             store,
-            cache,
+            cache: None,
             live,
             task,
             cancel,
             uploads,
+            faults,
             services,
         }
+    }
+
+    pub(super) fn with_cache(mut self, cache: Option<ContentCache<'a>>) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// Runs the plan's stages in order over part 0. Steps an earlier run
@@ -303,8 +311,9 @@ impl<'a> PlanRun<'a> {
             // the step cancelled.
             _ if self.cancel.is_cancelled() => result.state = StepState::Cancelled,
             error => {
+                let Fault::Stored(error) = error.sorted_by(self.faults);
                 result.state = StepState::Failed;
-                result.error = Some(error.into_task_error());
+                result.error = Some(error);
             }
         }
         Ok((result, CacheWrite::Nothing))
@@ -324,9 +333,9 @@ impl<'a> PlanRun<'a> {
     /// content, or the text an earlier step read off a still (none when
     /// blank, or read off a video). A value `cache` holds for that hash is
     /// taken without loading the model.
-    async fn output(
-        &self, part: &PartRun<'_>, step: &Step, cache: Option<&ContentCache<'_>>,
-    ) -> Result<StepOutput, StepError> {
+    async fn output<'p>(
+        &self, part: &'p PartRun<'_>, step: &Step, cache: Option<&ContentCache<'_>>,
+    ) -> Result<StepOutput, StepError<'p>> {
         let label = step.model.as_str();
         match &step.from {
             ValueRef::Input => {
@@ -531,16 +540,17 @@ impl StepOutput {
 
 /// Why a step gave no value: its part's content couldn't be fetched, or its
 /// model failed.
-enum StepError {
-    Fetch(TaskError),
+enum StepError<'p> {
+    /// The part's, which every step that reads it shares.
+    Fetch(&'p EngineError),
     Engine(EngineError),
 }
 
-impl StepError {
+impl StepError<'_> {
     /// Whether the run's cancel stopped the step, in its fetch or its model.
     fn is_cancel(&self) -> bool {
         match self {
-            Self::Fetch(error) => error.kind == ErrorKind::Cancelled,
+            Self::Fetch(error) => matches!(error, EngineError::Cancelled),
             Self::Engine(error) => matches!(error, EngineError::Cancelled),
         }
     }
@@ -568,15 +578,15 @@ impl StepError {
         }
     }
 
-    fn into_task_error(self) -> TaskError {
+    fn sorted_by(&self, faults: Faults) -> Fault {
         match self {
-            Self::Fetch(error) => error,
-            Self::Engine(error) => error.to_model_error(),
+            Self::Fetch(error) => faults.of_fetch(error),
+            Self::Engine(error) => faults.of_step(error),
         }
     }
 }
 
-impl From<EngineError> for StepError {
+impl From<EngineError> for StepError<'_> {
     fn from(error: EngineError) -> Self {
         Self::Engine(error)
     }

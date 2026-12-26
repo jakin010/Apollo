@@ -106,6 +106,11 @@ impl RunServices {
     pub(crate) fn metrics(&self) -> &Metrics {
         &self.metrics
     }
+
+    #[cfg(test)]
+    pub(super) fn blocklists(&self) -> &Blocklists {
+        &self.blocklists
+    }
 }
 
 /// No lists loaded, no label downloads, and counters of its own: a scheduler

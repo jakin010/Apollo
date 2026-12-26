@@ -21,6 +21,7 @@ use apollo_storage::{Fence, Lease, TaskSpec};
 use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
 use crate::runner::claimed_task::ClaimedTask;
+use crate::runner::faults::Faults;
 use crate::runner::plan_run::PlanRun;
 use crate::runner::upload_source::UploadSource;
 use crate::runner::{RunEnd, RunServices};
@@ -125,9 +126,13 @@ pub(super) async fn run_until(
     let claimed = ClaimedTask::new(store, task, fence);
     let cache = ContentCache::for_task(store, &tiny.live, task, fence);
     let uploads = UploadSource::Folder(Uploads::new(uploads(tiny)));
-    PlanRun::new(&claimed, cache, &tiny.live, task, cancel, uploads, services)
-        .run()
-        .await
+    let faults = Faults::Stored;
+    PlanRun::new(
+        &claimed, &tiny.live, task, cancel, uploads, faults, services,
+    )
+    .with_cache(cache)
+    .run()
+    .await
 }
 
 /// The stored results of `task`, by step.

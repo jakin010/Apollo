@@ -1,4 +1,6 @@
 mod cache;
+mod database_calls;
+mod faults;
 mod fence;
 mod finish;
 mod fixture;
