@@ -8,6 +8,10 @@ use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
+use super::clean_up::{
+    CANCELLED_WAITING, HELD_BY_MAINS, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL,
+    TIED_TO_GONE, WAITING_KINDS, WAITING_OF,
+};
 use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
 use crate::dto::{ClaimQuery, Held, TaskInput, Update};
 use crate::store::{
@@ -582,22 +586,24 @@ async fn an_untied_local_file_is_tied_to_the_main_that_opens_the_file_also_after
     );
 }
 
+/// The steps of the plan of `sql`.
+async fn plan(store: &SqliteStorage, sql: String) -> Vec<String> {
+    let steps: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    steps.into_iter().map(|step| step.3).collect()
+}
+
 #[tokio::test]
 async fn a_look_reads_each_line_in_order_from_its_index() {
     let (_dir, config) = temp_config();
     let store = migrated(&config).await;
-    let plan = async |sql: String| -> Vec<String> {
-        let steps: Vec<(i64, i64, i64, String)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                .fetch_all(&store.pool)
-                .await
-                .unwrap();
-        steps.into_iter().map(|step| step.3).collect()
-    };
     let line =
         "SEARCH tasks USING INDEX idx_tasks_line (place=? AND class=? AND (queued_at,id)>(?,?))";
     for lines in [1, 3] {
-        let steps = plan(look_sql(lines)).await;
+        let steps = plan(&store, look_sql(lines)).await;
         let of_tasks: Vec<_> = steps.iter().filter(|s| s.contains(" tasks")).collect();
         assert_eq!(of_tasks, vec![line; lines], "{steps:?}");
         assert!(
@@ -627,7 +633,45 @@ async fn a_look_reads_each_line_in_order_from_its_index() {
             "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
         ),
     ] {
-        let steps = plan(sql.to_string()).await;
+        let steps = plan(&store, sql.to_string()).await;
         assert!(steps.iter().any(|s| s == expected), "{steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_read_of_the_clean_up_scans_the_tasks() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    for (sql, expected) in [
+        (
+            LAPSED,
+            "idx_tasks_lease (state=? AND lease_until>? AND lease_until<?)",
+        ),
+        (
+            OVERDUE_WAITING,
+            "idx_tasks_deadline (state=? AND deadline_at>? AND deadline_at<?)",
+        ),
+        (
+            OVERDUE_HELD,
+            "idx_tasks_deadline (state=? AND deadline_at>? AND deadline_at<?)",
+        ),
+        (
+            CANCELLED_WAITING,
+            "idx_tasks_cancel (state=? AND cancel_requested=?)",
+        ),
+        (TIED_TO_GONE, "idx_tasks_pin (state=? AND pin>?)"),
+        // Any index that starts with the state.
+        (WAITING_OF, "(state=?)"),
+        (WAITING_KINDS, "(state=?)"),
+        (HELD_BY_MAINS, "(state=?)"),
+        (RETIE_ALL, "idx_tasks_pin (state=? AND pin>?)"),
+    ] {
+        let steps = plan(&store, sql.to_string()).await;
+        let of_tasks: Vec<_> = steps.iter().filter(|s| s.contains(" tasks")).collect();
+        assert_eq!(of_tasks.len(), 1, "{steps:?}");
+        assert!(
+            of_tasks[0].starts_with("SEARCH tasks USING ") && of_tasks[0].ends_with(expected),
+            "{expected}: {steps:?}"
+        );
     }
 }

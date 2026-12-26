@@ -5,13 +5,21 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use apollo_domain::SystemTimeExt;
+use apollo_domain::place::Place;
 use apollo_domain::subject::JudgeName;
+use apollo_domain::task::WorkClass;
 
 use super::SqliteStorage;
+use super::bind::Bind;
+use super::clean_up::{
+    CANCELLED_WAITING, HELD_BY_MAINS, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL,
+    TIED_TO_GONE, WAITING_KINDS, WAITING_OF, claim_from, lapsed_from, tied_from, waiting_from,
+};
 use super::clock::now_ms;
 use crate::TaskLease;
 use crate::dto::{
-    Claim, EndReason, FreeEnd, Freed, Held, LineQuery, LineView, QueriedLine, Renewed, WaitingTask,
+    Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
+    LineView, OverdueTask, Renewed, TiedTask, WaitingKind, WaitingTask,
 };
 use crate::error::Result;
 use crate::ext::StoredIntExt;
@@ -221,7 +229,8 @@ impl LineStore for SqliteStorage {
                     .bind(after_id);
             }
             for row in look.fetch_all(&mut *db).await? {
-                tasks.push(waiting_task_from(&row, &query.lines)?);
+                let line = &query.lines[row.try_get::<i64, _>("line")?.stored::<usize>()?];
+                tasks.push(waiting_task_from(&row, line.place.clone(), line.class)?);
             }
         }
         let entered: Vec<(String, String, i64)> = match query.latest_bound() {
@@ -342,11 +351,87 @@ impl LineStore for SqliteStorage {
             .await?;
         Ok(moved.rows_affected() > 0)
     }
+
+    async fn lapsed(&self, after: Option<&FoundCursor>, limit: usize) -> Result<Found<LapsedTask>> {
+        let rows = self.page(LAPSED, None, after, limit, lapsed_from).await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn overdue(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<OverdueTask>> {
+        let grace = Bind::Int(OverdueTask::HOLDER_GRACE.as_millis() as i64);
+        let waiting = self
+            .page(OVERDUE_WAITING, None, after, limit, waiting_from)
+            .await?;
+        let held = self
+            .page(OVERDUE_HELD, Some(grace), after, limit, claim_from)
+            .await?;
+        let waiting = waiting
+            .into_iter()
+            .map(|(at, task)| (at, task.map(OverdueTask::Waiting)));
+        let held = held
+            .into_iter()
+            .map(|(at, claim)| (at, claim.map(OverdueTask::Held)));
+        Ok(Found::from_both(waiting.collect(), held.collect(), limit))
+    }
+
+    async fn cancelled_waiting(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>> {
+        let rows = self
+            .page(CANCELLED_WAITING, None, after, limit, waiting_from)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>> {
+        let rows: Vec<(String, Option<String>, String)> =
+            sqlx::query_as(WAITING_KINDS).fetch_all(&self.pool).await?;
+        Ok(WaitingKind::all_from_stored(rows))
+    }
+
+    async fn waiting_of(
+        &self, revision: &str, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>> {
+        let revision = Bind::Text(Some(revision.to_string()));
+        let rows = self
+            .page(WAITING_OF, Some(revision), after, limit, waiting_from)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn tied_to_gone(
+        &self, alive: &[String], after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<TiedTask>> {
+        let alive = Bind::Text(Some(serde_json::to_string(alive)?));
+        let rows = self
+            .page(TIED_TO_GONE, Some(alive), after, limit, tied_from)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn held_by_mains(&self) -> Result<Vec<HeldClaim>> {
+        let rows = sqlx::query(HELD_BY_MAINS).fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| Ok((FoundCursor::new(0, row.try_get("id")?), claim_from(row))))
+            .collect::<Result<_>>()
+            .map(Found::readable)
+    }
+
+    async fn retie_all(&self, name: &str) -> Result<u64> {
+        let tied = sqlx::query(RETIE_ALL)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(tied.rows_affected())
+    }
 }
 
-/// A row of [`look_sql`], whose `line` is an index into `lines`.
-fn waiting_task_from(row: &SqliteRow, lines: &[QueriedLine]) -> Result<WaitingTask> {
-    let line = &lines[row.try_get::<i64, _>("line")?.stored::<usize>()?];
+/// The row of a task that waits at `place`.
+pub(super) fn waiting_task_from(
+    row: &SqliteRow, place: Place, class: WorkClass,
+) -> Result<WaitingTask> {
     Ok(WaitingTask {
         id: row.try_get("id")?,
         kind: row.try_get::<String, _>("kind")?.parse()?,
@@ -355,8 +440,8 @@ fn waiting_task_from(row: &SqliteRow, lines: &[QueriedLine]) -> Result<WaitingTa
             .map(JudgeName::try_from)
             .transpose()?,
         revision: row.try_get("revision")?,
-        place: line.place.clone(),
-        class: line.class,
+        place,
+        class,
         queued_at: row.try_get("queued_at")?,
         attempts: row.try_get::<i64, _>("attempts")?.stored()?,
         changes: row.try_get("changes")?,

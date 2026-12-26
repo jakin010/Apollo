@@ -1,19 +1,27 @@
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use surrealdb::types::{Datetime, RecordId};
+use surrealdb::types::{Datetime, RecordId, Value};
 
 use apollo_domain::SystemTimeExt;
 
 use super::SurrealStorage;
+use super::clean_up::{
+    CANCELLED_WAITING, HELD_BY_MAINS, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL,
+    TIED_TO_GONE, WAITING_KINDS, WAITING_OF,
+};
 use super::conflict::retry_conflicts;
-use super::dto::{ClaimRow, EnteredRow, RenewedRow, WaitingChangeRow, WaitingRow};
+use super::dto::{
+    ClaimRow, EnteredRow, FoundClaimRow, FoundWaitingRow, RenewedRow, WaitingChangeRow,
+    WaitingKindRow, WaitingRow,
+};
 use crate::TaskLease;
 use crate::dto::{
-    Claim, EndReason, FreeEnd, Freed, Held, LineQuery, LineView, Renewed, WaitingTask,
+    Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
+    LineView, OverdueTask, Renewed, TiedTask, WaitingKind, WaitingTask,
 };
 use crate::error::{Result, StorageError};
-use crate::ext::{SurrealDatetimeExt, SurrealErrorExt};
+use crate::ext::{StoredIntExt, SurrealDatetimeExt, SurrealErrorExt};
 use crate::store::LineStore;
 
 /// What entered the line in the last 20 s, in front of `$below`. Every write
@@ -298,5 +306,78 @@ impl LineStore for SurrealStorage {
         })
         .await?;
         Ok(moved.is_some())
+    }
+
+    async fn lapsed(&self, after: Option<&FoundCursor>, limit: usize) -> Result<Found<LapsedTask>> {
+        let rows = self
+            .page::<FoundClaimRow, _>(LAPSED, (), after, limit)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn overdue(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<OverdueTask>> {
+        let grace = OverdueTask::HOLDER_GRACE;
+        let waiting = self
+            .page::<FoundWaitingRow, _>(OVERDUE_WAITING, (), after, limit)
+            .await?;
+        let held = self
+            .page::<FoundClaimRow, _>(OVERDUE_HELD, grace, after, limit)
+            .await?;
+        Ok(Found::from_both(waiting, held, limit))
+    }
+
+    async fn cancelled_waiting(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>> {
+        let rows = self
+            .page::<FoundWaitingRow, _>(CANCELLED_WAITING, (), after, limit)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>> {
+        let rows: Vec<WaitingKindRow> = self.db.query(WAITING_KINDS).await?.take(0)?;
+        let rows = rows
+            .into_iter()
+            .map(|row| (row.kind, row.judge, row.revision));
+        Ok(WaitingKind::all_from_stored(rows))
+    }
+
+    async fn waiting_of(
+        &self, revision: &str, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>> {
+        let rows = self
+            .page::<FoundWaitingRow, _>(WAITING_OF, revision.to_string(), after, limit)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn tied_to_gone(
+        &self, alive: &[String], after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<TiedTask>> {
+        let rows = self
+            .page::<FoundWaitingRow, _>(TIED_TO_GONE, alive.to_vec(), after, limit)
+            .await?;
+        Ok(Found::from_stored(rows, limit))
+    }
+
+    async fn held_by_mains(&self) -> Result<Vec<HeldClaim>> {
+        let rows: Vec<Value> = self.db.query(HELD_BY_MAINS).await?.take(0)?;
+        Ok(Found::readable(Self::each_found::<FoundClaimRow, _>(rows)?))
+    }
+
+    async fn retie_all(&self, name: &str) -> Result<u64> {
+        let tied: Option<i64> = retry_conflicts(|| async {
+            self.db
+                .query(RETIE_ALL)
+                .bind(("name", name.to_string()))
+                .await?
+                .take(0)
+        })
+        .await?;
+        tied.ok_or_else(|| StorageError::Surreal("tying the tasks anew gave no number".into()))?
+            .stored()
     }
 }

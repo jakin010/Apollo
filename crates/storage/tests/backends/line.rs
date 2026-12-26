@@ -17,16 +17,16 @@ use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
 use super::judges::{judge_task, new_judge};
 use super::{Backend, Raw, on_every_backend};
 
-const HOUR: Duration = Duration::from_secs(3600);
-const TTL: Duration = Duration::from_secs(600);
+pub(crate) const HOUR: Duration = Duration::from_secs(3600);
+pub(crate) const TTL: Duration = Duration::from_secs(600);
 const HEAD_START: Duration = Duration::from_secs(10);
 
-const INTERACTIVE: WorkClass = WorkClass::Interactive;
+pub(crate) const INTERACTIVE: WorkClass = WorkClass::Interactive;
 const BULK: WorkClass = WorkClass::Bulk;
 
 /// Runs `body` on each backend, and after it the check every test of this
 /// file ends with.
-async fn on_the_line(body: impl AsyncFn(&Backend)) {
+pub(crate) async fn on_the_line(body: impl AsyncFn(&Backend)) {
     let body = &body;
     on_every_backend(|backend| async move {
         body(&backend).await;
@@ -64,14 +64,14 @@ async fn held_against_the_rule(backend: &Backend) -> Vec<String> {
     }
 }
 
-fn holder() -> Holder {
+pub(crate) fn holder() -> Holder {
     Holder::Main {
         name: "main-a".into(),
         process: "p1".into(),
     }
 }
 
-fn lease<'a>(token: &'a str, holder: &'a Holder) -> TaskLease<'a> {
+pub(crate) fn lease<'a>(token: &'a str, holder: &'a Holder) -> TaskLease<'a> {
     TaskLease {
         token,
         holder,
@@ -79,22 +79,22 @@ fn lease<'a>(token: &'a str, holder: &'a Holder) -> TaskLease<'a> {
     }
 }
 
-fn place(text: &str) -> Place {
+pub(crate) fn place(text: &str) -> Place {
     text.parse().unwrap()
 }
 
-fn task(id: &str, class: WorkClass) -> Task {
+pub(crate) fn task(id: &str, class: WorkClass) -> Task {
     Task {
         class,
         ..Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None)
     }
 }
 
-fn input() -> TaskInput {
+pub(crate) fn input() -> TaskInput {
     TaskInput::new(Input::Text("some text".into()))
 }
 
-fn new_task(at: &str) -> NewTask {
+pub(crate) fn new_task(at: &str) -> NewTask {
     NewTask {
         place: place(at),
         run_on: None,
@@ -105,7 +105,7 @@ fn new_task(at: &str) -> NewTask {
 }
 
 /// Stores a Classify that waits.
-async fn store(backend: &Backend, id: &str, class: WorkClass, new: &NewTask) {
+pub(crate) async fn store(backend: &Backend, id: &str, class: WorkClass, new: &NewTask) {
     let task = task(id, class);
     backend
         .store
@@ -116,7 +116,7 @@ async fn store(backend: &Backend, id: &str, class: WorkClass, new: &NewTask) {
 
 /// Stores interactive tasks that wait at `any`, a second older each than the
 /// one after it.
-async fn store_all(backend: &Backend, ids: &[&str]) {
+pub(crate) async fn store_all(backend: &Backend, ids: &[&str]) {
     for (i, id) in ids.iter().enumerate() {
         store(backend, id, INTERACTIVE, &new_task("any")).await;
         let ago = Duration::from_secs((ids.len() - i) as u64);
@@ -126,7 +126,7 @@ async fn store_all(backend: &Backend, ids: &[&str]) {
 
 /// Runs the assignments of this database on the task `id`, through a
 /// connection of its own, as another store would.
-async fn set(backend: &Backend, id: &str, sqlite: &str, surreal: &str) {
+pub(crate) async fn set(backend: &Backend, id: &str, sqlite: &str, surreal: &str) {
     backend
         .execute(
             &format!("UPDATE tasks SET {sqlite} WHERE id = '{id}'"),
@@ -135,10 +135,10 @@ async fn set(backend: &Backend, id: &str, sqlite: &str, surreal: &str) {
         .await;
 }
 
-const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+pub(crate) const NOW: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 /// Sets a time of the task to `ago` ago on the database's clock.
-async fn set_ago(backend: &Backend, id: &str, column: &str, ago: Duration) {
+pub(crate) async fn set_ago(backend: &Backend, id: &str, column: &str, ago: Duration) {
     let ms = ago.as_millis();
     set(
         backend,
@@ -155,7 +155,7 @@ async fn free(backend: &Backend, id: &str, token: &str, at: &str) {
     assert_eq!(end, FreeEnd::Freed, "{} {id}", backend.name);
 }
 
-async fn free_as(backend: &Backend, id: &str, token: &str, freed: &Freed) -> FreeEnd {
+pub(crate) async fn free_as(backend: &Backend, id: &str, token: &str, freed: &Freed) -> FreeEnd {
     backend.store.free(id, token, freed).await.unwrap()
 }
 
@@ -170,7 +170,7 @@ fn ways(at: &str) -> [Freed; 5] {
     ]
 }
 
-async fn cancel(backend: &Backend, id: &str) {
+pub(crate) async fn cancel(backend: &Backend, id: &str) {
     assert!(backend.store.request_cancel(id).await.unwrap());
 }
 
@@ -201,7 +201,7 @@ fn ids(tasks: &[WaitingTask]) -> Vec<&str> {
 }
 
 /// The task `id` as a look at the start of its line shows it.
-async fn seen(backend: &Backend, id: &str) -> WaitingTask {
+pub(crate) async fn seen(backend: &Backend, id: &str) -> WaitingTask {
     let stored = backend.store.get_task(id).await.unwrap().unwrap();
     let query = query(vec![QueriedLine {
         place: stored.place,
@@ -216,7 +216,7 @@ async fn seen(backend: &Backend, id: &str) -> WaitingTask {
         .unwrap_or_else(|| panic!("{}: `{id}` isn't shown", backend.name))
 }
 
-async fn take(backend: &Backend, task: &WaitingTask, token: &str) -> Option<Claim> {
+pub(crate) async fn take(backend: &Backend, task: &WaitingTask, token: &str) -> Option<Claim> {
     backend
         .store
         .take(task, &lease(token, &holder()), true)
@@ -224,7 +224,7 @@ async fn take(backend: &Backend, task: &WaitingTask, token: &str) -> Option<Clai
         .unwrap()
 }
 
-async fn take_to_end(
+pub(crate) async fn take_to_end(
     backend: &Backend, task: &WaitingTask, token: &str, reason: EndReason,
 ) -> Option<Claim> {
     backend
@@ -238,7 +238,7 @@ async fn take_to_end(
 /// attempts started progressed changes queued_at deadline_at place run_on pin
 /// class cancel_requested`. `-` is an empty column. A time is its distance from
 /// the database's now in seconds, to the nearest ten.
-async fn row(backend: &Backend, id: &str) -> String {
+pub(crate) async fn row(backend: &Backend, id: &str) -> String {
     let row: Option<String> = match &backend.raw {
         Raw::Sqlite { pool, .. } => {
             let time = |column: &str| {
@@ -1289,10 +1289,10 @@ async fn only_tasks_that_wait_unchanged_are_still_waiting() {
     .await;
 }
 
-const MINUTE: Duration = Duration::from_secs(60);
+pub(crate) const MINUTE: Duration = Duration::from_secs(60);
 
 /// Takes the task under `token`, as its holder that begins at once.
-async fn hold(backend: &Backend, id: &str, token: &str) {
+pub(crate) async fn hold(backend: &Backend, id: &str, token: &str) {
     let task = seen(backend, id).await;
     take(backend, &task, token).await.expect("a waiting task");
 }
@@ -1327,18 +1327,18 @@ async fn finish(backend: &Backend, id: &str, token: &str) {
     assert_eq!(finished, Finished::Written, "{} {id}", backend.name);
 }
 
-fn held(id: &str, token: &str) -> Held {
+pub(crate) fn held(id: &str, token: &str) -> Held {
     Held {
         task_id: id.into(),
         token: token.into(),
     }
 }
 
-async fn renew(backend: &Backend, claims: &[Held]) -> Vec<Renewed> {
+pub(crate) async fn renew(backend: &Backend, claims: &[Held]) -> Vec<Renewed> {
     backend.store.renew(claims, TTL).await.unwrap()
 }
 
-const RENEWED: Renewed = Renewed::Held {
+pub(crate) const RENEWED: Renewed = Renewed::Held {
     cancelled: false,
     overdue: false,
 };

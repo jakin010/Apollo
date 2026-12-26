@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use crate::TaskLease;
 use crate::dto::{
-    Claim, EndReason, FreeEnd, Freed, Held, LineQuery, LineView, Renewed, WaitingTask,
+    Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
+    LineView, OverdueTask, Renewed, TiedTask, WaitingKind, WaitingTask,
 };
 use crate::error::Result;
 
@@ -99,4 +100,49 @@ pub trait LineStore: Send + Sync {
     /// when others kept writing the task at the same moment: this call
     /// moved nothing.
     async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool>;
+
+    /// The held tasks whose claim has run out, by when it did.
+    ///
+    /// This and the other reads of the clean-up change nothing, and what they
+    /// find may have changed by the time it is written: each write asks again.
+    /// They give at most `limit` tasks, those behind `after` when it is given.
+    /// A page can read every task that is left to find: not every read has an
+    /// index in its order, and SurrealDB sorts for each of them.
+    async fn lapsed(&self, after: Option<&FoundCursor>, limit: usize) -> Result<Found<LapsedTask>>;
+
+    /// The tasks whose end time has passed, by their end time: the waiting ones
+    /// at once, a held one only [`OverdueTask::HOLDER_GRACE`] later.
+    async fn overdue(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<OverdueTask>>;
+
+    /// The waiting tasks whose cancel was requested, by their position.
+    async fn cancelled_waiting(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>>;
+
+    /// What the waiting tasks need, each once. Reads every waiting task.
+    async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>>;
+
+    /// The waiting tasks of the plan `revision`, by their position. Reads every
+    /// waiting task for each page.
+    async fn waiting_of(
+        &self, revision: &str, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>>;
+
+    /// The waiting tasks tied to a main that isn't in `alive`, by their
+    /// position. A held one isn't here: its holder is alive, or its claim runs
+    /// out first.
+    async fn tied_to_gone(
+        &self, alive: &[String], after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<TiedTask>>;
+
+    /// Every claim of a main, by task id, whether it has run out or not. For
+    /// the start on a database that only one main uses: the process that held
+    /// them is dead.
+    async fn held_by_mains(&self) -> Result<Vec<HeldClaim>>;
+
+    /// Ties every unfinished task that is tied to another main to the main
+    /// `name`, and returns how many. Doesn't count as a change to the task.
+    async fn retie_all(&self, name: &str) -> Result<u64>;
 }

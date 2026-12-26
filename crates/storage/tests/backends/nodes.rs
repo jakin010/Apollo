@@ -26,7 +26,7 @@ pub(crate) fn main_node(name: &str, process: &str) -> Node {
     }
 }
 
-fn helper(name: &str, session: &str) -> Node {
+pub(crate) fn helper(name: &str, session: &str) -> Node {
     Node {
         kind: NodeKind::Helper {
             place: "gpu".parse().unwrap(),
@@ -53,7 +53,7 @@ async fn only(store: &dyn Storage) -> SeenNode {
 }
 
 /// Has the machine `name` last seen `ago` ago on the database's clock.
-async fn seen_ago(backend: &Backend, name: &str, ago: Duration) {
+pub(crate) async fn seen_ago(backend: &Backend, name: &str, ago: Duration) {
     let secs = ago.as_secs();
     backend
         .execute(

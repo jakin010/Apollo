@@ -11,8 +11,8 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::{
-    EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewTask, QueriedLine, Renewed,
-    TaskInput, Update,
+    EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewTask, OverdueTask, QueriedLine,
+    Renewed, TaskInput, Update,
 };
 use apollo_storage::store::{LeaseStore, LineStore, ResultStore, SampleStore, Storage, TaskStore};
 use apollo_storage::testing::StorageTestExt;
@@ -619,6 +619,59 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
         let end = store.free("t1", "claim-2", &freed).await.unwrap();
         assert_eq!(end, FreeEnd::Freed, "{}", scratch.name());
         assert_eq!(gate.lines()[6..], ["renew", "start", "move_claim", "free"]);
+
+        // `t1` waits again, `t2` is held. Each has something to find.
+        store.request_cancel("t1").await.unwrap();
+        let tied = NewTask {
+            pin: Some("main-z".into()),
+            max_wait: Duration::ZERO,
+            ..new
+        };
+        let lapsed = TaskLease {
+            token: "claim-3",
+            ttl: Duration::ZERO,
+            ..lease
+        };
+        for (id, lease) in [("t3", None), ("t4", Some(&lapsed))] {
+            store
+                .store_task(&task(id), &input(), None, &tied, lease)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let before = gate.lines().len();
+        let name = scratch.name();
+        let lapsed = store.lapsed(None, 9).await.unwrap().tasks;
+        let lapsed: Vec<_> = lapsed.iter().map(|t| t.claim.task_id.as_str()).collect();
+        assert_eq!(lapsed, ["t4"], "{name}");
+        let overdue = store.overdue(None, 9).await.unwrap().tasks;
+        assert!(
+            matches!(&overdue[..], [OverdueTask::Waiting(task)] if task.id == "t3"),
+            "{name}: {overdue:?}"
+        );
+        let cancelled = store.cancelled_waiting(None, 9).await.unwrap().tasks;
+        assert_eq!(cancelled.len(), 1, "{name}");
+        assert_eq!(store.waiting_kinds().await.unwrap().len(), 1, "{name}");
+        let revision = &cancelled[0].revision;
+        let found = store.waiting_of(revision, None, 9).await.unwrap();
+        assert_eq!(found.tasks.len(), 2, "{name}");
+        let tied = store
+            .tied_to_gone(&["main-a".into()], None, 9)
+            .await
+            .unwrap();
+        assert_eq!(tied.tasks.len(), 1, "{name}");
+        let alive = ["main-z".into()];
+        let tied = store.tied_to_gone(&alive, None, 9).await.unwrap();
+        assert_eq!(tied.tasks, [], "{name}");
+        assert_eq!(store.held_by_mains().await.unwrap().len(), 2, "{name}");
+        assert_eq!(store.retie_all("main-a").await.unwrap(), 2, "{name}");
+        assert_eq!(
+            gate.lines()[before..],
+            [
+                "lapsed", "overdue", "cancelled_waiting", "waiting_kinds", "waiting_of",
+                "tied_to_gone", "tied_to_gone", "held_by_mains", "retie_all"
+            ]
+        );
     })
     .await;
 }

@@ -14,10 +14,11 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, FreeEnd, Freed, Held,
-    LineQuery, LineView, ListVersion, NewJudge, NewTask, Node, OwnerScope, PendingEvent, Renewal,
-    Renewed, RequestMatch, SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage,
-    TaskQuery, TaskRef, Update, WaitingTask,
+    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor,
+    FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge,
+    NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch, SeenNode,
+    SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update,
+    WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
@@ -277,6 +278,40 @@ impl LineStore for HeldCreate {
         &self, id: &str, token: &str, lease: &TaskLease<'_>,
     ) -> Result<bool, StorageError> {
         self.inner.move_claim(id, token, lease).await
+    }
+    async fn lapsed(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<LapsedTask>, StorageError> {
+        self.inner.lapsed(after, limit).await
+    }
+    async fn overdue(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<OverdueTask>, StorageError> {
+        self.inner.overdue(after, limit).await
+    }
+    async fn cancelled_waiting(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>, StorageError> {
+        self.inner.cancelled_waiting(after, limit).await
+    }
+    async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>, StorageError> {
+        self.inner.waiting_kinds().await
+    }
+    async fn waiting_of(
+        &self, revision: &str, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>, StorageError> {
+        self.inner.waiting_of(revision, after, limit).await
+    }
+    async fn tied_to_gone(
+        &self, alive: &[String], after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<TiedTask>, StorageError> {
+        self.inner.tied_to_gone(alive, after, limit).await
+    }
+    async fn held_by_mains(&self) -> Result<Vec<HeldClaim>, StorageError> {
+        self.inner.held_by_mains().await
+    }
+    async fn retie_all(&self, name: &str) -> Result<u64, StorageError> {
+        self.inner.retie_all(name).await
     }
 }
 

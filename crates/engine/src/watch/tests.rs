@@ -568,3 +568,45 @@ async fn a_free_and_a_moved_claim_send_one_bump_and_a_renewal_and_a_start_none()
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_reads_of_the_clean_up_and_a_new_tie_send_no_bump() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let (bumps, mut received) = broadcast::channel(16);
+        let store = Bumping::new(scratch.store(), bumps);
+        let new = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::ZERO,
+            head_start: Duration::ZERO,
+            pin: Some("main-z".into()),
+        };
+        let task = Task::new(ID, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+        let input = TaskInput::new(Input::Text("t".into()));
+        store
+            .store_task(&task, &input, None, &new, None)
+            .await
+            .unwrap();
+        assert!(store.request_cancel(ID).await.unwrap());
+        while received.try_recv().is_ok() {}
+
+        assert_eq!(store.lapsed(None, 9).await.unwrap().tasks, [], "{name}");
+        assert_eq!(
+            store.overdue(None, 9).await.unwrap().tasks.len(),
+            1,
+            "{name}"
+        );
+        let found = store.cancelled_waiting(None, 9).await.unwrap();
+        assert_eq!(found.tasks.len(), 1, "{name}");
+        assert_eq!(store.waiting_kinds().await.unwrap().len(), 1, "{name}");
+        let found = store.waiting_of("rev-1", None, 9).await.unwrap();
+        assert_eq!(found.tasks.len(), 1, "{name}");
+        let found = store.tied_to_gone(&[], None, 9).await.unwrap();
+        assert_eq!(found.tasks.len(), 1, "{name}");
+        assert_eq!(store.held_by_mains().await.unwrap(), [], "{name}");
+        assert_eq!(store.retie_all("main-a").await.unwrap(), 1, "{name}");
+        assert!(received.try_recv().is_err(), "{name}");
+    })
+    .await;
+}
