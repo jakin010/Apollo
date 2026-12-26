@@ -14,6 +14,7 @@ mod auth;
 mod blocklist;
 mod cache;
 mod clean_up;
+mod counts;
 mod deletes;
 mod indexes;
 mod judge_deletes;

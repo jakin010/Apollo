@@ -1,5 +1,6 @@
 //! Smoke tests of the new engine's test helpers.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use apollo_domain::cancel::CancelToken;
 use apollo_domain::place::Place;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::{
@@ -670,6 +672,53 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
             [
                 "lapsed", "overdue", "cancelled_waiting", "waiting_kinds", "waiting_of",
                 "tied_to_gone", "tied_to_gone", "held_by_mains", "retie_all"
+            ]
+        );
+
+        let judge: JudgeName = "spam".parse().unwrap();
+        let judged = Task {
+            judge: Some(judge.clone()),
+            ..task("t5")
+        };
+        let upload = TaskInput::new(Input::Bytes {
+            path: "/uploads/a".into(),
+            kind: MediaKind::Image,
+        });
+        let tied = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::ZERO,
+            head_start: Duration::ZERO,
+            pin: Some("main-a".into()),
+        };
+        let helper = Holder::Helper {
+            name: "gpu-1".into(),
+            session: "s1".into(),
+        };
+        let lease = TaskLease {
+            holder: &helper,
+            ..lease
+        };
+        store
+            .store_task(&judged, &upload, None, &tied, Some(&lease))
+            .await
+            .unwrap();
+        let before = gate.lines().len();
+        let counts = store.waiting_counts(9).await.unwrap();
+        let tasks: Vec<u32> = counts.iter().map(|count| count.tasks).collect();
+        assert_eq!(tasks, [2], "{name}");
+        assert_eq!(store.unfinished_of(&judge, 9).await.unwrap(), 1, "{name}");
+        assert_eq!(store.waiting_of_judge(&judge, 9).await.unwrap(), 0);
+        assert_eq!(store.held_by("gpu-1").await.unwrap(), 1, "{name}");
+        assert_eq!(store.claims_of("gpu-1").await.unwrap().len(), 1, "{name}");
+        assert_eq!(store.position("t3").await.unwrap(), 1, "{name}");
+        let uploads = store.uploads_of("main-a").await.unwrap();
+        assert_eq!(uploads, [PathBuf::from("/uploads/a")], "{name}");
+        assert_eq!(
+            gate.lines()[before..],
+            [
+                "waiting_counts", "unfinished_of", "waiting_of_judge", "held_by", "claims_of",
+                "position", "uploads_of"
             ]
         );
     })

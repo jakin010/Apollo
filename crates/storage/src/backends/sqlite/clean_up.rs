@@ -1,5 +1,7 @@
 //! What the clean-up finds in the line. The trait methods are in `line.rs`.
 
+use std::ops::Range;
+
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
@@ -9,7 +11,7 @@ use super::SqliteStorage;
 use super::bind::Bind;
 use super::clock::now_ms;
 use super::line::waiting_task_from;
-use crate::dto::{FoundCursor, HeldClaim, LapsedTask, TiedTask, WaitingTask};
+use crate::dto::{Found, FoundCursor, HeldClaim, LapsedTask, TiedTask, WaitingTask};
 use crate::error::Result;
 use crate::ext::StoredIntExt;
 
@@ -84,12 +86,21 @@ pub(super) const TIED_TO_GONE: &str = page!(
 pub(super) const WAITING_KINDS: &str =
     "SELECT DISTINCT kind, judge, revision FROM tasks WHERE state = 'queued'";
 
-/// `;` is the character after `:`.
-pub(super) const HELD_BY_MAINS: &str = concat!(
+/// A held task whose holder is one of `Holder::texts_of_mains` or
+/// `Holder::texts_of_helper`, from ?1 to before ?2.
+macro_rules! held_by {
+    () => {
+        "state = 'processing' AND claim IS NOT NULL AND claimed_by >= ?1 AND claimed_by < ?2"
+    };
+}
+pub(super) use held_by;
+
+pub(super) const HELD_BY: &str = concat!(
     "SELECT ",
     claim_columns!(),
-    " FROM tasks WHERE state = 'processing' AND claim IS NOT NULL
-        AND claimed_by >= 'main:' AND claimed_by < 'main;' ORDER BY id"
+    " FROM tasks WHERE ",
+    held_by!(),
+    " ORDER BY id"
 );
 
 pub(super) const RETIE_ALL: &str = "UPDATE tasks SET pin = ?1
@@ -116,6 +127,19 @@ impl SqliteStorage {
                 Ok((cursor, read(row)))
             })
             .collect()
+    }
+
+    /// The claims whose holder is one of `holders`, by task id.
+    pub(super) async fn held_by_any(&self, holders: Range<String>) -> Result<Vec<HeldClaim>> {
+        let rows = sqlx::query(HELD_BY)
+            .bind(holders.start)
+            .bind(holders.end)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Ok((FoundCursor::new(0, row.try_get("id")?), claim_from(row))))
+            .collect::<Result<_>>()
+            .map(Found::readable)
     }
 }
 

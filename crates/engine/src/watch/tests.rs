@@ -3,14 +3,15 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 
-use apollo_domain::TaskState;
 use apollo_domain::place::Place;
 use apollo_domain::plan::ValueRef;
 use apollo_domain::privacy::{KeyedHash, SubjectSecret};
 use apollo_domain::slot::{Slot, Unit};
+use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{
     Input, Progress, RunProfile, StepResult, StepState, Task, TaskKind, WorkClass,
 };
+use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::dto::{
     EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewJudge, NewTask, OwnerScope,
     QueriedLine, Renewed, TaskInput, Update,
@@ -606,6 +607,63 @@ async fn the_reads_of_the_clean_up_and_a_new_tie_send_no_bump() {
         assert_eq!(found.tasks.len(), 1, "{name}");
         assert_eq!(store.held_by_mains().await.unwrap(), [], "{name}");
         assert_eq!(store.retie_all("main-a").await.unwrap(), 1, "{name}");
+        assert!(received.try_recv().is_err(), "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_counts_send_no_bump() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let (bumps, mut received) = broadcast::channel(16);
+        let store = Bumping::new(scratch.store(), bumps);
+        let new = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::from_secs(60),
+            head_start: Duration::ZERO,
+            pin: Some("main-a".into()),
+        };
+        let judge: JudgeName = "spam".parse().unwrap();
+        let input = TaskInput::new(Input::Bytes {
+            path: "/uploads/a".into(),
+            kind: MediaKind::Image,
+        });
+        let helper = Holder::Helper {
+            name: "gpu-1".into(),
+            session: "s1".into(),
+        };
+        let lease = TaskLease {
+            token: "claim-1",
+            holder: &helper,
+            ttl: Duration::from_secs(60),
+        };
+        for (id, judged, lease) in [
+            ("t1", None, None),
+            ("t2", None, None),
+            ("t3", Some(judge.clone()), Some(&lease)),
+        ] {
+            let task = Task {
+                judge: judged,
+                ..Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None)
+            };
+            store
+                .store_task(&task, &input, None, &new, lease)
+                .await
+                .unwrap();
+        }
+        while received.try_recv().is_ok() {}
+
+        let counts = store.waiting_counts(9).await.unwrap();
+        assert_eq!(counts.len(), 1, "{name}");
+        assert_eq!(counts[0].tasks, 2, "{name}");
+        assert_eq!(store.unfinished_of(&judge, 9).await.unwrap(), 1, "{name}");
+        assert_eq!(store.waiting_of_judge(&judge, 9).await.unwrap(), 0);
+        assert_eq!(store.held_by("gpu-1").await.unwrap(), 1, "{name}");
+        assert_eq!(store.claims_of("gpu-1").await.unwrap().len(), 1, "{name}");
+        assert_eq!(store.position("t2").await.unwrap(), 1, "{name}");
+        assert_eq!(store.uploads_of("main-a").await.unwrap().len(), 3, "{name}");
         assert!(received.try_recv().is_err(), "{name}");
     })
     .await;

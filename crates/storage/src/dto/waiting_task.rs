@@ -24,3 +24,8 @@ pub struct WaitingTask {
     /// fails when the task was taken, freed or moved since the look.
     pub changes: i64,
 }
+
+impl WaitingTask {
+    /// How far a [`position`](crate::LineStore::position) is counted.
+    pub const LAST_POSITION: u32 = 1000;
+}

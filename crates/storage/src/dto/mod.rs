@@ -40,6 +40,7 @@ mod task_spec;
 mod task_start;
 mod tied_task;
 mod update;
+mod waiting_count;
 mod waiting_kind;
 mod waiting_task;
 
@@ -86,5 +87,6 @@ pub(crate) use task_start::TaskStart;
 pub use tied_task::TiedTask;
 pub(crate) use update::StoredUpdate;
 pub use update::Update;
+pub use waiting_count::WaitingCount;
 pub use waiting_kind::WaitingKind;
 pub use waiting_task::WaitingTask;

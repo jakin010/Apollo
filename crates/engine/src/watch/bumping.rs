@@ -2,6 +2,7 @@
 //! to the watches, as a [`WatchBump`].
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use apollo_storage::dto::{
     FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge,
     NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch, SeenNode,
     SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update,
-    WaitingKind, WaitingTask,
+    WaitingCount, WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
@@ -344,6 +345,27 @@ impl LineStore for Bumping {
     }
     async fn retie_all(&self, name: &str) -> Result<u64, StorageError> {
         self.inner.retie_all(name).await
+    }
+    async fn waiting_counts(&self, limit: u32) -> Result<Vec<WaitingCount>, StorageError> {
+        self.inner.waiting_counts(limit).await
+    }
+    async fn unfinished_of(&self, judge: &JudgeName, limit: u32) -> Result<u32, StorageError> {
+        self.inner.unfinished_of(judge, limit).await
+    }
+    async fn waiting_of_judge(&self, judge: &JudgeName, limit: u32) -> Result<u32, StorageError> {
+        self.inner.waiting_of_judge(judge, limit).await
+    }
+    async fn held_by(&self, name: &str) -> Result<u32, StorageError> {
+        self.inner.held_by(name).await
+    }
+    async fn claims_of(&self, name: &str) -> Result<Vec<HeldClaim>, StorageError> {
+        self.inner.claims_of(name).await
+    }
+    async fn position(&self, id: &str) -> Result<u32, StorageError> {
+        self.inner.position(id).await
+    }
+    async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>, StorageError> {
+        self.inner.uploads_of(name).await
     }
 }
 

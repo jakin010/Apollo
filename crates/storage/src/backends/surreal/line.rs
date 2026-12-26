@@ -1,28 +1,33 @@
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use surrealdb::types::{Datetime, RecordId, Value};
+use surrealdb::types::{Datetime, RecordId};
 
-use apollo_domain::SystemTimeExt;
+use apollo_domain::subject::JudgeName;
+use apollo_domain::{Input, SystemTimeExt};
 
 use super::SurrealStorage;
 use super::clean_up::{
-    CANCELLED_WAITING, HELD_BY_MAINS, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL,
-    TIED_TO_GONE, WAITING_KINDS, WAITING_OF,
+    CANCELLED_WAITING, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL, TIED_TO_GONE,
+    WAITING_KINDS, WAITING_OF,
 };
 use super::conflict::retry_conflicts;
-use super::dto::{
-    ClaimRow, EnteredRow, FoundClaimRow, FoundWaitingRow, RenewedRow, WaitingChangeRow,
-    WaitingKindRow, WaitingRow,
+use super::counts::{
+    COUNT_HELD_BY, COUNT_NEXT_LINE, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE,
 };
-use crate::TaskLease;
+use super::dto::{
+    ClaimRow, EnteredRow, FoundClaimRow, FoundWaitingRow, RenewedRow, UploadRow, WaitingChangeRow,
+    WaitingCountRow, WaitingKindRow, WaitingRow,
+};
 use crate::dto::{
     Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
-    LineView, OverdueTask, Renewed, TiedTask, WaitingKind, WaitingTask,
+    LineView, OverdueTask, Renewed, TiedTask, WaitingCount, WaitingKind, WaitingTask,
 };
 use crate::error::{Result, StorageError};
-use crate::ext::{StoredIntExt, SurrealDatetimeExt, SurrealErrorExt};
+use crate::ext::{InputExt, StoredIntExt, SurrealDatetimeExt, SurrealErrorExt};
 use crate::store::LineStore;
+use crate::{Holder, TaskLease};
 
 /// What entered the line in the last 20 s, in front of `$below`. Every write
 /// that puts a task into the line sets `lease_until` to now or later, so its
@@ -364,8 +369,7 @@ impl LineStore for SurrealStorage {
     }
 
     async fn held_by_mains(&self) -> Result<Vec<HeldClaim>> {
-        let rows: Vec<Value> = self.db.query(HELD_BY_MAINS).await?.take(0)?;
-        Ok(Found::readable(Self::each_found::<FoundClaimRow, _>(rows)?))
+        self.held_by_any(Holder::texts_of_mains()).await
     }
 
     async fn retie_all(&self, name: &str) -> Result<u64> {
@@ -379,5 +383,87 @@ impl LineStore for SurrealStorage {
         .await?;
         tied.ok_or_else(|| StorageError::Surreal("tying the tasks anew gave no number".into()))?
             .stored()
+    }
+
+    async fn waiting_counts(&self, limit: u32) -> Result<Vec<WaitingCount>> {
+        let mut counts = Vec::new();
+        let mut last = (String::new(), String::new());
+        loop {
+            let mut response = self
+                .db
+                .query(COUNT_NEXT_LINE)
+                .bind(("last_place", last.0))
+                .bind(("last_class", last.1))
+                .bind(("most", WaitingCount::most(limit)))
+                .await?
+                .check()?;
+            let value = response.num_statements().saturating_sub(2);
+            let row: Option<WaitingCountRow> = response.take(value)?;
+            let Some(row) = row else {
+                return Ok(counts);
+            };
+            last = (row.place, row.class);
+            let count =
+                WaitingCount::from_stored(&last, row.tasks, row.judge_tasks, row.oldest_age_ms)?;
+            counts.extend(count);
+        }
+    }
+
+    async fn unfinished_of(&self, judge: &JudgeName, limit: u32) -> Result<u32> {
+        Self::number(
+            self.db
+                .query(UNFINISHED_OF)
+                .bind(("judge", judge.as_str().to_string()))
+                .bind(("most", WaitingCount::most(limit))),
+        )
+        .await
+    }
+
+    async fn waiting_of_judge(&self, judge: &JudgeName, limit: u32) -> Result<u32> {
+        Self::number(
+            self.db
+                .query(WAITING_OF_JUDGE)
+                .bind(("judge", judge.as_str().to_string()))
+                .bind(("most", WaitingCount::most(limit))),
+        )
+        .await
+    }
+
+    async fn held_by(&self, name: &str) -> Result<u32> {
+        let holders = Holder::texts_of_helper(name);
+        Self::number(
+            self.db
+                .query(COUNT_HELD_BY)
+                .bind(("from", holders.start))
+                .bind(("to", holders.end)),
+        )
+        .await
+    }
+
+    async fn claims_of(&self, name: &str) -> Result<Vec<HeldClaim>> {
+        self.held_by_any(Holder::texts_of_helper(name)).await
+    }
+
+    async fn position(&self, id: &str) -> Result<u32> {
+        Self::number(
+            self.db
+                .query(POSITION)
+                .bind(("id", id.to_string()))
+                .bind(("most", WaitingTask::LAST_POSITION)),
+        )
+        .await
+    }
+
+    async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>> {
+        let inputs: Vec<UploadRow> = self
+            .db
+            .query(UPLOADS_OF)
+            .bind(("name", name.to_string()))
+            .await?
+            .take(0)?;
+        inputs
+            .iter()
+            .map(|input| Input::stored_upload(&input.task_id, &input.spec_json))
+            .collect()
     }
 }

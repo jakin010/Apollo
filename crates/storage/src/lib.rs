@@ -31,8 +31,8 @@ pub use dto::{
     FreeEnd, Freed, FreedWhy, Held, HeldClaim, LapsedTask, LineQuery, LineStart, LineView,
     ListVersion, NewJudge, NewTask, Node, NodeKind, OverdueTask, OwnerScope, PendingEvent,
     QueriedLine, Renewal, Renewed, RequestMatch, Room, SeenNode, SharedKey, SourceHead, SourceStep,
-    TaskCursor, TaskInput, TaskPage, TaskQuery, TaskRef, TaskSpec, TiedTask, Update, WaitingKind,
-    WaitingTask,
+    TaskCursor, TaskInput, TaskPage, TaskQuery, TaskRef, TaskSpec, TiedTask, Update, WaitingCount,
+    WaitingKind, WaitingTask,
 };
 pub use error::StorageError;
 pub use lease::{ClaimMode, Delivery, Fence, Holder, Lease, ParseHolderError, TaskLease};

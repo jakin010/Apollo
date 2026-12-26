@@ -1,6 +1,7 @@
 //! The hourly pass: retention and cache purges on the new store, and the
 //! upload sweeps.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -9,10 +10,11 @@ use apollo_config::{CacheConfig, Config};
 use apollo_domain::SystemTimeExt;
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::value::{TextOutput, Value};
-use apollo_domain::{Input, MediaKind};
+use apollo_domain::{Input, MediaKind, Url};
+use apollo_storage::dto::TaskInput;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished};
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 
 use super::maintenance::cutoff_before;
 use super::{Maintenance, UploadSweep};
@@ -223,6 +225,51 @@ async fn a_later_pass_removes_only_the_uploads_it_saw_a_task_of_its_database_rea
         assert!(!later.exists(), "its task finished");
         assert!(running.exists(), "an unfinished task reads it");
         assert!(foreign.exists(), "never read by a task of this database");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_store_names_the_uploads_that_the_sweep_finds_for_a_node_with_its_own_database() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let dir = tempfile::tempdir().unwrap();
+        let image = |main: PathBuf| {
+            Input::Image(Url {
+                main: main.to_string_lossy().into_owned(),
+                fallback: None,
+            })
+        };
+        let lease = Lease {
+            token: "claim-1",
+            node: "node-a",
+            process: "p1",
+            ttl: Duration::from_secs(60),
+        };
+        // As a submit ties them: whatever reads this server's disk.
+        for (id, input, lease, pin) in [
+            ("waits", bytes(&dir.path().join("a")), None, true),
+            ("runs", bytes(&dir.path().join("b")), Some(&lease), true),
+            ("ended", bytes(&dir.path().join("c")), None, true),
+            ("local", image(dir.path().join("d")), None, true),
+            ("text", Input::Text("t".into()), None, false),
+        ] {
+            let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
+            let pin = pin.then_some("node-a");
+            store
+                .create_task(&task, &TaskInput::new(input), None, lease, pin)
+                .await
+                .unwrap();
+        }
+        finish(store.as_ref(), "ended").await;
+
+        let sweep = UploadSweep::new(Uploads::new(dir.path().to_path_buf()));
+        sweep.sweep_own(store.as_ref()).await;
+        let found = sweep.known().clone();
+        assert_eq!(found.len(), 2, "{}", scratch.name());
+        let named = store.uploads_of("node-a").await.unwrap();
+        assert_eq!(named.len(), 2, "{}", scratch.name());
+        assert_eq!(HashSet::from_iter(named), found, "{}", scratch.name());
     })
     .await;
 }

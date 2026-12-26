@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use apollo_config::SqliteConfig;
@@ -9,14 +12,17 @@ use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
 use super::clean_up::{
-    CANCELLED_WAITING, HELD_BY_MAINS, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL,
-    TIED_TO_GONE, WAITING_KINDS, WAITING_OF,
+    CANCELLED_WAITING, HELD_BY, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL, TIED_TO_GONE,
+    WAITING_KINDS, WAITING_OF,
+};
+use super::counts::{
+    COUNT_HELD_BY, COUNT_LINE, NEXT_LINE, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE,
 };
 use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
 use crate::dto::{ClaimQuery, Held, TaskInput, Update};
 use crate::store::{
-    BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
-    TaskStore,
+    BlocklistStore, CacheStore, LeaseStore, LineStore, OutboxStore, ResultStore, SampleStore,
+    TaskInputStore, TaskStore,
 };
 use crate::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
 
@@ -663,7 +669,7 @@ async fn no_read_of_the_clean_up_scans_the_tasks() {
         // Any index that starts with the state.
         (WAITING_OF, "(state=?)"),
         (WAITING_KINDS, "(state=?)"),
-        (HELD_BY_MAINS, "(state=?)"),
+        (HELD_BY, "(state=?)"),
         (RETIE_ALL, "idx_tasks_pin (state=? AND pin>?)"),
     ] {
         let steps = plan(&store, sql.to_string()).await;
@@ -674,4 +680,104 @@ async fn no_read_of_the_clean_up_scans_the_tasks() {
             "{expected}: {steps:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn no_count_reads_a_finished_task_or_the_whole_line() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let line = "SEARCH tasks USING INDEX idx_tasks_line (place=? AND class=? AND queued_at>?)";
+    let judge = "SEARCH tasks USING COVERING INDEX idx_tasks_judge (judge=? AND state=?)";
+    let by_id = |name: &str| format!("SEARCH {name} USING INDEX sqlite_autoindex_tasks_1 (id=?)");
+    let own = by_id("own");
+    for (sql, expected) in [
+        (
+            NEXT_LINE,
+            &[
+                "SEARCH tasks USING COVERING INDEX idx_tasks_line (place=? AND class>?)",
+                "SEARCH tasks USING COVERING INDEX idx_tasks_line (place>?)",
+            ][..],
+        ),
+        (COUNT_LINE, &[line, line]),
+        (UNFINISHED_OF, &[judge]),
+        (WAITING_OF_JUDGE, &[judge]),
+        // Any index that starts with the state.
+        (COUNT_HELD_BY, &["(state=?)"]),
+        (
+            POSITION,
+            &[
+                &own,
+                "SEARCH ahead USING COVERING INDEX idx_tasks_line \
+                 (place=? AND class=? AND queued_at<?)",
+            ],
+        ),
+        (
+            UPLOADS_OF,
+            &[
+                "SEARCH tasks USING INDEX idx_tasks_pin (state=? AND pin=?)",
+                "SEARCH task_inputs USING INDEX sqlite_autoindex_task_inputs_1 (task_id=?)",
+            ],
+        ),
+    ] {
+        let mut steps = plan(&store, sql.to_string()).await;
+        steps.retain(|step| step.contains(" USING ") || step.contains("SCAN task"));
+        assert_eq!(steps.len(), expected.len(), "{sql}: {steps:?}");
+        for (step, expected) in steps.iter().zip(expected) {
+            assert!(
+                step.starts_with("SEARCH ") && step.ends_with(expected),
+                "{sql}: {steps:?}"
+            );
+        }
+    }
+}
+
+/// How many steps the database takes for `run`, on the one connection of
+/// `store`.
+async fn steps_of(store: &SqliteStorage, run: impl Future<Output = ()>) -> usize {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = steps.clone();
+    let mut db = store.pool.acquire().await.unwrap();
+    db.lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(1, move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+    drop(db);
+    run.await;
+    let mut db = store.pool.acquire().await.unwrap();
+    db.lock_handle().await.unwrap().remove_progress_handler();
+    steps.load(Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn a_count_takes_as_long_in_front_of_ten_thousand_tasks_as_of_a_few_hundred() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let mut taken = Vec::new();
+    // Four lines, first with 200 tasks each and then with 2,500.
+    for (from, to) in [(0, 799), (800, 9_999)] {
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO tasks (id, kind, state, revision, profile, place, class, queued_at,
+                                created_at, updated_at)
+             SELECT printf('t%05d', i), 'classify', 'queued', 'rev-1', 'normal',
+                    iif(i % 2, 'any', 'main'), iif(i / 2 % 2, 'bulk', 'interactive'), i, 0, 0
+             FROM n",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let count = steps_of(&store, async {
+            let counts = store.waiting_counts(100).await.unwrap();
+            let tasks: Vec<u32> = counts.iter().map(|count| count.tasks).collect();
+            assert_eq!(tasks, [101; 4]);
+        });
+        taken.push(count.await);
+    }
+    assert!(taken[0] > 400, "{taken:?}");
+    assert!(taken[1] < taken[0] + taken[0] / 10, "{taken:?}");
 }

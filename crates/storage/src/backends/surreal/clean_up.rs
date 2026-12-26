@@ -1,10 +1,12 @@
 //! What the clean-up finds in the line. The trait methods are in `line.rs`.
 
+use std::ops::Range;
+
 use surrealdb::types::{Datetime, SurrealValue, Value};
 
 use super::SurrealStorage;
-use super::dto::FoundAtRow;
-use crate::dto::FoundCursor;
+use super::dto::{FoundAtRow, FoundClaimRow};
+use crate::dto::{Found, FoundCursor, HeldClaim};
 use crate::error::{Result, StorageError};
 use crate::ext::SurrealDatetimeExt;
 
@@ -91,12 +93,21 @@ pub(super) const WAITING_KINDS: &str =
     "SELECT kind, judge, revision FROM tasks WHERE state = 'queued'
      GROUP BY kind, judge, revision";
 
-/// `;` is the character after `:`.
-pub(super) const HELD_BY_MAINS: &str = concat!(
+/// A held task whose holder is one of `Holder::texts_of_mains` or
+/// `Holder::texts_of_helper`, from `$from` to before `$to`.
+macro_rules! held_by {
+    () => {
+        "state = 'processing' AND claim != NONE AND claimed_by >= $from AND claimed_by < $to"
+    };
+}
+pub(super) use held_by;
+
+pub(super) const HELD_BY: &str = concat!(
     "SELECT 0 AS found_at, ",
     claim_fields!(),
-    " FROM tasks WHERE state = 'processing' AND claim != NONE
-        AND claimed_by >= 'main:' AND claimed_by < 'main;' ORDER BY task_id"
+    " FROM tasks WHERE ",
+    held_by!(),
+    " ORDER BY task_id"
 );
 
 /// One block, so no task ends between the reads and the write. Each state is
@@ -134,9 +145,21 @@ impl SurrealStorage {
         Self::each_found::<R, T>(rows)
     }
 
+    /// The claims whose holder is one of `holders`, by task id.
+    pub(super) async fn held_by_any(&self, holders: Range<String>) -> Result<Vec<HeldClaim>> {
+        let rows: Vec<Value> = self
+            .db
+            .query(HELD_BY)
+            .bind(("from", holders.start))
+            .bind(("to", holders.end))
+            .await?
+            .take(0)?;
+        Ok(Found::readable(Self::each_found::<FoundClaimRow, _>(rows)?))
+    }
+
     /// Reads each row on its own: as one list, a row that can't be read would
     /// hide all others.
-    pub(super) fn each_found<R, T>(rows: Vec<Value>) -> Result<Vec<(FoundCursor, Result<T>)>>
+    fn each_found<R, T>(rows: Vec<Value>) -> Result<Vec<(FoundCursor, Result<T>)>>
     where
         R: SurrealValue,
         T: TryFrom<R, Error = StorageError>,

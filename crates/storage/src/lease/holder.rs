@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
 
 /// Who holds a task's claim. Its text is stored in `claimed_by`:
@@ -9,6 +10,20 @@ pub enum Holder {
     Main { name: String, process: String },
     /// A helper, through a main; `session` is new each time it joins.
     Helper { name: String, session: String },
+}
+
+impl Holder {
+    /// From the first text of a main to before the first one behind them: `;`
+    /// is the character after `:`.
+    pub(crate) fn texts_of_mains() -> Range<String> {
+        "main:".to_string().."main;".to_string()
+    }
+
+    /// The texts of every session of the helper `name`, as a range: `0` is the
+    /// character after `/`. So `gpu-10` isn't in that of `gpu-1`.
+    pub(crate) fn texts_of_helper(name: &str) -> Range<String> {
+        format!("helper:{name}/")..format!("helper:{name}0")
+    }
 }
 
 impl FromStr for Holder {
@@ -60,6 +75,31 @@ impl std::error::Error for ParseHolderError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_of_texts_holds_every_holder_it_is_about_and_no_other() {
+        let mains = Holder::texts_of_mains();
+        let gpu_1 = Holder::texts_of_helper("gpu-1");
+        for (text, a_main, of_gpu_1) in [
+            ("main:a/p1", true, false),
+            ("main:gpu-1/p1", true, false),
+            ("main:", true, false),
+            ("main", false, false),
+            ("mains:a/p1", false, false),
+            ("helper:gpu-1/s1", false, true),
+            ("helper:gpu-1/~", false, true),
+            ("helper:gpu-1", false, false),
+            ("helper:gpu-10/s1", false, false),
+            ("helper:gpu-1.b/s1", false, false),
+            ("helper:gpu-1-b/s1", false, false),
+            ("helper:gpu-2/s1", false, false),
+            ("", false, false),
+        ] {
+            let text = text.to_string();
+            assert_eq!(mains.contains(&text), a_main, "{text}");
+            assert_eq!(gpu_1.contains(&text), of_gpu_1, "{text}");
+        }
+    }
 
     #[test]
     fn a_holder_reads_back_from_its_text_also_with_dots_and_dashes_in_the_name() {

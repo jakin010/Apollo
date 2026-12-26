@@ -1,18 +1,21 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
+use apollo_domain::subject::JudgeName;
+
 use crate::TaskLease;
 use crate::dto::{
     Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
-    LineView, OverdueTask, Renewed, TiedTask, WaitingKind, WaitingTask,
+    LineView, OverdueTask, Renewed, TiedTask, WaitingCount, WaitingKind, WaitingTask,
 };
 use crate::error::Result;
 
-/// The line: the tasks that wait at a place, taking them, and what a holder
-/// does with its claim. A task waits exactly when it is `Queued`, and then
-/// nobody holds it; a claim counts only while it is `Processing`. Every time is
-/// the database's.
+/// The line: the tasks that wait at a place, taking them, what a holder does
+/// with its claim, and how much waits and is held. A task waits exactly when it
+/// is `Queued`, and then nobody holds it; a claim counts only while it is
+/// `Processing`. Every time is the database's.
 ///
 /// The position and the end time of a task never change here.
 ///
@@ -145,4 +148,40 @@ pub trait LineStore: Send + Sync {
     /// Ties every unfinished task that is tied to another main to the main
     /// `name`, and returns how many. Doesn't count as a change to the task.
     async fn retie_all(&self, name: &str) -> Result<u64>;
+
+    /// How much waits in each line that holds a task, by place and class. In a
+    /// line, Classify and judge tasks each count up to `limit` + 1, so the
+    /// answer tells for each whether it is over the limit. A line whose name
+    /// can't be read is left out, and logged.
+    ///
+    /// On SurrealDB the lines are counted one after the other: a task that
+    /// changes its line meanwhile can count twice or not at all.
+    async fn waiting_counts(&self, limit: u32) -> Result<Vec<WaitingCount>>;
+
+    /// The unfinished tasks of `judge`, waiting and held ones, up to
+    /// `limit` + 1.
+    async fn unfinished_of(&self, judge: &JudgeName, limit: u32) -> Result<u32>;
+
+    /// The waiting tasks of `judge`, up to `limit` + 1.
+    async fn waiting_of_judge(&self, judge: &JudgeName, limit: u32) -> Result<u32>;
+
+    /// How many tasks the helper `name` holds, over all its sessions. A claim
+    /// that has run out counts until it is freed.
+    async fn held_by(&self, name: &str) -> Result<u32>;
+
+    /// The claims [`held_by`](Self::held_by) counts, by task id. One whose row
+    /// can't be read is left out, and logged.
+    async fn claims_of(&self, name: &str) -> Result<Vec<HeldClaim>>;
+
+    /// How many tasks stand in front of the task `id` at the same place and in
+    /// the same class, up to [`WaitingTask::LAST_POSITION`]. Which of them a
+    /// machine may take plays no part. 0 for a task that doesn't wait.
+    async fn position(&self, id: &str) -> Result<u32>;
+
+    /// The upload files the unfinished tasks tied to the main `name` read, one
+    /// for each such task, in no order. Other local files aren't in it.
+    ///
+    /// Fails when the stored input of such an upload can't be read: what isn't
+    /// in the answer may be removed.
+    async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>>;
 }

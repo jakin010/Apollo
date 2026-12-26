@@ -1,29 +1,31 @@
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
-use apollo_domain::SystemTimeExt;
 use apollo_domain::place::Place;
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::WorkClass;
+use apollo_domain::{Input, SystemTimeExt};
 
 use super::SqliteStorage;
 use super::bind::Bind;
 use super::clean_up::{
-    CANCELLED_WAITING, HELD_BY_MAINS, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL,
-    TIED_TO_GONE, WAITING_KINDS, WAITING_OF, claim_from, lapsed_from, tied_from, waiting_from,
+    CANCELLED_WAITING, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL, TIED_TO_GONE,
+    WAITING_KINDS, WAITING_OF, claim_from, lapsed_from, tied_from, waiting_from,
 };
 use super::clock::now_ms;
-use crate::TaskLease;
+use super::counts::{COUNT_HELD_BY, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE};
 use crate::dto::{
     Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
-    LineView, OverdueTask, Renewed, TiedTask, WaitingKind, WaitingTask,
+    LineView, OverdueTask, Renewed, TiedTask, WaitingCount, WaitingKind, WaitingTask,
 };
 use crate::error::Result;
-use crate::ext::StoredIntExt;
+use crate::ext::{InputExt, StoredIntExt};
 use crate::store::LineStore;
+use crate::{Holder, TaskLease};
 
 /// What entered the line in the last 20 s, in front of ?3. Every write that
 /// puts a task into the line sets `lease_until` to now or later, so its index
@@ -412,11 +414,7 @@ impl LineStore for SqliteStorage {
     }
 
     async fn held_by_mains(&self) -> Result<Vec<HeldClaim>> {
-        let rows = sqlx::query(HELD_BY_MAINS).fetch_all(&self.pool).await?;
-        rows.iter()
-            .map(|row| Ok((FoundCursor::new(0, row.try_get("id")?), claim_from(row))))
-            .collect::<Result<_>>()
-            .map(Found::readable)
+        self.held_by_any(Holder::texts_of_mains()).await
     }
 
     async fn retie_all(&self, name: &str) -> Result<u64> {
@@ -425,6 +423,71 @@ impl LineStore for SqliteStorage {
             .execute(&self.pool)
             .await?;
         Ok(tied.rows_affected())
+    }
+
+    async fn waiting_counts(&self, limit: u32) -> Result<Vec<WaitingCount>> {
+        // One transaction, so a task that changes its line counts once.
+        let mut tx = self.pool.begin().await?;
+        let mut counts = Vec::new();
+        let mut last = (String::new(), String::new());
+        while let Some((line, count)) = Self::count_next_line(&mut tx, &last, limit).await? {
+            counts.extend(count);
+            last = line;
+        }
+        tx.commit().await?;
+        Ok(counts)
+    }
+
+    async fn unfinished_of(&self, judge: &JudgeName, limit: u32) -> Result<u32> {
+        sqlx::query_scalar::<_, i64>(UNFINISHED_OF)
+            .bind(judge.as_str())
+            .bind(WaitingCount::most(limit))
+            .fetch_one(&self.pool)
+            .await?
+            .stored()
+    }
+
+    async fn waiting_of_judge(&self, judge: &JudgeName, limit: u32) -> Result<u32> {
+        sqlx::query_scalar::<_, i64>(WAITING_OF_JUDGE)
+            .bind(judge.as_str())
+            .bind(WaitingCount::most(limit))
+            .fetch_one(&self.pool)
+            .await?
+            .stored()
+    }
+
+    async fn held_by(&self, name: &str) -> Result<u32> {
+        let holders = Holder::texts_of_helper(name);
+        sqlx::query_scalar::<_, i64>(COUNT_HELD_BY)
+            .bind(holders.start)
+            .bind(holders.end)
+            .fetch_one(&self.pool)
+            .await?
+            .stored()
+    }
+
+    async fn claims_of(&self, name: &str) -> Result<Vec<HeldClaim>> {
+        self.held_by_any(Holder::texts_of_helper(name)).await
+    }
+
+    async fn position(&self, id: &str) -> Result<u32> {
+        sqlx::query_scalar::<_, i64>(POSITION)
+            .bind(id)
+            .bind(WaitingTask::LAST_POSITION)
+            .fetch_one(&self.pool)
+            .await?
+            .stored()
+    }
+
+    async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>> {
+        let inputs: Vec<(String, String)> = sqlx::query_as(UPLOADS_OF)
+            .bind(name)
+            .fetch_all(&self.pool)
+            .await?;
+        inputs
+            .iter()
+            .map(|(id, spec)| Input::stored_upload(id, spec))
+            .collect()
     }
 }
 
