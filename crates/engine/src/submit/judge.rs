@@ -1,6 +1,7 @@
 use std::fmt;
 
 use apollo_config::Config;
+use apollo_domain::place::Place;
 use apollo_domain::subject::{AttributeValue, Subject};
 use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::dto::{NewJudge, OwnerScope, TaskInput, TaskSpec};
@@ -76,6 +77,7 @@ impl Submit {
 
         let task = Task {
             class: WorkClass::Bulk,
+            place: Place::Main,
             judge: Some(name),
             request_id,
             request_hash: Some(request_hash.into()),

@@ -14,14 +14,14 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
-    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskInput,
-    TaskPage, TaskQuery, TaskRef, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge, Node,
+    OwnerScope, PendingEvent, Renewal, RequestMatch, SeenNode, SharedKey, SourceHead, SourceStep,
+    TaskInput, TaskPage, TaskQuery, TaskRef, Update,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
-    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
-    TaskRefStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, NodeStore, OutboxStore,
+    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
+    TaskInputStore, TaskRefStore, TaskStore,
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
@@ -499,6 +499,27 @@ impl LeaseStore for Stalled {
     }
     async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
         self.call("release_claims", self.inner.release_claims(held))
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl NodeStore for Stalled {
+    async fn put_node(&self, node: &Node) -> Result<bool, StorageError> {
+        self.call("put_node", self.inner.put_node(node)).await
+    }
+    async fn join_node(&self, node: &Node) -> Result<(), StorageError> {
+        self.call("join_node", self.inner.join_node(node)).await
+    }
+    async fn stop_node(&self, name: &str, process: &str) -> Result<bool, StorageError> {
+        self.call("stop_node", self.inner.stop_node(name, process))
+            .await
+    }
+    async fn nodes(&self) -> Result<Vec<SeenNode>, StorageError> {
+        self.call("nodes", self.inner.nodes()).await
+    }
+    async fn remove_old_nodes(&self) -> Result<u64, StorageError> {
+        self.call("remove_old_nodes", self.inner.remove_old_nodes())
             .await
     }
 }

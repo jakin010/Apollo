@@ -475,3 +475,59 @@ async fn a_plain_create_and_finish_read_back_on_every_backend() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_scratch_sets_back_a_tasks_position_and_when_a_machine_was_seen() {
+    let sqlite = SqliteScratch::create().await;
+    claimed_task(sqlite.store().as_ref(), "t1").await;
+    sqlx::query(
+        "INSERT INTO nodes (name, kind, place, process, last_seen)
+         VALUES ('main-b', 'main', 'main', 'p1', 0)",
+    )
+    .execute(sqlite.pool())
+    .await
+    .unwrap();
+    sqlite.set_queued_at("t1", AGO).await;
+    sqlite.set_last_seen("main-b", AGO).await;
+    let ago: (i64, i64) = sqlx::query_as(
+        "SELECT unixepoch() - queued_at / 1000, unixepoch() - last_seen / 1000 FROM tasks, nodes",
+    )
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    let expected = AGO.as_secs() as i64;
+    for ago in [ago.0, ago.1] {
+        assert!((expected..expected + 60).contains(&ago), "{ago}");
+    }
+
+    let Some(surreal) = SurrealScratch::create().await else {
+        return;
+    };
+    surreal
+        .remove_after(async {
+            claimed_task(surreal.store().as_ref(), "t1").await;
+            surreal
+                .client()
+                .query("CREATE type::record('nodes', 'main-b') SET name = 'main-b'")
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+            surreal.set_queued_at("t1", AGO).await;
+            surreal.set_last_seen("main-b", AGO).await;
+            let ago: Vec<i64> = surreal
+                .client()
+                .query(
+                    "RETURN [duration::secs(time::now() - tasks:t1.queued_at),
+                             duration::secs(time::now() - type::record('nodes', 'main-b').last_seen)]",
+                )
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            assert_eq!(ago.len(), 2);
+            for ago in ago {
+                assert!((expected..expected + 60).contains(&ago), "{ago}");
+            }
+        })
+        .await;
+}

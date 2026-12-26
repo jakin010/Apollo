@@ -665,3 +665,29 @@ fn a_deadline_error_names_at_least_one_second() {
         assert_eq!(task.deadline_error().message, "the deadline of 1 s passed");
     }
 }
+
+#[test]
+fn an_upload_and_a_local_main_source_or_fallback_read_the_local_disk() {
+    let url = |main: &str, fallback: Option<&str>| Url {
+        main: main.into(),
+        fallback: fallback.map(str::to_string),
+    };
+    let web = "https://example.com/a";
+    for (input, local) in [
+        (
+            Input::Bytes {
+                path: "/uploads/a".into(),
+                kind: MediaKind::Text,
+            },
+            true,
+        ),
+        (Input::Image(url("/media/a.png", None)), true),
+        (Input::Video(url("file:///media/a.mp4", Some(web))), true),
+        (Input::Audio(url(web, Some("a.wav"))), true),
+        (Input::Image(url(web, None)), false),
+        (Input::Video(url(web, Some("ftp://example.com/a"))), false),
+        (Input::Text("file:///media/a.png".into()), false),
+    ] {
+        assert_eq!(input.reads_local_disk(), local, "{input:?}");
+    }
+}

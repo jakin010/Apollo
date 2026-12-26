@@ -9,9 +9,13 @@
 mod claim_mode;
 mod delivery;
 mod fence;
+mod holder;
 mod lease;
+mod task_lease;
 
 pub use claim_mode::ClaimMode;
 pub use delivery::Delivery;
 pub use fence::Fence;
+pub use holder::{Holder, ParseHolderError};
 pub use lease::Lease;
+pub use task_lease::TaskLease;

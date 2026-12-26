@@ -25,7 +25,7 @@ use crate::{Delivery, Fence, Lease};
 /// The columns [`task_from`] reads.
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
     metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at,
-    judge, class, deadline_at";
+    judge, class, deadline_at, place";
 
 /// The assignments that make a row of `tasks` a tombstone; binds the time now.
 /// A Judge's request hash is keyed, so it stays.
@@ -33,6 +33,7 @@ pub(super) const SET_TOMBSTONE: &str = "state = 'deleted',
     request_hash = CASE kind WHEN 'judge' THEN request_hash END,
     metadata_json = NULL, error = NULL, threshold_version = NULL, claim = NULL,
     claimed_by = NULL, lease_until = NULL, pin = NULL, deadline_at = NULL,
+    place = 'any', queued_at = NULL, progressed = 0, run_on = NULL,
     finished_at = NULL, updated_at = ?";
 
 #[async_trait]
@@ -51,11 +52,13 @@ impl TaskStore for SqliteStorage {
                 (id, kind, owner, request_id, request_hash, state, revision, profile,
                  metadata_json, attempts, error, threshold_version, claim, claimed_by,
                  lease_until, pin, created_at, updated_at, finished_at, judge, class,
-                 subject_key_hash, secret_id, deadline_at)
+                 subject_key_hash, secret_id, place, queued_at, deadline_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                      CASE WHEN ? IS NULL THEN NULL ELSE ",
             now_ms!(),
-            " + ? END, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            " + ? END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            now_ms!(),
+            ", ",
             // `NULL` without a deadline.
             now_ms!(),
             " + ?)"
@@ -84,6 +87,7 @@ impl TaskStore for SqliteStorage {
         .bind(task.class.as_str())
         .bind(judge.map(|j| j.subject_key_hash.as_str()))
         .bind(judge.map(|j| j.secret_id.as_str()))
+        .bind(task.place.to_string())
         .bind(judge.map(NewJudge::deadline_ms))
         .execute(&mut *tx)
         .await
@@ -491,6 +495,7 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
     let threshold_version: Option<i64> = row.try_get("threshold_version")?;
     let judge: Option<String> = row.try_get("judge")?;
     let class: String = row.try_get("class")?;
+    let place: String = row.try_get("place")?;
     let deadline_at: Option<i64> = row.try_get("deadline_at")?;
     let attempts: i64 = row.try_get("attempts")?;
     Ok(Task {
@@ -502,6 +507,7 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
         revision: row.try_get("revision")?,
         profile: profile.parse::<RunProfile>()?,
         class: class.parse()?,
+        place: place.parse()?,
         judge: judge.map(JudgeName::try_from).transpose()?,
         deadline_at: deadline_at.map(Task::deadline_from_stored),
         metadata: Task::metadata_from_stored(&id, metadata.as_deref())?,

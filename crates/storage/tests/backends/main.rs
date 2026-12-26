@@ -14,11 +14,13 @@ mod auth;
 mod blocklist;
 mod cache;
 mod deletes;
+mod indexes;
 mod judge_deletes;
 mod judge_reads;
 mod judges;
 mod leases;
 mod migration;
+mod nodes;
 mod open;
 mod outbox;
 mod results;
@@ -175,7 +177,7 @@ fn schema_tables(backend: &Backend) -> BTreeSet<String> {
     [
         "tasks", "task_inputs", "revisions", "results", "samples", "outbox", "judgements",
         "task_refs", "subject_secret", "cache", "url_cache", "auth_key", revocations, "pdq_list",
-        "pdq_entry",
+        "pdq_entry", "nodes", "database_form",
     ]
     .iter()
     .map(ToString::to_string)
@@ -204,7 +206,7 @@ async fn the_store_can_be_shared_across_threads() {
 }
 
 #[tokio::test]
-async fn sqlite_tables_have_their_keys_and_tasks_has_the_judge_columns() {
+async fn sqlite_tables_have_their_keys_and_tasks_has_the_columns_of_judges_and_the_line() {
     on_every_backend(|backend| async move {
         let Raw::Sqlite { pool, .. } = &backend.raw else {
             return;
@@ -221,6 +223,8 @@ async fn sqlite_tables_have_their_keys_and_tasks_has_the_judge_columns() {
             ("subject_secret", &["slot"]),
             ("cache", &["content_hash", "model", "sr1"]),
             ("url_cache", &["url_hash", "model", "sr1"]),
+            ("nodes", &["name"]),
+            ("database_form", &["slot"]),
         ] {
             let columns: Vec<String> = sqlx::query_scalar(
                 "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk",
@@ -238,13 +242,27 @@ async fn sqlite_tables_have_their_keys_and_tasks_has_the_judge_columns() {
         .fetch_all(pool)
         .await
         .unwrap();
-        for column in ["judge", "class", "subject_key_hash", "secret_id"] {
+        for column in [
+            "judge", "class", "subject_key_hash", "secret_id", "place", "queued_at", "started",
+            "progressed", "run_on",
+        ] {
             assert!(
                 columns.iter().any(|(t, c)| t == "tasks" && c == column),
                 "`tasks` has no column `{column}`"
             );
         }
-        assert!(!columns.iter().any(|(_, c)| c == "judge_revision"));
+        assert!(
+            columns
+                .iter()
+                .any(|(t, c)| t == "results" && c == "made_by")
+        );
+        // What later forms bring.
+        for later in [
+            "judge_revision", "cancel_reason", "result_order", "subject_version", "follow_up",
+            "follows",
+        ] {
+            assert!(!columns.iter().any(|(_, c)| c == later), "{later}");
+        }
     })
     .await;
 }
@@ -318,6 +336,7 @@ async fn surreal_record_ids_have_the_shape_of_the_tables_keys() {
             ("subject_secret", "'current'", "'other'"),
             ("cache", "['c', 'm', 'r']", "'c'"),
             ("url_cache", "['u', 'm', 'r']", "['u', 'm', 'r', 'x']"),
+            ("nodes", "'n1'", "['n1']"),
         ] {
             let create =
                 |id: &str| format!("CREATE type::record('{table}', {id}) SET probe = true");

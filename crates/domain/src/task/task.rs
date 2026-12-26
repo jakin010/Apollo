@@ -7,6 +7,7 @@ use super::{
     ErrorKind, RequestKey, RunProfile, StepResult, TaskError, TaskKind, TaskState, WorkClass,
 };
 use crate::judgement::Judgement;
+use crate::place::Place;
 use crate::plan::StepName;
 use crate::subject::{FieldName, JudgeName};
 
@@ -33,6 +34,9 @@ pub struct Task {
     pub profile: RunProfile,
     #[serde(default)]
     pub class: WorkClass,
+    /// Where its next unfinished stage may run.
+    #[serde(default)]
+    pub place: Place,
     /// The judge a Judge task runs.
     pub judge: Option<JudgeName>,
     /// Unix seconds. A Judge task that has not finished by then fails.
@@ -67,7 +71,7 @@ pub struct Task {
 
 impl Task {
     /// A freshly submitted interactive task: queued, with no results,
-    /// metadata, idempotency key, judge or deadline (set those fields directly
+    /// metadata, idempotency key, judge or deadline, at any place (set those fields directly
     /// if needed). Storage fills in the timestamps.
     pub fn new(
         id: impl Into<String>, kind: TaskKind, revision: impl Into<String>, profile: RunProfile,
@@ -83,6 +87,7 @@ impl Task {
             revision: revision.into(),
             profile,
             class: WorkClass::default(),
+            place: Place::default(),
             judge: None,
             deadline_at: None,
             metadata: BTreeMap::new(),
@@ -141,6 +146,7 @@ impl fmt::Debug for Task {
             revision,
             profile,
             class,
+            place,
             judge,
             deadline_at,
             metadata,
@@ -165,6 +171,7 @@ impl fmt::Debug for Task {
             .field("revision", revision)
             .field("profile", profile)
             .field("class", class)
+            .field("place", &format_args!("{place}"))
             .field("judge", judge)
             .field("deadline_at", deadline_at)
             .field("metadata", &metadata.len())

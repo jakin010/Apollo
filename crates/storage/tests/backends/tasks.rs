@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use apollo_domain::place::Place;
 use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url, WorkClass};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::SurrealStorage;
@@ -1213,6 +1214,121 @@ async fn a_cancel_racing_a_finish_never_overwrites_it() {
             let (requested, _) = cancel_flag(&backend, &id).await;
             assert!(!requested || marked, "{} {id}", backend.name);
         }
+    })
+    .await;
+}
+
+/// Of the task `id`: `place`, whether it has a position within a minute of the
+/// database's now, `started`, `progressed`, and whether `run_on` is set.
+async fn line_columns(backend: &Backend, id: &str) -> (String, bool, bool, bool, bool) {
+    match &backend.raw {
+        Raw::Sqlite { pool, .. } => sqlx::query_as(
+            "SELECT place,
+                    COALESCE(abs(queued_at - unixepoch('subsec') * 1000) < 60000, 0),
+                    started, progressed, run_on IS NOT NULL
+             FROM tasks WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        Raw::Surreal { client, .. } => {
+            let mut resp = client
+                .query(
+                    "LET $t = type::record('tasks', $id);
+                     RETURN $t.place;
+                     RETURN [$t.queued_at != NONE AND time::now() - $t.queued_at < 1m,
+                             $t.started, $t.progressed, $t.run_on != NONE]",
+                )
+                .bind(("id", id.to_string()))
+                .await
+                .unwrap();
+            let place: Option<String> = resp.take(1).unwrap();
+            let flags: Vec<bool> = resp.take(2).unwrap();
+            (place.unwrap(), flags[0], flags[1], flags[2], flags[3])
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_task_has_its_place_and_a_position_in_the_line() {
+    on_every_backend(|backend| async move {
+        for place in ["any", "main", "prefer:gpu", "only:gpu-1"] {
+            let task = Task {
+                place: place.parse().unwrap(),
+                ..task(place, None, None)
+            };
+            backend
+                .store
+                .create_plain(&task, Input::Text("t".into()), None)
+                .await;
+            assert_eq!(
+                line_columns(&backend, place).await,
+                (place.to_string(), true, false, false, false),
+                "{}",
+                backend.name
+            );
+            let read = backend.store.get_task(place).await.unwrap().unwrap();
+            assert_eq!(read.place, task.place, "{}", backend.name);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_place_that_is_none_is_corrupt_data_that_names_it() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        store
+            .create_plain(&task("t1", None, None), Input::Text("t".into()), None)
+            .await;
+        backend
+            .execute(
+                "UPDATE tasks SET place = 'only:main' WHERE id = 't1'",
+                "UPDATE tasks:t1 SET place = 'only:main'",
+            )
+            .await;
+        let error = store.get_task("t1").await.unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Corrupt(message) if message.contains("`only:main`")),
+            "{}: {error}",
+            backend.name
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deleted_task_has_the_place_any_and_no_position() {
+    on_every_backend(|backend| async move {
+        let store = &*backend.store;
+        let waiting = Task {
+            place: "only:gpu".parse().unwrap(),
+            ..task("t1", None, None)
+        };
+        store
+            .create_plain(&waiting, Input::Text("t".into()), None)
+            .await;
+        backend
+            .execute(
+                "UPDATE tasks SET progressed = 1, run_on = 'only:gpu' WHERE id = 't1'",
+                "UPDATE tasks:t1 SET progressed = true, run_on = 'only:gpu'",
+            )
+            .await;
+        assert!(store.delete_task("t1").await.unwrap().unwrap().deleted_now);
+        assert_eq!(
+            line_columns(&backend, "t1").await,
+            ("any".to_string(), false, false, false, false),
+            "{}",
+            backend.name
+        );
+        let tomb = store.get_task("t1").await.unwrap().unwrap();
+        assert_eq!(
+            (tomb.state, tomb.place),
+            (TaskState::Deleted, Place::Any),
+            "{}",
+            backend.name
+        );
     })
     .await;
 }

@@ -510,3 +510,73 @@ async fn cache_purge_drops_only_stale_entries() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn an_untied_local_file_is_tied_to_the_main_that_opens_the_file_also_after_an_update_without_a_name()
+ {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let url = |main: &str, fallback: Option<&str>| {
+        Input::Image(Url {
+            main: main.into(),
+            fallback: fallback.map(str::to_string),
+        })
+    };
+    let web = "https://example.com/a.png";
+    for (id, input, pin) in [
+        ("main", url("/media/a.png", None), None),
+        ("fallback", url(web, Some("file:///media/a.png")), None),
+        ("claimed", url("a.png", None), None),
+        ("web", url(web, Some(web)), None),
+        ("text", Input::Text("/media/a.png".into()), None),
+        ("tied", url("/media/a.png", None), Some("main-b")),
+        ("finished", url("/media/a.png", None), None),
+    ] {
+        let task = Task::new(id, TaskKind::Classify, "r", RunProfile::Normal, None);
+        let claim = (id == "claimed").then(|| lease("claim-1"));
+        store
+            .create_task(&task, &TaskInput::new(input), None, claim.as_ref(), pin)
+            .await
+            .unwrap();
+    }
+    let done = Finish::new(TaskState::Completed);
+    let finished = store.finish_task("finished", Fence::Unchecked, Delivery::Off, &done);
+    assert_eq!(finished.await.unwrap(), Finished::Written);
+    // Form 1 has no number.
+    sqlx::query("DELETE FROM database_form")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    // A command updates the file; it has no name.
+    store.migrate().await.unwrap();
+    let ties: i64 = sqlx::query_scalar("SELECT COUNT(pin) FROM tasks")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(ties, 1);
+    store.migrate_as(Some("main-a")).await.unwrap();
+    // A tie stays.
+    store.migrate_as(Some("main-c")).await.unwrap();
+    let tied: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, pin FROM tasks ORDER BY id")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    let tied: Vec<(&str, Option<&str>)> = tied
+        .iter()
+        .map(|(id, pin)| (id.as_str(), pin.as_deref()))
+        .collect();
+    assert_eq!(
+        tied,
+        [
+            ("claimed", Some("main-a")),
+            ("fallback", Some("main-a")),
+            ("finished", None),
+            ("main", Some("main-a")),
+            ("text", None),
+            ("tied", Some("main-b")),
+            ("web", None),
+        ]
+    );
+}

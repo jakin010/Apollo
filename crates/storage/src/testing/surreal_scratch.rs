@@ -199,6 +199,42 @@ impl SurrealScratch {
         assert_eq!(passed.len(), 1, "the task record");
     }
 
+    /// Set a task's position in the line to `ago` ago on the database clock, as
+    /// if it had been accepted then.
+    pub async fn set_queued_at(&self, task_id: &str, ago: Duration) {
+        let moved: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET queued_at = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("setting a task's position")
+            .take(0)
+            .expect("setting a task's position");
+        assert_eq!(moved.len(), 1, "the task record");
+    }
+
+    /// Set when the machine `name` was last seen to `ago` ago on the database
+    /// clock.
+    pub async fn set_last_seen(&self, name: &str, ago: Duration) {
+        let seen: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('nodes', $name) SET last_seen = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("name", name.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("setting when a machine was last seen")
+            .take(0)
+            .expect("setting when a machine was last seen");
+        assert_eq!(seen.len(), 1, "the machine's record");
+    }
+
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and
     /// whether it is still running on the database clock.
     pub async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {

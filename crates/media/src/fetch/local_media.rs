@@ -93,7 +93,7 @@ impl LocalMedia {
     /// Whether `src` names a file on this machine (`file://` or a bare path)
     /// rather than a URL to download: as [`Self::fetch`] resolves it.
     pub fn is_local_source(src: &str) -> bool {
-        src.starts_with("file://") || !src.contains("://")
+        Url::is_local_source(src)
     }
 
     pub(super) async fn resolve(src: &str, limits: &FetchLimits) -> Result<Self, MediaError> {

@@ -4,7 +4,6 @@ use std::time::Instant;
 use apollo_config::Config;
 use apollo_domain::Input;
 use apollo_domain::task::Task;
-use apollo_media::LocalMedia;
 use apollo_storage::dto::{NewJudge, TaskInput};
 use apollo_storage::{Lease, StorageError};
 
@@ -30,17 +29,8 @@ impl Stored {
     /// Whether the run may read a file on this node's disk, which no other
     /// node may have: an upload, or a local file as main source or fallback.
     fn reads_this_disk(&self) -> bool {
-        match self.input.input.as_input() {
-            Some(Input::Bytes { .. }) => true,
-            Some(Input::Image(url) | Input::Video(url) | Input::Audio(url)) => {
-                LocalMedia::is_local_source(&url.main)
-                    || url
-                        .fallback
-                        .as_deref()
-                        .is_some_and(LocalMedia::is_local_source)
-            }
-            Some(Input::Text(_)) | None => false,
-        }
+        let input = self.input.input.as_input();
+        input.is_some_and(Input::reads_local_disk)
     }
 }
 

@@ -51,6 +51,16 @@ pub enum StorageError {
     #[error("the write kept conflicting with concurrent writes: {0}")]
     Contended(String),
 
+    /// A newer Apollo has updated the database.
+    #[error("the database has form {form}, this Apollo knows {known}")]
+    DatabaseTooNew { form: u32, known: u32 },
+
+    /// An update of the database needs every other main stopped.
+    #[error(
+        "the database can't be updated to form {form} while `{main}` is running; stop it first"
+    )]
+    DatabaseInUse { form: u32, main: String },
+
     #[error("unsupported backend '{0}' (not implemented in this version)")]
     UnsupportedBackend(String),
 }
@@ -121,6 +131,12 @@ impl From<apollo_domain::task::ParseTaskKindError> for StorageError {
 
 impl From<apollo_domain::task::ParseWorkClassError> for StorageError {
     fn from(e: apollo_domain::task::ParseWorkClassError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::place::ParsePlaceError> for StorageError {
+    fn from(e: apollo_domain::place::ParsePlaceError) -> Self {
         Self::Corrupt(e.to_string())
     }
 }

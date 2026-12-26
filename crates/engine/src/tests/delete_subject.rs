@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use apollo_config::CacheConfig;
 use apollo_domain::judgement::{Coverage, Judgement};
+use apollo_domain::place::Place;
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::subject::{
@@ -1037,7 +1038,8 @@ async fn no_table_and_not_the_database_file_holds_anything_of_a_deleted_subject(
             [
                 "id", "kind", "owner", "state", "created_at", "updated_at", "judge", "class",
                 "revision", "profile", "attempts", "request_id", "request_hash",
-                "subject_key_hash", "secret_id", "cancel_requested", "changes",
+                "subject_key_hash", "secret_id", "cancel_requested", "changes", "place", "started",
+                "progressed",
             ]
             .map(String::from),
         );
@@ -1048,6 +1050,7 @@ async fn no_table_and_not_the_database_file_holds_anything_of_a_deleted_subject(
             let tomb = store.get_task(id).await.unwrap().unwrap();
             let kept = Task {
                 state: TaskState::Deleted,
+                place: Place::Any,
                 metadata: BTreeMap::new(),
                 error: None,
                 threshold_version: None,

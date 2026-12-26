@@ -106,16 +106,25 @@ pub(super) async fn expire(backend: &Backend, id: &str, ago: Duration) {
 async fn plant_state(backend: &Backend, id: &str, state: TaskState) {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => {
-            sqlx::query("UPDATE tasks SET state = ? WHERE id = ?")
-                .bind(state.as_str())
-                .bind(id)
-                .execute(pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE tasks SET state = ?1,
+                     place = CASE ?1 WHEN 'deleted' THEN 'any' ELSE place END,
+                     queued_at = CASE ?1 WHEN 'deleted' THEN NULL ELSE queued_at END
+                 WHERE id = ?2",
+            )
+            .bind(state.as_str())
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
         }
         Raw::Surreal { client, .. } => {
             client
-                .query("UPDATE type::record('tasks', $id) SET state = $state")
+                .query(
+                    "UPDATE type::record('tasks', $id) SET state = $state,
+                         place = IF $state = 'deleted' THEN 'any' ELSE place END,
+                         queued_at = IF $state = 'deleted' THEN NONE ELSE queued_at END",
+                )
                 .bind(("id", id.to_string()))
                 .bind(("state", state.as_str().to_string()))
                 .await

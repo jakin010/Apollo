@@ -6,9 +6,10 @@ use std::time::Duration;
 use apollo_config::{Backend, DatabaseConfig, SqliteConfig, SurrealdbConfig};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::StorageError;
-use apollo_storage::store::{Storage, connect_shared, open};
+use apollo_storage::store::{NodeStore, Storage, connect_shared, open, open_as};
 use apollo_storage::testing::{Dump, SqliteScratch, StorageTestExt, SurrealScratch};
 
+use super::nodes::main_node;
 use super::write_item_era_sqlite_table;
 
 fn sqlite_config(sqlite: SqliteConfig) -> DatabaseConfig {
@@ -76,6 +77,53 @@ async fn open_migrates_a_new_surreal_database() {
             assert_migrated(&*store).await;
             let again = open(&surreal_config(scratch.config())).await.unwrap();
             assert!(again.get_task("t1").await.unwrap().is_some());
+        })
+        .await;
+}
+
+/// A database of a lower form that the main `main-a` runs on opens for that
+/// main only.
+async fn assert_opens_for_its_own_main(config: &DatabaseConfig) {
+    for name in [None, Some("main-b")] {
+        let error = open_as(config, name).await.err().unwrap();
+        assert!(
+            matches!(&error, StorageError::DatabaseInUse { form: 2, main } if main == "main-a"),
+            "{error}"
+        );
+    }
+    let error = open(config).await.err().unwrap();
+    assert!(
+        matches!(error, StorageError::DatabaseInUse { .. }),
+        "{error}"
+    );
+    open_as(config, Some("main-a")).await.unwrap();
+    open(config).await.unwrap();
+}
+
+#[tokio::test]
+async fn open_as_updates_a_database_that_only_the_main_itself_runs_on() {
+    let scratch = SqliteScratch::create().await;
+    let main = main_node("main-a", "p1");
+    scratch.store().put_node(&main).await.unwrap();
+    sqlx::query("DELETE FROM database_form")
+        .execute(scratch.pool())
+        .await
+        .unwrap();
+    assert_opens_for_its_own_main(&sqlite_config(scratch.config())).await;
+
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            scratch.store().put_node(&main).await.unwrap();
+            scratch
+                .client()
+                .query("DELETE database_form")
+                .await
+                .and_then(surrealdb::IndexedResults::check)
+                .unwrap();
+            assert_opens_for_its_own_main(&surreal_config(scratch.config())).await;
         })
         .await;
 }

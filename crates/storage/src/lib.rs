@@ -1,7 +1,7 @@
 //! `apollo-storage` — persistence: the [`Storage`] store and its backends.
 //!
 //! [`Storage`] combines one trait per concern (tasks, inputs, sources,
-//! judgements, subjects, results, leases, the outbox, caches, samples,
+//! judgements, subjects, results, leases, the machines, the outbox, caches, samples,
 //! revisions, the blocklist, auth, the subject secret). `[database].backend`
 //! selects the backend at startup via [`open`]. SQLite and SurrealDB are
 //! implemented; Postgres is a future seam.
@@ -27,14 +27,14 @@ pub mod testing;
 pub use backends::{SqliteStorage, SurrealStorage};
 pub(crate) use dto::{ChangeCursor, PageCursor};
 pub use dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
-    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskCursor,
-    TaskInput, TaskPage, TaskQuery, TaskRef, TaskSpec, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge, Node,
+    NodeKind, OwnerScope, PendingEvent, Renewal, RequestMatch, Room, SeenNode, SharedKey,
+    SourceHead, SourceStep, TaskCursor, TaskInput, TaskPage, TaskQuery, TaskRef, TaskSpec, Update,
 };
 pub use error::StorageError;
-pub use lease::{ClaimMode, Delivery, Fence, Lease};
+pub use lease::{ClaimMode, Delivery, Fence, Holder, Lease, ParseHolderError, TaskLease};
 pub use store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
-    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
-    TaskRefStore, TaskStore, connect_shared, open,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, NodeStore, OutboxStore,
+    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
+    TaskInputStore, TaskRefStore, TaskStore, connect_shared, open, open_as,
 };

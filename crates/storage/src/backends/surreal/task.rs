@@ -34,6 +34,7 @@ const CREATE_TASK: &str = "
         profile = $profile, metadata_json = $metadata, judge = $judge,
         class = $class, subject_key_hash = $subject_key_hash, secret_id = $secret_id,
         deadline_at = IF $deadline = NONE THEN NONE ELSE time::now() + $deadline END,
+        place = $place, queued_at = time::now(), started = false, progressed = false,
         cancel_requested = false, attempts = $attempts, error = $error,
         threshold_version = $threshold_version, claim = $claim, claimed_by = $holder,
         lease_until = IF $claim = NONE THEN NONE ELSE time::now() + $ttl END,
@@ -107,6 +108,7 @@ const ENTOMB_TASK: &str = "{
         request_hash = IF kind = 'judge' THEN request_hash ELSE NONE END,
         metadata_json = NONE, error = NONE, threshold_version = NONE, claim = NONE,
         claimed_by = NONE, lease_until = NONE, pin = NONE, deadline_at = NONE,
+        place = 'any', queued_at = NONE, progressed = false, run_on = NONE,
         finished_at = NONE, updated_at = $ts
         RETURN NONE;
     RETURN true;
@@ -263,6 +265,7 @@ impl TaskStore for SurrealStorage {
                     task.judge.as_ref().map(|name| name.as_str().to_string()),
                 ))
                 .bind(("class", task.class.as_str().to_string()))
+                .bind(("place", task.place.to_string()))
                 .bind((
                     "subject_key_hash",
                     judge.map(|j| j.subject_key_hash.as_str().to_string()),

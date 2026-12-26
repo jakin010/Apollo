@@ -27,6 +27,8 @@ tempfile = { version = "3", optional = true }
 futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
+# Reads the log lines a test looks for.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # `net`, `io-util` and `sync` for the outage test's proxy.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync"] }
 tempfile = "3"

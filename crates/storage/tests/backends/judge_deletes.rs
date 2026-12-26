@@ -177,7 +177,8 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
             [
                 "id", "kind", "owner", "state", "created_at", "updated_at", "judge", "class",
                 "revision", "profile", "attempts", "request_id", "request_hash",
-                "subject_key_hash", "secret_id", "cancel_requested", "changes",
+                "subject_key_hash", "secret_id", "cancel_requested", "changes", "place", "started",
+                "progressed",
             ]
             .map(String::from),
         );

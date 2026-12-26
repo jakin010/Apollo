@@ -135,6 +135,28 @@ impl Scratch {
         }
     }
 
+    /// Sets the task's position in the line to `ago` before the database's now.
+    #[expect(dead_code, reason = "the tests of the line, from step 4 on, call it")]
+    pub(crate) async fn set_queued_at(&self, task_id: &str, ago: Duration) {
+        match self {
+            Self::Sqlite(scratch) => scratch.set_queued_at(task_id, ago).await,
+            Self::Surreal(scratch) => scratch.set_queued_at(task_id, ago).await,
+        }
+    }
+
+    /// Sets when the machine `name` was last seen to `ago` before the
+    /// database's now.
+    #[expect(
+        dead_code,
+        reason = "the tests of the clean-up, from step 4 on, call it"
+    )]
+    pub(crate) async fn set_last_seen(&self, name: &str, ago: Duration) {
+        match self {
+            Self::Sqlite(scratch) => scratch.set_last_seen(name, ago).await,
+            Self::Surreal(scratch) => scratch.set_last_seen(name, ago).await,
+        }
+    }
+
     /// The holder of the task's outbox row, and whether its claim is still
     /// ahead of the database clock.
     pub(crate) async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {

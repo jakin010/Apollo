@@ -159,6 +159,38 @@ impl SqliteScratch {
         assert_eq!(passed.rows_affected(), 1, "the task row");
     }
 
+    /// Set a task's position in the line to `ago` ago on the database clock, as
+    /// if it had been accepted then.
+    pub async fn set_queued_at(&self, task_id: &str, ago: Duration) {
+        let moved = sqlx::query(concat!(
+            "UPDATE tasks SET queued_at = ",
+            now_ms!(),
+            " - ? WHERE id = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .expect("setting a task's position");
+        assert_eq!(moved.rows_affected(), 1, "the task row");
+    }
+
+    /// Set when the machine `name` was last seen to `ago` ago on the database
+    /// clock.
+    pub async fn set_last_seen(&self, name: &str, ago: Duration) {
+        let seen = sqlx::query(concat!(
+            "UPDATE nodes SET last_seen = ",
+            now_ms!(),
+            " - ? WHERE name = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .expect("setting when a machine was last seen");
+        assert_eq!(seen.rows_affected(), 1, "the machine's row");
+    }
+
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and
     /// whether it is still running on the database clock.
     pub async fn outbox_claim(&self, task_id: &str) -> (Option<String>, bool) {
