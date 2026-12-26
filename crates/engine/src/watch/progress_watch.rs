@@ -69,8 +69,8 @@ enum Change {
 ///
 /// The results are read once, when the watch starts; after that each bump's
 /// slots keep the step counts, so a bump reads the task row alone. The results
-/// are read again only when bumps were missed, or the row changed without a
-/// bump (another instance runs the task).
+/// are read again only when the task has finished, when bumps were missed, or
+/// when the row changed without a bump (another instance runs the task).
 pub struct ProgressWatch {
     store: Arc<dyn Storage>,
     id: String,
@@ -141,6 +141,12 @@ impl ProgressWatch {
                 return Ok(self.gone());
             };
             match change {
+                // The task may have finished after this bump, and the bumps of
+                // its last steps are never read: this progress is the last.
+                Change::Bumped(_) if task.state.is_terminal() => {
+                    self.read_results().await?;
+                    return Ok(Some(self.yielded(task)));
+                }
                 Change::Bumped(_) => return Ok(Some(self.yielded(task))),
                 Change::Missed => {
                     self.read_results().await?;

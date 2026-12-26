@@ -271,6 +271,40 @@ async fn the_watch_ends_after_yielding_the_task_finished() {
 }
 
 #[tokio::test]
+async fn a_task_that_finished_before_an_earlier_bump_was_read_has_all_its_steps() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        create(&*store).await;
+        let (bumps, _) = broadcast::channel(16);
+        let (mut watch, _gate) = watch(Arc::clone(&store), &bumps);
+        next_soon(&mut watch).await;
+
+        write(&*store, &bumps, &[update(0, "a", StepState::Running)]).await;
+        write(&*store, &bumps, &[update(0, "a", StepState::Done)]).await;
+        assert_eq!(
+            store
+                .finish_plain(
+                    ID,
+                    TaskState::Completed,
+                    None,
+                    Fence::Unchecked,
+                    Delivery::Off
+                )
+                .await,
+            Finished::Written
+        );
+        assert_eq!(
+            next_soon(&mut watch).await,
+            Some(progress(TaskState::Completed, 1, 1, 0)),
+            "{}",
+            scratch.name()
+        );
+        assert_eq!(next_soon(&mut watch).await, None, "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_watch_of_a_task_that_is_not_stored_ends_at_once() {
     let scratch = Scratch::sqlite().await;
     let (bumps, _) = broadcast::channel(16);
