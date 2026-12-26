@@ -148,7 +148,7 @@ Follow the **Planning phase** in `docs/workflow/agent-workflow.md` to write `PLA
 
 ### Step 6: Build and close
 1. The feature session works the tickets as `docs/workflow/agent-workflow.md` describes, in the feature's worktree.
-2. When all epics are `done`, check every AC in the feature spec, run `<check command>` in the worktree, and set the feature to `Review` in `__features/README.md`. Tell the human which branch and worktree hold it.
+2. When all epics are `done`, check every AC in the feature spec, do the review before a merge (`agent-workflow.md`, Reviews; also before an earlier merge point), run `<check command>` in the worktree, and set the feature to `Review` in `__features/README.md`. Tell the human which branch and worktree hold it.
 3. The human reviews, commits and merges the branch, then sets the feature to `Done`. Its folder in `__features/` stays as a local record until the human removes it.
 
 ### Changing a feature after approval

@@ -45,7 +45,7 @@ Planning writes only `PLAN.md`, the epics and the tickets. It changes no code, t
    - **Self-contained:** a ticket agent only needs the ticket and the spec IDs it references
    - **Traceable:** lists the R-, E-, and AC- IDs it covers
    - **Testable:** has concrete acceptance criteria taken from the spec
-   - **Explicit:** lists its dependencies and the files it will touch, and has `security: true` when it is a security ticket (see Review loop for security tickets)
+   - **Explicit:** lists its dependencies and the files it will touch, and has `data: true` or `security: true` when it is a data or security ticket (see Reviews)
 4. Check coverage. Together, the tickets must cover every R- and E- ID that the epic's step covers.
 5. If a ticket depends on a `[NEEDS INPUT]` item or an open question, create it with `status: blocked` and name the item.
 6. Write `PLAN.md` with:
@@ -93,7 +93,8 @@ covers: [R-4, E-2]
 acceptance: [AC-3]
 depends_on: [T-01]
 touches: [src/<module>/..., ...]
-security: true        # only on a security ticket; see Review loop for security tickets
+data: true            # only on a data ticket; see Reviews
+security: true        # only on a security ticket; see Reviews
 ---
 ## Goal
 One or two sentences.
@@ -121,10 +122,10 @@ The relevant R-, E-, and D- items, quoted or summarised, so the ticket agent doe
 ### Working the tickets (feature session)
 1. Set the feature to `In progress` in `__features/README.md`.
 2. **Ready tickets** are `todo` with every `depends_on` ticket `done`.
-3. Pick a round of ready tickets whose `touches` lists don't overlap. Run one alone, or give each to a ticket agent in parallel. Tell each agent the ticket file's absolute path and the worktree it works in.
+3. Pick a round of ready tickets whose `touches` lists don't overlap. Run one alone, or give each to a ticket agent in parallel. One agent may take up to three small normal tickets, one after the other. Tell each agent the ticket file's absolute path and the worktree it works in.
 4. When a round ends, run `<check command> --fast` in the worktree. Every agent builds the same worktree, so a failure may come from any ticket of the round: find which, and fix it before the next round.
-5. Take each finished security ticket through the review loop below.
-6. Repeat until no ticket is `todo`. An epic is `done` when all its tickets are done and its "Done when" check passes.
+5. Give each finished data or security ticket its review (see Reviews) before a ticket that depends on it starts.
+6. Repeat until no ticket is `todo`. An epic is `done` when all its tickets are done, it had its review and `<check command>`, and its "Done when" check passes.
 7. Then follow `feature-workflow.md`, Step 6.
 
 Set a ticket's `status` yourself as you hand it out and get it back; ticket agents don't pick tickets.
@@ -137,33 +138,38 @@ Set a ticket's `status` yourself as you hand it out and get it back; ticket agen
   1. Tick every acceptance criterion and make sure the tests that cover the change pass.
   2. Fill in "Notes for later tickets" and "Flags for the human".
   3. Set `status: done`.
-  4. Stop. One ticket per agent.
+  4. Go on only with a ticket you were also given; else stop.
 
-### Review loop for security tickets
-Only a ticket with `security: true` goes through this loop, after its ticket agent finishes and before a ticket that depends on it starts. A ticket is a security ticket when a bug in it could:
+### Reviews
+How many agents look at a piece of work, and how often. These are limits, not goals: nobody adds a reviewer or a round without the human's yes.
 
-- let a secret or personal data out,
-- let a key, a login, a certificate or a caller be trusted that must not be, or
-- let outside input reach a file, an address, a command or a model instruction it must not reach.
+| Work | Builds | Reviews | Rounds |
+|---|---|---|---|
+| Normal ticket | one agent, for one to three small tickets | nobody; its tests pass | none |
+| Data ticket (`data: true`) | one agent | one reviewer, then one fixer | one |
+| Security ticket (`security: true`) | one agent | two reviewers, one skeptic, one fixer | one; one more reviewer reads the fixes when a security finding was confirmed |
+| End of an epic | | one reviewer, one fixer, `<check command>` once | one |
+| Before a merge into `main` | | two reviewers over the whole change, one fixer, one reviewer who reads the last fixes | one |
 
-Planning sets the field. The feature session adds it when a ticket turns out to be one. When in doubt, it is one.
+A ticket that is both a data and a security ticket gets the security review, whose rules reviewer also looks for lost data.
 
-One round:
+**Which tickets are marked.** Planning sets the field. The feature session adds it when a ticket turns out to be one.
 
-1. **Review.** Two reviewers who didn't write the code read the diff, not the ticket agent's account of it, and change no file of the worktree:
-   - *Bypass:* gets around every new check. Other spellings, trailing bytes, a symlink, a file changed by hand, two runs at once, a run that fails halfway. It also breaks each new check once, in a scratch copy, and reports every break that no test notices.
-   - *Rules:* compares the change with `CLAUDE.md`, the ticket's criteria, the spec and the docs.
-2. **Verify.** A skeptic tries to refute each finding and adds none. A finding it can't reproduce or show in the code is dropped.
-3. **Fix.** A fixer repairs only the confirmed findings, adds the test that would have caught each bug, and runs the checks that cover the change.
+- A **data ticket** changes how stored data is written, converted or deleted, or which server holds a task. A new read, a count or a display isn't one.
+- A **security ticket** is one where a bug could let a secret or personal data out; let a key, a login, a certificate or a caller be trusted that must not be; or let outside input reach a file, an address, a command or a model instruction it must not reach. When in doubt, it is one.
 
-When it ends:
+**Who does what.**
 
-- A round that confirms nothing ends the loop.
-- The loop stops after three rounds. Another round runs only when the round before it confirmed a security finding: a bug of the kinds listed above.
-- When the loop stops at the cap, one reviewer reads the last fixes once more, so the final version is always reviewed. What it finds, and every confirmed finding that wasn't fixed, goes under "Flags for the human".
-- The progress log gets one line per round: what was confirmed and what was fixed.
+- **Builder:** writes the code and its tests, and runs the tests of the crates it touched.
+- **Reviewer:** didn't write the code. Reads the diff before the builder's report, changes no file of the worktree, and reports. For a security ticket there are two:
+  - *Bypass:* gets around every new check. Other spellings, trailing bytes, a symlink, a file changed by hand, two runs at once, a run that fails halfway. It is the only reviewer that breaks code on purpose: each new check once, in a scratch copy, and it reports every break that no test notices.
+  - *Rules:* compares the change with `CLAUDE.md`, the ticket's criteria, the spec and the docs.
+- **Skeptic** (security tickets only): tries to refute each finding and adds none. A finding it can't reproduce or show in the code is dropped.
+- **Fixer:** checks each finding where there is no skeptic, and repairs the real ones, each bug with the test that would have caught it. A remark that is no bug is fixed in passing or noted. It runs the tests that cover the fixes.
 
-What only a real run shows, such as a login over a real network, is listed under "Flags for the human" for a person to run. Every other ticket keeps the usual review, per epic and once more over the whole change.
+**When it ends.** The review and its fixes are the round; findings never start another one. What is still open goes under "Flags for the human" and is looked at again before the merge. An open security problem or a possible loss of data doesn't wait for that: the session stops and tells the human. The progress log gets one line per round: what was confirmed and what was fixed.
+
+What only a real run shows, such as a login over a real network, is listed under "Flags for the human" for a person to run.
 
 ### Blockers and spec issues
 - If you can't continue (missing information, a broken dependency, or something the spec doesn't cover), set `status: blocked`, explain why in the progress log, and stop. Don't guess.
