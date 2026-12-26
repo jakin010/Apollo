@@ -4,14 +4,19 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 use apollo_domain::TaskState;
+use apollo_domain::place::Place;
 use apollo_domain::plan::ValueRef;
 use apollo_domain::privacy::{KeyedHash, SubjectSecret};
 use apollo_domain::slot::{Slot, Unit};
-use apollo_domain::task::{Input, Progress, RunProfile, StepResult, StepState, Task, TaskKind};
-use apollo_storage::dto::{NewJudge, OwnerScope, TaskInput, Update};
-use apollo_storage::store::{ResultStore, Storage, SubjectStore};
+use apollo_domain::task::{
+    Input, Progress, RunProfile, StepResult, StepState, Task, TaskKind, WorkClass,
+};
+use apollo_storage::dto::{
+    EndReason, LineQuery, LineStart, NewJudge, NewTask, OwnerScope, QueriedLine, TaskInput, Update,
+};
+use apollo_storage::store::{LineStore, ResultStore, Storage, SubjectStore, TaskStore};
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished};
+use apollo_storage::{Delivery, Fence, Finished, Holder, TaskLease};
 
 use super::bumping::Bumping;
 use super::progress_watch::{ProgressWatch, WatchBump};
@@ -410,6 +415,61 @@ async fn a_watch_of_a_task_whose_subject_is_fenced_ends() {
         let again = store.fence_subject(&hash, None, &OwnerScope::All).await;
         assert_eq!(again.unwrap(), [""; 0], "{}", scratch.name());
         assert!(received.try_recv().is_err(), "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_take_and_a_take_to_the_end_send_one_bump_of_the_task_each() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (bumps, mut received) = broadcast::channel(16);
+        let store = Bumping::new(scratch.store(), bumps);
+        let holder = Holder::Main {
+            name: "main-a".into(),
+            process: "p1".into(),
+        };
+        let lease = TaskLease {
+            token: "k1",
+            holder: &holder,
+            ttl: Duration::from_secs(60),
+        };
+        let new = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::from_secs(60),
+            head_start: Duration::ZERO,
+            pin: None,
+        };
+        for id in ["t-1", "t-2"] {
+            let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+            let input = TaskInput::new(Input::Text("t".into()));
+            store
+                .store_task(&task, &input, None, &new, None)
+                .await
+                .unwrap();
+        }
+        let line = QueriedLine {
+            place: Place::Any,
+            class: WorkClass::Interactive,
+            open: true,
+            start: LineStart::Start,
+        };
+        let query = LineQuery::first_page(vec![line], Vec::new(), Vec::new());
+        let tasks = store.waiting(&query).await.unwrap().tasks;
+        assert!(received.try_recv().is_err(), "{}", scratch.name());
+
+        for task in &tasks {
+            let ends = task.id == "t-2";
+            let take = async || match ends {
+                true => store.take_to_end(task, &lease, EndReason::Unrunnable).await,
+                false => store.take(task, &lease, true).await,
+            };
+            assert!(take().await.unwrap().is_some(), "{}", scratch.name());
+            assert_eq!(*received.try_recv().unwrap().task_id, *task.id);
+            assert!(take().await.unwrap().is_none(), "{}", scratch.name());
+            assert!(received.try_recv().is_err(), "{}", scratch.name());
+        }
+        assert_eq!(tasks.len(), 2, "{}", scratch.name());
     })
     .await;
 }

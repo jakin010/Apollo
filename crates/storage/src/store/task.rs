@@ -1,12 +1,14 @@
+use std::time::Duration;
+
 use apollo_domain::TaskState;
 use apollo_domain::task::Task;
 use async_trait::async_trait;
 
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskInput, TaskPage, TaskQuery,
+    DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskInput, TaskPage, TaskQuery,
 };
 use crate::error::Result;
-use crate::{Delivery, Fence, Lease};
+use crate::{Delivery, Fence, Lease, TaskLease};
 
 /// Tasks: create, read, list, state moves, finish and delete.
 // `async_trait` marks the boxed-future methods `#[must_use]`; clippy >= 1.99
@@ -33,6 +35,19 @@ pub trait TaskStore: Send + Sync {
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
         pin: Option<&str>,
     ) -> Result<()>;
+
+    /// Like [`create_task`](Self::create_task), for the line
+    /// ([`LineStore`](super::LineStore)): without a lease the task waits,
+    /// `Queued`; with one it is `Processing` and started. Its position is
+    /// now. Its state, attempts, place, pin and end time come from `lease`,
+    /// `new` and `judge`; those in `task` aren't read.
+    ///
+    /// Returns how long after its store the task ends, on the database's
+    /// clock. Counted from before the call, that is never too late.
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&TaskLease<'_>>,
+    ) -> Result<Duration>;
 
     /// The task without its results (`results` is empty).
     async fn get_task(&self, id: &str) -> Result<Option<Task>>;

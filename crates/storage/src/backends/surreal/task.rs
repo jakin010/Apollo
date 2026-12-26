@@ -13,13 +13,13 @@ use super::dto::{
     CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRefRow, TaskRow,
 };
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
-    TaskQuery, TaskSpec,
+    DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor, TaskInput,
+    TaskPage, TaskQuery, TaskSpec, TaskStart,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
-use crate::{Delivery, Fence, Lease};
+use crate::{Delivery, Fence, Lease, TaskLease};
 
 /// A task, its input and its refs to sources (`$refs`, none for a Classify),
 /// in one transaction. The schema computes `anonymous_request`.
@@ -34,10 +34,10 @@ const CREATE_TASK: &str = "
         profile = $profile, metadata_json = $metadata, judge = $judge,
         class = $class, subject_key_hash = $subject_key_hash, secret_id = $secret_id,
         deadline_at = IF $deadline = NONE THEN NONE ELSE time::now() + $deadline END,
-        place = $place, queued_at = time::now(), started = false, progressed = false,
-        cancel_requested = false, attempts = $attempts, error = $error,
+        place = $place, run_on = $run_on, queued_at = time::now(), started = $started,
+        progressed = false, cancel_requested = false, attempts = $attempts, error = $error,
         threshold_version = $threshold_version, claim = $claim, claimed_by = $holder,
-        lease_until = IF $claim = NONE THEN NONE ELSE time::now() + $ttl END,
+        lease_until = IF $lease_for = NONE THEN NONE ELSE time::now() + $lease_for END,
         pin = $pin, changes = 0, created_at = $ts, updated_at = $ts, finished_at = $finished,
         create_nonce = $nonce
         RETURN NONE;
@@ -220,96 +220,18 @@ impl TaskStore for SurrealStorage {
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
         pin: Option<&str>,
     ) -> Result<()> {
-        let ts = SystemTime::now().unix_secs();
-        let metadata = task.metadata_json()?;
-        let error = task.error.as_ref().map(TaskError::to_json).transpose()?;
-        let threshold_version = task.threshold_version_column()?;
-        let spec = input.spec_json()?;
-        let passthrough = input.passthrough_json()?;
-        let refs: Vec<TaskRefRow> = judge
-            .map_or(&[][..], |j| &j.refs)
-            .iter()
-            .map(TaskRefRow::try_from)
-            .collect::<Result<_>>()?;
-        // Tells this call's record from another writer's when its answer
-        // is lost.
-        let nonce = create_nonce();
-        let mut tries = 0;
-        loop {
-            let created = self
-                .db
-                .query(CREATE_TASK)
-                .bind(("nonce", nonce.clone()))
-                .bind(("id", task.id.clone()))
-                .bind(("kind", task.kind.as_str().to_string()))
-                .bind(("owner", task.owner.clone()))
-                .bind(("request_id", task.request_id.clone()))
-                .bind(("request_hash", task.request_hash.clone()))
-                .bind(("state", task.state.as_str().to_string()))
-                .bind(("revision", task.revision.clone()))
-                .bind(("profile", task.profile.as_str().to_string()))
-                .bind(("metadata", metadata.clone()))
-                .bind(("attempts", i64::from(task.attempts)))
-                .bind(("error", error.clone()))
-                .bind(("threshold_version", threshold_version))
-                .bind(("claim", lease.map(|l| l.token.to_string())))
-                .bind(("holder", lease.map(Lease::holder)))
-                .bind(("ttl", lease.map_or(Duration::ZERO, |l| l.ttl)))
-                .bind(("pin", pin.map(str::to_string)))
-                .bind(("ts", ts))
-                .bind(("finished", task.state.is_terminal().then_some(ts)))
-                .bind(("spec", spec.clone()))
-                .bind(("passthrough", passthrough.clone()))
-                .bind((
-                    "judge",
-                    task.judge.as_ref().map(|name| name.as_str().to_string()),
-                ))
-                .bind(("class", task.class.as_str().to_string()))
-                .bind(("place", task.place.to_string()))
-                .bind((
-                    "subject_key_hash",
-                    judge.map(|j| j.subject_key_hash.as_str().to_string()),
-                ))
-                .bind(("secret_id", judge.map(|j| j.secret_id.as_str().to_string())))
-                .bind(("deadline", judge.map(|j| j.deadline)))
-                .bind(("refs", refs.clone()))
-                .await;
-            let e = match created {
-                Ok(mut resp) => match transaction_error(resp.take_errors()) {
-                    Some(e) => e,
-                    None => return Ok(()),
-                },
-                Err(e) => e,
-            };
-            // Another writer may have stored this id or request id first:
-            // reported as "already exists" or "already contains", or, when
-            // the two writes overlapped, as a failed commit. Or this write
-            // landed and its answer was lost. A look that fails too says
-            // nothing: the first error stands.
-            let Ok(stored) = self.stored_nonce(&task.id).await else {
-                return Err(e.into());
-            };
-            match stored {
-                Some(CreateNonceRow { create_nonce })
-                    if create_nonce.as_deref() == Some(&nonce) =>
-                {
-                    return Ok(());
-                }
-                Some(_) => return Err(StorageError::TaskExists(task.id.clone())),
-                None if takes_a_request_id(&e) => {
-                    return Err(StorageError::RequestExists(
-                        task.request_id.clone().unwrap_or_default(),
-                    ));
-                }
-                None if !e.is_conflict() => return Err(e.into()),
-                None => {}
-            }
-            tries += 1;
-            if tries == CREATE_TRIES {
-                return Err(StorageError::Contended(e.to_string()));
-            }
-            tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
-        }
+        let start = TaskStart::from_task(task, judge, lease, pin);
+        self.insert_task(task, input, judge, &start).await
+    }
+
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&TaskLease<'_>>,
+    ) -> Result<Duration> {
+        let ends_in = new.ends_in(judge);
+        let start = TaskStart::from_new(new, ends_in, lease);
+        self.insert_task(task, input, judge, &start).await?;
+        Ok(ends_in)
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -588,6 +510,104 @@ impl TaskStore for SurrealStorage {
 }
 
 impl SurrealStorage {
+    /// Stores a new task, its input and its refs in one transaction.
+    async fn insert_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, start: &TaskStart,
+    ) -> Result<()> {
+        let ts = SystemTime::now().unix_secs();
+        let metadata = task.metadata_json()?;
+        let error = task.error.as_ref().map(TaskError::to_json).transpose()?;
+        let threshold_version = task.threshold_version_column()?;
+        let spec = input.spec_json()?;
+        let passthrough = input.passthrough_json()?;
+        let refs: Vec<TaskRefRow> = judge
+            .map_or(&[][..], |j| &j.refs)
+            .iter()
+            .map(TaskRefRow::try_from)
+            .collect::<Result<_>>()?;
+        // Tells this call's record from another writer's when its answer
+        // is lost.
+        let nonce = create_nonce();
+        let mut tries = 0;
+        loop {
+            let created = self
+                .db
+                .query(CREATE_TASK)
+                .bind(("nonce", nonce.clone()))
+                .bind(("id", task.id.clone()))
+                .bind(("kind", task.kind.as_str().to_string()))
+                .bind(("owner", task.owner.clone()))
+                .bind(("request_id", task.request_id.clone()))
+                .bind(("request_hash", task.request_hash.clone()))
+                .bind(("state", start.state.as_str().to_string()))
+                .bind(("revision", task.revision.clone()))
+                .bind(("profile", task.profile.as_str().to_string()))
+                .bind(("metadata", metadata.clone()))
+                .bind(("attempts", i64::from(start.attempts)))
+                .bind(("error", error.clone()))
+                .bind(("threshold_version", threshold_version))
+                .bind(("claim", start.claim.clone()))
+                .bind(("holder", start.holder.clone()))
+                .bind(("lease_for", start.lease_for))
+                .bind(("started", start.started))
+                .bind(("pin", start.pin.clone()))
+                .bind(("ts", ts))
+                .bind(("finished", start.state.is_terminal().then_some(ts)))
+                .bind(("spec", spec.clone()))
+                .bind(("passthrough", passthrough.clone()))
+                .bind((
+                    "judge",
+                    task.judge.as_ref().map(|name| name.as_str().to_string()),
+                ))
+                .bind(("class", task.class.as_str().to_string()))
+                .bind(("place", start.place.clone()))
+                .bind((
+                    "subject_key_hash",
+                    judge.map(|j| j.subject_key_hash.as_str().to_string()),
+                ))
+                .bind(("secret_id", judge.map(|j| j.secret_id.as_str().to_string())))
+                .bind(("run_on", start.run_on.clone()))
+                .bind(("deadline", start.deadline))
+                .bind(("refs", refs.clone()))
+                .await;
+            let e = match created {
+                Ok(mut resp) => match transaction_error(resp.take_errors()) {
+                    Some(e) => e,
+                    None => return Ok(()),
+                },
+                Err(e) => e,
+            };
+            // Another writer may have stored this id or request id first:
+            // reported as "already exists" or "already contains", or, when
+            // the two writes overlapped, as a failed commit. Or this write
+            // landed and its answer was lost. A look that fails too says
+            // nothing: the first error stands.
+            let Ok(stored) = self.stored_nonce(&task.id).await else {
+                return Err(e.into());
+            };
+            match stored {
+                Some(CreateNonceRow { create_nonce })
+                    if create_nonce.as_deref() == Some(&nonce) =>
+                {
+                    return Ok(());
+                }
+                Some(_) => return Err(StorageError::TaskExists(task.id.clone())),
+                None if takes_a_request_id(&e) => {
+                    return Err(StorageError::RequestExists(
+                        task.request_id.clone().unwrap_or_default(),
+                    ));
+                }
+                None if !e.is_conflict() => return Err(e.into()),
+                None => {}
+            }
+            tries += 1;
+            if tries == CREATE_TRIES {
+                return Err(StorageError::Contended(e.to_string()));
+            }
+            tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+        }
+    }
+
     /// Makes the task a tombstone; `false` if it is one already or isn't
     /// stored.
     pub(super) async fn entomb(&self, id: &str) -> Result<bool> {

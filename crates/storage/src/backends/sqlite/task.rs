@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use sqlx::Row;
@@ -14,13 +14,13 @@ use super::SqliteStorage;
 use super::bind::Bind;
 use super::clock::now_ms;
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
-    TaskQuery, TaskSpec,
+    DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor, TaskInput,
+    TaskPage, TaskQuery, TaskSpec, TaskStart,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
-use crate::{Delivery, Fence, Lease};
+use crate::{Delivery, Fence, Lease, TaskLease};
 
 /// The columns [`task_from`] reads.
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
@@ -36,14 +36,14 @@ pub(super) const SET_TOMBSTONE: &str = "state = 'deleted',
     place = 'any', queued_at = NULL, progressed = 0, run_on = NULL,
     finished_at = NULL, updated_at = ?";
 
-#[async_trait]
-impl TaskStore for SqliteStorage {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
+impl SqliteStorage {
+    /// Stores a new task, its input and its refs in one transaction.
+    async fn insert_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, start: &TaskStart,
     ) -> Result<()> {
+        let ms = |time: Duration| time.as_millis() as i64;
         let ts = SystemTime::now().unix_secs();
-        let finished = task.state.is_terminal().then_some(ts);
+        let finished = start.state.is_terminal().then_some(ts);
         // `BEGIN IMMEDIATE`: no delete of a source lands between the reads of
         // its state and the commit.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -52,14 +52,13 @@ impl TaskStore for SqliteStorage {
                 (id, kind, owner, request_id, request_hash, state, revision, profile,
                  metadata_json, attempts, error, threshold_version, claim, claimed_by,
                  lease_until, pin, created_at, updated_at, finished_at, judge, class,
-                 subject_key_hash, secret_id, place, queued_at, deadline_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                     CASE WHEN ? IS NULL THEN NULL ELSE ",
+                 subject_key_hash, secret_id, place, run_on, started, queued_at, deadline_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            // Each sum is `NULL` when `NULL` is bound.
             now_ms!(),
-            " + ? END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            " + ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
             now_ms!(),
             ", ",
-            // `NULL` without a deadline.
             now_ms!(),
             " + ?)"
         ))
@@ -68,18 +67,17 @@ impl TaskStore for SqliteStorage {
         .bind(task.owner.as_deref())
         .bind(task.request_id.as_deref())
         .bind(task.request_hash.as_deref())
-        .bind(task.state.as_str())
+        .bind(start.state.as_str())
         .bind(&task.revision)
         .bind(task.profile.as_str())
         .bind(task.metadata_json()?)
-        .bind(i64::from(task.attempts))
+        .bind(i64::from(start.attempts))
         .bind(task.error.as_ref().map(TaskError::to_json).transpose()?)
         .bind(task.threshold_version_column()?)
-        .bind(lease.map(|l| l.token))
-        .bind(lease.map(Lease::holder))
-        .bind(lease.map(|l| l.token))
-        .bind(lease.map_or(0, Lease::ttl_ms))
-        .bind(pin)
+        .bind(start.claim.as_deref())
+        .bind(start.holder.as_deref())
+        .bind(start.lease_for.map(ms))
+        .bind(start.pin.as_deref())
         .bind(ts)
         .bind(ts)
         .bind(finished)
@@ -87,8 +85,10 @@ impl TaskStore for SqliteStorage {
         .bind(task.class.as_str())
         .bind(judge.map(|j| j.subject_key_hash.as_str()))
         .bind(judge.map(|j| j.secret_id.as_str()))
-        .bind(task.place.to_string())
-        .bind(judge.map(NewJudge::deadline_ms))
+        .bind(&start.place)
+        .bind(start.run_on.as_deref())
+        .bind(start.started)
+        .bind(start.deadline.map(ms))
         .execute(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -128,6 +128,27 @@ impl TaskStore for SqliteStorage {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl TaskStore for SqliteStorage {
+    async fn create_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
+        pin: Option<&str>,
+    ) -> Result<()> {
+        let start = TaskStart::from_task(task, judge, lease, pin);
+        self.insert_task(task, input, judge, &start).await
+    }
+
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&TaskLease<'_>>,
+    ) -> Result<Duration> {
+        let ends_in = new.ends_in(judge);
+        let start = TaskStart::from_new(new, ends_in, lease);
+        self.insert_task(task, input, judge, &start).await?;
+        Ok(ends_in)
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<Task>> {

@@ -17,12 +17,12 @@ pub enum StorageError {
     #[error("surrealdb error: {0}")]
     Surreal(String),
 
-    /// [`crate::TaskStore::create_task`]: a task with this id is already stored.
+    /// [`crate::TaskStore::create_task`] and
+    /// [`crate::TaskStore::store_task`]: a task with this id is already stored.
     #[error("task '{0}' already exists")]
     TaskExists(String),
 
-    /// [`crate::store::TaskStore::create_task`]: the owner already has a task
-    /// with this `request_id`.
+    /// The same two: the owner already has a task with this `request_id`.
     #[error("request_id `{0}` is already taken by another task")]
     RequestExists(String),
 

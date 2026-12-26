@@ -5,14 +5,19 @@ use std::time::Duration;
 
 use apollo_domain::DecodedImage;
 use apollo_domain::cancel::CancelToken;
+use apollo_domain::place::Place;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
-use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind};
+use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
-use apollo_storage::dto::{TaskInput, Update};
-use apollo_storage::store::{LeaseStore, ResultStore, SampleStore, Storage, TaskStore};
+use apollo_storage::dto::{
+    EndReason, LineQuery, LineStart, NewTask, QueriedLine, TaskInput, Update,
+};
+use apollo_storage::store::{LeaseStore, LineStore, ResultStore, SampleStore, Storage, TaskStore};
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Delivery, Fence, Finish, Finished, Lease, StorageError};
+use apollo_storage::{
+    ClaimMode, Delivery, Fence, Finish, Finished, Holder, Lease, StorageError, TaskLease,
+};
 
 use super::config::{CLASSIFY, GATED, OCR, PDQ};
 use super::fail_finish::FailFinish;
@@ -539,6 +544,58 @@ async fn after_idle_the_fixture_runs_nothing_and_every_event_is_delivered() {
         );
         assert_eq!(fixture.runs(), 0, "{}", scratch.name());
         assert_eq!(recorder.finished(&id), [TaskState::Completed]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (held, _release) = HeldCreate::new(scratch.store(), false);
+        let (store, gate) = Stalled::new(Arc::new(FailFinish::new(Arc::new(held), 0)));
+        let new = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::from_secs(60),
+            head_start: Duration::ZERO,
+            pin: None,
+        };
+        let holder = Holder::Main {
+            name: "main-a".into(),
+            process: "p1".into(),
+        };
+        let lease = TaskLease {
+            token: TOKEN,
+            holder: &holder,
+            ttl: Duration::from_secs(60),
+        };
+        for id in ["t1", "t2"] {
+            store
+                .store_task(&task(id), &input(), None, &new, None)
+                .await
+                .unwrap();
+        }
+        let line = QueriedLine {
+            place: Place::Any,
+            class: WorkClass::Interactive,
+            open: true,
+            start: LineStart::Start,
+        };
+        let query = LineQuery::first_page(vec![line], Vec::new(), Vec::new());
+        let tasks = store.waiting(&query).await.unwrap().tasks;
+        let asked = [("t1".to_string(), 0), ("gone".to_string(), 0)];
+        assert_eq!(store.still_waiting(&asked).await.unwrap(), asked[..1]);
+        let taken = store.take(&tasks[0], &lease, true).await.unwrap();
+        assert!(taken.is_some(), "{}", scratch.name());
+        let reason = EndReason::Unrunnable;
+        let taken = store.take_to_end(&tasks[1], &lease, reason).await.unwrap();
+        assert!(taken.is_some(), "{}", scratch.name());
+        assert_eq!(
+            gate.lines(),
+            [
+                "store_task", "store_task", "waiting", "still_waiting", "take", "take_to_end"
+            ]
+        );
     })
     .await;
 }

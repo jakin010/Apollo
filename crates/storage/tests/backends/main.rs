@@ -19,6 +19,7 @@ mod judge_deletes;
 mod judge_reads;
 mod judges;
 mod leases;
+mod line;
 mod migration;
 mod nodes;
 mod open;

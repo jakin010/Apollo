@@ -12,3 +12,9 @@ pub struct TaskLease<'a> {
     /// How long the claim lasts unless renewed.
     pub ttl: Duration,
 }
+
+impl TaskLease<'_> {
+    pub(crate) fn ttl_ms(&self) -> i64 {
+        self.ttl.as_millis() as i64
+    }
+}

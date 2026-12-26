@@ -14,16 +14,17 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge, Node,
-    OwnerScope, PendingEvent, Renewal, RequestMatch, SeenNode, SharedKey, SourceHead, SourceStep,
-    TaskInput, TaskPage, TaskQuery, TaskRef, Update,
+    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Held, LineQuery,
+    LineView, ListVersion, NewJudge, NewTask, Node, OwnerScope, PendingEvent, Renewal,
+    RequestMatch, SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery,
+    TaskRef, Update, WaitingTask,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, NodeStore, OutboxStore,
-    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
-    TaskInputStore, TaskRefStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
+    OutboxStore, ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore,
+    SubjectStore, TaskInputStore, TaskRefStore, TaskStore,
 };
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError, TaskLease};
 
 /// A store whose every call waits while its [`StallGate`] is shut, as when the
 /// database is unreachable, and goes through once it opens. Everything goes to
@@ -251,6 +252,16 @@ impl TaskStore for Stalled {
         self.call(
             "create_task",
             self.inner.create_task(task, input, judge, lease, pin),
+        )
+        .await
+    }
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&TaskLease<'_>>,
+    ) -> Result<Duration, StorageError> {
+        self.call(
+            "store_task",
+            self.inner.store_task(task, input, judge, new, lease),
         )
         .await
     }
@@ -499,6 +510,31 @@ impl LeaseStore for Stalled {
     }
     async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
         self.call("release_claims", self.inner.release_claims(held))
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl LineStore for Stalled {
+    async fn waiting(&self, query: &LineQuery) -> Result<LineView, StorageError> {
+        self.call("waiting", self.inner.waiting(query)).await
+    }
+    async fn still_waiting(
+        &self, tasks: &[(String, i64)],
+    ) -> Result<Vec<(String, i64)>, StorageError> {
+        self.call("still_waiting", self.inner.still_waiting(tasks))
+            .await
+    }
+    async fn take(
+        &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+    ) -> Result<Option<Claim>, StorageError> {
+        self.call("take", self.inner.take(task, lease, started))
+            .await
+    }
+    async fn take_to_end(
+        &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
+    ) -> Result<Option<Claim>, StorageError> {
+        self.call("take_to_end", self.inner.take_to_end(task, lease, reason))
             .await
     }
 }

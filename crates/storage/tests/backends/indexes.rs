@@ -5,7 +5,7 @@ use super::{Raw, on_every_backend};
 
 /// Reads on SQLite and on SurrealDB, each after what its plan has to say: the
 /// index, and the columns or values looked up in it.
-const PLANS: [([&str; 2], &str, [&str; 2], &str); 11] = [
+const PLANS: [([&str; 2], &str, [&str; 2], &str); 13] = [
     (
         ["idx_tasks_line ", "(place=? AND class=? AND (queued_at,id)>"],
         "SELECT id FROM tasks WHERE state = 'queued' AND place = 'any' AND class = 'bulk'
@@ -16,6 +16,28 @@ const PLANS: [([&str; 2], &str, [&str; 2], &str); 11] = [
             AND cancel_requested = false AND queued_at >= time::now() - 1h
             AND deadline_at > time::now()
          ORDER BY queued_at, key LIMIT 8",
+    ),
+    // What entered the line lately. Its place and class aren't looked up.
+    (
+        ["idx_tasks_lease ", "(state=? AND lease_until>"],
+        "SELECT place, class, MIN(queued_at) FROM tasks INDEXED BY idx_tasks_lease
+         WHERE state = 'queued' AND lease_until >= 1 AND queued_at < 9
+            AND (lease_until <= 5 OR place NOT IN (SELECT value FROM json_each('[]')))
+            AND cancel_requested = 0 AND deadline_at > 1 GROUP BY place, class",
+        ["tasks_lease", "['queued'] MoreThanEqual"],
+        "SELECT place, class, time::min(queued_at) AS oldest FROM tasks WITH INDEX tasks_lease
+         WHERE state = 'queued' AND lease_until >= time::now() - 20s AND queued_at < time::now()
+            AND (lease_until <= time::now() OR place NOT IN ['prefer:gpu'])
+            AND cancel_requested = false AND deadline_at > time::now()
+         GROUP BY place, class",
+    ),
+    // The check of tasks that were read goes by the id.
+    (
+        ["sqlite_autoindex_tasks_1 ", "(id=?)"],
+        "SELECT id, changes FROM tasks
+         WHERE id IN (SELECT value FROM json_each('[\"a\"]')) AND +state = 'queued'",
+        ["Values", "[tasks:a]"],
+        "SELECT key, changes FROM [tasks:a] WHERE state = 'queued'",
     ),
     (
         ["idx_tasks_deadline ", "(state=? AND deadline_at<"],

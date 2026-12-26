@@ -18,6 +18,7 @@ mod conflict;
 mod dto;
 mod judgement;
 mod lease;
+mod line;
 mod node;
 mod outbox;
 mod result;

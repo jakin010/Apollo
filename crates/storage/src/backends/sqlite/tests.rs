@@ -8,6 +8,7 @@ use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
+use super::line::{ENTERED, STILL_WAITING, look_sql};
 use crate::dto::{ClaimQuery, Held, TaskInput, Update};
 use crate::store::{
     BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
@@ -579,4 +580,42 @@ async fn an_untied_local_file_is_tied_to_the_main_that_opens_the_file_also_after
             ("web", None),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_look_reads_each_line_in_order_from_its_index() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let plan = async |sql: String| -> Vec<String> {
+        let steps: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        steps.into_iter().map(|step| step.3).collect()
+    };
+    let line =
+        "SEARCH tasks USING INDEX idx_tasks_line (place=? AND class=? AND (queued_at,id)>(?,?))";
+    for lines in [1, 3] {
+        let steps = plan(look_sql(lines)).await;
+        let of_tasks: Vec<_> = steps.iter().filter(|s| s.contains(" tasks")).collect();
+        assert_eq!(of_tasks, vec![line; lines], "{steps:?}");
+        assert!(
+            !steps.iter().any(|s| s.contains("TEMP B-TREE")),
+            "{steps:?}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            ENTERED,
+            "SEARCH tasks USING INDEX idx_tasks_lease (state=? AND lease_until>?)",
+        ),
+        (
+            STILL_WAITING,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+    ] {
+        let steps = plan(sql.to_string()).await;
+        assert!(steps.iter().any(|s| s == expected), "{steps:?}");
+    }
 }
