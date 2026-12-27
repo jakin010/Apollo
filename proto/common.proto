@@ -256,7 +256,8 @@ message Task {
   // fetched). A step's own failure is reported on its result instead.
   Error error = 11;
   // Crashes in a row of the instance that ran it, before it stored anything
-  // new; the third fails the task. 0 again once it got further.
+  // new; the third fails the task. A run that stored something and was cut off
+  // sets it back to 0; a finished task keeps the number its last run began with.
   uint32 attempts = 12;
   google.protobuf.Timestamp created_at = 13;
   google.protobuf.Timestamp updated_at = 14;
@@ -271,6 +272,9 @@ message Task {
   // task with ERROR_TYPE_WAIT_EXPIRED, a Judge task with ERROR_TYPE_TIMEOUT.
   // Unset once it is DELETED.
   google.protobuf.Timestamp deadline_at = 19;
+  // The place a QUEUED task waits for: `any`, `main` or a name. Empty when it
+  // doesn't wait.
+  string place = 20;
 }
 
 // How far a task has come.

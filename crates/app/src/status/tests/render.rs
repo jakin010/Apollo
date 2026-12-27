@@ -1,7 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::sample::sample;
-use crate::status::dto::{Blocklist, Judge, Load, Memory};
+use crate::status::dto::{Blocklist, Judge, Load, Memory, Place};
 use crate::status::render::{bytes, duration, thousands};
 use crate::status::{Rates, StatusReport};
 
@@ -400,4 +400,36 @@ fn renders_a_drained_server_and_reads_reports_without_it() {
     assert_eq!(old.drained, None);
     let text = old.render(now, None);
     assert!(text.contains("\n  phase      serving\n"), "{text}");
+}
+
+#[test]
+fn renders_what_waits_per_place_and_reads_reports_without_it() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_008_000);
+    let place = |name: &str, interactive, bulk, oldest_secs| Place {
+        name: name.into(),
+        interactive,
+        bulk,
+        oldest_secs,
+    };
+    let report = StatusReport {
+        places: vec![place("any", 1200, 1, Some(185)), place("main", 0, 0, None)],
+        ..sample()
+    };
+    let json = serde_json::to_value(&report).unwrap();
+    let read: StatusReport = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(read, report);
+    let lines = "
+place      any — 1,200 interactive and 1 bulk waiting, the oldest for 3m 5s
+place      main — nothing waiting
+";
+    let text = read.render(now, None);
+    assert!(text.contains(lines), "{lines:?} in\n{text}");
+
+    // An older server sends none.
+    let mut json = json;
+    assert!(json.as_object_mut().unwrap().remove("places").is_some());
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    assert_eq!(old.places, []);
+    let text = old.render(now, None);
+    assert!(!text.contains("\nplace "), "{text}");
 }

@@ -297,3 +297,63 @@ async fn a_position_the_database_doesnt_tell_leaves_the_answer_with_0() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_task_shows_its_place_and_every_unfinished_one_its_end_time() {
+    Database::on_every_backend(async |db: &Database| {
+        let name = db.name;
+        let node = db.node(&format!("[app]\nmax_concurrent = 1\n{CONFIG}"));
+        let submit = async || {
+            let request = as_caller(classify_bytes(&[MODEL], "", &ppm()), None, false);
+            node.svc.classify(request).await.unwrap().into_inner()
+        };
+        let read = async |id: &str| {
+            let request = as_caller(get(id, apollo_proto::TaskView::Default), None, false);
+            node.svc.get(request).await.unwrap().into_inner()
+        };
+        let runs = submit().await;
+        node.loading(&runs.id).await;
+        let waits = submit().await;
+        let list = as_caller(ListTasksRequest::default(), None, false);
+        let listed = node.svc.list(list).await.unwrap().into_inner().tasks;
+        let in_list = |id: &str| listed.iter().find(|task| task.id == id).unwrap().clone();
+        for (id, answer, state, place) in [
+            (&runs.id, &runs, TaskState::Processing, ""),
+            (&waits.id, &waits, TaskState::Queued, "any"),
+        ] {
+            for (of, task) in [
+                ("Classify", answer.clone()),
+                ("Get", read(id).await),
+                ("List", in_list(id)),
+            ] {
+                assert_eq!(task.state(), state, "{name}: {of}");
+                assert_eq!(task.place, place, "{name}: {of}, {state:?}");
+                let day = task.deadline_at.unwrap().seconds - task.created_at.unwrap().seconds;
+                assert!((86_398..=86_402).contains(&day), "{name}: {of}, {day} s");
+            }
+        }
+
+        let request = WatchTaskRequest {
+            task_id: waits.id.clone(),
+            view: 0,
+        };
+        let watch = node.svc.watch(as_caller(request, None, false)).await;
+        let mut events = watch.unwrap().into_inner();
+        node.engine.recover().await.unwrap();
+        node.release();
+        let watched = loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+            match event.expect("an event within 10 s").unwrap().unwrap().event {
+                Some(watch_event::Event::Progress(_)) => {}
+                Some(watch_event::Event::Task(task)) => break task,
+                None => panic!("an empty event"),
+            }
+        };
+        for (of, task) in [("Watch", watched), ("Get", read(&waits.id).await)] {
+            assert_eq!(task.state(), TaskState::Completed, "{name}: {of}");
+            assert_eq!(task.place, "", "{name}: {of}");
+        }
+        node.idle().await;
+    })
+    .await;
+}

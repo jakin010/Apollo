@@ -40,6 +40,11 @@ impl Inspect {
         }
     }
 
+    /// What runs the engine's tasks.
+    pub(crate) fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
     /// Tasks holding a place in admission.
     pub(crate) fn in_flight(&self) -> usize {
         self.admission.in_flight()

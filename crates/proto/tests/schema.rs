@@ -689,7 +689,8 @@ fn tasks_task_and_step_results() {
         ".google.protobuf.Timestamp",
         Optional,
     );
-    assert_eq!(t.len(), 19);
+    scalar(&t["place"], 20, Type::String, Optional);
+    assert_eq!(t.len(), 20);
 
     let p = fields_by_name(&msgs["apollo.v1.Progress"]);
     enumeration(&p["state"], 1, ".apollo.v1.TaskState", Optional);
@@ -1899,6 +1900,7 @@ fn populated_task() -> Task {
             seconds: 700,
             nanos: 0,
         }),
+        place: "any".into(),
     }
 }
 

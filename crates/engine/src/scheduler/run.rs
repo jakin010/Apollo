@@ -242,14 +242,19 @@ impl Scheduler {
 
     /// Finishes the task of `run` as it `end`ed, counts it for its judge and
     /// delivers its FINISHED event from here when this main delivers. The state
-    /// written, if this wrote one: the outcomes and deadline misses of a judge
-    /// are counted once, where the finish was written.
+    /// written, if this wrote one: a task that expired, and the outcomes and
+    /// deadline misses of a judge, are counted once, where the finish was
+    /// written. Every finish goes through here, of a run and outside one.
     pub(super) async fn store_end(
         &self, run: &TaskRun<'_>, end: RunEnd,
     ) -> Result<Option<TaskState>, EngineError> {
         let expired = matches!(end, RunEnd::Expired(_));
         let delivery = self.delivery(run.live());
         let finished = run.finish(end, &self.shared.admission, delivery).await?;
+        // One whose cancel was stored first ends cancelled.
+        if expired && finished == Some(TaskState::Failed) {
+            self.services.task_expired(&run.task().place);
+        }
         if let Some(state) = finished
             && let Some(name) = &run.task().judge
             && let Some(judge) = run.live().judges.get(name)

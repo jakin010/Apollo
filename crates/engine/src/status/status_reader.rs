@@ -9,7 +9,7 @@ use crate::blocklist::Blocklists;
 use crate::dto::budget_status::BudgetStatus;
 use crate::dto::engine_status::EngineStatus;
 use crate::dto::model_status::ModelStatus;
-use crate::dto::{BlocklistStatus, JudgeStatus};
+use crate::dto::{BlocklistStatus, JudgeStatus, PlaceStatus};
 use crate::ext::ConfigExt;
 use crate::judge::SecretWatch;
 use crate::limits::memory;
@@ -104,6 +104,7 @@ impl<'a> StatusReader<'a> {
             bulk_in_flight: taken.bulk,
             bulk_waiting: line.map_or(0, |line| line.bulk),
             max_pending_bulk: live.max_pending_bulk,
+            places: PlaceStatus::all(line.map_or(&[], |line| &line.lines)),
             memory_bytes: memory::current_memory_bytes(),
             max_memory_bytes: live.max_memory_bytes,
             models,

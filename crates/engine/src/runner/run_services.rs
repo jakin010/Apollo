@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use apollo_config::ModelConfig;
 use apollo_domain::cancel::CancelToken;
+use apollo_domain::place::Place;
 
 use crate::blocklist::{Blocklists, ListMatcher};
 use crate::error::EngineError;
@@ -100,6 +101,12 @@ impl RunServices {
     /// (`apollo_fetch_failures_total`).
     pub(super) fn fetch_failed(&self, transient: bool) {
         self.metrics.fetch_failed(transient);
+    }
+
+    /// Counts a task whose failure for its end time was written, at `place`
+    /// (`apollo_tasks_expired_total`).
+    pub(crate) fn task_expired(&self, place: &Place) {
+        self.metrics.expired(place);
     }
 
     #[cfg(test)]

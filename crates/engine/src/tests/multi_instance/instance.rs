@@ -13,6 +13,7 @@ use super::{Call, Hold, Probe, WAIT, wait_until};
 use crate::dto::{Database, DeletedSubject, EventKind};
 use crate::error::EngineError;
 use crate::lifecycle::Engine;
+use crate::maintenance::CleanUp;
 use crate::submit::{ClassifySubmission, Content, JudgeSubmission};
 use crate::tasks::TaskView;
 use crate::testing::fixture::Fixture;
@@ -248,6 +249,21 @@ impl Instance<Engine> {
         self.on(|e| async move { e.recover().await.unwrap() }).await
     }
 
+    /// Passes of a clean-up of this main until one leaves nothing, instead of
+    /// waiting for its timer.
+    pub(super) async fn clean_up(&self) {
+        let scheduler = self.engine().inspect().scheduler().clone();
+        let store = Arc::clone(&self.probe) as _;
+        self.on(|e| async move {
+            let (node, process) = scheduler.holder().split_once('/').unwrap();
+            let lease = Duration::from_secs(e.config().database.lease_secs.into());
+            let (runs, contact) = (Arc::new(scheduler.clone()), scheduler.contact());
+            let mut clean_up = CleanUp::new(store, runs, contact, node, process, lease);
+            while clean_up.pass().await {}
+        })
+        .await;
+    }
+
     /// Submits Classify of the image `bytes` under `plan`, as an upload.
     pub(super) async fn classify(&self, plan: PlanChoice, bytes: Vec<u8>) -> String {
         self.join_within(WAIT, self.spawn_classify(plan, bytes))
@@ -286,8 +302,15 @@ impl Instance<Engine> {
     pub(super) async fn classify_image(
         &self, source: Url, class: WorkClass,
     ) -> Result<String, EngineError> {
-        let content = Content::Input(Input::Image(source));
-        let submission = submission(plan(), content, class);
+        self.classify_input(Input::Image(source), class).await
+    }
+
+    /// Submits Classify of `input` under the plan `classify`, as work of
+    /// `class`; its task's id.
+    pub(super) async fn classify_input(
+        &self, input: Input, class: WorkClass,
+    ) -> Result<String, EngineError> {
+        let submission = submission(plan(), Content::Input(input), class);
         self.on(|e| async move { e.classify(submission, None).await })
             .await
             .map(|submitted| submitted.id)

@@ -4,7 +4,7 @@ use apollo_domain::model::DeviceSpec;
 
 use super::budget_status::BudgetStatus;
 use super::model_status::ModelStatus;
-use super::{BlocklistStatus, JudgeStatus, StoredCounts};
+use super::{BlocklistStatus, JudgeStatus, PlaceStatus, StoredCounts};
 
 /// The new path's engine state.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +27,9 @@ pub struct EngineStatus {
     pub bulk_waiting: usize,
     /// The limit on `bulk_waiting` (`0` = unlimited).
     pub max_pending_bulk: usize,
+    /// What waits per place: `any` and `main` always, and `other` for work at a
+    /// place this config doesn't name, when there is some.
+    pub places: Vec<PlaceStatus>,
     /// Memory the process is using (`phys_footprint` on macOS, the resident
     /// set size elsewhere), when the platform reports it.
     pub memory_bytes: Option<u64>,

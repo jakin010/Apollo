@@ -39,6 +39,7 @@ pub(super) fn sample() -> StatusReport {
             slots_busy: 10,
             slots_waiting: 50,
         }),
+        places: Vec::new(),
         load: Some(Load {
             utilization: 0.42,
             weight: 60,

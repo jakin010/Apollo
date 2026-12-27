@@ -51,7 +51,7 @@ impl TaskStore for Probe {
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
         lease: Option<&Lease<'_>>,
     ) -> Result<Duration, StorageError> {
-        let call = Call::CreateTask(task.id.clone());
+        let call = Call::CreateTask(task.id.clone(), lease.is_some());
         self.holds.pass(&call).await;
         let r = self.inner.store_task(task, input, judge, new, lease).await;
         if r.is_ok() {
@@ -230,9 +230,16 @@ impl SampleStore for Probe {
     async fn append_samples(
         &self, task_id: &str, slot: &Slot, mr1: &str, samples: &[Sample], fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
-        self.inner
+        let call = |written| Call::AppendSamples(task_id.into(), written);
+        self.holds.pass(&call(false)).await;
+        let r = self
+            .inner
             .append_samples(task_id, slot, mr1, samples, fence)
-            .await
+            .await;
+        if let Ok(written) = r {
+            self.done(call(written));
+        }
+        r
     }
     async fn load_samples(
         &self, task_id: &str, slot: &Slot,

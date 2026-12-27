@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use apollo_domain::TaskState;
@@ -28,6 +29,39 @@ impl Log {
     /// How many claims of `task` `who` took.
     pub(super) fn claims(&self, who: &str, task: &str) -> usize {
         self.count(|w, c| w == who && matches!(c, Call::Claim(t, Some(_)) if t == task))
+    }
+
+    /// How many claims were put on `task`, with the one it was stored under, and
+    /// how many of them were taken off again before its finish.
+    pub(super) fn claims_and_frees(&self, task: &str) -> (usize, usize) {
+        let claims = self.count(|_, c| match c {
+            Call::CreateTask(id, claimed) => id == task && *claimed,
+            Call::Claim(id, taken) => id == task && taken.is_some(),
+            _ => false,
+        });
+        let frees = self.count(|_, c| *c == Call::Free(task.to_string(), true));
+        (claims, frees)
+    }
+
+    /// The tasks `who` claimed while it held `task`, or still held when it
+    /// claimed `task`.
+    pub(super) fn beside(&self, who: &str, task: &str) -> BTreeSet<String> {
+        let (mut held, mut beside) = (Vec::new(), BTreeSet::new());
+        for (_, call) in self.entries().iter().filter(|(w, _)| *w == who) {
+            match call {
+                Call::Claim(id, Some(_)) => {
+                    held.push(id.clone());
+                    if held.iter().any(|id| id == task) {
+                        beside.extend(held.iter().filter(|id| *id != task).cloned());
+                    }
+                }
+                Call::FinishTask(id, _, true) | Call::Free(id, true) => {
+                    held.retain(|held| held != id);
+                }
+                _ => {}
+            }
+        }
+        beside
     }
 
     /// How many result batches `who` wrote for `task` that landed.

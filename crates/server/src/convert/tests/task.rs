@@ -286,3 +286,30 @@ fn a_cancelled_task_sends_its_cancelled_steps_and_counts_them_done() {
     let progress = pt.progress.unwrap();
     assert_eq!((progress.steps_done, progress.steps_total), (3, 3));
 }
+
+#[test]
+fn only_a_waiting_task_shows_its_place_and_by_its_name_alone() {
+    let shown = |state, place: &str| {
+        let mut task = Task::new("t1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+        task.state = state;
+        task.place = place.parse().unwrap();
+        task_to_proto(task, View::Default, 0).place
+    };
+    for (place, name) in [
+        ("any", "any"),
+        ("main", "main"),
+        ("prefer:gpu", "gpu"),
+        ("only:gpu", "gpu"),
+    ] {
+        assert_eq!(shown(TaskState::Queued, place), name);
+        for state in [
+            TaskState::Processing,
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Deleted,
+        ] {
+            assert_eq!(shown(state, place), "", "{state:?} at {place}");
+        }
+    }
+}

@@ -156,6 +156,9 @@ mod tests {
             answer.contains("\napollo_metrics_database_ok 0\n"),
             "{answer}"
         );
+        let empty = "\napollo_place_waiting{place=\"any\",class=\"bulk\"} 0\n";
+        assert!(answer.contains(empty), "{answer}");
+        assert_eq!(report.places.len(), 2);
         assert_eq!(report.tasks, None);
         assert_eq!(
             report.webhook,

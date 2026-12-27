@@ -15,8 +15,8 @@ use apollo_storage::dto::{Freed, PendingEvent};
 use apollo_storage::store::Storage;
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, finished, hold, idle, judging, misses, plant, plant_due,
-    plant_pinned_judge, result_states, scheduler, screened_by, stalled, take_over, tiny,
+    LONG, NODE, OTHER_NODE, crashed, finished, hold, idle, judging, misses, plant, plant_due,
+    plant_pinned_judge, result_states, scheduler, screened_by, settled, stalled, take_over, tiny,
     tiny_with_webhooks, until, watched_secret,
 };
 use crate::live::Live;
@@ -444,4 +444,68 @@ async fn an_end_time_counts_as_missed_only_where_its_failure_is_written_for_a_ju
     })
     .await;
     held.release();
+}
+
+#[tokio::test]
+async fn a_task_that_expires_waiting_or_running_counts_once_at_its_place() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let (live, folders) = tiny("");
+        let store = scratch.store();
+        let scheduler = settled(Arc::clone(&store), &live, &folders, NODE);
+        let expired = || scheduler.services.metrics().expired.snapshot();
+        let counts = |any, main| [(vec!["any"], any), (vec!["main"], main)];
+        assert_eq!(expired(), counts(0, 0), "{name}");
+
+        // It waited.
+        plant(store.as_ref(), &live, &folders, "waited", None, None).await;
+        scratch
+            .pass_deadline("waited", Duration::from_secs(1))
+            .await;
+        scheduler.clean_up_once().await;
+        scheduler.clean_up_once().await;
+        assert_eq!(expired(), counts(1, 0), "{name}");
+        plant_judge(store.as_ref(), "judge", Some("gone"), "policy-1", None).await;
+        scratch.pass_deadline("judge", Duration::from_secs(1)).await;
+        scheduler.clean_up_once().await;
+        assert_eq!(expired(), counts(1, 1), "{name}");
+
+        // Its holder didn't stop it in time.
+        let held = crashed();
+        plant(store.as_ref(), &live, &folders, "held", Some(&held), None).await;
+        scratch.pass_deadline("held", HALF_A_MINUTE * 2).await;
+        scheduler.clean_up_once().await;
+        let task = store.get_task("held").await.unwrap().unwrap();
+        assert_eq!(task.error.unwrap().kind, ErrorKind::WaitExpired, "{name}");
+        assert_eq!(expired(), counts(2, 1), "{name}");
+
+        // Its run here ended with its timer, or else.
+        for (id, expires, cancelled, lost, more) in [
+            ("run", true, false, false, 1),
+            ("cancelled", true, true, false, 0),
+            ("lost", true, false, true, 0),
+            ("failed", false, false, false, 0),
+        ] {
+            let before = expired()[0].1;
+            plant_due(store.as_ref(), &live, &folders, id, "classify", FAR).await;
+            hold(store.as_ref(), id, "t").await.unwrap();
+            if cancelled {
+                assert!(store.request_cancel(id).await.unwrap().is_stored());
+            }
+            let task = store.get_task(id).await.unwrap().unwrap();
+            let held = scheduler.hold_claim(id, "t", Instant::now());
+            let lease = &held.lease;
+            if expires {
+                assert!(lease.stop(StopCause::Expired));
+            }
+            if lost {
+                lease.lose();
+            }
+            let run = scheduler.task_run(Arc::clone(&live), &task, lease.fence(), &lease.cancel);
+            let end = RunEnd::Failed(TaskError::inference("broken"));
+            scheduler.finish(lease, &run, end).await.unwrap();
+            assert_eq!(expired(), counts(before + more, 1), "{name}: {id}");
+        }
+    })
+    .await;
 }

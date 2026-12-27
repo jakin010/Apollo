@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use apollo_domain::task::WorkClass;
 use apollo_domain::{SystemTimeExt, TaskState};
 use apollo_storage::store::Storage;
 
@@ -110,6 +111,7 @@ impl EngineMetrics {
         let mut out = Writer::default();
         self.instance_metrics(&mut out, live);
         self.queue_metrics(&mut out, status, stored.as_ref());
+        self.place_metrics(&mut out, status);
         self.fetch_metrics(&mut out);
         self.delivery_metrics(&mut out, stored.as_ref());
         self.model_metrics(&mut out, status, live);
@@ -327,6 +329,41 @@ impl EngineMetrics {
                 limit as f64,
             );
         }
+    }
+
+    /// What waits at each place, and what expired there.
+    fn place_metrics(&self, out: &mut Writer, status: &EngineStatus) {
+        let name = "apollo_place_waiting";
+        out.family(
+            name,
+            "gauge",
+            "Tasks that wait in the database, by place and class, whichever instance accepted them (counted once a second, up to a limit).",
+        );
+        for place in &status.places {
+            for (class, n) in [
+                (WorkClass::Interactive, place.interactive),
+                (WorkClass::Bulk, place.bulk),
+            ] {
+                let labels = [("place", place.name), ("class", class.as_str())];
+                out.sample(name, &labels, n as f64);
+            }
+        }
+        let name = "apollo_place_oldest_waiting_seconds";
+        out.family(
+            name,
+            "gauge",
+            "How long ago the oldest task that waits at the place was accepted (0 when none waits).",
+        );
+        for place in &status.places {
+            let age = place.oldest_age.unwrap_or_default();
+            out.sample(name, &[("place", place.name)], age.as_secs_f64());
+        }
+        out.counter_vec(
+            "apollo_tasks_expired_total",
+            "Tasks this instance failed because their end time passed, waiting or running, by place.",
+            &["place"],
+            &self.counters.expired,
+        );
     }
 
     /// Fetches and the result cache.

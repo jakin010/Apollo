@@ -227,10 +227,16 @@ impl Fleet {
 /// processes share: on SQLite one process owns the file, and a start takes
 /// every unfinished task.
 pub(super) async fn shared_fleet_test(test: impl AsyncFn(&Fleet)) {
+    shared_scratch_fleet_test(async |fleet: &Fleet, _: &Scratch| test(fleet).await).await;
+}
+
+/// [`shared_fleet_test`], `test` also given the scratch database, for writes
+/// behind the instances' backs.
+pub(super) async fn shared_scratch_fleet_test(test: impl AsyncFn(&Fleet, &Scratch)) {
     assert_multi_thread();
     if let Some(surreal) = Scratch::surreal().await {
         surreal
-            .remove_after(async { test(&Fleet::new(&surreal)).await })
+            .remove_after(async { test(&Fleet::new(&surreal), &surreal).await })
             .await;
     }
 }

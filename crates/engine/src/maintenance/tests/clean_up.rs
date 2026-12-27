@@ -582,6 +582,8 @@ async fn of_two_tasks_of_one_plan_only_the_one_whose_next_model_is_gone_fails() 
 async fn a_task_whose_model_a_busy_main_knows_waits() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let name = scratch.name();
+        // Building it can take longer than the ages set below leave.
+        let mut main = Main::shared(scratch, "main-a", JUDGED);
         let store = scratch.store();
         let revision = put_stages(store.as_ref(), &["other"]).await;
         Waits::new("plan").of(&revision).put(store.as_ref()).await;
@@ -592,7 +594,6 @@ async fn a_task_whose_model_a_busy_main_knows_waits() {
         let knows = Some(r#"{"models":["other"],"judges":["spam"]}"#);
         put_main(store.as_ref(), "main-b", "p1", knows).await;
         scratch.set_last_seen("main-b", 290 * SECOND).await;
-        let mut main = Main::shared(scratch, "main-a", JUDGED);
         main.clean().await;
         for id in ["plan", "judge"] {
             assert_eq!(state(store.as_ref(), id).await, QUEUED, "{name} {id}");

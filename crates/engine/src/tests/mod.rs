@@ -16,6 +16,7 @@ mod downloads;
 mod drain;
 mod drain_webhooks;
 mod f004_database;
+mod f005_database;
 mod fingerprint;
 mod judge;
 mod label_fetch;

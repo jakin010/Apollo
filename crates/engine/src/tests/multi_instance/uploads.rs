@@ -45,7 +45,7 @@ async fn a_first_maintenance_pass_keeps_another_instances_upload_in_progress() {
             .set_modified(SystemTime::now() - Duration::from_secs(7200))
             .unwrap();
         // An upload has arrived at A, whose task isn't stored yet.
-        let create = a.hold_storage(1, |c| matches!(c, Call::CreateTask(_)));
+        let create = a.hold_storage(1, |c| matches!(c, Call::CreateTask(..)));
         let submit = a.spawn(|f| async move {
             f.classify(
                 apollo_domain::plan::PlanChoice::Named("classify".into()),

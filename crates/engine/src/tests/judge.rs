@@ -150,6 +150,15 @@ pub(super) async fn started(
     engine
 }
 
+/// The `mr1` of `vit` under `config`.
+pub(super) async fn mr1_now(config: &Config) -> String {
+    let scratch = Scratch::sqlite().await;
+    let engine = started(config, scratch.store(), secret("1")).await;
+    let mr1 = engine.live().workers.mr1("vit").unwrap();
+    engine.shutdown().await;
+    mr1.to_string()
+}
+
 /// The policy `engine`'s judge pins now.
 pub(super) fn pinned(engine: &Engine) -> Policy {
     let judge = engine.live().judges.get(&"profiles".parse().unwrap());

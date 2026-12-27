@@ -176,6 +176,11 @@ A `request_id` works as for [`Classify`](#idempotency), and is looked at before 
 
 Returns the task in the requested `view` (see [Views](#views)). Returns `NOT_FOUND` for an unknown id, or another caller's task. Because task state is stored, this works across restarts and for finished tasks (until [retention](./database.md#retention) removes them). A deleted task reads as its tombstone: `DELETED`, with no results.
 
+Two fields say how a task that hasn't finished stands, in `List`, `Watch` and webhook events too:
+
+- `place`, while it is `QUEUED`: the place it waits for. `any` is any instance, `main` any instance that takes requests; a Classify task waits at `any` and a Judge task at `main`. It is empty once an instance holds the task or it has ended.
+- `deadline_at`: its end time, set when it was accepted and never moved. A Classify task gets `[app].max_wait` (24 hours by default) and then fails with `ERROR_TYPE_WAIT_EXPIRED`; a Judge task gets its own deadline and then fails with `ERROR_TYPE_TIMEOUT`. A finished task keeps it, a deleted one doesn't.
+
 ### `Watch(WatchTaskRequest) → stream WatchEvent`
 
 Sends the task's `Progress` as it is now, then again each time it changes (it starts processing, a stage starts, a step finishes, …), and ends the stream after sending the task itself, in the requested `view`, once it is `COMPLETED`, `FAILED`, `CANCELLED` or `DELETED`. That last change comes only as the task, never as a `Progress`, so a watch of a task that has already finished (or been deleted) gets the task as its first and only message. Changes may be coalesced: a burst of them can arrive as one `Progress`. A change made by another instance sharing the database shows up within about 2 seconds. When the server stops, the stream ends with `UNAVAILABLE` (`server stopping; watch again`): watch again, through another instance if there is one.
@@ -453,7 +458,7 @@ message Task {
   map<string, string> metadata = 9;         // from the request
   string    request_id = 10;                // from the request
   Error     error = 11;                     // why the task failed, when FAILED
-  uint32    attempts = 12;                  // crashes in a row of its instance before it finished a step; the third fails it
+  uint32    attempts = 12;                  // crashes in a row of its instance before it stored anything new; the third fails it, and a finished task keeps the number its last run began with
   google.protobuf.Timestamp created_at  = 13;
   google.protobuf.Timestamp updated_at  = 14;
   google.protobuf.Timestamp finished_at = 15; // unset until finished (and once deleted)
@@ -461,6 +466,7 @@ message Task {
   string    judge = 17;                     // the judge it runs; empty for Classify
   WorkClass class = 18;                     // INTERACTIVE or BULK; always BULK for a Judge
   google.protobuf.Timestamp deadline_at = 19; // when the task fails if it has not finished
+  string    place = 20;                     // the place a QUEUED task waits for; else empty
 }
 
 message Progress {

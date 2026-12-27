@@ -113,6 +113,18 @@ impl StatusReport {
                 items(b.items_in_flight, "items", b.items_waiting, b.max_pending)
             ));
         }
+        for p in &self.places {
+            let waiting = match p.oldest_secs {
+                Some(secs) => format!(
+                    "{} interactive and {} bulk waiting, the oldest for {}",
+                    thousands(p.interactive as u64),
+                    thousands(p.bulk as u64),
+                    duration(secs)
+                ),
+                None => "nothing waiting".to_string(),
+            };
+            line(format!("place      {} — {waiting}", p.name));
+        }
         if let Some(l) = &self.load {
             let degraded = if l.degraded.is_empty() {
                 String::new()

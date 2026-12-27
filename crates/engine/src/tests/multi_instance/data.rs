@@ -54,8 +54,8 @@ async fn one_request_id_through_two_instances_makes_one_task() {
             // A stores the first try; a client's retry reaches B meanwhile,
             // which gets as far as storing a task; then both stores go ahead
             // at once, so their writes overlap.
-            let store_a = a.hold_storage(1, |c| matches!(c, Call::CreateTask(_)));
-            let store_b = b.hold_storage(1, |c| matches!(c, Call::CreateTask(_)));
+            let store_a = a.hold_storage(1, |c| matches!(c, Call::CreateTask(..)));
+            let store_b = b.hold_storage(1, |c| matches!(c, Call::CreateTask(..)));
             let first = a.spawn_request(ppm(8, 8, 1), &request_id, owner);
             store_a.entered("a stores the task").await;
             let retry = b.spawn_request(ppm(8, 8, 1), &request_id, owner);

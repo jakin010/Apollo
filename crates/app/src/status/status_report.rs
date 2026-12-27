@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use super::ServerInfo;
 use super::dto::{
-    Blocklist, Bulk, DisabledPlan, Judge, Load, Memory, Model, Queue, Tasks, Webhook,
+    Blocklist, Bulk, DisabledPlan, Judge, Load, Memory, Model, Place, Queue, Tasks, Webhook,
 };
 
 /// Everything `apollo status` shows.
@@ -49,6 +49,10 @@ pub(crate) struct StatusReport {
     /// Unset from older servers, whose `queue` counts all work.
     #[serde(default)]
     pub bulk: Option<Bulk>,
+    /// What waits at each place: `any` and `main`, and `other` for work at a
+    /// place the server's config doesn't name. Empty from older servers.
+    #[serde(default)]
+    pub places: Vec<Place>,
     /// What load balancers see. Unset from older servers.
     #[serde(default)]
     pub load: Option<Load>,
@@ -116,6 +120,7 @@ impl StatusReport {
                 slots_busy: load.bulk.slots_busy,
                 slots_waiting: load.bulk.slots_waiting,
             }),
+            places: s.places.into_iter().map(Place::from).collect(),
             load: Some(Load {
                 utilization: load.utilization,
                 weight: load.weight(lc.ready()),

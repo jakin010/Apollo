@@ -9,7 +9,8 @@ use crate::dto::EventKind;
 /// error.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Call {
-    CreateTask(String),
+    /// With whether it was stored under a claim.
+    CreateTask(String, bool),
     /// A read of the task's stored input, the first of its run (holdable; not
     /// logged).
     TaskInput(String),
@@ -17,6 +18,8 @@ pub(super) enum Call {
     RequestCancel(String, bool),
     /// A batch of step results, with whether it was written.
     WriteBatch(String, bool),
+    /// Frames of a scan stored, with whether they were written.
+    AppendSamples(String, bool),
     /// With whether it was written.
     FinishTask(String, TaskState, bool),
     /// With whether this call deleted it.
@@ -60,11 +63,12 @@ impl Call {
     /// The task the call is about, if it is about one.
     pub(super) fn task(&self) -> Option<&str> {
         match self {
-            Call::CreateTask(id)
+            Call::CreateTask(id, _)
             | Call::TaskInput(id)
             | Call::Free(id, _)
             | Call::RequestCancel(id, _)
             | Call::WriteBatch(id, _)
+            | Call::AppendSamples(id, _)
             | Call::FinishTask(id, ..)
             | Call::DeleteTask(id, _)
             | Call::Claim(id, _)
@@ -87,9 +91,10 @@ impl Call {
     /// a create, or a write, fence, claim or delivery that landed.
     pub(super) fn changed(&self, task: &str) -> bool {
         let landed = match self {
-            Call::CreateTask(_) => true,
+            Call::CreateTask(..) => true,
             Call::RequestCancel(_, written)
             | Call::WriteBatch(_, written)
+            | Call::AppendSamples(_, written)
             | Call::FinishTask(_, _, written)
             | Call::DeleteTask(_, written)
             | Call::MarkDelivered(_, written)

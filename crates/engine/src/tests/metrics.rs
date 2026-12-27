@@ -667,3 +667,83 @@ async fn status_and_metrics_show_running_work_here_and_waiting_work_of_the_datab
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_work_shows_per_place_and_class_with_its_oldest_age_and_as_0_once_it_ran() {
+    let (_folders, mut config) = setup(POLICY);
+    config.app.max_concurrent = 1;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let (stalled, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(stalled), secret("1")).await;
+        engine.recover().await.unwrap();
+        let shown = || -> Vec<_> {
+            let places = engine.status().places.into_iter();
+            places.map(|p| (p.name, p.interactive, p.bulk)).collect()
+        };
+        gate.hold_call("finish_task");
+        let mut ids = vec![classify_as(&engine, WorkClass::Interactive).await.unwrap()];
+        assert!(wait_within(WAIT, || engine.status().in_flight == 1).await);
+
+        for class in [
+            WorkClass::Interactive,
+            WorkClass::Bulk,
+            WorkClass::Interactive,
+        ] {
+            ids.push(classify_as(&engine, class).await.unwrap());
+        }
+        let hour = Duration::from_secs(3600);
+        scratch.set_queued_at(&ids[2], hour).await;
+        let waiting = [("any", 2, 1), ("main", 0, 0)];
+        let oldest = || engine.status().places[0].oldest_age.unwrap_or_default();
+        let counted = || shown() == waiting && oldest() >= hour;
+        assert!(wait_within(WAIT, counted).await, "{name}: {:?}", shown());
+        assert!(oldest() < hour + WAIT, "{name}: {:?}", oldest());
+        assert_eq!(engine.status().places[1].oldest_age, None, "{name}");
+        let text = engine.metrics_text().await;
+        has_lines(
+            &text,
+            &[
+                "apollo_place_waiting{place=\"any\",class=\"interactive\"} 2",
+                "apollo_place_waiting{place=\"any\",class=\"bulk\"} 1",
+                "apollo_place_waiting{place=\"main\",class=\"bulk\"} 0",
+                "apollo_place_oldest_waiting_seconds{place=\"main\"} 0",
+            ],
+        );
+        let age = sample(&text, "apollo_place_oldest_waiting_seconds{place=\"any\"}");
+        assert!((3600.0..3660.0).contains(&age), "{name}: {age}");
+
+        // A judge's task waits for a main, as bulk work.
+        ids.push(judge_as(&engine, "first", &[], None).await);
+        let with_judge = [("any", 2, 1), ("main", 0, 1)];
+        assert!(
+            wait_within(WAIT, || shown() == with_judge).await,
+            "{name}: {:?}",
+            shown()
+        );
+
+        gate.release_call();
+        for id in &ids {
+            engine.inspect().finished(id).await;
+        }
+        let none = [("any", 0, 0), ("main", 0, 0)];
+        assert!(
+            wait_within(WAIT, || shown() == none).await,
+            "{name}: {:?}",
+            shown()
+        );
+        has_lines(
+            &engine.metrics_text().await,
+            &[
+                "apollo_place_waiting{place=\"any\",class=\"interactive\"} 0",
+                "apollo_place_waiting{place=\"any\",class=\"bulk\"} 0",
+                "apollo_place_waiting{place=\"main\",class=\"bulk\"} 0",
+                "apollo_place_oldest_waiting_seconds{place=\"any\"} 0",
+                "apollo_tasks_expired_total{place=\"any\"} 0",
+            ],
+        );
+        engine.inspect().idle().await;
+        engine.shutdown().await;
+    })
+    .await;
+}

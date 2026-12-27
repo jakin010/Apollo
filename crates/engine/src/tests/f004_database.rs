@@ -15,7 +15,7 @@ use apollo_storage::dto::{OwnerScope, TaskInput, TaskQuery};
 use apollo_storage::testing::{F004Database, SqliteScratch, SurrealScratch};
 
 use super::judge::{
-    expected, judge, judgement, partial, pinned, screened, setup, started, unit, unread,
+    expected, judge, judgement, mr1_now, partial, pinned, screened, setup, started, unit, unread,
 };
 use crate::Submitted;
 use crate::lifecycle::Engine;
@@ -43,15 +43,6 @@ async fn on_every_old_database(old: &F004Database, test: impl AsyncFn(&Scratch))
     if let Some(surreal) = SurrealScratch::create_empty().await {
         run(Scratch::Surreal(surreal)).await;
     }
-}
-
-/// The `mr1` of `vit` under `config`.
-async fn mr1_now(config: &Config) -> String {
-    let scratch = Scratch::sqlite().await;
-    let engine = started(config, scratch.store(), secret("1")).await;
-    let mr1 = engine.live().workers.mr1("vit").unwrap();
-    engine.shutdown().await;
-    mr1.to_string()
 }
 
 /// A starting instance: it opens and migrates the database, then recovers.

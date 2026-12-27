@@ -918,8 +918,8 @@ async fn race(
     on_a: impl FnOnce() -> tokio::task::JoinHandle<Result<Submitted, EngineError>>,
     on_b: impl FnOnce() -> tokio::task::JoinHandle<Result<Submitted, EngineError>>,
 ) -> [Result<Submitted, EngineError>; 2] {
-    let store_a = a.hold_storage(1, |call| matches!(call, Call::CreateTask(_)));
-    let store_b = b.hold_storage(1, |call| matches!(call, Call::CreateTask(_)));
+    let store_a = a.hold_storage(1, |call| matches!(call, Call::CreateTask(..)));
+    let store_b = b.hold_storage(1, |call| matches!(call, Call::CreateTask(..)));
     let (on_a, on_b) = (on_a(), on_b());
     store_a.entered("a stores its task").await;
     store_b.entered("b stores its task").await;

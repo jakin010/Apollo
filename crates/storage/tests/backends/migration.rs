@@ -309,7 +309,7 @@ async fn an_upgraded_sqlite_file_has_the_columns_and_indexes_of_a_new_one() {
     }
     let f004 = old_sqlite().await;
     let f005 = SqliteScratch::create_empty().await;
-    F005Database::write_sqlite(&f005).await;
+    F005Database::default().write_sqlite(&f005).await;
     for old in [f004, f005] {
         open_sqlite(&old).await;
         assert_eq!(shape(old.pool()).await, new);
@@ -350,7 +350,7 @@ async fn an_upgraded_surreal_database_has_the_fields_and_indexes_of_a_new_one() 
         let old = SurrealScratch::create_empty().await.unwrap();
         old.remove_after(async {
             if f005 {
-                F005Database::write_surreal(&old).await;
+                F005Database::default().write_surreal(&old).await;
             } else {
                 old_database().write_surreal(&old).await;
             }
@@ -419,7 +419,7 @@ where
     Fut: Future<Output = ()>,
 {
     let sqlite = SqliteScratch::create_empty().await;
-    F005Database::write_sqlite(&sqlite).await;
+    F005Database::default().write_sqlite(&sqlite).await;
     body(Backend::sqlite(&sqlite)).await;
 
     let Some(scratch) = SurrealScratch::create_empty().await else {
@@ -427,7 +427,7 @@ where
     };
     scratch
         .remove_after(async {
-            F005Database::write_surreal(&scratch).await;
+            F005Database::default().write_surreal(&scratch).await;
             body(Backend::surreal(&scratch)).await;
         })
         .await;
@@ -487,7 +487,7 @@ async fn line_columns(backend: &Backend) -> BTreeMap<String, String> {
 
 /// [`line_columns`] of the unfinished tasks once a database of today is
 /// updated without the main's name.
-const IN_THE_LINE_OR_HELD: [(&str, &str); 10] = [
+const IN_THE_LINE_OR_HELD: [(&str, &str); 12] = [
     (
         "cancelled",
         "queued interactive any - - 0 1700000015000 now in a day - true false/false/-",
@@ -522,6 +522,16 @@ const IN_THE_LINE_OR_HELD: [(&str, &str); 10] = [
     (
         "running",
         "processing bulk any claim-4 main:node-a/p1 0 1700000010000 4000000000000 in a day \
+         - false false/false/-",
+    ),
+    (
+        "scanning",
+        "processing interactive any claim-13 main:node-a/p1 0 1700000023000 1700000800000 in a day \
+         - false false/false/-",
+    ),
+    (
+        "stepped",
+        "processing interactive any claim-11 main:node-a/p1 0 1700000021000 1700000800000 in a day \
          - false false/false/-",
     ),
     (
@@ -773,7 +783,7 @@ async fn a_task_an_older_apollo_stores_after_the_update_is_taken_in_by_the_next_
 #[tokio::test]
 async fn stores_opened_together_on_an_old_file_convert_it_once() {
     let scratch = SqliteScratch::create_empty().await;
-    F005Database::write_sqlite(&scratch).await;
+    F005Database::default().write_sqlite(&scratch).await;
     let sqlite = Backend::sqlite(&scratch);
     count_conversions(&sqlite).await;
     futures::future::join_all((0..8).map(|_| open_sqlite(&scratch))).await;
@@ -784,7 +794,7 @@ async fn stores_opened_together_on_an_old_file_convert_it_once() {
     };
     scratch
         .remove_after(async {
-            F005Database::write_surreal(&scratch).await;
+            F005Database::default().write_surreal(&scratch).await;
             let surreal = Backend::surreal(&scratch);
             count_conversions(&surreal).await;
             futures::future::join_all((0..8).map(|_| open_surreal(&scratch))).await;
@@ -946,7 +956,7 @@ async fn a_main_that_starts_during_a_surreal_update_stops_it_before_any_row_chan
     };
     scratch
         .remove_after(async {
-            F005Database::write_surreal(&scratch).await;
+            F005Database::default().write_surreal(&scratch).await;
             let backend = Backend::surreal(&scratch);
             // The schema clears this old tombstone, after the first look at
             // `nodes`: that is when the other main writes its row.
@@ -991,7 +1001,7 @@ async fn start(
 async fn mains_that_start_together_on_an_old_database_all_open_it() {
     let names = ["main-a", "main-b", "main-c", "main-d", "main-e", "main-f"];
     let scratch = SqliteScratch::create_empty().await;
-    F005Database::write_sqlite(&scratch).await;
+    F005Database::default().write_sqlite(&scratch).await;
     futures::future::join_all(names.map(async |name| {
         let store = SqliteStorage::connect(&scratch.config()).await.unwrap();
         start(&store, store.migrate_as(Some(name)), name).await;
@@ -1005,7 +1015,7 @@ async fn mains_that_start_together_on_an_old_database_all_open_it() {
         };
         scratch
             .remove_after(async {
-                F005Database::write_surreal(&scratch).await;
+                F005Database::default().write_surreal(&scratch).await;
                 futures::future::join_all(names.map(async |name| {
                     let store = SurrealStorage::connect(&scratch.config()).await.unwrap();
                     start(&store, store.migrate_as(Some(name)), name).await;
@@ -1035,6 +1045,39 @@ async fn untied_local_files_are_counted_in_the_log_without_the_mains_name() {
         let log = LogFile::start();
         backend.migrate().await;
         assert_eq!(untied(&log.text()), None, "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_main_that_updates_sqlite_takes_the_untied_local_files_and_on_surrealdb_they_are_logged()
+{
+    on_every_f005_database(|backend| async move {
+        let log = LogFile::start();
+        migrate_as(&backend, Some("node-c")).await.unwrap();
+        let text = log.text();
+        let logged: Vec<_> = text.lines().filter(|l| l.contains("local file")).collect();
+        let sqlite = matches!(backend.raw, Raw::Sqlite { .. });
+        if sqlite {
+            assert!(logged.is_empty(), "{logged:?}");
+        } else {
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert!(logged[0].contains("tasks=2"), "{logged:?}");
+            assert!(!text.contains("media"), "{text}");
+        }
+
+        let columns = line_columns(&backend).await;
+        let expected = IN_THE_LINE_OR_HELD.map(|(id, columns)| {
+            let columns = if sqlite && ["fallback", "local"].contains(&id) {
+                columns.replace(" - false ", " node-c false ")
+            } else {
+                columns.to_string()
+            };
+            (id, columns)
+        });
+        for (id, expected) in expected {
+            assert_eq!(columns[id], expected, "{} {id}", backend.name);
+        }
     })
     .await;
 }

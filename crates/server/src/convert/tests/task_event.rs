@@ -93,3 +93,15 @@ fn a_progress_event_is_typed_progress() {
     assert_eq!(sent.r#type(), pb::TaskEventType::Progress);
     assert_eq!(sent.task.unwrap().state(), pb::TaskState::Processing);
 }
+
+#[test]
+fn an_event_shows_the_place_of_a_waiting_task_only() {
+    for (state, place) in [
+        (TaskState::Queued, "any"),
+        (TaskState::Processing, ""),
+        (TaskState::Failed, ""),
+    ] {
+        let sent = task_event_to_proto(&event(EventKind::Progress, state), 1);
+        assert_eq!(sent.task.unwrap().place, place, "{state:?}");
+    }
+}

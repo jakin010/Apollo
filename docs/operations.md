@@ -59,6 +59,8 @@ All metrics are prefixed `apollo_`. Counters start at zero when the server start
 
 Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`. A scrape waits for them as long as `[database].timeout`, and never more than 5 s (also when `timeout` is 0). If the database fails or doesn't answer in time, that scrape leaves them out and sets `apollo_metrics_database_ok` to 0. It still answers 200 with every other metric. `apollo status` shows `database unavailable` for the same counts.
 
+What waits (`apollo_place_waiting`, `apollo_place_oldest_waiting_seconds`, `apollo_judge_queued`) is counted in the database once a second, and a scrape takes the last count without asking. It shows 0 until the first count, and while the database doesn't answer the last numbers stand.
+
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `apollo_build_info` | gauge | `version` | Always 1. |
@@ -81,6 +83,9 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_max_pending` | gauge | | `[app].max_pending`, the most interactive tasks that may wait in the database (0 = no limit). |
 | `apollo_bulk_in_flight` | gauge | | Bulk Classify tasks that run on this instance. Judge tasks are in `apollo_judge_queued` and `apollo_judge_running`. |
 | `apollo_max_pending_bulk` | gauge | | `[app].max_pending_bulk`, the most bulk Classify tasks that may wait in the database (0 = no limit). |
+| `apollo_place_waiting` | gauge | `place`, `class` | Tasks that wait in the database, whichever instance accepted them. `place` is `any` (Classify tasks) or `main` (Judge tasks); both are always there, with 0 when nothing waits. `other` shows up only for a task at a place this config doesn't name. `class` is `interactive` or `bulk`, and Judge tasks are bulk. Instances sharing a database show the same number, so don't add them up. Classify tasks are counted up to one more than the higher of `max_pending` and `max_pending_bulk`, where 0 counts as 10,000. Judge tasks of a place are counted apart, just as far. |
+| `apollo_place_oldest_waiting_seconds` | gauge | `place` | How long ago the oldest task that waits there was accepted; 0 when none waits. A task that goes back into the line keeps the time it was accepted. |
+| `apollo_tasks_expired_total` | counter | `place` | Tasks this instance failed because their end time passed, by the place they waited or ran at: Classify tasks past `[app].max_wait`, and Judge tasks past their deadline (also in `apollo_judge_deadline_misses_total`). Add the instances up. A task whose failure was stored while the database's answer got lost isn't counted. |
 | `apollo_memory_bytes` / `apollo_memory_limit_bytes` | gauge | | Memory in use (as for `max_memory`) and the cap, when known / set. |
 | `apollo_memory_budget_limit_bytes` / `apollo_memory_budget_footprint_bytes` | gauge | `budget` | Each [memory budget](#devices-and-memory-budgets)'s limit and what it holds now: `unified`, `cpu` or `cuda:N`. A figure that can't be read is left out. |
 | `apollo_memory_budget_metal_bytes` / `apollo_memory_budget_metal_limit_bytes` | gauge | `budget` | The `unified` budget's Metal part: what the Metal device has allocated, and its `recommendedMaxWorkingSetSize`. Only while a model has Metal open. |
@@ -128,6 +133,11 @@ rate(apollo_model_batch_size_sum[5m]) / rate(apollo_model_batch_size_count[5m])
 rate(apollo_submissions_total{outcome="overloaded"}[5m]) / rate(apollo_submissions_total[5m])
 # Judges that can't take work: alert when it lasts.
 apollo_judge_state{state="unavailable"} == 1
+# Work that waits too long: alert when it lasts. Keep the limit well below
+# [app].max_wait, after which waiting tasks fail.
+max by (place) (apollo_place_oldest_waiting_seconds) > 3600
+# Tasks that failed because their end time passed.
+sum by (place) (increase(apollo_tasks_expired_total[1h])) > 0
 ```
 
 ---

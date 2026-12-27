@@ -68,10 +68,10 @@ mod engine_metrics {
     use crate::Lifecycle;
     use crate::admission::Admission;
     use crate::blocklist::Blocklists;
-    use crate::dto::JudgeStatus;
     use crate::dto::budget_status::BudgetStatus;
     use crate::dto::engine_status::EngineStatus;
     use crate::dto::model_status::ModelStatus;
+    use crate::dto::{JudgeStatus, PlaceStatus};
     use crate::error::Overload;
     use crate::judge::JudgeState;
     use crate::metrics::EngineMetrics;
@@ -133,6 +133,7 @@ mod engine_metrics {
             bulk_in_flight: 4,
             bulk_waiting: 5,
             max_pending_bulk: 20,
+            places: PlaceStatus::all(&[]),
             memory_bytes: Some(2048),
             max_memory_bytes: Some(4096),
             models: vec![
@@ -192,6 +193,9 @@ mod engine_metrics {
                 "apollo_max_pending_bulk",
                 "apollo_memory_bytes",
                 "apollo_memory_limit_bytes",
+                "apollo_place_waiting",
+                "apollo_place_oldest_waiting_seconds",
+                "apollo_tasks_expired_total",
                 "apollo_fetch_bytes_total",
                 "apollo_fetch_seconds",
                 "apollo_fetch_failures_total",
@@ -253,6 +257,14 @@ mod engine_metrics {
                 "apollo_max_pending_bulk 20\n",
                 "apollo_memory_bytes 2048\n",
                 "apollo_memory_limit_bytes 4096\n",
+                "apollo_place_waiting{place=\"any\",class=\"interactive\"} 0\n",
+                "apollo_place_waiting{place=\"any\",class=\"bulk\"} 0\n",
+                "apollo_place_waiting{place=\"main\",class=\"interactive\"} 0\n",
+                "apollo_place_waiting{place=\"main\",class=\"bulk\"} 0\n",
+                "apollo_place_oldest_waiting_seconds{place=\"any\"} 0\n",
+                "apollo_place_oldest_waiting_seconds{place=\"main\"} 0\n",
+                "apollo_tasks_expired_total{place=\"any\"} 0\n",
+                "apollo_tasks_expired_total{place=\"main\"} 0\n",
                 "apollo_model_device{model=\"vit\",device=\"metal:1\"} 1\n",
                 "apollo_model_device{model=\"hash\",device=\"cpu\"} 1\n",
                 "apollo_model_loaded{model=\"vit\"} 1\n",
