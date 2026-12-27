@@ -156,6 +156,72 @@ fn modernbert_configs_from_newer_transformers_are_read() {
     assert_eq!(older["global_rope_theta"], 5.0);
 }
 
+/// The scores a tiny ModernBERT gives a text when its `config.json` has these
+/// fields too.
+fn modernbert_scores(fields: &str) -> Result<Vec<(u32, f32)>, InferenceError> {
+    let extra = format!(r#", "id2label": {{"0": "ok", "1": "toxic"}}{fields}"#);
+    let weights = text_weights("modernbert", 2);
+    let model = load_text(
+        &text_config(&extra),
+        &weights,
+        &classifier("modernbert", ""),
+    )?;
+    let result = model
+        .classify_cancellable(&["hello Hello hello"], &CancelToken::new())?
+        .remove(0);
+    let mut scores: Vec<_> = result
+        .predictions
+        .iter()
+        .map(|p| (p.label, p.score))
+        .collect();
+    scores.sort_unstable_by_key(|(id, _)| *id);
+    Ok(scores)
+}
+
+/// `label2id` as transformers writes it, as older files have it, and left out.
+const LABEL2ID: [&str; 3] = [
+    r#", "label2id": {"ok": 0, "toxic": 1}"#,
+    r#", "label2id": {"ok": "0", "toxic": "1"}"#,
+    "",
+];
+
+#[test]
+fn a_mean_pooled_modernbert_averages_its_tokens_whatever_its_label2id_looks_like() {
+    let first_token = modernbert_scores(r#", "classifier_pooling": "cls""#).unwrap();
+    let scores = LABEL2ID.map(|label2id| {
+        modernbert_scores(&format!(r#"{label2id}, "classifier_pooling": "mean""#)).unwrap()
+    });
+    for (scores_of, label2id) in scores.iter().zip(LABEL2ID) {
+        assert_ne!(*scores_of, first_token, "{label2id}");
+        assert_eq!(*scores_of, scores[1], "{label2id}");
+    }
+}
+
+#[test]
+fn a_modernbert_without_mean_pooling_reads_its_first_token() {
+    let mean = modernbert_scores(r#", "classifier_pooling": "mean""#).unwrap();
+    let missing = modernbert_scores("").unwrap();
+    assert_ne!(missing, mean);
+    for label2id in LABEL2ID {
+        let cls = modernbert_scores(&format!(r#"{label2id}, "classifier_pooling": "cls""#));
+        assert_eq!(cls.unwrap(), missing, "{label2id}");
+        assert_eq!(modernbert_scores(label2id).unwrap(), missing, "{label2id}");
+    }
+}
+
+#[test]
+fn an_unknown_modernbert_pooling_is_a_config_error_that_names_it() {
+    for value in [r#""max""#, r#""MEAN""#, "null", "1"] {
+        for label2id in LABEL2ID {
+            let fields = format!(r#"{label2id}, "classifier_pooling": {value}"#);
+            let error = modernbert_scores(&fields).unwrap_err();
+            assert!(matches!(error, InferenceError::Config(_)), "{error:?}");
+            let named = format!("`classifier_pooling` is {value}, not \"cls\" or \"mean\"");
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+    }
+}
+
 #[test]
 fn softmax_and_sigmoid_scores() {
     let s = scores(&[2.0, 0.0, -2.0], false);

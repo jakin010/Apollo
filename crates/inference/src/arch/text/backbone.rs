@@ -24,7 +24,7 @@ pub(crate) enum Backbone {
         dense: Linear,
         norm: LayerNorm,
         classifier: Linear,
-        mean_pooling: bool,
+        pooling: ClassifierPooling,
     },
     DebertaV2(Box<debertav2::DebertaV2SeqClassificationModel>),
 }
@@ -92,10 +92,7 @@ impl Backbone {
                     serde_json::from_value(modernbert_config(config.clone()))
                         .map_err(parse("modernbert"))?;
                 let hidden = c.hidden_size;
-                let mean_pooling = c
-                    .classifier_config
-                    .as_ref()
-                    .is_some_and(|cc| cc.classifier_pooling == modernbert::ClassifierPooling::MEAN);
+                let pooling = ClassifierPooling::from_config(config)?;
                 let backbone = Self::ModernBert {
                     model: modernbert::ModernBert::load(vb.clone(), &c)?,
                     dense: candle_nn::linear_no_bias(hidden, hidden, vb.pp("head.dense"))?,
@@ -105,7 +102,7 @@ impl Backbone {
                         vb.pp("head.norm"),
                     )?,
                     classifier: candle_nn::linear(hidden, n, vb.pp("classifier"))?,
-                    mean_pooling,
+                    pooling,
                 };
                 (backbone, max_position)
             }
@@ -167,17 +164,18 @@ impl Backbone {
                 dense,
                 norm,
                 classifier,
-                mean_pooling,
+                pooling,
             } => {
                 let hidden = model.forward(ids, mask)?;
-                let pooled = if *mean_pooling {
-                    let m = mask.unsqueeze(2)?.to_dtype(DType::F32)?;
-                    hidden
-                        .broadcast_mul(&m)?
-                        .sum(1)?
-                        .broadcast_div(&m.sum(1)?)?
-                } else {
-                    hidden.i((.., 0, ..))?.contiguous()?
+                let pooled = match pooling {
+                    ClassifierPooling::Mean => {
+                        let m = mask.unsqueeze(2)?.to_dtype(DType::F32)?;
+                        hidden
+                            .broadcast_mul(&m)?
+                            .sum(1)?
+                            .broadcast_div(&m.sum(1)?)?
+                    }
+                    ClassifierPooling::Cls => hidden.i((.., 0, ..))?.contiguous()?,
                 };
                 let head = norm.forward(&dense.forward(&pooled)?.gelu_erf()?)?;
                 classifier.forward(&head)
@@ -185,6 +183,33 @@ impl Backbone {
             Backbone::DebertaV2(model) => {
                 model.forward(ids, None, Some(mask.to_dtype(DType::I64)?))
             }
+        }
+    }
+}
+
+/// What a ModernBERT classifier head reads of a window: its first token, or the
+/// mean of all its tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassifierPooling {
+    Cls,
+    Mean,
+}
+
+impl ClassifierPooling {
+    /// The `classifier_pooling` of a repo's `config.json`. Not taken from
+    /// candle's config: that drops it without an error when `label2id` is
+    /// missing or its ids are numbers, which is how transformers writes them.
+    fn from_config(config: &serde_json::Value) -> Result<Self, InferenceError> {
+        let Some(value) = config.get("classifier_pooling") else {
+            // The default of transformers' `ModernBertConfig`.
+            return Ok(Self::Cls);
+        };
+        match value.as_str() {
+            Some("cls") => Ok(Self::Cls),
+            Some("mean") => Ok(Self::Mean),
+            _ => Err(InferenceError::Config(format!(
+                "config.json: `classifier_pooling` is {value}, not \"cls\" or \"mean\""
+            ))),
         }
     }
 }
