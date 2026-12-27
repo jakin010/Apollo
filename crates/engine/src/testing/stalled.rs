@@ -134,8 +134,8 @@ impl StallGate {
             .send_modify(|held| held.retain(|h| *h != call));
     }
     /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
-    /// `cache_lookup_many`, `passthrough`, `revision`, `results`, `waiting` or
-    /// `take`) through, then fail the `fail` after them, as when the database drops the
+    /// `cache_lookup_many`, `passthrough`, `revision`, `results`, `waiting`,
+    /// `take` or `nodes`) through, then fail the `fail` after them, as when the database drops the
     /// connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
         *self.0.failing.lock().unwrap() = Some(Failing {
@@ -674,7 +674,11 @@ impl NodeStore for Stalled {
             .await
     }
     async fn nodes(&self) -> Result<Vec<SeenNode>, StorageError> {
-        self.call("nodes", self.inner.nodes()).await
+        self.failable("nodes", "nodes", &[], self.inner.nodes())
+            .await
+    }
+    async fn check_form(&self) -> Result<(), StorageError> {
+        self.call("check_form", self.inner.check_form()).await
     }
     async fn remove_old_nodes(&self) -> Result<u64, StorageError> {
         self.call("remove_old_nodes", self.inner.remove_old_nodes())

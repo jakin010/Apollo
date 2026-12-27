@@ -10,7 +10,7 @@ use apollo_storage::dto::{
     EndReason, Finish, Finished, Found, FoundCursor, FreeEnd, Freed, HeldClaim, LapsedTask,
     NewTask, NodeKind, OverdueTask, TiedTask, WaitingKind, WaitingTask,
 };
-use apollo_storage::{Delivery, Fence, Holder, TaskLease};
+use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
 
 use super::judges::{judge_task, new_judge};
 use super::line::{
@@ -492,6 +492,59 @@ async fn a_field_of_the_wrong_type_hides_no_other_task() {
 }
 
 #[tokio::test]
+async fn a_waiting_time_of_the_wrong_type_hides_no_other_overdue_task() {
+    on_the_line(async |backend| {
+        store_all(backend, &["w1", "w2"]).await;
+        for id in ["w1", "w2"] {
+            set_ago(backend, id, "deadline_at", MINUTE).await;
+        }
+        set(backend, "w1", "queued_at = 'x'", "queued_at = 'x'").await;
+        assert_eq!(overdue_ids(backend).await, ["w2"], "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_that_cant_be_decoded_isnt_reported_as_a_failed_database() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        let db = &backend.store;
+        store_all(backend, &["t1"]).await;
+        db.put_revision("rev-1", b"{}").await.unwrap();
+        for (sqlite, surreal) in [
+            (
+                "UPDATE tasks SET created_at = 'x'",
+                "UPDATE tasks SET created_at = NONE",
+            ),
+            (
+                "UPDATE task_inputs SET spec_json = x'ff'",
+                "UPDATE task_inputs SET spec_json = NONE",
+            ),
+            (
+                "UPDATE revisions SET plan = 1",
+                "UPDATE revisions SET plan = 1",
+            ),
+        ] {
+            backend.execute(sqlite, surreal).await;
+        }
+        let errors = [
+            db.get_task("t1").await.unwrap_err(),
+            db.task_input("t1").await.unwrap_err(),
+            db.revision("rev-1").await.unwrap_err(),
+        ];
+        for error in errors {
+            let undecodable = matches!(error, StorageError::Undecodable(_));
+            assert!(undecodable, "{name}: {error:?}");
+        }
+        set(backend, "t1", "revision = x'ff'", "revision = 1").await;
+        let error = db.waiting_kinds().await.unwrap_err();
+        let undecodable = matches!(error, StorageError::Undecodable(_));
+        assert!(undecodable, "{name}: {error:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_task_tied_to_a_main_that_is_there_or_stopped_for_a_minute_isnt_found() {
     on_the_line(async |backend| {
         let name = backend.name;
@@ -887,6 +940,61 @@ async fn a_delete_that_comes_while_a_task_is_taken_or_ended_leaves_one_outcome()
             assert!(found.starts_with("deleted - - - "), "{case}: {found}");
             assert_eq!(events(backend, &id).await, [""; 0], "{case}");
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finish_of_a_lapsed_claim_leaves_a_task_whose_holder_renewed() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_all(backend, &["t1", "t2"]).await;
+        let failed = Finish {
+            unless_cancelled: true,
+            if_lapsed: true,
+            ..Finish::new(TaskState::Failed)
+        };
+        let cancelled = Finish {
+            if_lapsed: true,
+            ..Finish::new(TaskState::Cancelled)
+        };
+        let end = async |id: &str, finish: &Finish| {
+            let open = Delivery::Open { target: None };
+            let ended = backend
+                .store
+                .finish_task(id, Fence::Claim("k1"), open, finish);
+            ended.await.unwrap()
+        };
+        for id in ["t1", "t2"] {
+            set(backend, id, "attempts = 2", "attempts = 2").await;
+            hold(backend, id, "k1").await;
+            backend.store.start(id, "k1").await.unwrap();
+            set_ago(backend, id, "lease_until", MINUTE).await;
+            let third = free_as(backend, id, "k1", &Freed::lapsed(Place::Any)).await;
+            assert_eq!(third, FreeEnd::ThirdCrash, "{name}");
+            // The holder was only slow.
+            assert_eq!(renew(backend, &[held(id, "k1")]).await, [RENEWED], "{name}");
+            let before = backend.dump().await;
+            assert_eq!(end(id, &failed).await, Finished::NotHeld, "{name}");
+            assert_eq!(end(id, &cancelled).await, Finished::NotHeld, "{name}");
+            assert_eq!(backend.dump().await, before, "{name}");
+        }
+        cancel(backend, "t2").await;
+        // A cancel changes nothing about whose the task is.
+        assert_eq!(end("t2", &failed).await, Finished::NotHeld, "{name}");
+
+        for id in ["t1", "t2"] {
+            set_ago(backend, id, "lease_until", SECOND).await;
+        }
+        assert_eq!(end("t1", &failed).await, Finished::Written, "{name}");
+        assert_eq!(
+            end("t2", &failed).await,
+            Finished::CancelRequested,
+            "{name}"
+        );
+        assert_eq!(end("t2", &cancelled).await, Finished::Written, "{name}");
+        assert!(row(backend, "t1").await.starts_with("failed "), "{name}");
+        assert!(row(backend, "t2").await.starts_with("cancelled "), "{name}");
     })
     .await;
 }

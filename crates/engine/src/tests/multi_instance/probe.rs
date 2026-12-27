@@ -398,6 +398,9 @@ impl NodeStore for Probe {
     async fn nodes(&self) -> Result<Vec<SeenNode>, StorageError> {
         self.inner.nodes().await
     }
+    async fn check_form(&self) -> Result<(), StorageError> {
+        self.inner.check_form().await
+    }
     async fn remove_old_nodes(&self) -> Result<u64, StorageError> {
         self.inner.remove_old_nodes().await
     }

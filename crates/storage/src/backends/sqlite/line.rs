@@ -250,7 +250,9 @@ impl LineStore for SqliteStorage {
             }
             None => Vec::new(),
         };
-        Ok(LineView::from_stored(query, now, rows, &entered))
+        Ok(LineView::from_stored(
+            query, now, rows, &entered, &self.unread,
+        ))
     }
 
     async fn still_waiting(&self, tasks: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
@@ -359,7 +361,7 @@ impl LineStore for SqliteStorage {
 
     async fn lapsed(&self, after: Option<&FoundCursor>, limit: usize) -> Result<Found<LapsedTask>> {
         let rows = self.page(LAPSED, None, after, limit, lapsed_from).await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn overdue(
@@ -378,7 +380,12 @@ impl LineStore for SqliteStorage {
         let held = held
             .into_iter()
             .map(|(at, claim)| (at, claim.map(OverdueTask::Held)));
-        Ok(Found::from_both(waiting.collect(), held.collect(), limit))
+        Ok(Found::from_both(
+            waiting.collect(),
+            held.collect(),
+            limit,
+            &self.unread,
+        ))
     }
 
     async fn cancelled_waiting(
@@ -387,7 +394,7 @@ impl LineStore for SqliteStorage {
         let rows = self
             .page(CANCELLED_WAITING, None, after, limit, waiting_from)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>> {
@@ -403,7 +410,7 @@ impl LineStore for SqliteStorage {
         let rows = self
             .page(WAITING_OF, Some(revision), after, limit, waiting_from)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn tied_to_gone(
@@ -413,7 +420,7 @@ impl LineStore for SqliteStorage {
         let rows = self
             .page(TIED_TO_GONE, Some(alive), after, limit, tied_from)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn held_by_mains(&self) -> Result<Vec<HeldClaim>> {

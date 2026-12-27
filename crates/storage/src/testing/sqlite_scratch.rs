@@ -185,6 +185,46 @@ impl SqliteScratch {
         assert!(broken.rows_affected() > 0, "the task's results");
     }
 
+    /// Break the row of a task, so that it can't be read as one of the line.
+    pub async fn break_task(&self, task_id: &str) {
+        let broken = sqlx::query("UPDATE tasks SET place = 'nowhere' WHERE id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a task");
+        assert_eq!(broken.rows_affected(), 1, "the task row");
+    }
+
+    /// Break a time of the task's row that only a read of the whole task reads.
+    pub async fn break_created_at(&self, task_id: &str) {
+        let broken = sqlx::query("UPDATE tasks SET created_at = 'x' WHERE id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a task's time");
+        assert_eq!(broken.rows_affected(), 1, "the task row");
+    }
+
+    /// Break the row of the machine `name`, so that it can't be read.
+    pub async fn break_node(&self, name: &str) {
+        let broken = sqlx::query("UPDATE nodes SET stopped = 'x' WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a machine");
+        assert_eq!(broken.rows_affected(), 1, "the machine's row");
+    }
+
+    /// Set the number of the database's form.
+    pub async fn set_form(&self, form: i64) {
+        let set = sqlx::query("UPDATE database_form SET form = ?")
+            .bind(form)
+            .execute(&self.pool)
+            .await
+            .expect("setting the database's form");
+        assert_eq!(set.rows_affected(), 1, "the form's row");
+    }
+
     /// Set when the machine `name` was last seen to `ago` ago on the database
     /// clock.
     pub async fn set_last_seen(&self, name: &str, ago: Duration) {

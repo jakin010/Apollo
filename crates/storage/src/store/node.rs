@@ -36,6 +36,11 @@ pub trait NodeStore: Send + Sync {
     /// Every machine, by name.
     async fn nodes(&self) -> Result<Vec<SeenNode>>;
 
+    /// Whether this Apollo still knows the form of the database. Fails with
+    /// [`StorageError::DatabaseTooNew`](crate::StorageError::DatabaseTooNew)
+    /// when a newer Apollo has updated it since it was opened.
+    async fn check_form(&self) -> Result<()>;
+
     /// Removes the machines that weren't seen for a day, and returns how many.
     async fn remove_old_nodes(&self) -> Result<u64>;
 }

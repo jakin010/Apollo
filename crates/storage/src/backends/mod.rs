@@ -4,6 +4,8 @@
 mod database_form;
 mod sqlite;
 mod surreal;
+mod unread_tasks;
 
 pub use sqlite::SqliteStorage;
 pub use surreal::SurrealStorage;
+pub(crate) use unread_tasks::UnreadTasks;

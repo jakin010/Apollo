@@ -16,8 +16,8 @@ use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, Lease};
 
-use super::maintenance::cutoff_before;
-use super::{Maintenance, UploadSweep};
+use super::super::maintenance::cutoff_before;
+use super::super::{Maintenance, UploadSweep};
 use crate::testing::store::Scratch;
 use crate::uploads::Uploads;
 

@@ -1,3 +1,4 @@
+mod indexed_results;
 mod input;
 mod judgement;
 mod slot;
@@ -10,6 +11,7 @@ mod task_error;
 mod text_output;
 mod unit;
 
+pub(crate) use indexed_results::{IndexedResultsExt, decode};
 pub(crate) use input::InputExt;
 pub(crate) use judgement::JudgementExt;
 pub(crate) use slot::SlotExt;

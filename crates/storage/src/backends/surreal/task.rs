@@ -17,7 +17,10 @@ use crate::dto::{
     TaskPage, TaskQuery, TaskSpec, TaskStart,
 };
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt, TextOutputExt};
+use crate::ext::{
+    IndexedResultsExt, InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt,
+    TextOutputExt,
+};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease, TaskLease};
 
@@ -67,7 +70,8 @@ const CREATE_TASK: &str = "
 const FINISH_TASK: &str = "{
     LET $task = type::record('tasks', $id);
     IF $task.state NOT IN ['queued', 'processing']
-        OR ($fence != NONE AND $task.claim != $fence) { RETURN 'not_held' };
+        OR ($fence != NONE AND $task.claim != $fence)
+        OR ($if_lapsed AND !($task.lease_until < time::now())) { RETURN 'not_held' };
     IF $unless_cancelled AND $task.cancel_requested { RETURN 'cancel_requested' };
     IF $copies != NONE {
         LET $kept = (SELECT VALUE id FROM task_refs WHERE task_id = $id AND copy_json != NONE);
@@ -243,7 +247,7 @@ impl TaskStore for SurrealStorage {
             ))
             .bind(("id", id.to_string()))
             .await?
-            .take(0)?;
+            .take_row(0)?;
         row.map(Task::try_from).transpose()
     }
 
@@ -414,6 +418,7 @@ impl TaskStore for SurrealStorage {
                 .bind(("judgement", judgement.clone()))
                 .bind(("copies", finish.copies.map(i64::from)))
                 .bind(("unless_cancelled", finish.unless_cancelled))
+                .bind(("if_lapsed", finish.if_lapsed))
                 .await?
                 .take::<Option<String>>(0)
         })

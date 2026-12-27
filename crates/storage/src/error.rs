@@ -7,7 +7,12 @@ pub(crate) type Result<T> = std::result::Result<T, StorageError>;
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[source] sqlx::Error),
+
+    /// The database answered, but a row or a field of it isn't what this Apollo
+    /// reads: it is damaged, or a newer Apollo's.
+    #[error("a stored row can't be decoded: {0}")]
+    Undecodable(String),
 
     /// What is wrong with a JSON text and where, without serde's own message:
     /// that one can quote the value.
@@ -102,6 +107,17 @@ impl StorageError {
             "a task finishes as `completed`, `failed` or `cancelled`, not `{}`",
             state.as_str()
         ))
+    }
+}
+
+impl From<sqlx::Error> for StorageError {
+    fn from(e: sqlx::Error) -> Self {
+        match e {
+            sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::ColumnNotFound(_) => Self::Undecodable(e.to_string()),
+            other => Self::Db(other),
+        }
     }
 }
 

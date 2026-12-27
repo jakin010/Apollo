@@ -6,6 +6,7 @@ use sqlx::sqlite::SqliteRow;
 
 use super::SqliteStorage;
 use super::clock::now_ms;
+use super::sqlite_storage::read_form;
 use crate::dto::{Node, NodeKind, SeenNode};
 use crate::error::Result;
 use crate::store::NodeStore;
@@ -103,6 +104,11 @@ impl NodeStore for SqliteStorage {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(node_from).collect()
+    }
+
+    async fn check_form(&self) -> Result<()> {
+        read_form(&mut *self.pool.acquire().await?).await?;
+        Ok(())
     }
 
     async fn remove_old_nodes(&self) -> Result<u64> {

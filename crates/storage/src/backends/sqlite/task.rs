@@ -22,6 +22,19 @@ use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease, TaskLease};
 
+/// A task that a finish may end. Binds the fence's token twice, and whether the
+/// claim must have run out.
+macro_rules! finishable {
+    () => {
+        concat!(
+            "state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)
+                 AND (NOT ? OR lease_until < ",
+            now_ms!(),
+            ")"
+        )
+    };
+}
+
 /// The columns [`task_from`] reads.
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
     metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at,
@@ -311,14 +324,15 @@ impl TaskStore for SqliteStorage {
         // The conditional update first: it takes the write lock also when it
         // changes nothing, so no other finish, claim, cancel or delete lands
         // before the commit, nor before the reason is read.
-        let finished = sqlx::query(
+        let finished = sqlx::query(concat!(
             "UPDATE tasks SET state = ?, error = ?, threshold_version = ?, finished_at = ?,
                  updated_at = ?, changes = changes + 1
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)
-                 AND (NOT ? OR cancel_requested = 0)
+             WHERE id = ? AND ",
+            finishable!(),
+            " AND (NOT ? OR cancel_requested = 0)
                  AND (? IS NULL OR ? = (SELECT COUNT(*) FROM task_refs
                      WHERE task_id = tasks.id AND copy_json IS NOT NULL))",
-        )
+        ))
         .bind(state.as_str())
         .bind(error)
         .bind(threshold_version)
@@ -327,6 +341,7 @@ impl TaskStore for SqliteStorage {
         .bind(id)
         .bind(fence.token())
         .bind(fence.token())
+        .bind(finish.if_lapsed)
         .bind(finish.unless_cancelled)
         .bind(finish.copies)
         .bind(finish.copies)
@@ -334,13 +349,14 @@ impl TaskStore for SqliteStorage {
         .await?;
         if finished.rows_affected() == 0 {
             // `None` when the task isn't held.
-            let cancel_requested: Option<bool> = sqlx::query_scalar(
-                "SELECT cancel_requested FROM tasks
-                 WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
-            )
+            let cancel_requested: Option<bool> = sqlx::query_scalar(concat!(
+                "SELECT cancel_requested FROM tasks WHERE id = ? AND ",
+                finishable!(),
+            ))
             .bind(id)
             .bind(fence.token())
             .bind(fence.token())
+            .bind(finish.if_lapsed)
             .fetch_optional(&mut *tx)
             .await?;
             tx.rollback().await?;

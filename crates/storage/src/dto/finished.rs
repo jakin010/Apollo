@@ -4,7 +4,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finished {
     Written,
-    /// The task isn't stored, has ended, or its claim isn't the fence's.
+    /// The task isn't stored, has ended, or its claim isn't the fence's or was
+    /// renewed ([`if_lapsed`](super::Finish::if_lapsed)).
     NotHeld,
     /// A cancel is requested, and the finish was
     /// [`unless_cancelled`](super::Finish::unless_cancelled).

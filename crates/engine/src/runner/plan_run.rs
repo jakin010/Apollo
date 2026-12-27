@@ -56,6 +56,11 @@ pub(crate) enum RunEnd {
     /// A step failed: the stages after its own were not run, and their slots
     /// not written.
     Failed(TaskError),
+    /// Its holders crashed too often, and the last one's claim has run out. A
+    /// holder that renewed it since keeps the task.
+    Crashed(TaskError),
+    /// It waited, and nobody can run it any more.
+    Unrunnable(TaskError),
     Cancelled,
     /// The task's deadline passed, which the error names.
     Expired(TaskError),

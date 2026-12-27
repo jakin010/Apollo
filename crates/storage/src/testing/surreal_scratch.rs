@@ -230,6 +230,68 @@ impl SurrealScratch {
         assert!(!broken.is_empty(), "the task's results");
     }
 
+    /// Break the record of a task, so that it can't be read as one of the line.
+    pub async fn break_task(&self, task_id: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET place = 'nowhere'
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("breaking a task")
+            .take(0)
+            .expect("breaking a task");
+        assert_eq!(broken.len(), 1, "the task record");
+    }
+
+    /// Break a time of the task's record that only a read of the whole task
+    /// reads.
+    pub async fn break_created_at(&self, task_id: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET created_at = 'x'
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("breaking a task's time")
+            .take(0)
+            .expect("breaking a task's time");
+        assert_eq!(broken.len(), 1, "the task record");
+    }
+
+    /// Break the record of the machine `name`, so that it can't be read.
+    pub async fn break_node(&self, name: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('nodes', $name) SET last_seen = NONE
+                 RETURN VALUE true",
+            )
+            .bind(("name", name.to_string()))
+            .await
+            .expect("breaking a machine")
+            .take(0)
+            .expect("breaking a machine");
+        assert_eq!(broken.len(), 1, "the machine's record");
+    }
+
+    /// Set the number of the database's form.
+    pub async fn set_form(&self, form: i64) {
+        let set: Vec<bool> = self
+            .client
+            .query("UPDATE database_form SET form = $form RETURN VALUE true")
+            .bind(("form", form))
+            .await
+            .expect("setting the database's form")
+            .take(0)
+            .expect("setting the database's form");
+        assert_eq!(set.len(), 1, "the form's record");
+    }
+
     /// Set when the machine `name` was last seen to `ago` ago on the database
     /// clock.
     pub async fn set_last_seen(&self, name: &str, ago: Duration) {

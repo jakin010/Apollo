@@ -6,6 +6,7 @@ use super::SurrealStorage;
 use super::dto::{PassthroughRow, TaskInputRow};
 use crate::dto::TaskInput;
 use crate::error::Result;
+use crate::ext::IndexedResultsExt;
 use crate::store::TaskInputStore;
 
 #[async_trait]
@@ -19,7 +20,7 @@ impl TaskInputStore for SurrealStorage {
             )
             .bind(("id", task_id.to_string()))
             .await?
-            .take(0)?;
+            .take_row(0)?;
         row.map(|row| {
             TaskInput::from_stored(task_id, &row.spec_json, row.passthrough_json.as_deref())
         })

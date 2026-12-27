@@ -590,7 +590,15 @@ impl Scheduler {
     async fn finish(
         &self, lease: &RunLease, run: &TaskRun<'_>, end: RunEnd,
     ) -> Result<(), EngineError> {
-        let end = lease.end(run.task(), end);
+        self.store_end(run, lease.end(run.task(), end)).await?;
+        Ok(())
+    }
+
+    /// Finishes the task of `run` as it `end`ed, counts it for its judge and
+    /// delivers its FINISHED event. The state written, if this wrote one.
+    pub(super) async fn store_end(
+        &self, run: &TaskRun<'_>, end: RunEnd,
+    ) -> Result<Option<TaskState>, EngineError> {
         let expired = matches!(end, RunEnd::Expired(_));
         let delivery = self.delivery(run.live());
         let finished = run.finish(end, &self.shared.admission, delivery).await?;
@@ -608,7 +616,7 @@ impl Scheduler {
                 state,
             }));
         }
-        Ok(())
+        Ok(finished)
     }
 
     /// The run ends here without finishing its task: its places are given

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use apollo_domain::cancel::CancelToken;
-use apollo_domain::task::{RunProfile, Task, TaskKind};
+use apollo_domain::task::TaskKind;
 use apollo_storage::dto::WaitingTask;
 use apollo_storage::{Fence, StorageError};
 
@@ -11,8 +11,9 @@ use super::Scheduler;
 use super::line::{CanRun, Needed, Needs};
 use super::model_counts::{ModelHold, NoModel};
 use crate::error::EngineError;
+use crate::ext::WaitingTaskExt;
 use crate::live::Live;
-use crate::runner::StoredRevision;
+use crate::runner::{StoredRevision, TaskRun};
 
 impl Scheduler {
     /// Whether this main can run `task` now: its judge is configured here and
@@ -53,28 +54,11 @@ impl Scheduler {
     async fn has_models(
         &self, live: &Arc<Live>, task: &WaitingTask, needs: &mut Needs,
     ) -> Result<CanRun, EngineError> {
-        // What a read of its revision and results asks for; the rest of the
-        // row isn't known here.
-        let row = Task {
-            judge: task.judge.clone(),
-            ..Task::new(
-                &task.id,
-                task.kind,
-                &task.revision,
-                RunProfile::Normal,
-                None,
-            )
-        };
+        let row = task.as_task();
         let cancel = CancelToken::new();
         let reading = self.task_run(Arc::clone(live), &row, Fence::Unchecked, &cancel);
-        let revision: Arc<StoredRevision> = match self.shared.revisions.get(&task.revision) {
-            Some(revision) => revision,
-            None => {
-                let read = reading.revision().await;
-                let read = read.inspect_err(|_| needs.count_read())?;
-                self.shared.revisions.keep(&task.revision, read)
-            }
-        };
+        let revision = self.stored_revision(&reading).await;
+        let revision = revision.inspect_err(|_| needs.count_read())?;
         let models = revision.models();
         let counts = &self.shared.models;
         if let Ok(hold) = counts.hold(live, &models, &models) {
@@ -109,5 +93,18 @@ impl Scheduler {
             Err(NoModel::Missing) => CanRun::NotUntilChange,
             Err(NoModel::Full) => CanRun::NotNow,
         })
+    }
+
+    /// The revision of the task of `reading`, read once for all tasks that run
+    /// it.
+    pub(super) async fn stored_revision(
+        &self, reading: &TaskRun<'_>,
+    ) -> Result<Arc<StoredRevision>, EngineError> {
+        let name = &reading.task().revision;
+        if let Some(revision) = self.shared.revisions.get(name) {
+            return Ok(revision);
+        }
+        let read = reading.revision().await?;
+        Ok(self.shared.revisions.keep(name, read))
     }
 }

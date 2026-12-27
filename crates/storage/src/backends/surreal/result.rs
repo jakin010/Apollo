@@ -11,7 +11,7 @@ use super::dto::ResultRow;
 use crate::Fence;
 use crate::dto::Update;
 use crate::error::Result;
-use crate::ext::UnitExt;
+use crate::ext::{IndexedResultsExt, UnitExt};
 use crate::store::ResultStore;
 
 /// Whether a task takes the writes of a run: it hasn't finished, and its claim
@@ -129,7 +129,7 @@ impl ResultStore for SurrealStorage {
             ))
             .bind(("task_id", task_id.to_string()))
             .await?
-            .take(0)?;
+            .take_rows(0)?;
         let mut results = rows
             .into_iter()
             .map(ResultRow::into_result)

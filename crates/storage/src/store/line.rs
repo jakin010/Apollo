@@ -34,7 +34,7 @@ pub trait LineStore: Send + Sync {
     /// - tied to a main that isn't in `pins`;
     /// - in `skip`.
     ///
-    /// A task whose row can't be read is left out and logged. It still counts
+    /// A task whose row can't be read is left out and logged once. It still counts
     /// for the page, so go on with [`LineView::next`] and not by the number of
     /// tasks.
     ///

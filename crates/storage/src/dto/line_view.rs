@@ -4,6 +4,7 @@ use apollo_domain::place::Place;
 use apollo_domain::task::WorkClass;
 
 use super::{Found, FoundCursor, LineQuery, LineStart, WaitingTask};
+use crate::backends::UnreadTasks;
 use crate::error::Result;
 
 /// What a look ([`LineStore::waiting`](crate::LineStore::waiting)) gives.
@@ -13,7 +14,7 @@ pub struct LineView {
     /// [`WaitingTask::queued_at`].
     pub now: i64,
     /// Line by line in the order asked, in each the oldest first. A task
-    /// whose row can't be read is left out, and logged.
+    /// whose row can't be read is left out, and logged once.
     pub tasks: Vec<WaitingTask>,
     /// Where the next page of each line starts. A line that isn't here has
     /// ended.
@@ -29,12 +30,12 @@ impl LineView {
     /// of what entered in front of the query's latest bound, in whatever line.
     pub(crate) fn from_stored(
         query: &LineQuery, now: i64, rows: Vec<Vec<(FoundCursor, Result<WaitingTask>)>>,
-        entered: &[(String, String, i64)],
+        entered: &[(String, String, i64)], unread: &UnreadTasks,
     ) -> Self {
         let mut tasks = Vec::new();
         let mut next = HashMap::new();
         for (line, rows) in query.lines.iter().zip(rows) {
-            let found = Found::from_stored(rows, query.page);
+            let found = Found::from_stored(rows, query.page, unread);
             tasks.extend(found.tasks);
             if let Some(cursor) = found.next {
                 next.insert((line.place.clone(), line.class), cursor.into());

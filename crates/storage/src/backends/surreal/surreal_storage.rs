@@ -10,6 +10,7 @@ use apollo_domain::{Input, SystemTimeExt};
 use super::conflict::retry_conflicts;
 use super::dto::RaisedRow;
 use super::schema::{AUTH_SCHEMA, CONVERT, LEGACY_TABLES, RUNNING_MAIN, SCHEMA, UNTIED_INPUTS};
+use crate::backends::UnreadTasks;
 use crate::backends::database_form::DatabaseForm;
 use crate::dto::Node;
 use crate::error::{Result, StorageError};
@@ -18,6 +19,7 @@ use crate::ext::InputExt;
 /// SurrealDB-backed [`Storage`](crate::store::Storage).
 pub struct SurrealStorage {
     pub(super) db: Surreal<Any>,
+    pub(super) unread: UnreadTasks,
 }
 
 impl SurrealStorage {
@@ -37,7 +39,10 @@ impl SurrealStorage {
         db.use_ns(cfg.namespace.clone())
             .use_db(cfg.database.clone())
             .await?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            unread: UnreadTasks::default(),
+        })
     }
 
     /// [`connect`](Self::connect) within `[database].timeout` (seconds; 0: no
@@ -147,7 +152,7 @@ impl SurrealStorage {
 
     /// The form of the database, which holds `tables`; one above the known one
     /// is refused.
-    async fn form(&self, tables: &[String]) -> Result<DatabaseForm> {
+    pub(super) async fn form(&self, tables: &[String]) -> Result<DatabaseForm> {
         if !tables.iter().any(|table| table == "database_form") {
             return DatabaseForm::from_stored(None);
         }
@@ -171,7 +176,7 @@ impl SurrealStorage {
         Ok(())
     }
 
-    async fn tables(&self) -> Result<Vec<String>> {
+    pub(super) async fn tables(&self) -> Result<Vec<String>> {
         let mut resp = self
             .db
             .query("RETURN object::keys((INFO FOR DB).tables)")

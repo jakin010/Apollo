@@ -8,6 +8,8 @@ mod model_config;
 mod pdq_hash_index;
 mod step_result;
 mod task;
+mod task_spec;
+mod waiting_task;
 
 pub(crate) use any::AnyExt;
 pub(crate) use cancel_token::CancelTokenExt;
@@ -19,3 +21,5 @@ pub(crate) use model_config::ModelConfigExt;
 pub(crate) use pdq_hash_index::PdqHashIndexExt;
 pub(crate) use step_result::StepResultExt;
 pub(crate) use task::TaskExt;
+pub(crate) use task_spec::TaskSpecExt;
+pub(crate) use waiting_task::WaitingTaskExt;

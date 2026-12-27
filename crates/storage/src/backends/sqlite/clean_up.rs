@@ -139,7 +139,7 @@ impl SqliteStorage {
         rows.iter()
             .map(|row| Ok((FoundCursor::new(0, row.try_get("id")?), claim_from(row))))
             .collect::<Result<_>>()
-            .map(Found::readable)
+            .map(|rows| Found::readable(rows, &self.unread))
     }
 }
 

@@ -10,6 +10,7 @@ use super::schema::{
     ADDED_COLUMNS, CLEAR_OLD_TOMBSTONES, CONVERT_UNFINISHED, DROP_STATE_INDEX, INDEXES,
     LEGACY_TABLES, RUNNING_MAIN, TABLES, UNTIED_INPUTS,
 };
+use crate::backends::UnreadTasks;
 use crate::backends::database_form::DatabaseForm;
 use crate::dto::Node;
 use crate::error::{Result, StorageError};
@@ -22,6 +23,7 @@ const BUSY_RETRY: Duration = Duration::from_millis(10);
 /// SQLite-backed [`Storage`](crate::store::Storage).
 pub struct SqliteStorage {
     pub(super) pool: SqlitePool,
+    pub(super) unread: UnreadTasks,
 }
 
 impl SqliteStorage {
@@ -58,7 +60,12 @@ impl SqliteStorage {
                 .connect_with(opts.clone())
                 .await
             {
-                Ok(pool) => return Ok(Self { pool }),
+                Ok(pool) => {
+                    return Ok(Self {
+                        pool,
+                        unread: UnreadTasks::default(),
+                    });
+                }
                 Err(error) if error.is_busy() && started.elapsed() < busy_timeout => {
                     tokio::time::sleep(BUSY_RETRY).await;
                 }
@@ -145,7 +152,7 @@ async fn has_table(conn: &mut SqliteConnection, table: &str) -> Result<bool> {
 }
 
 /// The database's form; one above the known one is refused.
-async fn read_form(conn: &mut SqliteConnection) -> Result<DatabaseForm> {
+pub(super) async fn read_form(conn: &mut SqliteConnection) -> Result<DatabaseForm> {
     let stored = if has_table(conn, "database_form").await? {
         sqlx::query_scalar("SELECT form FROM database_form WHERE slot = 'current'")
             .fetch_optional(conn)

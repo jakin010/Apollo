@@ -284,6 +284,29 @@ async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
 }
 
 #[tokio::test]
+async fn a_result_that_cant_be_decoded_isnt_reported_as_a_failed_database() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let batch = [(slot(0, "nsfw"), done(0.5))];
+        let written = backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &batch)
+            .await;
+        assert!(written.unwrap(), "{}", backend.name);
+        backend
+            .execute(
+                "UPDATE results SET retries = 'x'",
+                "UPDATE results SET retries = NONE",
+            )
+            .await;
+        let error = backend.store.results("t1").await.unwrap_err();
+        let undecodable = matches!(error, StorageError::Undecodable(_));
+        assert!(undecodable, "{}: {error:?}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn one_batch_advances_the_change_marker_once_whatever_its_size() {
     on_every_backend(|backend| async move {
         claimed_task(&backend, "t1").await;

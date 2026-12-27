@@ -141,6 +141,29 @@ async fn a_main_and_a_helper_read_back_as_they_were_written() {
 }
 
 #[tokio::test]
+async fn a_row_that_cant_be_decoded_isnt_reported_as_a_failed_database() {
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        for surreal in [
+            "UPDATE nodes SET last_seen = NONE",
+            "UPDATE nodes SET last_seen = 'x'",
+            "UPDATE nodes SET process = NONE",
+        ] {
+            let node = main_node("main-a", "p1");
+            assert!(store.put_node(&node).await.unwrap(), "{}", backend.name);
+            backend
+                .execute("UPDATE nodes SET stopped = 'x'", surreal)
+                .await;
+            let error = store.nodes().await.unwrap_err();
+            let undecodable = matches!(error, StorageError::Undecodable(_));
+            assert!(undecodable, "{} {surreal}: {error:?}", backend.name);
+            backend.execute("DELETE FROM nodes", "DELETE nodes").await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_second_session_under_a_name_wins_and_a_late_write_of_the_first_changes_nothing() {
     on_two_stores(|first, second| async move {
         let store = first.as_ref();
@@ -360,6 +383,23 @@ async fn an_address_that_can_carry_a_secret_and_a_main_that_joins_are_refused() 
         }
         refused(store.join_node(&main_node("a", "p1")).await.unwrap_err());
         assert_eq!(store.nodes().await.unwrap(), [], "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_open_store_notices_that_a_newer_apollo_updated_its_database() {
+    on_every_backend(|backend| async move {
+        let store = &backend.store;
+        store.check_form().await.unwrap();
+        let newer = "UPDATE database_form SET form = 3";
+        backend.execute(newer, newer).await;
+        let error = store.check_form().await.unwrap_err();
+        assert!(
+            matches!(error, StorageError::DatabaseTooNew { form: 3, known: 2 }),
+            "{}: {error}",
+            backend.name
+        );
     })
     .await;
 }

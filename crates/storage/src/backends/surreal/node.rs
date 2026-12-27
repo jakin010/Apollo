@@ -7,6 +7,7 @@ use super::conflict::retry_conflicts;
 use super::dto::NodeRow;
 use crate::dto::{Node, NodeKind, SeenNode};
 use crate::error::Result;
+use crate::ext::IndexedResultsExt;
 use crate::store::NodeStore;
 
 /// Makes the record of a machine, or takes it over. Run by
@@ -106,13 +107,20 @@ impl NodeStore for SurrealStorage {
             .db
             .query(
                 "SELECT name, kind, place, process, stopped,
-                     time::millis(time::now()) - time::millis(last_seen) AS unseen_ms,
+                     IF type::is_datetime(last_seen) {
+                         time::millis(time::now()) - time::millis(last_seen)
+                     } AS unseen_ms,
                      room, version, settings_hash, address, models_json
                  FROM nodes ORDER BY name",
             )
             .await?
-            .take(0)?;
+            .take_rows(0)?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn check_form(&self) -> Result<()> {
+        self.form(&self.tables().await?).await?;
+        Ok(())
     }
 
     async fn remove_old_nodes(&self) -> Result<u64> {

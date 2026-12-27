@@ -8,14 +8,16 @@ use super::SurrealStorage;
 use super::dto::{FoundAtRow, FoundClaimRow};
 use crate::dto::{Found, FoundCursor, HeldClaim};
 use crate::error::{Result, StorageError};
-use crate::ext::SurrealDatetimeExt;
+use crate::ext::{SurrealDatetimeExt, decode};
 
-/// The fields of a `FoundWaitingRow` beside `found_at`.
+/// The fields of a `FoundWaitingRow` beside `found_at`. A function that is given
+/// a wrong type would fail the whole page.
 macro_rules! waiting_fields {
     () => {
         "key AS task_id, kind, judge, revision, place ?? 'any' AS place,
-         class ?? 'interactive' AS class, time::nano(queued_at) AS queued_at, attempts, changes,
-         pin"
+         class ?? 'interactive' AS class,
+         IF type::is_datetime(queued_at) { time::nano(queued_at) } AS queued_at, attempts,
+         changes, pin"
     };
 }
 
@@ -154,7 +156,8 @@ impl SurrealStorage {
             .bind(("to", holders.end))
             .await?
             .take(0)?;
-        Ok(Found::readable(Self::each_found::<FoundClaimRow, _>(rows)?))
+        let rows = Self::each_found::<FoundClaimRow, _>(rows)?;
+        Ok(Found::readable(rows, &self.unread))
     }
 
     /// Reads each row on its own: as one list, a row that can't be read would
@@ -166,10 +169,8 @@ impl SurrealStorage {
     {
         rows.into_iter()
             .map(|row| {
-                let cursor = FoundAtRow::from_value(row.clone())?.into();
-                let task = R::from_value(row)
-                    .map_err(StorageError::from)
-                    .and_then(T::try_from);
+                let cursor = decode::<FoundAtRow>(row.clone())?.into();
+                let task = decode::<R>(row).and_then(T::try_from);
                 Ok((cursor, task))
             })
             .collect()

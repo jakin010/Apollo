@@ -31,6 +31,8 @@
 //! - `line`      — `Line`: takes work from the line in the database for each
 //!   free slot. Nothing uses it yet
 //! - `can_run`   — whether this node can run a waiting task now
+//! - `clean_up`  — what the clean-up asks of it, and ending a task outside
+//!   its run. Nothing uses it yet
 //! - `model_counts` — `ModelCounts`: the tasks held with each model
 //! - `revision_cache` — `RevisionCache`: the plans and policies that waiting
 //!   tasks run
@@ -40,6 +42,7 @@
 #[cfg_attr(not(test), expect(dead_code, reason = "step 5 calls it"))]
 mod can_run;
 mod claim;
+mod clean_up;
 mod contact;
 mod drain;
 mod hand_back;

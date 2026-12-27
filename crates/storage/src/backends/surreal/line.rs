@@ -25,7 +25,7 @@ use crate::dto::{
     LineView, OverdueTask, Renewed, TiedTask, WaitingCount, WaitingKind, WaitingTask,
 };
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, StoredIntExt, SurrealDatetimeExt, SurrealErrorExt};
+use crate::ext::{IndexedResultsExt, InputExt, StoredIntExt, SurrealDatetimeExt, SurrealErrorExt};
 use crate::store::LineStore;
 use crate::{Holder, TaskLease};
 
@@ -195,7 +195,9 @@ impl LineStore for SurrealStorage {
                 entered.push((row.place, row.class, row.oldest.nanos()?));
             }
         }
-        Ok(LineView::from_stored(query, now, rows, &entered))
+        Ok(LineView::from_stored(
+            query, now, rows, &entered, &self.unread,
+        ))
     }
 
     async fn still_waiting(&self, tasks: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
@@ -317,7 +319,7 @@ impl LineStore for SurrealStorage {
         let rows = self
             .page::<FoundClaimRow, _>(LAPSED, (), after, limit)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn overdue(
@@ -330,7 +332,7 @@ impl LineStore for SurrealStorage {
         let held = self
             .page::<FoundClaimRow, _>(OVERDUE_HELD, grace, after, limit)
             .await?;
-        Ok(Found::from_both(waiting, held, limit))
+        Ok(Found::from_both(waiting, held, limit, &self.unread))
     }
 
     async fn cancelled_waiting(
@@ -339,11 +341,11 @@ impl LineStore for SurrealStorage {
         let rows = self
             .page::<FoundWaitingRow, _>(CANCELLED_WAITING, (), after, limit)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>> {
-        let rows: Vec<WaitingKindRow> = self.db.query(WAITING_KINDS).await?.take(0)?;
+        let rows: Vec<WaitingKindRow> = self.db.query(WAITING_KINDS).await?.take_rows(0)?;
         let rows = rows
             .into_iter()
             .map(|row| (row.kind, row.judge, row.revision));
@@ -356,7 +358,7 @@ impl LineStore for SurrealStorage {
         let rows = self
             .page::<FoundWaitingRow, _>(WAITING_OF, revision.to_string(), after, limit)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn tied_to_gone(
@@ -365,7 +367,7 @@ impl LineStore for SurrealStorage {
         let rows = self
             .page::<FoundWaitingRow, _>(TIED_TO_GONE, alive.to_vec(), after, limit)
             .await?;
-        Ok(Found::from_stored(rows, limit))
+        Ok(Found::from_stored(rows, limit, &self.unread))
     }
 
     async fn held_by_mains(&self) -> Result<Vec<HeldClaim>> {

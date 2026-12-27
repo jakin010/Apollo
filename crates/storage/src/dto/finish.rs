@@ -18,6 +18,9 @@ pub struct Finish {
     pub copies: Option<u32>,
     /// Apply only while no cancel is requested.
     pub unless_cancelled: bool,
+    /// Apply only while the claim has run out, by the database's clock: a
+    /// holder that renewed it keeps its task.
+    pub if_lapsed: bool,
 }
 
 impl Finish {
@@ -30,6 +33,7 @@ impl Finish {
             judgement: None,
             copies: None,
             unless_cancelled: false,
+            if_lapsed: false,
         }
     }
 

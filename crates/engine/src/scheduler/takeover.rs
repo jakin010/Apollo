@@ -6,14 +6,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use apollo_domain::TaskError;
 use apollo_domain::task::Task;
-use apollo_domain::{Input, TaskError};
 use apollo_storage::dto::{ClaimQuery, Claimable};
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, StorageError, TaskSpec};
+use apollo_storage::{ClaimMode, StorageError};
 
 use super::{Contact, Registered, RunLease, Scheduler, StopCause};
 use crate::error::EngineError;
+use crate::ext::TaskSpecExt;
 use crate::runner::{Missing, RunEnd};
 
 /// Claims a task may take after crashes before it is failed as poison: the
@@ -194,10 +195,7 @@ impl Scheduler {
     /// gone.
     pub(crate) async fn lost_input_error(store: &dyn Storage, id: &str, node: &str) -> TaskError {
         let what = match store.task_input(id).await {
-            Ok(Some(stored)) if matches!(stored.input, TaskSpec::Input(Input::Bytes { .. })) => {
-                "was uploaded to"
-            }
-            Ok(Some(_)) => "names a local file on",
+            Ok(Some(stored)) => stored.input.tie(),
             _ => "is local to",
         };
         TaskError::fetch(format!(

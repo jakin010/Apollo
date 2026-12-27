@@ -26,7 +26,9 @@ impl TaskRun<'_> {
     /// with the error of the step that failed, `Cancelled` as `Cancelled`; a
     /// `Lost` run writes nothing. `Expired` finishes it `Failed` with the deadline's error, or
     /// `Cancelled` when a cancel was stored first, also one this run hasn't
-    /// learnt of; a cancel that comes later finds the task finished. The finish
+    /// learnt of; a cancel that comes later finds the task finished. `Unrunnable`
+    /// does the same, and so does `Crashed`, which writes nothing while the claim
+    /// holds. The finish
     /// stores a Classify's [`THRESHOLD_VERSION`] (a judge's thresholds are in
     /// its policy) and the task's one FINISHED event, as `delivery` says, in
     /// the same transaction. Its results' `triggered` were worked out from the
@@ -92,9 +94,10 @@ impl TaskRun<'_> {
                     return Ok(None);
                 }
                 Finished::CancelRequested => {
-                    tracing::info!(task = %task_id, "the task was cancelled before its deadline's failure was stored; finishing it cancelled");
+                    tracing::info!(task = %task_id, "the task was cancelled before its failure was stored; finishing it cancelled");
                     outcome = Outcome::from(Finish {
                         threshold_version: finish.threshold_version,
+                        if_lapsed: finish.if_lapsed,
                         ..Finish::new(TaskState::Cancelled)
                     });
                 }
@@ -121,9 +124,10 @@ impl TaskRun<'_> {
                 let run = self.judge_run();
                 return run.conclude(screened, admission).await.map(Some);
             }
-            RunEnd::Failed(error) | RunEnd::Expired(error) => {
-                (TaskState::Failed, Some(error.clone()))
-            }
+            RunEnd::Failed(error)
+            | RunEnd::Expired(error)
+            | RunEnd::Crashed(error)
+            | RunEnd::Unrunnable(error) => (TaskState::Failed, Some(error.clone())),
             RunEnd::Cancelled => (TaskState::Cancelled, None),
             RunEnd::Lost => return Ok(None),
         };
@@ -133,7 +137,11 @@ impl TaskRun<'_> {
                 TaskKind::Classify => Some(THRESHOLD_VERSION),
                 TaskKind::Judge => None,
             },
-            unless_cancelled: matches!(end, RunEnd::Expired(_)),
+            unless_cancelled: matches!(
+                end,
+                RunEnd::Expired(_) | RunEnd::Crashed(_) | RunEnd::Unrunnable(_)
+            ),
+            if_lapsed: matches!(end, RunEnd::Crashed(_)),
             ..Finish::new(state)
         })))
     }

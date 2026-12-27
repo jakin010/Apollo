@@ -39,7 +39,7 @@ pub use blocklist::{
     ListHeader, ListName, ParseHashListError, ParsePdqHexError, PdqHex,
 };
 pub use ext::{ExactF64, IpAddrExt, SystemTimeExt};
-pub use identity::{NodeId, ParseNameError, Revocation};
+pub use identity::{ParseNameError, Revocation};
 pub use model::{Architecture, DecodedImage, Modality, ModelInput, OutputKind, Scale};
 pub use plan::{Plan, PlanChoice, Stage, Step, StepName, StopIf, ValueRef};
 pub use slot::{Slot, Unit};
