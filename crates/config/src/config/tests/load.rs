@@ -206,7 +206,7 @@ fn the_example_loads_with_its_mac_block_merged_into_every_model() {
     cfg.validate().unwrap();
     assert_eq!(
         (cfg.app.max_concurrent, cfg.app.max_memory.as_str()),
-        (32, "14gb")
+        (32, "15gb")
     );
     let mut models: Vec<&String> = cfg.models.keys().collect();
     models.sort();
@@ -1098,7 +1098,7 @@ fn a_config_with_a_judge_is_valid_without_its_subject_secret() {
         dir.path().join("p.toml"),
         "[[sets]]\nid = \"conduct\"\nkind = \"multi\"\nabout = \"content\"\n\
          [[sets.labels]]\nid = \"harassment\"\nseverity = 60\n\
-         evidence = [{ model = \"toxicity\", label = \"threat\", trigger = 0.8 }]\n",
+         evidence = [{ model = \"toxicity\", label = \"THREAT\", trigger = 0.8 }]\n",
     )
     .unwrap();
     let path = dir.path().join("config.toml");

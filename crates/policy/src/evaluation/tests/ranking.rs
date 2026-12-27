@@ -31,7 +31,7 @@ evidence = [{ model = "scene", label = "weapon", trigger = 0.9 }]
 id = "harassment"
 severity = 50
 review_from = 0.5
-evidence = [{ model = "toxicity", label = "threat", trigger = 0.9 }]
+evidence = [{ model = "toxicity", label = "THREAT", trigger = 0.9 }]
 "#;
 
 /// `nudity` holds from two parts at 0.7 on, and is the mildest label.

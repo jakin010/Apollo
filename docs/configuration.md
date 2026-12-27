@@ -809,19 +809,30 @@ A text model classifies UTF-8 text sent in a request's `text` (or as `TEXT` medi
 
 | `architecture` | Loads | Example |
 |----------------|-------|---------|
-| `bert` | `BertForSequenceClassification` | `unitary/toxic-bert` (toxicity, multi-label) |
+| `bert` | `BertForSequenceClassification` | `unitary/toxic-bert` (toxicity in English, multi-label) |
 | `distilbert` | `DistilBertForSequenceClassification` | `distilbert/distilbert-base-uncased-finetuned-sst-2-english` (sentiment) |
 | `xlm_roberta` | `XLMRobertaForSequenceClassification`, `RobertaForSequenceClassification` | `papluca/xlm-roberta-base-language-detection` (20 languages) |
-| `modernbert` | `ModernBertForSequenceClassification` | `cirimus/modernbert-base-go-emotions` (28 emotions, multi-label) |
+| `modernbert` | `ModernBertForSequenceClassification` | `abacusai/Smaug-Toxicity-Perspective` (insults and threats in 13 languages, multi-label) |
 | `deberta_v2` | `DebertaV2ForSequenceClassification` (v2 and v3) | `protectai/deberta-v3-base-prompt-injection-v2` (prompt injection) |
 
 ```toml
 [models.toxicity]
-architecture = "bert"
-repo         = "unitary/toxic-bert"
+architecture = "modernbert"
+repo         = "abacusai/Smaug-Toxicity-Perspective"
+revision     = "7c413b7a5653f3921cd6b105e797efa5a2261223"
+trigger      = { labels = [0], threshold = 0.5 }   # 0 is TOXICITY
 ```
 
 The repo needs a `config.json` (with `id2label`, which gives the labels, unless the model sets them; see [Labels of `vit` and text models](#labels-of-vit-and-text-models)), `model.safetensors`, and a `tokenizer.json`, or a `vocab.txt` for BERT-style models that ship only that (the standard WordPiece tokenizer is built from it, lower-casing as `tokenizer_config.json` says).
+
+A `modernbert` repo's `classifier_pooling` says what its classifier reads of a window: `"mean"`, the mean of all tokens, or `"cls"`, the first token, which is also what a missing one means. Any other value fails the load, with an error that names it.
+
+**Insults and threats.** `abacusai/Smaug-Toxicity-Perspective`, the example above, scores seven labels: `TOXICITY` (0), `SEVERE_TOXICITY` (1), `IDENTITY_ATTACK` (2), `INSULT` (3), `PROFANITY` (4), `THREAT` (5) and `SEXUALLY_EXPLICIT` (6).
+
+- **Languages:** 13 by its page: Amharic, Arabic, Chinese, Dutch, English, French, German, Italian, Japanese, Polish, Portuguese, Spanish and Swedish.
+- **Size:** a 1.2 GB download, and about 1.3 GB of memory. On an M1 Max, 32 GB, it classified 70 short texts a second on the CPU and 536 on Metal, where `unitary/toxic-bert` did 102 and 781. A 3,000-word text took 2.7 s on the CPU (`unitary/toxic-bert`: 1.7 s).
+- **A signal for review, not for removal.** It learned from a data set whose makers ask that models made with it are not used to remove posts automatically. Let a person decide.
+- **The limit.** With `threshold = 0.5` on `TOXICITY`, it found 56% of the insults in our own test and flagged 10% of the clean texts: 2,166 real posts in 10 languages, from sets that no model in the test had learned from. By language the clean texts flagged went from 1% to 34%, and the insults found from 11% (Icelandic, which its page does not name) to 90%. `unitary/toxic-bert` found 18% and flagged 11% of the same posts. Set the limit on texts of your own, with [`apollo calibrate`](./operations.md#threshold-calibration).
 
 **Scores.** A multi-label model (`problem_type = "multi_label_classification"` in its `config.json`, or `multi_label = true`) scores every label on its own with a sigmoid; otherwise the labels' scores are a softmax and sum to 1. Like image models, a result has the top 5 labels plus any above 0.90.
 
@@ -833,7 +844,7 @@ The repo needs a `config.json` (with `id2label`, which gives the labels, unless 
 | 128 (default) | 0.89 | 0.46 | 0.88 |
 | 64 | 0.95 | 0.80 | 0.96 |
 
-The same text without it scored 0.001. Text shorter than a window is classified in one piece, so short texts are unaffected.
+The same text without it scored 0.001. `abacusai/Smaug-Toxicity-Perspective` follows the same line: with a mild insult in the same three places, its `TOXICITY` was 0.75, 0.28 and 0.44 at 512 tokens, 0.87, 0.61 and 0.83 at 128, and 0.91, 0.73 and 0.85 at 64 (0.04 without the sentence). Text shorter than a window is classified in one piece, so short texts are unaffected.
 
 Text models take no `video_strategy` (they run no video scans), nor the `siglip` or `pdq` fields; their `trigger` says when their results fire, and marks segments when they classify text read from a video. They work in plans like any model; a plan's steps that read the input all need to accept it, while a step `from` an OCR step classifies the text that step read.
 

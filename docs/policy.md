@@ -64,7 +64,7 @@ The thresholds are a starting point, not a recommendation. Measure them on your 
 
 ## The full file
 
-This policy uses every key. Its models are made up:
+This policy uses every key. Its models and thresholds are made up, so measure your own. The example's `[models.toxicity]`, for one, never scored `SEVERE_TOXICITY` as high as 0.9 in our test:
 
 ```toml
 fields = ["username", "bio"]
@@ -86,7 +86,7 @@ max_unchecked = 5                      # fields and parts with a result not chec
 [[screens.text.stages]]
 steps = [
   { model = "injection" },
-  { model = "toxicity", stop_if = { labels = ["severe_toxic"], threshold = 0.9 } },
+  { model = "toxicity", stop_if = { labels = ["SEVERE_TOXICITY"], threshold = 0.9 } },
 ]
 [[screens.text.stages]]
 steps = [{ model = "spam" }]
@@ -151,8 +151,8 @@ id = "harassment"
 severity = 60
 review_from = 0.6
 evidence = [
-  { model = "toxicity", label = "severe_toxic", trigger = 0.9 },
-  { model = "toxicity", label = "threat", trigger = 0.8 },
+  { model = "toxicity", label = "SEVERE_TOXICITY", trigger = 0.9 },
+  { model = "toxicity", label = "THREAT", trigger = 0.8 },
 ]
 
 [[sets]]

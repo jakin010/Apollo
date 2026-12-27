@@ -89,7 +89,7 @@ fn the_full_policy_compiles_and_only_warns_of_the_cut() {
         warnings(FULL_POLICY, &example_facts()),
         [
             "sets[0].labels[3].evidence[0].model: model `toxicity` keeps its top 5 labels, which \
-             can leave out `severe_toxic`, `threat`"
+             can leave out `SEVERE_TOXICITY`, `THREAT`"
         ]
     );
 }

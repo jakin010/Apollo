@@ -34,7 +34,7 @@ max_unchecked = 5
 [[screens.text.stages]]
 steps = [
   { model = "injection" },
-  { model = "toxicity", stop_if = { labels = ["threat", "severe_toxic"], threshold = 0.9 } },
+  { model = "toxicity", stop_if = { labels = ["THREAT", "SEVERE_TOXICITY"], threshold = 0.9 } },
 ]
 [[screens.text.stages]]
 steps = [{ model = "spam" }]
@@ -308,7 +308,7 @@ fn the_text_screens_become_a_plan_over_the_input() {
                 step(
                     "toxicity",
                     Some(StopIf {
-                        labels: vec![3, 1],
+                        labels: vec![5, 1],
                         threshold: 0.9,
                     })
                 ),
@@ -711,12 +711,12 @@ fn label(id: u32, name: &str) -> Label {
     }
 }
 
-/// Reads the label `spam` (1) of `spam`, and stops on `threat` (3) of
+/// Reads the label `spam` (1) of `spam`, and stops on `THREAT` (5) of
 /// `toxicity` and on nothing else of it.
 fn stopping() -> Policy {
     let text = one_set(
         "[[screens.text.stages]]\n\
-         steps = [{ model = \"toxicity\", stop_if = { labels = [\"threat\"], threshold = 0.9 } }]\n\
+         steps = [{ model = \"toxicity\", stop_if = { labels = [\"THREAT\"], threshold = 0.9 } }]\n\
          [[screens.text.stages]]\nsteps = [{ model = \"spam\" }, { model = \"injection\" }]",
         &["evidence = [{ model = \"spam\", label = \"spam\", trigger = 0.9 }]"],
     );
@@ -731,7 +731,7 @@ fn a_label_a_policy_uses_must_keep_its_id_and_name() {
             let changed = policy.changed_label(&model(of), present);
             changed.map(|c| (c.pinned.clone(), c.present.map(str::to_string)))
         };
-        for (of, pinned) in [("spam", label(1, "spam")), ("toxicity", label(3, "threat"))] {
+        for (of, pinned) in [("spam", label(1, "spam")), ("toxicity", label(5, "THREAT"))] {
             let other = label(0, "whatever");
             let same = [other.clone(), pinned.clone()];
             assert_eq!(changed(of, &same), None, "{of}: another label changed");
@@ -760,7 +760,7 @@ fn a_result_agrees_with_a_policy_when_it_names_the_labels_it_uses_alike() {
         let result = apollo_domain::Value::Classification(Classification::new(predictions));
         policy.agrees_with_names_in(&model(of), &result)
     };
-    for (of, id, name) in [("spam", 1, "spam"), ("toxicity", 3, "threat")] {
+    for (of, id, name) in [("spam", 1, "spam"), ("toxicity", 5, "THREAT")] {
         assert!(agrees(of, id, name), "{of}");
         assert!(agrees(of, 7, "whatever"), "{of}: a label it doesn't use");
         assert!(!agrees(of, id, "whatever"), "{of}: renamed");
@@ -780,7 +780,7 @@ fn a_short_result_of_a_text_model_must_hold_each_label_a_policy_uses() {
         policy.agrees_with_names_in(&model(of), &result)
     };
     let policy = stopping();
-    for (of, id, name) in [("spam", 1, "spam"), ("toxicity", 3, "threat")] {
+    for (of, id, name) in [("spam", 1, "spam"), ("toxicity", 5, "THREAT")] {
         assert!(agrees(&policy, of, &[(0, "ok"), (id, name)]), "{of}");
         assert!(!agrees(&policy, of, &[(0, "ok")]), "{of}: gone");
         assert!(agrees(&policy, of, &[]), "{of}: a blank text");

@@ -6,7 +6,7 @@ block at the end of `config.example.toml` holds the values measured on the dev
 Mac, an M1 Max, 32 GB: every model with weights on `metal` (7-10x the CPU),
 `max_concurrent = 16` for the image and text classifiers (ocr keeps one image
 at a time, and pdq runs on the CPU), `[app].max_concurrent = 32` and
-`[app].max_memory = "14gb"`. Those figures assume a release build on AC power.
+`[app].max_memory = "15gb"`. Those figures assume a release build on AC power.
 
 This page covers what is particular to the Mac: the build's deployment
 target, the memory budget, running under launchd, sleep and power, and how
@@ -61,8 +61,8 @@ refuses new work ([operations.md → Devices and memory
 budgets](./operations.md#devices-and-memory-budgets)).
 
 On the dev Mac every model of the Mac block loaded (nsfw, general, category,
-toxicity, ocr and pdq, all but pdq on Metal) took 7.3 GB idle and peaked at
-10.7 GB under mixed load, so the block sets `max_memory = "14gb"`, about 30%
+toxicity, ocr and pdq, all but pdq on Metal) took 8.2 GB idle and peaked at
+11.4 GB under mixed load, so the block sets `max_memory = "15gb"`, about 30%
 over the peak. Measure your own models the same way before you lower it.
 
 ## Running under launchd
