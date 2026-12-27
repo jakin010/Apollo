@@ -36,8 +36,10 @@ fn engine_status() -> EngineStatus {
     EngineStatus {
         device: DeviceSpec::Auto,
         in_flight: 0,
+        waiting: 0,
         max_pending: 0,
         bulk_in_flight: 0,
+        bulk_waiting: 0,
         max_pending_bulk: 0,
         memory_bytes: Some(3 << 30),
         max_memory_bytes: Some(8 << 30),
@@ -171,6 +173,7 @@ fn a_judge_takes_its_state_as_text_and_the_reason_apart() {
             policy_revision: Some("3f9a0c12".into()),
             warnings: vec!["likely wrong".into()],
             queued: 2,
+            unfinished: 5,
             max_queued: 64,
             running: 1,
             done: 7,
@@ -187,6 +190,7 @@ fn a_judge_takes_its_state_as_text_and_the_reason_apart() {
                 policy_revision: Some("3f9a0c12".into()),
                 warnings: vec!["likely wrong".into()],
                 queued: 2,
+                unfinished: Some(5),
                 max_queued: 64,
                 running: 1,
                 deadline_misses: 3,
@@ -240,8 +244,8 @@ async fn the_queue_and_the_bulk_work_show_their_limits_and_the_run_slots() {
     );
     let text = report.render(SystemTime::now(), None);
     let work = "
-queue      0 interactive items in flight (limit 7); 0 of 3 slots busy with them, 0 waiting
-bulk       0 items in flight (limit 9); 0 of 3 slots busy with them and judges, 0 waiting
+queue      0 interactive items running here, 0 waiting (limit 7); 0 of 3 slots busy with them, 0 waiting
+bulk       0 items running here, 0 waiting (limit 9); 0 of 3 slots busy with them and judges, 0 waiting
 ";
     assert!(text.contains(work), "{work:?} in\n{text}");
 }

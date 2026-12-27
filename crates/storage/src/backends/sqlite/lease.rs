@@ -68,7 +68,7 @@ const ROOM_CLAUSE: &str = "(cancel_requested != 0 OR past_deadline
 
 #[async_trait]
 impl LeaseStore for SqliteStorage {
-    fn shared(&self) -> bool {
+    fn several_mains(&self) -> bool {
         false
     }
 

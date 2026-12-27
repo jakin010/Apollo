@@ -16,7 +16,8 @@ use super::clean_up::{
     WAITING_KINDS, WAITING_OF,
 };
 use super::counts::{
-    COUNT_HELD_BY, COUNT_LINE, NEXT_LINE, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE,
+    COUNT_HELD_BY, COUNT_LINE, NEXT_LINE, POSITION, UNFINISHED_OF, UNFINISHED_UPLOADS, UPLOADS_OF,
+    WAITING_OF_JUDGE,
 };
 use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
 use super::result::MARK_CHANGED;
@@ -362,8 +363,8 @@ async fn a_cancel_applies_only_to_an_active_task() {
     create(&store, "task-1", "t1").await;
 
     // Requested on an unfinished task: its run sees it and finishes it.
-    assert!(store.request_cancel("task-1").await.unwrap());
-    assert!(store.request_cancel("task-1").await.unwrap());
+    assert!(store.request_cancel("task-1").await.unwrap().is_stored());
+    assert!(store.request_cancel("task-1").await.unwrap().is_stored());
     let claimable = store
         .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
         .await
@@ -413,7 +414,7 @@ async fn a_cancel_applies_only_to_an_active_task() {
             .unwrap(),
         Finished::Written
     );
-    assert!(!store.request_cancel("task-2").await.unwrap());
+    assert!(!store.request_cancel("task-2").await.unwrap().is_stored());
     assert_eq!(state(&store, "task-2").await, TaskState::Completed);
     assert!(
         !store
@@ -421,7 +422,7 @@ async fn a_cancel_applies_only_to_an_active_task() {
             .await
             .unwrap()
     );
-    assert!(!store.request_cancel("missing").await.unwrap());
+    assert!(!store.request_cancel("missing").await.unwrap().is_stored());
 }
 
 #[tokio::test]
@@ -735,6 +736,13 @@ async fn no_count_reads_a_finished_task_or_the_whole_line() {
             UPLOADS_OF,
             &[
                 "SEARCH tasks USING INDEX idx_tasks_pin (state=? AND pin=?)",
+                "SEARCH task_inputs USING INDEX sqlite_autoindex_task_inputs_1 (task_id=?)",
+            ],
+        ),
+        (
+            UNFINISHED_UPLOADS,
+            &[
+                "(state=?)",
                 "SEARCH task_inputs USING INDEX sqlite_autoindex_task_inputs_1 (task_id=?)",
             ],
         ),

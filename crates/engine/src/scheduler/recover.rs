@@ -51,7 +51,7 @@ impl Scheduler {
         if let Some(outbox) = &self.outbox {
             self.redeliver_stranded(outbox).await;
         }
-        let freed = if self.shared.store.shared() {
+        let freed = if self.shared.store.several_mains() {
             0
         } else {
             self.free_what_mains_held().await?
@@ -184,7 +184,7 @@ impl Scheduler {
     /// after round until none is left (a round takes a bounded batch).
     async fn redeliver_stranded(&self, outbox: &OutboxDelivery) {
         drop(outbox.round().await);
-        if !self.shared.store.shared() {
+        if !self.shared.store.several_mains() {
             return;
         }
         let scheduler = self.clone();

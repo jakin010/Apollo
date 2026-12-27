@@ -36,7 +36,7 @@ impl AuthInterceptorExt for AuthInterceptor {
             }
             return Ok(Self::disabled());
         }
-        let shared = storage.shared().then(|| storage.as_ref());
+        let shared = storage.several_mains().then(|| storage.as_ref());
         let local_key = LocalKey::in_state_dir()?;
         let (public_key, choice) = config
             .database

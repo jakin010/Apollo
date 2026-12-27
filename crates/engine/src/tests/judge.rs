@@ -662,34 +662,39 @@ async fn a_task_accepted_under_another_secret_waits_for_this_one_and_is_judged_u
 }
 
 #[tokio::test]
-async fn a_task_judged_again_for_a_deleted_source_is_queued_while_its_copies_are_read() {
+async fn a_task_judged_again_for_a_deleted_source_isnt_running_while_its_copies_are_read() {
     let (_folders, config) = setup(&partial());
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let inner = scratch.store();
         let (store, gate) = Stalled::new(scratch.store());
         let engine = started(&config, Arc::new(store), secret("1")).await;
+        engine.recover().await.unwrap();
         let photo = classify_image(&engine).await;
         engine.inspect().idle().await;
         let counts = || {
             let judge = &engine.status().judges[0];
-            (judge.queued, judge.running)
+            (judge.unfinished, judge.running)
         };
 
         gate.hold_call("finish_task");
         let id = judge(&engine, &[&photo]).await;
-        assert!(wait_within(WAIT, || counts() == (0, 1)).await);
+        assert!(wait_within(WAIT, || counts() == (1, 1)).await);
         inner.delete_task(&photo).await.unwrap().unwrap();
         gate.hold_also("task_refs");
         gate.release_only("finish_task");
         assert!(wait_within(WAIT, || counts() == (1, 0)).await);
         gate.hold_call("finish_task");
-        assert!(wait_within(WAIT, || counts() == (0, 1)).await);
+        assert!(wait_within(WAIT, || counts() == (1, 1)).await);
 
         gate.release_call();
         let task = engine.inspect().finished(&id).await;
         assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
         engine.inspect().idle().await;
-        assert_eq!(counts(), (0, 0), "{}", scratch.name());
+        assert!(
+            wait_within(WAIT, || counts() == (0, 0)).await,
+            "{}",
+            scratch.name()
+        );
         engine.shutdown().await;
     })
     .await;

@@ -167,8 +167,10 @@ impl Client {
         Ok(self.tasks.clone().list(req).await?.into_inner())
     }
 
-    /// Request cooperative cancellation of a task. Returns the task as it stands
-    /// after the request: `CANCELLED`, unless it had already finished.
+    /// Cancel a task. Returns it as it stands after the request: a waiting task
+    /// is `CANCELLED`. A running one may still be `PROCESSING`: it ends
+    /// `CANCELLED`, or `COMPLETED` or `FAILED` when its run ends before it
+    /// learns of the cancel. One that had finished is unchanged.
     pub async fn cancel_task(&self, task_id: impl Into<String>) -> Result<Task, ClientError> {
         let req = self.request(CancelTaskRequest {
             task_id: task_id.into(),

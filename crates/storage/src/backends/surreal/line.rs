@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use surrealdb::engine::any::Any;
+use surrealdb::method::Query;
 use surrealdb::types::{Datetime, RecordId, Value};
 
 use apollo_domain::subject::JudgeName;
@@ -14,7 +16,8 @@ use super::clean_up::{
 };
 use super::conflict::retry_conflicts;
 use super::counts::{
-    COUNT_HELD_BY, COUNT_NEXT_LINE, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE,
+    COUNT_HELD_BY, COUNT_NEXT_LINE, POSITION, UNFINISHED_OF, UNFINISHED_UPLOADS, UPLOADS_OF,
+    WAITING_OF_JUDGE,
 };
 use super::dto::{
     ClaimRow, EnteredRow, FoundClaimRow, FoundWaitingRow, RenewedRow, UploadRow, WaitingChangeRow,
@@ -147,6 +150,15 @@ impl SurrealStorage {
         })
         .await?;
         taken.map(Claim::try_from).transpose()
+    }
+
+    /// The files that `query`, one of the two for uploads, gives.
+    async fn upload_paths(query: Query<'_, Any>) -> Result<Vec<PathBuf>> {
+        let inputs: Vec<UploadRow> = query.await?.take(0)?;
+        inputs
+            .iter()
+            .map(|input| Input::stored_upload(&input.task_id, &input.spec_json))
+            .collect()
     }
 }
 
@@ -457,15 +469,10 @@ impl LineStore for SurrealStorage {
     }
 
     async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>> {
-        let inputs: Vec<UploadRow> = self
-            .db
-            .query(UPLOADS_OF)
-            .bind(("name", name.to_string()))
-            .await?
-            .take(0)?;
-        inputs
-            .iter()
-            .map(|input| Input::stored_upload(&input.task_id, &input.spec_json))
-            .collect()
+        Self::upload_paths(self.db.query(UPLOADS_OF).bind(("name", name.to_string()))).await
+    }
+
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>> {
+        Self::upload_paths(self.db.query(UNFINISHED_UPLOADS)).await
     }
 }

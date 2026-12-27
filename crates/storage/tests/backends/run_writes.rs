@@ -605,7 +605,10 @@ async fn every_change_of_the_line_keeps_state_and_claim_together() {
                 let end = free_as(backend, id, "k1", &freed).await;
                 assert_eq!(end, FreeEnd::NotHeld, "{name} {id}");
             }
-            assert!(!db.request_cancel(id).await.unwrap(), "{name} {id}");
+            assert!(
+                !db.request_cancel(id).await.unwrap().is_stored(),
+                "{name} {id}"
+            );
             check("calls that a finished task refuses").await;
         }
 

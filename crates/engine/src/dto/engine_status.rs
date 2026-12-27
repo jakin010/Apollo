@@ -12,14 +12,20 @@ pub struct EngineStatus {
     /// The configured `[app].device`: the default of models without their
     /// own (each model's resolved device is in [`ModelStatus::device`]).
     pub device: DeviceSpec,
-    /// Interactive tasks admitted and not finished.
+    /// The interactive tasks that run here.
     pub in_flight: usize,
-    /// Backpressure limit on `in_flight` (`0` = unlimited).
+    /// The interactive tasks that wait in the database and that this instance
+    /// may run, whichever instance accepted them. Like `bulk_waiting` as last
+    /// counted, normally within a second; 0 before the first count.
+    pub waiting: usize,
+    /// The limit on `waiting` (`0` = unlimited).
     pub max_pending: usize,
-    /// Bulk Classify tasks admitted and not finished; judge tasks are in
-    /// `judges`.
+    /// The bulk Classify tasks that run here; judge tasks are in `judges`.
     pub bulk_in_flight: usize,
-    /// Backpressure limit on `bulk_in_flight` (`0` = unlimited).
+    /// The bulk Classify tasks that wait in the database and that this
+    /// instance may run.
+    pub bulk_waiting: usize,
+    /// The limit on `bulk_waiting` (`0` = unlimited).
     pub max_pending_bulk: usize,
     /// Memory the process is using (`phys_footprint` on macOS, the resident
     /// set size elsewhere), when the platform reports it.

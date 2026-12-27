@@ -1,3 +1,4 @@
+mod cancel_asked;
 mod change_cursor;
 mod claim;
 mod claim_query;
@@ -44,6 +45,7 @@ mod waiting_count;
 mod waiting_kind;
 mod waiting_task;
 
+pub use cancel_asked::CancelAsked;
 pub(crate) use change_cursor::ChangeCursor;
 pub use claim::Claim;
 pub use claim_query::ClaimQuery;

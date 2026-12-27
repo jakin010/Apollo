@@ -16,7 +16,7 @@ use apollo_proto::classify_chunk::Payload;
 
 use super::{Idle, TasksService};
 use crate::auth::Caller;
-use crate::convert::{ClassifyRequest, ClassifyStreamInit, SourceContent, View, task_to_proto};
+use crate::convert::{ClassifyRequest, ClassifyStreamInit, SourceContent, View};
 use crate::ext::{EngineErrorExt, StatusExt};
 
 impl TasksService {
@@ -211,6 +211,6 @@ impl TasksService {
             .await
             .map_err(EngineError::into_status)?
             .ok_or_else(|| Status::failed(format!("task `{id}` disappeared")))?;
-        Ok(task_to_proto(read.task, View::Default, 0))
+        Ok(self.reply(read.task, View::Default).await)
     }
 }

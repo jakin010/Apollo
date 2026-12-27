@@ -20,6 +20,7 @@ macro_rules! waiting_fields {
          changes, pin"
     };
 }
+pub(super) use waiting_fields;
 
 /// The fields of a `FoundClaimRow` beside `found_at`. An Apollo from before
 /// helpers stores and claims tasks without some of them.

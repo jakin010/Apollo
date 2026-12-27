@@ -6,7 +6,7 @@ use apollo_domain::subject::JudgeName;
 use apollo_domain::task::WorkClass;
 
 use super::reservation::Place;
-use super::{LineNumbers, Reservation, RunningMark};
+use super::{Reservation, RunningMark};
 use crate::error::{EngineError, Overload};
 use crate::limits::memory;
 use crate::live::Live;
@@ -27,7 +27,7 @@ pub(super) struct Counters(Mutex<Taken>);
 
 /// The counts of one moment: the interactive tasks, per model that runs any,
 /// those that run it, the bulk Classify tasks, and per judge that has any, its
-/// places.
+/// places. What waits is in no count.
 #[derive(Clone, Default)]
 pub(crate) struct Taken {
     pub(crate) in_flight: usize,
@@ -36,7 +36,7 @@ pub(crate) struct Taken {
     pub(crate) judges: HashMap<JudgeName, JudgePlaces>,
 }
 
-/// The unfinished tasks of one judge.
+/// The tasks of one judge that this main runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JudgePlaces {
     pub(crate) held: usize,
@@ -45,7 +45,8 @@ pub(crate) struct JudgePlaces {
 }
 
 impl JudgePlaces {
-    /// Those not judged yet, one that is screening included.
+    /// Those that aren't judged now, one that is screening included.
+    #[cfg(test)]
     pub(crate) fn queued(self) -> usize {
         self.held.saturating_sub(self.running)
     }
@@ -66,21 +67,6 @@ impl Counters {
 }
 
 impl Taken {
-    /// With what waits in the database, as `numbers` has it.
-    pub(crate) fn with_waiting(mut self, numbers: Option<&LineNumbers>) -> Self {
-        let Some(numbers) = numbers else {
-            return self;
-        };
-        self.in_flight += numbers.interactive;
-        self.bulk += numbers.bulk;
-        for (name, judge) in &numbers.judges {
-            if judge.waiting > 0 {
-                self.judges.entry(name.clone()).or_default().held += judge.waiting;
-            }
-        }
-        self
-    }
-
     /// The places of the judge `name`.
     pub(crate) fn of_judge(&self, name: &JudgeName) -> JudgePlaces {
         self.judges.get(name).copied().unwrap_or_default()
@@ -210,7 +196,7 @@ impl Admission {
         self.counters.lock().clone()
     }
 
-    /// Interactive tasks in flight.
+    /// The interactive tasks that run here.
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.counters.lock().in_flight

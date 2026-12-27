@@ -118,7 +118,11 @@ async fn with_all_slots_of_two_mains_full_a_task_waits_without_a_holder_and_the_
         let backend = scratch.name();
         // One process owns a SQLite file.
         let names = ["main-a", "main-b"].into_iter();
-        let count = if scratch.store().shared() { 2 } else { 1 };
+        let count = if scratch.store().several_mains() {
+            2
+        } else {
+            1
+        };
         let mut mains = Vec::new();
         for name in names.take(count) {
             let (first, second) = (HeldLoad::new("first"), HeldLoad::new("second"));
@@ -224,6 +228,59 @@ async fn a_task_taken_at_submit_is_processing_when_the_call_returns() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn two_mains_report_the_same_line_and_their_own_runs() {
+    let folders = folders();
+    let Some(scratch) = Scratch::surreal().await else {
+        // One process owns a SQLite file.
+        return;
+    };
+    let test = async {
+        let mut mains = Vec::new();
+        for (name, slots) in [("main-a", 2), ("main-b", 1)] {
+            let held = HeldLoad::new("first");
+            let mut config = config(&folders, &scratch);
+            config.app.max_concurrent = slots;
+            config.app.max_pending = 8;
+            config.app.max_memory = "0".into();
+            let main = main_on(name, config, scratch.store(), None, [&held]);
+            main.recover().await.unwrap();
+            for _ in 0..slots {
+                submitted(&main, "first").await;
+            }
+            reached(&held).await;
+            mains.push((main, held, slots));
+        }
+        // Three wait, whoever accepted them.
+        for at in [0, 1, 1] {
+            submitted(&mains[at].0, "second").await;
+        }
+
+        for (main, _, slots) in &mains {
+            let runs = *slots as usize;
+            let shown = || {
+                let (status, load) = (main.status(), main.lifecycle().load());
+                let of_status = (status.in_flight, status.waiting);
+                (of_status, (load.in_flight, load.slots_waiting))
+            };
+            let both = ((runs, 3), (runs, 3));
+            assert!(wait_within(WAIT, || shown() == both).await, "{:?}", shown());
+            assert_eq!(main.lifecycle().load().free(), Some(8 - 3 - runs));
+            let text = main.metrics_text().await;
+            let line = format!("apollo_items_in_flight {runs}");
+            assert!(text.lines().any(|l| l == line), "no {line:?} in\n{text}");
+        }
+        for (_, held, _) in &mains {
+            held.release();
+        }
+        for (main, ..) in &mains {
+            main.inspect().idle().await;
+            main.shutdown().await;
+        }
+    };
+    scratch.remove_after(test).await;
+}
+
 /// Where a take of the line stands when the cancel comes.
 #[derive(Debug, Clone, Copy)]
 enum Take {
@@ -273,7 +330,10 @@ async fn a_cancel_while_a_task_is_being_taken_ends_it_cancelled_once() {
                 assert_eq!(held.state, TaskState::Processing, "{case}");
             }
             // Through another main.
-            assert!(store.request_cancel(&id).await.unwrap(), "{case}");
+            assert!(
+                store.request_cancel(&id).await.unwrap().is_stored(),
+                "{case}"
+            );
             gate.release_call();
             gate.open();
 
@@ -395,6 +455,10 @@ async fn a_waiting_task_ends_within_ten_seconds_and_a_running_one_within_forty()
         let runs = submitted(&main, "first").await;
         reached(&first).await;
         let waits = submitted(&main, "second").await;
+        // Before the first one's end frees the slot, which it would take.
+        scratch
+            .pass_deadline(&waits, Duration::from_millis(1))
+            .await;
 
         for (id, within, message) in [(&waits, 10, "waited "), (&runs, 40, "cut off at its end")] {
             let task = main.inspect().finished(id).await;

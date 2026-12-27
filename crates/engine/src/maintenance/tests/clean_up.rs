@@ -69,7 +69,7 @@ async fn a_waiting_task_whose_cancel_was_asked_ends_cancelled() {
         Waits::new("held").put(store.as_ref()).await;
         hold(store.as_ref(), "held", &main_holder("main-b")).await;
         for id in ["plan", "late", "judge", "held"] {
-            assert!(store.request_cancel(id).await.unwrap());
+            assert!(store.request_cancel(id).await.unwrap().is_stored());
         }
         // The cancel wins over an end time nobody has stored yet.
         scratch.pass_deadline("late", SECOND).await;
@@ -141,7 +141,7 @@ async fn a_held_task_is_cut_off_30_s_after_its_end_time() {
             scratch.pass_deadline(id, 31 * SECOND).await;
         }
         scratch.pass_deadline("within", 20 * SECOND).await;
-        assert!(store.request_cancel("cancelled").await.unwrap());
+        assert!(store.request_cancel("cancelled").await.unwrap().is_stored());
 
         // The holder may have been cut off from the database as well.
         main.contact.connected_since(Instant::now() - 25 * SECOND);
@@ -261,7 +261,7 @@ async fn a_task_that_crashed_three_times_without_progress_fails_and_one_with_pro
             lapse(scratch, id).await;
         }
         progress(store.as_ref(), "goes-on", "vit").await;
-        assert!(store.request_cancel("cancelled").await.unwrap());
+        assert!(store.request_cancel("cancelled").await.unwrap().is_stored());
 
         main.clean().await;
         for id in ["stuck", "judge"] {
@@ -293,7 +293,7 @@ async fn a_holder_that_renews_right_before_the_finish_of_its_third_crash_keeps_i
             crash_twice(store.as_ref(), id).await;
             lapse(scratch, id).await;
             if cancelled {
-                assert!(store.request_cancel(id).await.unwrap());
+                assert!(store.request_cancel(id).await.unwrap().is_stored());
                 main.gate.shut_after("finish_task", true);
             } else {
                 main.gate.hold_call("finish_task");
@@ -454,7 +454,7 @@ async fn cancelled_work_that_nobody_can_run_ends_cancelled() {
             ids.extend([tied, unknown]);
         }
         for id in &ids {
-            assert!(store.request_cancel(id).await.unwrap());
+            assert!(store.request_cancel(id).await.unwrap().is_stored());
         }
         main.clean().await;
         for id in &ids {
@@ -489,7 +489,10 @@ async fn a_cancel_right_before_the_finish_of_work_nobody_can_run_wins() {
                     finishes.count() > before
                 };
                 assert!(wait_within(WAIT, finishing).await, "{case}");
-                assert!(store.request_cancel(id).await.unwrap(), "{case}");
+                assert!(
+                    store.request_cancel(id).await.unwrap().is_stored(),
+                    "{case}"
+                );
                 gate.release_call();
             };
             tokio::join!(main.clean_up.pass(), cancel);
@@ -685,7 +688,13 @@ async fn two_passes_at_once_end_each_task_once() {
             scratch.pass_deadline(&id("held"), 31 * SECOND).await;
             let sent = Waits::new(&id("tied")).tied("main-b", upload());
             sent.put(store.as_ref()).await;
-            store.request_cancel(&id("cancelled")).await.unwrap();
+            assert!(
+                store
+                    .request_cancel(&id("cancelled"))
+                    .await
+                    .unwrap()
+                    .is_stored()
+            );
             scratch.pass_deadline(&id("overdue"), SECOND).await;
             scratch.pass_deadline(&id("judge"), SECOND).await;
             crash_twice(store.as_ref(), &id("crashed")).await;
@@ -750,7 +759,7 @@ async fn a_task_that_somebody_ended_since_the_look_stays_as_it_ended() {
             match look {
                 "cancelled_waiting" => {
                     for kind in ["plan", "judge"] {
-                        assert!(store.request_cancel(&id(kind)).await.unwrap());
+                        assert!(store.request_cancel(&id(kind)).await.unwrap().is_stored());
                     }
                 }
                 "overdue" => {
@@ -805,8 +814,8 @@ async fn a_task_that_cant_be_read_doesnt_stop_the_pass() {
         }
         scratch.break_results("b-results").await;
         for id in ["a-row", "d-row"] {
+            assert!(store.request_cancel(id).await.unwrap().is_stored());
             scratch.break_task(id).await;
-            assert!(store.request_cancel(id).await.unwrap());
         }
         let (logs, _guard) = Logs::capture(tracing::Level::WARN);
         main.clean().await;
@@ -843,7 +852,7 @@ async fn a_task_that_only_the_look_can_read_keeps_no_lapse_from_being_freed() {
         for id in ["damaged", "lapsed"] {
             Waits::new(id).put(store.as_ref()).await;
         }
-        assert!(store.request_cancel("damaged").await.unwrap());
+        assert!(store.request_cancel("damaged").await.unwrap().is_stored());
         scratch.break_created_at("damaged").await;
         lapse(scratch, "lapsed").await;
         let (logs, _guard) = Logs::capture(tracing::Level::WARN);
@@ -906,7 +915,13 @@ async fn two_hundred_tasks_of_each_kind_are_handled_without_waiting_for_the_time
             task.put(store.as_ref()).await;
             let task = Waits::new(&id("tied", n)).tied("main-b", upload());
             task.put(store.as_ref()).await;
-            store.request_cancel(&id("cancelled", n)).await.unwrap();
+            assert!(
+                store
+                    .request_cancel(&id("cancelled", n))
+                    .await
+                    .unwrap()
+                    .is_stored()
+            );
             scratch.pass_deadline(&id("overdue", n), SECOND).await;
         }
         for n in 0..TASKS {
@@ -981,7 +996,7 @@ async fn a_look_that_keeps_failing_is_logged_once_and_stops_no_other_kind() {
     for id in ["first", "second"] {
         main.contact.connected_since(Instant::now() - HOUR);
         main.gate.fail_call("nodes", 0, 1);
-        store.request_cancel(id).await.unwrap();
+        assert!(store.request_cancel(id).await.unwrap().is_stored());
         assert!(!main.clean_up.pass().await);
         assert_eq!(state(store.as_ref(), id).await, CANCELLED);
     }

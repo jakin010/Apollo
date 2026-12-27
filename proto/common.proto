@@ -255,7 +255,8 @@ message Task {
   // Why the task failed, when `state` is FAILED (e.g. the input could not be
   // fetched). A step's own failure is reported on its result instead.
   Error error = 11;
-  // Times an instance took the task over after another lost its lease.
+  // Crashes in a row of the instance that ran it, before it stored anything
+  // new; the third fails the task. 0 again once it got further.
   uint32 attempts = 12;
   google.protobuf.Timestamp created_at = 13;
   google.protobuf.Timestamp updated_at = 14;
@@ -266,8 +267,9 @@ message Task {
   // The judge a Judge task runs, by its configured name; empty for Classify.
   string judge = 17;
   WorkClass class = 18;
-  // When a Judge task that has not finished fails with ERROR_TYPE_TIMEOUT;
-  // unset for Classify.
+  // When the task fails if it has not finished, waiting or running: a Classify
+  // task with ERROR_TYPE_WAIT_EXPIRED, a Judge task with ERROR_TYPE_TIMEOUT.
+  // Unset once it is DELETED.
   google.protobuf.Timestamp deadline_at = 19;
 }
 
@@ -277,7 +279,8 @@ message Progress {
   // Steps finished: done, failed, skipped or cancelled.
   uint32 steps_done = 2;
   uint32 steps_total = 3;
-  // Tasks ahead of this one in the queue; 0 once it runs.
+  // Tasks that wait before this one for the same place and in the same class,
+  // 1000 at most. 0 for a task that doesn't wait, and in List and webhooks.
   uint32 queue_position = 4;
 }
 

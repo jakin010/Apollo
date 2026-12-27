@@ -163,7 +163,7 @@ async fn a_judge_stopped_whatever_it_waits_for_ends_at_once() {
                 }
                 assert_eq!(scheduler.run_slots().snapshot().both(), (1, 1), "{case}");
                 if cause == StopCause::Cancelled {
-                    assert!(store.request_cancel(&id).await.unwrap());
+                    assert!(store.request_cancel(&id).await.unwrap().is_stored());
                 }
                 assert!(run.stop(cause), "{case}");
 
@@ -420,7 +420,7 @@ async fn an_end_time_counts_as_missed_only_where_its_failure_is_written_for_a_ju
         plant_pinned_judge(store.as_ref(), "cancelled", &policy, None).await;
         assert_eq!(scheduler.pass().await, ["cancelled"]);
         let run = scheduler.run_of("cancelled").expect("the run");
-        assert!(store.request_cancel("cancelled").await.unwrap());
+        assert!(store.request_cancel("cancelled").await.unwrap().is_stored());
         assert!(run.stop(StopCause::Expired));
         let cancelled = finished(store.as_ref(), "cancelled").await;
         assert_eq!(cancelled.state, TaskState::Cancelled, "{}", scratch.name());

@@ -18,10 +18,15 @@ use apollo_storage::{Delivery, Fence, Finished, Lease};
 
 use super::super::maintenance::cutoff_before;
 use super::super::{Maintenance, UploadSweep};
+use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
+use crate::testing::until;
 use crate::uploads::Uploads;
 
 const HOUR: i64 = 3600;
+
+/// The name of the main under test.
+const NODE: &str = "node-a";
 
 fn now() -> i64 {
     SystemTime::now().unix_secs()
@@ -33,7 +38,7 @@ fn maintenance(store: Arc<dyn Storage>, config: Config, uploads: &Path) -> Maint
     Maintenance::new(
         store,
         move || Arc::clone(&config),
-        UploadSweep::new(Uploads::new(uploads.to_path_buf())),
+        UploadSweep::new(Uploads::new(uploads.to_path_buf()), NODE),
     )
 }
 
@@ -43,10 +48,18 @@ fn config(edit: impl FnOnce(&mut Config)) -> Config {
     config
 }
 
-/// Stores the unfinished task `id` reading `input`.
+/// Stores the unfinished task `id` reading `input`, tied to [`NODE`].
 async fn create(store: &dyn Storage, id: &str, input: Input) {
+    create_tied(store, id, input, Some(NODE)).await;
+}
+
+async fn create_tied(store: &dyn Storage, id: &str, input: Input, main: Option<&str>) {
     let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
-    store.create_plain(&task, input, None).await;
+    let input = TaskInput::new(input);
+    store
+        .create_task(&task, &input, None, None, main)
+        .await
+        .unwrap();
 }
 
 async fn finish(store: &dyn Storage, id: &str) {
@@ -62,6 +75,23 @@ async fn finish(store: &dyn Storage, id: &str) {
             .await,
         Finished::Written
     );
+}
+
+/// [`create`], held by [`NODE`].
+async fn create_held(store: &dyn Storage, id: &str, input: Input) {
+    let lease = Lease {
+        token: id,
+        node: NODE,
+        process: "p1",
+        ttl: Duration::from_secs(60),
+    };
+    let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
+    let input = TaskInput::new(input);
+    store
+        .create_task(&task, &input, None, Some(&lease), Some(NODE))
+        .await
+        .unwrap();
+    store.hold_plain(id, Fence::Claim(id)).await;
 }
 
 /// An upload file `name` in `dir`, last written `age` ago.
@@ -200,7 +230,7 @@ async fn the_first_pass_removes_the_old_uploads_no_unfinished_task_reads() {
 }
 
 #[tokio::test]
-async fn a_later_pass_removes_only_the_uploads_it_saw_a_task_of_its_database_read() {
+async fn a_later_pass_removes_only_the_uploads_it_saw_a_task_of_its_own_read() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
         let dir = tempfile::tempdir().unwrap();
@@ -266,13 +296,126 @@ async fn the_store_names_the_uploads_that_the_sweep_finds_for_a_node_with_its_ow
         }
         finish(store.as_ref(), "ended").await;
 
-        let sweep = UploadSweep::new(Uploads::new(dir.path().to_path_buf()));
+        let sweep = UploadSweep::new(Uploads::new(dir.path().to_path_buf()), NODE);
         sweep.sweep_own(store.as_ref()).await;
         let found = sweep.known().clone();
         assert_eq!(found.len(), 2, "{}", scratch.name());
         let named = store.uploads_of("node-a").await.unwrap();
         assert_eq!(named.len(), 2, "{}", scratch.name());
         assert_eq!(HashSet::from_iter(named), found, "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_sweep_keeps_the_uploads_of_unfinished_tasks_and_of_other_mains() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let name = scratch.name();
+        // Two mains share the folder.
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| upload(dir.path(), name, OLD);
+        let (waits, held, ended) = (file("waits"), file("held"), file("ended"));
+        let (others, others_ended) = (file("others"), file("others-ended"));
+        let orphan = file("orphan");
+        for (id, path) in [("waits", &waits), ("ended", &ended)] {
+            create(store.as_ref(), id, bytes(path)).await;
+        }
+        create_held(store.as_ref(), "held", bytes(&held)).await;
+        for (id, path) in [("others", &others), ("others-ended", &others_ended)] {
+            create_tied(store.as_ref(), id, bytes(path), Some("node-b")).await;
+        }
+        // An update of an old database can leave a task without a tie.
+        let untied = file("untied");
+        create_tied(store.as_ref(), "untied", bytes(&untied), None).await;
+
+        // The start's sweep keeps what any unfinished task reads.
+        let (watched, gate) = Stalled::new(Arc::clone(&store));
+        let maintenance = maintenance(Arc::new(watched), config(|_| {}), dir.path());
+        maintenance.pass(now(), true).await;
+        assert!(!orphan.exists(), "{name}: no task reads it");
+        for path in [&waits, &held, &ended, &others, &others_ended, &untied] {
+            assert!(path.exists(), "{name}: {}", path.display());
+        }
+
+        // The hourly one removes only what a task of its own has read.
+        finish(store.as_ref(), "ended").await;
+        finish(store.as_ref(), "others-ended").await;
+        let before = gate.lines().len();
+        maintenance.pass(now(), false).await;
+        assert!(!ended.exists(), "{name}: its task finished");
+        for path in [&waits, &held, &others, &others_ended, &untied] {
+            assert!(path.exists(), "{name}: {}", path.display());
+        }
+        // One read, of its own uploads: no list of tasks and no input.
+        let calls = gate.lines()[before..].to_vec();
+        for call in ["list_tasks", "task_input", "unfinished_uploads"] {
+            assert!(!calls.iter().any(|line| line == call), "{name}: {calls:?}");
+        }
+        let reads = calls.iter().filter(|line| *line == "uploads_of");
+        assert_eq!(reads.count(), 1, "{name}: {calls:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sweep_removes_nothing_when_the_uploads_that_are_read_cant_be_named() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let dir = tempfile::tempdir().unwrap();
+    let ended = upload(dir.path(), "ended", OLD);
+    create(store.as_ref(), "ended", bytes(&ended)).await;
+    let (failing, gate) = Stalled::new(Arc::clone(&store));
+    let maintenance = maintenance(Arc::new(failing), config(|_| {}), dir.path());
+    maintenance.pass(now(), false).await;
+    finish(store.as_ref(), "ended").await;
+    let orphan = upload(dir.path(), "orphan", OLD);
+
+    for (call, sweep_all) in [
+        ("uploads_of", false),
+        ("uploads_of", true),
+        ("unfinished_uploads", true),
+    ] {
+        gate.fail_call(call, 0, 1);
+        maintenance.pass(now(), sweep_all).await;
+        assert!(ended.exists() && orphan.exists(), "{call} {sweep_all}");
+    }
+    // The next pass that can removes them.
+    maintenance.pass(now(), false).await;
+    assert!(!ended.exists());
+    maintenance.pass(now(), true).await;
+    assert!(!orphan.exists());
+}
+
+#[tokio::test]
+async fn an_upload_stored_while_a_sweep_runs_stays() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        for sweep_all in [false, true] {
+            let store = scratch.store();
+            let dir = tempfile::tempdir().unwrap();
+            let (held_store, gate) = Stalled::new(Arc::clone(&store));
+            let maintenance = maintenance(Arc::new(held_store), config(|_| {}), dir.path());
+            // The sweep has its answer, and looks at the files only later.
+            let last = if sweep_all {
+                "unfinished_uploads"
+            } else {
+                "uploads_of"
+            };
+            gate.shut_after(last, true);
+            let sweep = async {
+                maintenance.pass(now(), sweep_all).await;
+            };
+            let arrives = async {
+                assert!(until(async || gate.is_shut()).await, "{last} never came");
+                let path = upload(dir.path(), "arrives", Duration::ZERO);
+                let id = format!("arrives-{sweep_all}");
+                create(store.as_ref(), &id, bytes(&path)).await;
+                gate.open();
+                path
+            };
+            let ((), path) = tokio::join!(sweep, arrives);
+            assert!(path.exists(), "{} {sweep_all}", scratch.name());
+        }
     })
     .await;
 }

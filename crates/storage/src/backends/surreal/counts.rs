@@ -94,15 +94,30 @@ pub(super) const POSITION: &str = concat!(
     COMMIT TRANSACTION;"
 );
 
-/// The inputs of the unfinished tasks tied to `$name` that are uploads. Each
-/// state is asked on its own, or the index of the ties isn't used.
-pub(super) const UPLOADS_OF: &str = "{
-    LET $waiting = (SELECT VALUE key FROM tasks WHERE state = 'queued' AND pin = $name);
-    LET $held = (SELECT VALUE key FROM tasks WHERE state = 'processing' AND pin = $name);
+/// The inputs of the unfinished tasks for which `$which` holds too that are
+/// uploads. Each state is asked on its own, or the index of the ties isn't used.
+macro_rules! uploads {
+    ($which:literal) => {
+        concat!(
+            "{
+    LET $waiting = (SELECT VALUE key FROM tasks WHERE state = 'queued'",
+            $which,
+            ");
+    LET $held = (SELECT VALUE key FROM tasks WHERE state = 'processing'",
+            $which,
+            ");
     LET $inputs = array::concat($waiting, $held).map(|$key| type::record('task_inputs', $key));
     RETURN (SELECT task_id, spec_json FROM $inputs
         WHERE string::starts_with(spec_json, '{\"Bytes\":'));
-}";
+}"
+        )
+    };
+}
+
+pub(super) const UPLOADS_OF: &str = uploads!(" AND pin = $name");
+
+/// [`UPLOADS_OF`] of every task, tied or not.
+pub(super) const UNFINISHED_UPLOADS: &str = uploads!("");
 
 impl SurrealStorage {
     /// The number that `query`, one of the counts, gives: a block is its only

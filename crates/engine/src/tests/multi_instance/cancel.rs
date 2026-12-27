@@ -9,7 +9,7 @@ use crate::scheduler::StopCause;
 use crate::testing::config::CLASSIFY;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancel_through_another_instance_stops_the_run_at_its_next_renewal() {
+async fn a_cancel_of_a_task_held_by_another_main_stops_it_at_its_next_renewal() {
     fleet_test(async |fleet| {
         let origin = Origin::start();
         let backend = fleet.backend;

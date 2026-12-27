@@ -308,7 +308,7 @@ async fn a_second_finish_writes_nothing_and_the_first_stands() {
         );
         // A cancel request after the finish is no cancel.
         assert!(
-            !store.request_cancel("t1").await.unwrap(),
+            !store.request_cancel("t1").await.unwrap().is_stored(),
             "{}",
             backend.name
         );
@@ -452,7 +452,7 @@ async fn a_task_whose_cancel_was_requested_finishes_as_its_runner_says() {
     on_every_backend(|backend| async move {
         claimed_task(&backend, "t1").await;
         let store = &backend.store;
-        assert!(store.request_cancel("t1").await.unwrap());
+        assert!(store.request_cancel("t1").await.unwrap().is_stored());
         assert_eq!(
             store
                 .finish_plain(

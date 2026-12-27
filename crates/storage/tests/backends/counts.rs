@@ -548,6 +548,46 @@ async fn the_uploads_of_a_main_are_those_of_its_unfinished_tasks() {
 }
 
 #[tokio::test]
+async fn the_unfinished_uploads_are_those_of_every_main_and_of_tasks_without_a_tie() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        let local = Input::Image(Url {
+            main: "/media/a.png".into(),
+            fallback: None,
+        });
+        store_input(backend, "waits", upload("/up/1"), Some("main-a")).await;
+        store_input(backend, "held", upload("/up/2"), Some("main-b")).await;
+        store_input(backend, "local", local, Some("main-a")).await;
+        store_input(backend, "text", Input::Text("{\"Bytes\":1}".into()), None).await;
+        store_input(backend, "untied", upload("/up/4"), None).await;
+        store_input(backend, "ended", upload("/up/3"), Some("main-a")).await;
+        finish_as(backend, "ended", FINISHED[0]).await;
+        set(backend, "held", "pin = NULL", "pin = NONE").await;
+        hold(backend, "held", "k1").await;
+        set(backend, "held", "pin = 'main-b'", "pin = 'main-b'").await;
+        let mut uploads = backend.store.unfinished_uploads().await.unwrap();
+        uploads.sort();
+        let expected = [PathBuf::from("/up/1"), "/up/2".into(), "/up/4".into()];
+        assert_eq!(uploads, expected, "{name}");
+
+        // One that can't be read is an error, whosever it is.
+        let values = "spec_json = '{\"Bytes\":{\"path\":7}}'";
+        backend
+            .execute(
+                &format!("UPDATE task_inputs SET {values} WHERE task_id = 'held'"),
+                &format!("UPDATE type::record('task_inputs', 'held') SET {values}"),
+            )
+            .await;
+        let error = backend.store.unfinished_uploads().await.unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Corrupt(what) if what.contains("`held`")),
+            "{name}: {error}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_row_that_cant_be_read_fails_no_count() {
     on_every_backend(|backend| async move {
         let name = backend.name;

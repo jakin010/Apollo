@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, WorkClass};
+use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_domain::{Input, MediaKind, TaskState, Url};
 use apollo_storage::dto::OwnerScope;
+use apollo_storage::testing::StorageTestExt;
 
 use super::judge::{
     POLICY, classify_image, judge_as, partial, setup, started, submission, unreached,
 };
+use crate::error::EngineError;
 use crate::lifecycle::Engine;
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::config::{CLASSIFY, OCR, config_in};
@@ -526,6 +528,23 @@ async fn a_task_two_instances_finish_counts_only_where_the_finish_was_written() 
     .await;
 }
 
+/// Classify of a tiny image as work of `class`; the task's id.
+async fn classify_as(engine: &Engine, class: WorkClass) -> Result<String, EngineError> {
+    let bytes = ppm(8, 8, 1);
+    let upload = engine.uploads().stage(MediaKind::Image, bytes).await;
+    let submission = ClassifySubmission {
+        plan: PlanChoice::Named("classify".into()),
+        content: Content::Data(upload.unwrap()),
+        profile: RunProfile::Normal,
+        class,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
+    };
+    Ok(engine.classify(submission, None).await?.id)
+}
+
 #[tokio::test]
 async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_item_in_flight() {
     let (_folders, mut config) = setup(POLICY);
@@ -537,21 +556,7 @@ async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_
     let engine = started(&config, Arc::new(store), secret("1")).await;
     gate.hold_call("results");
 
-    let bulk = async || {
-        let bytes = ppm(8, 8, 1);
-        let upload = engine.uploads().stage(MediaKind::Image, bytes).await;
-        let submission = ClassifySubmission {
-            plan: PlanChoice::Named("classify".into()),
-            content: Content::Data(upload.unwrap()),
-            profile: RunProfile::Normal,
-            class: WorkClass::Bulk,
-            request_id: None,
-            metadata: BTreeMap::new(),
-            expected_blake3: None,
-            expected_size: None,
-        };
-        engine.classify(submission, None).await
-    };
+    let bulk = async || classify_as(&engine, WorkClass::Bulk).await;
     // One runs and one waits.
     bulk().await.unwrap();
     bulk().await.unwrap();
@@ -566,7 +571,7 @@ async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_
             "apollo_submissions_overloaded_total{reason=\"bulk\"} 1",
             "apollo_submissions_overloaded_total{reason=\"judge\"} 1",
             "apollo_items_in_flight 0",
-            "apollo_bulk_in_flight 2",
+            "apollo_bulk_in_flight 1",
             "apollo_max_pending_bulk 1",
             "apollo_judge_queued{judge=\"profiles\"} 1",
             "apollo_judge_running{judge=\"profiles\"} 0",
@@ -575,4 +580,90 @@ async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_
     gate.release_call();
     engine.inspect().idle().await;
     engine.shutdown().await;
+}
+
+/// The calls that count the line or look into it.
+const LINE_CALLS: [&str; 4] = [
+    "waiting_counts", "unfinished_of", "waiting_of_judge", "position",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_and_metrics_show_running_work_here_and_waiting_work_of_the_database() {
+    let (_folders, mut config) = setup(POLICY);
+    config.app.max_concurrent = 1;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        let (stalled, gate) = Stalled::new(scratch.store());
+        let engine = started(&config, Arc::new(stalled), secret("1")).await;
+        engine.recover().await.unwrap();
+        gate.hold_call("finish_task");
+        let first = classify_as(&engine, WorkClass::Interactive).await.unwrap();
+        assert!(wait_within(WAIT, || engine.status().in_flight == 1).await);
+
+        // What waits came through this instance and through others.
+        for request in ["first", "second"] {
+            judge_as(&engine, request, &[], None).await;
+        }
+        classify_as(&engine, WorkClass::Interactive).await.unwrap();
+        for (id, class, place) in [
+            ("theirs-1", WorkClass::Interactive, "any"),
+            ("theirs-2", WorkClass::Interactive, "main"),
+            ("theirs-3", WorkClass::Bulk, "any"),
+            ("helpers", WorkClass::Interactive, "only:gpu"),
+        ] {
+            let mut task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
+            task.class = class;
+            task.place = place.parse().unwrap();
+            let input = Input::Text("text".into());
+            store.create_plain(&task, input, None).await;
+        }
+        let shown = || {
+            let status = engine.status();
+            let judge = &status.judges[0];
+            (
+                (status.in_flight, status.waiting),
+                (status.bulk_in_flight, status.bulk_waiting),
+                (judge.queued, judge.unfinished, judge.running),
+            )
+        };
+        let expected = ((1, 3), (0, 1), (2, 2, 0));
+        assert!(
+            wait_within(WAIT, || shown() == expected).await,
+            "{:?}",
+            shown()
+        );
+
+        // The next count hangs, so whoever asked now would be seen, and wait.
+        let asked = || {
+            let lines = gate.lines();
+            let of_line = |line: &&String| LINE_CALLS.contains(&line.as_str());
+            lines.iter().filter(of_line).count()
+        };
+        let before = asked();
+        gate.hold_also("waiting_counts");
+        assert!(wait_within(WAIT, || asked() > before).await);
+        let before = asked();
+        assert_eq!(shown(), expected, "{}", scratch.name());
+        engine.status_with_stored().await;
+        has_lines(
+            &engine.metrics_text().await,
+            &[
+                "apollo_items_in_flight 1",
+                "apollo_bulk_in_flight 0",
+                "apollo_model_items_admitted{model=\"vit\"} 1",
+                "apollo_judge_queued{judge=\"profiles\"} 2",
+                "apollo_judge_running{judge=\"profiles\"} 0",
+            ],
+        );
+        assert_eq!(asked(), before, "{}: they ask nothing", scratch.name());
+
+        for id in ["theirs-1", "theirs-2", "theirs-3", "helpers"] {
+            store.delete_task(id).await.unwrap().unwrap();
+        }
+        gate.release_call();
+        engine.inspect().finished(&first).await;
+        engine.inspect().idle().await;
+        engine.shutdown().await;
+    })
+    .await;
 }

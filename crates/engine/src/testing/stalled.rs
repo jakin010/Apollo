@@ -15,11 +15,11 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor,
-    FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge,
-    NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch, SeenNode,
-    SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update,
-    WaitingCount, WaitingKind, WaitingTask,
+    CancelAsked, Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found,
+    FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion,
+    NewJudge, NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch,
+    SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask,
+    Update, WaitingCount, WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
@@ -34,8 +34,8 @@ use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError, TaskLease}
 pub struct Stalled {
     pub inner: Arc<dyn Storage>,
     gate: Arc<Gate>,
-    /// Reported as shared, whatever `inner` is.
-    shared: bool,
+    /// Reported as one that several mains use, whatever `inner` is.
+    several_mains: bool,
 }
 
 /// What a [`Stalled`] store and its [`StallGate`] share.
@@ -83,7 +83,7 @@ impl StallGate {
     pub fn is_shut(&self) -> bool {
         !*self.0.open.borrow()
     }
-    /// Calls made to the store so far (`shared` aside), waiting or not.
+    /// Calls made to the store so far (`several_mains` aside), waiting or not.
     pub fn calls(&self) -> usize {
         self.0.lines.lock().unwrap().len()
     }
@@ -136,8 +136,8 @@ impl StallGate {
     }
     /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
     /// `cache_lookup_many`, `passthrough`, `revision`, `results`, `waiting`,
-    /// `take`, `free`, `renew`, `nodes` or `put_node`) through, then fail the
-    /// `fail` after them, as when the database drops the connection.
+    /// `take`, `free`, `renew`, `position`, `uploads_of`, `unfinished_uploads`, `nodes` or
+    /// `put_node`) through, then fail the `fail` after them, as when the database drops the connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
         self.fail(Failing {
             call,
@@ -206,17 +206,17 @@ impl Stalled {
         let stalled = Self {
             inner,
             gate: Arc::clone(&gate),
-            shared: false,
+            several_mains: false,
         };
         (stalled, StallGate(gate))
     }
 
-    /// [`Stalled::new`], reported as a shared database (so an engine on it
+    /// [`Stalled::new`], reported as a database of several mains (so an engine on it
     /// renews its leases), whatever `inner` is.
     pub fn new_shared(inner: Arc<dyn Storage>) -> (Self, StallGate) {
         let (stalled, gate) = Self::new(inner);
         let stalled = Self {
-            shared: true,
+            several_mains: true,
             ..stalled
         };
         (stalled, gate)
@@ -325,7 +325,7 @@ impl TaskStore for Stalled {
         )
         .await
     }
-    async fn request_cancel(&self, id: &str) -> Result<bool, StorageError> {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         self.call("request_cancel", self.inner.request_cancel(id))
             .await
     }
@@ -523,8 +523,8 @@ impl SampleStore for Stalled {
 
 #[async_trait::async_trait]
 impl LeaseStore for Stalled {
-    fn shared(&self) -> bool {
-        self.shared || self.inner.shared()
+    fn several_mains(&self) -> bool {
+        self.several_mains || self.inner.several_mains()
     }
     async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
         self.call("claimable_tasks", self.inner.claimable_tasks(query))
@@ -669,10 +669,21 @@ impl LineStore for Stalled {
         self.call("claims_of", self.inner.claims_of(name)).await
     }
     async fn position(&self, id: &str) -> Result<u32, StorageError> {
-        self.call("position", self.inner.position(id)).await
+        self.failable("position", "position", &[], self.inner.position(id))
+            .await
     }
     async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>, StorageError> {
-        self.call("uploads_of", self.inner.uploads_of(name)).await
+        self.failable("uploads_of", "uploads_of", &[], self.inner.uploads_of(name))
+            .await
+    }
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>, StorageError> {
+        self.failable(
+            "unfinished_uploads",
+            "unfinished_uploads",
+            &[],
+            self.inner.unfinished_uploads(),
+        )
+        .await
     }
 }
 

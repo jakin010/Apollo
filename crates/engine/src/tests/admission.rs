@@ -281,10 +281,7 @@ async fn a_model_limit_keeps_that_models_work_waiting_and_refuses_none() {
         assert!(until(async || states(ids).await == running).await, "{name}");
 
         // What it took from the line is counted out within a second.
-        assert!(
-            until(async || engine.status().in_flight == 5).await,
-            "{name}"
-        );
+        assert!(until(async || engine.status().waiting == 2).await, "{name}");
         let status = engine.status();
         let admitted = |label: &str| {
             let model = status.models.iter().find(|m| m.label == label).unwrap();
@@ -292,7 +289,7 @@ async fn a_model_limit_keeps_that_models_work_waiting_and_refuses_none() {
         };
         assert_eq!(
             (status.in_flight, admitted("limited"), admitted("vit")),
-            (5, 2, 1),
+            (3, 2, 1),
             "{name}"
         );
         let text = engine.metrics_text().await;
@@ -443,7 +440,11 @@ async fn past_max_pending_bulk_only_bulk_work_is_refused_and_0_refuses_none() {
         let running = submit(&engine, "first", WorkClass::Bulk).await.unwrap();
         reached(&first).await;
         // What runs doesn't count, what waits does.
-        assert!(until(async || engine.status().bulk_in_flight == 1).await);
+        let counted = async || {
+            let status = engine.status();
+            (status.bulk_in_flight, status.bulk_waiting) == (1, 0)
+        };
+        assert!(until(counted).await);
         let waiting = submit(&engine, "vit", WorkClass::Bulk).await.unwrap();
         let mut accepted = vec![running, waiting];
 

@@ -20,9 +20,6 @@ const REREAD: Duration = Duration::from_secs(2);
 /// landed but reported an error, which nobody announced.
 const REREAD_ALONE: Duration = Duration::from_secs(5);
 
-/// Tasks ahead of a queued task.
-pub(crate) type QueuePosition = Arc<dyn Fn(&Task) -> u32 + Send + Sync>;
-
 /// A stored change to a task, announced to its watchers once per write: the
 /// slots one `write_batch` wrote, each with whether it has finished, or none
 /// for any other change (a state move, a cancel, a finish, cleared results).
@@ -71,11 +68,17 @@ enum Change {
 /// slots keep the step counts, so a bump reads the task row alone. The results
 /// are read again only when the task has finished, when bumps were missed, or
 /// when the row changed without a bump (another instance runs the task).
+///
+/// [`ProgressWatch::with_queue_position`] adds how many tasks wait before a
+/// waiting one. Without it that is 0.
 pub struct ProgressWatch {
     store: Arc<dyn Storage>,
     id: String,
     bumps: broadcast::Receiver<WatchBump>,
-    queue_position: QueuePosition,
+    /// Whether it asks for the position of a waiting task.
+    tells_position: bool,
+    /// The position last read; kept while it can't be read.
+    queue_position: u32,
     reread: Duration,
     /// How long one store read may take (`None`: no limit).
     read_limit: Option<Duration>,
@@ -93,20 +96,31 @@ impl ProgressWatch {
     /// anything, so no write after it is missed.
     pub(crate) fn new(
         store: Arc<dyn Storage>, id: &str, bumps: broadcast::Receiver<WatchBump>,
-        queue_position: QueuePosition,
     ) -> Self {
         Self {
-            reread: if store.shared() { REREAD } else { REREAD_ALONE },
+            reread: if store.several_mains() {
+                REREAD
+            } else {
+                REREAD_ALONE
+            },
             store,
             id: id.to_string(),
             bumps,
-            queue_position,
+            tells_position: false,
+            queue_position: 0,
             read_limit: None,
             slots: None,
             last: None,
             done: false,
             closed: false,
         }
+    }
+
+    /// This watch, which also asks how many tasks wait before a waiting one,
+    /// each time it reads the task, and yields when that changed.
+    pub(crate) fn with_queue_position(mut self) -> Self {
+        self.tells_position = true;
+        self
     }
 
     /// This watch, its every store read failing with a storage timeout once
@@ -125,6 +139,7 @@ impl ProgressWatch {
             let Some(task) = self.read_task().await? else {
                 return Ok(self.gone());
             };
+            self.read_position(&task).await;
             self.read_results().await?;
             return Ok(Some(self.yielded(task)));
         }
@@ -140,6 +155,7 @@ impl ProgressWatch {
             let Some(task) = self.read_task().await? else {
                 return Ok(self.gone());
             };
+            let moved = self.read_position(&task).await;
             match change {
                 // The task may have finished after this bump, and the bumps of
                 // its last steps are never read: this progress is the last.
@@ -156,6 +172,7 @@ impl ProgressWatch {
                     self.read_results().await?;
                     return Ok(Some(self.yielded(task)));
                 }
+                Change::Unannounced if moved => return Ok(Some(self.yielded(task))),
                 Change::Unannounced if self.closed => {
                     self.done = true;
                     return Ok(None);
@@ -167,6 +184,23 @@ impl ProgressWatch {
 
     async fn read_task(&self) -> Result<Option<Task>, EngineError> {
         Self::bounded(self.read_limit, self.store.get_task(&self.id)).await
+    }
+
+    /// Reads the position of `task`, and returns whether it changed. A failure
+    /// never ends the watch: the last position stands.
+    async fn read_position(&mut self, task: &Task) -> bool {
+        let position = if !self.tells_position || task.state != TaskState::Queued {
+            0
+        } else {
+            match Self::bounded(self.read_limit, self.store.position(&self.id)).await {
+                Ok(position) => position,
+                Err(error) => {
+                    tracing::debug!(task = %self.id, %error, "could not read a task's position");
+                    self.queue_position
+                }
+            }
+        };
+        std::mem::replace(&mut self.queue_position, position) != position
     }
 
     async fn read_results(&mut self) -> Result<(), EngineError> {
@@ -204,11 +238,7 @@ impl ProgressWatch {
             state: task.state,
             steps_done: u32::try_from(done).unwrap_or(u32::MAX),
             steps_total: u32::try_from(slots.len()).unwrap_or(u32::MAX),
-            queue_position: if task.state == TaskState::Queued {
-                (self.queue_position)(&task)
-            } else {
-                0
-            },
+            queue_position: self.queue_position,
         };
         self.done = task.state.is_terminal();
         self.last = Some(task);

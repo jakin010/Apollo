@@ -2,23 +2,31 @@
 //! also as their deadline passes.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apollo_domain::ErrorKind;
+use apollo_domain::place::Place;
 use apollo_domain::task::{Task, TaskState, WorkClass};
-use apollo_storage::Lease;
-use apollo_storage::dto::PendingEvent;
+use apollo_storage::dto::{EndReason, FreeEnd, Freed, PendingEvent};
 use apollo_storage::store::Storage;
+use apollo_storage::{Holder, Lease, TaskLease};
+use tokio::task::JoinHandle;
 
+use super::super::cancel::TRIES;
 use super::fixture::{
     LONG, NODE, OTHER_NODE, PROCESS, finished, idle, node, plant, processing, stalled, state, tiny,
 };
 use crate::error::EngineError;
 use crate::live::Live;
 use crate::scheduler::{Scheduler, StopCause};
+use crate::tasks::Tasks;
 use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
+use crate::testing::stalled::StallGate;
 use crate::testing::store::Scratch;
+use crate::testing::until;
+
+const CANCELLED: TaskState = TaskState::Cancelled;
 
 /// [`tiny`] with webhooks on, so a finish leaves its event pending.
 fn tiny_with_webhooks() -> (Arc<Live>, TinyFolders) {
@@ -146,11 +154,11 @@ async fn a_cancel_before_the_run_starts_here_finishes_the_task_without_running_i
 }
 
 #[tokio::test]
-async fn a_cancel_of_a_waiting_task_ends_it_without_a_slot_in_the_next_clean_up() {
+async fn a_cancelled_waiting_task_is_cancelled_when_the_call_returns() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
-        let (live, folders) = tiny("");
+        let (live, folders) = tiny_with_webhooks();
         let store = scratch.store();
-        plant(store.as_ref(), &live, &folders, "queued", None).await;
+        let upload = plant(store.as_ref(), &live, &folders, "queued", None).await;
         let (scheduler, tasks) = node(
             Arc::clone(&store),
             Arc::clone(&store),
@@ -161,17 +169,22 @@ async fn a_cancel_of_a_waiting_task_ends_it_without_a_slot_in_the_next_clean_up(
         let scheduler = scheduler.with_max_concurrent(1, 1);
         let slots = scheduler.run_slots();
         let busy = slots.taken_for(WorkClass::Interactive);
-        assert!(scheduler.pass().await.is_empty());
 
         tasks.cancel(&live, "queued").await.unwrap();
-        assert_eq!(state(store.as_ref(), "queued").await, TaskState::Queued);
-        scheduler.clean_up_once().await;
-        let task = finished(store.as_ref(), "queued").await;
-        assert_eq!(task.state, TaskState::Cancelled, "{}", scratch.name());
-        assert_eq!(slots.snapshot().both(), (1, 1));
+        let name = scratch.name();
+        assert_eq!(state(store.as_ref(), "queued").await, CANCELLED, "{name}");
+        let task = ended_once(store.as_ref(), &scheduler, "queued", CANCELLED).await;
+        assert_eq!(task.error, None, "{name}");
+        assert!(!upload.exists(), "{name}: its upload");
         assert!(store.results("queued").await.unwrap().is_empty());
+        assert_eq!(slots.snapshot().both(), (1, 1), "it needs no slot");
         drop(busy);
         assert_eq!(slots.snapshot().both(), (1, 0));
+
+        // Asked again, and cleaned up after, it stays with its one event.
+        tasks.cancel(&live, "queued").await.unwrap();
+        scheduler.clean_up_once().await;
+        ended_once(store.as_ref(), &scheduler, "queued", CANCELLED).await;
     })
     .await;
 }
@@ -212,8 +225,7 @@ async fn a_cancel_through_another_scheduler_stops_the_run_at_its_next_renewal() 
 }
 
 #[tokio::test]
-async fn a_cancel_before_another_scheduler_takes_the_task_ends_it_in_the_next_clean_up_without_running_it()
- {
+async fn a_task_cancelled_before_another_scheduler_takes_it_ends_at_once_and_never_runs() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let inner = scratch.store();
@@ -225,15 +237,9 @@ async fn a_cancel_before_another_scheduler_takes_the_task_ends_it_in_the_next_cl
             node(shared_b, Arc::clone(&inner), &live, &folders, OTHER_NODE);
 
         tasks_a.cancel(&live, "unclaimed").await.unwrap();
-        assert_eq!(
-            state(inner.as_ref(), "unclaimed").await,
-            TaskState::Queued,
-            "the clean-up ends it"
-        );
+        let after = state(inner.as_ref(), "unclaimed").await;
+        assert_eq!(after, TaskState::Cancelled, "{}", scratch.name());
         assert!(scheduler_b.pass().await.is_empty());
-        scheduler_b.clean_up_once().await;
-        let task = finished(inner.as_ref(), "unclaimed").await;
-        assert_eq!(task.state, TaskState::Cancelled, "{}", scratch.name());
         assert!(
             inner.results("unclaimed").await.unwrap().is_empty(),
             "the plan ran"
@@ -242,6 +248,304 @@ async fn a_cancel_before_another_scheduler_takes_the_task_ends_it_in_the_next_cl
         assert_eq!(scheduler_b.admission().in_flight(), 0);
     })
     .await;
+}
+
+/// Two mains on one database with the waiting task `t`. The first is asked to
+/// cancel it.
+struct TwoMains {
+    live: Arc<Live>,
+    _folders: TinyFolders,
+    store: Arc<dyn Storage>,
+    a: Scheduler,
+    tasks: Tasks,
+    gate_a: StallGate,
+    b: Scheduler,
+    gate_b: StallGate,
+}
+
+impl TwoMains {
+    async fn new(scratch: &Scratch) -> Self {
+        let (live, folders) = tiny_with_webhooks();
+        let store = scratch.store();
+        let (store_a, gate_a) = stalled(Arc::clone(&store), true);
+        let (store_b, gate_b) = stalled(Arc::clone(&store), true);
+        plant(store.as_ref(), &live, &folders, "t", None).await;
+        let (a, tasks) = node(Arc::clone(&store_a), store_a, &live, &folders, NODE);
+        let (b, _) = node(Arc::clone(&store_b), store_b, &live, &folders, OTHER_NODE);
+        for main in [&a, &b] {
+            let long_ago = Instant::now() - Duration::from_secs(3600);
+            main.contact().connected_since(long_ago);
+        }
+        Self {
+            live,
+            _folders: folders,
+            store,
+            a,
+            tasks,
+            gate_a,
+            b,
+            gate_b,
+        }
+    }
+
+    fn cancel(&self) -> JoinHandle<Result<(), EngineError>> {
+        let (live, tasks) = (Arc::clone(&self.live), self.tasks.clone());
+        tokio::spawn(async move { tasks.cancel(&live, "t").await })
+    }
+
+    fn b_takes(&self) -> JoinHandle<Vec<String>> {
+        let b = self.b.clone();
+        tokio::spawn(async move { b.pass().await })
+    }
+
+    fn b_cleans_up(&self) -> JoinHandle<()> {
+        let b = self.b.clone();
+        tokio::spawn(async move { b.clean_up_once().await })
+    }
+
+    async fn state(&self) -> TaskState {
+        state(self.store.as_ref(), "t").await
+    }
+
+    /// B's run of the task, held before its first result, learns of the cancel
+    /// at its renewal and ends it.
+    async fn b_ends_its_run(&self) {
+        assert_eq!(self.state().await, TaskState::Processing);
+        let run = self.b.run_of("t").expect("B's run");
+        assert!(!run.cancel.is_cancelled(), "B wasn't told yet");
+        self.b.claims().renew().await;
+        assert!(run.cancel.is_cancelled());
+        self.gate_b.release_call();
+    }
+
+    /// The task ended cancelled, once, and nothing changes that any more.
+    async fn ended(&self) {
+        for main in [&self.a, &self.b] {
+            ended_once(self.store.as_ref(), main, "t", CANCELLED).await;
+        }
+        self.b.clean_up_once().await;
+        assert!(self.b.pass().await.is_empty());
+        ended_once(self.store.as_ref(), &self.b, "t", CANCELLED).await;
+    }
+}
+
+/// Waits until `call` reached the store behind `gate` `times` times.
+async fn reached(gate: &StallGate, call: &str, times: usize) {
+    let count = || gate.lines().iter().filter(|line| *line == call).count();
+    assert!(
+        until(async || count() >= times).await,
+        "{call} came {} times, not {times}",
+        count()
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_that_meets_a_take_ends_the_task_once() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // B's take is on its way: the cancel is first, and the take finds
+        // nothing.
+        let mains = TwoMains::new(scratch).await;
+        mains.gate_b.hold_call("take");
+        let take = mains.b_takes();
+        reached(&mains.gate_b, "take", 1).await;
+        mains.cancel().await.unwrap().unwrap();
+        assert_eq!(mains.state().await, CANCELLED, "{}", scratch.name());
+        mains.gate_b.release_call();
+        assert!(take.await.unwrap().is_empty(), "{}", scratch.name());
+        mains.ended().await;
+    })
+    .await;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // B's take has landed, its answer hasn't: B holds the task.
+        let mains = TwoMains::new(scratch).await;
+        mains.gate_b.hold_call("write_batch");
+        mains.gate_b.shut_after("take", true);
+        let take = mains.b_takes();
+        // Not only stored: opened before it shuts, the gate would stay shut.
+        assert!(until(async || mains.gate_b.is_shut()).await);
+        mains.cancel().await.unwrap().unwrap();
+        assert_eq!(mains.state().await, TaskState::Processing);
+        mains.gate_b.open();
+        assert_eq!(take.await.unwrap(), ["t"], "{}", scratch.name());
+        mains.b_ends_its_run().await;
+        mains.ended().await;
+    })
+    .await;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // The cancel is on its way, and B's take is first.
+        let mains = TwoMains::new(scratch).await;
+        mains.gate_b.hold_call("write_batch");
+        mains.gate_a.hold_call("request_cancel");
+        let cancel = mains.cancel();
+        reached(&mains.gate_a, "request_cancel", 1).await;
+        assert_eq!(mains.b_takes().await.unwrap(), ["t"]);
+        mains.gate_a.release_call();
+        cancel.await.unwrap().unwrap();
+        mains.b_ends_its_run().await;
+        mains.ended().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_meets_a_take_of_its_own_main_stops_the_run_as_it_starts() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // The take has landed and its answer hasn't: the main doesn't know yet
+        // that it holds the task.
+        let (live, folders) = tiny_with_webhooks();
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), true);
+        plant(inner.as_ref(), &live, &folders, "t", None).await;
+        let (scheduler, tasks) = node(store, Arc::clone(&inner), &live, &folders, NODE);
+        gate.shut_after("take", true);
+        let taking = scheduler.clone();
+        let take = tokio::spawn(async move { taking.pass().await });
+        assert!(until(async || gate.is_shut()).await, "the take landed");
+        assert_eq!(state(inner.as_ref(), "t").await, TaskState::Processing);
+        assert!(scheduler.run_of("t").is_none());
+
+        tasks.cancel(&live, "t").await.unwrap();
+        gate.open();
+        assert_eq!(take.await.unwrap(), ["t"], "{}", scratch.name());
+        // Without a renewal.
+        ended_once(inner.as_ref(), &scheduler, "t", CANCELLED).await;
+        let results = inner.results("t").await.unwrap();
+        assert!(results.is_empty(), "{}: the plan ran", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_meets_another_mains_clean_up_ends_the_task_once() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // The clean-up ends the task between the cancel's two writes.
+        let mains = TwoMains::new(scratch).await;
+        mains.gate_a.hold_call("take_to_end");
+        let cancel = mains.cancel();
+        reached(&mains.gate_a, "take_to_end", 1).await;
+        assert!(mains.b_takes().await.unwrap().is_empty(), "it is cancelled");
+        mains.b_cleans_up().await.unwrap();
+        assert_eq!(mains.state().await, CANCELLED, "{}", scratch.name());
+        mains.gate_a.release_call();
+        cancel.await.unwrap().unwrap();
+        mains.ended().await;
+    })
+    .await;
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        // The clean-up has taken the task and not finished it yet: the call
+        // doesn't wait for that.
+        let mains = TwoMains::new(scratch).await;
+        mains.gate_a.hold_call("take_to_end");
+        let cancel = mains.cancel();
+        reached(&mains.gate_a, "take_to_end", 1).await;
+        mains.gate_b.hold_call("finish_task");
+        let clean_up = mains.b_cleans_up();
+        reached(&mains.gate_b, "finish_task", 1).await;
+        mains.gate_a.release_call();
+        cancel.await.unwrap().unwrap();
+        assert_eq!(mains.state().await, TaskState::Processing);
+        mains.gate_b.release_call();
+        clean_up.await.unwrap();
+        mains.ended().await;
+    })
+    .await;
+}
+
+/// Asks A for the cancel. `times` times, another main takes the task just
+/// before A does, and gives it back just before A asks again.
+async fn cancel_while_the_task_moves(mains: &TwoMains, times: usize) {
+    let holder = Holder::Main {
+        name: "main-c".into(),
+        process: "p1".into(),
+    };
+    let lease = TaskLease {
+        token: "moves",
+        holder: &holder,
+        ttl: LONG,
+    };
+    let (store, gate) = (&mains.store, &mains.gate_a);
+    gate.hold_call("take_to_end");
+    let cancel = mains.cancel();
+    for time in 1..=times {
+        reached(gate, "take_to_end", time).await;
+        gate.hold_also("request_cancel");
+        let found = store.cancelled_waiting(None, 9).await.unwrap().tasks;
+        let reason = EndReason::Cancelled;
+        let taken = store.take_to_end(&found[0], &lease, reason).await.unwrap();
+        assert!(taken.is_some(), "time {time}");
+        gate.release_only("take_to_end");
+        if time < TRIES as usize {
+            reached(gate, "request_cancel", time + 1).await;
+        } else {
+            assert!(until(async || cancel.is_finished()).await);
+        }
+        let freed = Freed::given_back(Place::Any);
+        let end = store.free("t", "moves", &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "time {time}");
+        if time < times {
+            gate.hold_also("take_to_end");
+        }
+        gate.release_only("request_cancel");
+    }
+    cancel.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_cancel_tries_again_when_the_task_is_back_in_the_line() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let mains = TwoMains::new(scratch).await;
+        cancel_while_the_task_moves(&mains, 2).await;
+        assert_eq!(mains.state().await, CANCELLED, "{}", scratch.name());
+        mains.ended().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_leaves_a_task_that_moves_a_third_time_to_the_clean_up() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let mains = TwoMains::new(scratch).await;
+        cancel_while_the_task_moves(&mains, 3).await;
+        reached(&mains.gate_a, "request_cancel", 3).await;
+        let asked = mains.gate_a.lines();
+        let asked = asked.iter().filter(|line| *line == "request_cancel");
+        assert_eq!(asked.count(), 3, "{}", scratch.name());
+        assert_eq!(mains.state().await, TaskState::Queued);
+        mains.b_cleans_up().await.unwrap();
+        mains.ended().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_whose_main_dies_before_the_finish_is_ended_by_the_clean_up() {
+    // A dies before its take, or before its finish. What it had under way
+    // reaches the database late.
+    for call in ["take_to_end", "finish_task"] {
+        Scratch::on_every_backend(async |scratch: &Scratch| {
+            let mains = TwoMains::new(scratch).await;
+            mains.gate_a.hold_call(call);
+            let cancel = mains.cancel();
+            reached(&mains.gate_a, call, 1).await;
+            if call == "finish_task" {
+                mains.b_cleans_up().await.unwrap();
+                assert_eq!(mains.state().await, TaskState::Processing, "A may live");
+                scratch.expire_lease("t", Duration::from_secs(1)).await;
+            }
+            // One pass frees a claim that ran out, the next ends the task.
+            for _ in 0..2 {
+                mains.b_cleans_up().await.unwrap();
+            }
+            let name = scratch.name();
+            assert_eq!(mains.state().await, CANCELLED, "{name} {call}");
+            mains.ended().await;
+
+            mains.gate_a.release_call();
+            cancel.await.unwrap().unwrap();
+            mains.ended().await;
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

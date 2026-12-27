@@ -26,6 +26,7 @@
 //!   database, shared with the outbox delivery and the periodic work
 //! - `clean_up`  — what the clean-up asks of it, and ending a task outside
 //!   its run
+//! - `cancel`    — ending a waiting task whose cancel was asked
 //! - `drain`     — when it takes no more work, waiting for the runs, and the
 //!   stop's hand-back
 //! - `recover`   — what a start does before it serves, and the loops it begins
@@ -36,6 +37,7 @@
 //!   tasks run
 
 mod can_run;
+mod cancel;
 mod clean_up;
 mod contact;
 mod drain;

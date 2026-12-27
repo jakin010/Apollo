@@ -301,7 +301,8 @@ mod tests {
         let judged = engine.judge(judged, None, &OwnerScope::All).await;
         judged.unwrap();
         let full = |l: &Arc<LoadSnapshot>| {
-            l.bulk.in_flight == l.bulk.max_pending && l.judges[0].queued == l.judges[0].max_queued
+            let judge = &l.judges[0];
+            l.bulk.in_flight == l.bulk.max_pending && judge.unfinished == judge.max_queued
         };
         let sample = load.wait_for(full).await.unwrap().clone();
         assert!(!sample.overloaded);

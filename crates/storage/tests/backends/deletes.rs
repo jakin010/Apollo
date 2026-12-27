@@ -379,7 +379,10 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
                     .unwrap()
             );
         }
-        assert!(!store.request_cancel("d1").await.unwrap(), "{name}");
+        assert!(
+            !store.request_cancel("d1").await.unwrap().is_stored(),
+            "{name}"
+        );
         let held = Held {
             task_id: "d1".into(),
             token: TOKEN.into(),

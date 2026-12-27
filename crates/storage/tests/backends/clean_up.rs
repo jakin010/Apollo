@@ -904,7 +904,7 @@ async fn a_cancel_that_comes_while_a_task_is_taken_leaves_one_outcome() {
             let case = format!("{} round {round}: {ran} {ended}", backend.name);
             assert!(ran != ended, "{case}");
             // A cancel that was stored ends the task as cancelled.
-            let state = if asked.unwrap() {
+            let state = if asked.unwrap().is_stored() {
                 "cancelled"
             } else {
                 "completed"

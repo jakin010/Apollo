@@ -21,9 +21,9 @@ use crate::{ClaimMode, Lease};
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait LeaseStore: Send + Sync {
-    /// Whether other processes may share this database (SurrealDB): then
-    /// leases decide who runs what. SQLite is one process's file.
-    fn shared(&self) -> bool;
+    /// May another main use this database? True for SurrealDB; a SQLite file has
+    /// one main.
+    fn several_mains(&self) -> bool;
 
     /// Tasks a claim in the query's mode may take, oldest first (creation
     /// time, then id): those still `Queued` or `Processing`, including those

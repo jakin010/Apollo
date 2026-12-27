@@ -497,13 +497,13 @@ impl CleanUp {
     /// to be gone. On a database only one main uses there is nothing to wait
     /// for.
     fn may_judge_mains(&self) -> bool {
-        !self.store.shared() || self.contact.settled(Node::GONE_AFTER)
+        !self.store.several_mains() || self.contact.settled(Node::GONE_AFTER)
     }
 
     /// The other mains that aren't gone, a stopped one too: it may come back.
     /// `None` while [`CleanUp::may_judge_mains`] says no.
     async fn other_mains(&self) -> Result<Option<Vec<SeenNode>>, EngineError> {
-        if !self.store.shared() {
+        if !self.store.several_mains() {
             return Ok(Some(Vec::new()));
         }
         if !self.may_judge_mains() {

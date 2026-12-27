@@ -5,6 +5,7 @@
 use futures::Stream;
 use tonic::Status;
 
+use apollo_domain::task::Task;
 use apollo_engine::tasks::TaskRead;
 use apollo_engine::{EngineError, Phase, TaskQuery};
 use apollo_proto as pb;
@@ -22,6 +23,13 @@ impl TasksService {
         &self, id: &str, caller: Option<&Caller>, view: View,
     ) -> Result<TaskRead, Status> {
         self.engine.visible(id, caller, view.into()).await
+    }
+
+    /// `task` as the answer to a call about it alone, in `view`, with its
+    /// position while it waits.
+    pub(super) async fn reply(&self, task: Task, view: View) -> pb::Task {
+        let position = self.engine.queue_position(&task).await;
+        task_to_proto(task, view, position)
     }
 
     /// The events of a watch of task `id`, which the caller may see: a
@@ -69,7 +77,8 @@ impl TasksService {
         })
     }
 
-    /// The page of tasks `query` asks for, each in the `DEFAULT` view.
+    /// The page of tasks `query` asks for, each in the `DEFAULT` view and
+    /// without its position.
     pub(super) async fn list_page(&self, query: &TaskQuery) -> Result<pb::ListTasksReply, Status> {
         let page = self
             .engine

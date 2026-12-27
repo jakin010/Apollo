@@ -232,7 +232,7 @@ async fn instances_full_of_bulk_work_and_judges_accept_and_run_interactive_work(
         let toml = one_of_each();
         let mut instances = Vec::new();
         // One process owns a SQLite file.
-        let count = if fleet.store.shared() { 2 } else { 1 };
+        let count = if fleet.store.several_mains() { 2 } else { 1 };
         for who in ["a", "b"].into_iter().take(count) {
             let instance = judging(fleet, who, &toml).await;
             instance.recover().await;
@@ -310,7 +310,7 @@ async fn each_instance_full_of_bulk_work_and_judges_takes_the_interactive_task_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_on_sqlite_full_of_bulk_work_and_judges_runs_all_it_was_left() {
     fleet_test(async |fleet| {
-        if fleet.store.shared() {
+        if fleet.store.several_mains() {
             return;
         }
         let origin = Origin::start();
@@ -394,7 +394,7 @@ async fn a_judge_starts_at_the_next_free_place_before_interactive_work_that_wait
 async fn a_judge_taken_over_mid_screening_gives_the_judgement_its_first_instance_would_have() {
     fleet_test(async |fleet| {
         let backend = fleet.backend;
-        let shared = fleet.store.shared();
+        let shared = fleet.store.several_mains();
         let start_b = async || {
             let b = judging_by(fleet, "b", &toml(), &unreached()).await;
             b.recover().await;
@@ -730,7 +730,7 @@ async fn a_task_of_a_removed_judge_fails_by_name_at_once_on_sqlite_and_waits_for
         let id = crash_mid_screening(fleet, a, "r").await;
         let b = fleet.start_handle("b", &without_judges()).await;
         b.recover().await;
-        if fleet.store.shared() {
+        if fleet.store.several_mains() {
             wait_until("the crashed claim is freed", async || {
                 fleet.task(&id).await.state == TaskState::Queued
             })

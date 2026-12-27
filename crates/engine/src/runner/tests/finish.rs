@@ -366,7 +366,7 @@ async fn an_expired_run_whose_cancel_is_stored_finishes_cancelled_without_an_err
         let store = scratch.store();
         let task = queued(store.as_ref(), &tiny, "t-both").await;
         let admission = admitted(&task);
-        assert!(store.request_cancel("t-both").await.unwrap());
+        assert!(store.request_cancel("t-both").await.unwrap().is_stored());
 
         let finished = finish(
             store.as_ref(),
@@ -403,7 +403,7 @@ async fn an_expired_run_that_loses_its_claim_once_it_found_the_cancel_writes_not
         let (store, gate) = Stalled::new(Arc::clone(&inner));
         let task = queued(inner.as_ref(), &tiny, "t-taken").await;
         let admission = admitted(&task);
-        assert!(inner.request_cancel("t-taken").await.unwrap());
+        assert!(inner.request_cancel("t-taken").await.unwrap().is_stored());
         // The first finish finds the cancel; the one after it waits.
         gate.shut_after("finish_task", false);
 
@@ -483,7 +483,7 @@ async fn of_a_cancel_and_an_expired_finish_at_the_same_moment_the_first_stored_d
                 },
             );
 
-            let (state, error) = if cancelled.unwrap() {
+            let (state, error) = if cancelled.unwrap().is_stored() {
                 (TaskState::Cancelled, None)
             } else {
                 (TaskState::Failed, Some(task.deadline_error()))

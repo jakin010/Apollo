@@ -21,6 +21,7 @@ macro_rules! waiting_columns {
         "id, kind, judge, revision, place, class, queued_at, attempts, changes, pin"
     };
 }
+pub(super) use waiting_columns;
 
 /// The columns of [`claim_from`] and [`lapsed_from`] beside `found_at`.
 macro_rules! claim_columns {

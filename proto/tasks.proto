@@ -53,8 +53,10 @@ service Tasks {
   // Your tasks, newest first, a page at a time.
   rpc List (ListTasksRequest) returns (ListTasksReply);
 
-  // Request cooperative cancellation. Returns the task's state afterwards
-  // (CANCELLED unless it had already finished).
+  // Cancel a task. Returns the task as it is afterwards: a waiting one is
+  // CANCELLED. A running one may still be PROCESSING; it ends CANCELLED,
+  // unless its run ends before it learns of the cancel. A finished one is
+  // unchanged.
   rpc Cancel (CancelTaskRequest) returns (Task);
 
   // Remove a task's data now instead of at retention. What remains is a

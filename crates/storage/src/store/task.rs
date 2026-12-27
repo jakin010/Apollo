@@ -5,7 +5,8 @@ use apollo_domain::task::Task;
 use async_trait::async_trait;
 
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskInput, TaskPage, TaskQuery,
+    CancelAsked, DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskInput,
+    TaskPage, TaskQuery,
 };
 use crate::error::Result;
 use crate::{Delivery, Fence, Lease, TaskLease};
@@ -75,10 +76,10 @@ pub trait TaskStore: Send + Sync {
 
     /// Marks a cancel requested on a task that is still `Queued` or
     /// `Processing`, in one conditional write, so a task that has just
-    /// finished is never touched. Its run finishes it as cancelled. Returns
-    /// whether the task is unfinished with its cancel requested; asking
-    /// again is no error.
-    async fn request_cancel(&self, id: &str) -> Result<bool>;
+    /// finished is never touched. Says who has to end it now. Asking again is
+    /// no error and gives the answer of that moment. A waiting task that can't
+    /// be read is an error, its cancel stored all the same.
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked>;
 
     /// Finishes a task that is still `Queued` or `Processing`, while it is
     /// claimed as `fence` says and the conditions of `finish` hold: sets its

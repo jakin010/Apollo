@@ -203,7 +203,7 @@ impl Fixture {
         let maintenance = Maintenance::new(
             Arc::clone(&store),
             move || Arc::clone(&config_now),
-            UploadSweep::new(uploads.clone()),
+            UploadSweep::new(uploads.clone(), node.as_str()),
         );
         let scheduler = Arc::new(scheduler);
         let submit = Submit::new(
@@ -306,12 +306,7 @@ impl Fixture {
         let classified = self.submit.classify(&self.live, submission, owner).await?;
         if let Some(webhooks) = self.webhooks.as_ref().filter(|_| !classified.existing) {
             let id = &classified.id;
-            let watch = ProgressWatch::new(
-                Arc::clone(&self.store),
-                id,
-                webhooks.bumps.subscribe(),
-                Arc::new(|_: &Task| 0),
-            );
+            let watch = ProgressWatch::new(Arc::clone(&self.store), id, webhooks.bumps.subscribe());
             let push = ProgressPush::new(
                 Arc::clone(&self.store),
                 Arc::clone(&webhooks.sink),

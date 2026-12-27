@@ -246,13 +246,14 @@ async fn full_bulk_and_judge_limits_leave_the_load_as_when_idle() {
         // waits.
         gate.hold_call("finish_task");
         let mut ids = Vec::new();
-        for (n, request) in [(1, "first"), (2, "second")] {
+        for (waiting, request) in [(0, "first"), (1, "second")] {
             ids.push(classify_as(&engine, WorkClass::Bulk).await.unwrap());
             let judged = engine.judge(submission(request, &[]), None, &OwnerScope::All);
             ids.push(judged.await.unwrap().id);
             sample_until(lifecycle, |load| {
                 let running: usize = load.judges.iter().map(|judge| judge.running).sum();
-                load.bulk.in_flight == n && load.bulk.slots_busy == 2 && running == 1
+                let bulk = (load.bulk.in_flight, load.bulk.waiting);
+                bulk == (1, waiting) && load.bulk.slots_busy == 2 && running == 1
             })
             .await;
         }
@@ -266,7 +267,8 @@ async fn full_bulk_and_judge_limits_leave_the_load_as_when_idle() {
         assert_eq!(full.degraded(), Vec::<&str>::new());
         assert_eq!(model(&full, "vit").admitted, 0);
         let bulk = BulkLoad {
-            in_flight: 2,
+            in_flight: 1,
+            waiting: 1,
             max_pending: 1,
             slots_busy: 2,
             slots_waiting: 2,

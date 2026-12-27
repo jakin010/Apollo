@@ -24,12 +24,12 @@ async fn an_overdue_task_of_a_crashed_instance_is_failed_once_by_instances_witho
         // process may open a SQLite file.
         let without_model = format!("{SHORT_LEASE}{WITHOUT_VIT}");
         let mut left = vec![fleet.start("b", &without_model).await];
-        if fleet.store.shared() {
+        if fleet.store.several_mains() {
             left.push(fleet.start("c", &without_model).await);
         }
         for instance in &left {
             // Alone on its database it frees the crashed claim at its start.
-            let freed = usize::from(!fleet.store.shared());
+            let freed = usize::from(!fleet.store.several_mains());
             assert_eq!(instance.recover().await, freed, "{backend}");
         }
         let task = fleet.finished(&id).await;

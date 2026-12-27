@@ -120,7 +120,7 @@ async fn instances_full_of_bulk_work_accept_and_run_interactive_work() {
         let origin = Origin::start();
         // One process owns a SQLite file.
         let names = ["a", "b"].into_iter();
-        let count = if fleet.store.shared() { 2 } else { 1 };
+        let count = if fleet.store.several_mains() { 2 } else { 1 };
         let mut instances = Vec::new();
         for who in names.take(count) {
             let instance = fleet.start_handle(who, &toml(count)).await;

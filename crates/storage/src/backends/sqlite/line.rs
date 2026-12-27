@@ -17,7 +17,9 @@ use super::clean_up::{
     WAITING_KINDS, WAITING_OF, claim_from, lapsed_from, tied_from, waiting_from,
 };
 use super::clock::now_ms;
-use super::counts::{COUNT_HELD_BY, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE};
+use super::counts::{
+    COUNT_HELD_BY, POSITION, UNFINISHED_OF, UNFINISHED_UPLOADS, UPLOADS_OF, WAITING_OF_JUDGE,
+};
 use crate::dto::{
     Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
     LineView, OverdueTask, Renewed, TiedTask, WaitingCount, WaitingKind, WaitingTask,
@@ -492,6 +494,16 @@ impl LineStore for SqliteStorage {
     async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>> {
         let inputs: Vec<(String, String)> = sqlx::query_as(UPLOADS_OF)
             .bind(name)
+            .fetch_all(&self.pool)
+            .await?;
+        inputs
+            .iter()
+            .map(|(id, spec)| Input::stored_upload(id, spec))
+            .collect()
+    }
+
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>> {
+        let inputs: Vec<(String, String)> = sqlx::query_as(UNFINISHED_UPLOADS)
             .fetch_all(&self.pool)
             .await?;
         inputs

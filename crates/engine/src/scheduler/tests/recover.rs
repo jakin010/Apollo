@@ -86,7 +86,7 @@ async fn a_cancelled_task_whose_holders_crashed_three_times_ends_cancelled_at_a_
         let held = hold(store.as_ref(), "poison", "crashed").await;
         assert_eq!(held, Some(attempts));
         if attempts == 2 {
-            assert!(store.request_cancel("poison").await.unwrap());
+            assert!(store.request_cancel("poison").await.unwrap().is_stored());
         }
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         // Drained by hand, it frees what a dead process held and runs nothing.
@@ -164,13 +164,13 @@ async fn a_start_that_drains_takes_nothing_and_the_crash_counts_once() {
             .with_lifecycle(lifecycle.clone());
 
         assert!(lifecycle.drain());
-        let freed = usize::from(!store.shared());
+        let freed = usize::from(!store.several_mains());
         assert_eq!(scheduler.recover().await.unwrap(), freed);
         assert!(scheduler.runs().is_empty());
         assert_eq!(scheduler.admission().in_flight(), 0);
 
         // On SurrealDB its claim waits for the lapse.
-        if store.shared() {
+        if store.several_mains() {
             take_over(scratch, "left").await;
         } else {
             assert_eq!(hold(store.as_ref(), "left", "next").await, Some(1));

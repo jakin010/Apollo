@@ -13,12 +13,18 @@ pub(crate) struct Judge {
     pub policy_revision: Option<String>,
     /// What is likely wrong in the policy.
     pub warnings: Vec<String>,
-    /// Its unfinished tasks here that aren't running.
+    /// Its tasks that wait in the database; from an older server, those there
+    /// that aren't running.
     #[serde(default)]
     pub queued: usize,
+    /// Its waiting and running tasks in the database, which `max_queued`
+    /// limits. Unset from older servers.
+    #[serde(default)]
+    pub unfinished: Option<usize>,
     /// 0 from an older server, which counts none of its tasks.
     #[serde(default)]
     pub max_queued: usize,
+    /// Those being judged on this server.
     #[serde(default)]
     pub running: usize,
     /// The tasks failed for their deadline since the server started.
@@ -40,6 +46,7 @@ impl From<JudgeStatus> for Judge {
             policy_revision: status.policy_revision,
             warnings: status.warnings,
             queued: status.queued,
+            unfinished: Some(status.unfinished),
             max_queued: status.max_queued,
             running: status.running,
             deadline_misses: status.deadline_misses,

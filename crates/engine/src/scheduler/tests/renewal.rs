@@ -255,7 +255,7 @@ async fn a_cancel_through_another_instance_finishes_the_run_cancelled() {
         assert_eq!(scheduler.pass().await, ["cancelled"]);
         let run = scheduler.run_of("cancelled").expect("the run");
 
-        assert!(inner.request_cancel("cancelled").await.unwrap());
+        assert!(inner.request_cancel("cancelled").await.unwrap().is_stored());
         scheduler.claims().renew().await;
         assert!(run.cancel.is_cancelled());
         assert!(!run.lost());

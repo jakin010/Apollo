@@ -13,7 +13,7 @@ use super::model_counts::ModelCounts;
 use super::pauses::Pauses;
 use super::revision_cache::RevisionCache;
 use super::{Contact, HeldClaims, HeldLease, RunSlots};
-use crate::admission::{Admission, LineCounts, Taken};
+use crate::admission::{Admission, LineCounts};
 use crate::lifecycle::Lifecycle;
 use crate::live::Live;
 use crate::maintenance::OwnNode;
@@ -256,13 +256,6 @@ impl Scheduler {
         Arc::clone(&self.shared.live)
     }
 
-    /// The tasks that run here, and those that wait in the database as it
-    /// counted them last.
-    pub(crate) fn taken(&self) -> Taken {
-        let numbers = self.shared.line_counts.numbers();
-        self.shared.admission.taken().with_waiting(numbers.as_ref())
-    }
-
     pub(crate) fn admission(&self) -> &Admission {
         &self.shared.admission
     }
@@ -319,6 +312,12 @@ impl Scheduler {
     /// The claim of the run of `task_id` going on, if any.
     pub(crate) fn run_of(&self, task_id: &str) -> Option<Arc<HeldLease>> {
         self.shared.claims.of_task(task_id)
+    }
+
+    /// The cancel of `task_id`, which is held, is stored: its run here, if any,
+    /// stops at its next check, also one whose claim is still being stored.
+    pub(crate) fn cancel_run(&self, task_id: &str) {
+        self.shared.claims.cancel(task_id);
     }
 
     /// The claim on `task_id` is gone (its task was deleted): its run here,

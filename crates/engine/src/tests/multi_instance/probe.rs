@@ -12,11 +12,11 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor,
-    FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge,
-    NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch, SeenNode,
-    SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update,
-    WaitingCount, WaitingKind, WaitingTask,
+    CancelAsked, Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found,
+    FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion,
+    NewJudge, NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch,
+    SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask,
+    Update, WaitingCount, WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
@@ -84,12 +84,12 @@ impl TaskStore for Probe {
     ) -> Result<bool, StorageError> {
         self.inner.set_task_state(id, state, fence).await
     }
-    async fn request_cancel(&self, id: &str) -> Result<bool, StorageError> {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         let call = |requested| Call::RequestCancel(id.into(), requested);
         self.holds.pass(&call(false)).await;
         let r = self.inner.request_cancel(id).await;
-        if let Ok(requested) = r {
-            self.done(call(requested));
+        if let Ok(asked) = &r {
+            self.done(call(asked.is_stored()));
         }
         r
     }
@@ -254,8 +254,8 @@ impl SampleStore for Probe {
 
 #[async_trait::async_trait]
 impl LeaseStore for Probe {
-    fn shared(&self) -> bool {
-        self.inner.shared()
+    fn several_mains(&self) -> bool {
+        self.inner.several_mains()
     }
     async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
         self.inner.claimable_tasks(query).await
@@ -394,6 +394,9 @@ impl LineStore for Probe {
     }
     async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>, StorageError> {
         self.inner.uploads_of(name).await
+    }
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>, StorageError> {
+        self.inner.unfinished_uploads().await
     }
 }
 

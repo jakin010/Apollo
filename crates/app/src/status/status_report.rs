@@ -103,6 +103,7 @@ impl StatusReport {
             memory: Memory::from(&s),
             queue: Queue {
                 items_in_flight: s.in_flight,
+                items_waiting: Some(s.waiting),
                 max_pending: s.max_pending,
                 slots_total: load.slots_total,
                 slots_busy: load.slots_busy,
@@ -110,6 +111,7 @@ impl StatusReport {
             },
             bulk: Some(Bulk {
                 items_in_flight: s.bulk_in_flight,
+                items_waiting: Some(s.bulk_waiting),
                 max_pending: s.max_pending_bulk,
                 slots_busy: load.bulk.slots_busy,
                 slots_waiting: load.bulk.slots_waiting,

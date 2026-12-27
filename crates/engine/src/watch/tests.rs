@@ -31,7 +31,11 @@ const ID: &str = "t-1";
 const SOON: Duration = Duration::from_millis(500);
 
 async fn create(store: &dyn Storage) {
-    let task = Task::new(ID, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    create_as(store, ID).await;
+}
+
+async fn create_as(store: &dyn Storage, id: &str) {
+    let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
         .create_plain(&task, Input::Text("t".into()), None)
         .await;
@@ -64,13 +68,13 @@ async fn write(
     let _ = bumps.send(WatchBump::batch(ID, updates));
 }
 
-/// A watch over `store` behind a [`Stalled`] that counts its calls, with 3
-/// tasks ahead while queued.
+/// A client's watch over `store` behind a [`Stalled`] that counts its calls.
 fn watch(
     store: Arc<dyn Storage>, bumps: &broadcast::Sender<WatchBump>,
 ) -> (ProgressWatch, StallGate) {
     let (stalled, gate) = Stalled::new(store);
-    let watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe(), Arc::new(|_| 3));
+    let watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe());
+    let watch = watch.with_queue_position();
     (watch, gate)
 }
 
@@ -120,6 +124,9 @@ async fn a_watch_starts_with_the_progress_stored_so_far() {
 async fn a_bump_yields_progress_from_the_task_row_without_reading_results() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
+        for id in ["ahead-1", "ahead-2", "ahead-3"] {
+            create_as(&*store, id).await;
+        }
         create(&*store).await;
         let (bumps, _) = broadcast::channel(16);
         let (mut watch, gate) = watch(Arc::clone(&store), &bumps);
@@ -339,7 +346,7 @@ async fn a_change_nobody_bumped_is_found_by_reading_the_task_again() {
     let (bumps, _) = broadcast::channel(16);
     // A shared store rereads after 2 s, as another instance writes unannounced.
     let (stalled, _gate) = Stalled::new_shared(Arc::clone(&store));
-    let mut watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe(), Arc::new(|_| 0));
+    let mut watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe());
     watch.next().await.unwrap();
 
     store.hold_plain(ID, Fence::Unchecked).await;
@@ -352,6 +359,102 @@ async fn a_change_nobody_bumped_is_found_by_reading_the_task_again() {
         .expect("the watch rereads within 4 s")
         .unwrap();
     assert_eq!(next, Some(progress(TaskState::Processing, 1, 1, 0)));
+}
+
+/// A watch over a store it reads again every 2 s, as other mains use it too.
+fn shared_watch(
+    store: Arc<dyn Storage>, bumps: &broadcast::Sender<WatchBump>,
+) -> (ProgressWatch, StallGate) {
+    let (stalled, gate) = Stalled::new_shared(store);
+    let watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe());
+    (watch, gate)
+}
+
+/// How often the store of `gate` was asked for a position.
+fn positions(gate: &StallGate) -> usize {
+    gate.lines()
+        .iter()
+        .filter(|line| *line == "position")
+        .count()
+}
+
+/// Longer than the time between two reads, and shorter than two of them.
+const REREAD_ONCE: Duration = Duration::from_millis(3500);
+
+#[tokio::test]
+async fn a_watch_yields_a_waiting_task_again_when_its_position_changed_and_only_then() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        for id in ["ahead-1", "ahead-2"] {
+            create_as(&*store, id).await;
+        }
+        create(&*store).await;
+        let (bumps, _) = broadcast::channel(16);
+        let (watch, gate) = shared_watch(Arc::clone(&store), &bumps);
+        let mut watch = watch.with_queue_position();
+        let first = next_soon(&mut watch).await;
+        assert_eq!(first, Some(progress(TaskState::Queued, 0, 0, 2)));
+
+        // Another main took one, which nobody bumped.
+        store.hold_plain("ahead-1", Fence::Unchecked).await;
+        gate.hold_call("results");
+        let next = tokio::time::timeout(REREAD_ONCE, watch.next()).await;
+        let next = next.expect("the watch reads again").unwrap();
+        assert_eq!(next, Some(progress(TaskState::Queued, 0, 0, 1)));
+        assert_eq!(positions(&gate), 2, "{}", scratch.name());
+
+        // The line stands still: a read each time, and nothing to tell.
+        let next = tokio::time::timeout(REREAD_ONCE, watch.next()).await;
+        assert!(next.is_err(), "{}: {next:?}", scratch.name());
+        assert_eq!(positions(&gate), 3, "{}", scratch.name());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_position_that_cant_be_read_keeps_the_last_one_and_the_watch() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    create_as(&*store, "ahead-1").await;
+    create(&*store).await;
+    let (bumps, _) = broadcast::channel(16);
+    let (watch, gate) = shared_watch(Arc::clone(&store), &bumps);
+    let limit = Duration::from_millis(200);
+    let mut watch = watch.with_queue_position().with_read_limit(Some(limit));
+    let waits = Some(progress(TaskState::Queued, 0, 0, 1));
+    assert_eq!(next_soon(&mut watch).await, waits);
+
+    // It fails, then it hangs.
+    gate.fail_call("position", 0, 1);
+    bumps.send(WatchBump::task(ID)).unwrap();
+    assert_eq!(next_soon(&mut watch).await, waits);
+    gate.hold_call("position");
+    bumps.send(WatchBump::task(ID)).unwrap();
+    assert_eq!(next_soon(&mut watch).await, waits);
+
+    // A task that runs has none, and nobody asks.
+    store.hold_plain(ID, Fence::Unchecked).await;
+    let asked = positions(&gate);
+    bumps.send(WatchBump::task(ID)).unwrap();
+    let runs = Some(progress(TaskState::Processing, 0, 0, 0));
+    assert_eq!(next_soon(&mut watch).await, runs);
+    assert_eq!(positions(&gate), asked);
+}
+
+#[tokio::test]
+async fn a_watch_nobody_asked_the_position_of_never_reads_it() {
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    create_as(&*store, "ahead-1").await;
+    create(&*store).await;
+    let (bumps, _) = broadcast::channel(16);
+    let (mut watch, gate) = shared_watch(Arc::clone(&store), &bumps);
+    let waits = Some(progress(TaskState::Queued, 0, 0, 0));
+    assert_eq!(next_soon(&mut watch).await, waits);
+    store.hold_plain("ahead-1", Fence::Unchecked).await;
+    let next = tokio::time::timeout(REREAD_ONCE, watch.next()).await;
+    assert!(next.is_err(), "{next:?}");
+    assert_eq!(positions(&gate), 0);
 }
 
 #[tokio::test]
@@ -583,7 +686,7 @@ async fn the_reads_of_the_clean_up_and_a_new_tie_send_no_bump() {
             .store_task(&task, &input, None, &new, None)
             .await
             .unwrap();
-        assert!(store.request_cancel(ID).await.unwrap());
+        assert!(store.request_cancel(ID).await.unwrap().is_stored());
         while received.try_recv().is_ok() {}
 
         assert_eq!(store.lapsed(None, 9).await.unwrap().tasks, [], "{name}");

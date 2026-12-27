@@ -54,13 +54,13 @@ const JUDGE_FIGURES: [JudgeFigure; 3] = [
     (
         "apollo_judge_queued",
         "gauge",
-        "Judge tasks accepted and not judged yet, those being screened included.",
+        "Judge tasks that wait in the database, whichever instance accepted them (counted once a second).",
         |j| j.queued as u64,
     ),
     (
         "apollo_judge_running",
         "gauge",
-        "Judge tasks being judged, or whose judgement is being stored.",
+        "Judge tasks being judged by this instance, or whose judgement is being stored.",
         |j| j.running as u64,
     ),
     (
@@ -251,7 +251,7 @@ impl EngineMetrics {
         }
     }
 
-    /// Submissions, stored tasks, tasks in flight and memory.
+    /// Submissions, stored tasks, the tasks that run here and memory.
     fn queue_metrics(
         &self, out: &mut Writer, status: &EngineStatus, stored: Option<&StoredCounts>,
     ) {
@@ -295,22 +295,22 @@ impl EngineMetrics {
 
         out.gauge(
             "apollo_items_in_flight",
-            "Interactive tasks accepted and not finished.",
+            "Interactive tasks that run on this instance.",
             status.in_flight as f64,
         );
         out.gauge(
             "apollo_max_pending",
-            "Limit on interactive tasks in flight before submissions are rejected (0 = none).",
+            "Limit on interactive tasks waiting in the database before submissions are rejected (0 = none).",
             status.max_pending as f64,
         );
         out.gauge(
             "apollo_bulk_in_flight",
-            "Bulk Classify tasks accepted and not finished (judge tasks are in apollo_judge_queued and apollo_judge_running).",
+            "Bulk Classify tasks that run on this instance (judge tasks are in apollo_judge_queued and apollo_judge_running).",
             status.bulk_in_flight as f64,
         );
         out.gauge(
             "apollo_max_pending_bulk",
-            "Limit on bulk Classify tasks in flight before more are rejected (0 = none).",
+            "Limit on bulk Classify tasks waiting in the database before more are rejected (0 = none).",
             status.max_pending_bulk as f64,
         );
         if let Some(used) = status.memory_bytes {
@@ -417,7 +417,7 @@ impl EngineMetrics {
         out.family(
             "apollo_model_items_admitted",
             "gauge",
-            "Interactive tasks accepted and not finished that run the model (checked against its max_pending).",
+            "Interactive tasks that run on this instance and use the model.",
         );
         for s in &status.models {
             let v = s.admitted as f64;
@@ -426,7 +426,7 @@ impl EngineMetrics {
         out.family(
             "apollo_model_utilization",
             "gauge",
-            "Interactive tasks admitted over the model's max_pending (models with one).",
+            "Interactive tasks that run on this instance and use the model, over its max_pending (models with one).",
         );
         for s in status.models.iter().filter(|s| s.enabled) {
             let limit = live

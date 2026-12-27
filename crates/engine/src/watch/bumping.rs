@@ -17,11 +17,11 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor,
-    FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge,
-    NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch, SeenNode,
-    SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update,
-    WaitingCount, WaitingKind, WaitingTask,
+    CancelAsked, Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found,
+    FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion,
+    NewJudge, NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch,
+    SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask,
+    Update, WaitingCount, WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
     AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
@@ -96,9 +96,9 @@ impl TaskStore for Bumping {
         self.bump_if(written, || WatchBump::task(id));
         Ok(written)
     }
-    async fn request_cancel(&self, id: &str) -> Result<bool, StorageError> {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         let requested = self.inner.request_cancel(id).await?;
-        self.bump_if(requested, || WatchBump::task(id));
+        self.bump_if(requested.is_stored(), || WatchBump::task(id));
         Ok(requested)
     }
     async fn finish_task(
@@ -249,8 +249,8 @@ impl SampleStore for Bumping {
 
 #[async_trait::async_trait]
 impl LeaseStore for Bumping {
-    fn shared(&self) -> bool {
-        self.inner.shared()
+    fn several_mains(&self) -> bool {
+        self.inner.several_mains()
     }
     async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
         self.inner.claimable_tasks(query).await
@@ -366,6 +366,9 @@ impl LineStore for Bumping {
     }
     async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>, StorageError> {
         self.inner.uploads_of(name).await
+    }
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>, StorageError> {
+        self.inner.unfinished_uploads().await
     }
 }
 

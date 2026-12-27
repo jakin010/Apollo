@@ -87,14 +87,17 @@ impl StatusReport {
             )
         };
         line(format!(
-            "queue      {} {}items in flight ({}){slots}",
-            thousands(q.items_in_flight as u64),
-            if self.bulk.is_some() {
-                "interactive "
-            } else {
-                ""
-            },
-            limit(q.max_pending)
+            "queue      {}{slots}",
+            items(
+                q.items_in_flight,
+                if self.bulk.is_some() {
+                    "interactive items"
+                } else {
+                    "items"
+                },
+                q.items_waiting,
+                q.max_pending
+            )
         ));
         if let Some(b) = &self.bulk {
             let slots = if q.slots_total == 0 {
@@ -106,9 +109,8 @@ impl StatusReport {
                 )
             };
             line(format!(
-                "bulk       {} items in flight ({}){slots}",
-                thousands(b.items_in_flight as u64),
-                limit(b.max_pending)
+                "bulk       {}{slots}",
+                items(b.items_in_flight, "items", b.items_waiting, b.max_pending)
             ));
         }
         if let Some(l) = &self.load {
@@ -179,8 +181,11 @@ impl StatusReport {
             let tasks = if j.max_queued == 0 {
                 String::new()
             } else {
+                let unfinished = j.unfinished.map_or(String::new(), |n| {
+                    format!(", {} unfinished", thousands(n as u64))
+                });
                 format!(
-                    "{} {} queued (limit {}), {} running{misses}",
+                    "{} {} queued{unfinished} (limit {}), {} running{misses}",
                     if j.reason.is_some() { ';' } else { ',' },
                     thousands(j.queued as u64),
                     thousands(j.max_queued as u64),
@@ -312,6 +317,19 @@ fn used_of(used: Option<u64>, limit: Option<u64>) -> String {
 
 /// What `apollo status` shows for counts the database did not answer in time.
 const UNAVAILABLE: &str = "database unavailable";
+
+/// `3 items running here, 1 waiting (limit 1,024)`, or without `waiting`, which
+/// an older server doesn't send, `4 items in flight (limit 1,024)`.
+fn items(in_flight: usize, name: &str, waiting: Option<usize>, max_pending: usize) -> String {
+    let (in_flight, limit) = (thousands(in_flight as u64), limit(max_pending));
+    match waiting {
+        Some(waiting) => format!(
+            "{in_flight} {name} running here, {} waiting ({limit})",
+            thousands(waiting as u64)
+        ),
+        None => format!("{in_flight} {name} in flight ({limit})"),
+    }
+}
 
 /// `limit 1,024`, or `unlimited` for 0.
 fn limit(max_pending: usize) -> String {

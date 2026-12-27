@@ -1,7 +1,8 @@
 use crate::judge::JudgeState;
 
-/// One judge's state and its tasks on this instance, for `apollo status`, the
-/// metrics and the load.
+/// One judge's state and its tasks, for `apollo status`, the metrics and the
+/// load. `queued` and `unfinished` are of the whole database, as last counted;
+/// the other numbers are of this instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeStatus {
     pub name: String,
@@ -11,12 +12,14 @@ pub struct JudgeStatus {
     pub policy_revision: Option<String>,
     /// What is likely wrong in the policy; empty without a compiled one.
     pub warnings: Vec<String>,
-    /// Its unfinished tasks held here that aren't running, one that is
-    /// screening included.
+    /// Its tasks that wait: nobody holds them.
     pub queued: usize,
-    /// The most unfinished tasks it may have here, running ones included.
+    /// Its waiting tasks and those that some instance holds.
+    pub unfinished: usize,
+    /// The limit on `unfinished`.
     pub max_queued: usize,
-    /// Its tasks being judged: evaluated, or their judgement being stored.
+    /// Its tasks being judged here: evaluated, or their judgement being stored.
+    /// One whose texts are still being screened isn't in it.
     pub running: usize,
     /// The tasks this instance finished with a judgement since it started.
     pub done: u64,

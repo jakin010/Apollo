@@ -47,7 +47,18 @@ fn utilization_comes_from_the_queue_or_memory_and_falls_back_to_the_slots() {
         ..slots
     };
     assert_eq!(memory.raw(), 0.9);
-    // More in flight than the limit (resumed tasks) is still 1.
+    // With a limit too, what waits counts beside what runs here.
+    let waiting = Inputs {
+        slots: (4, 3, 6),
+        ..inputs(3, 12)
+    };
+    assert_eq!(waiting.raw(), 0.75);
+    let snapshot = Sampler::default().sample(waiting, Instant::now());
+    assert_eq!(
+        (snapshot.in_flight, snapshot.slots_waiting, snapshot.free()),
+        (3, 6, Some(3))
+    );
+    // More work than the limit is still 1.
     assert_eq!(smooth(inputs(30, 12).raw(), 0.0, SEC), 1.0);
     let snapshot = Sampler::default().sample(inputs(30, 12), Instant::now());
     assert_eq!((snapshot.utilization, snapshot.free()), (1.0, Some(0)));
@@ -64,6 +75,7 @@ fn with_bulk(inputs: Inputs) -> Inputs {
         policy_revision: None,
         warnings: Vec::new(),
         queued: 60,
+        unfinished: 64,
         max_queued: 64,
         running: 4,
         done: 20,
@@ -73,7 +85,8 @@ fn with_bulk(inputs: Inputs) -> Inputs {
     };
     Inputs {
         bulk: BulkLoad {
-            in_flight: 9,
+            in_flight: 4,
+            waiting: 9,
             max_pending: 9,
             slots_busy: 4,
             slots_waiting: 69,
@@ -90,7 +103,7 @@ fn bulk_work_and_judges_change_neither_the_utilization_nor_the_weight() {
     for (in_flight, max_pending, slots, utilization, weight) in [
         (0, 12, (4, 0, 0), 0.0, 100),
         (3, 12, (4, 3, 0), 0.25, 75),
-        (12, 12, (4, 4, 8), 1.0, 1),
+        (4, 12, (4, 4, 8), 1.0, 1),
         (0, 0, (4, 0, 0), 0.0, 100),
         (1, 0, (4, 1, 0), 0.25, 75),
         (4, 0, (4, 2, 2), 1.0, 1),

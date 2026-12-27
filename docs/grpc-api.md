@@ -55,7 +55,7 @@ Bulk is for work that can wait, such as classifying the media of a subject befor
 | `Get` | `GetTaskRequest` | `Task` | A task's state and results, in a [view](#views). Backed by the database, so it survives restarts. |
 | `Watch` | `WatchTaskRequest` | stream of `WatchEvent` | The task's `Progress` now and each time it changes, then the finished task; ends there. |
 | `List` | `ListTasksRequest` | `ListTasksReply` | Your tasks, newest first, a page at a time. |
-| `Cancel` | `CancelTaskRequest` | `Task` | Request cooperative cancellation; returns the task afterwards. |
+| `Cancel` | `CancelTaskRequest` | `Task` | Cancel a task: at once when it waits, at its next check when it runs. Returns the task afterwards. |
 | `Delete` | `DeleteTaskRequest` | `Task` | Remove a task's data now; returns the tombstone left in its place. |
 | `DeleteSubject` | `DeleteSubjectRequest` | `DeleteSubjectReply` | Remove every Judge task of one subject now, with the tasks its parts refer to. |
 
@@ -180,7 +180,7 @@ Returns the task in the requested `view` (see [Views](#views)). Returns `NOT_FOU
 
 Sends the task's `Progress` as it is now, then again each time it changes (it starts processing, a stage starts, a step finishes, …), and ends the stream after sending the task itself, in the requested `view`, once it is `COMPLETED`, `FAILED`, `CANCELLED` or `DELETED`. That last change comes only as the task, never as a `Progress`, so a watch of a task that has already finished (or been deleted) gets the task as its first and only message. Changes may be coalesced: a burst of them can arrive as one `Progress`. A change made by another instance sharing the database shows up within about 2 seconds. When the server stops, the stream ends with `UNAVAILABLE` (`server stopping; watch again`): watch again, through another instance if there is one.
 
-`Progress` carries the task's `state`, `steps_done` (results that are done, failed, skipped or cancelled) and `steps_total` (the results the task has so far: a stage's steps are added as it starts, so the total grows as the run goes on), and `queue_position` (0). A Judge task's steps are its texts, each once per text model; they count as they finish, a group of texts at a time.
+`Progress` carries the task's `state`, `steps_done` (results that are done, failed, skipped or cancelled) and `steps_total` (the results the task has so far: a stage's steps are added as it starts, so the total grows as the run goes on), and `queue_position`: how many tasks wait before this one for the same place and in the same class, 1000 at most, and 0 for a task that doesn't wait. `Get`, `Watch` and the answer of a submission tell it; `List` and webhook events always say 0. A `Watch` of a waiting task sends a progress when its position changed, which it looks for each time it reads the task again (every few seconds). A Judge task's steps are its texts, each once per text model; they count as they finish, a group of texts at a time.
 
 ### `List(ListTasksRequest) → ListTasksReply`
 
@@ -190,7 +190,13 @@ With authentication on, a caller lists only its own tasks; a caller in the `admi
 
 ### `Cancel(CancelTaskRequest) → Task`
 
-Requests cooperative cancellation and returns the task **after** the request: `CANCELLED`, unless it had already finished. The cancel is stored first; a run of the task on this instance stops at its next check (between stages, and within a step between sampled frames or batches) and finishes the task `CANCELLED`. The call waits up to 5 seconds for that, then answers with the task as it is. With instances sharing one database, a run on another instance learns of the cancel when it next renews its lease (within a third of `[database].lease_secs`). A task that waits ends `CANCELLED` within 10 seconds. Steps that finished before keep their results; the others are `CANCELLED`. Returns `NOT_FOUND` for an unknown id or another caller's task. A finished or deleted task is returned as it is.
+Cancels a task and returns it as it is **after** the request. The cancel is stored first. What happens then depends on where the task is:
+
+- **It waits:** it is finished `CANCELLED` before the call returns, on any instance, and never runs. If another instance takes it at that moment, it counts as running there. In rare cases (the task moves in and out of the line meanwhile, or this instance dies during the call) the clean-up ends it, which runs every 10 seconds; after a death once the lease (`[database].lease_secs`) has run out.
+- **It runs on this instance:** the run stops at its next check (between stages, and within a step between sampled frames or batches) and finishes the task `CANCELLED`.
+- **It runs on another instance** sharing the database: that one learns of the cancel when it next renews its lease (within a third of `[database].lease_secs`), and then stops the same way.
+
+The call waits up to 5 seconds for a run to stop, then answers with the task as it is. A task still `PROCESSING` normally ends `CANCELLED`; when its run ends before it learns of the cancel, it ends `COMPLETED` or `FAILED`. An answer that says `CANCELLED` is final. Each cancelled task has one FINISHED [webhook event](./webhooks.md). Steps that finished before keep their results; the others are `CANCELLED`. Returns `NOT_FOUND` for an unknown id or another caller's task. A finished or deleted task is returned as it is.
 
 ### `Delete(DeleteTaskRequest) → Task`
 
@@ -454,14 +460,14 @@ message Task {
   Progress  progress = 16;
   string    judge = 17;                     // the judge it runs; empty for Classify
   WorkClass class = 18;                     // INTERACTIVE or BULK; always BULK for a Judge
-  google.protobuf.Timestamp deadline_at = 19; // when an unfinished Judge task fails; unset for Classify
+  google.protobuf.Timestamp deadline_at = 19; // when the task fails if it has not finished
 }
 
 message Progress {
   TaskState state = 1;
   uint32 steps_done = 2;                    // done, failed, skipped or cancelled
   uint32 steps_total = 3;                   // the results the task has so far
-  uint32 queue_position = 4;
+  uint32 queue_position = 4;                // tasks that wait before this one; 0 when it doesn't wait
 }
 
 message StepResult {

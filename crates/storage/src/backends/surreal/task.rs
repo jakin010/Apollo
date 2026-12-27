@@ -3,26 +3,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use surrealdb::types::Value;
 
 use apollo_domain::task::Task;
 use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SurrealStorage;
+use super::clean_up::waiting_fields;
 use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{
-    CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRefRow, TaskRow,
+    CreateNonceRow, DataRemovedRow, EntombedRow, FoundWaitingRow, RequestRow, StateCountRow,
+    StateRow, TaskRefRow, TaskRow,
 };
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor, TaskInput,
-    TaskPage, TaskQuery, TaskSpec, TaskStart,
+    CancelAsked, DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor,
+    TaskInput, TaskPage, TaskQuery, TaskSpec, TaskStart,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{
     IndexedResultsExt, InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt,
-    TextOutputExt,
+    TextOutputExt, decode,
 };
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease, TaskLease};
+
+/// Conditional on the state, so a task that has just finished is never touched.
+const REQUEST_CANCEL: &str = concat!(
+    "UPDATE type::record('tasks', $id) SET cancel_requested = true, updated_at = $ts
+     WHERE state IN ['queued', 'processing'] RETURN state, ",
+    waiting_fields!()
+);
 
 /// A task, its input and its refs to sources (`$refs`, none for a Classify),
 /// in one transaction. The schema computes `anonymous_request`.
@@ -366,23 +376,21 @@ impl TaskStore for SurrealStorage {
         Ok(!written.is_empty())
     }
 
-    async fn request_cancel(&self, id: &str) -> Result<bool> {
-        // Conditional on the state, so a task that has just finished is never
-        // touched; `RETURN VALUE` yields a row only when it matched.
-        let written = retry_conflicts(|| async {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked> {
+        let marked = retry_conflicts(|| async {
             self.db
-                .query(
-                    "UPDATE type::record('tasks', $id) SET cancel_requested = true, updated_at = $ts
-                     WHERE state IN ['queued', 'processing']
-                     RETURN VALUE state",
-                )
+                .query(REQUEST_CANCEL)
                 .bind(("id", id.to_string()))
                 .bind(("ts", SystemTime::now().unix_secs()))
                 .await?
-                .take::<Vec<String>>(0)
+                .take::<Option<Value>>(0)
         })
         .await?;
-        Ok(!written.is_empty())
+        let Some(row) = marked else {
+            return Ok(CancelAsked::Over);
+        };
+        let state = decode::<StateRow>(row.clone())?.state;
+        CancelAsked::from_stored(&state, || decode::<FoundWaitingRow>(row)?.try_into())
     }
 
     async fn finish_task(

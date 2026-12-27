@@ -13,18 +13,18 @@ impl Engine {
     /// Follows task `id`'s progress (see [`ProgressWatch`]). Subscribed
     /// before its first read, so no change between the two is missed. Its
     /// reads wait out a stalled database, so the webhook progress push and
-    /// [`Engine::wait_for`] carry on once it answers again.
+    /// [`Engine::wait_for`] carry on once it answers again. It doesn't ask for the
+    /// position of a waiting task, which neither needs.
     pub fn watch(&self, id: &str) -> ProgressWatch {
         ProgressWatch::new(
             Arc::clone(&self.inner.store),
             id,
             self.inner.bumps.subscribe(),
-            // This node runs its tasks as it claims them: none waits here.
-            Arc::new(|_: &Task| 0),
         )
     }
 
-    /// [`Engine::watch`] for a client's stream: each read fails with a
+    /// [`Engine::watch`] for a client's stream, with the position of a waiting
+    /// task: each read fails with a
     /// storage timeout past `[database].timeout` (`0`: no limit), so a
     /// stalled database ends the stream as unavailable.
     pub fn client_watch(&self, id: &str) -> ProgressWatch {
@@ -32,7 +32,9 @@ impl Engine {
             0 => None,
             secs => Some(Duration::from_secs(secs.into())),
         };
-        self.watch(id).with_read_limit(read_limit)
+        self.watch(id)
+            .with_queue_position()
+            .with_read_limit(read_limit)
     }
 
     /// The task `id` once it has finished, or as it is when `timeout` runs

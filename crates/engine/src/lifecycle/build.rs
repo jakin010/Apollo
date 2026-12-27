@@ -223,7 +223,7 @@ impl Engine {
         let maintenance = Maintenance::new(
             Arc::clone(&store),
             move || Arc::clone(&current.live().config),
-            UploadSweep::new(uploads.clone()),
+            UploadSweep::new(uploads.clone(), node.as_str()),
         );
         background.push(maintenance.spawn(own_uploads_only));
         let submit = Submit::new(

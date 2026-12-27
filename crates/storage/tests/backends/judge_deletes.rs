@@ -215,7 +215,7 @@ async fn a_delete_removes_the_cache_of_a_subjects_texts_also_after_their_screens
         let units = [Unit::Field(0), Unit::Part(0)];
         assert!(store.clear_results("j1", fence, &units).await.unwrap());
         assert_eq!(store.results("j1").await.unwrap(), [], "{name}");
-        assert!(store.request_cancel("j1").await.unwrap());
+        assert!(store.request_cancel("j1").await.unwrap().is_stored());
         let cancelled = Finish::new(TaskState::Cancelled);
         assert_eq!(finish(&backend, "j1", &cancelled).await, Finished::Written);
 

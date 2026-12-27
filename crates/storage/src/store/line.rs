@@ -188,4 +188,9 @@ pub trait LineStore: Send + Sync {
     /// Fails when the stored input of such an upload can't be read: what isn't
     /// in the answer may be removed.
     async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>>;
+
+    /// [`LineStore::uploads_of`] of every unfinished task, whatever main it is
+    /// tied to and also without a tie, which an update of an old database can
+    /// leave. One read: a tie that moves meanwhile isn't missed.
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>>;
 }

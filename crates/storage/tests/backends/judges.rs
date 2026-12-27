@@ -920,7 +920,10 @@ async fn of_a_cancel_and_a_finish_unless_cancelled_the_first_wins() {
         };
 
         claimed_judge(&backend, "cancelled").await;
-        assert!(store.request_cancel("cancelled").await.unwrap(), "{name}");
+        assert!(
+            store.request_cancel("cancelled").await.unwrap().is_stored(),
+            "{name}"
+        );
         let before = task_and_changes(&backend, "cancelled").await;
         assert_eq!(
             finish(&backend, "cancelled", &unless_cancelled).await,
@@ -942,7 +945,10 @@ async fn of_a_cancel_and_a_finish_unless_cancelled_the_first_wins() {
             Finished::Written,
             "{name}"
         );
-        assert!(!store.request_cancel("finished").await.unwrap(), "{name}");
+        assert!(
+            !store.request_cancel("finished").await.unwrap().is_stored(),
+            "{name}"
+        );
         assert!(!cancel_requested(&backend, "finished").await, "{name}");
     })
     .await;
@@ -1014,7 +1020,10 @@ async fn a_refused_finish_names_the_claim_then_the_cancel_then_the_copies() {
         let name = backend.name;
         let store = &*backend.store;
         claimed_judge(&backend, "j1").await;
-        assert!(store.request_cancel("j1").await.unwrap(), "{name}");
+        assert!(
+            store.request_cancel("j1").await.unwrap().is_stored(),
+            "{name}"
+        );
         let before = task_and_changes(&backend, "j1").await;
         let all = Finish {
             copies: Some(3),
@@ -1058,7 +1067,7 @@ async fn of_a_cancel_racing_a_finish_unless_cancelled_exactly_one_wins() {
                 store.request_cancel(&id),
             )
             .await;
-            let cancelled = cancelled.unwrap();
+            let cancelled = cancelled.unwrap().is_stored();
             let state = store.get_task(&id).await.unwrap().unwrap().state;
             let expected = if cancelled {
                 (Finished::CancelRequested, TaskState::Processing)
@@ -1357,7 +1366,14 @@ async fn a_claimable_task_fits_one_of_the_six_rules() {
             create_lapsed(&backend, task, *ago).await;
             match due {
                 Due::No => {}
-                Due::Cancel => assert!(backend.store.request_cancel(&task.id).await.unwrap()),
+                Due::Cancel => assert!(
+                    backend
+                        .store
+                        .request_cancel(&task.id)
+                        .await
+                        .unwrap()
+                        .is_stored()
+                ),
                 Due::Deadline => plant_deadline(&backend, &task.id, -60).await,
             }
         }
@@ -1489,7 +1505,14 @@ async fn a_task_the_node_cannot_run_is_offered_once_it_only_has_to_end_and_its_o
         for id in ["waits", "cancelled", "overdue", "in-time"] {
             create_lapsed(&backend, &classify(id), Duration::from_secs(5)).await;
         }
-        assert!(backend.store.request_cancel("cancelled").await.unwrap());
+        assert!(
+            backend
+                .store
+                .request_cancel("cancelled")
+                .await
+                .unwrap()
+                .is_stored()
+        );
         plant_deadline(&backend, "overdue", -60).await;
         plant_deadline(&backend, "in-time", 60).await;
         let ids: Vec<String> = task_ids(&backend).await;

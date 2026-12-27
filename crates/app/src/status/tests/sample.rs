@@ -26,6 +26,7 @@ pub(super) fn sample() -> StatusReport {
         },
         queue: Queue {
             items_in_flight: 3,
+            items_waiting: Some(1),
             max_pending: 1024,
             slots_total: 20,
             slots_busy: 2,
@@ -33,6 +34,7 @@ pub(super) fn sample() -> StatusReport {
         },
         bulk: Some(Bulk {
             items_in_flight: 1200,
+            items_waiting: Some(40),
             max_pending: 5000,
             slots_busy: 10,
             slots_waiting: 50,
@@ -90,6 +92,7 @@ fn new_engine(device: &str, budgets: Vec<Budget>, models: Vec<Model>) -> StatusR
             ..base.memory.clone()
         },
         queue: Queue {
+            items_waiting: None,
             slots_total: 0,
             slots_busy: 0,
             slots_waiting: 0,

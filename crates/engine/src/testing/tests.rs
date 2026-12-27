@@ -456,9 +456,9 @@ async fn stalled_fails_the_calls_it_is_told_to_once() {
 async fn a_shared_stalled_store_reports_itself_shared() {
     let scratch = Scratch::sqlite().await;
     let (stalled, _gate) = Stalled::new(scratch.store());
-    assert!(!stalled.shared());
+    assert!(!stalled.several_mains());
     let (shared, _gate) = Stalled::new_shared(scratch.store());
-    assert!(shared.shared());
+    assert!(shared.several_mains());
 }
 
 /// A [`Fixture`] over the tiny vit's plan `classify` on `scratch`'s
@@ -631,7 +631,7 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
         assert_eq!(gate.lines()[6..], ["renew", "start", "move_claim", "free"]);
 
         // `t1` waits again, `t2` is held. Each has something to find.
-        store.request_cancel("t1").await.unwrap();
+        assert!(store.request_cancel("t1").await.unwrap().is_stored());
         let tied = NewTask {
             pin: Some("main-z".into()),
             max_wait: Duration::ZERO,
@@ -722,11 +722,12 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
         assert_eq!(store.position("t3").await.unwrap(), 1, "{name}");
         let uploads = store.uploads_of("main-a").await.unwrap();
         assert_eq!(uploads, [PathBuf::from("/uploads/a")], "{name}");
+        assert_eq!(store.unfinished_uploads().await.unwrap(), uploads, "{name}");
         assert_eq!(
             gate.lines()[before..],
             [
                 "waiting_counts", "unfinished_of", "waiting_of_judge", "held_by", "claims_of",
-                "position", "uploads_of"
+                "position", "uploads_of", "unfinished_uploads"
             ]
         );
     })

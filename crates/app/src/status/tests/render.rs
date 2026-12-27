@@ -39,8 +39,8 @@ fn renders_a_readable_summary() {
     );
     assert!(text.contains("1.5 GiB used (limit 4.0 GiB)"), "{text}");
     let work = "
-queue      3 interactive items in flight (limit 1,024); 2 of 20 slots busy with them, 1 waiting
-bulk       1,200 items in flight (limit 5,000); 10 of 20 slots busy with them and judges, 50 waiting
+queue      3 interactive items running here, 1 waiting (limit 1,024); 2 of 20 slots busy with them, 1 waiting
+bulk       1,200 items running here, 40 waiting (limit 5,000); 10 of 20 slots busy with them and judges, 50 waiting
 ";
     assert!(text.contains(work), "{work:?} in\n{text}");
     assert!(
@@ -162,11 +162,81 @@ fn renders_the_blocklists_and_reads_reports_without_them() {
 fn a_report_without_bulk_work_calls_its_queue_no_class() {
     let mut json = serde_json::to_value(sample()).unwrap();
     json.as_object_mut().unwrap().remove("bulk");
+    json["queue"]
+        .as_object_mut()
+        .unwrap()
+        .remove("items_waiting");
     let old: StatusReport = serde_json::from_value(json).unwrap();
     assert_eq!(old.bulk, None);
     let text = old.render(UNIX_EPOCH + Duration::from_secs(1_008_000), None);
     assert!(text.contains("\nqueue      3 items in flight"), "{text}");
     assert!(!text.contains("\nbulk "), "{text}");
+}
+
+#[test]
+fn a_report_of_an_older_server_still_reads() {
+    let mut report = sample();
+    report.judges = vec![Judge {
+        name: "profiles".into(),
+        state: "ready".into(),
+        reason: None,
+        policy_revision: None,
+        warnings: Vec::new(),
+        queued: 2,
+        unfinished: Some(3),
+        max_queued: 64,
+        running: 1,
+        deadline_misses: 0,
+    }];
+    // It counts what runs and what waits in one number.
+    let mut json = serde_json::to_value(&report).unwrap();
+    for part in ["queue", "bulk"] {
+        let part = json[part].as_object_mut().unwrap();
+        assert!(part.remove("items_waiting").is_some());
+    }
+    let judge = json["judges"][0].as_object_mut().unwrap();
+    assert!(judge.remove("unfinished").is_some());
+    let old: StatusReport = serde_json::from_value(json).unwrap();
+    let text = old.render(UNIX_EPOCH + Duration::from_secs(1_008_000), None);
+    let work = "
+queue      3 interactive items in flight (limit 1,024); 2 of 20 slots busy with them, 1 waiting
+bulk       1,200 items in flight (limit 5,000); 10 of 20 slots busy with them and judges, 50 waiting
+";
+    assert!(text.contains(work), "{work:?} in\n{text}");
+    let judge = "\njudge      profiles — ready, 2 queued (limit 64), 1 running\n";
+    assert!(text.contains(judge), "{judge:?} in\n{text}");
+}
+
+#[test]
+fn an_older_reader_finds_every_number_it_needs_in_a_new_report() {
+    /// The queue and the bulk work as a reader of before `items_waiting` has
+    /// them.
+    #[derive(serde::Deserialize)]
+    struct OldQueue {
+        items_in_flight: usize,
+        max_pending: usize,
+        slots_total: usize,
+        slots_busy: usize,
+        slots_waiting: usize,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldBulk {
+        items_in_flight: usize,
+        max_pending: usize,
+        slots_busy: usize,
+        slots_waiting: usize,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldReport {
+        queue: OldQueue,
+        bulk: OldBulk,
+    }
+    let json = serde_json::to_string(&sample()).unwrap();
+    let OldReport { queue: q, bulk: b } = serde_json::from_str(&json).unwrap();
+    assert_eq!((q.items_in_flight, q.max_pending), (3, 1024));
+    assert_eq!((q.slots_total, q.slots_busy, q.slots_waiting), (20, 2, 1));
+    assert_eq!((b.items_in_flight, b.max_pending), (1200, 5000));
+    assert_eq!((b.slots_busy, b.slots_waiting), (10, 50));
 }
 
 #[test]
@@ -186,6 +256,7 @@ fn renders_the_judges_and_reads_reports_without_them() {
         policy_revision: revision.map(|r| r.repeat(8)),
         warnings: Vec::new(),
         queued: 0,
+        unfinished: Some(0),
         max_queued: 64,
         running: 0,
         deadline_misses: 0,
@@ -200,6 +271,7 @@ fn renders_the_judges_and_reads_reports_without_them() {
     report.judges = vec![
         Judge {
             queued: 2,
+            unfinished: Some(3),
             deadline_misses: 1,
             ..judge(
                 "other",
@@ -213,6 +285,7 @@ fn renders_the_judges_and_reads_reports_without_them() {
         },
         Judge {
             queued: 1200,
+            unfinished: Some(1300),
             max_queued: 5000,
             running: 3,
             deadline_misses: 2,
@@ -226,9 +299,9 @@ fn renders_the_judges_and_reads_reports_without_them() {
     let text = report.render(now, None);
     let want = "
 blocklist  spam — version 7, 1 entries
-judge      other — unavailable: blocklist `known` isn't loaded; 2 queued (limit 64), 0 running, 1 deadline miss, policy 81c2d7e4
-judge      profiles — ready, 0 queued (limit 64), 0 running, policy 3f9a0c12
-judge      waiting — unavailable: the policy waits for the labels of `vit`; 1,200 queued (limit 5,000), 3 running, 2 deadline misses
+judge      other — unavailable: blocklist `known` isn't loaded; 2 queued, 3 unfinished (limit 64), 0 running, 1 deadline miss, policy 81c2d7e4
+judge      profiles — ready, 0 queued, 0 unfinished (limit 64), 0 running, policy 3f9a0c12
+judge      waiting — unavailable: the policy waits for the labels of `vit`; 1,200 queued, 1,300 unfinished (limit 5,000), 3 running, 2 deadline misses
 judge      profiles — warning: first
 judge      profiles — warning: second
 ";
@@ -236,7 +309,9 @@ judge      profiles — warning: second
 
     // An older server sends no counts, or no judges at all.
     let mut json = serde_json::to_value(&report).unwrap();
-    let counts = ["queued", "max_queued", "running", "deadline_misses"];
+    let counts = [
+        "queued", "unfinished", "max_queued", "running", "deadline_misses",
+    ];
     for judge in json["judges"].as_array_mut().unwrap() {
         let judge = judge.as_object_mut().unwrap();
         judge.retain(|key, _| !counts.contains(&key.as_str()));

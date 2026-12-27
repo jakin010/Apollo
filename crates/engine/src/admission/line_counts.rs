@@ -52,8 +52,9 @@ pub(crate) struct LineNumbers {
     /// Every line that holds a task, helpers' ones too, as the database
     /// counted it.
     pub(crate) lines: Vec<WaitingCount>,
-    /// How long ago the database was asked.
-    #[cfg_attr(not(test), expect(dead_code, reason = "T-23 reads it"))]
+    /// How long ago the database was asked. Nothing else asks: old numbers
+    /// stand until the database counts again.
+    #[cfg(test)]
     pub(crate) age: Duration,
 }
 
@@ -229,6 +230,7 @@ impl LineCounts {
                 .map(|name| (name.clone(), state.judge(name)))
                 .collect(),
             lines: answer.lines.found.clone(),
+            #[cfg(test)]
             age: answer.asked_at.elapsed(),
         })
     }

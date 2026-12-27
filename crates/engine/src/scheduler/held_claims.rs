@@ -33,6 +33,10 @@ struct Claims {
 #[derive(Default)]
 struct HeldMap {
     by_task: HashMap<String, Arc<HeldLease>>,
+    /// The tasks whose cancel is stored, and when that was noted. A claim on one
+    /// may be stored already and enter only once the database's answer is here.
+    /// Kept for the length of a claim.
+    cancelled: HashMap<String, Instant>,
     /// No claim enters any more.
     closed: bool,
 }
@@ -88,14 +92,19 @@ impl HeldClaims {
     /// [`HeldClaims::give_back_all`] reads the claims under, so a claim is
     /// either among those given back, or refused.
     pub(super) fn enter(&self, lease: Arc<HeldLease>) -> Option<HeldGuard> {
-        let earlier = {
+        let (earlier, cancelled) = {
             let mut held = self.held();
             if held.closed {
                 return None;
             }
-            held.by_task
-                .insert(lease.task_id.clone(), Arc::clone(&lease))
+            let earlier = held
+                .by_task
+                .insert(lease.task_id.clone(), Arc::clone(&lease));
+            (earlier, held.cancelled.remove(&lease.task_id).is_some())
         };
+        if cancelled {
+            lease.stop(StopCause::Cancelled);
+        }
         self.0.entered.notify_one();
         // The task is held anew, so the earlier claim is gone.
         if let Some(earlier) = earlier {
@@ -106,6 +115,20 @@ impl HeldClaims {
             lease,
             end_timer: None,
         })
+    }
+
+    /// The cancel of `task_id` is stored: stops the work under its claim here,
+    /// at once or, when the claim's write isn't answered yet, as it enters.
+    pub(super) fn cancel(&self, task_id: &str) {
+        let lease = {
+            let mut held = self.held();
+            held.cancelled.retain(|_, at| at.elapsed() < self.0.ttl);
+            held.cancelled.insert(task_id.to_string(), Instant::now());
+            held.by_task.get(task_id).cloned()
+        };
+        if let Some(lease) = lease {
+            lease.stop(StopCause::Cancelled);
+        }
     }
 
     /// From now on no claim enters.
@@ -163,7 +186,7 @@ impl HeldClaims {
                 }
             };
             let watch = async move {
-                if !watch.0.store.shared() {
+                if !watch.0.store.several_mains() {
                     return;
                 }
                 loop {

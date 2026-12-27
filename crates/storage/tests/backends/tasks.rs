@@ -9,11 +9,12 @@ use apollo_domain::place::Place;
 use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url, WorkClass};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::SurrealStorage;
-use apollo_storage::dto::{RequestMatch, TaskInput};
+use apollo_storage::dto::{CancelAsked, RequestMatch, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{StorageTestExt, SurrealScratch};
 use apollo_storage::{Fence, Lease, StorageError, TaskCursor, TaskQuery};
 
+use super::line::set;
 use super::{Backend, Raw, on_every_backend};
 
 fn task(id: &str, owner: Option<&str>, request_id: Option<&str>) -> Task {
@@ -1147,16 +1148,56 @@ async fn a_cancel_request_marks_an_unfinished_task_and_can_be_repeated() {
                 .await;
             plant(&backend, id, state, None).await;
             age(&backend, id).await;
-            assert!(backend.store.request_cancel(id).await.unwrap());
+            assert!(backend.store.request_cancel(id).await.unwrap().is_stored());
             let (requested, updated_at) = cancel_flag(&backend, id).await;
             assert!(requested, "{} {id}", backend.name);
             assert!(updated_at > 1, "{} {id}", backend.name);
-            assert!(backend.store.request_cancel(id).await.unwrap());
+            assert!(backend.store.request_cancel(id).await.unwrap().is_stored());
             // The state is the run's to finish.
             let read = backend.store.get_task(id).await.unwrap().unwrap();
             assert_eq!(read.state, state, "{} {id}", backend.name);
         }
-        assert!(!backend.store.request_cancel("nope").await.unwrap());
+        assert!(
+            !backend
+                .store
+                .request_cancel("nope")
+                .await
+                .unwrap()
+                .is_stored()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_request_says_whether_the_task_waits_is_held_or_is_over() {
+    on_every_backend(|backend| async move {
+        let (store, name) = (&backend.store, backend.name);
+        for id in ["waits", "held", "over", "odd"] {
+            let task = task(id, None, None);
+            store.create_plain(&task, text_input().input, None).await;
+        }
+        store.hold_plain("held", Fence::Unchecked).await;
+        plant(&backend, "over", TaskState::Completed, None).await;
+
+        // The task that waits, as the clean-up's look shows it.
+        let asked = store.request_cancel("waits").await.unwrap();
+        let found = store.cancelled_waiting(None, 9).await.unwrap().tasks;
+        assert_eq!(found.len(), 1, "{name}");
+        assert_eq!(asked, CancelAsked::Waits(found[0].clone()), "{name}");
+        let again = store.request_cancel("waits").await.unwrap();
+        assert_eq!(again, asked, "{name}");
+        let held = store.request_cancel("held").await.unwrap();
+        assert_eq!(held, CancelAsked::Held, "{name}");
+        for id in ["over", "nope"] {
+            let over = store.request_cancel(id).await.unwrap();
+            assert_eq!(over, CancelAsked::Over, "{name} {id}");
+        }
+
+        // The cancel of one that can't be read is stored all the same.
+        set(&backend, "odd", "class = 'dance'", "class = 'dance'").await;
+        assert!(store.request_cancel("odd").await.is_err(), "{name}");
+        assert!(cancel_flag(&backend, "odd").await.0, "{name}");
     })
     .await;
 }
@@ -1177,7 +1218,7 @@ async fn a_cancel_request_never_touches_a_finished_task() {
             plant(&backend, id, finished, None).await;
             age(&backend, id).await;
             assert!(
-                !backend.store.request_cancel(id).await.unwrap(),
+                !backend.store.request_cancel(id).await.unwrap().is_stored(),
                 "{} {id}",
                 backend.name
             );
@@ -1207,7 +1248,7 @@ async fn a_cancel_racing_a_finish_never_overwrites_it() {
             let cancel_id = id.clone();
             let cancel = tokio::spawn(async move { store.request_cancel(&cancel_id).await });
             plant(&backend, &id, TaskState::Completed, None).await;
-            let marked = cancel.await.unwrap().unwrap();
+            let marked = cancel.await.unwrap().unwrap().is_stored();
             let read = backend.store.get_task(&id).await.unwrap().unwrap();
             assert_eq!(read.state, TaskState::Completed, "{} {id}", backend.name);
             // Marked only if it landed before the finish.

@@ -77,7 +77,7 @@ async fn an_instance_started_after_a_crash_resumes_its_task_counting_one_attempt
         let task = fleet.finished(&id).await;
         b.idle().await;
 
-        let shared = fleet.store.shared();
+        let shared = fleet.store.several_mains();
         assert_eq!(
             resumed,
             usize::from(!shared),

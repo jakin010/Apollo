@@ -84,7 +84,11 @@ async fn completed(engine: &Engine, submitted: &[&Submitted]) {
 
 /// Waits until only the `running` tasks count, and none as waiting.
 async fn counted_out(engine: &Engine, running: usize) {
-    assert!(wait_within(WAIT, || engine.status().in_flight == running).await);
+    let counts = || {
+        let status = engine.status();
+        (status.in_flight, status.waiting)
+    };
+    assert!(wait_within(WAIT, || counts() == (running, 0)).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

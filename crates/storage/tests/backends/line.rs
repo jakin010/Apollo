@@ -8,8 +8,8 @@ use apollo_domain::TaskState;
 use apollo_domain::place::{Place, RunOn};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::dto::{
-    Claim, EndReason, Finish, Finished, FreeEnd, Freed, FreedWhy, Held, LineQuery, LineStart,
-    LineView, NewJudge, NewTask, QueriedLine, Renewed, TaskInput, WaitingTask,
+    CancelAsked, Claim, EndReason, Finish, Finished, FreeEnd, Freed, FreedWhy, Held, LineQuery,
+    LineStart, LineView, NewJudge, NewTask, QueriedLine, Renewed, TaskInput, WaitingTask,
 };
 use apollo_storage::testing::Dump;
 use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
@@ -173,7 +173,7 @@ fn ways(at: &str) -> [Freed; 5] {
 }
 
 pub(crate) async fn cancel(backend: &Backend, id: &str) {
-    assert!(backend.store.request_cancel(id).await.unwrap());
+    assert!(backend.store.request_cancel(id).await.unwrap().is_stored());
 }
 
 fn line(at: &str, class: WorkClass, start: LineStart) -> QueriedLine {
@@ -919,7 +919,10 @@ async fn a_take_together_with_a_cancel_an_end_time_or_a_delete_leaves_one_outcom
                 take(backend, &cancelled, "k1"),
                 backend.store.request_cancel(&cancelled.id)
             );
-            assert!(asked.unwrap(), "{name}");
+            let asked = asked.unwrap();
+            assert!(asked.is_stored(), "{name}");
+            let waits = matches!(asked, CancelAsked::Waits(_));
+            assert_eq!(waits, taken.is_none(), "{name}: {asked:?}");
             let found = row(backend, &cancelled.id).await;
             assert!(found.ends_with(" true"), "{name}: {found}");
             assert_eq!(

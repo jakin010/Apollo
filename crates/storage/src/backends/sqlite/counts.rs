@@ -69,6 +69,11 @@ pub(super) const UPLOADS_OF: &str =
     "SELECT id, spec_json FROM tasks JOIN task_inputs ON task_id = id
     WHERE state IN ('queued', 'processing') AND pin = ?1 AND spec_json GLOB '{\"Bytes\":*'";
 
+/// [`UPLOADS_OF`] of every task, tied or not.
+pub(super) const UNFINISHED_UPLOADS: &str =
+    "SELECT id, spec_json FROM tasks JOIN task_inputs ON task_id = id
+    WHERE state IN ('queued', 'processing') AND spec_json GLOB '{\"Bytes\":*'";
+
 impl SqliteStorage {
     /// What waits in the first line behind `last`, and that line's stored place
     /// and class. `None` when `last` was the last one.

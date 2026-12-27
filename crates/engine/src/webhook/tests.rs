@@ -308,7 +308,7 @@ async fn a_delivery_whose_claim_lapsed_is_sent_by_the_next_claimant() {
         let sink = Arc::new(Recorder::default());
         let b = delivery(&store, &sink, "b");
 
-        if !store.shared() {
+        if !store.several_mains() {
             // A database only this process uses: nobody else can hold it.
             assert_eq!(round(&b).await, 1);
             assert_eq!(sink.finished("t1"), [TaskState::Completed]);
@@ -343,7 +343,7 @@ async fn a_slow_delivery_renews_its_claim_and_is_sent_once() {
         // Another instance, on a shared database only: SQLite has one.
         let quick = Arc::new(Recorder::default());
         let b = delivery(&store, &quick, "b");
-        if store.shared() {
+        if store.several_mains() {
             // `b` starts its contact with the database, so it is settled
             // by the time `a`'s first claim would have lapsed.
             assert_eq!(round(&b).await, 0);
@@ -364,7 +364,7 @@ async fn a_slow_delivery_renews_its_claim_and_is_sent_once() {
             scratch.name()
         );
         assert_eq!(round(&a).await, 0, "a round leaves it to its delivery");
-        if store.shared() {
+        if store.several_mains() {
             assert_eq!(round(&b).await, 0, "a renewed claim is not taken over");
         }
         sending.await.unwrap();
@@ -382,7 +382,7 @@ async fn a_slow_delivery_renews_its_claim_and_is_sent_once() {
 async fn a_delivery_taken_over_stops_before_its_next_attempt() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
-        if !store.shared() {
+        if !store.several_mains() {
             return;
         }
         let quick = Arc::new(Recorder::default());
@@ -416,7 +416,7 @@ async fn a_delivery_taken_over_stops_before_its_next_attempt() {
 async fn an_outage_between_two_rounds_keeps_an_idle_delivery_from_lapsed_claims_for_a_lease() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
-        if !store.shared() {
+        if !store.several_mains() {
             return;
         }
         let contact = Arc::new(Contact::default());
@@ -783,7 +783,7 @@ fn pushing_into(
     store: &Arc<dyn Storage>, sink: &Arc<Recorder>, id: &str, metrics: Arc<Metrics>,
 ) -> (broadcast::Sender<WatchBump>, tokio::task::JoinHandle<()>) {
     let (bumps, watching) = broadcast::channel(16);
-    let watch = ProgressWatch::new(store.clone(), id, watching, Arc::new(|_| 0));
+    let watch = ProgressWatch::new(store.clone(), id, watching);
     let push = ProgressPush::new(store.clone(), sink.clone(), id, watch, metrics).spawn();
     (bumps, push)
 }

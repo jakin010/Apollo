@@ -7,7 +7,8 @@ use super::clean_up::{
     WAITING_OF,
 };
 use super::counts::{
-    COUNT_HELD_BY, COUNT_NEXT_LINE, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE,
+    COUNT_HELD_BY, COUNT_NEXT_LINE, POSITION, UNFINISHED_OF, UNFINISHED_UPLOADS, UPLOADS_OF,
+    WAITING_OF_JUDGE,
 };
 use crate::testing::SurrealScratch;
 
@@ -144,6 +145,14 @@ async fn no_count_reads_a_finished_task_or_the_whole_line() {
             &[
                 ("tasks_pin", "['queued', 'main-a']"),
                 ("tasks_pin", "['processing', 'main-a']"),
+            ],
+        ),
+        (
+            UNFINISHED_UPLOADS,
+            &[
+                // Any index that starts with the state.
+                ("tasks_", "['queued']"),
+                ("tasks_", "['processing']"),
             ],
         ),
     ];

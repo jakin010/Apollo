@@ -86,7 +86,7 @@ const RELEASE_TRIES: u64 = 5;
 
 #[async_trait]
 impl LeaseStore for SurrealStorage {
-    fn shared(&self) -> bool {
+    fn several_mains(&self) -> bool {
         true
     }
 

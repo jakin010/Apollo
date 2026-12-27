@@ -187,10 +187,10 @@ async fn task_count(backend: &Backend) -> i64 {
 }
 
 #[tokio::test]
-async fn only_surrealdb_is_shared() {
+async fn only_surrealdb_may_have_several_mains() {
     on_every_backend(|backend| async move {
         let expected = matches!(backend.raw, Raw::Surreal { .. });
-        assert_eq!(backend.store.shared(), expected, "{}", backend.name);
+        assert_eq!(backend.store.several_mains(), expected, "{}", backend.name);
     })
     .await;
 }
@@ -594,7 +594,7 @@ async fn a_task_whose_cancel_was_requested_is_reported_cancelled_and_its_pin_hol
     on_every_backend(|backend| async move {
         let store = &*backend.store;
         create(store, "t1", Some(("a1", "A")), Some("A")).await;
-        assert!(store.request_cancel("t1").await.unwrap());
+        assert!(store.request_cancel("t1").await.unwrap().is_stored());
         assert_eq!(
             store.renew_claims(&[held("t1", "a1")], LONG).await.unwrap(),
             [Renewal::Held(TaskState::Cancelled)],

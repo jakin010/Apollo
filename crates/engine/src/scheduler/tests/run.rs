@@ -433,7 +433,7 @@ async fn a_waiting_task_whose_cancel_was_requested_ends_cancelled_without_runnin
         let store = scratch.store();
         // Its plan can't even be read: a run would fail it.
         plant_revision(store.as_ref(), &folders, "unwanted", "missing", None, None).await;
-        assert!(store.request_cancel("unwanted").await.unwrap());
+        assert!(store.request_cancel("unwanted").await.unwrap().is_stored());
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
 
         assert!(scheduler.pass().await.is_empty(), "{}", scratch.name());

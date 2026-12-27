@@ -13,7 +13,8 @@ use crate::ext::ConfigExt;
 use crate::status::StatusReader;
 
 impl Engine {
-    /// The engine's state now, without reading the database: each model's
+    /// The engine's state now, without reading the database: what runs here,
+    /// what waits as it was counted last, each model's
     /// resolved device, the memory budgets, the disabled plans, the settings
     /// waiting for a restart, the judges, and each list's copy and failed syncs (its
     /// version in the database and the stored counts are left out; see
@@ -23,10 +24,11 @@ impl Engine {
         let counters = inner.metrics.counters();
         StatusReader::new(
             &self.live(),
-            inner.scheduler.taken(),
+            inner.scheduler.admission().taken(),
             &inner.blocklists,
             counters,
         )
+        .with_line(inner.scheduler.line_counts().numbers())
         .with_secret_watch(self.secret_watch())
         .read()
     }
@@ -61,11 +63,12 @@ impl Engine {
         };
         let inner = &self.inner;
         let counters = inner.metrics.counters();
-        let mut status =
-            StatusReader::new(&live, inner.scheduler.taken(), &inner.blocklists, counters)
-                .with_stored_versions(versions)
-                .with_secret_watch(self.secret_watch())
-                .read();
+        let taken = inner.scheduler.admission().taken();
+        let mut status = StatusReader::new(&live, taken, &inner.blocklists, counters)
+            .with_line(inner.scheduler.line_counts().numbers())
+            .with_stored_versions(versions)
+            .with_secret_watch(self.secret_watch())
+            .read();
         status.stored = stored;
         status
     }

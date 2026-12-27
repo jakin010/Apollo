@@ -12,10 +12,11 @@ use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SqliteStorage;
 use super::bind::Bind;
+use super::clean_up::{waiting_columns, waiting_from};
 use super::clock::now_ms;
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor, TaskInput,
-    TaskPage, TaskQuery, TaskSpec, TaskStart,
+    CancelAsked, DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor,
+    TaskInput, TaskPage, TaskQuery, TaskSpec, TaskStart,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
@@ -34,6 +35,12 @@ macro_rules! finishable {
         )
     };
 }
+
+const REQUEST_CANCEL: &str = concat!(
+    "UPDATE tasks SET cancel_requested = 1, updated_at = ?
+     WHERE id = ? AND state IN ('queued', 'processing') RETURNING state, ",
+    waiting_columns!()
+);
 
 /// The columns [`task_from`] reads.
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
@@ -293,16 +300,16 @@ impl TaskStore for SqliteStorage {
         Ok(res.rows_affected() > 0)
     }
 
-    async fn request_cancel(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE tasks SET cancel_requested = 1, updated_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing')",
-        )
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked> {
+        let marked = sqlx::query(REQUEST_CANCEL)
+            .bind(SystemTime::now().unix_secs())
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = marked else {
+            return Ok(CancelAsked::Over);
+        };
+        CancelAsked::from_stored(row.try_get("state")?, || waiting_from(&row))
     }
 
     async fn finish_task(

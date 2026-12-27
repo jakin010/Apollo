@@ -134,3 +134,43 @@ async fn a_delete_leaves_an_upload_outside_this_nodes_upload_folder() {
         "a file outside the upload folder was removed"
     );
 }
+
+#[tokio::test]
+async fn a_deleted_waiting_task_is_gone_at_once_and_its_upload_too() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let store = scratch.store();
+        let kept = plant(store.as_ref(), &live, &folders, "kept", None).await;
+        let upload = plant(store.as_ref(), &live, &folders, "waits", None).await;
+        // One whose cancel was asked, and that nobody has ended yet.
+        plant(store.as_ref(), &live, &folders, "asked", None).await;
+        assert!(store.request_cancel("asked").await.unwrap().is_stored());
+        let (scheduler, tasks) = node(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            &live,
+            &folders,
+            NODE,
+        );
+
+        let name = scratch.name();
+        for id in ["waits", "asked"] {
+            let tombstone = tasks.delete(&live, id).await.unwrap();
+            assert_eq!(tombstone.state, TaskState::Deleted, "{name} {id}");
+        }
+        assert!(!upload.exists(), "{name}: its upload");
+        assert!(kept.exists(), "{name}: another task's");
+
+        // Nobody takes them or ends them.
+        scheduler.clean_up_once().await;
+        assert_eq!(scheduler.pass().await, ["kept"], "{name}");
+        finished(store.as_ref(), "kept").await;
+        idle(&scheduler).await;
+        for id in ["waits", "asked"] {
+            let task = store.get_task(id).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Deleted, "{name} {id}");
+        }
+        assert!(store.pending_events().await.unwrap().is_empty(), "{name}");
+    })
+    .await;
+}

@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use apollo_domain::TaskState;
+use apollo_domain::Input;
 use apollo_domain::subject::{Subject, SubjectField};
-use apollo_domain::task::WorkClass;
+use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState, WorkClass};
 use apollo_storage::OwnerScope;
+use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use tokio::time::Instant;
 
 use super::fixture::{Tiny, classify};
@@ -53,7 +55,7 @@ async fn the_handle_samples_its_load_at_once_and_counts_its_tasks_and_a_held_pre
         let name = scratch.name();
         let config = Arc::new(tiny.config(scratch, &pinned));
         let store = apollo_storage::store::open(&config.database).await.unwrap();
-        let shared = store.shared();
+        let shared = store.several_mains();
         let lifecycle = Lifecycle::new();
         lifecycle.serving();
         let held = HeldLoad::new("vit");
@@ -238,6 +240,113 @@ async fn a_shared_database_that_fails_from_the_start_goes_stale_after_five_secon
     engine.shutdown().await;
 }
 
+/// Stores the Classify `id` of `class` at `place`, where it waits.
+async fn plant(store: &dyn Storage, id: &str, class: WorkClass, place: &str) {
+    let mut task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
+    task.class = class;
+    task.place = place.parse().unwrap();
+    store
+        .create_plain(&task, Input::Text("text".into()), None)
+        .await;
+}
+
+/// The main `node` of `[app]` with `app` over `store`, which takes nothing
+/// from the line, as it hasn't recovered.
+fn idle_main(tiny: &Tiny, scratch: &Scratch, app: &str, store: Arc<dyn Storage>) -> Engine {
+    let toml = format!("[app]\nmax_memory = \"0\"\n{app}\n{CLASSIFY}");
+    let config = Arc::new(tiny.config(scratch, &toml));
+    let lifecycle = Lifecycle::new();
+    lifecycle.serving();
+    engine_with_load_hook(config, store, None, "node".into(), lifecycle, |_: &str| {})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_weight_counts_waiting_work_a_main_may_run_and_none_that_only_a_helper_place_runs() {
+    use WorkClass::{Bulk, Interactive};
+    let tiny = Tiny::new();
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let store = scratch.store();
+        for n in 0..1000 {
+            plant(&*store, &format!("gpu-{n}"), Interactive, "only:gpu").await;
+        }
+        let limited = idle_main(&tiny, scratch, "max_pending = 16", scratch.store());
+        let slots = "max_pending = 0\nmax_concurrent = 16";
+        let unlimited = idle_main(&tiny, scratch, slots, scratch.store());
+        // `(utilization, weight, interactive and bulk tasks that wait)` of a
+        // first sample.
+        let load = async |engine: &Engine| {
+            engine
+                .inner
+                .scheduler
+                .line_counts()
+                .refresh()
+                .await
+                .unwrap();
+            let inputs = engine.load_inputs(None, std::time::Instant::now());
+            let load = Sampler::default().sample(inputs, Instant::now());
+            let waiting = (load.slots_waiting, load.bulk.waiting);
+            (load.utilization, load.weight(true), waiting)
+        };
+        for engine in [&limited, &unlimited] {
+            assert_eq!(load(engine).await, (0.0, 100, (0, 0)), "{name}");
+        }
+
+        for place in ["any", "main", "prefer:gpu", "only:node"] {
+            plant(&*store, place, Interactive, place).await;
+            plant(&*store, &format!("bulk-{place}"), Bulk, place).await;
+        }
+        plant(&*store, "elsewhere", Interactive, "only:other-main").await;
+        for engine in [&limited, &unlimited] {
+            assert_eq!(load(engine).await, (0.25, 75, (4, 4)), "{name}");
+        }
+        // And with a run here.
+        let admission = limited.inner.scheduler.admission();
+        admission.enter("run", "claim", Interactive, None, &["vit".into()]);
+        assert_eq!(load(&limited).await, (0.3125, 70, (4, 4)), "{name}");
+        limited.shutdown().await;
+        unlimited.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_weight_keeps_its_last_count_while_the_database_is_away() {
+    let tiny = Tiny::new();
+    let scratch = Scratch::sqlite().await;
+    let (stalled, gate) = Stalled::new_shared(scratch.store());
+    let engine = idle_main(&tiny, &scratch, "max_pending = 4", Arc::new(stalled));
+    let started = std::time::Instant::now();
+    let mut sampler = Sampler::default();
+    let mut load = || sampler.sample(engine.load_inputs(None, started), Instant::now());
+    for id in ["t1", "t2"] {
+        plant(&*scratch.store(), id, WorkClass::Interactive, "any").await;
+    }
+    engine
+        .inner
+        .scheduler
+        .line_counts()
+        .refresh()
+        .await
+        .unwrap();
+    let before = load();
+    assert_eq!((before.utilization, before.weight(true)), (0.5, 50));
+
+    // The line grows unseen, and no count answers any more.
+    plant(&*scratch.store(), "t3", WorkClass::Interactive, "any").await;
+    gate.shut();
+    engine.inner.scheduler.contact().connected(false);
+    assert_eq!(load().weight(true), 50);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    let away = load();
+    assert_eq!((away.utilization, away.slots_waiting), (0.5, 2));
+    // The contact says the rest.
+    assert_eq!((away.database.name(), away.weight(true)), ("stale", 1));
+
+    gate.open();
+    engine.shutdown().await;
+}
+
 /// Asks the judge `profiles` about one text, to be answered within `deadline`
 /// seconds; the task's id.
 async fn judge(engine: &Engine, deadline: Option<u32>) -> String {
@@ -290,8 +399,15 @@ async fn the_load_shows_the_judges_as_the_status_does_and_their_misses_outlive_a
     assert_eq!(counts(), Some((0, 0, 0)));
 
     gate.hold_call("results");
-    let late = judge(&engine, Some(1)).await;
-    assert!(wait_within(WAIT, || counts() == Some((1, 0, 0))).await);
+    // Longer than until the next count.
+    let late = judge(&engine, Some(4)).await;
+    // Held before it is judged, it neither waits nor is it being judged.
+    let unfinished = || {
+        let of_status = engine.status().judges[0].unfinished;
+        (load().judges[0].unfinished, of_status)
+    };
+    let held = || unfinished() == (1, 1) && counts() == Some((0, 0, 0));
+    assert!(wait_within(WAIT, held).await);
     assert!(wait_within(WAIT, || counts() == Some((0, 0, 1))).await);
 
     gate.hold_call("finish_task");
@@ -306,6 +422,7 @@ async fn the_load_shows_the_judges_as_the_status_does_and_their_misses_outlive_a
     assert_eq!(held.judges, engine.status().judges);
     let bulk = BulkLoad {
         in_flight: 0,
+        waiting: 0,
         max_pending: engine.live().max_pending_bulk,
         slots_busy: 1,
         slots_waiting: 1,
