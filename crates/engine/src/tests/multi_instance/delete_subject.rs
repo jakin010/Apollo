@@ -389,7 +389,7 @@ async fn a_judge_created_as_its_source_goes_with_another_subject_gets_no_copy() 
             let gone = judged(fleet, &a, submission(&case, &[&source])).await;
 
             let start = hold_start(&b);
-            let create = b.hold_storage(1, |call| matches!(call, Call::CreateTask(_)));
+            let create = b.hold_storage(1, |call| matches!(call, Call::CreateTask(..)));
             let other = b.spawn_judge(of_another(&format!("other, {case}"), &[&source]));
             create.entered("b has read the source").await;
             let delete = hold_delete(&a, &source);
@@ -514,7 +514,7 @@ async fn a_judge_of_the_subject_accepted_during_the_call_goes_and_one_after_it_s
         let look = hold_last_look(&a);
         let call = a.spawn_delete_subject(KEY);
         look.entered("a looks for the last time").await;
-        let create = b.hold_storage(1, |call| matches!(call, Call::CreateTask(_)));
+        let create = b.hold_storage(1, |call| matches!(call, Call::CreateTask(..)));
         let racing = b.spawn_judge(posts("racing", &[]));
         create.entered("b stores a judge").await;
         look.release();

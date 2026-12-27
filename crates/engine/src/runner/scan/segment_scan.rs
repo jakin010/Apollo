@@ -9,7 +9,7 @@ use tokio::sync::OnceCell;
 
 use super::scan_view::{ScanAssembly, ScanView};
 use super::video::Video;
-use crate::error::EngineError;
+use crate::error::{EngineError, MachineFault};
 use crate::runner::cache::ContentCache;
 use crate::runner::run_services::{MODEL_LOAD_TIMEOUT, RunServices};
 use crate::workers::ModelHandle;
@@ -167,7 +167,10 @@ impl<'a> SegmentScan<'a> {
 enum LoadFailure {
     Cancelled,
     WorkerGone,
-    Unavailable(String),
+    Unavailable {
+        message: String,
+        fault: Option<MachineFault>,
+    },
 }
 
 impl From<&EngineError> for LoadFailure {
@@ -175,8 +178,14 @@ impl From<&EngineError> for LoadFailure {
         match error {
             EngineError::Cancelled => Self::Cancelled,
             EngineError::WorkerGone => Self::WorkerGone,
-            EngineError::ModelUnavailable(message) => Self::Unavailable(message.clone()),
-            other => Self::Unavailable(other.to_string()),
+            EngineError::ModelUnavailable { message, fault } => Self::Unavailable {
+                message: message.clone(),
+                fault: *fault,
+            },
+            other => Self::Unavailable {
+                message: other.to_string(),
+                fault: other.machine_fault(),
+            },
         }
     }
 }
@@ -186,7 +195,33 @@ impl LoadFailure {
         match self {
             Self::Cancelled => EngineError::Cancelled,
             Self::WorkerGone => EngineError::WorkerGone,
-            Self::Unavailable(message) => EngineError::ModelUnavailable(message),
+            Self::Unavailable { message, fault } => {
+                EngineError::ModelUnavailable { message, fault }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_load_failure_gives_the_same_text_and_fault_each_time() {
+        for error in [
+            EngineError::model_fault("model 'a' failed to load: x", MachineFault::Device),
+            EngineError::load_timed_out("a", MODEL_LOAD_TIMEOUT),
+            EngineError::model_unavailable("x"),
+            EngineError::WorkerGone,
+            EngineError::Cancelled,
+        ] {
+            let kept = LoadFailure::from(&error).clone().error();
+            assert_eq!(kept.to_string(), error.to_string());
+            assert_eq!(kept.machine_fault(), error.machine_fault());
+        }
+        let other = EngineError::Timeout("model 'a' timed out".into());
+        let kept = LoadFailure::from(&other).error();
+        assert_eq!(kept.to_string(), "model unavailable: model 'a' timed out");
+        assert_eq!(kept.machine_fault(), Some(MachineFault::TooSlow));
     }
 }

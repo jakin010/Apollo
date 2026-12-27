@@ -16,13 +16,13 @@ use crate::Submitted;
 use crate::error::{EngineError, Overload};
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::submit::{ClassifySubmission, Content};
-use crate::testing::HeldLoad;
 use crate::testing::config::{CLASSIFY, config_in};
 use crate::testing::held_create::HeldCreate;
 use crate::testing::held_load::engine_with_load_hook;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::ppm;
 use crate::testing::store::Scratch;
+use crate::testing::{HeldLoad, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -80,6 +80,15 @@ async fn completed(engine: &Engine, submitted: &[&Submitted]) {
     let inspect = engine.inspect();
     inspect.idle().await;
     inspect.in_flight_drops_to_zero().await;
+}
+
+/// Waits until only the `running` tasks count, and none as waiting.
+async fn counted_out(engine: &Engine, running: usize) {
+    let counts = || {
+        let status = engine.status();
+        (status.in_flight, status.waiting)
+    };
+    assert!(wait_within(WAIT, || counts() == (running, 0)).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -156,7 +165,7 @@ async fn a_transient_rejection_leaves_the_request_id_free() {
         let config = Arc::new(config(
             &folders,
             scratch,
-            &format!("[app]\nmax_pending = 1\n{CLASSIFY}"),
+            &format!("[app]\nmax_pending = 1\nmax_concurrent = 1\n{CLASSIFY}"),
         ));
         let store = apollo_storage::store::open(&config.database).await.unwrap();
         // The task in flight waits at its model's load.
@@ -172,11 +181,25 @@ async fn a_transient_rejection_leaves_the_request_id_free() {
             held.hook(),
         );
 
-        // A full queue.
+        engine.recover().await.unwrap();
+
+        // A full queue: one task runs and one waits.
         let busy = engine
             .classify(keyed(&engine, 1, "busy").await, None)
             .await
             .unwrap();
+        counted_out(&engine, 1).await;
+        // The first may count as waiting until the next count.
+        let waits = async {
+            loop {
+                let waits = keyed(&engine, 4, "waits").await;
+                if let Ok(waits) = engine.classify(waits, None).await {
+                    return waits;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let waits = tokio::time::timeout(WAIT, waits).await.unwrap();
         let refused = engine.classify(keyed(&engine, 2, "r").await, None).await;
         assert!(
             matches!(
@@ -189,7 +212,8 @@ async fn a_transient_rejection_leaves_the_request_id_free() {
             "{name}: {refused:?}"
         );
         held.release();
-        completed(&engine, &[&busy]).await;
+        completed(&engine, &[&busy, &waits]).await;
+        counted_out(&engine, 0).await;
 
         // A task create the database refused.
         let (failing, release) = HeldCreate::new(scratch.store(), true);
@@ -210,8 +234,9 @@ async fn a_transient_rejection_leaves_the_request_id_free() {
                 .unwrap();
             assert!(!stored.existing, "{name}: {request_id}");
             completed(&engine, &[&stored]).await;
+            counted_out(&engine, 0).await;
         }
-        assert_eq!(stored(&engine).await, 3, "{name}");
+        assert_eq!(stored(&engine).await, 4, "{name}");
         engine.shutdown().await;
     })
     .await;

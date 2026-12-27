@@ -11,7 +11,7 @@ use crate::error::Result;
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait TaskInputStore: Send + Sync {
-    /// The input [`TaskStore::create_task`](super::TaskStore::create_task)
+    /// The input [`TaskStore::store_task`](super::TaskStore::store_task)
     /// stored with the task; `None` when there is none.
     async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>>;
 

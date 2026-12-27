@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apollo_domain::judgement::{
     Coverage, JudgedLabel, JudgedSet, Judgement, ReviewEntry, ReviewLabel, SetAbout, SetKind,
@@ -20,8 +20,8 @@ use apollo_domain::{Input, MediaKind};
 use apollo_policy::testing::full_policy;
 use apollo_storage::dto::{Finish, Finished, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence};
 
 use crate::admission::Admission;
 use crate::live::Live;
@@ -31,6 +31,7 @@ use crate::testing;
 use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::stalled::{StallGate, Stalled};
+use crate::testing::until;
 use crate::uploads::Uploads;
 
 pub(super) const NODE: &str = "node-a";
@@ -81,7 +82,8 @@ pub(super) fn ppm(seed: u32) -> Vec<u8> {
 /// running it over an upload staged in the folders' upload folder, claimed
 /// with `lease` (none: nobody holds it). Returns the upload's path.
 pub(super) async fn plant(
-    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, lease: Option<&Lease<'_>>,
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str,
+    lease: Option<&PlantedLease<'_>>,
 ) -> PathBuf {
     let task = Task::new(id, TaskKind::Classify, "", RunProfile::Normal, None);
     let image = ppm(id.len() as u32);
@@ -101,7 +103,7 @@ pub(super) async fn plant(
 /// an upload of `kind` holding `bytes`.
 pub(super) async fn plant_task(
     store: &dyn Storage, live: &Live, folders: &TinyFolders, mut task: Task, plan: &str,
-    lease: Option<&Lease<'_>>, (kind, bytes): (MediaKind, &[u8]),
+    lease: Option<&PlantedLease<'_>>, (kind, bytes): (MediaKind, &[u8]),
 ) -> PathBuf {
     let id = task.id.clone();
     let plan = live.catalog.plan(plan).unwrap().unwrap();
@@ -138,6 +140,7 @@ pub(super) async fn plant_judge(
 ) {
     testing::plant_judge(store, id, Some("spam"), revision, None).await;
     if !results.is_empty() {
+        store.hold_plain(id).await;
         let wrote = store.write_batch(id, Fence::Unchecked, results).await;
         assert!(wrote.unwrap(), "the results of `{id}` were not written");
     }
@@ -157,6 +160,7 @@ pub(super) async fn plant_judged(
 
 /// Ends the task `id`, which nobody holds, with `finish`.
 pub(super) async fn finish_judge(store: &dyn Storage, id: &str, finish: &Finish) {
+    store.hold_plain(id).await;
     let finished = store
         .finish_task(id, Fence::Unchecked, Delivery::Off, finish)
         .await
@@ -262,18 +266,6 @@ pub(super) fn stalled(inner: Arc<dyn Storage>, shared: bool) -> (Arc<dyn Storage
         Stalled::new(inner)
     };
     (Arc::new(store), gate)
-}
-
-/// Waits up to 30 seconds for `done`.
-pub(super) async fn until(mut done: impl AsyncFnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done().await {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    true
 }
 
 pub(super) async fn state(store: &dyn Storage, id: &str) -> TaskState {

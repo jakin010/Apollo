@@ -137,7 +137,7 @@ async fn a_failed_preload_counts_as_attempted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resumed_tasks_past_the_limit_count_as_full_load() {
+async fn waiting_tasks_past_the_limit_count_as_full_load() {
     let folders = folders();
     let scratch = Scratch::sqlite().await;
     let limits = |max_pending: usize| {
@@ -148,11 +148,12 @@ async fn resumed_tasks_past_the_limit_count_as_full_load() {
         config(
             &folders,
             &scratch,
-            &format!("[app]\nmax_pending = {max_pending}\n{model}"),
+            // The memory of the other tests in this process is no load of this one.
+            &format!("[app]\nmax_pending = {max_pending}\nmax_memory = \"0\"\n{model}"),
         )
     };
 
-    // Three tasks stored under a limit of 4, handed back as their node stops.
+    // Three tasks stored under a limit of 4, given back as their node stops.
     let first = HeldLoad::new("vit");
     let (before, _) = engine(limits(4), "node", first.hook()).await;
     let mut ids = Vec::new();
@@ -163,7 +164,7 @@ async fn resumed_tasks_past_the_limit_count_as_full_load() {
     first.release();
     drop(before);
 
-    // The node restarts under a limit of 2 and resumes all three.
+    // The node restarts under a limit of 2 and runs all three.
     let held = HeldLoad::new("vit");
     let (engine, lifecycle) = engine(limits(2), "node", held.hook()).await;
     // The first sample is there at once: idle, on SQLite.
@@ -173,9 +174,9 @@ async fn resumed_tasks_past_the_limit_count_as_full_load() {
         (0.0, Some(2), &Database::NotShared)
     );
     assert_eq!(load.weight(true), 100);
-    assert_eq!(engine.recover().await.unwrap(), 3);
+    assert_eq!(engine.recover().await.unwrap(), 0);
 
-    // The resumed tasks take their places whatever the limit: 3 of 2.
+    // They take their places whatever the limit: 3 of 2.
     let load = sample_until(&lifecycle, |load| load.in_flight == 3).await;
     assert_eq!(
         (load.utilization, load.free(), load.weight(true)),
@@ -230,12 +231,13 @@ async fn full_bulk_and_judge_limits_leave_the_load_as_when_idle() {
         config.app.max_pending = max_pending;
         config.app.max_concurrent = 4;
         config.app.max_concurrent_bulk = Some(2);
-        config.app.max_pending_bulk = 2;
+        config.app.max_pending_bulk = 1;
         config.judges.get_mut("profiles").unwrap().max_queued = 2;
         let store = apollo_storage::store::open(&config.database).await.unwrap();
         let (store, gate) = Stalled::new(store);
         let engine = judging(config, Arc::new(store), secret("1"));
         secret_accepted(&engine).await;
+        engine.recover().await.unwrap();
         let lifecycle = engine.lifecycle();
         let idle = interactive(&lifecycle.load());
         assert_eq!(idle, (0.0, 100, false, 0, [4, 0, 0]));
@@ -244,13 +246,14 @@ async fn full_bulk_and_judge_limits_leave_the_load_as_when_idle() {
         // waits.
         gate.hold_call("finish_task");
         let mut ids = Vec::new();
-        for (n, request) in [(1, "first"), (2, "second")] {
+        for (waiting, request) in [(0, "first"), (1, "second")] {
             ids.push(classify_as(&engine, WorkClass::Bulk).await.unwrap());
             let judged = engine.judge(submission(request, &[]), None, &OwnerScope::All);
             ids.push(judged.await.unwrap().id);
             sample_until(lifecycle, |load| {
                 let running: usize = load.judges.iter().map(|judge| judge.running).sum();
-                load.bulk.in_flight == n && load.bulk.slots_busy == 2 && running == 1
+                let bulk = (load.bulk.in_flight, load.bulk.waiting);
+                bulk == (1, waiting) && load.bulk.slots_busy == 2 && running == 1
             })
             .await;
         }
@@ -264,8 +267,9 @@ async fn full_bulk_and_judge_limits_leave_the_load_as_when_idle() {
         assert_eq!(full.degraded(), Vec::<&str>::new());
         assert_eq!(model(&full, "vit").admitted, 0);
         let bulk = BulkLoad {
-            in_flight: 2,
-            max_pending: 2,
+            in_flight: 1,
+            waiting: 1,
+            max_pending: 1,
             slots_busy: 2,
             slots_waiting: 2,
         };

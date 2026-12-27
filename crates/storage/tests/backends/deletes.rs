@@ -2,6 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use apollo_domain::place::Place;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::{Input, MediaKind, RunProfile, StepState, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, Sample, TextOutput, Value};
@@ -10,7 +11,7 @@ use apollo_storage::backends::{SqliteStorage, SurrealStorage};
 use apollo_storage::dto::{DeletedTask, TaskInput, TaskQuery, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
-use apollo_storage::{ClaimMode, ClaimQuery, Delivery, Fence, Finish, Finished, Held, Renewal};
+use apollo_storage::{Delivery, Fence, Finish, Finished, FreeEnd, Freed, Held, Renewed};
 
 use super::results::{TOKEN, claimed_task, lease, slot};
 use super::{Backend, Raw, on_every_backend};
@@ -118,10 +119,11 @@ fn frames(indexes: impl IntoIterator<Item = u32>) -> Vec<Sample> {
     indexes.into_iter().map(frame).collect()
 }
 
-/// Creates the task `id`, unclaimed, reading `input`.
+/// Creates the task `id`, processing without a claim, reading `input`.
 async fn task_reading(store: &dyn Storage, id: &str, input: Input) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store.create_plain(&task, input, None).await;
+    store.hold_plain(id).await;
 }
 
 /// Creates the task `id` claimed as `token` on a store of its own.
@@ -227,27 +229,6 @@ async fn url_hint(backend: &Backend, url_hash: &str) -> Option<String> {
         .unwrap()
 }
 
-/// Whether a claim in any mode would find or take the task `id`.
-async fn claimable(store: &dyn Storage, id: &str) -> bool {
-    for mode in [ClaimMode::Open, ClaimMode::Expired, ClaimMode::Force] {
-        let found = store
-            .claimable_tasks(&ClaimQuery::new(mode, "node-a", Duration::ZERO, 100))
-            .await
-            .unwrap();
-        if found.iter().any(|c| c.id == id) {
-            return true;
-        }
-        let claimed = store
-            .claim_task(id, &lease("claim-2"), mode, Duration::ZERO)
-            .await
-            .unwrap();
-        if claimed.is_some() {
-            return true;
-        }
-    }
-    false
-}
-
 #[tokio::test]
 async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task() {
     on_every_backend(|backend| async move {
@@ -269,7 +250,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             kind: MediaKind::Image,
         });
         store
-            .create_task(&task, &input, None, Some(&lease(TOKEN)), Some("node-a"))
+            .plant_task(&task, &input, None, Some(&lease(TOKEN)), Some("node-a"))
             .await
             .unwrap();
         let batch = [
@@ -368,27 +349,24 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
                 .await;
             assert_eq!(finished, Finished::NotHeld, "{name}");
         }
-        for state in [TaskState::Queued, TaskState::Processing] {
-            assert!(!store.set_task_state("d1", state, fence).await.unwrap());
-            assert!(
-                !store
-                    .set_task_state("d1", state, Fence::Unchecked)
-                    .await
-                    .unwrap()
-            );
-        }
-        assert!(!store.request_cancel("d1").await.unwrap(), "{name}");
+        assert!(!store.start("d1", TOKEN).await.unwrap(), "{name}");
+        let freed = Freed::given_back(Place::Any);
+        let end = store.free("d1", TOKEN, &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::NotHeld, "{name}");
+        let other = lease("claim-2");
+        assert!(!store.move_plain("d1", TOKEN, &other).await, "{name}");
+        assert!(
+            !store.request_cancel("d1").await.unwrap().is_stored(),
+            "{name}"
+        );
         let held = Held {
             task_id: "d1".into(),
             token: TOKEN.into(),
         };
-        let renewed = store
-            .renew_claims(std::slice::from_ref(&held), Duration::from_secs(60))
-            .await
-            .unwrap();
-        assert_eq!(renewed, [Renewal::Lost], "{name}");
-        assert_eq!(store.release_claims(&[held]).await.unwrap(), 0, "{name}");
-        assert!(!claimable(store, "d1").await, "{name}");
+        let renewed = store.renew(&[held], Duration::from_secs(60)).await;
+        assert_eq!(renewed.unwrap(), [Renewed::Lost], "{name}");
+        assert_eq!(store.waiting_plain("d1").await, None, "{name}");
+        assert!(store.lapsed(None, 9).await.unwrap().tasks.is_empty());
         // Nothing came back.
         assert_eq!(rows_of(&backend, "d1").await, [0; 6], "{name}");
         assert!(!cached(&backend, "c1", "main").await, "{name}");
@@ -416,6 +394,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             store
                 .create_plain(&task, Input::Text("t".into()), None)
                 .await;
+            store.hold_plain(id).await;
             let finished = store
                 .finish_task(
                     id,
@@ -442,6 +421,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
                 request_hash: None,
                 error: None,
                 threshold_version: None,
+                deadline_at: None,
                 finished_at: None,
                 updated_at: tomb.updated_at,
                 ..before
@@ -606,7 +586,7 @@ async fn a_task_that_never_ran_is_deleted_and_tombstones_are_listed_only_by_name
         );
         again.request_id = Some("req-d1".into());
         let taken = store
-            .create_task(
+            .plant_task(
                 &again,
                 &TaskInput::new(Input::Text("t".into())),
                 None,
@@ -683,10 +663,9 @@ async fn retention_removes_finished_tasks_and_old_tombstones_with_every_row_they
                 .unwrap()
                 .deleted_now
         );
-        store
-            .set_task_state("running", TaskState::Processing, Fence::Unchecked)
-            .await
-            .unwrap();
+        let freed = Freed::given_back(Place::Any);
+        let end = store.free("queued", TOKEN, &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{name}");
         assert_eq!(
             rows_of(&backend, "done").await,
             [1, 1, 2, 1, 0, 0],
@@ -1046,6 +1025,7 @@ async fn reads_during_a_delete_see_the_whole_task_or_the_tombstone() {
             store
                 .create_plain(&task, Input::Text("t".into()), None)
                 .await;
+            store.hold_plain(&id).await;
             let batch: Vec<(Slot, Update)> = (0..4)
                 .map(|part| (slot(part, "nsfw"), done(Some("c"))))
                 .collect();

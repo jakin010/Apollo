@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use apollo_domain::TaskState;
+use apollo_domain::task::WorkClass;
 
 use super::fixture::{Tiny, classify};
 use crate::lifecycle::Engine;
@@ -88,11 +89,14 @@ async fn one_scrape_never_shows_more_judge_tasks_than_are_held() {
     // Each thread holds one task at most: queued, then running, then gone.
     let threads: Vec<_> = (0..TASKS)
         .map(|n| {
-            let (admission, done) = (engine.inner.admission.clone(), Arc::clone(&done));
+            let (admission, done) = (
+                engine.inner.scheduler.admission().clone(),
+                Arc::clone(&done),
+            );
             std::thread::spawn(move || {
                 let (id, name) = (format!("task-{n}"), "profiles".parse().unwrap());
                 while !done.load(Ordering::Relaxed) {
-                    admission.hold(&id, admission.admit_resumed_judge(&name));
+                    admission.enter(&id, "claim", WorkClass::Bulk, Some(&name), &[]);
                     let running = admission.start_running(&id);
                     assert!(running.is_some());
                     admission.release(&id);

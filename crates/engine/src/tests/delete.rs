@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
@@ -27,6 +27,7 @@ use crate::testing::ppm;
 use crate::testing::recorder::Recorder;
 use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
+use crate::testing::until;
 use crate::webhook::WebhookSink;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -72,18 +73,6 @@ async fn submission(engine: &Engine, seed: u8, request_id: Option<&str>) -> Clas
 /// The files in the upload folder.
 fn uploads(engine: &Engine) -> usize {
     std::fs::read_dir(engine.upload_dir()).map_or(0, Iterator::count)
-}
-
-/// Waits up to [`WAIT`] for `done`.
-async fn until(mut done: impl AsyncFnMut() -> bool) -> bool {
-    let deadline = Instant::now() + WAIT;
-    while !done().await {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    true
 }
 
 async fn state(store: &dyn Storage, id: &str) -> TaskState {
@@ -216,6 +205,7 @@ async fn deleting_a_video_task_leaves_no_cached_result_of_its_frame_texts() {
             retries: 0,
         };
         let unchecked = Fence::Unchecked;
+        store.hold_plain("clip").await;
         assert!(
             store
                 .write_batch("clip", unchecked, &[(slot, read)])
@@ -435,7 +425,7 @@ async fn a_submission_that_meets_a_deleted_task_while_storing_is_refused() {
         // It found no earlier task with its key, took its place, and waits
         // to store its own.
         let inspect = engine.inspect();
-        assert!(until(async || inspect.in_flight() == 1).await, "{name}");
+        assert!(until(async || inspect.slots_busy() == 1).await, "{name}");
         // Meanwhile another instance stores the same request's task, and it
         // is deleted: its hash is gone, and the submission is refused for
         // the delete, not as other content.

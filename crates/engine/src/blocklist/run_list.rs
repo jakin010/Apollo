@@ -4,7 +4,9 @@ use std::sync::Arc;
 use apollo_config::ModelConfig;
 use apollo_domain::Classification;
 use apollo_inference::{PDQ_DEFAULT_MAX_DISTANCE, PdqHash, PdqHashIndex};
+use async_trait::async_trait;
 
+use super::ListMatcher;
 use crate::error::EngineError;
 
 /// A database list as one model run matches against it: the copy taken for
@@ -16,21 +18,6 @@ pub(crate) struct RunList {
 }
 
 impl RunList {
-    /// Match `classifications` from a run of the model against the list, on
-    /// the blocking pool.
-    pub(crate) async fn match_hashes(
-        &self, classifications: Vec<Classification>,
-    ) -> Result<Vec<Classification>, EngineError> {
-        self.on_blocking_pool(classifications, |model, copy, classifications| {
-            for c in classifications {
-                copy.match_hashes(model, c)
-                    .map_err(|e| EngineError::Inference(e.to_string()))?;
-            }
-            Ok(())
-        })
-        .await
-    }
-
     /// Bring stored results of the model, each of one image or one sample, up
     /// to date with the copy, on the blocking pool. One matched against this
     /// very list and version stays as it is, and so does one of low quality,
@@ -50,20 +37,20 @@ impl RunList {
                     continue;
                 }
                 let [stored] = c.hashes.as_slice() else {
-                    return Err(EngineError::Inference(format!(
+                    return Err(EngineError::inference(format!(
                         "a stored result has {} PDQ hashes to match again, not one",
                         c.hashes.len()
                     )));
                 };
                 // The parse error repeats the hash.
                 let hash: PdqHash = stored.hash.parse().map_err(|_| {
-                    EngineError::Inference("a stored result's PDQ hash isn't valid".into())
+                    EngineError::inference("a stored result's PDQ hash isn't valid")
                 })?;
                 let found = found
                     .entry(hash)
                     .or_insert_with(|| copy.matches(&[hash], max_distance));
                 copy.rematch(model, c, found)
-                    .map_err(|e| EngineError::Inference(e.to_string()))?;
+                    .map_err(|e| EngineError::from_inference(&e))?;
             }
             Ok(())
         })
@@ -81,5 +68,22 @@ impl RunList {
         })
         .await
         .map_err(|e| EngineError::Join(e.to_string()))?
+    }
+}
+
+#[async_trait]
+impl ListMatcher for RunList {
+    /// On the blocking pool.
+    async fn match_hashes(
+        &self, classifications: Vec<Classification>,
+    ) -> Result<Vec<Classification>, EngineError> {
+        self.on_blocking_pool(classifications, |model, copy, classifications| {
+            for c in classifications {
+                copy.match_hashes(model, c)
+                    .map_err(|e| EngineError::from_inference(&e))?;
+            }
+            Ok(())
+        })
+        .await
     }
 }

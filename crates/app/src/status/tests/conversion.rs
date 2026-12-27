@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use apollo_domain::model::DeviceSpec;
 use apollo_engine::dto::budget_status::BudgetStatus;
 use apollo_engine::dto::engine_status::EngineStatus;
 use apollo_engine::dto::model_status::ModelStatus;
-use apollo_engine::{JudgeState, JudgeStatus};
+use apollo_engine::{JudgeState, JudgeStatus, PlaceStatus};
 
-use crate::status::dto::{Budget, DisabledPlan, Judge, Memory, Model};
+use crate::status::dto::{Budget, DisabledPlan, Judge, Memory, Model, Place};
 
 fn model_status(label: &str, device: Option<DeviceSpec>, path: Option<&str>) -> ModelStatus {
     ModelStatus {
@@ -36,9 +37,12 @@ fn engine_status() -> EngineStatus {
     EngineStatus {
         device: DeviceSpec::Auto,
         in_flight: 0,
+        waiting: 0,
         max_pending: 0,
         bulk_in_flight: 0,
+        bulk_waiting: 0,
         max_pending_bulk: 0,
+        places: Vec::new(),
         memory_bytes: Some(3 << 30),
         max_memory_bytes: Some(8 << 30),
         models: vec![
@@ -171,6 +175,7 @@ fn a_judge_takes_its_state_as_text_and_the_reason_apart() {
             policy_revision: Some("3f9a0c12".into()),
             warnings: vec!["likely wrong".into()],
             queued: 2,
+            unfinished: 5,
             max_queued: 64,
             running: 1,
             done: 7,
@@ -187,9 +192,31 @@ fn a_judge_takes_its_state_as_text_and_the_reason_apart() {
                 policy_revision: Some("3f9a0c12".into()),
                 warnings: vec!["likely wrong".into()],
                 queued: 2,
+                unfinished: Some(5),
                 max_queued: 64,
                 running: 1,
                 deadline_misses: 3,
+            }
+        );
+    }
+}
+
+#[test]
+fn a_place_takes_its_numbers_and_the_age_in_whole_seconds() {
+    for (oldest_age, oldest_secs) in [(None, None), (Some(Duration::from_millis(1900)), Some(1))] {
+        let status = PlaceStatus {
+            name: "any",
+            interactive: 2,
+            bulk: 1,
+            oldest_age,
+        };
+        assert_eq!(
+            Place::from(status),
+            Place {
+                name: "any".into(),
+                interactive: 2,
+                bulk: 1,
+                oldest_secs,
             }
         );
     }
@@ -238,10 +265,12 @@ async fn the_queue_and_the_bulk_work_show_their_limits_and_the_run_slots() {
         ),
         (3, 0, 0)
     );
+    let places: Vec<_> = report.places.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(places, ["any", "main"]);
     let text = report.render(SystemTime::now(), None);
     let work = "
-queue      0 interactive items in flight (limit 7); 0 of 3 slots busy with them, 0 waiting
-bulk       0 items in flight (limit 9); 0 of 3 slots busy with them and judges, 0 waiting
+queue      0 interactive items running here, 0 waiting (limit 7); 0 of 3 slots busy with them, 0 waiting
+bulk       0 items running here, 0 waiting (limit 9); 0 of 3 slots busy with them and judges, 0 waiting
 ";
     assert!(text.contains(work), "{work:?} in\n{text}");
 }

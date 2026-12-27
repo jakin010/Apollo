@@ -10,7 +10,8 @@ use crate::model::{HashSource, LabelMap, ModelConfig};
 use crate::sections::Backend;
 use crate::strategy::SamplingKind;
 use crate::values::{Duration, DurationError};
-use apollo_domain::{Architecture, MAX_WAIT_SECONDS, NodeId, OutputKind};
+use apollo_domain::place::ServerName;
+use apollo_domain::{Architecture, MAX_WAIT_SECONDS, OutputKind};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -81,9 +82,12 @@ impl Config {
             ));
         }
         if let Some(node) = &self.app.node_id
-            && let Err(e) = node.parse::<NodeId>()
+            && let Err(e) = node.parse::<ServerName>()
         {
-            errs.push(format!("app.node_id `{node}`: {e}"));
+            errs.push(format!("app.node_id: {e}"));
+        }
+        if let Err(e) = Self::check_max_wait(&self.app.max_wait) {
+            errs.push(e);
         }
         if !(1..=3600).contains(&self.blocklist.poll_secs) {
             errs.push(format!(
@@ -293,6 +297,21 @@ impl Config {
                 i64::MAX
             )),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// `[app].max_wait` must be at least a minute, and short enough for a
+    /// database to store the time it ends at.
+    fn check_max_wait(text: &str) -> Result<(), String> {
+        const CENTURY: u64 = 36_500 * 86_400;
+        let too_long = || format!("`app.max_wait` must be at most 36500d (got `{text}`)");
+        match text.parse::<Duration>() {
+            Ok(wait) if wait.as_secs() < 60 => {
+                Err(format!("`app.max_wait` must be at least 1m (got `{text}`)"))
+            }
+            Ok(wait) if wait.as_secs() <= CENTURY => Ok(()),
+            Ok(_) | Err(DurationError::TooLarge(_)) => Err(too_long()),
+            Err(e) => Err(format!("`app.max_wait`: {e}")),
         }
     }
 

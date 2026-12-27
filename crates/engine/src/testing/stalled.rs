@@ -2,8 +2,8 @@
 //! the database is unreachable, or fails chosen calls.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use apollo_domain::judgement::Judgement;
@@ -15,14 +15,16 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
-    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskInput,
-    TaskPage, TaskQuery, TaskRef, Update,
+    CancelAsked, Claim, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor, FreeEnd,
+    Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge, NewTask, Node,
+    OverdueTask, OwnerScope, PendingEvent, Renewed, RequestMatch, SeenNode, SharedKey, SourceHead,
+    SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update, WaitingCount,
+    WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
-    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
-    TaskRefStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LineStore, NodeStore, OutboxStore,
+    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
+    TaskInputStore, TaskRefStore, TaskStore,
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
@@ -32,14 +34,21 @@ use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 pub struct Stalled {
     pub inner: Arc<dyn Storage>,
     gate: Arc<Gate>,
-    /// Reported as shared, whatever `inner` is.
-    shared: bool,
+    /// Reported as one that several mains use, whatever `inner` is.
+    several_mains: bool,
 }
 
 /// What a [`Stalled`] store and its [`StallGate`] share.
 struct Gate {
     open: tokio::sync::watch::Sender<bool>,
-    calls: AtomicUsize,
+    /// Every call so far, as a line (see [`StallGate::lines`]).
+    lines: std::sync::Mutex<Vec<String>>,
+    /// See [`StallGate::land_late`].
+    late: std::sync::atomic::AtomicBool,
+    /// See [`StallGate::lose_answer_of_store`].
+    store_answer_lost: std::sync::atomic::AtomicBool,
+    /// What every `waiting` asked for.
+    looks: std::sync::Mutex<Vec<LineQuery>>,
     /// Shut the gate once this call has run, holding its answer or not (see
     /// [`StallGate::shut_after`]).
     shut_after: std::sync::Mutex<Option<(&'static str, bool)>>,
@@ -48,7 +57,8 @@ struct Gate {
     held_calls: tokio::sync::watch::Sender<Vec<&'static str>>,
     /// Calls of this name (for this model, if one is named) that go through,
     /// then calls that fail (see [`StallGate::fail_call`]).
-    failing: std::sync::Mutex<Option<Failing>>,
+    /// At most one for each call.
+    failing: std::sync::Mutex<Vec<Failing>>,
 }
 
 /// Which calls a [`Stalled`] store fails (see [`StallGate::fail_call`]).
@@ -75,12 +85,23 @@ impl StallGate {
     pub fn is_shut(&self) -> bool {
         !*self.0.open.borrow()
     }
-    /// Calls made to the store so far (`shared` aside), waiting or not.
+    /// Calls made to the store so far (`several_mains` aside), waiting or not.
     pub fn calls(&self) -> usize {
-        self.0.calls.load(Ordering::SeqCst)
+        self.0.lines.lock().unwrap().len()
+    }
+    /// The calls counted by [`StallGate::calls`], in order: each the name of
+    /// its [`Storage`] method, a `write_batch` with the state it gives each
+    /// step (`write_batch vit=done`).
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lines.lock().unwrap().clone()
+    }
+    /// What each look at the line asked for since the last time this was asked,
+    /// in order.
+    pub fn take_looks(&self) -> Vec<LineQuery> {
+        std::mem::take(&mut *self.0.looks.lock().unwrap())
     }
     /// Shut the gate as soon as the next `call` (a [`Storage`] method, by
-    /// name, such as `"claim_task"`) has run on `inner`: the calls after it
+    /// name, such as `"store_task"`) has run on `inner`: the calls after it
     /// wait. With `hold_answer` its own answer waits too, as when a write
     /// lands but its answer is late.
     pub fn shut_after(&self, call: &'static str, hold_answer: bool) {
@@ -100,6 +121,17 @@ impl StallGate {
             }
         });
     }
+    /// A held `take` lands once it is let through, also when its caller gave up
+    /// waiting for it, as one on its way to the database does.
+    pub fn land_late(&self) {
+        self.0.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The next `store_task` lands, and then the connection breaks before its
+    /// answer.
+    pub fn lose_answer_of_store(&self) {
+        let lost = &self.0.store_answer_lost;
+        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     /// Lets every held call through.
     pub fn release_call(&self) {
         self.0.held_calls.send_replace(Vec::new());
@@ -111,20 +143,26 @@ impl StallGate {
             .send_modify(|held| held.retain(|h| *h != call));
     }
     /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
-    /// `cache_lookup_many` or `passthrough`) through, then fail the `fail`
-    /// after them, as when the database drops the connection.
+    /// `cache_lookup_many`, `passthrough`, `revision`, `results`, `waiting`,
+    /// `take`, `free`, `renew`, `position`, `uploads_of`, `unfinished_uploads`, `nodes` or
+    /// `put_node`) through, then fail the `fail` after them, as when the database drops the connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
-        *self.0.failing.lock().unwrap() = Some(Failing {
+        self.fail(Failing {
             call,
             model: None,
             pass,
             fail,
         });
     }
+    fn fail(&self, failing: Failing) {
+        let mut all = self.0.failing.lock().unwrap();
+        all.retain(|other| other.call != failing.call);
+        all.push(failing);
+    }
     /// [`StallGate::fail_call`] for the `write_batch` calls holding a result
     /// of `model` only; batches of other models' results are stored.
     pub fn fail_results_of(&self, model: &'static str, pass: usize, fail: usize) {
-        *self.0.failing.lock().unwrap() = Some(Failing {
+        self.fail(Failing {
             call: "write_batch",
             model: Some(model),
             pass,
@@ -142,30 +180,52 @@ impl Drop for StallGate {
     }
 }
 
+impl Gate {
+    /// Whether the call `name` fails, one more of it gone.
+    fn fails(&self, name: &str, models: &[&str]) -> bool {
+        let mut failing = self.failing.lock().unwrap();
+        match failing.iter_mut().find(|f| f.call == name) {
+            Some(f) if f.model.is_some_and(|m| !models.contains(&m)) => false,
+            Some(f) if f.pass > 0 => {
+                f.pass -= 1;
+                false
+            }
+            Some(f) if f.fail > 0 => {
+                f.fail -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Stalled {
     pub fn new(inner: Arc<dyn Storage>) -> (Self, StallGate) {
         let (open, _) = tokio::sync::watch::channel(true);
         let gate = Arc::new(Gate {
             open,
-            calls: AtomicUsize::new(0),
+            lines: std::sync::Mutex::default(),
+            late: std::sync::atomic::AtomicBool::new(false),
+            store_answer_lost: std::sync::atomic::AtomicBool::new(false),
+            looks: std::sync::Mutex::default(),
             shut_after: std::sync::Mutex::new(None),
             held_calls: tokio::sync::watch::channel(Vec::new()).0,
-            failing: std::sync::Mutex::new(None),
+            failing: std::sync::Mutex::default(),
         });
         let stalled = Self {
             inner,
             gate: Arc::clone(&gate),
-            shared: false,
+            several_mains: false,
         };
         (stalled, StallGate(gate))
     }
 
-    /// [`Stalled::new`], reported as a shared database (so an engine on it
+    /// [`Stalled::new`], reported as a database of several mains (so an engine on it
     /// renews its leases), whatever `inner` is.
     pub fn new_shared(inner: Arc<dyn Storage>) -> (Self, StallGate) {
         let (stalled, gate) = Self::new(inner);
         let stalled = Self {
-            shared: true,
+            several_mains: true,
             ..stalled
         };
         (stalled, gate)
@@ -178,7 +238,16 @@ impl Stalled {
 
     /// `call`, the method `name`, once the gate is open.
     async fn call<T>(&self, name: &'static str, call: impl std::future::Future<Output = T>) -> T {
-        self.gate.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(name);
+        self.answer(name, call).await
+    }
+
+    fn record(&self, line: impl Into<String>) {
+        self.gate.lines.lock().unwrap().push(line.into());
+    }
+
+    /// [`Stalled::call`], recorded already.
+    async fn answer<T>(&self, name: &'static str, call: impl std::future::Future<Output = T>) -> T {
         let mut held = self.gate.held_calls.subscribe();
         let _ = held.wait_for(|held| !held.contains(&name)).await;
         self.until_open().await;
@@ -201,42 +270,38 @@ impl Stalled {
     }
 
     /// [`Stalled::call`], or an error when [`StallGate::fail_call`] says so.
-    /// `models` are the models whose results the call stores, if any.
+    /// It is recorded as `line`; `models` are the models whose results it
+    /// stores, if any.
     async fn failable<T>(
-        &self, name: &'static str, models: &[&str],
+        &self, name: &'static str, line: &str, models: &[&str],
         call: impl std::future::Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
-        let fails = match &mut *self.gate.failing.lock().unwrap() {
-            Some(f) if f.call != name || f.model.is_some_and(|m| !models.contains(&m)) => false,
-            Some(f) if f.pass > 0 => {
-                f.pass -= 1;
-                false
-            }
-            Some(f) if f.fail > 0 => {
-                f.fail -= 1;
-                true
-            }
-            _ => false,
-        };
-        if fails {
-            self.gate.calls.fetch_add(1, Ordering::SeqCst);
+        self.record(line);
+        if self.gate.fails(name, models) {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
-        self.call(name, call).await
+        self.answer(name, call).await
     }
 }
 
 #[async_trait::async_trait]
 impl TaskStore for Stalled {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<(), StorageError> {
-        self.call(
-            "create_task",
-            self.inner.create_task(task, input, judge, lease, pin),
-        )
-        .await
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&Lease<'_>>,
+    ) -> Result<Duration, StorageError> {
+        let stored = self
+            .call(
+                "store_task",
+                self.inner.store_task(task, input, judge, new, lease),
+            )
+            .await;
+        let lost = &self.gate.store_answer_lost;
+        if lost.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            stored?;
+            return Err(StorageError::Unanswered("Connection reset".into()));
+        }
+        stored
     }
     async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {
         self.call("get_task", self.inner.get_task(id)).await
@@ -257,16 +322,7 @@ impl TaskStore for Stalled {
         self.call("count_tasks_by_state", self.inner.count_tasks_by_state())
             .await
     }
-    async fn set_task_state(
-        &self, id: &str, state: TaskState, fence: Fence<'_>,
-    ) -> Result<bool, StorageError> {
-        self.call(
-            "set_task_state",
-            self.inner.set_task_state(id, state, fence),
-        )
-        .await
-    }
-    async fn request_cancel(&self, id: &str) -> Result<bool, StorageError> {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         self.call("request_cancel", self.inner.request_cancel(id))
             .await
     }
@@ -300,8 +356,13 @@ impl TaskInputStore for Stalled {
     async fn passthrough(
         &self, task_id: &str,
     ) -> Result<Option<BTreeMap<String, String>>, StorageError> {
-        self.failable("passthrough", &[], self.inner.passthrough(task_id))
-            .await
+        self.failable(
+            "passthrough",
+            "passthrough",
+            &[],
+            self.inner.passthrough(task_id),
+        )
+        .await
     }
 }
 
@@ -394,7 +455,8 @@ impl RevisionStore for Stalled {
             .await
     }
     async fn revision(&self, hash: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        self.call("revision", self.inner.revision(hash)).await
+        self.failable("revision", "revision", &[], self.inner.revision(hash))
+            .await
     }
 }
 
@@ -404,8 +466,13 @@ impl ResultStore for Stalled {
         &self, task_id: &str, fence: Fence<'_>, updates: &[(Slot, Update)],
     ) -> Result<bool, StorageError> {
         let models: Vec<&str> = updates.iter().map(|(_, u)| u.model.as_str()).collect();
+        let states: Vec<String> = updates
+            .iter()
+            .map(|(Slot::Unit { step, .. }, u)| format!("{step}={}", u.state.as_str()))
+            .collect();
         self.failable(
             "write_batch",
+            &format!("write_batch {}", states.join(" ")),
             &models,
             self.inner.write_batch(task_id, fence, updates),
         )
@@ -421,7 +488,8 @@ impl ResultStore for Stalled {
         .await
     }
     async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>, StorageError> {
-        self.call("results", self.inner.results(task_id)).await
+        self.failable("results", "results", &[], self.inner.results(task_id))
+            .await
     }
 }
 
@@ -440,34 +508,180 @@ impl SampleStore for Stalled {
     async fn load_samples(
         &self, task_id: &str, slot: &Slot,
     ) -> Result<Vec<(Sample, Option<String>)>, StorageError> {
-        self.failable("load_samples", &[], self.inner.load_samples(task_id, slot))
-            .await
+        self.failable(
+            "load_samples",
+            "load_samples",
+            &[],
+            self.inner.load_samples(task_id, slot),
+        )
+        .await
     }
 }
 
 #[async_trait::async_trait]
-impl LeaseStore for Stalled {
-    fn shared(&self) -> bool {
-        self.shared || self.inner.shared()
+impl LineStore for Stalled {
+    fn several_mains(&self) -> bool {
+        self.several_mains || self.inner.several_mains()
     }
-    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
-        self.call("claimable_tasks", self.inner.claimable_tasks(query))
+    async fn waiting(&self, query: &LineQuery) -> Result<LineView, StorageError> {
+        self.gate.looks.lock().unwrap().push(query.clone());
+        self.failable("waiting", "waiting", &[], self.inner.waiting(query))
             .await
     }
-    async fn claim_task(
-        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
+    async fn still_waiting(
+        &self, tasks: &[(String, i64)],
+    ) -> Result<Vec<(String, i64)>, StorageError> {
+        self.call("still_waiting", self.inner.still_waiting(tasks))
+            .await
+    }
+    async fn take(
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>, StorageError> {
-        self.call("claim_task", self.inner.claim_task(id, lease, mode, grace))
+        if self.gate.late.load(std::sync::atomic::Ordering::SeqCst) {
+            self.record("take");
+            let mut held = self.gate.held_calls.subscribe();
+            let inner = Arc::clone(&self.inner);
+            let (task, token) = (task.clone(), lease.token.to_string());
+            let (holder, ttl) = (lease.holder.clone(), lease.ttl);
+            let take = tokio::spawn(async move {
+                let _ = held.wait_for(|held| !held.contains(&"take")).await;
+                let lease = Lease {
+                    token: &token,
+                    holder: &holder,
+                    ttl,
+                };
+                inner.take(&task, &lease, started).await
+            });
+            return take.await.expect("the take");
+        }
+        self.failable("take", "take", &[], self.inner.take(task, lease, started))
             .await
     }
-    async fn renew_claims(
-        &self, held: &[Held], ttl: Duration,
-    ) -> Result<Vec<Renewal>, StorageError> {
-        self.call("renew_claims", self.inner.renew_claims(held, ttl))
+    async fn take_to_end(
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
+    ) -> Result<Option<Claim>, StorageError> {
+        self.call("take_to_end", self.inner.take_to_end(task, lease, reason))
             .await
     }
-    async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
-        self.call("release_claims", self.inner.release_claims(held))
+    async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>, StorageError> {
+        self.failable("renew", "renew", &[], self.inner.renew(held, ttl))
+            .await
+    }
+    async fn start(&self, id: &str, token: &str) -> Result<bool, StorageError> {
+        self.call("start", self.inner.start(id, token)).await
+    }
+    async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd, StorageError> {
+        self.failable("free", "free", &[], self.inner.free(id, token, freed))
+            .await
+    }
+    async fn move_claim(
+        &self, id: &str, token: &str, lease: &Lease<'_>,
+    ) -> Result<bool, StorageError> {
+        self.call("move_claim", self.inner.move_claim(id, token, lease))
+            .await
+    }
+    async fn lapsed(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<LapsedTask>, StorageError> {
+        self.call("lapsed", self.inner.lapsed(after, limit)).await
+    }
+    async fn overdue(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<OverdueTask>, StorageError> {
+        self.call("overdue", self.inner.overdue(after, limit)).await
+    }
+    async fn cancelled_waiting(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>, StorageError> {
+        self.call(
+            "cancelled_waiting",
+            self.inner.cancelled_waiting(after, limit),
+        )
+        .await
+    }
+    async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>, StorageError> {
+        self.call("waiting_kinds", self.inner.waiting_kinds()).await
+    }
+    async fn waiting_of(
+        &self, revision: &str, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>, StorageError> {
+        self.call("waiting_of", self.inner.waiting_of(revision, after, limit))
+            .await
+    }
+    async fn tied_to_gone(
+        &self, alive: &[String], after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<TiedTask>, StorageError> {
+        self.call("tied_to_gone", self.inner.tied_to_gone(alive, after, limit))
+            .await
+    }
+    async fn held_by_mains(&self) -> Result<Vec<HeldClaim>, StorageError> {
+        self.call("held_by_mains", self.inner.held_by_mains()).await
+    }
+    async fn retie_all(&self, name: &str) -> Result<u64, StorageError> {
+        self.call("retie_all", self.inner.retie_all(name)).await
+    }
+    async fn waiting_counts(&self, limit: u32) -> Result<Vec<WaitingCount>, StorageError> {
+        self.call("waiting_counts", self.inner.waiting_counts(limit))
+            .await
+    }
+    async fn unfinished_of(&self, judge: &JudgeName, limit: u32) -> Result<u32, StorageError> {
+        self.call("unfinished_of", self.inner.unfinished_of(judge, limit))
+            .await
+    }
+    async fn waiting_of_judge(&self, judge: &JudgeName, limit: u32) -> Result<u32, StorageError> {
+        self.call(
+            "waiting_of_judge",
+            self.inner.waiting_of_judge(judge, limit),
+        )
+        .await
+    }
+    async fn held_by(&self, name: &str) -> Result<u32, StorageError> {
+        self.call("held_by", self.inner.held_by(name)).await
+    }
+    async fn claims_of(&self, name: &str) -> Result<Vec<HeldClaim>, StorageError> {
+        self.call("claims_of", self.inner.claims_of(name)).await
+    }
+    async fn position(&self, id: &str) -> Result<u32, StorageError> {
+        self.failable("position", "position", &[], self.inner.position(id))
+            .await
+    }
+    async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>, StorageError> {
+        self.failable("uploads_of", "uploads_of", &[], self.inner.uploads_of(name))
+            .await
+    }
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>, StorageError> {
+        self.failable(
+            "unfinished_uploads",
+            "unfinished_uploads",
+            &[],
+            self.inner.unfinished_uploads(),
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
+impl NodeStore for Stalled {
+    async fn put_node(&self, node: &Node) -> Result<bool, StorageError> {
+        self.failable("put_node", "put_node", &[], self.inner.put_node(node))
+            .await
+    }
+    async fn join_node(&self, node: &Node) -> Result<(), StorageError> {
+        self.call("join_node", self.inner.join_node(node)).await
+    }
+    async fn stop_node(&self, name: &str, process: &str) -> Result<bool, StorageError> {
+        self.call("stop_node", self.inner.stop_node(name, process))
+            .await
+    }
+    async fn nodes(&self) -> Result<Vec<SeenNode>, StorageError> {
+        self.failable("nodes", "nodes", &[], self.inner.nodes())
+            .await
+    }
+    async fn check_form(&self) -> Result<(), StorageError> {
+        self.call("check_form", self.inner.check_form()).await
+    }
+    async fn remove_old_nodes(&self) -> Result<u64, StorageError> {
+        self.call("remove_old_nodes", self.inner.remove_old_nodes())
             .await
     }
 }
@@ -535,6 +749,7 @@ impl CacheStore for Stalled {
         &self, content_hashes: &[String], model: &str, sr1: &str, fresh_after: i64,
     ) -> Result<BTreeMap<String, Value>, StorageError> {
         self.failable(
+            "cache_lookup_many",
             "cache_lookup_many",
             &[model],
             self.inner

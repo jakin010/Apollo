@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use apollo_config::{ModelConfig, StrategyConfig};
@@ -7,35 +7,38 @@ use apollo_domain::plan::{Plan, Step, StepName, ValueRef};
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{StepResult, StepState, Task};
 use apollo_domain::value::{Classification, Value};
-use apollo_domain::{ErrorKind, OutputKind, TaskError};
+use apollo_domain::{OutputKind, TaskError};
+use apollo_storage::StorageError;
 use apollo_storage::dto::Update;
-use apollo_storage::store::Storage;
-use apollo_storage::{Fence, StorageError};
 
 use super::cache::{CacheWrite, ContentCache};
+use super::faults::{Fault, Faults};
 use super::judge_run::ScreenedSubject;
 use super::part_run::{Fetched, PartRun};
 use super::retry::Retry;
 use super::run_services::RunServices;
+use super::run_store::{RunStore, Written};
 use super::scan::{ScanCheckpoint, SegmentScan};
 use super::step::{ClassifyStep, ReadStep};
 use super::stop_if::StopIfGate;
+use super::upload_source::UploadSource;
 use crate::error::EngineError;
 use crate::ext::StepResultExt;
 use crate::live::Live;
 
 /// One run of a task's compiled plan over part 0 of its input: the plan of
 /// the task's stored revision, run stage by stage on `live`'s workers, the
-/// steps of a stage at the same time. Every result is written under `fence`;
-/// once a write finds the claim gone, the run stops without writing more.
+/// steps of a stage at the same time. Once a write to `store` finds the claim
+/// gone, the run stops without writing more.
 pub(super) struct PlanRun<'a> {
-    store: &'a dyn Storage,
+    store: &'a dyn RunStore,
+    /// None computes every step.
+    cache: Option<ContentCache<'a>>,
     live: &'a Live,
     task: &'a Task,
-    fence: Fence<'a>,
     cancel: &'a CancelToken,
-    /// Where the server stages uploads.
-    uploads: &'a Path,
+    uploads: UploadSource,
+    faults: Faults,
     services: &'a RunServices,
 }
 
@@ -53,6 +56,12 @@ pub(crate) enum RunEnd {
     /// A step failed: the stages after its own were not run, and their slots
     /// not written.
     Failed(TaskError),
+    /// Its holders crashed too often, and the last one's claim has run out. A
+    /// holder that renewed it since keeps the task.
+    Crashed(TaskError),
+    /// Nobody can run it any more, or its holders crashed too often and none is
+    /// left.
+    Unrunnable(TaskError),
     Cancelled,
     /// The task's deadline passed, which the error names.
     Expired(TaskError),
@@ -62,18 +71,24 @@ pub(crate) enum RunEnd {
 
 impl<'a> PlanRun<'a> {
     pub(super) fn new(
-        store: &'a dyn Storage, live: &'a Live, task: &'a Task, fence: Fence<'a>,
-        cancel: &'a CancelToken, uploads: &'a Path, services: &'a RunServices,
+        store: &'a dyn RunStore, live: &'a Live, task: &'a Task, cancel: &'a CancelToken,
+        uploads: UploadSource, faults: Faults, services: &'a RunServices,
     ) -> Self {
         Self {
             store,
+            cache: None,
             live,
             task,
-            fence,
             cancel,
             uploads,
+            faults,
             services,
         }
+    }
+
+    pub(super) fn with_cache(mut self, cache: Option<ContentCache<'a>>) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// Runs the plan's stages in order over part 0. Steps an earlier run
@@ -84,37 +99,29 @@ impl<'a> PlanRun<'a> {
     /// steps of every later stage. A step that failed or was cancelled ends
     /// the run after its stage, with the later stages' slots unwritten.
     ///
-    /// With the content cache on (the config's `[cache]`, and a profile that
-    /// uses it), a step whose value is cached for what it reads is not run,
-    /// and the values made are cached once their results are written. When
-    /// every unfinished step resolves through the part's URL (the URL fast
-    /// path, for plans without `stop_if`), their results are written in one
-    /// batch and nothing is downloaded.
+    /// With a content cache, a step whose value is cached for what it reads
+    /// is not run, and the values made are cached once their results are
+    /// written. When every unfinished step resolves through the part's URL
+    /// (the URL fast path, for plans without `stop_if`), their results are
+    /// written in one batch and nothing is downloaded.
     ///
     /// A step whose store failed under it (a frame scan's checkpoint that
     /// can't be read) ends the run with that error, its stage's results
     /// unwritten, so the scheduler tries the run again.
     pub(super) async fn run(&self) -> Result<RunEnd, EngineError> {
-        let plan = self.plan().await?;
-        let task_id = self.task.id.as_str();
-        let stored = self.store.task_input(task_id).await?;
-        let input = stored
-            .as_ref()
-            .and_then(|stored| stored.input.as_input())
-            .ok_or_else(|| {
-                EngineError::Precondition(format!("task `{task_id}` has no stored input"))
-            })?;
+        let plan = self.store.plan().await?;
+        let input = self.store.input().await?;
         let mut part = PartRun::new(
-            task_id,
+            &self.task.id,
             Unit::Part(0),
-            input,
+            &input,
             self.live,
-            self.uploads,
+            &self.uploads,
             self.cancel,
             self.services,
         );
-        part.resume(&plan, self.store.results(task_id).await?);
-        let cache = ContentCache::for_part(self.store, self.live, self.task, self.fence, input);
+        part.resume(&plan, self.store.results().await?);
+        let cache = self.cache.as_ref().map(|cache| cache.for_input(&input));
         if let Some(cache) = &cache
             && let Some(end) = self.url_fast_path(&plan, &part, cache).await?
         {
@@ -132,7 +139,7 @@ impl<'a> PlanRun<'a> {
                 .collect();
             if !todo.is_empty() {
                 let running: Vec<StepResult> = todo.iter().map(|step| part.running(step)).collect();
-                if !self.write(&plan, &running).await? {
+                if self.write(&plan, &running).await? == Written::Gone {
                     return Ok(RunEnd::Lost);
                 }
                 let (results, writes): (Vec<StepResult>, Vec<CacheWrite>) =
@@ -145,7 +152,7 @@ impl<'a> PlanRun<'a> {
                     .collect::<Result<Vec<_>, EngineError>>()?
                     .into_iter()
                     .unzip();
-                if !self.write(&plan, &results).await? {
+                if self.write(&plan, &results).await? == Written::Gone {
                     return Ok(RunEnd::Lost);
                 }
                 // Cached only once their results are stored under the claim.
@@ -168,7 +175,7 @@ impl<'a> PlanRun<'a> {
                     .filter(|step| !part.is_finished(&step.name))
                     .map(|step| gate.skipped(part.queued(step)))
                     .collect();
-                if !skipped.is_empty() && !self.write(&plan, &skipped).await? {
+                if !skipped.is_empty() && self.write(&plan, &skipped).await? == Written::Gone {
                     return Ok(RunEnd::Lost);
                 }
                 return Ok(RunEnd::Done {
@@ -211,7 +218,7 @@ impl<'a> PlanRun<'a> {
         if results.is_empty() {
             return Ok(None);
         }
-        if !self.write(plan, &results).await? {
+        if self.write(plan, &results).await? == Written::Gone {
             return Ok(Some(RunEnd::Lost));
         }
         self.services.cache_hits(results.len() as u64);
@@ -219,53 +226,32 @@ impl<'a> PlanRun<'a> {
         Ok(Some(RunEnd::Done { stopped_by: None }))
     }
 
-    /// The compiled plan stored under the task's revision.
-    pub(super) async fn plan(&self) -> Result<Plan, EngineError> {
-        let revision = self.task.revision.as_str();
-        let bytes = self.store.revision(revision).await?.ok_or_else(|| {
-            EngineError::Precondition(format!(
-                "task `{}` runs the plan revision `{revision}`, which is not stored",
-                self.task.id
-            ))
-        })?;
-        serde_json::from_slice(&bytes).map_err(|e| {
-            EngineError::Storage(StorageError::Corrupt(format!(
-                "the plan revision `{revision}`: {e}"
-            )))
-        })
+    /// The models that `plan` still has to run, by stage; none when every step
+    /// is finished.
+    pub(super) async fn unfinished_models(&self, plan: &Plan) -> Result<Vec<String>, EngineError> {
+        let stored = self.stored(plan).await?;
+        Ok(plan
+            .stages
+            .iter()
+            .flat_map(|stage| stage.unfinished(|name| stored.get(name)))
+            .map(|step| step.model.to_string())
+            .collect())
     }
 
-    /// A model that a step of `plan` not finished yet needs and this run's
-    /// snapshot lacks: the run would fail that step here, though an instance
-    /// configured with it could run it. `None` when every such model is
-    /// here. The stored results are read only when a model is missing.
-    pub(super) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
-        let missing: Vec<&Step> = plan
-            .steps()
-            .filter(|step| self.live.worker(step.model.as_str()).is_err())
-            .collect();
-        if missing.is_empty() {
-            return Ok(None);
-        }
-        let stored = self.store.results(&self.task.id).await?;
-        let finished = |step: &Step| {
-            stored.iter().any(|(slot, update)| {
-                let Slot::Unit { unit, step: name } = slot;
-                *unit == Unit::Part(0)
-                    && name == &step.name
-                    && update.state.is_finished()
-                    && update.model == step.model
-            })
-        };
-        Ok(missing
+    /// The stored results of the steps of `plan` over part 0.
+    async fn stored(&self, plan: &Plan) -> Result<BTreeMap<StepName, StepResult>, EngineError> {
+        let stored = self.store.results().await?;
+        Ok(stored
             .into_iter()
-            .find(|step| !finished(step))
-            .map(|step| step.model.to_string()))
+            .filter_map(|(Slot::Unit { unit, step }, update)| {
+                let of_plan = plan.step(&step).filter(|_| unit == Unit::Part(0))?;
+                Some((step, StepResult::from_stored(unit, of_plan, update)))
+            })
+            .collect())
     }
 
-    /// Writes `results` in one batch under the run's fence; whether the
-    /// claim still held.
-    async fn write(&self, plan: &Plan, results: &[StepResult]) -> Result<bool, EngineError> {
+    /// Writes `results` in one batch.
+    async fn write(&self, plan: &Plan, results: &[StepResult]) -> Result<Written, EngineError> {
         let updates: Vec<_> = results
             .iter()
             .map(|result| {
@@ -273,10 +259,7 @@ impl<'a> PlanRun<'a> {
                 (result.slot(), Update::new(result, from_model))
             })
             .collect();
-        Ok(self
-            .store
-            .write_batch(&self.task.id, self.fence, &updates)
-            .await?)
+        self.store.write(&updates).await
     }
 
     /// `step`'s finished result: done with its value, failed with the error,
@@ -331,8 +314,9 @@ impl<'a> PlanRun<'a> {
             // the step cancelled.
             _ if self.cancel.is_cancelled() => result.state = StepState::Cancelled,
             error => {
+                let Fault::Stored(error) = error.sorted_by(self.faults);
                 result.state = StepState::Failed;
-                result.error = Some(error.into_task_error());
+                result.error = Some(error);
             }
         }
         Ok((result, CacheWrite::Nothing))
@@ -352,9 +336,9 @@ impl<'a> PlanRun<'a> {
     /// content, or the text an earlier step read off a still (none when
     /// blank, or read off a video). A value `cache` holds for that hash is
     /// taken without loading the model.
-    async fn output(
-        &self, part: &PartRun<'_>, step: &Step, cache: Option<&ContentCache<'_>>,
-    ) -> Result<StepOutput, StepError> {
+    async fn output<'p>(
+        &self, part: &'p PartRun<'_>, step: &Step, cache: Option<&ContentCache<'_>>,
+    ) -> Result<StepOutput, StepError<'p>> {
         let label = step.model.as_str();
         match &step.from {
             ValueRef::Input => {
@@ -369,10 +353,10 @@ impl<'a> PlanRun<'a> {
                 let (handle, shape, model) =
                     self.services.load(self.live, label, self.cancel).await?;
                 let reads_text = model.architecture.output() == OutputKind::Text;
-                // One copy of a database list for the whole step (every frame
+                // One version of a database list for the whole step (every frame
                 // of a scan), taken once the worker loaded with the config
                 // that says whether its hashes are left for it.
-                let list = self.services.run_list(model, label)?;
+                let list = self.services.list_matcher(model, label)?;
                 let value = match fetched {
                     Fetched::Image { still, .. } if reads_text => {
                         ReadStep::new(label, model, &handle, self.cancel)
@@ -382,7 +366,7 @@ impl<'a> PlanRun<'a> {
                     Fetched::Image { still, .. } => {
                         ClassifyStep::new(label, model, &handle, shape, self.cancel)
                             .keeping_every_score(self.task.profile.keeps_every_score())
-                            .matching(list.as_ref())
+                            .matching(list.as_deref())
                             .image(still)
                             .await?
                     }
@@ -409,7 +393,7 @@ impl<'a> PlanRun<'a> {
                         let end = ClassifyStep::new(label, model, &handle, shape, self.cancel)
                             .with_services(self.services)
                             .keeping_every_score(self.task.profile.keeps_every_score())
-                            .matching(list.as_ref())
+                            .matching(list.as_deref())
                             .video(
                                 video,
                                 strategy,
@@ -496,16 +480,14 @@ impl<'a> PlanRun<'a> {
         }
     }
 
-    /// Where `step`'s frame scan keeps its frames between runs, under the
-    /// run's fence: none when its model has no `mr1`.
+    /// Where `step`'s frame scan keeps its frames between runs: none when its
+    /// model has no `mr1`.
     fn checkpoint(&self, part: &PartRun<'_>, step: &Step) -> Option<ScanCheckpoint<'a>> {
         let mr1 = self.live.workers.mr1(step.model.as_str())?;
         Some(ScanCheckpoint::new(
             self.store,
-            &self.task.id,
             part.queued(step).slot(),
             mr1,
-            self.fence,
         ))
     }
 
@@ -561,16 +543,17 @@ impl StepOutput {
 
 /// Why a step gave no value: its part's content couldn't be fetched, or its
 /// model failed.
-enum StepError {
-    Fetch(TaskError),
+enum StepError<'p> {
+    /// The part's, which every step that reads it shares.
+    Fetch(&'p EngineError),
     Engine(EngineError),
 }
 
-impl StepError {
+impl StepError<'_> {
     /// Whether the run's cancel stopped the step, in its fetch or its model.
     fn is_cancel(&self) -> bool {
         match self {
-            Self::Fetch(error) => error.kind == ErrorKind::Cancelled,
+            Self::Fetch(error) => matches!(error, EngineError::Cancelled),
             Self::Engine(error) => matches!(error, EngineError::Cancelled),
         }
     }
@@ -598,15 +581,15 @@ impl StepError {
         }
     }
 
-    fn into_task_error(self) -> TaskError {
+    fn sorted_by(&self, faults: Faults) -> Fault {
         match self {
-            Self::Fetch(error) => error,
-            Self::Engine(error) => error.to_model_error(),
+            Self::Fetch(error) => faults.of_fetch(error),
+            Self::Engine(error) => faults.of_step(error),
         }
     }
 }
 
-impl From<EngineError> for StepError {
+impl From<EngineError> for StepError<'_> {
     fn from(error: EngineError) -> Self {
         Self::Engine(error)
     }

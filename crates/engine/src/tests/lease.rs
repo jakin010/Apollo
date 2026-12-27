@@ -10,10 +10,10 @@ use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind, TaskState};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
+use apollo_storage::Fence;
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
 
 use crate::lifecycle::Engine;
 use crate::testing::config::{CLASSIFY, GATED, config_in};
@@ -28,8 +28,7 @@ const WAIT: Duration = Duration::from_secs(60);
 const CRASHED: &str = "crashed";
 
 /// The handle over `toml` on `store`, `scratch`'s database, with a
-/// one-second lease: renewals every third of a second, and a takeover pass
-/// as often once recovery starts it.
+/// one-second lease: renewals every third of a second.
 fn engine(folders: &TinyFolders, scratch: &Scratch, toml: &str, store: Arc<dyn Storage>) -> Engine {
     let mut config: Config = config_in(folders.dir(), folders.models(), toml);
     config.database = scratch.database();
@@ -41,7 +40,7 @@ fn engine(folders: &TinyFolders, scratch: &Scratch, toml: &str, store: Arc<dyn S
 /// it over an image staged in the handle's upload folder, claimed with
 /// `lease` (none: nobody holds it).
 async fn plant(
-    engine: &Engine, store: &dyn Storage, id: &str, plan: &str, lease: Option<&Lease<'_>>,
+    engine: &Engine, store: &dyn Storage, id: &str, plan: &str, lease: Option<&PlantedLease<'_>>,
 ) -> Task {
     let plan = engine.live().catalog.plan(plan).unwrap().unwrap();
     let bytes = serde_json::to_vec(&plan).unwrap();
@@ -67,7 +66,7 @@ async fn renewals_that_answer_keep_a_run_going_past_its_lease() {
         plant(&engine, store.as_ref(), "kept", "classify", None).await;
         // Its run waits at its first write of results.
         gate.hold_call("write_batch");
-        assert_eq!(engine.recover().await.unwrap(), 1, "{name}");
+        assert_eq!(engine.recover().await.unwrap(), 0, "{name}");
         let inspect = engine.inspect();
 
         // Three leases on, its renewals still hold the claim.
@@ -75,7 +74,7 @@ async fn renewals_that_answer_keep_a_run_going_past_its_lease() {
         assert_eq!(inspect.run_lost("kept"), Some(false), "{name}");
         let (holder, ahead) = scratch.lease("kept").await;
         assert!(
-            holder.is_some_and(|holder| holder.starts_with(engine.node())),
+            holder.is_some_and(|holder| holder.starts_with(&format!("main:{}", engine.node()))),
             "{name}"
         );
         assert!(ahead, "{name}: the lease ran out");
@@ -96,11 +95,11 @@ async fn a_task_whose_lease_lapsed_is_rerun_keeping_the_steps_it_had_finished() 
     let (_, folders) = TinyLive::new("").into_shared();
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let name = scratch.name();
-        // A shared database, where only a takeover takes a lapsed lease.
+        // A shared database, where only the clean-up frees a lapsed claim.
         let (store, _gate) = Stalled::new_shared(scratch.store());
         let store: Arc<dyn Storage> = Arc::new(store);
         let engine = engine(&folders, scratch, GATED, Arc::clone(&store));
-        let crashed = Lease::new(CRASHED, "node-gone", "process-0", WAIT);
+        let crashed = PlantedLease::new(CRASHED, "node-gone", "process-0", WAIT);
         let task = plant(&engine, store.as_ref(), "rerun", "gated", Some(&crashed)).await;
         // The crashed run finished `first`, with a score under its gate.
         let plan = engine.live().catalog.plan("gated").unwrap().unwrap();
@@ -125,9 +124,8 @@ async fn a_task_whose_lease_lapsed_is_rerun_keeping_the_steps_it_had_finished() 
         );
         scratch.expire_lease("rerun", Duration::from_secs(1)).await;
 
-        // Recovery starts the takeover loop, which takes the lapsed lease
-        // over once the handle has been in touch with the database for a
-        // lease.
+        // Recovery starts the clean-up, which frees the lapsed claim once the
+        // handle has been in touch with the database for a lease.
         engine.recover().await.unwrap();
         let task = engine.wait_for("rerun", WAIT).await.unwrap().unwrap();
         // Run again, the tiny vit's own `first` would have gated `second`.
@@ -146,8 +144,8 @@ async fn a_task_whose_lease_lapsed_is_rerun_keeping_the_steps_it_had_finished() 
         assert_eq!(results["second"].state, StepState::Done, "{name}");
         assert_eq!(
             scratch.attempts("rerun").await,
-            1,
-            "{name}: the takeover counts an attempt"
+            0,
+            "{name}: a crash after progress doesn't count"
         );
         inspect.idle().await;
         assert_eq!(inspect.in_flight(), 0, "{name}");

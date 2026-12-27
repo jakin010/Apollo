@@ -226,7 +226,7 @@ mod run_list {
     use apollo_domain::{Classification, ListMatch, PerceptualHash, Prediction};
     use apollo_inference::{PdqHash, PdqHashIndex, PdqListEntry};
 
-    use crate::blocklist::RunList;
+    use crate::blocklist::{ListMatcher, RunList};
     use crate::error::EngineError;
 
     /// The stored hash of most results here.
@@ -301,6 +301,49 @@ mod run_list {
 
     const CURRENT: (Option<u64>, Option<&str>) = (Some(5), Some("new"));
     const OLDER: (Option<u64>, Option<&str>) = (Some(4), Some("new"));
+
+    /// A worker's fresh result of `hash`, which it left for the engine to match.
+    fn unmatched(hash: PdqHash) -> Classification {
+        Classification {
+            match_hashes: vec![hash.0],
+            ..stored(hash, (None, None), &[])
+        }
+    }
+
+    #[tokio::test]
+    async fn every_result_of_a_batch_gets_its_own_matches_in_order() {
+        let far = PdqHash([0, 0, 0, u64::MAX]);
+        let out = run_list(&[(STORED, 1), (far, 2)])
+            .match_hashes(vec![
+                unmatched(PdqHash([0, 0, u64::MAX, 0])),
+                unmatched(at(3)),
+                unmatched(far),
+            ])
+            .await
+            .unwrap();
+        // `stored` leaves no hashes to match.
+        assert_eq!(
+            out,
+            [
+                stored(PdqHash([0, 0, u64::MAX, 0]), CURRENT, &[]),
+                stored(at(3), CURRENT, &[(STORED, 1, 3)]),
+                stored(far, CURRENT, &[(far, 2, 0)]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_that_cannot_be_matched_fails_the_batch() {
+        let mut list = run_list(&[(STORED, 1)]);
+        Arc::make_mut(&mut list.model)
+            .categories
+            .insert("three".into(), "three".into());
+        let e = list
+            .match_hashes(vec![unmatched(STORED)])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("'three' is not a number"), "{e:?}");
+    }
 
     #[tokio::test]
     async fn a_result_of_this_list_and_version_is_not_matched_again() {
@@ -439,7 +482,7 @@ mod run_list {
             (two, "has 2 PDQ hashes"),
         ] {
             let e = run_list(&[]).rematch(vec![result]).await.unwrap_err();
-            assert!(matches!(e, EngineError::Inference(_)), "{e:?}");
+            assert!(matches!(e, EngineError::Inference { .. }), "{e:?}");
             let text = e.to_string();
             assert!(text.contains(want), "{text}");
             assert!(!text.contains("nonsense"), "{text}");

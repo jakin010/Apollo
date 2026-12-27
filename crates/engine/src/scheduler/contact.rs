@@ -1,6 +1,10 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use apollo_storage::StorageError;
+
+use crate::error::EngineError;
+
 /// Whether this node has been in touch with the database: since when every
 /// read and write of its claims (task leases and webhook delivery claims)
 /// answered, `None` after one that didn't, and when one last answered. The scheduler and the outbox
@@ -36,6 +40,34 @@ impl Contact {
         if ok {
             times.last_ok = Some(Instant::now());
         }
+    }
+
+    /// `call`, waited for no longer than `limit`, and whether the database
+    /// answered it noted. An answer that says no, or that this Apollo can't
+    /// read, is one too.
+    pub(crate) async fn call<T, E: Into<EngineError>>(
+        &self, limit: Duration, call: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, EngineError> {
+        let answer = match tokio::time::timeout(limit, call).await {
+            Ok(answer) => answer.map_err(Into::into),
+            Err(_) => Err(StorageError::Timeout(limit).into()),
+        };
+        let answered = match &answer {
+            Ok(_) => true,
+            Err(EngineError::Storage(error)) => matches!(
+                error,
+                StorageError::Corrupt(_)
+                    | StorageError::Undecodable(_)
+                    | StorageError::Serde(_)
+                    | StorageError::State(_)
+                    | StorageError::Invalid(_)
+                    | StorageError::Contended(_)
+                    | StorageError::DatabaseTooNew { .. }
+            ),
+            Err(_) => true,
+        };
+        self.connected(answered);
+        answer
     }
 
     /// Since when every call has answered (`None` after one that didn't),

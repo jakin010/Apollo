@@ -12,12 +12,13 @@ pub struct LoadSnapshot {
     pub sampled_at: Option<Instant>,
     /// 0 to 1: how close the instance is to refusing interactive work.
     pub utilization: f64,
-    /// Interactive tasks accepted and not finished.
+    /// The interactive tasks that run here.
     pub in_flight: usize,
     /// `[app].max_pending`; 0 = no limit.
     pub max_pending: usize,
     /// Concurrency slots: all of them, those interactive runs hold, and the
-    /// interactive runs waiting for one.
+    /// interactive tasks that wait in the database for one here or on another
+    /// main.
     pub slots_total: usize,
     pub slots_busy: usize,
     pub slots_waiting: usize,
@@ -41,21 +42,24 @@ pub struct LoadSnapshot {
 /// The bulk work of a sample.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BulkLoad {
-    /// Bulk Classify tasks accepted and not finished; judges have limits of
-    /// their own.
+    /// The bulk Classify tasks that run here; judges have limits of their own.
     pub in_flight: usize,
+    /// The bulk Classify tasks that wait in the database.
+    pub waiting: usize,
     /// `[app].max_pending_bulk`; 0 = no limit.
     pub max_pending: usize,
-    /// The slots that bulk Classify tasks and judges hold, and their runs
-    /// waiting for one.
+    /// The slots that bulk Classify tasks and judges hold, and their tasks
+    /// that wait in the database for one.
     pub slots_busy: usize,
     pub slots_waiting: usize,
 }
 
 impl LoadSnapshot {
-    /// Interactive tasks it would still accept; `None` without a `max_pending`.
+    /// `max_pending` less the interactive tasks that run here or wait: the work
+    /// left until the utilization is 1. `None` without a `max_pending`.
     pub fn free(&self) -> Option<usize> {
-        (self.max_pending > 0).then(|| self.max_pending.saturating_sub(self.in_flight))
+        let work = self.in_flight + self.slots_waiting;
+        (self.max_pending > 0).then(|| self.max_pending.saturating_sub(work))
     }
 
     /// Why it is degraded, from [`DEGRADED`]; empty when it isn't.

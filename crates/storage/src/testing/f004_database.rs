@@ -3,7 +3,7 @@ use surrealdb::IndexedResults;
 use super::{SqliteScratch, SurrealScratch};
 
 /// The SQLite schema as it was at commit `2f840c4`.
-const SQLITE_SCHEMA: &str = r#"
+pub(super) const SQLITE_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks (
     id                TEXT PRIMARY KEY,
     kind              TEXT NOT NULL,
@@ -139,7 +139,7 @@ CREATE INDEX IF NOT EXISTS idx_pdq_entry_reference ON pdq_entry(list, reference)
 "#;
 
 /// The SurrealDB schema as it was at commit `2f840c4`.
-const SURREAL_SCHEMA: &str = r#"
+pub(super) const SURREAL_SCHEMA: &str = r#"
 DEFINE TABLE IF NOT EXISTS auth_key SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS revocation SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS tasks SCHEMALESS;

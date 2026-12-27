@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use apollo_config::Config;
 use apollo_domain::MediaKind;
@@ -11,14 +13,22 @@ use crate::ext::ConfigExt;
 /// (`[app].cache_dir`, else the user's cache folder), never the shared system
 /// temp folder, where another local user could plant or read files. Owner-only
 /// (`0700`) on Unix, made when the first upload is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Uploads {
     dir: PathBuf,
+    /// The uploads of tasks that this main stored or that are tied to it, until
+    /// a sweep finds their file gone. The clones share them. The hourly sweep
+    /// removes only these, so the uploads of another main sharing the folder
+    /// are left alone, also one with another database.
+    known: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl Uploads {
     pub(crate) fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            known: Arc::default(),
+        }
     }
 
     /// The upload folder of `config`: `uploads` in its cache base.
@@ -28,6 +38,17 @@ impl Uploads {
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves the file of `upload` in place for the task that reads it, which
+    /// removes it when it is done, and the sweep when the task ends elsewhere.
+    pub(crate) fn keep(&self, upload: StagedUpload) {
+        self.known().insert(upload.path().to_path_buf());
+        upload.keep();
     }
 
     /// Whether `path` is a file directly in this folder. A task's input path

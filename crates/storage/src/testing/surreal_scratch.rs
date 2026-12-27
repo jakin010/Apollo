@@ -131,6 +131,20 @@ impl SurrealScratch {
         Dump::of_surreal(&self.client).await
     }
 
+    /// The tasks that wait under a claim, or are held without one.
+    pub async fn held_against_the_rule(&self) -> Vec<String> {
+        self.client
+            .query(
+                "SELECT VALUE key FROM tasks
+                 WHERE (state = 'queued' AND (claim != NONE OR claimed_by != NONE))
+                    OR (state = 'processing' AND (claim = NONE OR claimed_by = NONE))",
+            )
+            .await
+            .expect("reading who holds what")
+            .take(0)
+            .expect("reading who holds what")
+    }
+
     /// A task's attempts.
     pub async fn attempts(&self, task_id: &str) -> u32 {
         let attempts: Option<i64> = self
@@ -197,6 +211,117 @@ impl SurrealScratch {
             .take(0)
             .expect("passing a deadline");
         assert_eq!(passed.len(), 1, "the task record");
+    }
+
+    /// Set a task's position in the line to `ago` ago on the database clock, as
+    /// if it had been accepted then.
+    pub async fn set_queued_at(&self, task_id: &str, ago: Duration) {
+        let moved: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET queued_at = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("setting a task's position")
+            .take(0)
+            .expect("setting a task's position");
+        assert_eq!(moved.len(), 1, "the task record");
+    }
+
+    /// Break the stored results of a task, so that they can't be read.
+    pub async fn break_results(&self, task_id: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query("UPDATE results SET triggered = '[1,' WHERE task_id = $id RETURN VALUE true")
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("breaking a task's results")
+            .take(0)
+            .expect("breaking a task's results");
+        assert!(!broken.is_empty(), "the task's results");
+    }
+
+    /// Break the record of a task, so that it can't be read as one of the line.
+    pub async fn break_task(&self, task_id: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET place = 'nowhere'
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("breaking a task")
+            .take(0)
+            .expect("breaking a task");
+        assert_eq!(broken.len(), 1, "the task record");
+    }
+
+    /// Break a time of the task's record that only a read of the whole task
+    /// reads.
+    pub async fn break_created_at(&self, task_id: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('tasks', $id) SET created_at = 'x'
+                 RETURN VALUE true",
+            )
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("breaking a task's time")
+            .take(0)
+            .expect("breaking a task's time");
+        assert_eq!(broken.len(), 1, "the task record");
+    }
+
+    /// Break the record of the machine `name`, so that it can't be read.
+    pub async fn break_node(&self, name: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('nodes', $name) SET last_seen = NONE
+                 RETURN VALUE true",
+            )
+            .bind(("name", name.to_string()))
+            .await
+            .expect("breaking a machine")
+            .take(0)
+            .expect("breaking a machine");
+        assert_eq!(broken.len(), 1, "the machine's record");
+    }
+
+    /// Set the number of the database's form.
+    pub async fn set_form(&self, form: i64) {
+        let set: Vec<bool> = self
+            .client
+            .query("UPDATE database_form SET form = $form RETURN VALUE true")
+            .bind(("form", form))
+            .await
+            .expect("setting the database's form")
+            .take(0)
+            .expect("setting the database's form");
+        assert_eq!(set.len(), 1, "the form's record");
+    }
+
+    /// Set when the machine `name` was last seen to `ago` ago on the database
+    /// clock.
+    pub async fn set_last_seen(&self, name: &str, ago: Duration) {
+        let seen: Vec<bool> = self
+            .client
+            .query(
+                "UPDATE type::record('nodes', $name) SET last_seen = time::now() - $ago
+                 RETURN VALUE true",
+            )
+            .bind(("name", name.to_string()))
+            .bind(("ago", ago))
+            .await
+            .expect("setting when a machine was last seen")
+            .take(0)
+            .expect("setting when a machine was last seen");
+        assert_eq!(seen.len(), 1, "the machine's record");
     }
 
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and

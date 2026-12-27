@@ -1,8 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// The rule a [`ListName`](crate::ListName) and a [`NodeId`](crate::NodeId)
-/// share: 1 to 64 letters, digits, `.`, `_` or `-`.
+/// The rule for the name of a list ([`ListName`](crate::ListName)): 1 to 64 letters, digits, `.`, `_` or `-`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Name(String);
 

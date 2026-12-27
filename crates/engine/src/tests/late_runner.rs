@@ -3,14 +3,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use apollo_domain::place::Place;
 use apollo_domain::slot::Unit;
-use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind, TaskState};
+use apollo_domain::task::{
+    RunProfile, StepResult, StepState, Task, TaskKind, TaskState, WorkClass,
+};
 use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
-use apollo_storage::dto::Update;
+use apollo_storage::dto::{FreeEnd, Freed, LineQuery, LineStart, QueriedLine, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
+use apollo_storage::{Delivery, Fence, Finished, Holder, Lease};
 
 use crate::lifecycle::Engine;
 use crate::testing::config::{CLASSIFY, config_in};
@@ -52,7 +55,7 @@ async fn a_late_run_leaves_its_task_and_results_as_the_node_that_took_it_over_fi
         plant(&engine, inner.as_ref(), "late").await;
         // The run starts its task, then waits at its first write of results.
         gate.hold_call("write_batch");
-        assert_eq!(engine.recover().await.unwrap(), 1, "{name}");
+        engine.recover().await.unwrap();
         let deadline = Instant::now() + WAIT;
         while inner.get_task("late").await.unwrap().unwrap().state != TaskState::Processing {
             assert!(Instant::now() < deadline, "{name}: the run never started");
@@ -61,15 +64,30 @@ async fn a_late_run_leaves_its_task_and_results_as_the_node_that_took_it_over_fi
 
         // Meanwhile another node takes the task over, stores its step's
         // result and finishes it.
-        let other = Lease::new("other", "node-b", "process-1", WAIT);
-        let grace = Duration::from_secs(600);
-        assert!(
-            inner
-                .claim_task("late", &other, ClaimMode::Force, grace)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        scratch.expire_lease("late", Duration::from_secs(1)).await;
+        let lapsed = inner.lapsed(None, 1).await.unwrap().tasks.remove(0).claim;
+        let freed = Freed::lapsed(Place::Any);
+        let end = inner.free("late", &lapsed.token, &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{name}");
+        let line = QueriedLine {
+            place: Place::Any,
+            class: WorkClass::Interactive,
+            open: true,
+            start: LineStart::Start,
+        };
+        let look = LineQuery::first_page(vec![line], Vec::new(), Vec::new());
+        let waiting = inner.waiting(&look).await.unwrap().tasks.remove(0);
+        let holder = Holder::Main {
+            name: "node-b".into(),
+            process: "process-1".into(),
+        };
+        let other = Lease {
+            token: "other",
+            holder: &holder,
+            ttl: WAIT,
+        };
+        let taken = inner.take(&waiting, &other, true).await.unwrap();
+        assert!(taken.is_some(), "{name}");
         let plan = engine.live().catalog.plan("classify").unwrap().unwrap();
         let step = plan.steps().next().unwrap();
         let mut theirs = StepResult::queued(
@@ -104,17 +122,16 @@ async fn a_late_run_leaves_its_task_and_results_as_the_node_that_took_it_over_fi
         );
         let finished = inner.get_task("late").await.unwrap().unwrap();
 
-        // The late run finds its claim gone at its next renewal: it stops
-        // and gives its places back.
+        // The late run finds its claim gone at its next renewal: it stops.
         let inspect = engine.inspect();
         assert!(
             wait_within(WAIT, || inspect.run_lost("late") != Some(false)).await,
             "{name}: the run never found its claim gone"
         );
-        inspect.in_flight_drops_to_zero().await;
 
         // Its write goes through, and lands nowhere; nor does a finish.
         gate.release_call();
+        inspect.in_flight_drops_to_zero().await;
         inspect.idle().await;
         let task = inspect.task("late").await.unwrap();
         assert_eq!(task.state, TaskState::Completed, "{name}");

@@ -7,22 +7,20 @@ use super::{Engine, HAND_BACK_LIMIT};
 use crate::error::EngineError;
 
 impl Engine {
-    /// Startup recovery, run once before serving: sends the FINISHED events
-    /// a crash stranded, resumes the unfinished tasks this node may take (on
-    /// SQLite every one), then starts the takeover loop, which keeps looking
-    /// for tasks nobody holds and, on a shared database, for those whose
-    /// lease lapsed. A takeover of a claim that was never handed back counts
-    /// a resume attempt. Returns how many tasks it resumed. A caller that
-    /// stops waiting cuts no claim short.
+    /// Startup recovery, run once before serving: writes this main's row in
+    /// `nodes`, sends the FINISHED events a crash stranded, and on SQLite puts
+    /// the tasks an earlier process held back into the line, which counts a crash
+    /// of each that had stored nothing. Then it takes work from the line for each
+    /// free slot and cleans up, until the engine drains or stops. Returns how
+    /// many tasks it put back. A caller that stops waiting cuts nothing short.
     pub async fn recover(&self) -> Result<usize, EngineError> {
         self.inner.scheduler.recover().await
     }
 
     /// A drain, as `apollo drain` or a stop's first step: the lifecycle
-    /// drains, no new claims are taken, the unstarted runs others may take
-    /// are handed back, then the other runs are waited for, `wait` at most
-    /// (`None`: as long as they take). A forced stop cuts it short. Returns
-    /// whether every run ended.
+    /// drains, nothing more is taken from the line, then the runs are waited
+    /// for, `wait` at most (`None`: as long as they take). A forced stop cuts it
+    /// short. Returns whether every run ended.
     pub async fn drain(&self, wait: Option<Duration>) -> bool {
         self.inner.lifecycle.drain();
         self.inner.scheduler.drain(wait).await
@@ -30,8 +28,8 @@ impl Engine {
 
     /// Graceful-shutdown hook, called once the server has stopped accepting
     /// requests: stops this process's runs and hands their tasks back, so a
-    /// clean restart doesn't count a resume attempt and another instance may
-    /// take them at once, then stops the background loops. It waits as long
+    /// clean restart doesn't count a crash and another instance may take them at
+    /// once, then stops the background loops. It waits as long
     /// as the database takes; [`Engine::hand_back`] gives up after
     /// [`HAND_BACK_LIMIT`]. The label downloads stop first.
     pub async fn shutdown(&self) {
@@ -41,8 +39,8 @@ impl Engine {
     }
 
     /// [`Engine::shutdown`], giving up after [`HAND_BACK_LIMIT`] (the
-    /// database doesn't answer): the claims not handed back then lapse after
-    /// the lease, and each counts a resume attempt when it is taken over.
+    /// database doesn't answer): the claims not handed back then run out after
+    /// the lease, and each counts a crash of a task that had stored nothing.
     /// Returns whether it finished.
     pub async fn hand_back(&self) -> bool {
         self.inner.label_fetch.stop();

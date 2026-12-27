@@ -4,6 +4,7 @@ use surrealdb::types::Bytes;
 use super::SurrealStorage;
 use super::dto::RevisionRow;
 use crate::error::Result;
+use crate::ext::IndexedResultsExt;
 use crate::store::RevisionStore;
 
 #[async_trait]
@@ -38,7 +39,7 @@ impl RevisionStore for SurrealStorage {
             .query("SELECT hash, plan, created_at FROM ONLY type::record('revisions', $hash)")
             .bind(("hash", hash.to_string()))
             .await?
-            .take(0)?;
+            .take_row(0)?;
         Ok(row.map(|row| row.plan.to_vec()))
     }
 }

@@ -55,8 +55,8 @@ async fn instances_starting_while_another_runs_a_task_leave_it_and_its_attempts_
 }
 
 /// The instance that starts after a crash takes the task the crash left:
-/// at its start on SQLite (one process owns the file), from its takeover
-/// once the lease lapsed on a shared database. The crash counts one attempt.
+/// at its start on SQLite (one process owns the file), once the clean-up freed
+/// the lapsed claim on a shared database. The crash counts one attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_instance_started_after_a_crash_resumes_its_task_counting_one_attempt() {
     fleet_test(async |fleet| {
@@ -77,7 +77,7 @@ async fn an_instance_started_after_a_crash_resumes_its_task_counting_one_attempt
         let task = fleet.finished(&id).await;
         b.idle().await;
 
-        let shared = fleet.store.shared();
+        let shared = fleet.store.several_mains();
         assert_eq!(
             resumed,
             usize::from(!shared),

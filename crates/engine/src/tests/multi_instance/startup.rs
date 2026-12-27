@@ -47,7 +47,7 @@ async fn handle_instances_share_only_the_database() {
         );
 
         // A held write waits for the test.
-        let hold = a.hold_storage(1, |c| matches!(c, Call::CreateTask(_)));
+        let hold = a.hold_storage(1, |c| matches!(c, Call::CreateTask(..)));
         let submitting = a.spawn_classify(classify(), ppm(8, 8, 2));
         hold.entered("a stores a task").await;
         assert!(!submitting.is_finished());

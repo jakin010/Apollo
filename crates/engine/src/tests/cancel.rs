@@ -13,7 +13,7 @@ use apollo_domain::task::{RunProfile, StepState, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
 use apollo_storage::store::Storage;
 
-use crate::error::{EngineError, Overload};
+use crate::error::EngineError;
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::submit::{ClassifySubmission, Content};
 use crate::testing::HeldLoad;
@@ -23,6 +23,7 @@ use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::ppm;
 use crate::testing::stalled::Stalled;
 use crate::testing::store::Scratch;
+use crate::testing::until;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -51,7 +52,9 @@ async fn held_engine(
 ) -> Engine {
     let config = Arc::new(config(folders, scratch, toml));
     let store = apollo_storage::store::open(&config.database).await.unwrap();
-    engine_on(config, store, held)
+    let engine = engine_on(config, store, held);
+    engine.recover().await.unwrap();
+    engine
 }
 
 /// The handle over `config` on `store`, `vit`'s loads waiting for `held`.
@@ -209,22 +212,14 @@ async fn a_cancelled_task_waiting_for_its_model_gives_back_its_place_at_once() {
 
         // The only place `vit` has is taken by a task waiting at its load.
         let waiting = classify(&engine).await.unwrap();
-        let refused = classify(&engine).await;
-        assert!(
-            matches!(
-                refused,
-                Err(EngineError::Overloaded {
-                    reason: Overload::Model,
-                    ..
-                })
-            ),
-            "{name}: {refused:?}"
-        );
+        let next = classify(&engine).await.unwrap();
+        let state = async |id: &str| inspect.task(id).await.unwrap().state;
+        assert_eq!(state(&next).await, TaskState::Queued, "{name}");
 
         // Cancelling frees its place, though the load still waits.
         engine.cancel(&waiting).await.unwrap();
-        assert_eq!(inspect.in_flight(), 0, "{name}");
-        let next = classify(&engine).await.unwrap();
+        let taken = async || state(&next).await == TaskState::Processing;
+        assert!(until(taken).await, "{name}");
 
         held.release();
         let cancelled = engine.wait_for(&waiting, WAIT).await.unwrap().unwrap();

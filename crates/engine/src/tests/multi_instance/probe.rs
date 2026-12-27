@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,14 +12,16 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    Claim, ClaimQuery, Claimable, DeletedTask, Finish, Finished, Held, ListVersion, NewJudge,
-    OwnerScope, PendingEvent, Renewal, RequestMatch, SharedKey, SourceHead, SourceStep, TaskInput,
-    TaskPage, TaskQuery, TaskRef, Update,
+    CancelAsked, Claim, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor, FreeEnd,
+    Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge, NewTask, Node,
+    OverdueTask, OwnerScope, PendingEvent, Renewed, RequestMatch, SeenNode, SharedKey, SourceHead,
+    SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update, WaitingCount,
+    WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, OutboxStore, ResultStore,
-    RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore, TaskInputStore,
-    TaskRefStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LineStore, NodeStore, OutboxStore,
+    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
+    TaskInputStore, TaskRefStore, TaskStore,
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
@@ -44,13 +47,13 @@ impl Probe {
 
 #[async_trait::async_trait]
 impl TaskStore for Probe {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let call = Call::CreateTask(task.id.clone());
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&Lease<'_>>,
+    ) -> Result<Duration, StorageError> {
+        let call = Call::CreateTask(task.id.clone(), lease.is_some());
         self.holds.pass(&call).await;
-        let r = self.inner.create_task(task, input, judge, lease, pin).await;
+        let r = self.inner.store_task(task, input, judge, new, lease).await;
         if r.is_ok() {
             self.done(call);
         }
@@ -70,23 +73,12 @@ impl TaskStore for Probe {
     async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>, StorageError> {
         self.inner.count_tasks_by_state().await
     }
-    async fn set_task_state(
-        &self, id: &str, state: TaskState, fence: Fence<'_>,
-    ) -> Result<bool, StorageError> {
-        let call = |written| Call::SetTaskState(id.into(), state, written);
-        self.holds.pass(&call(false)).await;
-        let r = self.inner.set_task_state(id, state, fence).await;
-        if let Ok(written) = r {
-            self.done(call(written));
-        }
-        r
-    }
-    async fn request_cancel(&self, id: &str) -> Result<bool, StorageError> {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         let call = |requested| Call::RequestCancel(id.into(), requested);
         self.holds.pass(&call(false)).await;
         let r = self.inner.request_cancel(id).await;
-        if let Ok(requested) = r {
-            self.done(call(requested));
+        if let Ok(asked) = &r {
+            self.done(call(asked.is_stored()));
         }
         r
     }
@@ -118,6 +110,7 @@ impl TaskStore for Probe {
 #[async_trait::async_trait]
 impl TaskInputStore for Probe {
     async fn task_input(&self, task_id: &str) -> Result<Option<TaskInput>, StorageError> {
+        self.holds.pass(&Call::TaskInput(task_id.into())).await;
         self.inner.task_input(task_id).await
     }
     async fn passthrough(
@@ -237,9 +230,16 @@ impl SampleStore for Probe {
     async fn append_samples(
         &self, task_id: &str, slot: &Slot, mr1: &str, samples: &[Sample], fence: Fence<'_>,
     ) -> Result<bool, StorageError> {
-        self.inner
+        let call = |written| Call::AppendSamples(task_id.into(), written);
+        self.holds.pass(&call(false)).await;
+        let r = self
+            .inner
             .append_samples(task_id, slot, mr1, samples, fence)
-            .await
+            .await;
+        if let Ok(written) = r {
+            self.done(call(written));
+        }
+        r
     }
     async fn load_samples(
         &self, task_id: &str, slot: &Slot,
@@ -249,38 +249,155 @@ impl SampleStore for Probe {
 }
 
 #[async_trait::async_trait]
-impl LeaseStore for Probe {
-    fn shared(&self) -> bool {
-        self.inner.shared()
+impl LineStore for Probe {
+    fn several_mains(&self) -> bool {
+        self.inner.several_mains()
     }
-    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
-        self.holds.pass(&Call::Claimable).await;
-        self.inner.claimable_tasks(query).await
+    async fn waiting(&self, query: &LineQuery) -> Result<LineView, StorageError> {
+        self.holds.pass(&Call::Waiting).await;
+        self.inner.waiting(query).await
     }
-    async fn claim_task(
-        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
+    async fn still_waiting(
+        &self, tasks: &[(String, i64)],
+    ) -> Result<Vec<(String, i64)>, StorageError> {
+        self.inner.still_waiting(tasks).await
+    }
+    async fn take(
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>, StorageError> {
-        let call = |attempts| Call::Claim(id.into(), attempts);
+        let call = |attempts| Call::Claim(task.id.clone(), attempts);
         self.holds.pass(&call(None)).await;
-        let r = self.inner.claim_task(id, lease, mode, grace).await;
+        let r = self.inner.take(task, lease, started).await;
         if let Ok(claim) = r {
             self.done(call(claim.map(|claim| claim.attempts)));
         }
         r
     }
-    async fn renew_claims(
-        &self, held: &[Held], ttl: Duration,
-    ) -> Result<Vec<Renewal>, StorageError> {
-        self.holds.pass(&Call::Renew(held.len())).await;
-        self.inner.renew_claims(held, ttl).await
-    }
-    async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
-        self.holds.pass(&Call::Release(0)).await;
-        let r = self.inner.release_claims(held).await;
-        if let Ok(released) = r {
-            self.done(Call::Release(released));
+    async fn take_to_end(
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
+    ) -> Result<Option<Claim>, StorageError> {
+        let call = |attempts| Call::Claim(task.id.clone(), attempts);
+        self.holds.pass(&call(None)).await;
+        let r = self.inner.take_to_end(task, lease, reason).await;
+        if let Ok(claim) = r {
+            self.done(call(claim.map(|claim| claim.attempts)));
         }
         r
+    }
+    async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>, StorageError> {
+        self.holds.pass(&Call::Renew(held.len())).await;
+        self.inner.renew(held, ttl).await
+    }
+    async fn start(&self, id: &str, token: &str) -> Result<bool, StorageError> {
+        self.inner.start(id, token).await
+    }
+    async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd, StorageError> {
+        let call = |held| Call::Free(id.into(), held);
+        self.holds.pass(&call(false)).await;
+        let r = self.inner.free(id, token, freed).await;
+        if let Ok(end) = r {
+            self.done(call(end != FreeEnd::NotHeld));
+        }
+        r
+    }
+    async fn move_claim(
+        &self, id: &str, token: &str, lease: &Lease<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner.move_claim(id, token, lease).await
+    }
+    async fn lapsed(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<LapsedTask>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.lapsed(after, limit).await
+    }
+    async fn overdue(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<OverdueTask>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.overdue(after, limit).await
+    }
+    async fn cancelled_waiting(
+        &self, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.cancelled_waiting(after, limit).await
+    }
+    async fn waiting_kinds(&self) -> Result<Vec<WaitingKind>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.waiting_kinds().await
+    }
+    async fn waiting_of(
+        &self, revision: &str, after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<WaitingTask>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.waiting_of(revision, after, limit).await
+    }
+    async fn tied_to_gone(
+        &self, alive: &[String], after: Option<&FoundCursor>, limit: usize,
+    ) -> Result<Found<TiedTask>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.tied_to_gone(alive, after, limit).await
+    }
+    async fn held_by_mains(&self) -> Result<Vec<HeldClaim>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.held_by_mains().await
+    }
+    async fn retie_all(&self, name: &str) -> Result<u64, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.retie_all(name).await
+    }
+    async fn waiting_counts(&self, limit: u32) -> Result<Vec<WaitingCount>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.waiting_counts(limit).await
+    }
+    async fn unfinished_of(&self, judge: &JudgeName, limit: u32) -> Result<u32, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.unfinished_of(judge, limit).await
+    }
+    async fn waiting_of_judge(&self, judge: &JudgeName, limit: u32) -> Result<u32, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.waiting_of_judge(judge, limit).await
+    }
+    async fn held_by(&self, name: &str) -> Result<u32, StorageError> {
+        self.inner.held_by(name).await
+    }
+    async fn claims_of(&self, name: &str) -> Result<Vec<HeldClaim>, StorageError> {
+        self.inner.claims_of(name).await
+    }
+    async fn position(&self, id: &str) -> Result<u32, StorageError> {
+        self.inner.position(id).await
+    }
+    async fn uploads_of(&self, name: &str) -> Result<Vec<PathBuf>, StorageError> {
+        self.inner.uploads_of(name).await
+    }
+    async fn unfinished_uploads(&self) -> Result<Vec<PathBuf>, StorageError> {
+        self.inner.unfinished_uploads().await
+    }
+}
+
+#[async_trait::async_trait]
+impl NodeStore for Probe {
+    async fn put_node(&self, node: &Node) -> Result<bool, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.put_node(node).await
+    }
+    async fn join_node(&self, node: &Node) -> Result<(), StorageError> {
+        self.inner.join_node(node).await
+    }
+    async fn stop_node(&self, name: &str, process: &str) -> Result<bool, StorageError> {
+        self.inner.stop_node(name, process).await
+    }
+    async fn nodes(&self) -> Result<Vec<SeenNode>, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.nodes().await
+    }
+    async fn check_form(&self) -> Result<(), StorageError> {
+        self.inner.check_form().await
+    }
+    async fn remove_old_nodes(&self) -> Result<u64, StorageError> {
+        self.holds.pass(&Call::Upkeep).await;
+        self.inner.remove_old_nodes().await
     }
 }
 

@@ -13,7 +13,7 @@ use apollo_inference::{DeviceNumerics, InferenceError, LoadedModel};
 use super::job::{Job, LoadReply, Payload, RunReply};
 use super::output::Output;
 use super::{InputShape, Loader, WorkerSpec};
-use crate::error::EngineError;
+use crate::error::{EngineError, MachineFault};
 use crate::ext::AnyExt;
 use crate::metrics::ModelDevice;
 
@@ -156,14 +156,17 @@ impl Worker {
     /// The load error of a warm-up that failed on Metal, naming the Metal
     /// language version and the macOS build, which decide whether the
     /// kernels compile.
-    fn metal_warm_up_error(&self, what: &str) -> EngineError {
+    fn metal_warm_up_error(&self, what: &str, fault: MachineFault) -> EngineError {
         let numerics = DeviceNumerics::from(&self.device);
-        EngineError::ModelUnavailable(format!(
-            "model '{}' {what} on Metal (Metal language {}, macOS build {})",
-            self.spec.name,
-            numerics.metal_language_version().unwrap_or("unknown"),
-            numerics.macos_build().unwrap_or("unknown"),
-        ))
+        EngineError::model_fault(
+            format!(
+                "model '{}' {what} on Metal (Metal language {}, macOS build {})",
+                self.spec.name,
+                numerics.metal_language_version().unwrap_or("unknown"),
+                numerics.macos_build().unwrap_or("unknown"),
+            ),
+            fault,
+        )
     }
 
     pub(super) fn run(mut self, rx: &Receiver<Job>) {
@@ -232,17 +235,17 @@ impl Worker {
         let m = match catch_unwind(AssertUnwindSafe(|| (self.loader)(&self.device))) {
             Ok(Ok(m)) => m,
             Ok(Err(e)) => {
-                return Err(EngineError::ModelUnavailable(format!(
-                    "model '{}' failed to load: {e}",
-                    self.spec.name
-                )));
+                return Err(EngineError::model_fault(
+                    format!("model '{}' failed to load: {e}", self.spec.name),
+                    MachineFault::from_inference(&e).unwrap_or(MachineFault::Load),
+                ));
             }
             Err(panic) => {
                 self.recover_from_panic();
-                return Err(EngineError::ModelUnavailable(format!(
-                    "model load panicked: {}",
-                    panic.panic_message()
-                )));
+                return Err(EngineError::model_fault(
+                    format!("model load panicked: {}", panic.panic_message()),
+                    MachineFault::Panic,
+                ));
             }
         };
         // Warm up with a tiny input: the first forward pass compiles GPU
@@ -256,7 +259,10 @@ impl Worker {
             Ok(Err(e)) if self.device.is_metal() => {
                 drop(m);
                 self.synchronize();
-                return Err(self.metal_warm_up_error(&format!("failed its warm-up: {e}")));
+                return Err(self.metal_warm_up_error(
+                    &format!("failed its warm-up: {e}"),
+                    MachineFault::from_inference(&e).unwrap_or(MachineFault::Load),
+                ));
             }
             Ok(Err(e)) => {
                 tracing::warn!(model = %self.spec.name, error = %e, "warm-up inference failed");
@@ -265,11 +271,15 @@ impl Worker {
                 drop(m);
                 let message = panic.panic_message();
                 let error = if self.device.is_metal() {
-                    self.metal_warm_up_error(&format!("panicked during its warm-up: {message}"))
+                    self.metal_warm_up_error(
+                        &format!("panicked during its warm-up: {message}"),
+                        MachineFault::Panic,
+                    )
                 } else {
-                    EngineError::ModelUnavailable(format!(
-                        "model panicked during warm-up: {message}"
-                    ))
+                    EngineError::model_fault(
+                        format!("model panicked during warm-up: {message}"),
+                        MachineFault::Panic,
+                    )
                 };
                 self.recover_from_panic();
                 return Err(error);
@@ -346,8 +356,9 @@ impl Worker {
         }
         let Some(model) = self.model.as_ref() else {
             for (_, waiter) in jobs {
-                waiter.send(Err(EngineError::ModelUnavailable(
-                    "model is not loaded".into(),
+                waiter.send(Err(EngineError::model_fault(
+                    "model is not loaded",
+                    MachineFault::Load,
                 )));
             }
             return;
@@ -423,14 +434,17 @@ impl Worker {
     /// Hand each caller its result, or the batch's error.
     fn deliver(&mut self, outcome: std::thread::Result<BatchResult>, waiters: Vec<Waiter>) {
         let metrics = Arc::clone(&self.spec.metrics);
-        // `None` when the run was cancelled.
+        // The error's text and fault; `None` when the run was cancelled.
         let failure = match outcome {
             // A non-finite score means the forward pass went wrong (e.g. a GPU
             // fault); never hand such a result on — it would be stored and break
             // reads of the task. Failing the batch lets the scheduler retry it.
             Ok(Ok(results)) if results.iter().any(Output::has_non_finite) => {
                 tracing::warn!(model = %self.spec.name, "model produced non-finite scores; batch failed");
-                Some("model produced non-finite scores".to_string())
+                Some((
+                    "model produced non-finite scores".to_string(),
+                    Some(MachineFault::NonFinite),
+                ))
             }
             Ok(Ok(results)) if results.len() == waiters.len() => {
                 let now_ms = SystemTime::now().unix_millis();
@@ -446,21 +460,24 @@ impl Worker {
                 }
                 return;
             }
-            Ok(Ok(results)) => Some(format!(
-                "model returned {} results for {} inputs",
-                results.len(),
-                waiters.len()
+            Ok(Ok(results)) => Some((
+                format!(
+                    "model returned {} results for {} inputs",
+                    results.len(),
+                    waiters.len()
+                ),
+                None,
             )),
             // Stopped between bands or windows: nothing went wrong.
             Ok(Err(InferenceError::Cancelled)) => None,
-            Ok(Err(e)) => Some(e.to_string()),
+            Ok(Err(e)) => Some((e.to_string(), MachineFault::from_inference(&e))),
             Err(panic) => {
                 // The model may be in a broken state after a panic: drop it
                 // (and on Metal its device) so the next job reloads it fresh.
                 self.recover_from_panic();
                 let msg = panic.panic_message();
                 tracing::error!(model = %self.spec.name, panic = %msg, "model panicked; unloaded");
-                Some(format!("model panicked: {msg}"))
+                Some((format!("model panicked: {msg}"), Some(MachineFault::Panic)))
             }
         };
         if failure.is_some() {
@@ -471,7 +488,9 @@ impl Worker {
         for waiter in waiters {
             let error = failure
                 .clone()
-                .map_or(EngineError::Cancelled, EngineError::Inference);
+                .map_or(EngineError::Cancelled, |(message, fault)| {
+                    EngineError::Inference { message, fault }
+                });
             waiter.send(Err(error));
         }
     }

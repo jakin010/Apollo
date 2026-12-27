@@ -1,7 +1,7 @@
 //! Reading, listing, cancelling and deleting stored tasks.
 
 use apollo_domain::subject::JudgeName;
-use apollo_domain::task::Task;
+use apollo_domain::task::{Task, TaskState};
 use apollo_storage::dto::{OwnerScope, TaskPage, TaskQuery};
 
 use super::Engine;
@@ -17,14 +17,36 @@ impl Engine {
         self.inner.tasks.get(&self.live(), id, view).await
     }
 
+    /// How many tasks wait before `task` for the same place and in the same
+    /// class, at most 1,000. 0 for one that doesn't wait, and when the database
+    /// doesn't say in time.
+    pub async fn queue_position(&self, task: &Task) -> u32 {
+        if task.state != TaskState::Queued {
+            return 0;
+        }
+        let position = self.inner.store.position(&task.id);
+        match tokio::time::timeout(self.database_limit(), position).await {
+            Ok(Ok(position)) => position,
+            Ok(Err(error)) => {
+                tracing::debug!(task = %task.id, %error, "could not read a task's position");
+                0
+            }
+            Err(_) => {
+                tracing::debug!(task = %task.id, "reading a task's position timed out");
+                0
+            }
+        }
+    }
+
     /// A page of tasks with their results (backs `List`).
     pub async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskPage, EngineError> {
         self.inner.tasks.list(&self.live(), query.clone()).await
     }
 
-    /// Requests the cancel of task `id` (backs `Cancel`): its run stops at
-    /// the next checkpoint and finishes it cancelled. A no-op for a finished
-    /// task. Right after it the task may still read as running.
+    /// Cancels task `id` (backs `Cancel`). One that waits has ended when this
+    /// returns. A run stops at its next checkpoint and finishes the task
+    /// cancelled, so right after this it may still read as running. A no-op
+    /// for a finished task.
     pub async fn cancel(&self, id: &str) -> Result<(), EngineError> {
         self.inner.tasks.cancel(&self.live(), id).await
     }

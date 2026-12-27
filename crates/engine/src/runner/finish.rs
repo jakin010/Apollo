@@ -1,6 +1,6 @@
 use apollo_domain::task::TaskKind;
 use apollo_domain::{Input, TaskState};
-use apollo_storage::{Delivery, Finish, Finished, TaskSpec};
+use apollo_storage::{Delivery, Fence, Finish, Finished, TaskSpec};
 
 use super::judge_run::Outcome;
 use super::plan_run::RunEnd;
@@ -17,7 +17,7 @@ pub(crate) const THRESHOLD_VERSION: u64 = 0;
 impl TaskRun<'_> {
     /// Finishes the task as its run `end`ed, under the run's fence, and gives
     /// back the places it holds in `admission` on this node, whatever the
-    /// outcome: the run here is over.
+    /// outcome: the run here is over. A later run of the task here keeps its own.
     ///
     /// `Done` finishes it `Completed`; so does `Screened`, with its judgement,
     /// unless a result its policy needs is missing, which fails it. A source
@@ -26,7 +26,9 @@ impl TaskRun<'_> {
     /// with the error of the step that failed, `Cancelled` as `Cancelled`; a
     /// `Lost` run writes nothing. `Expired` finishes it `Failed` with the deadline's error, or
     /// `Cancelled` when a cancel was stored first, also one this run hasn't
-    /// learnt of; a cancel that comes later finds the task finished. The finish
+    /// learnt of; a cancel that comes later finds the task finished. `Unrunnable`
+    /// does the same, and so does `Crashed`, which writes nothing while the claim
+    /// holds. The finish
     /// stores a Classify's [`THRESHOLD_VERSION`] (a judge's thresholds are in
     /// its policy) and the task's one FINISHED event, as `delivery` says, in
     /// the same transaction. Its results' `triggered` were worked out from the
@@ -47,7 +49,9 @@ impl TaskRun<'_> {
         &self, end: RunEnd, admission: &Admission, delivery: Delivery<'_>,
     ) -> Result<Option<TaskState>, EngineError> {
         let finished = self.finish_task(end, admission, delivery).await;
-        admission.release(&self.task.id);
+        if let Fence::Claim(token) = self.fence {
+            admission.release_claim(&self.task.id, token);
+        }
         if let Ok(Some(_)) = finished {
             self.remove_upload().await;
         }
@@ -92,9 +96,10 @@ impl TaskRun<'_> {
                     return Ok(None);
                 }
                 Finished::CancelRequested => {
-                    tracing::info!(task = %task_id, "the task was cancelled before its deadline's failure was stored; finishing it cancelled");
+                    tracing::info!(task = %task_id, "the task was cancelled before its failure was stored; finishing it cancelled");
                     outcome = Outcome::from(Finish {
                         threshold_version: finish.threshold_version,
+                        if_lapsed: finish.if_lapsed,
                         ..Finish::new(TaskState::Cancelled)
                     });
                 }
@@ -121,9 +126,10 @@ impl TaskRun<'_> {
                 let run = self.judge_run();
                 return run.conclude(screened, admission).await.map(Some);
             }
-            RunEnd::Failed(error) | RunEnd::Expired(error) => {
-                (TaskState::Failed, Some(error.clone()))
-            }
+            RunEnd::Failed(error)
+            | RunEnd::Expired(error)
+            | RunEnd::Crashed(error)
+            | RunEnd::Unrunnable(error) => (TaskState::Failed, Some(error.clone())),
             RunEnd::Cancelled => (TaskState::Cancelled, None),
             RunEnd::Lost => return Ok(None),
         };
@@ -133,7 +139,11 @@ impl TaskRun<'_> {
                 TaskKind::Classify => Some(THRESHOLD_VERSION),
                 TaskKind::Judge => None,
             },
-            unless_cancelled: matches!(end, RunEnd::Expired(_)),
+            unless_cancelled: matches!(
+                end,
+                RunEnd::Expired(_) | RunEnd::Crashed(_) | RunEnd::Unrunnable(_)
+            ),
+            if_lapsed: matches!(end, RunEnd::Crashed(_)),
             ..Finish::new(state)
         })))
     }

@@ -1,4 +1,5 @@
-//! Transient fetch failures, fetched again up to `[app].max_retries` times.
+//! Transient failures of a fetch or a model, tried again up to
+//! `[app].max_retries` times.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::task::StepState;
-use apollo_domain::{Input, Url};
+use apollo_domain::{ErrorKind, Input, Url};
 use apollo_storage::Fence;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::fixture::{TOKEN, TWO_VITS, models_plan, planted, ppm, run_with, stored, uploads};
-use crate::runner::plan_run::PlanRun;
+use super::fixture::{TOKEN, TWO_VITS, models_plan, planted, ppm, run_until, run_with, stored};
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
+use crate::workers::LoadHook;
 
 /// [`TWO_VITS`], downloading from loopback, with `max_retries`.
 fn retrying(max_retries: u32) -> TinyLive {
@@ -25,7 +26,7 @@ fn retrying(max_retries: u32) -> TinyLive {
 
 /// A loopback image URL whose first `failures` requests are answered with
 /// `status`, and the rest with a tiny image; and the count of requests.
-async fn flaky_image(status: u16, failures: usize) -> (Input, Arc<AtomicUsize>) {
+pub(super) async fn flaky_image(status: u16, failures: usize) -> (Input, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(AtomicUsize::new(0));
@@ -116,6 +117,49 @@ async fn a_url_that_keeps_failing_fails_after_max_retries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_retry_runs_before_the_step_fails() {
+    let toml = format!("[app]\nmax_retries = 2\n[limits]\nblock_private_ips = false\n{TWO_VITS}");
+    let loads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&loads);
+    let hook: LoadHook = Arc::new(move |label| {
+        if label == "b" {
+            counted.fetch_add(1, Ordering::SeqCst);
+            panic!("no weights");
+        }
+    });
+    let tiny = TinyLive::with_load_hook(&toml, &hook);
+    let scratch = Scratch::sqlite().await;
+    let store = scratch.store();
+    let (down, fetches) = flaky_image(503, usize::MAX).await;
+    let (up, _) = flaky_image(503, 0).await;
+    for (id, model, input, tries, kind) in [
+        ("t-fetch", "a", down, &fetches, ErrorKind::Fetch),
+        ("t-model", "b", up, &loads, ErrorKind::ModelUnavailable),
+    ] {
+        let task = planted(store.as_ref(), id, &models_plan(&tiny, &[model]), input).await;
+
+        let end = run_with(
+            store.as_ref(),
+            &tiny,
+            &task,
+            Fence::Claim(TOKEN),
+            &RunServices::default(),
+        )
+        .await;
+
+        let Ok(RunEnd::Failed(error)) = end else {
+            panic!("{id}: {end:?}");
+        };
+        assert_eq!(error.kind, kind, "{id}: {error:?}");
+        assert_eq!(tries.load(Ordering::SeqCst), 3, "{id}");
+        let results = stored(store.as_ref(), id).await;
+        assert_eq!(results[model].state, StepState::Failed, "{id}");
+        assert_eq!(results[model].retries, 2, "{id}");
+        assert_eq!(results[model].error, Some(error), "{id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn with_max_retries_0_a_transient_failure_fails_at_once() {
     let tiny = retrying(0);
     let plan = models_plan(&tiny, &["a"]);
@@ -174,20 +218,17 @@ async fn a_cancel_during_the_wait_for_the_next_fetch_ends_the_run_cancelled() {
         tokio::time::sleep(Duration::from_millis(400)).await;
         firing.cancel();
     });
-    let uploads = uploads(&tiny);
     let services = RunServices::default();
     let started = Instant::now();
 
-    let end = PlanRun::new(
+    let end = run_until(
         store.as_ref(),
-        &tiny.live,
+        &tiny,
         &task,
         Fence::Claim(TOKEN),
-        &cancel,
-        &uploads,
         &services,
+        &cancel,
     )
-    .run()
     .await;
 
     assert_eq!(end.unwrap(), RunEnd::Cancelled);

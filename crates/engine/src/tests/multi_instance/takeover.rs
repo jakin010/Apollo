@@ -98,7 +98,7 @@ async fn a_task_whose_lease_a_crash_lost_mid_task_reruns_only_its_unfinished_ste
         b.idle().await;
 
         assert_eq!(task.state, TaskState::Completed, "{backend}: {task:?}");
-        assert_eq!(task.attempts, 1, "{backend}: a crash counts one attempt");
+        assert_eq!(task.attempts, 0, "{backend}: it had finished a step");
         let after = results(fleet, &id).await;
         assert!(
             after["first"] == before["first"],
@@ -170,9 +170,7 @@ async fn a_runner_whose_lease_was_taken_over_writes_nothing_more_and_the_task_fi
         let a = fleet.start("a", &toml).await;
         // A's renewals and hand-backs hang: it can neither keep its lease
         // nor give it up.
-        let cut = a.hold_storage(usize::MAX, |c| {
-            matches!(c, Call::Renew(_) | Call::Release(_))
-        });
+        let cut = a.hold_storage(usize::MAX, |c| matches!(c, Call::Renew(_) | Call::Free(..)));
         let id = a.classify_url(&origin.url("/t.ppm")).await;
         let download_a = origin.next("a downloads the input").await;
         cut.entered("a renews its lease").await;
@@ -194,7 +192,7 @@ async fn a_runner_whose_lease_was_taken_over_writes_nothing_more_and_the_task_fi
         wait_until("a hands its claim back", async || {
             fleet
                 .log
-                .count(|who, c| who == "a" && *c == Call::Release(0))
+                .count(|who, c| who == "a" && matches!(c, Call::Free(_, false)))
                 > 0
         })
         .await;

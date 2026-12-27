@@ -6,26 +6,32 @@ use apollo_domain::value::Sample;
 use super::SurrealStorage;
 use super::conflict::retry_conflicts;
 use super::dto::SampleRow;
+use super::result::takes_writes;
 use crate::Fence;
 use crate::error::Result;
 use crate::ext::SlotExt;
 use crate::store::SampleStore;
 
-/// Upserts `$rows` while the claim on the task `$task_id` is `$fence`;
+/// Upserts `$rows` while the task `$task_id` takes the writes of a run;
 /// returns whether it did. One statement, so the check and the writes are one
-/// transaction. It writes the task record too, so a delete of the task at the
-/// same moment conflicts with it instead of leaving samples behind.
-const APPEND_SAMPLES: &str = "
-    IF type::record('tasks', $task_id).id != NONE
-        AND ($fence = NONE OR type::record('tasks', $task_id).claim = $fence) {
-        FOR $row IN $rows {
-            UPSERT type::record('samples', [$row.task_id, $row.unit, $row.step, $row.idx])
-                CONTENT $row RETURN NONE;
-        };
-        UPDATE type::record('tasks', $task_id) SET touch = rand::uuid() RETURN NONE;
-        true
-    } ELSE { false }
-";
+/// transaction. `touch` changes the task record every time, so a finish or a
+/// delete of the task at the same moment conflicts with it instead of leaving
+/// samples behind.
+const APPEND_SAMPLES: &str = concat!(
+    "{
+    LET $task = (UPDATE type::record('tasks', $task_id) SET
+        progressed = true, touch = rand::uuid()
+        WHERE ",
+    takes_writes!(),
+    " RETURN id)[0];
+    IF $task = NONE { RETURN false };
+    FOR $row IN $rows {
+        UPSERT type::record('samples', [$row.task_id, $row.unit, $row.step, $row.idx])
+            CONTENT $row RETURN NONE;
+    };
+    RETURN true;
+}"
+);
 
 #[async_trait]
 impl SampleStore for SurrealStorage {

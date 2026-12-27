@@ -219,6 +219,7 @@ impl Node {
                 (Slot::Unit { unit, step }, update)
             })
             .collect();
+        self.store.hold_plain(id).await;
         let wrote = self.store.write_batch(id, Fence::Unchecked, &results).await;
         assert_eq!(wrote.unwrap(), !results.is_empty());
         let finished = self
@@ -476,7 +477,7 @@ async fn the_results_of_a_run_are_copied_and_an_edited_list_leaves_the_stored_co
         let input = TaskInput::new(subject_of(&[&id]));
         let created = node
             .store
-            .create_task(&task, &input, Some(&judge), None, None);
+            .plant_task(&task, &input, Some(&judge), None, None);
         created.await.unwrap();
         node.list_remove(&pdq_hex(&image)).await;
         assert_eq!(node.abuse(&id).await, 0.0);

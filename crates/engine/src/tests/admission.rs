@@ -1,5 +1,5 @@
 //! What the handle admits: the plans and models a submission names, the
-//! input each step takes, the places in flight overall and per model, the
+//! input each step takes, how much waits, how much of one model runs, the
 //! runs `[app].max_concurrent` lets go at once, and a submission whose task
 //! is being stored when its caller goes away.
 
@@ -21,7 +21,7 @@ use crate::testing::held_create::HeldCreate;
 use crate::testing::held_load::{HeldLoad, engine_with_load_hook};
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::store::Scratch;
-use crate::testing::{ppm, wait_within};
+use crate::testing::{ppm, until, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -232,7 +232,7 @@ const LIMITED: &str = r#"
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_limit_refuses_only_that_models_work() {
+async fn a_model_limit_keeps_that_models_work_waiting_and_refuses_none() {
     let folders = folders();
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let name = scratch.name();
@@ -250,6 +250,7 @@ async fn a_model_limit_refuses_only_that_models_work() {
         let lifecycle = Lifecycle::new();
         lifecycle.serving();
         let engine = engine_with_load_hook(config, store, None, "node".into(), lifecycle, hook);
+        engine.recover().await.unwrap();
         let classify = async |names: &[&str]| {
             let submitted = engine.classify(image(&engine, models(names)).await, None);
             submitted.await.map(|submitted| submitted.id)
@@ -259,18 +260,28 @@ async fn a_model_limit_refuses_only_that_models_work() {
             other => panic!("{name}: not refused for load: {other:?}"),
         };
 
-        // Two tasks fill `limited`'s places; the third is refused, `vit`
-        // still fits.
+        // Two tasks fill `limited`'s places; the third waits, `vit` still runs.
         let first = classify(&["limited"]).await.unwrap();
         let second = classify(&["limited"]).await.unwrap();
-        let (overload, message) = reason(classify(&["limited"]).await);
-        assert_eq!(overload, Overload::Model, "{name}");
-        assert!(message.contains("limited"), "{name}: {message}");
-        let third = classify(&["vit"]).await.unwrap();
-        // A task running both models counts toward both.
-        let (overload, _) = reason(classify(&["vit", "limited"]).await);
-        assert_eq!(overload, Overload::Model, "{name}");
+        let third = classify(&["limited"]).await.unwrap();
+        let fourth = classify(&["vit"]).await.unwrap();
+        // One that runs both models needs a place of both.
+        let fifth = classify(&["vit", "limited"]).await.unwrap();
+        let inspect = engine.inspect();
+        let states = async |ids: [&String; 5]| {
+            let mut states = Vec::new();
+            for id in ids {
+                states.push(inspect.task(id).await.unwrap().state);
+            }
+            states
+        };
+        let ids = [&first, &second, &third, &fourth, &fifth];
+        let (runs, waits) = (TaskState::Processing, TaskState::Queued);
+        let running = [runs, runs, waits, runs, waits];
+        assert!(until(async || states(ids).await == running).await, "{name}");
 
+        // What it took from the line is counted out within a second.
+        assert!(until(async || engine.status().waiting == 2).await, "{name}");
         let status = engine.status();
         let admitted = |label: &str| {
             let model = status.models.iter().find(|m| m.label == label).unwrap();
@@ -284,21 +295,15 @@ async fn a_model_limit_refuses_only_that_models_work() {
         let text = engine.metrics_text().await;
         for line in [
             "apollo_model_items_admitted{model=\"limited\"} 2\n",
-            "apollo_submissions_overloaded_total{reason=\"model\"} 2\n",
-            "apollo_submissions_total{outcome=\"overloaded\"} 2\n",
-            "apollo_submissions_total{outcome=\"accepted\"} 3\n",
+            "apollo_submissions_total{outcome=\"accepted\"} 5\n",
         ] {
             assert!(text.contains(line), "{name}: {line:?} in {text}");
         }
 
-        // A cancelled task gives its places back at once.
-        engine.cancel(&first).await.unwrap();
-        assert_eq!(engine.inspect().in_flight(), 2, "{name}");
-        let fourth = classify(&["limited"]).await.unwrap();
-
-        // `[app].max_pending` (4) caps the total, whatever the model.
-        let fifth = classify(&["vit"]).await.unwrap();
-        let (overload, _) = reason(classify(&["vit"]).await);
+        // `[app].max_pending` (4) caps what waits, whatever the model.
+        let sixth = classify(&["limited"]).await.unwrap();
+        let seventh = classify(&["limited"]).await.unwrap();
+        let (overload, _) = reason(classify(&["limited"]).await);
         assert_eq!(overload, Overload::Queue, "{name}");
         let text = engine.metrics_text().await;
         assert!(
@@ -306,15 +311,20 @@ async fn a_model_limit_refuses_only_that_models_work() {
             "{name}: {text}"
         );
 
+        // A cancelled one makes room for the oldest that waits.
+        engine.cancel(&first).await.unwrap();
+        let next = async || inspect.task(&third).await.unwrap().state == runs;
+        assert!(until(next).await, "{name}");
+        assert_eq!(inspect.task(&fifth).await.unwrap().state, waits, "{name}");
+
         limited.release();
         vit.release();
         let cancelled = engine.wait_for(&first, WAIT).await.unwrap().unwrap();
         assert_eq!(cancelled.state, TaskState::Cancelled, "{name}");
-        for id in [second, third, fourth, fifth] {
+        for id in [second, third, fourth, fifth, sixth, seventh] {
             let task = engine.wait_for(&id, WAIT).await.unwrap().unwrap();
             assert_eq!(task.state, TaskState::Completed, "{name}");
         }
-        let inspect = engine.inspect();
         inspect.idle().await;
         inspect.in_flight_drops_to_zero().await;
         engine.shutdown().await;
@@ -354,7 +364,9 @@ async fn held_engine<const N: usize>(
     lifecycle.serving();
     let hooks = held.map(HeldLoad::hook);
     let hook = move |label: &str| hooks.iter().for_each(|hook| hook(label));
-    engine_with_load_hook(config, store, None, "node".into(), lifecycle, hook)
+    let engine = engine_with_load_hook(config, store, None, "node".into(), lifecycle, hook);
+    engine.recover().await.unwrap();
+    engine
 }
 
 /// A task of `held`, once its run waits at the held load: it holds the
@@ -423,9 +435,18 @@ async fn past_max_pending_bulk_only_bulk_work_is_refused_and_0_refuses_none() {
     for (limit, refused) in [(1, true), (0, false)] {
         let scratch = Scratch::sqlite().await;
         let first = HeldLoad::new("first");
-        let toml = three_models(&format!("max_pending_bulk = {limit}"));
+        let toml = three_models(&format!("max_pending_bulk = {limit}\nmax_concurrent = 1"));
         let engine = held_engine(&folders, &scratch, &toml, [&first]).await;
-        let mut accepted = vec![submit(&engine, "first", WorkClass::Bulk).await.unwrap()];
+        let running = submit(&engine, "first", WorkClass::Bulk).await.unwrap();
+        reached(&first).await;
+        // What runs doesn't count, what waits does.
+        let counted = async || {
+            let status = engine.status();
+            (status.bulk_in_flight, status.bulk_waiting) == (1, 0)
+        };
+        assert!(until(counted).await);
+        let waiting = submit(&engine, "vit", WorkClass::Bulk).await.unwrap();
+        let mut accepted = vec![running, waiting];
 
         match submit(&engine, "vit", WorkClass::Bulk).await {
             Err(EngineError::Overloaded { reason, message }) => {
@@ -438,9 +459,8 @@ async fn past_max_pending_bulk_only_bulk_work_is_refused_and_0_refuses_none() {
                 accepted.push(other.unwrap());
             }
         }
-        // The bulk task still holds its place.
         let id = submit(&engine, "vit", WorkClass::Interactive).await;
-        completes(&engine, &id.unwrap()).await;
+        accepted.push(id.unwrap());
 
         first.release();
         for id in &accepted {
@@ -538,8 +558,7 @@ async fn past_max_concurrent_a_task_waits_queued_and_runs_once_the_running_one_e
             TaskState::Processing,
             "{name}"
         );
-        // Waiting for a slot keeps its place in flight.
-        assert_eq!(inspect.in_flight(), 2, "{name}");
+        assert_eq!(inspect.in_flight(), 1, "{name}");
 
         held.release();
         let first = engine.wait_for(&first, WAIT).await.unwrap().unwrap();
@@ -619,10 +638,10 @@ async fn a_submission_dropped_while_its_task_is_stored_still_runs_the_task() {
             tokio::time::timeout(Duration::from_millis(100), engine.classify(submitted, None))
                 .await;
         assert!(gave_up.is_err(), "{name}: the create is held");
-        assert_eq!(engine.inspect().in_flight(), 1, "{name}");
+        assert_eq!(engine.inspect().slots_busy(), 1, "{name}");
 
-        // The create then lands, the task runs to its end, and its place
-        // comes back.
+        // The create then lands, the task runs to its end, and its slot is
+        // free again.
         release.add_permits(1);
         let id = tokio::time::timeout(WAIT, async {
             loop {
@@ -647,7 +666,7 @@ async fn a_submission_dropped_while_its_task_is_stored_still_runs_the_task() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_task_that_cant_be_stored_gives_its_place_back() {
+async fn a_task_that_cant_be_stored_gives_its_slot_back() {
     let folders = folders();
     let scratch = Scratch::sqlite().await;
     let config = Arc::new(config(&folders, &scratch, CLASSIFY));
@@ -661,16 +680,17 @@ async fn a_task_that_cant_be_stored_gives_its_place_back() {
         .await
         .unwrap_err();
     assert!(matches!(error, EngineError::Storage(_)), "{error}");
-    assert_eq!(engine.inspect().in_flight(), 0);
+    assert_eq!(engine.inspect().slots_busy(), 0);
 
     // Also when the caller went away before the create failed.
     let submitted = image(&engine, plan()).await;
     let gave_up =
         tokio::time::timeout(Duration::from_millis(100), engine.classify(submitted, None)).await;
     assert!(gave_up.is_err());
-    assert_eq!(engine.inspect().in_flight(), 1);
+    let inspect = engine.inspect();
+    assert_eq!(inspect.slots_busy(), 1);
     release.add_permits(1);
-    engine.inspect().in_flight_drops_to_zero().await;
+    assert!(until(async || inspect.slots_busy() == 0).await);
     assert!(engine.list_tasks(&query()).await.unwrap().tasks.is_empty());
     engine.shutdown().await;
 }

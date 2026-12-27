@@ -14,7 +14,7 @@ use super::output::Output;
 use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, WorkerSpec};
 use crate::dto::WorkerSnapshot;
-use crate::error::EngineError;
+use crate::error::{EngineError, MachineFault};
 use crate::ext::CancelTokenExt;
 use crate::metrics::ModelDevice;
 
@@ -45,7 +45,10 @@ impl ModelHandle {
             .name(format!("apollo-model-{name}"))
             .spawn(move || Worker::new(spec, device, loader, worker_stats).run(&rx))
             .map_err(|e| {
-                EngineError::ModelUnavailable(format!("starting the worker of model '{name}': {e}"))
+                EngineError::model_fault(
+                    format!("starting the worker of model '{name}': {e}"),
+                    MachineFault::Load,
+                )
             })?;
         Ok(Self {
             tx,

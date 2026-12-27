@@ -13,8 +13,8 @@ use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::dto::OwnerScope;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finished};
 
 use super::judge::{POLICY, classify_image, judgement, setup, submission};
 use crate::dto::EventKind;
@@ -122,7 +122,7 @@ fn finished_events(sink: &Recorder, id: &str) -> Vec<TaskEvent> {
 async fn finished_before(store: &dyn Storage, id: &str, delivery: Delivery<'_>) {
     store.put_revision(REVISION, b"{}").await.unwrap();
     let task = Task::new(id, TaskKind::Classify, REVISION, RunProfile::Normal, None);
-    let lease = Lease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
+    let lease = PlantedLease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
     let input = Input::Text("some text".into());
     store.create_plain(&task, input, Some(&lease)).await;
     let finished = store

@@ -16,10 +16,9 @@ use apollo_storage::testing::StorageTestExt;
 
 use super::fixture::{
     TOKEN, TWO_VITS, classification, configured, lease, models_plan, name, planted, ppm, run,
-    run_with, stored, unreachable_image, upload, uploads,
+    run_until, run_with, stored, unreachable_image, upload,
 };
 use crate::error::EngineError;
-use crate::runner::plan_run::PlanRun;
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::{GATED, OCR};
 use crate::testing::live::TinyLive;
@@ -288,18 +287,15 @@ async fn a_cancelled_run_runs_and_writes_nothing() {
     let task = planted(store.as_ref(), "t-cancel", &plan, input).await;
     let cancel = CancelToken::new();
     cancel.cancel();
-    let uploads = uploads(&tiny);
 
-    let end = PlanRun::new(
+    let end = run_until(
         store.as_ref(),
-        &tiny.live,
+        &tiny,
         &task,
         Fence::Claim(TOKEN),
-        &cancel,
-        &uploads,
         &RunServices::default(),
+        &cancel,
     )
-    .run()
     .await;
 
     assert_eq!(end.unwrap(), RunEnd::Cancelled);

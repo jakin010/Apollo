@@ -8,9 +8,6 @@ pub(crate) trait TaskExt {
     /// The stored form of the task's metadata (`None` when empty).
     fn metadata_json(&self) -> Result<Option<String>>;
 
-    /// The stored form of `threshold_version`.
-    fn threshold_version_column(&self) -> Result<Option<i64>>;
-
     /// The stored form of a `threshold_version`.
     fn threshold_version_to_column(version: Option<u64>) -> Result<Option<i64>>;
 
@@ -30,10 +27,6 @@ impl TaskExt for Task {
         } else {
             Ok(Some(serde_json::to_string(&self.metadata)?))
         }
-    }
-
-    fn threshold_version_column(&self) -> Result<Option<i64>> {
-        Self::threshold_version_to_column(self.threshold_version)
     }
 
     fn threshold_version_to_column(version: Option<u64>) -> Result<Option<i64>> {

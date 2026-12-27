@@ -71,13 +71,31 @@ impl Scratch {
         }
     }
 
-    /// Runs `test`, then removes the database, also when `test` panics. A
-    /// SQLite file goes when the scratch is dropped, panic or not.
+    /// Runs `test` and [`Scratch::assert_rule_of_claims`], then removes the
+    /// database, also when `test` panics. A SQLite file goes when the scratch is
+    /// dropped, panic or not.
     pub(crate) async fn remove_after(&self, test: impl Future<Output = ()>) {
+        let test = async {
+            test.await;
+            self.assert_rule_of_claims().await;
+        };
         match self {
             Self::Sqlite(_) => test.await,
             Self::Surreal(scratch) => scratch.remove_after(test).await,
         }
+    }
+
+    /// No waiting task has a claim, and no held one lacks it.
+    async fn assert_rule_of_claims(&self) {
+        let against = match self {
+            Self::Sqlite(scratch) => scratch.held_against_the_rule().await,
+            Self::Surreal(scratch) => scratch.held_against_the_rule().await,
+        };
+        let name = self.name();
+        assert!(
+            against.is_empty(),
+            "{name}: tasks wait under a claim or are held without one: {against:?}"
+        );
     }
 
     /// Every row of every table.
@@ -132,6 +150,63 @@ impl Scratch {
         match self {
             Self::Sqlite(scratch) => scratch.pass_deadline(task_id, ago).await,
             Self::Surreal(scratch) => scratch.pass_deadline(task_id, ago).await,
+        }
+    }
+
+    /// Sets the task's position in the line to `ago` before the database's now.
+    pub(crate) async fn set_queued_at(&self, task_id: &str, ago: Duration) {
+        match self {
+            Self::Sqlite(scratch) => scratch.set_queued_at(task_id, ago).await,
+            Self::Surreal(scratch) => scratch.set_queued_at(task_id, ago).await,
+        }
+    }
+
+    /// Breaks the stored results of the task, so that they can't be read.
+    pub(crate) async fn break_results(&self, task_id: &str) {
+        match self {
+            Self::Sqlite(scratch) => scratch.break_results(task_id).await,
+            Self::Surreal(scratch) => scratch.break_results(task_id).await,
+        }
+    }
+
+    /// Breaks the row of the task, so that it can't be read as one of the line.
+    pub(crate) async fn break_task(&self, task_id: &str) {
+        match self {
+            Self::Sqlite(scratch) => scratch.break_task(task_id).await,
+            Self::Surreal(scratch) => scratch.break_task(task_id).await,
+        }
+    }
+
+    /// Breaks a time of the task's row that only a read of the whole task reads.
+    pub(crate) async fn break_created_at(&self, task_id: &str) {
+        match self {
+            Self::Sqlite(scratch) => scratch.break_created_at(task_id).await,
+            Self::Surreal(scratch) => scratch.break_created_at(task_id).await,
+        }
+    }
+
+    /// Breaks the row of the machine `name`, so that it can't be read.
+    pub(crate) async fn break_node(&self, name: &str) {
+        match self {
+            Self::Sqlite(scratch) => scratch.break_node(name).await,
+            Self::Surreal(scratch) => scratch.break_node(name).await,
+        }
+    }
+
+    /// Sets the number of the database's form.
+    pub(crate) async fn set_form(&self, form: i64) {
+        match self {
+            Self::Sqlite(scratch) => scratch.set_form(form).await,
+            Self::Surreal(scratch) => scratch.set_form(form).await,
+        }
+    }
+
+    /// Sets when the machine `name` was last seen to `ago` before the
+    /// database's now.
+    pub(crate) async fn set_last_seen(&self, name: &str, ago: Duration) {
+        match self {
+            Self::Sqlite(scratch) => scratch.set_last_seen(name, ago).await,
+            Self::Surreal(scratch) => scratch.set_last_seen(name, ago).await,
         }
     }
 

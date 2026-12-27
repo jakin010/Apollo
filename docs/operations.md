@@ -59,6 +59,8 @@ All metrics are prefixed `apollo_`. Counters start at zero when the server start
 
 Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`. A scrape waits for them as long as `[database].timeout`, and never more than 5 s (also when `timeout` is 0). If the database fails or doesn't answer in time, that scrape leaves them out and sets `apollo_metrics_database_ok` to 0. It still answers 200 with every other metric. `apollo status` shows `database unavailable` for the same counts.
 
+What waits (`apollo_place_waiting`, `apollo_place_oldest_waiting_seconds`, `apollo_judge_queued`) is counted in the database once a second, and a scrape takes the last count without asking. It shows 0 until the first count, and while the database doesn't answer the last numbers stand.
+
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `apollo_build_info` | gauge | `version` | Always 1. |
@@ -68,19 +70,22 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_lifecycle_phase` | gauge | `phase` | 1 for the phase the server is in: `starting`, `serving`, `draining` or `stopping`. See [Health checks and load balancers](#health-checks-and-load-balancers). |
 | `apollo_drained` | gauge | | 1 while taken out of rotation with [`apollo drain`](#taking-an-instance-out-of-rotation). |
 | `apollo_ready_strict` | gauge | | 1 while ready and in touch with the database, or it isn't shared (what `/readyz/strict` answers). |
-| `apollo_utilization` | gauge | | How close the server is to refusing work, from 0 to 1 (the `utilization` of [`/load`](#the-load-figure)). |
+| `apollo_utilization` | gauge | | How close the server is to refusing work, from 0 to 1 (the `utilization` of [`/load`](#the-load-figure)): of the interactive tasks that run here or wait in the shared line, or the memory. |
 | `apollo_lb_weight` | gauge | | The weight for load balancers: 1 to 100, 1 while the database is stale, 0 when not ready. |
 | `apollo_degraded` | gauge | `reason` | 1 while degraded for that reason: `load` or `database`. See [Degraded](#degraded). |
 | `apollo_database_up` | gauge | | 1 while in touch with a shared database, 0 while contact is stale. Only with a shared database (SurrealDB). |
 | `apollo_database_last_contact_seconds` | gauge | | Seconds since a shared database last answered. It grows to about a third of a lease between the calls of an idle instance, so alert on it above a lease or so. Only with a shared database. |
 | `apollo_submissions_total` | counter | `outcome` | Submissions: `accepted`, `existing` (a repeated `request_id`), `invalid` (with it, a repeat whose task was deleted while the request came in; one whose task was deleted before is refused earlier, and isn't counted), `overloaded` (backpressure), `error`. |
-| `apollo_submissions_overloaded_total` | counter | `reason` | Overloaded submissions by the limit that refused them: `queue` (`[app].max_pending`), `memory` (`[app].max_memory`), `model` (a model's `max_pending`), `bulk` (`[app].max_pending_bulk`), `judge` (a judge's `max_queued`). |
+| `apollo_submissions_overloaded_total` | counter | `reason` | Overloaded submissions by the limit that refused them: `queue` (`[app].max_pending`), `memory` (`[app].max_memory`), `bulk` (`[app].max_pending_bulk`), `judge` (a judge's `max_queued`). |
 | `apollo_metrics_database_ok` | gauge | | 1 when the database answered this scrape's counts in time; 0 when `apollo_tasks` and `apollo_webhooks_pending` are left out. |
 | `apollo_tasks` | gauge | `state` | Tasks in the database by state: `queued`, `processing`, `completed`, `failed`, `cancelled`, `deleted` (the tombstones `Tasks.Delete` leaves), until [retention](./database.md#retention) purges them. Left out when the database doesn't answer in time. |
-| `apollo_items_in_flight` | gauge | | Interactive tasks accepted and not finished. |
-| `apollo_max_pending` | gauge | | `[app].max_pending` (0 = no limit). |
-| `apollo_bulk_in_flight` | gauge | | Bulk Classify tasks accepted and not finished. Judge tasks are in `apollo_judge_queued` and `apollo_judge_running`. |
-| `apollo_max_pending_bulk` | gauge | | `[app].max_pending_bulk` (0 = no limit). |
+| `apollo_items_in_flight` | gauge | | Interactive tasks that run on this instance. Those that wait are in `items.waiting` of [`/load`](#the-load-figure). |
+| `apollo_max_pending` | gauge | | `[app].max_pending`, the most interactive tasks that may wait in the database (0 = no limit). |
+| `apollo_bulk_in_flight` | gauge | | Bulk Classify tasks that run on this instance. Judge tasks are in `apollo_judge_queued` and `apollo_judge_running`. |
+| `apollo_max_pending_bulk` | gauge | | `[app].max_pending_bulk`, the most bulk Classify tasks that may wait in the database (0 = no limit). |
+| `apollo_place_waiting` | gauge | `place`, `class` | Tasks that wait in the database, whichever instance accepted them. `place` is `any` (Classify tasks) or `main` (Judge tasks); both are always there, with 0 when nothing waits. `other` shows up only for a task at a place this config doesn't name. `class` is `interactive` or `bulk`, and Judge tasks are bulk. Instances sharing a database show the same number, so don't add them up. Classify tasks are counted up to one more than the higher of `max_pending` and `max_pending_bulk`, where 0 counts as 10,000. Judge tasks of a place are counted apart, just as far. |
+| `apollo_place_oldest_waiting_seconds` | gauge | `place` | How long ago the oldest task that waits there was accepted; 0 when none waits. A task that goes back into the line keeps the time it was accepted. |
+| `apollo_tasks_expired_total` | counter | `place` | Tasks this instance failed because their end time passed, by the place they waited or ran at: Classify tasks past `[app].max_wait`, and Judge tasks past their deadline (also in `apollo_judge_deadline_misses_total`). Add the instances up. A task whose failure was stored while the database's answer got lost isn't counted. |
 | `apollo_memory_bytes` / `apollo_memory_limit_bytes` | gauge | | Memory in use (as for `max_memory`) and the cap, when known / set. |
 | `apollo_memory_budget_limit_bytes` / `apollo_memory_budget_footprint_bytes` | gauge | `budget` | Each [memory budget](#devices-and-memory-budgets)'s limit and what it holds now: `unified`, `cpu` or `cuda:N`. A figure that can't be read is left out. |
 | `apollo_memory_budget_metal_bytes` / `apollo_memory_budget_metal_limit_bytes` | gauge | `budget` | The `unified` budget's Metal part: what the Metal device has allocated, and its `recommendedMaxWorkingSetSize`. Only while a model has Metal open. |
@@ -94,7 +99,7 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_model_device` | gauge | `model`, `device` | 1 for the device the model's worker has open, with `auto` resolved (`cpu`, `metal`, `cuda:1`, …). |
 | `apollo_model_loaded` | gauge | `model` | 1 while the model's weights are in memory. |
 | `apollo_model_queued_jobs` | gauge | `model` | Requests waiting for the model's worker. |
-| `apollo_model_items_admitted` | gauge | `model` | Interactive tasks accepted and not finished that run the model (what its `max_pending` is checked against). |
+| `apollo_model_items_admitted` | gauge | `model` | Interactive tasks that run on this instance and use the model. |
 | `apollo_model_utilization` | gauge | `model` | `apollo_model_items_admitted` over the model's `max_pending`, for models with one. |
 | `apollo_model_inferences_total` | counter | `model` | Images (and video frames) classified. |
 | `apollo_model_failures_total` | counter | `model` | Images whose forward pass failed. |
@@ -110,8 +115,8 @@ Two metrics come from the database: `apollo_tasks` and `apollo_webhooks_pending`
 | `apollo_blocklist_sync_failures_total` | counter | `list` | Syncs with the database that failed, polls and writes through the instance that couldn't bring its copy up alike: the copy stayed as it was. A rising count means the instance matches against an older version of the list (or, after a diverged list is logged, one it no longer follows until a restart). |
 | `apollo_blocklist_unknown_category_total` | counter | `list` | Entries loaded with a category none of the instance's models names, each counted when it is read (a full load reads them all again); they still match, under their id. |
 | `apollo_judge_state` | gauge | `judge`, `state` | 1 for the state the [judge](#judges) is in: `ready`, `loading` or `unavailable`. |
-| `apollo_judge_queued` | gauge | `judge` | Judge tasks accepted here and not judged yet, those whose texts are being screened included. |
-| `apollo_judge_running` | gauge | `judge` | Judge tasks being judged, or whose judgement is being stored. |
+| `apollo_judge_queued` | gauge | `judge` | Judge tasks that wait in the database, whichever instance accepted them, counted once a second. Instances sharing a database show the same number, so don't add them up. One whose texts are being screened doesn't wait any more, and isn't in `apollo_judge_running` yet. |
+| `apollo_judge_running` | gauge | `judge` | Judge tasks being judged by this instance, or whose judgement is being stored. |
 | `apollo_judge_deadline_misses_total` | counter | `judge` | Judge tasks that failed because their deadline passed. |
 | `apollo_judgements_total` | counter | `judge`, `outcome` | Judge tasks this instance finished: `done`, `failed` or `cancelled`. It can miss a finish whose answer from the database was lost. |
 
@@ -128,6 +133,11 @@ rate(apollo_model_batch_size_sum[5m]) / rate(apollo_model_batch_size_count[5m])
 rate(apollo_submissions_total{outcome="overloaded"}[5m]) / rate(apollo_submissions_total[5m])
 # Judges that can't take work: alert when it lasts.
 apollo_judge_state{state="unavailable"} == 1
+# Work that waits too long: alert when it lasts. Keep the limit well below
+# [app].max_wait, after which waiting tasks fail.
+max by (place) (apollo_place_oldest_waiting_seconds) > 3600
+# Tasks that failed because their end time passed.
+sum by (place) (increase(apollo_tasks_expired_total[1h])) > 0
 ```
 
 ---
@@ -185,8 +195,8 @@ gRPC health on the gRPC port follows the same states: the names `""`, `apollo.v1
 | A shared database is out for every instance | 200 | 200 degraded on every instance | 503 database on every instance | 1 on every instance | as above |
 | SQLite fails | 200 | 200 | 200 | as when serving | as above |
 | Reloading the config | 200 | 200, with no dip | 200, with no dip | unchanged | serves |
-| Drained with [`apollo drain`](#taking-an-instance-out-of-rotation) | 200 | 503 drained | 503 drained | 0 | serves as usual; takes no tasks over from other instances |
-| Draining (`drain_delay_secs`) | 200 | 503 draining | 503 draining | 0 | serves as usual; takes no tasks over from other instances |
+| Drained with [`apollo drain`](#taking-an-instance-out-of-rotation) | 200 | 503 drained | 503 drained | 0 | answers calls as usual, but starts no task: new ones wait in the database |
+| Draining (`drain_delay_secs`) | 200 | 503 draining | 503 draining | 0 | answers calls as usual, but starts no task: new ones wait in the database |
 | Stopping (up to `drain_timeout_secs`) | 200 | 503 stopping | 503 stopping | 0 | closed: open calls finish, `Watch` ends with `UNAVAILABLE`, waits return |
 | Handing tasks back (up to 5 s) | 200 | 503 stopping | 503 stopping | 0 | closed |
 | The process is stuck | no answer | no answer | no answer | no answer | no answer |
@@ -211,19 +221,20 @@ A degraded server stays in rotation. `/readyz` and `/readyz/strict` (when it pas
 ```json
 {"phase":"serving","ready":true,"ready_strict":true,"drained":false,"degraded":[],
  "utilization":0.42,"weight":60,
- "items":{"in_flight":21,"max_pending":50,"free":29},
+ "items":{"in_flight":6,"waiting":15,"max_pending":50,"free":29},
  "slots":{"total":8,"busy":6,"waiting":15},
- "bulk":{"in_flight":40,"max_pending":1024,"slots_busy":2,"slots_waiting":42},
+ "bulk":{"in_flight":1,"waiting":39,"max_pending":1024,"slots_busy":2,"slots_waiting":42},
  "judges":{"queued":3,"running":1,"deadline_misses":0},
  "memory":{"utilization":0.31},"database":"ok","sampled_ms_ago":412}
 ```
 
-- `utilization`: how close the server is to refusing work, from 0 to 1. It is the larger of `in_flight / [app].max_pending` and the memory in use over `[app].max_memory`; with no `max_pending`, the interactive tasks running or waiting for a slot over `[app].max_concurrent` stand in for the queue. A server at its limit (tasks resumed after a restart can take it past) counts as 1. It rises at once and falls over about 5 s (an exponential decay, τ = 5 s), so a burst that just ended still counts for a moment.
+- `utilization`: how close the server is to refusing work, from 0 to 1. It is the larger of `(items.in_flight + items.waiting) / [app].max_pending` and the memory in use over `[app].max_memory`; with no `max_pending`, the interactive tasks running here or waiting are taken over `[app].max_concurrent`. A server at or past its limit counts as 1. It rises at once and falls over about 5 s (an exponential decay, τ = 5 s), so a burst that just ended still counts for a moment.
 - `weight`: `5 × round(20 × (1 − utilization))`, from 100 when idle down to 1 in steps of 5; 1 while the database contact is stale, and 0 when not ready. For a balancer that takes weights.
 - `ready`, `ready_strict`: what `/readyz` and `/readyz/strict` answer. `drained`: taken out of rotation with [`apollo drain`](#taking-an-instance-out-of-rotation). `degraded`: the [reasons](#degraded), `[]` when none.
-- `items`: interactive tasks accepted and not finished, `[app].max_pending` (0 = no limit), and the room left (`null` with no limit). `slots`: `[app].max_concurrent`, the interactive tasks running, and those waiting for a slot.
-- `bulk`: the bulk Classify tasks accepted and not finished, and `[app].max_pending_bulk` (0 = no limit). `slots_busy` and `slots_waiting` count the slots of all bulk work, Judge tasks included.
-- `judges`: the Judge tasks queued and running, and the deadlines missed since the start, over all judges.
+- `items`: the interactive tasks that run here (`in_flight`), those that wait in the database and that this instance may run, whichever instance accepted them (`waiting`), `[app].max_pending` (0 = no limit), and `free`, which is `max_pending` less both (`null` with no limit). `slots`: `[app].max_concurrent`, the slots that interactive tasks hold here, and the interactive tasks waiting for one.
+- **What waits is counted once a second,** for each place no further than one past the limit. The last count stands while the database doesn't answer; `database` then says `stale`. Within that second a task that was just taken can count as waiting and running.
+- `bulk`: the bulk Classify tasks that run here, those that wait in the database, and `[app].max_pending_bulk` (0 = no limit). `slots_busy` and `slots_waiting` count all bulk work, Judge tasks included.
+- `judges`: the Judge tasks that wait in the database, those being judged here, and the deadlines missed since the start, over all judges.
 - **Bulk work and judges don't lower the weight,** and don't raise `utilization`, except through the memory they use. They wait behind interactive work, so an instance full of them still has room for it.
 - `memory.utilization`: memory in use over `[app].max_memory`; `null` with no cap, or when memory use can't be read.
 - `database`: `ok` or `stale` for a shared database, `n/a` for SQLite (or before the database opens).
@@ -277,14 +288,14 @@ backend apollo
 {"phase":"starting","step":"loading models","since_secs":41,"reasons":["starting (loading models, 41s)"],
  "models":[{"model":"nsfw","pinned":true,"preload":"loading","admitted":0,"max_pending":4}],
  "judges":[{"judge":"profiles","state":"unavailable","reason":"the policy waits for the labels of `toxicity`",
-            "policy_revision":null,"queued":0,"max_queued":64,"running":0,"deadline_misses":0,"warnings":[]}],
+            "policy_revision":null,"queued":0,"unfinished":0,"max_queued":64,"running":0,"deadline_misses":0,"warnings":[]}],
  "database":{"state":"n/a","last_contact_secs":null},"load":{…},
  "config_generation":1,"restart_required":[]}
 ```
 
 - `step` is `null` outside `starting`, and `since_secs` is how long the phase (or the step) has run. `reasons` says why the server isn't ready, and why `/readyz/strict` fails when it does.
-- For each model: whether it has `keep_in_memory` (`pinned`), its first load (`lazy` without `keep_in_memory`, else `loading`, `loaded` or `failed`), the interactive tasks admitted that run it, and its `max_pending` (`null` without one).
-- For each judge: its [state](#states-of-a-judge) and the `reason` when it is unavailable, the revision of its policy (`null` while it has none), its tasks and limit, and its policy's warnings.
+- For each model: whether it has `keep_in_memory` (`pinned`), its first load (`lazy` without `keep_in_memory`, else `loading`, `loaded` or `failed`), the interactive tasks that run here and use it (`admitted`), and its `max_pending` (`null` without one).
+- For each judge: its [state](#states-of-a-judge) and the `reason` when it is unavailable, the revision of its policy (`null` while it has none), its tasks, and its policy's warnings. `queued` tasks wait, and `unfinished` ones wait or run: both count the whole database. `max_queued` limits `unfinished`. `running` tasks are being judged here.
 - `load` is the `/load` body. `config_generation` counts configs applied since start (as `apollo_config_generation`), and `restart_required` lists the settings the last reload left at their running values until a restart (such as `app.port`).
 
 Only local tools get them. `?verbose` is honoured when the peer is exactly `127.0.0.1` or `::1` (an IPv4-mapped `::ffff:127.0.0.1` counts as `127.0.0.1`), the request has none of the headers `Forwarded`, `X-Forwarded-For`, `X-Real-IP` and `Via`, and `[health].allow`, when set, admits the peer. Anyone else gets the plain answer, as if the query weren't there. A proxy on the same host connects from loopback too, so make it add one of those headers.
@@ -293,11 +304,11 @@ Only local tools get them. `?verbose` is honoured when the peer is exactly `127.
 
 The first `SIGTERM` or Ctrl-C (`apollo stop` sends `SIGTERM`) starts the stop:
 
-1. **Draining**, for `[app].drain_delay_secs`: `/readyz` answers 503 and gRPC readiness `NOT_SERVING`, so load balancers stop sending work here. Every call is still served, new ones included. The server takes no tasks or webhook deliveries over from other instances.
+1. **Draining**, for `[app].drain_delay_secs`: `/readyz` answers 503 and gRPC readiness `NOT_SERVING`, so load balancers stop sending work here. Every call is still answered, new ones included, but the server starts no task: a new one waits in the database for an instance that isn't stopping. It takes no webhook deliveries over either.
 2. **Stopping**, for at most `[app].drain_timeout_secs`: the gRPC port closes, so new connections are refused at once, and open connections are told to finish. An open `Watch` ends with `UNAVAILABLE`, and a `Classify` waiting in `wait_seconds` returns the task as it is. The stop waits for the calls still running (an upload, say) and the tasks running on this instance, and when the timeout passes cuts the calls and hands the tasks still running back (step 3); `0` waits as long as they take, a long video's task included, until a second signal.
-3. **Handing back**, for at most 5 s: unfinished tasks are handed back, so another instance (or the next start) takes them at once, with no resume attempt counted. If the database doesn't answer in time, Apollo logs a warning and exits. Those claims then lapse after `[database].lease_secs`, and each counts a resume attempt.
+3. **Handing back**, for at most 5 s: unfinished tasks are handed back, so another instance (or the next start) takes them at once, with no crash counted. For a task that the database gave no answer about, the stop asks again for about 4 s, as it may still arrive there. If the database doesn't answer in time, Apollo logs a warning and exits. Those claims then lapse after `[database].lease_secs`, which counts a crash of each task that had finished no step.
 
-A second signal stops at once: it skips the rest of the drain delay and cuts the open calls, then hands the tasks back (up to 5 s). A signal before the gRPC port serves (while the database opens, auth is set up or tasks are recovered) ends the start instead: that step is dropped (recovery stops at its next step, once a claim already sent is answered), the tasks recovery took are handed back (up to 5 s), and the process exits with status 0. A second one then exits without handing them back. The health port answers all along, until the process exits.
+A second signal stops at once: it skips the rest of the drain delay and cuts the open calls, then hands the tasks back (up to 5 s). A signal before the gRPC port serves (while the database opens, auth is set up or tasks are recovered) ends the start instead: that step is dropped (recovery stops at its next step, once a claim already sent is answered), the tasks it had already taken are handed back (up to 5 s), and the process exits with status 0. A second one then exits without handing them back. The health port answers all along, until the process exits.
 
 `apollo stop` finds the server by its PID file, which is written once the gRPC port is bound. Before that (while the database opens and auth and TLS are set up) it says apollo is not running: send the `SIGTERM` yourself (`kill <pid>`; `apollo start --daemon` prints the PID) or press Ctrl-C.
 
@@ -355,8 +366,8 @@ apollo drain --undo   # back in
 While drained:
 
 - `/readyz`, `/` and `/readyz/strict` answer `503 not ready: drained`, and the gRPC readiness names (`""`, `apollo.v1.Tasks`, `readiness`, `readiness-strict`) `NOT_SERVING`. The weight is 0, and the [HAProxy agent](#the-haproxy-agent) sends `drain`. `/livez` and gRPC `liveness` still pass.
-- Every call is still served, new ones included, as while a stop drains. Balancers stop sending work here at their next check; a client that connects directly can still send it.
-- The server takes no tasks over from other instances, and the redelivery of failed webhooks waits: the background one (`[webhook].redelivery_secs`) and, on a shared database, the one after a start for the webhooks a crash left. Tasks it runs go on, and their webhooks are sent. On a shared database it still takes back its own uploads and local-file tasks when they are handed back (after a database hiccup, say), since no other instance can run them.
+- Every call is still answered, new ones included, as while a stop drains. Balancers stop sending work here at their next check; a client that connects directly can still send it.
+- The server starts no task, not even a new one it is sent or one with its own upload or local file. They wait in the database, for another instance that may run them or until it isn't drained any more. The redelivery of failed webhooks waits: the background one (`[webhook].redelivery_secs`) and, on a shared database, the one after a start for the webhooks a crash left. Tasks it runs go on, and their webhooks are sent.
 - `apollo status` shows `drained` next to the phase, `/load` has `"drained": true`, and `apollo_drained` is 1.
 
 What it doesn't do:
@@ -444,21 +455,20 @@ Each listener logs a source at most once a minute (IPv6 sources by /64), and at 
 
 ## Several instances: sending work to a less busy one
 
-With Apollo on several servers, a busy instance refuses work it can't start soon, and a proxy or the client sends that request to another instance.
+With Apollo on several servers, a request that an instance refuses can be sent to another one, by a proxy or by the client. Instances with their own databases each have their own line of waiting work. Those sharing one database share that line: `[app].max_pending`, `[app].max_pending_bulk` and `max_queued` count the whole of it, so sending a request refused by one of them to another instance doesn't help. It helps against `memory`, which each instance has its own of. The [weight](#the-load-figure) counts the shared line too, beside what the instance runs itself.
 
 **What "busy" means.** A refusal is `RESOURCE_EXHAUSTED` with metadata `apollo-overloaded`, whose value says which limit was reached:
 
-- `queue`: `[app].max_pending` interactive tasks are in flight;
+- `queue`: `[app].max_pending` interactive tasks wait;
 - `memory`: the process is over `[app].max_memory`;
-- `model`: a model's own `[models.<label>].max_pending` is reached;
-- `bulk`: `[app].max_pending_bulk` bulk Classify tasks are in flight;
-- `judge`: the judge has `max_queued` unfinished tasks here.
+- `bulk`: `[app].max_pending_bulk` bulk Classify tasks wait;
+- `judge`: the judge has `max_queued` unfinished tasks.
 
-`queue` and `model` count interactive tasks only, and refuse only those. `memory` refuses every kind.
+`queue` counts interactive tasks only, and refuses only those. `memory` refuses every kind.
 
 Nothing is kept when a request is refused as overloaded, so the same request can be sent again elsewhere. It's usually refused before any content arrives (at a `ClassifyStream` init frame, or before inline content is written to disk). But if the instance fills up while an upload is arriving, the refusal comes after it, and the received bytes are discarded. Size limits are different: every instance would refuse them, so they carry `grpc-retry-pushback-ms: -1` and no tag.
 
-Free slots alone don't show how busy a server is. Each model works through its inputs one batch at a time, and OCR reads one image at a time. So set `max_pending` on heavy models: for OCR on a CPU, `max_pending = 2` refuses a third OCR task while two are unfinished (one being read, one waiting), even if the server has free slots for other models. An interactive task counts toward each model of its plan from when it's accepted until it finishes, including the steps a `stop_if` may skip. A cancelled task stops counting at once. Keep `[app].max_pending` at about 3–4× `[app].max_concurrent`, so a full server refuses early rather than queueing minutes of work. `apollo_model_items_admitted` and `apollo_model_queued_jobs` show which model is the bottleneck.
+Free slots alone don't show how busy a server is. Each model works through its inputs one batch at a time, and OCR reads one image at a time. So set `max_pending` on heavy models: for OCR on a CPU, `max_pending = 2` runs two OCR tasks at once (one being read, one ready), and the slots of the server stay free for other models. A third OCR task waits. Keep `[app].max_pending` at about 3–4× `[app].max_concurrent`, so a full server refuses early rather than queueing minutes of work. `apollo_model_items_admitted` and `apollo_model_queued_jobs` show which model is the bottleneck.
 
 **A proxy.** Balance every request separately with an HTTP/2-aware proxy. With an L4 or DNS balancer, one client's connection stays on one server. Classify returns at once, so open-request counts say little about load; retrying refusals is what moves the work. An Envoy route might look like this (a sketch: the `apollo` cluster needs HTTP/2, and TLS when the servers are on other hosts):
 
@@ -519,7 +529,7 @@ Envoy resends only a request that still fits its buffer: `request_body_buffer_li
 
 **In the client.** Keep a connection to each instance. When a `Classify` or `ClassifyStream` is refused with `apollo-overloaded`, or the connection fails, send it to the next instance. Don't resend after an ambiguous error (a reset or a deadline): the first instance may have taken it.
 
-**A shared database.** Instances sharing one SurrealDB database share its tasks: each task is claimed by the instance running it, under a lease it renews (`[database].lease_secs`, 30 s by default; keep it the same everywhere). When an instance stops, another takes its tasks over: at once after a graceful stop, which hands them back, or once their leases lapse after a crash. A database outage of more than a third of `lease_secs` can stop running tasks everywhere (depending on when it starts; one longer than 5/6 always does); they resume within about two thirds of the lease once it is back, without using up their resume attempts. A longer lease rides out longer outages (to ride out D seconds, use `lease_secs` ≥ 3·D), a shorter one takes over a crashed instance's tasks sooner. It takes over only tasks whose models it has, up to its own free room, and an upload or local-file input stays with the node that accepted it (`[app].node_id`; give each instance its own), which takes it back after a restart; other instances fail it once its lease has lapsed for ten leases. A task no instance has held for ten leases and the one looking can't run (its model is gone everywhere) is failed, saying why. A cancel or a delete through any instance reaches the runner at its next renewal (the instance holding a deleted task's upload removes it then, or within about two hours if the task wasn't running); a `request_id` deduplicates across all of them; `Watch` and `wait_seconds` see changes another instance makes (within about 2 seconds); and a finished task or step keeps its state, whoever writes later. Run the same version everywhere: older instances don't take part in leases. Give every instance the same `[webhook]` `url` and `secret`: each sends only the pending events for its own receiver, so after a fleet-wide `url` change, events that had already failed against the old one stay pending (see `apollo_webhooks_pending`). Cached results are shared only between instances whose models have the same cache key (`sr1`): the same output settings and files, on devices that compute alike (see [configuration.md → `[cache]`](./configuration.md#cache--result-cache)). They verify tokens with one public key, stored in the database: the first instance to start publishes its own, and one configured with a different `[auth].public_key` refuses to start. Upgrading a fleet whose instances each made their own keypair: the first to start publishes its key, and tokens minted on the others stop working there once each restarts (it logs a warning), so pick the host to mint on and start it first, or publish its key with `apollo publish-key` before the restarts. Revocations go to the database too (`apollo revoke`), and `apollo publish-key --replace` plus a restart of each instance rotates the key. Not covered yet: an instance with `[auth] enabled = false`, or with other `[auth.scopes]`, shows tasks the others keep apart, so give every instance the same `[auth]`. To keep instances apart instead, give each its own database (`[database.surrealdb].database`). Each instance then knows only its own tasks:
+**A shared database.** Instances sharing one SurrealDB database share its tasks: a waiting task is held by nobody, and an instance takes one only when it has a free slot. It then holds a claim under a lease it renews (`[database].lease_secs`, 30 s by default; keep it the same everywhere). When an instance stops, its running tasks wait again, in their old position: at once after a graceful stop, which hands them back, or once their leases lapse after a crash. A database outage of more than a third of `lease_secs` can stop running tasks everywhere (depending on when it starts; one longer than 5/6 always does); they resume within about two thirds of the lease once it is back, without counting a crash. A longer lease rides out longer outages (to ride out D seconds, use `lease_secs` ≥ 3·D), with a shorter one a crashed instance's tasks run again sooner. An instance takes only tasks whose models it has, and an upload or local-file input stays with the node that accepted it (`[app].node_id`; give each instance its own), which runs it after a restart; it fails once that instance hasn't been seen for 5 minutes. A task whose model or judge no instance has is failed within about 6 minutes, saying why. A cancel through any instance ends a waiting task at once. A cancel or a delete of a running one reaches the runner at its next renewal (the instance holding the task's upload removes it then; if the task wasn't running, within about two hours, or at a later start when that instance was down then and the file was less than an hour old as it started again); a `request_id` deduplicates across all of them; `Watch` and `wait_seconds` see changes another instance makes (within about 2 seconds); and a finished task or step keeps its state, whoever writes later. Run the same version everywhere: older instances don't take part in leases. Give every instance the same `[webhook]` `url` and `secret`: each sends only the pending events for its own receiver, so after a fleet-wide `url` change, events that had already failed against the old one stay pending (see `apollo_webhooks_pending`). Cached results are shared only between instances whose models have the same cache key (`sr1`): the same output settings and files, on devices that compute alike (see [configuration.md → `[cache]`](./configuration.md#cache--result-cache)). They verify tokens with one public key, stored in the database: the first instance to start publishes its own, and one configured with a different `[auth].public_key` refuses to start. Upgrading a fleet whose instances each made their own keypair: the first to start publishes its key, and tokens minted on the others stop working there once each restarts (it logs a warning), so pick the host to mint on and start it first, or publish its key with `apollo publish-key` before the restarts. Revocations go to the database too (`apollo revoke`), and `apollo publish-key --replace` plus a restart of each instance rotates the key. Not covered yet: an instance with `[auth] enabled = false`, or with other `[auth.scopes]`, shows tasks the others keep apart, so give every instance the same `[auth]`. To keep instances apart instead, give each its own database (`[database.surrealdb].database`). Each instance then knows only its own tasks:
 
 - `Tasks.Get`, `Watch`, `Cancel`, `Delete` and `List` must reach the instance that accepted the task. A proxy that balances every request sends them anywhere, so behind one, get results with `wait_seconds` or a webhook, or make those calls from a client that keeps one connection per instance.
 - On one host, give each its own `app.cache_dir`: uploads are staged there (without it, in a directory all servers of one user share), and a server that starts removes uploads over an hour old that no unfinished task in its own database reads.
@@ -593,7 +603,7 @@ The instances see it within a third of `[database].lease_secs` (10 s by default)
 - **A changed model setting** can make earlier results stale, so that Judge requests over media classified before are refused or have low coverage: see [policy.md → When earlier results go stale](./policy.md#when-earlier-results-go-stale).
 - **The subject secret** stays as it is until a restart. The reload checks the file the new config names, and is refused when the next start couldn't use it.
 
-A Judge task whose judge is on no instance any more fails with `ERROR_TYPE_MODEL_UNAVAILABLE`: on a shared database once no instance has held it for ten leases.
+A Judge task whose judge is on no instance any more fails with `ERROR_TYPE_MODEL_UNAVAILABLE`: on a shared database within about 6 minutes, once it is sure that no instance there has it.
 
 **Changed labels.** A Judge task keeps the policy it was accepted with, which holds each label as id and name. When the task runs on an instance whose text model has another name or id for a label that policy uses, for example after a restart with another `id2label` or a load of another commit of its repo, the task fails with `ERROR_TYPE_MODEL_UNAVAILABLE` and needs a new request. The caller reads only the model's name. The log has a warning with the model, the label's id, and its name then and now. To avoid it, let the Judge tasks finish before you change the labels of a text model, and change them on every instance that shares the database. For a model that takes its labels from a `repo`, set `revision` to a commit. If a running instance loads such a model anew from another commit, its judges keep the labels known before, and each request fails this way until a reload or a restart.
 

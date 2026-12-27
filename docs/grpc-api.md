@@ -41,7 +41,7 @@ Every task has a class:
 | `WORK_CLASS_INTERACTIVE` | A Classify with this `class`, or without one. |
 | `WORK_CLASS_BULK` | A Classify sent with `class = WORK_CLASS_BULK`, and every Judge task. |
 
-Bulk is for work that can wait, such as classifying the media of a subject before judging it. At most `[app].max_concurrent_bulk` bulk tasks run at once, and waiting interactive tasks mostly start first. A bulk Classify counts toward `[app].max_pending_bulk` only, not toward `[app].max_pending` or a model's `max_pending`, so a full bulk queue refuses no interactive work. A Judge task counts toward its judge's `max_queued` instead. Any caller may set the class.
+Bulk is for work that can wait, such as classifying the media of a subject before judging it. At most `[app].max_concurrent_bulk` bulk tasks run at once, and waiting interactive tasks mostly start first. A bulk Classify counts toward `[app].max_pending_bulk` only, not toward `[app].max_pending`, so a full bulk queue refuses no interactive work. A Judge task counts toward its judge's `max_queued` instead. Any caller may set the class.
 
 ---
 
@@ -55,7 +55,7 @@ Bulk is for work that can wait, such as classifying the media of a subject befor
 | `Get` | `GetTaskRequest` | `Task` | A task's state and results, in a [view](#views). Backed by the database, so it survives restarts. |
 | `Watch` | `WatchTaskRequest` | stream of `WatchEvent` | The task's `Progress` now and each time it changes, then the finished task; ends there. |
 | `List` | `ListTasksRequest` | `ListTasksReply` | Your tasks, newest first, a page at a time. |
-| `Cancel` | `CancelTaskRequest` | `Task` | Request cooperative cancellation; returns the task afterwards. |
+| `Cancel` | `CancelTaskRequest` | `Task` | Cancel a task: at once when it waits, at its next check when it runs. Returns the task afterwards. |
 | `Delete` | `DeleteTaskRequest` | `Task` | Remove a task's data now; returns the tombstone left in its place. |
 | `DeleteSubject` | `DeleteSubjectRequest` | `DeleteSubjectReply` | Remove every Judge task of one subject now, with the tasks its parts refer to. |
 
@@ -72,7 +72,7 @@ Submits a single input. Checks happen **before** the task is created, and a requ
 
 On success the task is stored with its plan's revision and returned:
 
-- with `wait_seconds = 0` (the default), as it is now (usually `QUEUED`);
+- with `wait_seconds = 0` (the default), as it is now: `PROCESSING` when the instance had a free slot for it, else `QUEUED`;
 - otherwise once it finishes, or after `wait_seconds` with whatever state it reached by then, or sooner when the server stops. Either way you get a `Task` back; check `state`.
 
 The returned task is in the `DEFAULT` view.
@@ -84,7 +84,7 @@ With a `request_id`, a submission is remembered by the caller (the token's subje
 - **The same request again** returns the existing task instead of creating a new one, whatever state it is in. Use it to retry a `Classify` that timed out without risking a duplicate. Two callers can use the same key. An unset `class` and `WORK_CLASS_INTERACTIVE` are the same request.
 - **Other content under a used key** is refused with `FAILED_PRECONDITION`: ``request_id `<id>` belongs to a classify task with other content``.
 - **A key whose task was deleted** is refused with `FAILED_PRECONDITION` (``task `<id>` was deleted; use a new request_id``) until retention removes the tombstone, so a retry never runs deleted content again.
-- **A refused request leaves the key free.** A request refused before its task was stored (a bad field, an unknown plan, an overloaded instance, a content check) did not use its `request_id`: sending it again, here or to another instance, may create the task. One answered `UNAVAILABLE` because the database didn't answer in time may still have stored its task: retry it with the same `request_id` to get that task.
+- **A refused request leaves the key free.** A request refused before its task was stored (a bad field, an unknown plan, an overloaded instance, a content check) did not use its `request_id`: sending it again, here or to another instance, may create the task. One answered `UNAVAILABLE` because the database gave no answer (not in time, or the connection to it broke) may still have stored its task: retry it with the same `request_id` to get that task.
 - **Retention:** once [retention](./database.md#retention) removes the task, the key makes a new task, with a new id.
 - **Don't put personal data in a `request_id`.** It is stored and logged as it is, and a deleted task keeps it.
 
@@ -176,11 +176,16 @@ A `request_id` works as for [`Classify`](#idempotency), and is looked at before 
 
 Returns the task in the requested `view` (see [Views](#views)). Returns `NOT_FOUND` for an unknown id, or another caller's task. Because task state is stored, this works across restarts and for finished tasks (until [retention](./database.md#retention) removes them). A deleted task reads as its tombstone: `DELETED`, with no results.
 
+Two fields say how a task that hasn't finished stands, in `List`, `Watch` and webhook events too:
+
+- `place`, while it is `QUEUED`: the place it waits for. `any` is any instance, `main` any instance that takes requests; a Classify task waits at `any` and a Judge task at `main`. It is empty once an instance holds the task or it has ended.
+- `deadline_at`: its end time, set when it was accepted and never moved. A Classify task gets `[app].max_wait` (24 hours by default) and then fails with `ERROR_TYPE_WAIT_EXPIRED`; a Judge task gets its own deadline and then fails with `ERROR_TYPE_TIMEOUT`. A finished task keeps it, a deleted one doesn't.
+
 ### `Watch(WatchTaskRequest) → stream WatchEvent`
 
 Sends the task's `Progress` as it is now, then again each time it changes (it starts processing, a stage starts, a step finishes, …), and ends the stream after sending the task itself, in the requested `view`, once it is `COMPLETED`, `FAILED`, `CANCELLED` or `DELETED`. That last change comes only as the task, never as a `Progress`, so a watch of a task that has already finished (or been deleted) gets the task as its first and only message. Changes may be coalesced: a burst of them can arrive as one `Progress`. A change made by another instance sharing the database shows up within about 2 seconds. When the server stops, the stream ends with `UNAVAILABLE` (`server stopping; watch again`): watch again, through another instance if there is one.
 
-`Progress` carries the task's `state`, `steps_done` (results that are done, failed, skipped or cancelled) and `steps_total` (the results the task has so far: a stage's steps are added as it starts, so the total grows as the run goes on), and `queue_position` (0). A Judge task's steps are its texts, each once per text model; they count as they finish, a group of texts at a time.
+`Progress` carries the task's `state`, `steps_done` (results that are done, failed, skipped or cancelled) and `steps_total` (the results the task has so far: a stage's steps are added as it starts, so the total grows as the run goes on), and `queue_position`: how many tasks wait before this one for the same place and in the same class, 1000 at most, and 0 for a task that doesn't wait. `Get`, `Watch` and the answer of a submission tell it; `List` and webhook events always say 0. A `Watch` of a waiting task sends a progress when its position changed, which it looks for each time it reads the task again (every few seconds). A Judge task's steps are its texts, each once per text model; they count as they finish, a group of texts at a time.
 
 ### `List(ListTasksRequest) → ListTasksReply`
 
@@ -190,7 +195,13 @@ With authentication on, a caller lists only its own tasks; a caller in the `admi
 
 ### `Cancel(CancelTaskRequest) → Task`
 
-Requests cooperative cancellation and returns the task **after** the request: `CANCELLED`, unless it had already finished. The cancel is stored first; a run of the task on this instance stops at its next check (between stages, and within a step between sampled frames or batches) and finishes the task `CANCELLED`. The call waits up to 5 seconds for that, then answers with the task as it is. With instances sharing one database, a run on another instance learns of the cancel when it next renews its lease (within a third of `[database].lease_secs`). Steps that finished before keep their results; the others are `CANCELLED`. Returns `NOT_FOUND` for an unknown id or another caller's task. A finished or deleted task is returned as it is.
+Cancels a task and returns it as it is **after** the request. The cancel is stored first. What happens then depends on where the task is:
+
+- **It waits:** it is finished `CANCELLED` before the call returns, on any instance, and never runs. If another instance takes it at that moment, it counts as running there. In rare cases (the task moves in and out of the line meanwhile, or this instance dies during the call) the clean-up ends it, which runs every 10 seconds; after a death once the lease (`[database].lease_secs`) has run out.
+- **It runs on this instance:** the run stops at its next check (between stages, and within a step between sampled frames or batches) and finishes the task `CANCELLED`.
+- **It runs on another instance** sharing the database: that one learns of the cancel when it next renews its lease (within a third of `[database].lease_secs`), and then stops the same way.
+
+The call waits up to 5 seconds for a run to stop, then answers with the task as it is. A task still `PROCESSING` normally ends `CANCELLED`; when its run ends before it learns of the cancel, it ends `COMPLETED` or `FAILED`. An answer that says `CANCELLED` is final. Each cancelled task has one FINISHED [webhook event](./webhooks.md). Steps that finished before keep their results; the others are `CANCELLED`. Returns `NOT_FOUND` for an unknown id or another caller's task. A finished or deleted task is returned as it is.
 
 ### `Delete(DeleteTaskRequest) → Task`
 
@@ -204,7 +215,7 @@ What is removed:
 
 Deleting a **Judge** task also removes its subject, `passthrough` and judgement, the copies of its sources' results, and the cached results of its texts. Its sources stay: delete them by their ids, or delete the whole subject with [`DeleteSubject`](#deletesubjectdeletesubjectrequest--deletesubjectreply). Deleting a **source** also removes every judge's copy of its results. Judgements already finished keep their scores.
 
-A task still queued or running is stopped first, and writes nothing more: no `CANCELLED` state, no webhook event. On the instance running it, it stops at once; on another instance sharing the database, when that one next renews its lease, which then finds the claim gone. An upload on an instance that isn't running the task goes with its hourly upload sweep, or the one at its next start, once the file is over an hour old.
+A task still queued or running is stopped first, and writes nothing more: no `CANCELLED` state, no webhook event. On the instance running it, it stops at once; on another instance sharing the database, when that one next renews its lease, which then finds the claim gone. An upload on an instance that isn't running the task goes with its hourly upload sweep, once the file is over an hour old: within about two hours. If that instance was down when the task was deleted and the file was less than an hour old when it started again, the file goes at a later start instead.
 
 What stays, until retention removes it (counted from when the task was deleted): the tombstone, in state `DELETED` with no results, judgement, `metadata`, `error`, `threshold_version`, `deadline_at` or `finished_at`. It keeps the task's `id`, `kind`, `judge`, `class`, `revision`, `request_id`, `attempts` and `created_at`, and its `updated_at` is when it was deleted ([database.md → Deleted tasks](./database.md#deleted-tasks) lists what is stored). It keeps its key taken: a `Classify`, `ClassifyStream` or `Judge` with its `request_id` is refused (see [Idempotency](#idempotency)). `Get` reads it, `Watch` sends it once and ends, `Cancel` returns it unchanged, and `List` lists it only when asked for `DELETED`.
 
@@ -447,21 +458,22 @@ message Task {
   map<string, string> metadata = 9;         // from the request
   string    request_id = 10;                // from the request
   Error     error = 11;                     // why the task failed, when FAILED
-  uint32    attempts = 12;                  // takeovers after another instance lost its lease
+  uint32    attempts = 12;                  // crashes in a row of its instance before it stored anything new; the third fails it, and a finished task keeps the number its last run began with
   google.protobuf.Timestamp created_at  = 13;
   google.protobuf.Timestamp updated_at  = 14;
   google.protobuf.Timestamp finished_at = 15; // unset until finished (and once deleted)
   Progress  progress = 16;
   string    judge = 17;                     // the judge it runs; empty for Classify
   WorkClass class = 18;                     // INTERACTIVE or BULK; always BULK for a Judge
-  google.protobuf.Timestamp deadline_at = 19; // when an unfinished Judge task fails; unset for Classify
+  google.protobuf.Timestamp deadline_at = 19; // when the task fails if it has not finished
+  string    place = 20;                     // the place a QUEUED task waits for; else empty
 }
 
 message Progress {
   TaskState state = 1;
   uint32 steps_done = 2;                    // done, failed, skipped or cancelled
   uint32 steps_total = 3;                   // the results the task has so far
-  uint32 queue_position = 4;
+  uint32 queue_position = 4;                // tasks that wait before this one; 0 when it doesn't wait
 }
 
 message StepResult {
@@ -762,10 +774,13 @@ enum ErrorType {
   // uses changed: such a Judge needs a new request_id
   ERROR_TYPE_MODEL_UNAVAILABLE = 6;
   ERROR_TYPE_INTERNAL          = 7;   // an unexpected server error
+  // a Classify task had not finished by its end time; a Judge task's deadline
+  // is ERROR_TYPE_TIMEOUT
+  ERROR_TYPE_WAIT_EXPIRED      = 8;
 }
 ```
 
-When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_download` / `max_pixels` / `max_video_seconds` / `max_text`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, ffmpeg/ffprobe took too long on the input, or a Judge task's deadline passed; `MODEL_UNAVAILABLE` — the model's weights could not be loaded, a Judge task's judge is on no instance any more, or a text model's labels changed since the Judge request; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started).
+When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_download` / `max_pixels` / `max_video_seconds` / `max_text`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, ffmpeg/ffprobe took too long on the input, or a Judge task's deadline passed; `MODEL_UNAVAILABLE` — the model's weights could not be loaded, a Judge task's judge is on no instance any more, or a text model's labels changed since the Judge request; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started); `WAIT_EXPIRED` — a Classify task had not finished by its end time (`[app].max_wait` after it was accepted), whether it still waited or was running; the results of finished steps stay readable.
 
 `Error` appears at two levels: on the `Task` (why it failed) and on a `StepResult` (that step's failure). Switch on `kind` for programmatic handling; `message` carries the detail.
 
@@ -776,8 +791,8 @@ When each kind is used: `FETCH` — the input could not be retrieved (unreachabl
 ```protobuf
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
-  TASK_STATE_QUEUED      = 1;
-  TASK_STATE_PROCESSING  = 2;   // running, or waiting to retry a step
+  TASK_STATE_QUEUED      = 1;   // waits; no instance holds it
+  TASK_STATE_PROCESSING  = 2;   // an instance holds it: running, or waiting to retry a step
   TASK_STATE_COMPLETED   = 3;   // every stage ran, or a stop_if gate ended it
   TASK_STATE_FAILED      = 4;   // see Task.error
   TASK_STATE_CANCELLED   = 5;
@@ -950,10 +965,10 @@ message BlocklistInfo {
 | `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have; `AddTaskHashes` for a task the caller may not read | `NOT_FOUND` |
 | `Blocklist`: a list no model of this instance matches against; `AddTaskHashes` for a task not `COMPLETED`, or whose selected results have no hashes (no `emit_hashes`) or none in the time range | `FAILED_PRECONDITION` |
 | `Blocklist`: a subject not in the `blocklist` scope, or authentication disabled | `PERMISSION_DENIED` |
-| Overloaded: `[app].max_pending` interactive tasks in flight (`queue`), `[app].max_pending_bulk` bulk ones (`bulk`), the memory ceiling (`[app].max_memory`) exceeded (`memory`), a model's own `max_pending` reached by interactive tasks (`model`), or a judge's `max_queued` (`judge`) | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `bulk`, `memory`, `model` or `judge` |
+| Overloaded: `[app].max_pending` interactive tasks wait (`queue`), `[app].max_pending_bulk` bulk ones (`bulk`), the memory ceiling (`[app].max_memory`) exceeded (`memory`), or a judge's `max_queued` (`judge`) | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `bulk`, `memory` or `judge` |
 | Content over the upload cap (or an `expected_size` over it), or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
 | A `ClassifyStream` without content for `[limits].upload_idle_timeout` | `DEADLINE_EXCEEDED` |
-| The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify or Judge told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `DeleteSubject` told so goes on; send it again to remove what is left. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |
+| The database didn't answer within `[database].timeout` (e.g. it's unreachable), or the connection broke while a Classify or Judge was stored. A Classify or Judge told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `DeleteSubject` told so goes on; send it again to remove what is left. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |
 | The server is stopping (ends an open `Watch`) | `UNAVAILABLE` |
 | `Blocklist`: a write kept conflicting with other instances' writes to the list; nothing was written, so retry it | `UNAVAILABLE` |
 | `Delete`: the delete kept conflicting with other writes; send it again to remove what is left | `UNAVAILABLE` |

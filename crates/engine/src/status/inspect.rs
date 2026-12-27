@@ -40,6 +40,11 @@ impl Inspect {
         }
     }
 
+    /// What runs the engine's tasks.
+    pub(crate) fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
     /// Tasks holding a place in admission.
     pub(crate) fn in_flight(&self) -> usize {
         self.admission.in_flight()
@@ -73,6 +78,11 @@ impl Inspect {
     /// The runs going on here.
     pub(crate) fn runs(&self) -> usize {
         self.scheduler.runs().len()
+    }
+
+    /// The run slots taken, by a task that is being stored too.
+    pub(crate) fn slots_busy(&self) -> usize {
+        self.scheduler.run_slots().snapshot().both().1
     }
 
     /// Whether the run of `id` has lost its claim; `None` when there is none.

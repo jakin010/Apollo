@@ -1,18 +1,24 @@
 //! Smoke tests of the new engine's test helpers.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use apollo_domain::DecodedImage;
 use apollo_domain::cancel::CancelToken;
+use apollo_domain::place::Place;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::slot::{Slot, Unit};
-use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind};
+use apollo_domain::subject::JudgeName;
+use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{MediaKind, TaskState};
-use apollo_storage::dto::{TaskInput, Update};
-use apollo_storage::store::{LeaseStore, ResultStore, SampleStore, Storage, TaskStore};
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Delivery, Fence, Finish, Finished, Lease, StorageError};
+use apollo_storage::dto::{
+    EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewTask, OverdueTask, QueriedLine,
+    Renewed, TaskInput, Update,
+};
+use apollo_storage::store::{LineStore, ResultStore, SampleStore, Storage, TaskStore};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finish, Finished, Holder, Lease, StorageError};
 
 use super::config::{CLASSIFY, GATED, OCR, PDQ};
 use super::fail_finish::FailFinish;
@@ -34,8 +40,8 @@ fn input() -> TaskInput {
     TaskInput::new(Input::Text("some text".into()))
 }
 
-fn lease() -> Lease<'static> {
-    Lease {
+fn lease() -> PlantedLease<'static> {
+    PlantedLease {
         token: TOKEN,
         node: "node-a",
         process: "p1",
@@ -242,21 +248,20 @@ async fn the_scratch_reads_and_expires_leases_and_outbox_claims() {
         let store = scratch.store();
         let name = scratch.name();
         claimed(&*store, "t1").await;
-        let holder = Some("node-a/p1".to_string());
+        let holder = Some("main:node-a/p1".to_string());
         assert_eq!(scratch.lease("t1").await, (holder.clone(), true), "{name}");
         scratch.expire_lease("t1", Duration::from_secs(5)).await;
         assert_eq!(scratch.lease("t1").await, (holder, false), "{name}");
 
         let attempts = scratch.attempts("t1").await;
-        let other = Lease {
+        let other = PlantedLease {
             token: "claim-2",
             ..lease()
         };
-        let claimed = store
-            .claim_task("t1", &other, ClaimMode::Expired, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(claimed.is_some(), "{name}");
+        let lapsed = Freed::lapsed(Place::Any);
+        let end = store.free("t1", TOKEN, &lapsed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{name}");
+        assert!(store.take_plain("t1", &other).await.is_some(), "{name}");
         assert_eq!(scratch.attempts("t1").await, attempts + 1, "{name}");
 
         let finished = store
@@ -342,6 +347,16 @@ async fn fail_finish_fails_a_delete_once_after_it_lands() {
     .await;
 }
 
+fn new_task() -> NewTask {
+    NewTask {
+        place: Place::Any,
+        run_on: None,
+        max_wait: Duration::from_secs(60),
+        head_start: Duration::ZERO,
+        pin: None,
+    }
+}
+
 #[tokio::test]
 async fn held_create_holds_a_create_until_it_is_released() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
@@ -349,13 +364,16 @@ async fn held_create_holds_a_create_until_it_is_released() {
         let held = Arc::new(held);
         let create = tokio::spawn({
             let held = Arc::clone(&held);
-            async move { held.create_plain(&task("t1"), input().input, None).await }
+            async move {
+                held.store_task(&task("t1"), &input(), None, &new_task(), None)
+                    .await
+            }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!create.is_finished(), "{}", scratch.name());
         assert!(held.get_task("t1").await.unwrap().is_none());
         release.add_permits(1);
-        create.await.unwrap();
+        create.await.unwrap().unwrap();
         assert!(held.get_task("t1").await.unwrap().is_some());
     })
     .await;
@@ -367,7 +385,7 @@ async fn held_create_fails_a_released_create_when_told_to() {
         let (held, release) = HeldCreate::new(scratch.store(), true);
         release.add_permits(1);
         let created = held
-            .create_task(&task("t1"), &input(), None, None, None)
+            .store_task(&task("t1"), &input(), None, &new_task(), None)
             .await;
         assert!(created.is_err(), "{}", scratch.name());
         assert!(held.get_task("t1").await.unwrap().is_none());
@@ -435,9 +453,9 @@ async fn stalled_fails_the_calls_it_is_told_to_once() {
 async fn a_shared_stalled_store_reports_itself_shared() {
     let scratch = Scratch::sqlite().await;
     let (stalled, _gate) = Stalled::new(scratch.store());
-    assert!(!stalled.shared());
+    assert!(!stalled.several_mains());
     let (shared, _gate) = Stalled::new_shared(scratch.store());
-    assert!(shared.shared());
+    assert!(shared.several_mains());
 }
 
 /// A [`Fixture`] over the tiny vit's plan `classify` on `scratch`'s
@@ -539,6 +557,176 @@ async fn after_idle_the_fixture_runs_nothing_and_every_event_is_delivered() {
         );
         assert_eq!(fixture.runs(), 0, "{}", scratch.name());
         assert_eq!(recorder.finished(&id), [TaskState::Completed]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (held, release) = HeldCreate::new(scratch.store(), false);
+        release.add_permits(10);
+        let (store, gate) = Stalled::new(Arc::new(FailFinish::new(Arc::new(held), 0)));
+        let new = new_task();
+        let holder = Holder::Main {
+            name: "main-a".into(),
+            process: "p1".into(),
+        };
+        let lease = Lease {
+            token: TOKEN,
+            holder: &holder,
+            ttl: Duration::from_secs(60),
+        };
+        for id in ["t1", "t2"] {
+            store
+                .store_task(&task(id), &input(), None, &new, None)
+                .await
+                .unwrap();
+        }
+        let line = QueriedLine {
+            place: Place::Any,
+            class: WorkClass::Interactive,
+            open: true,
+            start: LineStart::Start,
+        };
+        let query = LineQuery::first_page(vec![line], Vec::new(), Vec::new());
+        let tasks = store.waiting(&query).await.unwrap().tasks;
+        let asked = [("t1".to_string(), 0), ("gone".to_string(), 0)];
+        assert_eq!(store.still_waiting(&asked).await.unwrap(), asked[..1]);
+        let taken = store.take(&tasks[0], &lease, true).await.unwrap();
+        assert!(taken.is_some(), "{}", scratch.name());
+        let reason = EndReason::Unrunnable;
+        let taken = store.take_to_end(&tasks[1], &lease, reason).await.unwrap();
+        assert!(taken.is_some(), "{}", scratch.name());
+        assert_eq!(
+            gate.lines(),
+            [
+                "store_task", "store_task", "waiting", "still_waiting", "take", "take_to_end"
+            ]
+        );
+
+        let ttl = Duration::from_secs(60);
+        let held = [("t1", TOKEN), ("t2", "old")].map(|(id, token)| Held {
+            task_id: id.into(),
+            token: token.into(),
+        });
+        let renewed = store.renew(&held, ttl).await.unwrap();
+        let still_held = Renewed::Held {
+            cancelled: false,
+            overdue: false,
+        };
+        assert_eq!(renewed, [still_held, Renewed::Lost], "{}", scratch.name());
+        assert!(store.start("t1", TOKEN).await.unwrap());
+        let lease = Lease {
+            token: "claim-2",
+            ..lease
+        };
+        assert!(store.move_claim("t1", TOKEN, &lease).await.unwrap());
+        let freed = Freed::given_back(Place::Any);
+        let end = store.free("t1", "claim-2", &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{}", scratch.name());
+        assert_eq!(gate.lines()[6..], ["renew", "start", "move_claim", "free"]);
+
+        // `t1` waits again, `t2` is held. Each has something to find.
+        assert!(store.request_cancel("t1").await.unwrap().is_stored());
+        let tied = NewTask {
+            pin: Some("main-z".into()),
+            max_wait: Duration::ZERO,
+            ..new
+        };
+        let lapsed = Lease {
+            token: "claim-3",
+            ttl: Duration::ZERO,
+            ..lease
+        };
+        for (id, lease) in [("t3", None), ("t4", Some(&lapsed))] {
+            store
+                .store_task(&task(id), &input(), None, &tied, lease)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let before = gate.lines().len();
+        let name = scratch.name();
+        let lapsed = store.lapsed(None, 9).await.unwrap().tasks;
+        let lapsed: Vec<_> = lapsed.iter().map(|t| t.claim.task_id.as_str()).collect();
+        assert_eq!(lapsed, ["t4"], "{name}");
+        let overdue = store.overdue(None, 9).await.unwrap().tasks;
+        assert!(
+            matches!(&overdue[..], [OverdueTask::Waiting(task)] if task.id == "t3"),
+            "{name}: {overdue:?}"
+        );
+        let cancelled = store.cancelled_waiting(None, 9).await.unwrap().tasks;
+        assert_eq!(cancelled.len(), 1, "{name}");
+        assert_eq!(store.waiting_kinds().await.unwrap().len(), 1, "{name}");
+        let revision = &cancelled[0].revision;
+        let found = store.waiting_of(revision, None, 9).await.unwrap();
+        assert_eq!(found.tasks.len(), 2, "{name}");
+        let tied = store
+            .tied_to_gone(&["main-a".into()], None, 9)
+            .await
+            .unwrap();
+        assert_eq!(tied.tasks.len(), 1, "{name}");
+        let alive = ["main-z".into()];
+        let tied = store.tied_to_gone(&alive, None, 9).await.unwrap();
+        assert_eq!(tied.tasks, [], "{name}");
+        assert_eq!(store.held_by_mains().await.unwrap().len(), 2, "{name}");
+        assert_eq!(store.retie_all("main-a").await.unwrap(), 2, "{name}");
+        assert_eq!(
+            gate.lines()[before..],
+            [
+                "lapsed", "overdue", "cancelled_waiting", "waiting_kinds", "waiting_of",
+                "tied_to_gone", "tied_to_gone", "held_by_mains", "retie_all"
+            ]
+        );
+
+        let judge: JudgeName = "spam".parse().unwrap();
+        let judged = Task {
+            judge: Some(judge.clone()),
+            ..task("t5")
+        };
+        let upload = TaskInput::new(Input::Bytes {
+            path: "/uploads/a".into(),
+            kind: MediaKind::Image,
+        });
+        let tied = NewTask {
+            place: Place::Any,
+            run_on: None,
+            max_wait: Duration::ZERO,
+            head_start: Duration::ZERO,
+            pin: Some("main-a".into()),
+        };
+        let helper = Holder::Helper {
+            name: "gpu-1".into(),
+            session: "s1".into(),
+        };
+        let lease = Lease {
+            holder: &helper,
+            ..lease
+        };
+        store
+            .store_task(&judged, &upload, None, &tied, Some(&lease))
+            .await
+            .unwrap();
+        let before = gate.lines().len();
+        let counts = store.waiting_counts(9).await.unwrap();
+        let tasks: Vec<u32> = counts.iter().map(|count| count.tasks).collect();
+        assert_eq!(tasks, [2], "{name}");
+        assert_eq!(store.unfinished_of(&judge, 9).await.unwrap(), 1, "{name}");
+        assert_eq!(store.waiting_of_judge(&judge, 9).await.unwrap(), 0);
+        assert_eq!(store.held_by("gpu-1").await.unwrap(), 1, "{name}");
+        assert_eq!(store.claims_of("gpu-1").await.unwrap().len(), 1, "{name}");
+        assert_eq!(store.position("t3").await.unwrap(), 1, "{name}");
+        let uploads = store.uploads_of("main-a").await.unwrap();
+        assert_eq!(uploads, [PathBuf::from("/uploads/a")], "{name}");
+        assert_eq!(store.unfinished_uploads().await.unwrap(), uploads, "{name}");
+        assert_eq!(
+            gate.lines()[before..],
+            [
+                "waiting_counts", "unfinished_of", "waiting_of_judge", "held_by", "claims_of",
+                "position", "uploads_of", "unfinished_uploads"
+            ]
+        );
     })
     .await;
 }

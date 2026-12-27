@@ -22,7 +22,7 @@ use super::job::{Job, Payload};
 use super::worker::{Worker, WorkerStats};
 use super::{InputShape, Loader, ModelHandle, Registry, ResolvedDevice, WorkerSpec};
 use crate::dto::RegistryChanges;
-use crate::error::EngineError;
+use crate::error::{EngineError, MachineFault};
 use crate::testing::{WAIT, config_at, pdq_config, wait_within};
 use crate::workers::WorkerEnv;
 
@@ -139,7 +139,7 @@ async fn the_loader_gets_the_opened_device() {
             if device.is_cpu() {
                 Ok(LoadedModel::Image(Box::new(Fake)))
             } else {
-                Err(format!("loaded on {device:?}"))
+                Err(InferenceError::Config(format!("loaded on {device:?}")))
             }
         }),
     )
@@ -151,8 +151,10 @@ async fn the_loader_gets_the_opened_device() {
 fn a_device_that_does_not_open_is_a_config_error_naming_the_model() {
     let mut spec = spec("faces", 4, false);
     spec.device.spec = DeviceSpec::Metal(99);
-    let Err(err) = ModelHandle::spawn(spec, Box::new(|_: &Device| Err("never loads".into())))
-    else {
+    let Err(err) = ModelHandle::spawn(
+        spec,
+        Box::new(|_: &Device| Err(InferenceError::Config("never loads".into()))),
+    ) else {
         panic!("metal:99 opened");
     };
     assert!(matches!(err, EngineError::Config(_)), "{err:?}");
@@ -281,7 +283,7 @@ fn spawn(loads: Arc<AtomicUsize>, fail_first: bool, keep: bool) -> ModelHandle {
     let loader: Loader = Box::new(move |_: &Device| {
         let n = loads.fetch_add(1, Ordering::SeqCst);
         if fail_first && n == 0 {
-            return Err("hub unreachable".into());
+            return Err(InferenceError::Hub("hub unreachable".into()));
         }
         Ok(LoadedModel::Image(Box::new(Fake)))
     });
@@ -400,7 +402,10 @@ async fn load_failure_is_reported_and_retried() {
     let loads = Arc::new(AtomicUsize::new(0));
     let h = spawn(loads.clone(), true, false);
     let err = h.ensure_loaded(&go()).await.unwrap_err();
-    assert!(matches!(err, EngineError::ModelUnavailable(_)), "{err:?}");
+    assert!(
+        matches!(err, EngineError::ModelUnavailable { .. }),
+        "{err:?}"
+    );
     h.ensure_loaded(&go()).await.unwrap();
     assert_eq!(loads.load(Ordering::SeqCst), 2);
 }
@@ -430,11 +435,108 @@ async fn panic_is_contained_and_model_reloads() {
     let loads = Arc::new(AtomicUsize::new(0));
     let h = spawn(loads.clone(), false, false);
     let err = h.classify_image(img(0), &go()).await.unwrap_err();
-    assert!(matches!(err, EngineError::Inference(_)), "{err:?}");
+    assert!(matches!(err, EngineError::Inference { .. }), "{err:?}");
     // The worker survived, reloaded, and serves the next request.
     let c = h.classify_image(img(3), &go()).await.unwrap();
     assert_eq!(c.predictions[0].label, 3);
     assert_eq!(loads.load(Ordering::SeqCst), 2);
+}
+
+/// Reads by width: fails in a shape on 2 and on the device on 3, panics on
+/// 4, and reads the others.
+struct FailingReader;
+
+impl ImageToText for FailingReader {
+    fn read_cancellable(
+        &self, images: &[&DecodedImage], _: &CancelToken,
+    ) -> Result<Vec<String>, InferenceError> {
+        images
+            .iter()
+            .map(|img| match img.width {
+                2 => Err(candle_core::Error::EmptyTensor { op: "cat" }.into()),
+                3 => {
+                    let error = candle_core::Error::Cuda(Box::new(std::io::Error::other("full")));
+                    Err(error.context("a layer").into())
+                }
+                4 => panic!("boom"),
+                w => Ok(format!("w{w}")),
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_panics_reports_a_panic_and_one_with_a_bad_input_reports_none() {
+    let h = spawn_with(|| LoadedModel::ImageToText(Box::new(FailingReader)));
+    for (width, text, fault) in [
+        (
+            4,
+            "inference error: model panicked: boom",
+            Some(MachineFault::Panic),
+        ),
+        (
+            2,
+            "inference error: candle error: empty tensor for cat",
+            None,
+        ),
+        (
+            3,
+            "inference error: candle error: a layer\nfull",
+            Some(MachineFault::Device),
+        ),
+    ] {
+        let err = h.read_image(img(width), &go()).await.unwrap_err();
+        assert_eq!(err.machine_fault(), fault, "{err}");
+        assert_eq!(err.to_string(), text);
+    }
+    let err = h.classify_text(Arc::from("hi"), &go()).await.unwrap_err();
+    assert_eq!(err.machine_fault(), None, "{err}");
+    assert_eq!(h.read_image(img(5), &go()).await.unwrap(), "w5");
+}
+
+#[tokio::test]
+async fn a_score_that_is_not_finite_reports_its_fault() {
+    let h = spawn_with(|| LoadedModel::Image(Box::new(Fake)));
+    let err = h.classify_image(img(13), &go()).await.unwrap_err();
+    assert_eq!(err.machine_fault(), Some(MachineFault::NonFinite), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "inference error: model produced non-finite scores"
+    );
+}
+
+#[tokio::test]
+async fn a_load_that_fails_reports_whether_it_was_the_load_the_device_or_a_panic() {
+    type Load = fn() -> Result<LoadedModel, InferenceError>;
+    let loads: [(Load, &str, MachineFault); 4] = [
+        (
+            || Err(InferenceError::Hub("no such host".into())),
+            "model unavailable: model 'test' failed to load: hub download error: no such host",
+            MachineFault::Load,
+        ),
+        (
+            || Err(candle_core::Error::Cuda(Box::new(std::io::Error::other("full"))).into()),
+            "model unavailable: model 'test' failed to load: candle error: full",
+            MachineFault::Device,
+        ),
+        (
+            || panic!("boom"),
+            "model unavailable: model load panicked: boom",
+            MachineFault::Panic,
+        ),
+        (
+            || Ok(LoadedModel::Image(Box::new(FailsWarmUp { panics: true }))),
+            "model unavailable: model panicked during warm-up: the kernel does not compile",
+            MachineFault::Panic,
+        ),
+    ];
+    for (load, text, fault) in loads {
+        let h =
+            ModelHandle::spawn(spec("test", 4, false), Box::new(move |_: &Device| load())).unwrap();
+        let err = h.ensure_loaded(&go()).await.unwrap_err();
+        assert_eq!(err.to_string(), text);
+        assert_eq!(err.machine_fault(), Some(fault), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -556,7 +658,11 @@ async fn in_a_merged_batch_only_the_fired_job_is_cancelled() {
         ModelHandle::spawn(
             spec("test", 4, false),
             Box::new(move |_: &Device| {
-                let model = model.lock().unwrap().take().ok_or("loaded twice")?;
+                let model = model
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| InferenceError::Config("loaded twice".into()))?;
                 Ok(LoadedModel::Text(Box::new(model)))
             }),
         )
@@ -644,8 +750,7 @@ fn tiny_worker(
         Box::new(move |device: &Device| {
             // The folder lives as long as the loader.
             let _ = &folder;
-            let model = LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None)
-                .map_err(|e| e.to_string())?;
+            let model = LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None)?;
             let stopped = Arc::clone(&flag);
             Ok(match model {
                 LoadedModel::ImageToText(model) => {
@@ -1356,7 +1461,10 @@ async fn on_metal_a_failed_warm_up_fails_the_load_naming_the_language_and_the_bu
         )
         .unwrap();
         let err = h.ensure_loaded(&go()).await.unwrap_err();
-        assert!(matches!(err, EngineError::ModelUnavailable(_)), "{err:?}");
+        assert!(
+            matches!(err, EngineError::ModelUnavailable { .. }),
+            "{err:?}"
+        );
         let message = err.to_string();
         assert!(message.contains("model 'warm'"), "{message}");
         assert!(message.contains(what), "{message}");
@@ -1452,8 +1560,7 @@ async fn on_metal_a_tiny_vit_reloads_and_classifies_after_a_panic() {
         Box::new(move |device: &Device| {
             // The first model panics in its first run after the warm-up.
             let first = count.fetch_add(1, Ordering::SeqCst) == 0;
-            let model = LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None)
-                .map_err(|e| e.to_string())?;
+            let model = LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None)?;
             Ok(match model {
                 LoadedModel::Image(model) if first => {
                     LoadedModel::Image(Box::new(PanicsAfterWarmUp { model }))
@@ -1534,7 +1641,7 @@ async fn in_a_merged_batch_only_the_job_that_keeps_every_score_gets_every_label(
         "labels = [\"safe\", \"nsfw\", \"cat\"]\nscore_threshold = 0.5\nmax_results = 1",
     );
     let loader: Loader = Box::new(move |device: &Device| {
-        LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None).map_err(|e| e.to_string())
+        LoadedModel::load(&cfg, &ModelFiles::read(&cfg), device, None)
     });
     let image = Arc::new(DecodedImage {
         width: 8,

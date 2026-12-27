@@ -102,6 +102,18 @@ impl SqliteScratch {
         std::fs::read(&self.path).expect("reading the database file")
     }
 
+    /// The tasks that wait under a claim, or are held without one.
+    pub async fn held_against_the_rule(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT id FROM tasks
+             WHERE (state = 'queued' AND (claim IS NOT NULL OR claimed_by IS NOT NULL))
+                OR (state = 'processing' AND (claim IS NULL OR claimed_by IS NULL))",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("reading who holds what")
+    }
+
     /// A task's attempts.
     pub async fn attempts(&self, task_id: &str) -> u32 {
         let attempts: Option<i64> = sqlx::query_scalar("SELECT attempts FROM tasks WHERE id = ?")
@@ -157,6 +169,88 @@ impl SqliteScratch {
         .await
         .expect("passing a deadline");
         assert_eq!(passed.rows_affected(), 1, "the task row");
+    }
+
+    /// Set a task's position in the line to `ago` ago on the database clock, as
+    /// if it had been accepted then.
+    pub async fn set_queued_at(&self, task_id: &str, ago: Duration) {
+        let moved = sqlx::query(concat!(
+            "UPDATE tasks SET queued_at = ",
+            now_ms!(),
+            " - ? WHERE id = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .expect("setting a task's position");
+        assert_eq!(moved.rows_affected(), 1, "the task row");
+    }
+
+    /// Break the stored results of a task, so that they can't be read.
+    pub async fn break_results(&self, task_id: &str) {
+        let broken = sqlx::query("UPDATE results SET triggered = '[1,' WHERE task_id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a task's results");
+        assert!(broken.rows_affected() > 0, "the task's results");
+    }
+
+    /// Break the row of a task, so that it can't be read as one of the line.
+    pub async fn break_task(&self, task_id: &str) {
+        let broken = sqlx::query("UPDATE tasks SET place = 'nowhere' WHERE id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a task");
+        assert_eq!(broken.rows_affected(), 1, "the task row");
+    }
+
+    /// Break a time of the task's row that only a read of the whole task reads.
+    pub async fn break_created_at(&self, task_id: &str) {
+        let broken = sqlx::query("UPDATE tasks SET created_at = 'x' WHERE id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a task's time");
+        assert_eq!(broken.rows_affected(), 1, "the task row");
+    }
+
+    /// Break the row of the machine `name`, so that it can't be read.
+    pub async fn break_node(&self, name: &str) {
+        let broken = sqlx::query("UPDATE nodes SET stopped = 'x' WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a machine");
+        assert_eq!(broken.rows_affected(), 1, "the machine's row");
+    }
+
+    /// Set the number of the database's form.
+    pub async fn set_form(&self, form: i64) {
+        let set = sqlx::query("UPDATE database_form SET form = ?")
+            .bind(form)
+            .execute(&self.pool)
+            .await
+            .expect("setting the database's form");
+        assert_eq!(set.rows_affected(), 1, "the form's row");
+    }
+
+    /// Set when the machine `name` was last seen to `ago` ago on the database
+    /// clock.
+    pub async fn set_last_seen(&self, name: &str, ago: Duration) {
+        let seen = sqlx::query(concat!(
+            "UPDATE nodes SET last_seen = ",
+            now_ms!(),
+            " - ? WHERE name = ?"
+        ))
+        .bind(ago.as_millis() as i64)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .expect("setting when a machine was last seen");
+        assert_eq!(seen.rows_affected(), 1, "the machine's row");
     }
 
     /// Who holds a task's FINISHED-event delivery claim, if anyone, and

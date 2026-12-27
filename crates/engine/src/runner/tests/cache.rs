@@ -309,7 +309,7 @@ async fn a_video_scan_is_cached_apart_from_a_still_of_the_same_bytes_and_only_wh
 
 /// The cache of `task`'s texts, under its claim.
 fn texts<'a>(store: &'a dyn Storage, tiny: &'a TinyLive, task: &'a Task) -> ContentCache<'a> {
-    ContentCache::for_texts(store, &tiny.live, task, Fence::Claim(TOKEN)).unwrap()
+    ContentCache::for_task(store, &tiny.live, task, Fence::Claim(TOKEN)).unwrap()
 }
 
 fn hashes<const N: usize>(texts: [&str; N]) -> [String; N] {
@@ -457,7 +457,7 @@ async fn texts_have_no_cache_when_it_is_off_or_the_profile_uses_none() {
         let tiny = TinyLive::new(toml);
         let plan = models_plan(&tiny, &["toxicity"]);
         let task = planted_as(store.as_ref(), id, &plan, input(), profile).await;
-        let cache = ContentCache::for_texts(store.as_ref(), &tiny.live, &task, Fence::Unchecked);
+        let cache = ContentCache::for_task(store.as_ref(), &tiny.live, &task, Fence::Unchecked);
         assert_eq!(cache.is_some(), expected, "{id}");
     }
 }

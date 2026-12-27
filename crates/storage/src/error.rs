@@ -7,7 +7,12 @@ pub(crate) type Result<T> = std::result::Result<T, StorageError>;
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[source] sqlx::Error),
+
+    /// The database answered, but a row or a field of it isn't what this Apollo
+    /// reads: it is damaged, or a newer Apollo's.
+    #[error("a stored row can't be decoded: {0}")]
+    Undecodable(String),
 
     /// What is wrong with a JSON text and where, without serde's own message:
     /// that one can quote the value.
@@ -17,20 +22,24 @@ pub enum StorageError {
     #[error("surrealdb error: {0}")]
     Surreal(String),
 
-    /// [`crate::TaskStore::create_task`]: a task with this id is already stored.
+    /// [`crate::TaskStore::store_task`]: a task with this id is already stored.
     #[error("task '{0}' already exists")]
     TaskExists(String),
 
-    /// [`crate::store::TaskStore::create_task`]: the owner already has a task
-    /// with this `request_id`.
+    /// The same: the owner already has a task with this `request_id`.
     #[error("request_id `{0}` is already taken by another task")]
     RequestExists(String),
 
     /// The database didn't answer in time, so it may be unreachable:
     /// connecting at startup, or a client's call (the engine's), within
-    /// `[database].timeout`; or a takeover's read, within a lease.
+    /// `[database].timeout`.
     #[error("the database didn't answer within {0:?}; it may be unreachable")]
     Timeout(std::time::Duration),
+
+    /// The connection broke before a write was answered: it may have landed, or
+    /// may still land.
+    #[error("the database gave no answer to a write, which may have landed: {0}")]
+    Unanswered(String),
 
     #[error("corrupt stored data: {0}")]
     Corrupt(String),
@@ -50,6 +59,16 @@ pub enum StorageError {
     /// retry; nothing was written. Worth retrying later.
     #[error("the write kept conflicting with concurrent writes: {0}")]
     Contended(String),
+
+    /// A newer Apollo has updated the database.
+    #[error("the database has form {form}, this Apollo knows {known}")]
+    DatabaseTooNew { form: u32, known: u32 },
+
+    /// An update of the database needs every other main stopped.
+    #[error(
+        "the database can't be updated to form {form} while `{main}` is running; stop it first"
+    )]
+    DatabaseInUse { form: u32, main: String },
 
     #[error("unsupported backend '{0}' (not implemented in this version)")]
     UnsupportedBackend(String),
@@ -76,15 +95,6 @@ impl StorageError {
         }
     }
 
-    /// [`crate::store::TaskStore::set_task_state`] was asked for a terminal
-    /// state, which only finishing a task sets.
-    pub(crate) fn terminal_state(state: apollo_domain::TaskState) -> Self {
-        Self::Invalid(format!(
-            "task state `{}` is terminal; only finishing a task sets it",
-            state.as_str()
-        ))
-    }
-
     /// [`crate::store::TaskStore::finish_task`] was asked for a state a task
     /// doesn't finish in.
     pub(crate) fn not_a_finish(state: apollo_domain::TaskState) -> Self {
@@ -92,6 +102,17 @@ impl StorageError {
             "a task finishes as `completed`, `failed` or `cancelled`, not `{}`",
             state.as_str()
         ))
+    }
+}
+
+impl From<sqlx::Error> for StorageError {
+    fn from(e: sqlx::Error) -> Self {
+        match e {
+            sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::ColumnNotFound(_) => Self::Undecodable(e.to_string()),
+            other => Self::Db(other),
+        }
     }
 }
 
@@ -121,6 +142,12 @@ impl From<apollo_domain::task::ParseTaskKindError> for StorageError {
 
 impl From<apollo_domain::task::ParseWorkClassError> for StorageError {
     fn from(e: apollo_domain::task::ParseWorkClassError) -> Self {
+        Self::Corrupt(e.to_string())
+    }
+}
+
+impl From<apollo_domain::place::ParsePlaceError> for StorageError {
+    fn from(e: apollo_domain::place::ParsePlaceError) -> Self {
         Self::Corrupt(e.to_string())
     }
 }

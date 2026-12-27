@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use apollo_domain::judgement::Judgement;
+use apollo_domain::place::Place;
 use apollo_domain::privacy::{KeyedHash, SecretId, SubjectSecret};
 use apollo_domain::subject::{AttributeValue, CopiedText, JudgeName, PartContent};
 use apollo_domain::task::Task;
 use apollo_domain::value::{Classification, TextOutput, Value};
 use apollo_domain::{TaskError, TaskState};
-use apollo_storage::dto::{DeletedTask, Held, NewJudge, Renewal, TaskInput};
+use apollo_storage::dto::{DeletedTask, FreeEnd, Freed, Held, NewJudge, Renewed, TaskInput};
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Finish, Finished, OwnerScope};
 
 use super::deletes::rows_of;
@@ -58,7 +60,7 @@ async fn create_with(backend: &Backend, task: &Task, new: &NewJudge) {
     };
     backend
         .store
-        .create_task(task, &input, Some(new), Some(&lease(TOKEN)), Some("node-a"))
+        .plant_task(task, &input, Some(new), Some(&lease(TOKEN)), Some("node-a"))
         .await
         .unwrap_or_else(|e| panic!("{}: creating `{}`: {e}", backend.name, task.id));
 }
@@ -100,8 +102,9 @@ async fn a_fence_leaves_the_tombstone_of_a_delete_and_stops_the_runner() {
             create(&backend, &full_task(id, "spam", Some("alice")), "user-1").await;
         }
         let claim = Fence::Claim(TOKEN);
-        let running = store.set_task_state("running", TaskState::Processing, claim);
-        assert!(running.await.unwrap());
+        let freed = Freed::given_back(Place::Any);
+        let end = store.free("queued", TOKEN, &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{name}");
         let failed = Finish {
             error: Some(TaskError::fetch("unreachable")),
             threshold_version: Some(7),
@@ -162,8 +165,8 @@ async fn a_fence_leaves_the_tombstone_of_a_delete_and_stops_the_runner() {
             task_id: "running".into(),
             token: TOKEN.into(),
         }];
-        let renewed = store.renew_claims(&held, Duration::from_secs(60)).await;
-        assert_eq!(renewed.unwrap(), [Renewal::Lost], "{name}");
+        let renewed = store.renew(&held, Duration::from_secs(60)).await;
+        assert_eq!(renewed.unwrap(), [Renewed::Lost], "{name}");
         let dump = backend.dump().await;
         assert_eq!(
             finish(&backend, "running", &judged("high")).await,
@@ -254,7 +257,7 @@ async fn only_the_named_judge_and_the_callers_own_tasks_are_reached() {
         }
         for id in ["alice-other", "classify"] {
             let task = store.get_task(id).await.unwrap().unwrap();
-            assert_eq!(task.state, TaskState::Queued, "{name}: {id}");
+            assert!(!task.state.is_terminal(), "{name}: {id}");
         }
     })
     .await;
@@ -364,7 +367,7 @@ async fn after_a_fence_and_a_delete_nothing_of_the_subject_is_left() {
             passthrough: BTreeMap::from([("trace".into(), "s3cret trace".into())]),
         };
         store
-            .create_task(&task, &input, Some(&new), Some(&lease(TOKEN)), None)
+            .plant_task(&task, &input, Some(&new), Some(&lease(TOKEN)), None)
             .await
             .unwrap();
         let claim = Fence::Claim(TOKEN);

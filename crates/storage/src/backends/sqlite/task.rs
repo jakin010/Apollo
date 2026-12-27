@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use sqlx::Row;
@@ -12,20 +12,40 @@ use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
 
 use super::SqliteStorage;
 use super::bind::Bind;
+use super::clean_up::{waiting_columns, waiting_from};
 use super::clock::now_ms;
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
-    TaskQuery, TaskSpec,
+    CancelAsked, DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor,
+    TaskInput, TaskPage, TaskQuery, TaskSpec,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease};
 
+/// A task that a finish may end. Binds the fence's token twice, and whether the
+/// claim must have run out.
+macro_rules! finishable {
+    () => {
+        concat!(
+            "state = 'processing' AND (? IS NULL OR claim = ?)
+                 AND (NOT ? OR lease_until < ",
+            now_ms!(),
+            ")"
+        )
+    };
+}
+
+const REQUEST_CANCEL: &str = concat!(
+    "UPDATE tasks SET cancel_requested = 1, updated_at = ?
+     WHERE id = ? AND state IN ('queued', 'processing') RETURNING state, ",
+    waiting_columns!()
+);
+
 /// The columns [`task_from`] reads.
 const TASK_COLUMNS: &str = "id, kind, owner, request_id, request_hash, state, revision, profile,
     metadata_json, attempts, error, threshold_version, created_at, updated_at, finished_at,
-    judge, class, deadline_at";
+    judge, class, deadline_at, place";
 
 /// The assignments that make a row of `tasks` a tombstone; binds the time now.
 /// A Judge's request hash is keyed, so it stays.
@@ -33,30 +53,33 @@ pub(super) const SET_TOMBSTONE: &str = "state = 'deleted',
     request_hash = CASE kind WHEN 'judge' THEN request_hash END,
     metadata_json = NULL, error = NULL, threshold_version = NULL, claim = NULL,
     claimed_by = NULL, lease_until = NULL, pin = NULL, deadline_at = NULL,
+    place = 'any', queued_at = NULL, progressed = 0, run_on = NULL,
     finished_at = NULL, updated_at = ?";
 
 #[async_trait]
 impl TaskStore for SqliteStorage {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<()> {
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&Lease<'_>>,
+    ) -> Result<Duration> {
+        let ends_in = new.ends_in(judge);
+        let state = lease.map_or(TaskState::Queued, |_| TaskState::Processing);
+        let lease_for = lease.map_or(new.head_start, |lease| lease.ttl);
         let ts = SystemTime::now().unix_secs();
-        let finished = task.state.is_terminal().then_some(ts);
         // `BEGIN IMMEDIATE`: no delete of a source lands between the reads of
         // its state and the commit.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(concat!(
             "INSERT INTO tasks
                 (id, kind, owner, request_id, request_hash, state, revision, profile,
-                 metadata_json, attempts, error, threshold_version, claim, claimed_by,
-                 lease_until, pin, created_at, updated_at, finished_at, judge, class,
-                 subject_key_hash, secret_id, deadline_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                     CASE WHEN ? IS NULL THEN NULL ELSE ",
+                 metadata_json, attempts, claim, claimed_by, lease_until, pin, created_at,
+                 updated_at, judge, class, subject_key_hash, secret_id, place, run_on, started,
+                 queued_at, deadline_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ",
             now_ms!(),
-            " + ? END, ?, ?, ?, ?, ?, ?, ?, ?, ",
-            // `NULL` without a deadline.
+            " + ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            now_ms!(),
+            ", ",
             now_ms!(),
             " + ?)"
         ))
@@ -65,26 +88,24 @@ impl TaskStore for SqliteStorage {
         .bind(task.owner.as_deref())
         .bind(task.request_id.as_deref())
         .bind(task.request_hash.as_deref())
-        .bind(task.state.as_str())
+        .bind(state.as_str())
         .bind(&task.revision)
         .bind(task.profile.as_str())
         .bind(task.metadata_json()?)
-        .bind(i64::from(task.attempts))
-        .bind(task.error.as_ref().map(TaskError::to_json).transpose()?)
-        .bind(task.threshold_version_column()?)
-        .bind(lease.map(|l| l.token))
-        .bind(lease.map(Lease::holder))
-        .bind(lease.map(|l| l.token))
-        .bind(lease.map_or(0, Lease::ttl_ms))
-        .bind(pin)
+        .bind(lease.map(|lease| lease.token))
+        .bind(lease.map(|lease| lease.holder.to_string()))
+        .bind(lease_for.as_millis() as i64)
+        .bind(new.pin.as_deref())
         .bind(ts)
         .bind(ts)
-        .bind(finished)
         .bind(task.judge.as_ref().map(JudgeName::as_str))
         .bind(task.class.as_str())
         .bind(judge.map(|j| j.subject_key_hash.as_str()))
         .bind(judge.map(|j| j.secret_id.as_str()))
-        .bind(judge.map(NewJudge::deadline_ms))
+        .bind(new.place.to_string())
+        .bind(new.run_on.as_ref().map(ToString::to_string))
+        .bind(lease.is_some())
+        .bind(ends_in.as_millis() as i64)
         .execute(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -123,7 +144,7 @@ impl TaskStore for SqliteStorage {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(ends_in)
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -237,34 +258,16 @@ impl TaskStore for SqliteStorage {
             .collect()
     }
 
-    async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
-        if state.is_terminal() {
-            return Err(StorageError::terminal_state(state));
-        }
-        let res = sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
-        )
-        .bind(state.as_str())
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .bind(fence.token())
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
-    }
-
-    async fn request_cancel(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE tasks SET cancel_requested = 1, updated_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing')",
-        )
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked> {
+        let marked = sqlx::query(REQUEST_CANCEL)
+            .bind(SystemTime::now().unix_secs())
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = marked else {
+            return Ok(CancelAsked::Over);
+        };
+        CancelAsked::from_stored(row.try_get("state")?, || waiting_from(&row))
     }
 
     async fn finish_task(
@@ -286,14 +289,15 @@ impl TaskStore for SqliteStorage {
         // The conditional update first: it takes the write lock also when it
         // changes nothing, so no other finish, claim, cancel or delete lands
         // before the commit, nor before the reason is read.
-        let finished = sqlx::query(
+        let finished = sqlx::query(concat!(
             "UPDATE tasks SET state = ?, error = ?, threshold_version = ?, finished_at = ?,
                  updated_at = ?, changes = changes + 1
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)
-                 AND (NOT ? OR cancel_requested = 0)
+             WHERE id = ? AND ",
+            finishable!(),
+            " AND (NOT ? OR cancel_requested = 0)
                  AND (? IS NULL OR ? = (SELECT COUNT(*) FROM task_refs
                      WHERE task_id = tasks.id AND copy_json IS NOT NULL))",
-        )
+        ))
         .bind(state.as_str())
         .bind(error)
         .bind(threshold_version)
@@ -302,6 +306,7 @@ impl TaskStore for SqliteStorage {
         .bind(id)
         .bind(fence.token())
         .bind(fence.token())
+        .bind(finish.if_lapsed)
         .bind(finish.unless_cancelled)
         .bind(finish.copies)
         .bind(finish.copies)
@@ -309,13 +314,14 @@ impl TaskStore for SqliteStorage {
         .await?;
         if finished.rows_affected() == 0 {
             // `None` when the task isn't held.
-            let cancel_requested: Option<bool> = sqlx::query_scalar(
-                "SELECT cancel_requested FROM tasks
-                 WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
-            )
+            let cancel_requested: Option<bool> = sqlx::query_scalar(concat!(
+                "SELECT cancel_requested FROM tasks WHERE id = ? AND ",
+                finishable!(),
+            ))
             .bind(id)
             .bind(fence.token())
             .bind(fence.token())
+            .bind(finish.if_lapsed)
             .fetch_optional(&mut *tx)
             .await?;
             tx.rollback().await?;
@@ -491,6 +497,7 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
     let threshold_version: Option<i64> = row.try_get("threshold_version")?;
     let judge: Option<String> = row.try_get("judge")?;
     let class: String = row.try_get("class")?;
+    let place: String = row.try_get("place")?;
     let deadline_at: Option<i64> = row.try_get("deadline_at")?;
     let attempts: i64 = row.try_get("attempts")?;
     Ok(Task {
@@ -502,6 +509,7 @@ fn task_from(row: &SqliteRow) -> Result<Task> {
         revision: row.try_get("revision")?,
         profile: profile.parse::<RunProfile>()?,
         class: class.parse()?,
+        place: place.parse()?,
         judge: judge.map(JudgeName::try_from).transpose()?,
         deadline_at: deadline_at.map(Task::deadline_from_stored),
         metadata: Task::metadata_from_stored(&id, metadata.as_deref())?,

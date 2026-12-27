@@ -78,10 +78,10 @@ mod tests;
 pub use apollo_storage::{ListVersion, OwnerScope, StorageError, TaskCursor, TaskQuery};
 pub use dto::{
     BlocklistStatus, BudgetStatus, CatalogEntry, CatalogJudge, CatalogSet, Database,
-    DeletedSubject, EngineStatus, EventKind, JudgeStatus, ModelLoad, ModelStatus, Preload,
-    RegistryChanges, ReloadReport, StoredCounts, Submitted, TaskCounts,
+    DeletedSubject, EngineStatus, EventKind, JudgeStatus, ModelLoad, ModelStatus, PlaceStatus,
+    Preload, RegistryChanges, ReloadReport, StoredCounts, Submitted, TaskCounts,
 };
-pub use error::{EngineError, Overload};
+pub use error::{EngineError, MachineFault, Overload};
 pub use judge::JudgeState;
 pub use lifecycle::{BLOCKLIST_WRITE_MAX, Engine, HAND_BACK_LIMIT, Lifecycle, Phase, Step};
 pub use load_signal::{BulkLoad, DEGRADED, LoadSnapshot};

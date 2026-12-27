@@ -3,23 +3,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use surrealdb::types::Value;
 
 use apollo_domain::task::Task;
-use apollo_domain::{Input, SystemTimeExt, TaskError, TaskState, TextOutput};
+use apollo_domain::{Input, SystemTimeExt, TaskState, TextOutput};
 
 use super::SurrealStorage;
+use super::clean_up::waiting_fields;
 use super::conflict::{jitter_ms, retry_conflicts, transaction_error};
 use super::dto::{
-    CreateNonceRow, DataRemovedRow, EntombedRow, RequestRow, StateCountRow, TaskRefRow, TaskRow,
+    CreateNonceRow, DataRemovedRow, EntombedRow, FoundWaitingRow, RequestRow, StateCountRow,
+    StateRow, TaskRefRow, TaskRow,
 };
 use crate::dto::{
-    DeletedTask, Finish, Finished, NewJudge, RequestMatch, TaskCursor, TaskInput, TaskPage,
-    TaskQuery, TaskSpec,
+    CancelAsked, DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor,
+    TaskInput, TaskPage, TaskQuery, TaskSpec,
 };
 use crate::error::{Result, StorageError};
-use crate::ext::{InputExt, StoredIntExt, SurrealErrorExt, TaskErrorExt, TaskExt, TextOutputExt};
+use crate::ext::{
+    IndexedResultsExt, InputExt, StoredIntExt, SurrealErrorExt, TaskExt, TextOutputExt, decode,
+};
 use crate::store::TaskStore;
 use crate::{Delivery, Fence, Lease};
+
+/// Conditional on the state, so a task that has just finished is never touched.
+const REQUEST_CANCEL: &str = concat!(
+    "UPDATE type::record('tasks', $id) SET cancel_requested = true, updated_at = $ts
+     WHERE state IN ['queued', 'processing'] RETURN state, ",
+    waiting_fields!()
+);
 
 /// A task, its input and its refs to sources (`$refs`, none for a Classify),
 /// in one transaction. The schema computes `anonymous_request`.
@@ -33,12 +45,11 @@ const CREATE_TASK: &str = "
         request_hash = $request_hash, state = $state, revision = $revision,
         profile = $profile, metadata_json = $metadata, judge = $judge,
         class = $class, subject_key_hash = $subject_key_hash, secret_id = $secret_id,
-        deadline_at = IF $deadline = NONE THEN NONE ELSE time::now() + $deadline END,
-        cancel_requested = false, attempts = $attempts, error = $error,
-        threshold_version = $threshold_version, claim = $claim, claimed_by = $holder,
-        lease_until = IF $claim = NONE THEN NONE ELSE time::now() + $ttl END,
-        pin = $pin, changes = 0, created_at = $ts, updated_at = $ts, finished_at = $finished,
-        create_nonce = $nonce
+        deadline_at = time::now() + $ends_in,
+        place = $place, run_on = $run_on, queued_at = time::now(), started = $started,
+        progressed = false, cancel_requested = false, attempts = 0, claim = $claim, claimed_by = $holder,
+        lease_until = time::now() + $lease_for, pin = $pin, changes = 0, created_at = $ts,
+        updated_at = $ts, create_nonce = $nonce
         RETURN NONE;
     CREATE type::record('task_inputs', $id) SET
         task_id = $id, spec_json = $spec, passthrough_json = $passthrough
@@ -56,7 +67,7 @@ const CREATE_TASK: &str = "
     COMMIT TRANSACTION;
 ";
 
-/// Finishes the task `$id` if it is unfinished, its claim is `$fence` and the
+/// Finishes the task `$id` if it is held, its claim is `$fence` and the
 /// finish's conditions hold, and writes its judgement and its FINISHED outbox
 /// record. Returns the [`Finished`] it came to, by name. One statement, so the
 /// checks and the writes are one transaction.
@@ -65,8 +76,9 @@ const CREATE_TASK: &str = "
 /// moment writes them too, so the two conflict and one of them runs again.
 const FINISH_TASK: &str = "{
     LET $task = type::record('tasks', $id);
-    IF $task.state NOT IN ['queued', 'processing']
-        OR ($fence != NONE AND $task.claim != $fence) { RETURN 'not_held' };
+    IF $task.state != 'processing'
+        OR ($fence != NONE AND $task.claim != $fence)
+        OR ($if_lapsed AND !($task.lease_until < time::now())) { RETURN 'not_held' };
     IF $unless_cancelled AND $task.cancel_requested { RETURN 'cancel_requested' };
     IF $copies != NONE {
         LET $kept = (SELECT VALUE id FROM task_refs WHERE task_id = $id AND copy_json != NONE);
@@ -107,6 +119,7 @@ const ENTOMB_TASK: &str = "{
         request_hash = IF kind = 'judge' THEN request_hash ELSE NONE END,
         metadata_json = NONE, error = NONE, threshold_version = NONE, claim = NONE,
         claimed_by = NONE, lease_until = NONE, pin = NONE, deadline_at = NONE,
+        place = 'any', queued_at = NONE, progressed = false, run_on = NONE,
         finished_at = NONE, updated_at = $ts
         RETURN NONE;
     RETURN true;
@@ -214,99 +227,13 @@ const CREATE_TRIES: u64 = 6;
 
 #[async_trait]
 impl TaskStore for SurrealStorage {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<()> {
-        let ts = SystemTime::now().unix_secs();
-        let metadata = task.metadata_json()?;
-        let error = task.error.as_ref().map(TaskError::to_json).transpose()?;
-        let threshold_version = task.threshold_version_column()?;
-        let spec = input.spec_json()?;
-        let passthrough = input.passthrough_json()?;
-        let refs: Vec<TaskRefRow> = judge
-            .map_or(&[][..], |j| &j.refs)
-            .iter()
-            .map(TaskRefRow::try_from)
-            .collect::<Result<_>>()?;
-        // Tells this call's record from another writer's when its answer
-        // is lost.
-        let nonce = create_nonce();
-        let mut tries = 0;
-        loop {
-            let created = self
-                .db
-                .query(CREATE_TASK)
-                .bind(("nonce", nonce.clone()))
-                .bind(("id", task.id.clone()))
-                .bind(("kind", task.kind.as_str().to_string()))
-                .bind(("owner", task.owner.clone()))
-                .bind(("request_id", task.request_id.clone()))
-                .bind(("request_hash", task.request_hash.clone()))
-                .bind(("state", task.state.as_str().to_string()))
-                .bind(("revision", task.revision.clone()))
-                .bind(("profile", task.profile.as_str().to_string()))
-                .bind(("metadata", metadata.clone()))
-                .bind(("attempts", i64::from(task.attempts)))
-                .bind(("error", error.clone()))
-                .bind(("threshold_version", threshold_version))
-                .bind(("claim", lease.map(|l| l.token.to_string())))
-                .bind(("holder", lease.map(Lease::holder)))
-                .bind(("ttl", lease.map_or(Duration::ZERO, |l| l.ttl)))
-                .bind(("pin", pin.map(str::to_string)))
-                .bind(("ts", ts))
-                .bind(("finished", task.state.is_terminal().then_some(ts)))
-                .bind(("spec", spec.clone()))
-                .bind(("passthrough", passthrough.clone()))
-                .bind((
-                    "judge",
-                    task.judge.as_ref().map(|name| name.as_str().to_string()),
-                ))
-                .bind(("class", task.class.as_str().to_string()))
-                .bind((
-                    "subject_key_hash",
-                    judge.map(|j| j.subject_key_hash.as_str().to_string()),
-                ))
-                .bind(("secret_id", judge.map(|j| j.secret_id.as_str().to_string())))
-                .bind(("deadline", judge.map(|j| j.deadline)))
-                .bind(("refs", refs.clone()))
-                .await;
-            let e = match created {
-                Ok(mut resp) => match transaction_error(resp.take_errors()) {
-                    Some(e) => e,
-                    None => return Ok(()),
-                },
-                Err(e) => e,
-            };
-            // Another writer may have stored this id or request id first:
-            // reported as "already exists" or "already contains", or, when
-            // the two writes overlapped, as a failed commit. Or this write
-            // landed and its answer was lost. A look that fails too says
-            // nothing: the first error stands.
-            let Ok(stored) = self.stored_nonce(&task.id).await else {
-                return Err(e.into());
-            };
-            match stored {
-                Some(CreateNonceRow { create_nonce })
-                    if create_nonce.as_deref() == Some(&nonce) =>
-                {
-                    return Ok(());
-                }
-                Some(_) => return Err(StorageError::TaskExists(task.id.clone())),
-                None if takes_a_request_id(&e) => {
-                    return Err(StorageError::RequestExists(
-                        task.request_id.clone().unwrap_or_default(),
-                    ));
-                }
-                None if !e.is_conflict() => return Err(e.into()),
-                None => {}
-            }
-            tries += 1;
-            if tries == CREATE_TRIES {
-                return Err(StorageError::Contended(e.to_string()));
-            }
-            tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
-        }
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&Lease<'_>>,
+    ) -> Result<Duration> {
+        let ends_in = new.ends_in(judge);
+        self.insert_task(task, input, judge, new, lease).await?;
+        Ok(ends_in)
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -318,7 +245,7 @@ impl TaskStore for SurrealStorage {
             ))
             .bind(("id", id.to_string()))
             .await?
-            .take(0)?;
+            .take_row(0)?;
         row.map(Task::try_from).transpose()
     }
 
@@ -415,45 +342,21 @@ impl TaskStore for SurrealStorage {
             .collect()
     }
 
-    async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
-        if state.is_terminal() {
-            return Err(StorageError::terminal_state(state));
-        }
-        let written = retry_conflicts(|| async {
+    async fn request_cancel(&self, id: &str) -> Result<CancelAsked> {
+        let marked = retry_conflicts(|| async {
             self.db
-                .query(
-                    "UPDATE type::record('tasks', $id) SET state = $state, updated_at = $ts
-                     WHERE state IN ['queued', 'processing'] AND ($fence = NONE OR claim = $fence)
-                     RETURN VALUE state",
-                )
-                .bind(("id", id.to_string()))
-                .bind(("state", state.as_str().to_string()))
-                .bind(("ts", SystemTime::now().unix_secs()))
-                .bind(("fence", fence.token().map(str::to_string)))
-                .await?
-                .take::<Vec<String>>(0)
-        })
-        .await?;
-        Ok(!written.is_empty())
-    }
-
-    async fn request_cancel(&self, id: &str) -> Result<bool> {
-        // Conditional on the state, so a task that has just finished is never
-        // touched; `RETURN VALUE` yields a row only when it matched.
-        let written = retry_conflicts(|| async {
-            self.db
-                .query(
-                    "UPDATE type::record('tasks', $id) SET cancel_requested = true, updated_at = $ts
-                     WHERE state IN ['queued', 'processing']
-                     RETURN VALUE state",
-                )
+                .query(REQUEST_CANCEL)
                 .bind(("id", id.to_string()))
                 .bind(("ts", SystemTime::now().unix_secs()))
                 .await?
-                .take::<Vec<String>>(0)
+                .take::<Option<Value>>(0)
         })
         .await?;
-        Ok(!written.is_empty())
+        let Some(row) = marked else {
+            return Ok(CancelAsked::Over);
+        };
+        let state = decode::<StateRow>(row.clone())?.state;
+        CancelAsked::from_stored(&state, || decode::<FoundWaitingRow>(row)?.try_into())
     }
 
     async fn finish_task(
@@ -489,6 +392,7 @@ impl TaskStore for SurrealStorage {
                 .bind(("judgement", judgement.clone()))
                 .bind(("copies", finish.copies.map(i64::from)))
                 .bind(("unless_cancelled", finish.unless_cancelled))
+                .bind(("if_lapsed", finish.if_lapsed))
                 .await?
                 .take::<Option<String>>(0)
         })
@@ -585,6 +489,112 @@ impl TaskStore for SurrealStorage {
 }
 
 impl SurrealStorage {
+    /// Stores a new task, its input and its refs in one transaction.
+    async fn insert_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&Lease<'_>>,
+    ) -> Result<()> {
+        let ts = SystemTime::now().unix_secs();
+        let metadata = task.metadata_json()?;
+        let state = lease.map_or(TaskState::Queued, |_| TaskState::Processing);
+        let lease_for = lease.map_or(new.head_start, |lease| lease.ttl);
+        let spec = input.spec_json()?;
+        let passthrough = input.passthrough_json()?;
+        let refs: Vec<TaskRefRow> = judge
+            .map_or(&[][..], |j| &j.refs)
+            .iter()
+            .map(TaskRefRow::try_from)
+            .collect::<Result<_>>()?;
+        // Tells this call's record from another writer's when its answer
+        // is lost.
+        let nonce = create_nonce();
+        let mut tries = 0;
+        loop {
+            let created = self
+                .db
+                .query(CREATE_TASK)
+                .bind(("nonce", nonce.clone()))
+                .bind(("id", task.id.clone()))
+                .bind(("kind", task.kind.as_str().to_string()))
+                .bind(("owner", task.owner.clone()))
+                .bind(("request_id", task.request_id.clone()))
+                .bind(("request_hash", task.request_hash.clone()))
+                .bind(("state", state.as_str().to_string()))
+                .bind(("revision", task.revision.clone()))
+                .bind(("profile", task.profile.as_str().to_string()))
+                .bind(("metadata", metadata.clone()))
+                .bind(("claim", lease.map(|lease| lease.token.to_string())))
+                .bind(("holder", lease.map(|lease| lease.holder.to_string())))
+                .bind(("lease_for", lease_for))
+                .bind(("started", lease.is_some()))
+                .bind(("pin", new.pin.clone()))
+                .bind(("ts", ts))
+                .bind(("spec", spec.clone()))
+                .bind(("passthrough", passthrough.clone()))
+                .bind((
+                    "judge",
+                    task.judge.as_ref().map(|name| name.as_str().to_string()),
+                ))
+                .bind(("class", task.class.as_str().to_string()))
+                .bind(("place", new.place.to_string()))
+                .bind((
+                    "subject_key_hash",
+                    judge.map(|j| j.subject_key_hash.as_str().to_string()),
+                ))
+                .bind(("secret_id", judge.map(|j| j.secret_id.as_str().to_string())))
+                .bind(("run_on", new.run_on.as_ref().map(ToString::to_string)))
+                .bind(("ends_in", new.ends_in(judge)))
+                .bind(("refs", refs.clone()))
+                .await;
+            let (e, answered) = match created {
+                Ok(mut resp) => match transaction_error(resp.take_errors()) {
+                    Some(e) => (e, true),
+                    None => return Ok(()),
+                },
+                Err(e) => {
+                    let answered = !e.leaves_open();
+                    (e, answered)
+                }
+            };
+            let failed = |e: surrealdb::Error| {
+                if answered {
+                    e.into()
+                } else {
+                    StorageError::Unanswered(e.to_string())
+                }
+            };
+            // Another writer may have stored this id or request id first:
+            // reported as "already exists" or "already contains", or, when
+            // the two writes overlapped, as a failed commit. Or this write
+            // landed and its answer was lost. A look that fails too says
+            // nothing, and neither does one that finds no task while the write
+            // may still be on its way: the first error stands.
+            let Ok(stored) = self.stored_nonce(&task.id).await else {
+                return Err(failed(e));
+            };
+            match stored {
+                Some(CreateNonceRow { create_nonce })
+                    if create_nonce.as_deref() == Some(&nonce) =>
+                {
+                    return Ok(());
+                }
+                Some(_) => return Err(StorageError::TaskExists(task.id.clone())),
+                None if takes_a_request_id(&e) => {
+                    return Err(StorageError::RequestExists(
+                        task.request_id.clone().unwrap_or_default(),
+                    ));
+                }
+                None if !e.is_conflict() => return Err(failed(e)),
+                None => {}
+            }
+            tries += 1;
+            if tries == CREATE_TRIES {
+                return Err(StorageError::Contended(e.to_string()));
+            }
+            tokio::time::sleep(Duration::from_millis(20 * tries + jitter_ms())).await;
+        }
+    }
+
     /// Makes the task a tombstone; `false` if it is one already or isn't
     /// stored.
     pub(super) async fn entomb(&self, id: &str) -> Result<bool> {

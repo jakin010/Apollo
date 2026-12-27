@@ -1,4 +1,6 @@
 use crate::model::ModelName;
+use crate::slot::Unit;
+use crate::task::{SkipReason, StepResult, StepState};
 use crate::value::{Classification, Prediction, Scan, TextOutput, Value};
 
 use super::{ParseStepNameError, Plan, PlanChoice, Stage, Step, StepName, StopIf, ValueRef};
@@ -218,6 +220,62 @@ fn a_plan_gives_the_stage_of_each_step() {
         assert_eq!(plan.stage_of(&name(step)), Some(stage), "{step}");
     }
     assert_eq!(plan.stage_of(&name("missing")), None);
+}
+
+#[test]
+fn the_first_stage_with_an_unfinished_step_is_the_next_one() {
+    use StepState::{Cancelled, Done, Failed, Queued, Running};
+    let gated = || StepState::Skipped(SkipReason::Gated { by: name("ocr") });
+    let plan = plan();
+    let next = |stored: &[(&str, &str, StepState)]| {
+        let results: Vec<StepResult> = stored
+            .iter()
+            .map(|(step, model, state)| {
+                let model = model.parse().unwrap();
+                let mut result =
+                    StepResult::queued(Unit::Part(0), name(step), model, ValueRef::Input);
+                result.state = state.clone();
+                result
+            })
+            .collect();
+        let find = |step: &StepName| results.iter().find(|r| &r.step == step);
+        let stage = plan.next_stage(find)?;
+        let left: Vec<String> = plan.stages[stage]
+            .unfinished(find)
+            .map(|step| step.name.to_string())
+            .collect();
+        Some((stage, left))
+    };
+    let is = |stage: usize, left: &[&str]| {
+        Some((
+            stage,
+            left.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ))
+    };
+
+    assert_eq!(next(&[]), is(0, &["ocr"]));
+    for state in [Queued, Running] {
+        assert_eq!(next(&[("ocr", "ocr", state)]), is(0, &["ocr"]));
+    }
+    for state in [Done, Failed, Cancelled, gated()] {
+        let stored = [("ocr", "ocr", state)];
+        assert_eq!(next(&stored), is(1, &["tox", "nsfw"]), "{stored:?}");
+    }
+    // The result of another model is no result of the step.
+    assert_eq!(next(&[("ocr", "ocr_old", Done)]), is(0, &["ocr"]));
+    let half = [("ocr", "ocr", Done), ("tox", "toxicity", Done)];
+    assert_eq!(next(&half), is(1, &["nsfw"]));
+    // A later stage that is done doesn't hide the open one before it.
+    let hole = [("ocr", "ocr", Done), ("general", "general", Done)];
+    assert_eq!(next(&hole), is(1, &["tox", "nsfw"]));
+    let all = [
+        ("ocr", "ocr", Done),
+        ("tox", "toxicity", Done),
+        ("nsfw", "nsfw", Done),
+        ("general", "general", Done),
+    ];
+    assert_eq!(next(&all), None);
+    assert_eq!(Plan { stages: vec![] }.next_stage(|_| None), None);
 }
 
 #[test]

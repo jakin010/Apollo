@@ -24,11 +24,13 @@ async fn an_overdue_task_of_a_crashed_instance_is_failed_once_by_instances_witho
         // process may open a SQLite file.
         let without_model = format!("{SHORT_LEASE}{WITHOUT_VIT}");
         let mut left = vec![fleet.start("b", &without_model).await];
-        if fleet.store.shared() {
+        if fleet.store.several_mains() {
             left.push(fleet.start("c", &without_model).await);
         }
         for instance in &left {
-            assert_eq!(instance.recover().await, 0, "{backend}: failed, not run");
+            // Alone on its database it frees the crashed claim at its start.
+            let freed = usize::from(!fleet.store.several_mains());
+            assert_eq!(instance.recover().await, freed, "{backend}");
         }
         let task = fleet.finished(&id).await;
         for instance in &left {
@@ -36,7 +38,9 @@ async fn an_overdue_task_of_a_crashed_instance_is_failed_once_by_instances_witho
         }
 
         assert_eq!(task.state, TaskState::Failed, "{backend}: {task:?}");
-        assert_eq!(task.error, Some(due.deadline_error()), "{backend}");
+        // As running or as waiting: its claim may be freed first.
+        let ends = [due.cut_off_error(), due.waited_out_error()].map(Some);
+        assert!(ends.contains(&task.error), "{backend}: {task:?}");
         assert_eq!(task.attempts, 1, "{backend}: a crash counts one attempt");
         assert_eq!(fleet.log.finishes(&id), 1, "{backend}: finishes");
         for instance in &left {

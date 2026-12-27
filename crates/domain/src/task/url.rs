@@ -14,6 +14,14 @@ pub struct Url {
     pub fallback: Option<String>,
 }
 
+impl Url {
+    /// Whether `source` names a file on this machine (`file://` or a bare
+    /// path) rather than a URL to download.
+    pub fn is_local_source(source: &str) -> bool {
+        source.starts_with("file://") || !source.contains("://")
+    }
+}
+
 // A source can carry a password, or a token in its query.
 impl fmt::Debug for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

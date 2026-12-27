@@ -5,14 +5,13 @@ use std::time::Duration;
 use candle_core::Device;
 
 use apollo_domain::model::Architecture;
-use apollo_inference::LoadedModel;
+use apollo_inference::{InferenceError, LoadedModel};
 
 use super::ResolvedDevice;
 use crate::metrics::ModelMetrics;
 
 /// Builds a model on the worker thread, on the worker's opened device.
-/// Errors are reported as text.
-pub(crate) type Loader = Box<dyn Fn(&Device) -> Result<LoadedModel, String> + Send>;
+pub(crate) type Loader = Box<dyn Fn(&Device) -> Result<LoadedModel, InferenceError> + Send>;
 
 /// Settings for one worker thread.
 pub(crate) struct WorkerSpec {

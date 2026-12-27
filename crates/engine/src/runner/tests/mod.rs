@@ -1,11 +1,15 @@
 mod cache;
+mod database_calls;
+mod faults;
 mod fence;
 mod finish;
 mod fixture;
 mod judge_run;
 mod plan;
 mod profile;
+mod recorded_store;
 mod retry;
+mod run_store;
 mod scan;
 mod screen_run;
 mod stop_if;

@@ -6,11 +6,12 @@ use apollo_domain::task::WorkClass;
 
 use super::admission::Counters;
 
-/// One admitted, unfinished task's [`Place`] in the admission counters. Given
-/// back on drop, so every way a task ends (finished, failed, cancelled, or a
-/// submission whose task could not be stored) releases it exactly once.
+/// One running task's [`Place`] in the admission counters. Given back on drop,
+/// so every way a run ends releases it exactly once.
 pub(crate) struct Reservation {
     pub(super) counters: Arc<Counters>,
+    /// The claim the task runs under.
+    pub(super) token: String,
     pub(super) place: Place,
 }
 

@@ -71,7 +71,6 @@ async fn a_drain_by_hand_is_undone_and_leaves_the_phase_alone() {
     assert_eq!(lc.phase(), Phase::Serving);
     assert!(!lc.ready() && !lc.ready_strict() && !lc.taking_work());
     assert_eq!(lc.weight(), 0);
-    lc.until_not_taking_work().await;
 
     // Subscribers hear of each change, and only of a change.
     let mut rx = lc.subscribe();
@@ -84,18 +83,7 @@ async fn a_drain_by_hand_is_undone_and_leaves_the_phase_alone() {
     assert!(lc.ready() && lc.taking_work() && lc.weight() > 0);
     assert_eq!(lc.since(), since);
 
-    // A wait for it wakes when it is drained.
-    let waiting = tokio::spawn({
-        let lc = lc.clone();
-        async move { lc.until_not_taking_work().await }
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!waiting.is_finished());
     assert!(lc.set_drained(true));
-    tokio::time::timeout(Duration::from_secs(1), waiting)
-        .await
-        .expect("woken by the drain")
-        .unwrap();
 
     // A stop drains as usual, drained or not, and an undrain then
     // doesn't make it ready.

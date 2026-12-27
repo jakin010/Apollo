@@ -85,9 +85,14 @@ impl Run {
             file.secret
         });
 
-        // open() runs migrations internally.
+        // Opening runs migrations internally, under this main's own name: its row
+        // of an earlier start doesn't keep it from updating the database.
+        let node = config.node_id().context("reading the node id")?;
         let Some(storage) = lc
-            .unless_stopped(apollo_storage::store::open(&config.database))
+            .unless_stopped(apollo_storage::store::open_as(
+                &config.database,
+                Some(&node),
+            ))
             .await
         else {
             return lc.stopped_starting(None).await;
@@ -98,7 +103,6 @@ impl Run {
 
         // Engine::with_lifecycle spawns background tasks, so it must run inside
         // the runtime.
-        let node = config.node_id().context("reading the node id")?;
         let config = Arc::new(config);
         // Kept for the shared auth key and revocations.
         let db = Arc::clone(&storage);
@@ -173,13 +177,13 @@ impl Run {
         };
         loaded.context("loading the blocklists from the database")?;
 
-        // Take tasks over only once nothing above can fail the start: a failed
-        // start would leave its claims to lapse, which the next start counts as a
-        // crash of each task.
+        // Take tasks only once nothing above can fail the start: a failed start
+        // would leave its claims to lapse, which the next start counts as a crash
+        // of each task.
         lc.starting(Step::RecoveringTasks);
-        // A stop drops only this wait: recovery runs in a task of its own to its
-        // next safe point, and the hand-back waits for it.
-        let resumed = match lc.unless_stopped(engine.recover()).await {
+        // A stop drops only this wait: recovery goes on in a task of its own, and
+        // takes nothing once the main stops.
+        let freed = match lc.unless_stopped(engine.recover()).await {
             None => return lc.stopped_starting(Some(&engine)).await,
             Some(Ok(n)) => n,
             Some(Err(e)) => {
@@ -188,8 +192,8 @@ impl Run {
                 return Err(e).context("recovering tasks");
             }
         };
-        if resumed > 0 {
-            tracing::info!(resumed, "re-queued in-flight tasks from a previous run");
+        if freed > 0 {
+            tracing::info!(freed, "put the tasks of a previous run back into the line");
         }
         if tls.is_none() && !addr.ip().is_loopback() {
             tracing::warn!(
@@ -242,7 +246,7 @@ impl Run {
         let _ = runs.await;
 
         // Hand unfinished tasks back, also when serving failed: a clean stop must
-        // not count toward the poison-task cap for whatever was still in flight,
+        // not count toward the limit of three crashes for whatever was still in flight,
         // and the next start (or another instance) takes them at once.
         engine.hand_back().await;
         served.context("gRPC server error")?;

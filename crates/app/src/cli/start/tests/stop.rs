@@ -161,6 +161,7 @@ async fn a_stop_hands_back_the_tasks_still_running() {
     use apollo_domain::task::{RunProfile, WorkClass};
     use apollo_domain::{Input, Url};
     use apollo_engine::submit::{ClassifySubmission, Content};
+    use apollo_storage::testing::{PlantedLease, StorageTestExt};
 
     let dir = tempfile::tempdir().unwrap();
     // An input whose download never gets an answer, so its run is still
@@ -221,12 +222,11 @@ async fn a_stop_hands_back_the_tasks_still_running() {
     assert!(ended.is_ok(), "{ended:?}");
     assert!(!lc.forced());
     // Handed back: the next claim counts no resume attempt.
-    let next = apollo_storage::Lease::new("next", "other", "p", Duration::from_secs(30));
+    let next = PlantedLease::new("next", "other", "p", Duration::from_secs(30));
     assert_eq!(
         storage
-            .claim_task(&id, &next, apollo_storage::ClaimMode::Force, Duration::ZERO)
+            .take_plain(&id, &next)
             .await
-            .unwrap()
             .map(|claim| claim.attempts),
         Some(0),
         "the stop left its claim to lapse"

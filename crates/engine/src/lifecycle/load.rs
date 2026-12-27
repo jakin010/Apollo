@@ -8,6 +8,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::Engine;
 use super::engine::Inner;
+use crate::admission::LineNumbers;
 use crate::dto::{ModelLoad, Preload};
 use crate::limits::memory;
 use crate::load_signal::{BulkLoad, Contact, Inputs, Sampler};
@@ -60,13 +61,14 @@ impl Engine {
         self.load_inputs(used, started)
     }
 
-    /// What the sampler reads, with `memory_used` bytes in use: the new
-    /// path's interactive tasks in flight overall and by model, the pinned
+    /// What the sampler reads, with `memory_used` bytes in use: the
+    /// interactive tasks that run here, overall and by model, the pinned
     /// models' first loads, and on a shared database the contact with it,
     /// counted as in touch since `started` until a call to it first answers or
     /// fails, the `[app].max_concurrent` run slots and what interactive runs
-    /// take of them, the bulk work apart, and the judges as [`Engine::status`]
-    /// shows them.
+    /// take of them, what waits in the database as it was counted last, however
+    /// long ago, the bulk work apart, and the judges as [`Engine::status`] shows
+    /// them.
     pub(super) fn load_inputs(
         &self, memory_used: Option<u64>, started: std::time::Instant,
     ) -> Inputs {
@@ -76,7 +78,7 @@ impl Engine {
             (Some(used), Some(cap)) if cap > 0 => Some(used as f64 / cap as f64),
             _ => None,
         };
-        let contact = inner.store.shared().then(|| {
+        let contact = inner.store.several_mains().then(|| {
             let (connected_since, last_ok) = inner.scheduler.contact().times(started);
             Contact {
                 connected_since,
@@ -85,7 +87,7 @@ impl Engine {
                 lease: Duration::from_secs(live.config.database.lease_secs.max(1).into()),
             }
         });
-        let taken = inner.admission.taken();
+        let taken = inner.scheduler.admission().taken();
         let models = live
             .config
             .models
@@ -110,24 +112,27 @@ impl Engine {
                 })
             })
             .collect();
+        let line = inner.scheduler.line_counts().numbers();
         let slots = inner.scheduler.run_slots().snapshot();
         let counters = inner.metrics.counters();
-        let judges = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
+        let judges = StatusReader::new(&live, taken.clone(), &inner.blocklists, counters)
+            .with_line(line.clone())
             .with_secret_watch(self.secret_watch())
-            .judges(&taken);
+            .judges();
         Inputs {
             in_flight: taken.in_flight,
             max_pending: live.max_pending,
             slots: (
                 slots.total,
-                slots.interactive.busy,
-                slots.interactive.waiting,
+                slots.interactive,
+                line.as_ref().map_or(0, |line| line.interactive),
             ),
             bulk: BulkLoad {
                 in_flight: taken.bulk,
+                waiting: line.as_ref().map_or(0, |line| line.bulk),
                 max_pending: live.max_pending_bulk,
-                slots_busy: slots.bulk.busy,
-                slots_waiting: slots.bulk.waiting,
+                slots_busy: slots.bulk,
+                slots_waiting: line.as_ref().map_or(0, LineNumbers::waiting_for_bulk),
             },
             memory,
             degraded_at: live.config.health.degraded_at,

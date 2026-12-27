@@ -12,8 +12,8 @@ use apollo_domain::slot::Unit;
 use apollo_domain::task::{Input, RunProfile, StepResult, StepState, Task, TaskKind, WorkClass};
 use apollo_storage::dto::{Finish, NewJudge, OwnerScope, PendingEvent, TaskInput, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finished};
 use tokio::sync::broadcast;
 use tracing::Level;
 
@@ -40,7 +40,7 @@ const TTL: Duration = Duration::from_secs(3);
 async fn planted(store: &dyn Storage, id: &str) -> Task {
     store.put_revision(REVISION, b"{}").await.unwrap();
     let task = Task::new(id, TaskKind::Classify, REVISION, RunProfile::Normal, None);
-    let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
+    let lease = PlantedLease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
     store
         .create_plain(&task, Input::Text("some text".into()), Some(&lease))
         .await;
@@ -95,9 +95,9 @@ async fn planted_judge(store: &dyn Storage, id: &str) {
         deadline: Duration::from_secs(3600),
         refs: Vec::new(),
     };
-    let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
+    let lease = PlantedLease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
     store
-        .create_task(&task, &input, Some(&new), Some(&lease), None)
+        .plant_task(&task, &input, Some(&new), Some(&lease), None)
         .await
         .unwrap();
 }
@@ -307,7 +307,7 @@ async fn a_delivery_whose_claim_lapsed_is_sent_by_the_next_claimant() {
         let sink = Arc::new(Recorder::default());
         let b = delivery(&store, &sink, "b");
 
-        if !store.shared() {
+        if !store.several_mains() {
             // A database only this process uses: nobody else can hold it.
             assert_eq!(round(&b).await, 1);
             assert_eq!(sink.finished("t1"), [TaskState::Completed]);
@@ -342,7 +342,7 @@ async fn a_slow_delivery_renews_its_claim_and_is_sent_once() {
         // Another instance, on a shared database only: SQLite has one.
         let quick = Arc::new(Recorder::default());
         let b = delivery(&store, &quick, "b");
-        if store.shared() {
+        if store.several_mains() {
             // `b` starts its contact with the database, so it is settled
             // by the time `a`'s first claim would have lapsed.
             assert_eq!(round(&b).await, 0);
@@ -363,7 +363,7 @@ async fn a_slow_delivery_renews_its_claim_and_is_sent_once() {
             scratch.name()
         );
         assert_eq!(round(&a).await, 0, "a round leaves it to its delivery");
-        if store.shared() {
+        if store.several_mains() {
             assert_eq!(round(&b).await, 0, "a renewed claim is not taken over");
         }
         sending.await.unwrap();
@@ -381,7 +381,7 @@ async fn a_slow_delivery_renews_its_claim_and_is_sent_once() {
 async fn a_delivery_taken_over_stops_before_its_next_attempt() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
-        if !store.shared() {
+        if !store.several_mains() {
             return;
         }
         let quick = Arc::new(Recorder::default());
@@ -415,7 +415,7 @@ async fn a_delivery_taken_over_stops_before_its_next_attempt() {
 async fn an_outage_between_two_rounds_keeps_an_idle_delivery_from_lapsed_claims_for_a_lease() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
-        if !store.shared() {
+        if !store.several_mains() {
             return;
         }
         let contact = Arc::new(Contact::default());
@@ -718,7 +718,7 @@ async fn planted_with_results(store: &dyn Storage, id: &str) {
     let revision = blake3::hash(&compiled).to_hex().to_string();
     store.put_revision(&revision, &compiled).await.unwrap();
     let task = Task::new(id, TaskKind::Classify, &revision, RunProfile::Normal, None);
-    let lease = Lease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
+    let lease = PlantedLease::new(TOKEN, "node-a", "p1", Duration::from_secs(60));
     let input = Input::Text("some text".into());
     store.create_plain(&task, input, Some(&lease)).await;
     let updates: Vec<_> = plan
@@ -782,7 +782,7 @@ fn pushing_into(
     store: &Arc<dyn Storage>, sink: &Arc<Recorder>, id: &str, metrics: Arc<Metrics>,
 ) -> (broadcast::Sender<WatchBump>, tokio::task::JoinHandle<()>) {
     let (bumps, watching) = broadcast::channel(16);
-    let watch = ProgressWatch::new(store.clone(), id, watching, Arc::new(|_| 0));
+    let watch = ProgressWatch::new(store.clone(), id, watching);
     let push = ProgressPush::new(store.clone(), sink.clone(), id, watch, metrics).spawn();
     (bumps, push)
 }
@@ -795,11 +795,6 @@ async fn progress_events_go_to_the_sink_and_never_to_the_outbox() {
         let sink = Arc::new(Recorder::default());
         let (bumps, push) = pushing(&store, &sink, "t1");
 
-        let moved = store
-            .set_task_state("t1", TaskState::Processing, Fence::Claim(TOKEN))
-            .await
-            .unwrap();
-        assert!(moved);
         bumps.send(WatchBump::task("t1")).unwrap();
         within("a progress event", || {
             sink.progress("t1") == [TaskState::Processing]
@@ -837,10 +832,6 @@ async fn a_judges_progress_event_carries_its_metadata_and_no_passthrough() {
         planted_judge(&*store, "t1").await;
         let sink = Arc::new(Recorder::default());
         let (bumps, push) = pushing(&store, &sink, "t1");
-        store
-            .set_task_state("t1", TaskState::Processing, Fence::Claim(TOKEN))
-            .await
-            .unwrap();
 
         bumps.send(WatchBump::task("t1")).unwrap();
         within("a progress event", || !sink.events().is_empty()).await;
@@ -861,10 +852,6 @@ async fn a_progress_event_carries_the_stored_results_in_plan_order() {
         planted_with_results(&*store, "t1").await;
         let sink = Arc::new(Recorder::default());
         let (bumps, push) = pushing(&store, &sink, "t1");
-        store
-            .set_task_state("t1", TaskState::Processing, Fence::Claim(TOKEN))
-            .await
-            .unwrap();
 
         bumps.send(WatchBump::task("t1")).unwrap();
         within("a progress event", || sink.attempts() == 1).await;
@@ -888,10 +875,6 @@ async fn a_refused_progress_event_is_not_sent_again_and_the_push_goes_on() {
         planted(&*store, "t1").await;
         let sink = Arc::new(Recorder::failing(1));
         let (bumps, push) = pushing(&store, &sink, "t1");
-        store
-            .set_task_state("t1", TaskState::Processing, Fence::Claim(TOKEN))
-            .await
-            .unwrap();
 
         bumps.send(WatchBump::task("t1")).unwrap();
         within("the refused send", || sink.attempts() == 1).await;
@@ -938,10 +921,6 @@ async fn every_send_counts_as_a_delivery_by_its_event_and_outcome() {
         planted(&*store, "t2").await;
         let progressing = Arc::new(Recorder::failing(1));
         let (bumps, push) = pushing_into(&store, &progressing, "t2", Arc::clone(&metrics));
-        store
-            .set_task_state("t2", TaskState::Processing, Fence::Claim(TOKEN))
-            .await
-            .unwrap();
         bumps.send(WatchBump::task("t2")).unwrap();
         within("the refused send", || progressing.attempts() == 1).await;
         bumps.send(WatchBump::task("t2")).unwrap();

@@ -93,7 +93,7 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
         });
         let judge = new_judge(vec![source]);
         store
-            .create_task(
+            .plant_task(
                 &task,
                 &input,
                 Some(&judge),
@@ -177,7 +177,8 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
             [
                 "id", "kind", "owner", "state", "created_at", "updated_at", "judge", "class",
                 "revision", "profile", "attempts", "request_id", "request_hash",
-                "subject_key_hash", "secret_id", "cancel_requested", "changes",
+                "subject_key_hash", "secret_id", "cancel_requested", "changes", "place", "started",
+                "progressed",
             ]
             .map(String::from),
         );
@@ -213,7 +214,7 @@ async fn a_delete_removes_the_cache_of_a_subjects_texts_also_after_their_screens
         let units = [Unit::Field(0), Unit::Part(0)];
         assert!(store.clear_results("j1", fence, &units).await.unwrap());
         assert_eq!(store.results("j1").await.unwrap(), [], "{name}");
-        assert!(store.request_cancel("j1").await.unwrap());
+        assert!(store.request_cancel("j1").await.unwrap().is_stored());
         let cancelled = Finish::new(TaskState::Cancelled);
         assert_eq!(finish(&backend, "j1", &cancelled).await, Finished::Written);
 

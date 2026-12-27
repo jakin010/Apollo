@@ -34,7 +34,7 @@ impl OutboxDelivery {
             return none;
         }
         let store = &self.inner.store;
-        let shared = store.shared();
+        let shared = store.several_mains();
         // On a shared database no more than one renewal can keep up with;
         // SQLite renews nothing that another process could take, and the
         // sends wait for their turn.

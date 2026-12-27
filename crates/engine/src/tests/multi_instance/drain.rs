@@ -110,8 +110,8 @@ async fn a_drain_waits_for_the_running_task_to_finish() {
     .await;
 }
 
-/// A graceful stop hands its tasks back, a task submitted while it drained
-/// included, for the next instance to take at once, counting no attempt.
+/// A graceful stop hands its task back, for the next instance to take at once
+/// with one submitted while it drained, counting no attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_graceful_stop_hands_its_tasks_back_uncounted() {
     fleet_test(async |fleet| {
@@ -120,29 +120,26 @@ async fn a_graceful_stop_hands_its_tasks_back_uncounted() {
         let a = fleet.start("a", CLASSIFY).await;
         let first = a.classify_url(&origin.url("/first.ppm")).await;
         let download_first = origin.next("a downloads the input").await;
-        // A drains before it stops: what it is sent meanwhile still runs.
+        // A drains before it stops: what it is sent meanwhile waits in the line.
         assert!(a.fixture.lifecycle().drain());
         let late = a.classify_url(&origin.url("/late.ppm")).await;
-        let download_late = origin
-            .next("a downloads the input sent while draining")
-            .await;
+        assert_eq!(fleet.task(&late).await.state, TaskState::Queued);
 
         let handed_back = a.on(|f| async move { f.stop(HAND_BACK_LIMIT).await }).await;
         assert!(handed_back, "{backend}: the hand-back timed out");
         assert_eq!(
             fleet
                 .log
-                .count(|who, c| who == "a" && *c == Call::Release(2)),
+                .count(|who, c| who == "a" && matches!(c, Call::Free(_, true))),
             1,
-            "{backend}: A handed both claims back at once"
+            "{backend}: A gave its claim back once"
         );
-        // A's runs stopped: what they fetched changes nothing.
+        // A's run stopped: what it fetched changes nothing.
         download_first.reply(Reply::Body(ppm(8, 8, 1)));
-        download_late.reply(Reply::Body(ppm(8, 8, 1)));
         a.idle().await;
 
         let b = fleet.start("b", CLASSIFY).await;
-        assert_eq!(b.recover().await, 2, "{backend}: tasks B took at its start");
+        assert_eq!(b.recover().await, 0, "{backend}: nobody held them");
         for _ in 0..2 {
             origin
                 .next("b downloads a handed-back task's input")
@@ -159,8 +156,13 @@ async fn a_graceful_stop_hands_its_tasks_back_uncounted() {
             // The FINISHED event goes out after the task is stored.
             fleet.delivered("b", id).await;
             assert_eq!(fleet.log.finished(id), [("b", TaskState::Completed)]);
-            // Only its running mark.
-            assert_eq!(fleet.log.batches("a", id), 1, "{backend}: A's batches");
+            // Only the running mark of the one that ran.
+            let batches = usize::from(*id == first);
+            assert_eq!(
+                fleet.log.batches("a", id),
+                batches,
+                "{backend}: A's batches"
+            );
         }
         b.idle().await;
     })
@@ -179,9 +181,7 @@ async fn a_stop_on_a_stalled_link_ends_within_the_limit() {
         let id = a.classify_url(&origin.url("/t.ppm")).await;
         let _download = origin.next("a downloads the input").await;
 
-        let _cut = a.hold_storage(usize::MAX, |c| {
-            matches!(c, Call::Renew(_) | Call::Release(_))
-        });
+        let _cut = a.hold_storage(usize::MAX, |c| matches!(c, Call::Renew(_) | Call::Free(..)));
         let started = Instant::now();
         let handed_back = a
             .on(|f| async move {

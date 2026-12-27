@@ -12,7 +12,7 @@
 //! - `repeat`              — [`Submit::repeat_of`]: the task a `request_id`
 //!   gave before
 //! - `classified`          — [`Classified`]: the task a submission gave, and
-//!   the claim this node took on it
+//!   the claim of one that started at once
 //! - `classify_submission` — [`ClassifySubmission`]: what a Classify asks
 //!   for, and its `request_hash`
 //! - `judge_submission`    — [`JudgeSubmission`]: what a Judge asks for, and
@@ -22,8 +22,8 @@
 //!   a `request_hash` is made of
 //! - `resolve`             — [`Submit::resolve`]: a subject's sources to the
 //!   copies stored with its judge task
-//! - `runs_submitted`      — [`RunsSubmitted`]: what runs the tasks a
-//!   submission stored
+//! - `runs_submitted`      — [`RunsSubmitted`]: which new tasks start at
+//!   once, and what runs them
 //! - `source_results`      — [`SourceResults`](source_results::SourceResults):
 //!   the state of each result a policy needs of a source, and the copy
 //! - `unread_parts`        — [`UnreadParts`]: the message that refuses a subject

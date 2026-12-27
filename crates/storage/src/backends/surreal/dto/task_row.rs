@@ -1,5 +1,6 @@
 use surrealdb::types::{Datetime, SurrealValue};
 
+use apollo_domain::place::Place;
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_domain::{TaskError, TaskState};
@@ -30,13 +31,16 @@ pub(in crate::backends::surreal) struct TaskRow {
     /// `None` in records older than the field.
     pub(in crate::backends::surreal) class: Option<String>,
     pub(in crate::backends::surreal) deadline_at: Option<Datetime>,
+    /// `None` in records that were finished before the field.
+    pub(in crate::backends::surreal) place: Option<String>,
 }
 
 impl TaskRow {
     /// The fields to select, in SurrealQL.
     pub(in crate::backends::surreal) const FIELDS: &str = "key, kind, owner, request_id,
         request_hash, state, revision, profile, metadata_json, attempts, error,
-        threshold_version, created_at, updated_at, finished_at, judge, class, deadline_at";
+        threshold_version, created_at, updated_at, finished_at, judge, class, deadline_at,
+        place";
 }
 
 /// The task without its results.
@@ -55,6 +59,10 @@ impl TryFrom<TaskRow> for Task {
             class: match row.class {
                 Some(class) => class.parse()?,
                 None => WorkClass::Interactive,
+            },
+            place: match row.place {
+                Some(place) => place.parse()?,
+                None => Place::Any,
             },
             judge: row.judge.map(JudgeName::try_from).transpose()?,
             deadline_at: row

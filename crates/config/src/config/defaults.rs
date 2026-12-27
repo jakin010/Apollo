@@ -83,6 +83,9 @@ pub(crate) fn max_pending() -> u32 {
 pub(crate) fn max_pending_bulk() -> u32 {
     1024
 }
+pub(crate) fn max_wait() -> String {
+    "24h".to_string()
+}
 pub(crate) fn max_download() -> String {
     "512mb".to_string()
 }

@@ -11,6 +11,7 @@ async-trait = "0.1"
 # For its feature, which leaves the trace lines of crates that use `log` out of
 # the build: those of `tungstenite` hold every message to and from SurrealDB.
 log = { version = "0.4", features = ["max_level_debug"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = { workspace = true }
@@ -26,6 +27,8 @@ tempfile = { version = "3", optional = true }
 futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
+# Reads the log lines a test looks for.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # `net`, `io-util` and `sync` for the outage test's proxy.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync"] }
 tempfile = "3"

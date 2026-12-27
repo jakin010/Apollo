@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow};
 use apollo_config::Config;
 use apollo_domain::IpAddrExt;
+use apollo_domain::place::ServerName;
 use apollo_engine::webhook::WebhookSink;
 
 pub(crate) trait ConfigExt: Sized {
@@ -87,11 +88,7 @@ impl ConfigExt for Config {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
         let path = crate::daemon::state_dir()?.join(format!("node-{key:016x}"));
-        let read = |path: &std::path::Path| -> Option<String> {
-            let id = std::fs::read_to_string(path).ok()?.trim().to_string();
-            (!id.is_empty()).then_some(id)
-        };
-        if let Some(id) = read(&path) {
+        if let Some(id) = kept_node_id(&path)? {
             return Ok(id);
         }
         // Written aside, then linked into place: two starts racing agree on one.
@@ -103,7 +100,7 @@ impl ConfigExt for Config {
         match linked {
             Ok(()) => Ok(id),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                read(&path).ok_or_else(|| anyhow!("{} is empty", path.display()))
+                kept_node_id(&path)?.ok_or_else(|| anyhow!("{} is empty", path.display()))
             }
             Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
         }
@@ -125,6 +122,21 @@ impl ConfigExt for Config {
             _ => Ok(None),
         }
     }
+}
+
+/// The node id kept in the file `path`; `None` when there is none. Apollo
+/// makes no reserved one, but a file can be changed by hand.
+fn kept_node_id(path: &Path) -> anyhow::Result<Option<String>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let id = text.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    id.parse::<ServerName>()
+        .with_context(|| format!("the node id kept in {}", path.display()))?;
+    Ok(Some(id.to_string()))
 }
 
 /// A message for each two of `listeners` (field, address) that share a port
@@ -226,6 +238,30 @@ mod tests {
         // The other loopback address is apart.
         let other = if local.is_ipv4() { "::1" } else { "127.0.0.1" };
         config(other).check_ports().unwrap();
+    }
+
+    #[test]
+    fn a_node_id_kept_in_the_state_folder_follows_the_rule_of_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node-1");
+        assert_eq!(kept_node_id(&path).unwrap(), None, "no file");
+        let kept = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            kept_node_id(&path)
+        };
+        assert_eq!(kept("\n").unwrap(), None);
+        assert_eq!(
+            kept("n-0123456789ab\n").unwrap().as_deref(),
+            Some("n-0123456789ab")
+        );
+        for name in ["main", "any", "prefer", "only", "a b"] {
+            let error = format!("{:#}", kept(name).unwrap_err());
+            let named = format!(
+                "the node id kept in {}: place or server name `{name}` is invalid: ",
+                path.display()
+            );
+            assert!(error.starts_with(&named), "{error}");
+        }
     }
 
     #[tokio::test]

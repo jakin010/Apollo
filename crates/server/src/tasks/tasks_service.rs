@@ -80,7 +80,7 @@ impl Tasks for TasksService {
         let view = View::from_proto(req.view).map_err(Status::invalid_argument)?;
         tracing::debug!(task = %req.task_id, "Get");
         let read = self.visible(&req.task_id, caller.as_ref(), view).await?;
-        Ok(Response::new(task_to_proto(read.task, view, 0)))
+        Ok(Response::new(self.reply(read.task, view).await))
     }
 
     type WatchStream = WatchStream;
@@ -118,13 +118,13 @@ impl Tasks for TasksService {
             .cancel(&id)
             .await
             .map_err(EngineError::into_status)?;
-        // The run finishes the task cancelled at its next check.
+        // A waiting task has ended. A run ends its task at its next check.
         self.engine
             .wait_for(&id, CANCEL_WAIT)
             .await
             .map_err(EngineError::into_status)?;
         let read = self.visible(&id, caller.as_ref(), View::Default).await?;
-        Ok(Response::new(task_to_proto(read.task, View::Default, 0)))
+        Ok(Response::new(self.reply(read.task, View::Default).await))
     }
 
     async fn delete(&self, request: Request<DeleteTaskRequest>) -> Result<Response<Task>, Status> {

@@ -68,11 +68,11 @@ mod engine_metrics {
     use crate::Lifecycle;
     use crate::admission::Admission;
     use crate::blocklist::Blocklists;
-    use crate::dto::JudgeStatus;
     use crate::dto::budget_status::BudgetStatus;
     use crate::dto::engine_status::EngineStatus;
     use crate::dto::model_status::ModelStatus;
-    use crate::error::EngineError;
+    use crate::dto::{JudgeStatus, PlaceStatus};
+    use crate::error::Overload;
     use crate::judge::JudgeState;
     use crate::metrics::EngineMetrics;
     use crate::status::StatusReader;
@@ -128,9 +128,12 @@ mod engine_metrics {
         EngineStatus {
             device: DeviceSpec::Auto,
             in_flight: 3,
+            waiting: 2,
             max_pending: 10,
             bulk_in_flight: 4,
+            bulk_waiting: 5,
             max_pending_bulk: 20,
+            places: PlaceStatus::all(&[]),
             memory_bytes: Some(2048),
             max_memory_bytes: Some(4096),
             models: vec![
@@ -190,6 +193,9 @@ mod engine_metrics {
                 "apollo_max_pending_bulk",
                 "apollo_memory_bytes",
                 "apollo_memory_limit_bytes",
+                "apollo_place_waiting",
+                "apollo_place_oldest_waiting_seconds",
+                "apollo_tasks_expired_total",
                 "apollo_fetch_bytes_total",
                 "apollo_fetch_seconds",
                 "apollo_fetch_failures_total",
@@ -251,6 +257,14 @@ mod engine_metrics {
                 "apollo_max_pending_bulk 20\n",
                 "apollo_memory_bytes 2048\n",
                 "apollo_memory_limit_bytes 4096\n",
+                "apollo_place_waiting{place=\"any\",class=\"interactive\"} 0\n",
+                "apollo_place_waiting{place=\"any\",class=\"bulk\"} 0\n",
+                "apollo_place_waiting{place=\"main\",class=\"interactive\"} 0\n",
+                "apollo_place_waiting{place=\"main\",class=\"bulk\"} 0\n",
+                "apollo_place_oldest_waiting_seconds{place=\"any\"} 0\n",
+                "apollo_place_oldest_waiting_seconds{place=\"main\"} 0\n",
+                "apollo_tasks_expired_total{place=\"any\"} 0\n",
+                "apollo_tasks_expired_total{place=\"main\"} 0\n",
                 "apollo_model_device{model=\"vit\",device=\"metal:1\"} 1\n",
                 "apollo_model_device{model=\"hash\",device=\"cpu\"} 1\n",
                 "apollo_model_loaded{model=\"vit\"} 1\n",
@@ -306,6 +320,7 @@ mod engine_metrics {
                 policy_revision: Some("3f9a0c12".into()),
                 warnings: vec!["likely wrong".into()],
                 queued: 6,
+                unfinished: 11,
                 max_queued: 64,
                 running: 2,
                 done: 9,
@@ -319,6 +334,7 @@ mod engine_metrics {
                 policy_revision: None,
                 warnings: Vec::new(),
                 queued: 0,
+                unfinished: 0,
                 max_queued: 64,
                 running: 0,
                 done: 0,
@@ -393,7 +409,12 @@ mod engine_metrics {
         ] {
             let tiny = TinyLive::new(toml);
             let admission = Admission::default();
-            let reader = StatusReader::new(&tiny.live, &admission, &blocklists, metrics.counters());
+            let reader = StatusReader::new(
+                &tiny.live,
+                admission.taken(),
+                &blocklists,
+                metrics.counters(),
+            );
             let status = reader.read();
             let text = metrics
                 .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
@@ -498,19 +519,17 @@ mod engine_metrics {
         let blocklists = Blocklists::default();
         let admission = Admission::default();
         let vit = ["vit".to_string()];
-        let _interactive = admission
-            .admit(&tiny.live, WorkClass::Interactive, &vit)
-            .unwrap();
-        let _bulk = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
-        let Err(EngineError::Overloaded { reason, .. }) =
-            admission.admit(&tiny.live, WorkClass::Bulk, &vit)
-        else {
-            panic!("a second bulk task was admitted");
-        };
-        metrics.counters().overloaded(reason);
+        admission.enter("interactive", "claim", WorkClass::Interactive, None, &vit);
+        admission.enter("bulk", "claim", WorkClass::Bulk, None, &vit);
+        metrics.counters().overloaded(Overload::Bulk);
 
-        let status =
-            StatusReader::new(&tiny.live, &admission, &blocklists, metrics.counters()).read();
+        let status = StatusReader::new(
+            &tiny.live,
+            admission.taken(),
+            &blocklists,
+            metrics.counters(),
+        )
+        .read();
         let text = metrics
             .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
             .await;

@@ -11,7 +11,6 @@ mod secret_watch;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use judge::Judge;
 pub(crate) use judge_cell::JudgeCell;
 pub use judge_state::JudgeState;
 pub(crate) use judges::Judges;

@@ -122,9 +122,8 @@ impl Lifecycle {
     }
 
     /// Take it out of rotation by hand (`apollo drain`), or with `false` back
-    /// in. While drained it isn't ready and takes no work over, but serves
-    /// what it is sent, as when draining for a stop. It changes no phase, so
-    /// a stop drains as usual. Whether it changed.
+    /// in. While drained it isn't ready and starts no task: one it is sent waits
+    /// in the line. It changes no phase, so a stop drains as usual. Whether it changed.
     pub fn set_drained(&self, drained: bool) -> bool {
         let changed = self.0.drained.swap(drained, Ordering::SeqCst) != drained;
         if changed {
@@ -173,19 +172,10 @@ impl Lifecycle {
         self.set_load(snapshot);
     }
 
-    /// Whether this instance takes tasks and webhook deliveries over from
-    /// other instances.
+    /// Whether this instance takes tasks from the line and pending webhook
+    /// deliveries.
     pub fn taking_work(&self) -> bool {
         self.phase() < Phase::Draining && !self.drained()
-    }
-
-    /// Returns once it no longer takes work over: a drain, or `apollo drain`
-    /// (at once if so).
-    pub(crate) async fn until_not_taking_work(&self) {
-        let mut rx = self.0.phase.subscribe();
-        let _ = rx
-            .wait_for(|phase| *phase >= Phase::Draining || self.drained())
-            .await;
     }
 
     /// The phase now, and each change after it.

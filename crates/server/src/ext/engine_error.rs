@@ -6,7 +6,7 @@ use super::status::{OVERLOADED_HEADER, StatusExt};
 
 pub(crate) trait EngineErrorExt {
     /// The gRPC status for an engine error. Submit-time validation failures are
-    /// client errors, and a database that didn't answer in time is unavailable;
+    /// client errors, and a database that gave no answer is unavailable;
     /// everything else is internal.
     fn into_status(self) -> Status;
 }
@@ -17,7 +17,7 @@ impl EngineErrorExt for EngineError {
             // Probably unreachable for now, so worth retrying. A Classify told so may
             // still have its task stored and run once the database answers: a retry
             // with the same `request_id` then gets that task instead of another.
-            _ if self.is_storage_timeout() => Status::unavailable(self.to_string()),
+            _ if self.is_storage_unanswered() => Status::unavailable(self.to_string()),
             EngineError::UnknownModel(_)
             | EngineError::Incompatible(_)
             | EngineError::Config(_)
@@ -78,6 +78,8 @@ mod tests {
     fn a_storage_timeout_is_unavailable_and_other_storage_errors_internal() {
         let timeout = EngineError::Storage(StorageError::Timeout(Duration::from_secs(30)));
         assert_eq!(timeout.into_status().code(), tonic::Code::Unavailable);
+        let unanswered = EngineError::Storage(StorageError::Unanswered("reset".into()));
+        assert_eq!(unanswered.into_status().code(), tonic::Code::Unavailable);
         let other = EngineError::Storage(StorageError::Surreal("boom".into()));
         assert_eq!(other.into_status().code(), tonic::Code::Internal);
     }
@@ -159,7 +161,6 @@ mod tests {
         for (reason, name) in [
             (Overload::Queue, "queue"),
             (Overload::Memory, "memory"),
-            (Overload::Model, "model"),
             (Overload::Bulk, "bulk"),
             (Overload::Judge, "judge"),
         ] {

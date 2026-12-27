@@ -4,12 +4,12 @@ use std::sync::atomic::Ordering;
 
 use apollo_policy::Policy;
 
-use crate::admission::{Admission, Taken};
+use crate::admission::{LineNumbers, Taken};
 use crate::blocklist::Blocklists;
 use crate::dto::budget_status::BudgetStatus;
 use crate::dto::engine_status::EngineStatus;
 use crate::dto::model_status::ModelStatus;
-use crate::dto::{BlocklistStatus, JudgeStatus};
+use crate::dto::{BlocklistStatus, JudgeStatus, PlaceStatus};
 use crate::ext::ConfigExt;
 use crate::judge::SecretWatch;
 use crate::limits::memory;
@@ -17,12 +17,14 @@ use crate::live::Live;
 use crate::metrics::Metrics;
 use crate::models::MemoryBudget;
 
-/// Reads the new path's [`EngineStatus`] from one snapshot, the places its
-/// tasks hold, and the blocklists' copies and counters, with the lists'
-/// versions in the database and the watch of the subject secret when given.
+/// Reads the new path's [`EngineStatus`] from one snapshot, the tasks that run
+/// here, and the blocklists' copies and counters, with what waits in the
+/// database, the lists' versions there and the watch of the subject secret when
+/// given. It asks the database nothing itself.
 pub(crate) struct StatusReader<'a> {
     live: &'a Live,
-    admission: &'a Admission,
+    taken: Taken,
+    line: Option<LineNumbers>,
     blocklists: &'a Blocklists,
     counters: &'a Metrics,
     stored_versions: BTreeMap<String, u64>,
@@ -31,16 +33,23 @@ pub(crate) struct StatusReader<'a> {
 
 impl<'a> StatusReader<'a> {
     pub(crate) fn new(
-        live: &'a Live, admission: &'a Admission, blocklists: &'a Blocklists, counters: &'a Metrics,
+        live: &'a Live, taken: Taken, blocklists: &'a Blocklists, counters: &'a Metrics,
     ) -> Self {
         Self {
             live,
-            admission,
+            taken,
+            line: None,
             blocklists,
             counters,
             stored_versions: BTreeMap::new(),
             secret_watch: None,
         }
+    }
+
+    /// Reads `line` as what waits in the database; without it, nothing waits.
+    pub(crate) fn with_line(mut self, line: Option<LineNumbers>) -> Self {
+        self.line = line;
+        self
     }
 
     /// Reads `stored_versions` as the lists' versions in the database, by
@@ -59,7 +68,8 @@ impl<'a> StatusReader<'a> {
 
     pub(crate) fn read(&self) -> EngineStatus {
         let live = self.live;
-        let taken = self.admission.taken();
+        let taken = &self.taken;
+        let line = self.line.as_ref();
         let models = live
             .config
             .models
@@ -89,15 +99,18 @@ impl<'a> StatusReader<'a> {
         EngineStatus {
             device: live.config.app.device,
             in_flight: taken.in_flight,
+            waiting: line.map_or(0, |line| line.interactive),
             max_pending: live.max_pending,
             bulk_in_flight: taken.bulk,
+            bulk_waiting: line.map_or(0, |line| line.bulk),
             max_pending_bulk: live.max_pending_bulk,
+            places: PlaceStatus::all(line.map_or(&[], |line| &line.lines)),
             memory_bytes: memory::current_memory_bytes(),
             max_memory_bytes: live.max_memory_bytes,
             models,
             budgets: self.budgets(),
             blocklists: self.blocklists(),
-            judges: self.judges(&taken),
+            judges: self.judges(),
             disabled_plans: live
                 .catalog
                 .disabled()
@@ -133,22 +146,24 @@ impl<'a> StatusReader<'a> {
             .collect()
     }
 
-    /// Every configured judge, its tasks counted in `taken`.
-    pub(crate) fn judges(&self, taken: &Taken) -> Vec<JudgeStatus> {
+    /// Every configured judge.
+    pub(crate) fn judges(&self) -> Vec<JudgeStatus> {
         self.live
             .judges
             .all()
             .into_iter()
             .map(|(name, judge)| {
-                let places = taken.of_judge(&name);
+                let counted = self.line.as_ref().and_then(|line| line.judges.get(&name));
+                let counted = counted.copied().unwrap_or_default();
                 JudgeStatus {
                     name: name.to_string(),
                     state: judge.state(self.secret_watch.map(Arc::as_ref), self.blocklists),
                     policy_revision: judge.policy().map(Policy::revision),
                     warnings: judge.warnings().iter().map(ToString::to_string).collect(),
-                    queued: places.queued(),
+                    queued: counted.waiting,
+                    unfinished: counted.unfinished,
                     max_queued: judge.max_queued as usize,
-                    running: places.running,
+                    running: self.taken.of_judge(&name).running,
                     done: judge.cell.done(),
                     failed: judge.cell.failed(),
                     cancelled: judge.cell.cancelled(),

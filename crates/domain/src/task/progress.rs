@@ -10,7 +10,8 @@ pub struct Progress {
     pub steps_done: u32,
     /// Every step over every unit of the task's results.
     pub steps_total: u32,
-    /// Tasks ahead of this one in the queue; 0 once it runs.
+    /// Tasks that wait before this one for the same place and in the same
+    /// class; 0 for one that doesn't wait.
     pub queue_position: u32,
 }
 

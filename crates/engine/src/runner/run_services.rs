@@ -4,11 +4,10 @@ use std::time::Duration;
 
 use apollo_config::ModelConfig;
 use apollo_domain::cancel::CancelToken;
-use apollo_domain::privacy::SubjectSecret;
+use apollo_domain::place::Place;
 
-use crate::blocklist::{Blocklists, RunList};
+use crate::blocklist::{Blocklists, ListMatcher};
 use crate::error::EngineError;
-use crate::judge::SecretWatch;
 use crate::live::Live;
 use crate::metrics::{Metrics, ModelMetrics};
 use crate::models::LabelFetch;
@@ -21,15 +20,14 @@ pub(super) const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// What the runs on a node share besides their snapshot: the node's copies
 /// of the database blocklists, the label downloads a run's model load
-/// publishes its labels to, the node's counters, and its subject secret with
-/// the watch on it. Cheap to clone.
+/// publishes its labels to, and the node's counters. Cheap to clone. The
+/// subject secret isn't here, as only judges need it (see
+/// [`JudgeSecret`](super::JudgeSecret)).
 #[derive(Clone)]
 pub(crate) struct RunServices {
     blocklists: Arc<Blocklists>,
     labels: Option<LabelFetch>,
     metrics: Arc<Metrics>,
-    /// `None` on a node without one, which has no judges.
-    secret: Option<(SubjectSecret, Arc<SecretWatch>)>,
 }
 
 impl RunServices {
@@ -40,44 +38,17 @@ impl RunServices {
             blocklists,
             labels: Some(labels),
             metrics,
-            secret: None,
         }
     }
 
-    /// Runs judges too, under `secret`, which `watch` compares with the
-    /// database's.
-    pub(crate) fn with_subject_secret(
-        mut self, secret: Option<SubjectSecret>, watch: Option<Arc<SecretWatch>>,
-    ) -> Self {
-        self.secret = secret.zip(watch);
-        self
-    }
-
-    /// Whether this node has a subject secret and the database accepts it.
-    pub(crate) fn secret_accepted(&self) -> bool {
-        let secret = self.secret.as_ref();
-        secret.is_some_and(|(_, watch)| watch.problem().is_none())
-    }
-
-    /// Ends once [`RunServices::secret_accepted`] holds: never on a node
-    /// without a subject secret.
-    pub(crate) async fn until_secret_accepted(&self) {
-        match &self.secret {
-            Some((_, watch)) => watch.accepted().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    pub(super) fn subject_secret(&self) -> Option<&SubjectSecret> {
-        self.secret.as_ref().map(|(secret, _)| secret)
-    }
-
-    /// The copy of the database list `model` (named `label`) matches
-    /// against, taken once for one run of it (see [`Blocklists::run_list`]).
-    pub(super) fn run_list(
+    /// The database list `model` (named `label`) matches against, for one
+    /// scan or step: it keeps matching against the version taken here (see
+    /// [`Blocklists::run_list`]).
+    pub(super) fn list_matcher(
         &self, model: &ModelConfig, label: &str,
-    ) -> Result<Option<RunList>, EngineError> {
-        self.blocklists.run_list(model, label)
+    ) -> Result<Option<Box<dyn ListMatcher>>, EngineError> {
+        let list = self.blocklists.run_list(model, label)?;
+        Ok(list.map(|list| Box::new(list) as Box<dyn ListMatcher>))
     }
 
     /// `label`'s worker in `live` once its weights are loaded (and the repo
@@ -132,21 +103,48 @@ impl RunServices {
         self.metrics.fetch_failed(transient);
     }
 
+    /// Counts a task whose failure for its end time was written, at `place`
+    /// (`apollo_tasks_expired_total`).
+    pub(crate) fn task_expired(&self, place: &Place) {
+        self.metrics.expired(place);
+    }
+
     #[cfg(test)]
     pub(crate) fn metrics(&self) -> &Metrics {
         &self.metrics
     }
+
+    #[cfg(test)]
+    pub(super) fn blocklists(&self) -> &Blocklists {
+        &self.blocklists
+    }
 }
 
-/// No lists loaded, no label downloads, no secret, and counters of its own: a
-/// scheduler or run without an engine handle.
+/// No lists loaded, no label downloads, and counters of its own: a scheduler
+/// or run without an engine handle.
 impl Default for RunServices {
     fn default() -> Self {
         Self {
             blocklists: Arc::new(Blocklists::default()),
             labels: None,
             metrics: Arc::new(Metrics::new()),
-            secret: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every field is named with its type, so a new one doesn't compile here
+    /// until someone has looked at what it gives every run, on a helper too.
+    #[test]
+    fn what_a_classify_run_shares_holds_no_secret() {
+        let RunServices {
+            blocklists,
+            labels,
+            metrics,
+        } = RunServices::default();
+        let _: (Arc<Blocklists>, Option<LabelFetch>, Arc<Metrics>) = (blocklists, labels, metrics);
     }
 }

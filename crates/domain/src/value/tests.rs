@@ -1,8 +1,14 @@
 use std::collections::BTreeSet;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
 use crate::Aggregation;
 
-use super::{Classification, Confirm, Prediction, Sample, TextOutput, TimedText, Value};
+use super::{
+    Classification, Confirm, ListMatch, PerceptualHash, Prediction, Sample, Segment, TextOutput,
+    TimedText, Value,
+};
 
 const RULE: Confirm = Confirm {
     frames: 1,
@@ -294,4 +300,159 @@ fn a_confirmation_rule_reads_back_as_it_was_stored() {
     let json = serde_json::to_string(&RULE).unwrap();
     assert_eq!(json, r#"{"frames":1,"window":0.25}"#);
     assert_eq!(serde_json::from_str::<Confirm>(&json).unwrap(), RULE);
+}
+
+/// Times that a plain JSON number reads back with another last bit, and the
+/// ends of the range.
+fn hard_times() -> Vec<f64> {
+    let mut bits = 0x9e37_79b9_7f4a_7c15_u64;
+    let misread = std::iter::from_fn(|| {
+        // xorshift64: the same numbers on every run.
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        // Half are any number, half seconds into a video.
+        Some(if bits & 1 == 0 {
+            f64::from_bits(bits)
+        } else {
+            (bits >> 40) as f64 / 29.97
+        })
+    })
+    .take(100_000)
+    .filter(|time| {
+        time.is_finite() && {
+            let json = serde_json::to_string(time).unwrap();
+            serde_json::from_str::<f64>(&json).unwrap().to_bits() != time.to_bits()
+        }
+    })
+    .take(3_000);
+    let mut times: Vec<f64> = misread.collect();
+    assert_eq!(
+        times.len(),
+        3_000,
+        "serde_json reads these numbers exactly by itself"
+    );
+    times.extend([
+        0.0,
+        -0.0,
+        1.0,
+        1.0_f64.next_down(),
+        1.0_f64.next_up(),
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::MIN,
+    ]);
+    times
+}
+
+fn assert_reads_back<T: Serialize + DeserializeOwned>(
+    field: &str, make: impl Fn(f64) -> T, get: impl Fn(&T) -> f64,
+) {
+    for time in hard_times() {
+        let json = serde_json::to_string(&make(time)).unwrap();
+        let read = get(&serde_json::from_str(&json).unwrap());
+        assert_eq!(read.to_bits(), time.to_bits(), "{field}: {json}");
+    }
+}
+
+#[test]
+fn a_time_is_read_back_with_every_bit() {
+    let segment = |time| Segment {
+        label: 1,
+        name: String::new(),
+        start: time,
+        end: time,
+        peak: 0.5,
+        peak_at: time,
+        samples: 1,
+        bound_start: time,
+        bound_end: time,
+    };
+    assert_reads_back("Segment.start", segment, |s| s.start);
+    assert_reads_back("Segment.end", segment, |s| s.end);
+    assert_reads_back("Segment.peak_at", segment, |s| s.peak_at);
+    assert_reads_back("Segment.bound_start", segment, |s| s.bound_start);
+    assert_reads_back("Segment.bound_end", segment, |s| s.bound_end);
+
+    let part = |time| TimedText {
+        start: time,
+        end: time,
+        text: String::new(),
+    };
+    assert_reads_back("TimedText.start", part, |p| p.start);
+    assert_reads_back("TimedText.end", part, |p| p.end);
+
+    let hash = |at| PerceptualHash {
+        at,
+        ..PerceptualHash::default()
+    };
+    assert_reads_back("PerceptualHash.at", hash, |h| h.at);
+    let list_match = |at| ListMatch {
+        at,
+        ..ListMatch::default()
+    };
+    assert_reads_back("ListMatch.at", list_match, |m| m.at);
+
+    let sample = |time| Sample::frame(0, time, Classification::default());
+    assert_reads_back("Sample.start", sample, |s| s.start);
+    assert_reads_back("Sample.end", sample, |s| s.end);
+
+    let blank = hard_times();
+    let text = TextOutput {
+        blank: blank.clone(),
+        ..TextOutput::default()
+    };
+    let json = serde_json::to_string(&text).unwrap();
+    let read: TextOutput = serde_json::from_str(&json).unwrap();
+    let bits = |times: &[f64]| -> Vec<u64> { times.iter().map(|t| t.to_bits()).collect() };
+    assert_eq!(bits(&read.blank), bits(&blank));
+}
+
+#[test]
+fn a_time_that_is_no_finite_number_is_refused() {
+    for time in ["1e999", "-1e999", "null", r#""1.5""#, "true", "[1.5]"] {
+        let hash = format!(r#"{{"hash":"","quality":1,"at":{time}}}"#);
+        assert!(
+            serde_json::from_str::<PerceptualHash>(&hash).is_err(),
+            "{time}"
+        );
+        let text = format!(r#"{{"text":"","blank":[0.5,{time}]}}"#);
+        assert!(serde_json::from_str::<TextOutput>(&text).is_err(), "{time}");
+    }
+}
+
+#[test]
+fn a_score_is_read_back_with_every_bit() {
+    let near = |score: f32| (score.to_bits() - 1_000)..=(score.to_bits() + 1_000);
+    // A prime step, so the last bits differ too.
+    let bits = (0..f32::INFINITY.to_bits())
+        .step_by(40_009)
+        .chain(0..=1_000)
+        .chain(near(f32::MIN_POSITIVE))
+        .chain(near(0.5))
+        .chain(near(1.0))
+        .chain((f32::MAX.to_bits() - 1_000)..=f32::MAX.to_bits());
+    for bits in bits {
+        for score in [f32::from_bits(bits), -f32::from_bits(bits)] {
+            let json = serde_json::to_string(&p(1, score)).unwrap();
+            let read: Prediction = serde_json::from_str(&json).unwrap();
+            assert_eq!(read.score.to_bits(), score.to_bits(), "{json}");
+        }
+    }
+}
+
+#[test]
+fn an_old_value_without_the_new_fields_still_reads() {
+    let class: Classification = serde_json::from_str(
+        r#"{"predictions":[],"hashes":[{"hash":"0f","quality":9}],
+            "matches":[{"hash":"f0","category":7,"distance":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!((class.hashes[0].at, class.matches[0].at), (0.0, 0.0));
+
+    let text: TextOutput =
+        serde_json::from_str(r#"{"text":"a","parts":[{"start":0,"end":2,"text":"a"}]}"#).unwrap();
+    assert!(text.blank.is_empty());
+    assert_eq!((text.parts[0].start, text.parts[0].end), (0.0, 2.0));
 }

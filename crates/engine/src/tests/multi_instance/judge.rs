@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::plan::PlanChoice;
@@ -28,16 +28,19 @@ use crate::tests::judge::{
     unread,
 };
 
-/// Two tasks at once, one of them bulk work or a judge's, and room for one
-/// bulk task.
+/// The `[app]` keys of [`one_of_each`].
 const ONE_BULK_PLACE: &str =
     "[app]\nmax_concurrent = 2\nmax_concurrent_bulk = 1\nmax_pending_bulk = 1\n";
 
-/// The grace after which a task that lacks its judge everywhere is failed.
-const GRACE: Duration = LEASE.saturating_mul(10);
-
 pub(super) fn toml() -> String {
     format!("{SHORT_LEASE}{JUDGES}")
+}
+
+/// Two tasks at once, one of them bulk work or a judge's, and room for one more
+/// bulk task and one task of each judge.
+fn one_of_each() -> String {
+    let judges = toml().replace("max_queued = 8", "max_queued = 1");
+    format!("{ONE_BULK_PLACE}{judges}")
 }
 
 /// [`toml`] without judges.
@@ -91,9 +94,7 @@ pub(super) fn hold_second_screen(instance: &Instance<Engine>) -> Hold {
 
 /// Holds the start of `instance`'s next run, which has its slot by then.
 pub(super) fn hold_start(instance: &Instance<Engine>) -> Hold {
-    instance.hold_storage(1, |call| {
-        matches!(call, Call::SetTaskState(_, TaskState::Processing, _))
-    })
+    instance.hold_storage(1, |call| matches!(call, Call::TaskInput(_)))
 }
 
 /// A judge task that `a` leaves behind as it crashes with one of its two
@@ -133,26 +134,41 @@ pub(super) async fn joined<T>(call: tokio::task::JoinHandle<T>) -> T {
     ended.expect("the call never ended").unwrap()
 }
 
-/// What fills the bulk and the judges' limits of one instance.
+/// What fills the bulk and the judges' limits of all instances.
 struct Backlog {
+    bulk: usize,
     tasks: Vec<String>,
-    start: Hold,
+    starts: Vec<Hold>,
 }
 
 impl Backlog {
-    /// A bulk Classify that holds the only slot for such work before it
-    /// starts, and a task of each judge that waits for it.
-    async fn fill(instance: &Instance<Engine>, origin: &Origin) -> Self {
-        let who = instance.who;
-        let start = hold_start(instance);
-        let url = origin.url(&format!("/bulk-{who}.ppm"));
-        let bulk = instance.classify_url(&url, WorkClass::Bulk).await;
-        start.entered("the bulk task has its slot").await;
-        let mut tasks = vec![bulk.unwrap()];
-        for submission in Self::one_of_each_judge(who) {
-            tasks.push(instance.judge(submission).await.unwrap());
+    /// A bulk Classify on each of `instances`, which holds the only slot for
+    /// such work before it starts; behind them wait one more and a task of each
+    /// judge.
+    async fn fill(instances: &[&Instance<Engine>], origin: &Origin) -> Self {
+        let url = origin.url("/bulk.ppm");
+        // Held before the first task is sent: one instance may take what another
+        // stored while its line had the slot.
+        let starts: Vec<_> = instances.iter().map(|on| hold_start(on)).collect();
+        let mut tasks = Vec::new();
+        for instance in instances {
+            let bulk = instance.classify_url(&url, WorkClass::Bulk).await;
+            tasks.push(bulk.unwrap());
         }
-        Self { tasks, start }
+        for start in &starts {
+            start.entered("a bulk task has its slot").await;
+        }
+        let first = instances[0];
+        tasks.push(first.classify_url(&url, WorkClass::Bulk).await.unwrap());
+        let bulk = tasks.len();
+        for submission in Self::one_of_each_judge("backlog") {
+            tasks.push(first.judge(submission).await.unwrap());
+        }
+        Self {
+            bulk,
+            tasks,
+            starts,
+        }
     }
 
     fn one_of_each_judge(request_id: &str) -> [JudgeSubmission; 2] {
@@ -164,6 +180,11 @@ impl Backlog {
 
     async fn assert_full(instance: &Instance<Engine>, origin: &Origin) {
         let who = instance.who;
+        let what = format!("{who} has counted what waits");
+        wait_until(what, async || {
+            instance.engine().lifecycle().load().bulk.slots_waiting >= 3
+        })
+        .await;
         let url = origin.url("/refused.ppm");
         let mut refused = vec![(
             Overload::Bulk,
@@ -188,12 +209,14 @@ impl Backlog {
         unfinished
     }
 
-    /// Lets the tasks go, answers the bulk one's download, and waits until
-    /// all have completed.
+    /// Lets the tasks go, answers the downloads of the bulk ones, and waits
+    /// until all have completed.
     async fn complete(self, fleet: &Fleet, origin: &Origin) {
-        self.start.open();
-        let download = origin.next("the bulk task downloads its input").await;
-        download.reply(Reply::Body(ppm(8, 8, 1)));
+        self.starts.iter().for_each(Hold::open);
+        for _ in 0..self.bulk {
+            let download = origin.next("a bulk task downloads its input").await;
+            download.reply(Reply::Body(ppm(8, 8, 1)));
+        }
         for id in &self.tasks {
             let task = fleet.finished(id).await;
             assert_eq!(task.state, TaskState::Completed, "{task:?}");
@@ -206,29 +229,26 @@ async fn instances_full_of_bulk_work_and_judges_accept_and_run_interactive_work(
     fleet_test(async |fleet| {
         let backend = fleet.backend;
         let origin = Origin::start();
-        let toml = format!("{ONE_BULK_PLACE}{}", toml());
-        let mut full = Vec::new();
+        let toml = one_of_each();
+        let mut instances = Vec::new();
         // One process owns a SQLite file.
-        let count = if fleet.store.shared() { 2 } else { 1 };
+        let count = if fleet.store.several_mains() { 2 } else { 1 };
         for who in ["a", "b"].into_iter().take(count) {
             let instance = judging(fleet, who, &toml).await;
             instance.recover().await;
-            let backlog = Backlog::fill(&instance, &origin).await;
-            full.push((instance, backlog));
+            instances.push(instance);
         }
-        for (instance, _) in &full {
+        let all: Vec<_> = instances.iter().collect();
+        let backlog = Backlog::fill(&all, &origin).await;
+        for instance in &instances {
             Backlog::assert_full(instance, &origin).await;
             let id = instance.classify(classify_plan(), ppm(8, 8, 1)).await;
             let task = fleet.finished(&id).await;
             assert_eq!(task.state, TaskState::Completed, "{backend}: {task:?}");
             Backlog::assert_full(instance, &origin).await;
         }
-        let mut instances = Vec::new();
-        for (instance, backlog) in full {
-            assert_eq!(backlog.unfinished(fleet).await, 3, "{backend}");
-            backlog.complete(fleet, &origin).await;
-            instances.push(instance);
-        }
+        assert_eq!(backlog.unfinished(fleet).await, count + 3, "{backend}");
+        backlog.complete(fleet, &origin).await;
         for instance in &instances {
             instance.idle().await;
         }
@@ -237,122 +257,116 @@ async fn instances_full_of_bulk_work_and_judges_accept_and_run_interactive_work(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_instance_full_of_bulk_work_and_judges_takes_over_the_interactive_task_a_crash_left() {
+async fn each_instance_full_of_bulk_work_and_judges_takes_the_interactive_task_a_stop_left() {
     shared_fleet_test(async |fleet| {
         let origin = Origin::start();
-        let toml = format!("{ONE_BULK_PLACE}{}", toml());
-        let mut full = Vec::new();
-        for who in ["a", "b"] {
-            let instance = judging(fleet, who, &toml).await;
-            instance.recover().await;
-            let backlog = Backlog::fill(&instance, &origin).await;
-            full.push((instance, backlog));
-        }
-
-        for (taker, other) in [(0, 1), (1, 0)] {
-            let (taker, other) = (&full[taker].0, &full[other].0);
-            let c = fleet.start_handle("c", &without_judges()).await;
+        let toml = one_of_each();
+        let a = judging(fleet, "a", &toml).await;
+        let b = judging(fleet, "b", &toml).await;
+        a.recover().await;
+        b.recover().await;
+        // Before bulk work waits, whose turn their slots would be.
+        let mut stopping = Vec::new();
+        for who in ["c", "d"] {
+            let c = fleet.start_handle(who, &without_judges()).await;
             let url = origin.url("/left.ppm");
             let left = c.classify_url(&url, WorkClass::Interactive).await.unwrap();
-            let _download = origin.next("c downloads the input").await;
+            let download = origin.next(&format!("{who} downloads the input")).await;
+            stopping.push((c, left, download));
+        }
+        let backlog = Backlog::fill(&[&a, &b], &origin).await;
+
+        for ((taker, other), (c, left, _download)) in [(&a, &b), (&b, &a)].into_iter().zip(stopping)
+        {
             // The other one's claims of it wait, so only the taker can.
             let id = left.clone();
             let kept_off = other.hold_storage(
                 usize::MAX,
                 move |call| matches!(call, Call::Claim(task, _) if *task == id),
             );
-            c.crash();
+            c.give_back().await;
 
-            let download = origin.next("the task is taken over").await;
+            let download = origin.next("the task is taken").await;
             Backlog::assert_full(taker, &origin).await;
             download.reply(Reply::Body(ppm(8, 8, 1)));
             let task = fleet.finished(&left).await;
             assert_eq!(
                 (task.state, task.attempts),
-                (TaskState::Completed, 1),
+                (TaskState::Completed, 0),
                 "{task:?}"
             );
             assert_eq!(fleet.log.claims(taker.who, &left), 1, "{}", taker.who);
             kept_off.open();
         }
 
-        let mut instances = Vec::new();
-        for (instance, backlog) in full {
-            assert_eq!(backlog.unfinished(fleet).await, 3);
-            backlog.complete(fleet, &origin).await;
-            instances.push(instance);
-        }
-        for instance in &instances {
-            instance.idle().await;
-        }
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restart_on_sqlite_full_of_bulk_work_and_judges_runs_the_interactive_task_it_was_left() {
-    fleet_test(async |fleet| {
-        if fleet.store.shared() {
-            return;
-        }
-        let origin = Origin::start();
-        let toml = format!("{ONE_BULK_PLACE}{}", toml());
-        let a = judging(fleet, "a", &toml).await;
-        let Backlog { tasks, .. } = Backlog::fill(&a, &origin).await;
-        let url = origin.url("/left.ppm");
-        let left = a.classify_url(&url, WorkClass::Interactive).await.unwrap();
-        let _download = origin.next("a downloads the input").await;
-        a.crash();
-
-        let b = judging(fleet, "b", &toml).await;
-        let id = left.clone();
-        let start = b.hold_storage(usize::MAX, move |call| {
-            matches!(call, Call::SetTaskState(task, TaskState::Processing, _) if *task != id)
-        });
-        let backlog = Backlog { tasks, start };
-        assert_eq!(b.recover().await, 4);
-        let download = origin.next("b runs the interactive task").await;
-        assert_eq!(download.path, "/left.ppm");
-        Backlog::assert_full(&b, &origin).await;
-        download.reply(Reply::Body(ppm(8, 8, 1)));
-        let task = fleet.finished(&left).await;
-        assert_eq!(task.state, TaskState::Completed, "{task:?}");
-        assert_eq!(backlog.unfinished(fleet).await, 3);
+        assert_eq!(backlog.unfinished(fleet).await, 5);
         backlog.complete(fleet, &origin).await;
+        a.idle().await;
         b.idle().await;
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_judge_starts_at_the_next_free_place_before_waiting_interactive_work_unless_there_is_one()
-{
+async fn a_restart_on_sqlite_full_of_bulk_work_and_judges_runs_all_it_was_left() {
+    fleet_test(async |fleet| {
+        if fleet.store.several_mains() {
+            return;
+        }
+        let origin = Origin::start();
+        let toml = one_of_each();
+        let a = judging(fleet, "a", &toml).await;
+        let Backlog { bulk, tasks, .. } = Backlog::fill(&[&a], &origin).await;
+        let url = origin.url("/left.ppm");
+        let left = a.classify_url(&url, WorkClass::Interactive).await.unwrap();
+        let _download = origin.next("a downloads the input").await;
+        a.crash();
+
+        let b = judging(fleet, "b", &toml).await;
+        assert_eq!(b.recover().await, 2, "the two that a ran");
+        for _ in 0..=bulk {
+            let download = origin.next("b downloads an input").await;
+            download.reply(Reply::Body(ppm(8, 8, 1)));
+        }
+        for id in tasks.iter().chain([&left]) {
+            let task = fleet.finished(id).await;
+            assert_eq!(task.state, TaskState::Completed, "{task:?}");
+        }
+        b.idle().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_judge_starts_at_the_next_free_place_before_interactive_work_that_waits_longer() {
     fleet_test(async |fleet| {
         for places in [1, 2] {
             let case = format!("{}, {places} places", fleet.backend);
             let toml = format!("[app]\nmax_concurrent = {places}\n{}", toml());
             let a = judging(fleet, "a", &toml).await;
+            a.recover().await;
             // Each run stops at its start, in the order they got their places.
             let started = Arc::new(Mutex::new(Vec::new()));
             let starts = Arc::clone(&started);
             let start = a.hold_storage(usize::MAX, move |call| {
-                if let Call::SetTaskState(id, TaskState::Processing, _) = call {
-                    starts.lock().unwrap().push(id.clone());
-                    return true;
+                let mut starts = starts.lock().unwrap();
+                match call {
+                    Call::TaskInput(id) if !starts.contains(id) => starts.push(id.clone()),
+                    _ => return false,
                 }
-                false
+                true
             });
             let mut interactive = Vec::new();
             for n in 0..3 {
                 interactive.push(a.classify(classify_plan(), ppm(8, 8, n)).await);
+                if usize::from(n) < places {
+                    start.entered("one of the first runs has a place").await;
+                }
             }
             let request = format!("places-{places}");
             let judged = a.judge(submission(&request, &[])).await.unwrap();
             for n in 3..5 {
                 interactive.push(a.classify(classify_plan(), ppm(8, 8, n)).await);
-            }
-            for _ in 0..places {
-                start.entered("the first runs have the places").await;
             }
 
             // Each place that gets free goes to the next run in line.
@@ -370,8 +384,7 @@ async fn a_judge_starts_at_the_next_free_place_before_waiting_interactive_work_u
             let started = started.lock().unwrap().clone();
             assert_eq!(started.len(), 6, "{case}");
             let place = started.iter().position(|id| *id == judged);
-            let expected = if places == 1 { 5 } else { places };
-            assert_eq!(place, Some(expected), "{case}: the judge's turn");
+            assert_eq!(place, Some(places), "{case}: the judge's turn");
         }
     })
     .await;
@@ -381,7 +394,7 @@ async fn a_judge_starts_at_the_next_free_place_before_waiting_interactive_work_u
 async fn a_judge_taken_over_mid_screening_gives_the_judgement_its_first_instance_would_have() {
     fleet_test(async |fleet| {
         let backend = fleet.backend;
-        let shared = fleet.store.shared();
+        let shared = fleet.store.several_mains();
         let start_b = async || {
             let b = judging_by(fleet, "b", &toml(), &unreached()).await;
             b.recover().await;
@@ -409,7 +422,7 @@ async fn a_judge_taken_over_mid_screening_gives_the_judgement_its_first_instance
 
         assert_eq!(task.error, None, "{backend}");
         assert_eq!(task.state, TaskState::Completed, "{backend}");
-        assert_eq!(task.attempts, 1, "{backend}");
+        assert_eq!(task.attempts, 0, "{backend}: it had stored a screen");
         assert_eq!(fleet.log.claims("b", &id), 1, "{backend}");
         let after = screens(&*fleet.store, &id).await;
         assert_eq!(after.len(), 2, "{backend}");
@@ -529,6 +542,7 @@ async fn a_judge_whose_deadline_passes_in_line_or_mid_screening_fails_and_keeps_
         let backend = fleet.backend;
         let toml = format!("[app]\nmax_concurrent = 1\n{}", toml());
         let a = judging(fleet, "a", &toml).await;
+        a.recover().await;
 
         // Another judge's task has the only place.
         let start = hold_start(&a);
@@ -594,7 +608,7 @@ async fn an_overdue_judge_a_crash_left_is_failed_by_any_instance_whatever_it_lac
                 }
                 _ => judging(fleet, "b", &toml()).await,
             };
-            assert_eq!(b.recover().await, 0, "{case}: failed, not run");
+            b.recover().await;
             let task = fleet.finished(&id).await;
             b.idle().await;
 
@@ -708,21 +722,28 @@ async fn of_a_cancel_and_an_expiry_in_the_same_moment_the_first_one_stored_wins(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_task_of_a_removed_judge_fails_by_name_after_the_grace_and_at_once_on_sqlite() {
+async fn a_task_of_a_removed_judge_fails_by_name_at_once_on_sqlite_and_waits_for_a_main_elsewhere()
+{
     fleet_test(async |fleet| {
         let backend = fleet.backend;
         let a = judging(fleet, "a", &toml()).await;
-        // Alive when a crashed, so its lease ends later than this.
-        let crashed = Instant::now();
         let id = crash_mid_screening(fleet, a, "r").await;
         let b = fleet.start_handle("b", &without_judges()).await;
         b.recover().await;
-        if fleet.store.shared() {
-            let task = fleet.finished(&id).await;
-            assert!(task.state.is_terminal());
-            assert!(crashed.elapsed() > GRACE, "{backend}: too early");
+        if fleet.store.several_mains() {
+            wait_until("the crashed claim is freed", async || {
+                fleet.task(&id).await.state == TaskState::Queued
+            })
+            .await;
+            // Until b was in touch for long enough to know that no other main
+            // has the judge. A fixed wait, for something that must not happen.
+            tokio::time::sleep(3 * LEASE).await;
+            let task = fleet.task(&id).await;
+            assert_eq!(task.state, TaskState::Queued, "{backend}: {task:?}");
+            b.idle().await;
+            return;
         }
-        let task = fleet.task(&id).await;
+        let task = fleet.finished(&id).await;
         b.idle().await;
 
         assert_eq!(task.state, TaskState::Failed, "{backend}: {task:?}");
@@ -738,30 +759,34 @@ async fn a_task_of_a_removed_judge_fails_by_name_after_the_grace_and_at_once_on_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_instance_takes_its_judges_task_after_half_the_grace_before_others_fail_it() {
+async fn a_judges_task_a_crash_left_waits_for_the_full_instance_that_has_its_judge() {
     shared_fleet_test(async |fleet| {
         let b = fleet.start_handle("b", &without_judges()).await;
         b.recover().await;
-        let c = judging(fleet, "c", &toml()).await;
+        let c = judging(fleet, "c", &one_of_each()).await;
         c.recover().await;
         let start = hold_start(&c);
-        let own = c.judge(submission("own", &[])).await.unwrap();
+        let [_, own] = Backlog::one_of_each_judge("own");
+        let own = c.judge(own).await.unwrap();
         start.entered("c's own judge task has its place").await;
 
         let a = judging(fleet, "a", &toml()).await;
-        let crashed = Instant::now();
         let id = crash_mid_screening(fleet, a, "left").await;
-        let what = "c takes the task over";
-        wait_until(what, async || fleet.log.claims("c", &id) == 1).await;
-        assert!(crashed.elapsed() > GRACE / 2, "too early");
-        let task = fleet.finished(&id).await;
-        assert_eq!(task.state, TaskState::Completed, "{task:?}");
-        let own_state = fleet.task(&own).await.state;
-        assert_eq!(own_state, TaskState::Queued, "c was full all along");
-        assert_eq!(fleet.log.claims("b", &id), 0);
+        wait_until("the crashed claim is freed", async || {
+            fleet.task(&id).await.state == TaskState::Queued
+        })
+        .await;
+        // A fixed wait, for something that must not happen.
+        tokio::time::sleep(2 * LEASE).await;
+        let left = fleet.task(&id).await;
+        assert_eq!(left.state, TaskState::Queued, "{left:?}");
+        assert_eq!(fleet.log.claims("c", &id), 0, "c is full");
 
         start.release();
         assert_eq!(fleet.finished(&own).await.state, TaskState::Completed);
+        let task = fleet.finished(&id).await;
+        assert_eq!(task.state, TaskState::Completed, "{task:?}");
+        assert_eq!(fleet.log.claims("b", &id), 0);
         b.idle().await;
         c.idle().await;
         assert_ended_once(fleet, &id, TaskState::Completed, "surrealdb");
@@ -893,8 +918,8 @@ async fn race(
     on_a: impl FnOnce() -> tokio::task::JoinHandle<Result<Submitted, EngineError>>,
     on_b: impl FnOnce() -> tokio::task::JoinHandle<Result<Submitted, EngineError>>,
 ) -> [Result<Submitted, EngineError>; 2] {
-    let store_a = a.hold_storage(1, |call| matches!(call, Call::CreateTask(_)));
-    let store_b = b.hold_storage(1, |call| matches!(call, Call::CreateTask(_)));
+    let store_a = a.hold_storage(1, |call| matches!(call, Call::CreateTask(..)));
+    let store_b = b.hold_storage(1, |call| matches!(call, Call::CreateTask(..)));
     let (on_a, on_b) = (on_a(), on_b());
     store_a.entered("a stores its task").await;
     store_b.entered("b stores its task").await;
@@ -982,12 +1007,15 @@ async fn a_replaced_secret_lets_a_waiting_judge_run_and_stops_instances_with_the
             .start_judging("b", &toml(), &new, |config| follow(config, POLICY))
             .await;
         b.recover().await;
-        // On a shared database only once nobody held it for half the grace.
-        let what = format!("b claims the task on {backend}");
-        wait_until(what, async || fleet.log.claims("b", &id) == 1).await;
+        let what = format!("the task waits again on {backend}");
+        wait_until(what, async || {
+            fleet.task(&id).await.state == TaskState::Queued
+        })
+        .await;
         // Two reads of the accepted id.
         tokio::time::sleep(LEASE * 2).await;
         assert_eq!(fleet.task(&id).await.state, TaskState::Queued, "{backend}");
+        assert_eq!(fleet.log.claims("b", &id), 0, "{backend}");
         assert!(screens(&*fleet.store, &id).await.is_empty(), "{backend}");
         let refused = b.judge(submission("too early", &[])).await;
         assert!(

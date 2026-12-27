@@ -40,7 +40,9 @@ impl Engine {
         // One snapshot for the status and the text, so they agree.
         let live = self.live();
         let counters = inner.metrics.counters();
-        let status = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
+        let taken = inner.scheduler.admission().taken();
+        let status = StatusReader::new(&live, taken, &inner.blocklists, counters)
+            .with_line(inner.scheduler.line_counts().numbers())
             .with_secret_watch(self.secret_watch())
             .read();
         inner

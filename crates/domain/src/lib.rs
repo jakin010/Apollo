@@ -9,6 +9,7 @@
 //! - `identity`  — names, instance ids and token revocations
 //! - `judgement` — what a judge concludes: labels, review order, coverage
 //! - `model`     — model families, names, kinds of input and decoded pixels
+//! - `place`     — where a task may run: places, servers and a request's rule
 //! - `plan`      — what a task runs: stages of steps, what each reads, gates
 //! - `privacy`   — the subject secret, its id and the hashes keyed with it
 //! - `slot`      — where a task's results live: units and slots
@@ -23,6 +24,7 @@ pub mod ext;
 pub mod identity;
 pub mod judgement;
 pub mod model;
+pub mod place;
 pub mod plan;
 pub mod privacy;
 pub mod slot;
@@ -37,7 +39,7 @@ pub use blocklist::{
     ListHeader, ListName, ParseHashListError, ParsePdqHexError, PdqHex,
 };
 pub use ext::{ExactF64, IpAddrExt, SystemTimeExt};
-pub use identity::{NodeId, ParseNameError, Revocation};
+pub use identity::{ParseNameError, Revocation};
 pub use model::{Architecture, DecodedImage, Modality, ModelInput, OutputKind, Scale};
 pub use plan::{Plan, PlanChoice, Stage, Step, StepName, StopIf, ValueRef};
 pub use slot::{Slot, Unit};

@@ -658,10 +658,107 @@ fn a_deadline_error_names_the_seconds_and_the_judge() {
 
 #[test]
 fn a_deadline_error_names_at_least_one_second() {
-    let mut task = classify_task();
+    let mut task = judge_task();
+    task.judge = None;
     task.created_at = 1_700_000_000;
     for deadline_at in [1_700_000_001, 1_700_000_000, 1_699_999_990] {
         task.deadline_at = Some(deadline_at);
         assert_eq!(task.deadline_error().message, "the deadline of 1 s passed");
+    }
+}
+
+#[test]
+fn a_judge_keeps_its_deadline_error_word_for_word() {
+    let mut task = judge_task();
+    task.created_at = 1_700_000_000;
+    let expected = TaskError::new(
+        ErrorKind::Timeout,
+        "the deadline of 600 s for judge `profiles` passed",
+    );
+    for state in [TaskState::Queued, TaskState::Processing, TaskState::Failed] {
+        for place in ["main", "only:gpu"] {
+            task.state = state;
+            task.place = place.parse().unwrap();
+            for error in [
+                task.deadline_error(),
+                task.waited_out_error(),
+                task.cut_off_error(),
+            ] {
+                assert_eq!(error, expected, "{state:?} at {place}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_expired_wait_is_stored_in_snake_case_and_read_back() {
+    let error = TaskError::new(ErrorKind::WaitExpired, "waited 24 h");
+    let json = serde_json::to_string(&error).unwrap();
+    assert_eq!(json, r#"{"kind":"wait_expired","message":"waited 24 h"}"#);
+    assert_eq!(serde_json::from_str::<TaskError>(&json).unwrap(), error);
+}
+
+#[test]
+fn an_ended_classify_says_how_long_it_waited_or_that_it_was_cut_off() {
+    let mut task = classify_task();
+    task.created_at = 1_700_000_000;
+    let expired = |message: String| TaskError::new(ErrorKind::WaitExpired, message);
+    for (secs, length) in [
+        (Some(26 * 3600), "26 h"),
+        (Some(90 * 60), "90 min"),
+        (Some(59), "59 s"),
+        (Some(3600), "1 h"),
+        (Some(60), "1 min"),
+        (Some(95), "95 s"),
+        // Rounded up by a second.
+        (Some(24 * 3600 + 1), "24 h"),
+        (Some(90 * 60 + 1), "90 min"),
+        (Some(1), "1 s"),
+        (Some(-10), "1 s"),
+        (None, "until its end time"),
+    ] {
+        task.deadline_at = secs.map(|secs| task.created_at + secs);
+        for (place, waited, cut_off) in [
+            ("any", "", ""),
+            ("main", "", ""),
+            ("only:gpu", " for `gpu`", " at `gpu`"),
+            ("prefer:gpu", " for `gpu`", " at `gpu`"),
+        ] {
+            task.place = place.parse().unwrap();
+            let waited = expired(format!("waited {length}{waited}"));
+            let cut_off = expired(format!("cut off at its end time{cut_off}"));
+            assert_eq!(task.waited_out_error(), waited);
+            assert_eq!(task.cut_off_error(), cut_off);
+            task.state = TaskState::Queued;
+            assert_eq!(task.deadline_error(), waited);
+            task.state = TaskState::Processing;
+            assert_eq!(task.deadline_error(), cut_off);
+        }
+    }
+}
+
+#[test]
+fn an_upload_and_a_local_main_source_or_fallback_read_the_local_disk() {
+    let url = |main: &str, fallback: Option<&str>| Url {
+        main: main.into(),
+        fallback: fallback.map(str::to_string),
+    };
+    let web = "https://example.com/a";
+    for (input, local) in [
+        (
+            Input::Bytes {
+                path: "/uploads/a".into(),
+                kind: MediaKind::Text,
+            },
+            true,
+        ),
+        (Input::Image(url("/media/a.png", None)), true),
+        (Input::Video(url("file:///media/a.mp4", Some(web))), true),
+        (Input::Audio(url(web, Some("a.wav"))), true),
+        (Input::Image(url(web, None)), false),
+        (Input::Video(url(web, Some("ftp://example.com/a"))), false),
+        (Input::Text("file:///media/a.png".into()), false),
+    ] {
+        assert_eq!(input.reads_local_disk(), local, "{input:?}");
     }
 }

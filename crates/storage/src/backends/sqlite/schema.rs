@@ -1,6 +1,9 @@
 //! The schema, and what brings an older database up to it. Times are unix
-//! seconds, except deadlines and lease and claim expiries, which are
-//! milliseconds on the database clock.
+//! seconds, except deadlines, lease and claim expiries, a task's position in
+//! the line and when a machine was last seen, which are milliseconds on the
+//! database clock.
+
+use super::clock::now_ms;
 
 /// Tables of the item-era store. A database that holds one was written by the
 /// legacy store, which this schema does not migrate.
@@ -10,9 +13,14 @@ pub(super) const TABLES: &[&str] = &[
     // `revision` is the hash of the compiled plan the task runs (a
     // `revisions` row). `changes` counts the writes a watcher is told about.
     // Lease: the claim token, who holds it, until when, and the node a
-    // node-local input pins the task to. The last four columns are also in
-    // `ADDED_COLUMNS`. `secret_id` names the secret that made the row's keyed
-    // hashes.
+    // node-local input pins the task to. `secret_id` names the secret that made
+    // the row's keyed hashes. The columns from `judge` on are also in
+    // `ADDED_COLUMNS`.
+    //
+    // The line: `place` is where the next unfinished stage may run, `queued_at`
+    // the task's position, never changed. `started`: the holder has the task and
+    // began; `progressed`: something was stored under the current claim.
+    // `run_on` is the request's own rule for where to run.
     "CREATE TABLE IF NOT EXISTS tasks (
         id                TEXT PRIMARY KEY,
         kind              TEXT NOT NULL,
@@ -39,7 +47,12 @@ pub(super) const TABLES: &[&str] = &[
         judge             TEXT,
         class             TEXT NOT NULL DEFAULT 'interactive',
         subject_key_hash  TEXT,
-        secret_id         TEXT
+        secret_id         TEXT,
+        place             TEXT NOT NULL DEFAULT 'any',
+        queued_at         INTEGER,
+        started           INTEGER NOT NULL DEFAULT 0,
+        progressed        INTEGER NOT NULL DEFAULT 0,
+        run_on            TEXT
     )",
     "CREATE TABLE IF NOT EXISTS task_inputs (
         task_id          TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -53,7 +66,8 @@ pub(super) const TABLES: &[&str] = &[
         created_at INTEGER NOT NULL
     )",
     // `unit` and `step` name the slot. `triggered` is a JSON array of label
-    // ids; `steps_completed` is how far a scan got.
+    // ids; `steps_completed` is how far a scan got; `made_by` is the server that
+    // made the result (`NULL`: from before it was kept).
     "CREATE TABLE IF NOT EXISTS results (
         task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
         unit            TEXT NOT NULL,
@@ -72,6 +86,7 @@ pub(super) const TABLES: &[&str] = &[
         basis           TEXT,
         retries         INTEGER NOT NULL DEFAULT 0,
         steps_completed INTEGER NOT NULL DEFAULT 0,
+        made_by         TEXT,
         PRIMARY KEY (task_id, unit, step)
     )",
     // `start_secs` and `end_secs` are seconds into the media (`end` is an SQL
@@ -173,23 +188,125 @@ pub(super) const TABLES: &[&str] = &[
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (list, hash)
     )",
+    // The machines, one row per name. `process` is a main's process id or a
+    // helper's session. Holds no key, no token and no URL with a query.
+    "CREATE TABLE IF NOT EXISTS nodes (
+        name          TEXT PRIMARY KEY,
+        kind          TEXT NOT NULL,
+        place         TEXT NOT NULL,
+        process       TEXT NOT NULL,
+        stopped       INTEGER NOT NULL DEFAULT 0,
+        last_seen     INTEGER NOT NULL,
+        room          TEXT,
+        version       TEXT,
+        settings_hash TEXT,
+        address       TEXT,
+        models_json   TEXT
+    )",
+    // The number of the database's form; no row means form 1.
+    "CREATE TABLE IF NOT EXISTS database_form (
+        slot   TEXT PRIMARY KEY CHECK (slot = 'current'),
+        form   INTEGER NOT NULL,
+        set_at INTEGER NOT NULL
+    )",
 ];
 
-/// Columns of `tasks` that older databases lack, and the statement that adds
-/// each. `CREATE TABLE tasks` has them last, in this order, so a new and an
+/// Columns that older databases lack: the table, the column, and the statement
+/// that adds it. `CREATE TABLE` has them last, in this order, so a new and an
 /// upgraded table are alike.
-pub(super) const ADDED_COLUMNS: &[(&str, &str)] = &[
-    ("judge", "ALTER TABLE tasks ADD COLUMN judge TEXT"),
+pub(super) const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("tasks", "judge", "ALTER TABLE tasks ADD COLUMN judge TEXT"),
     (
+        "tasks",
         "class",
         "ALTER TABLE tasks ADD COLUMN class TEXT NOT NULL DEFAULT 'interactive'",
     ),
     (
+        "tasks",
         "subject_key_hash",
         "ALTER TABLE tasks ADD COLUMN subject_key_hash TEXT",
     ),
-    ("secret_id", "ALTER TABLE tasks ADD COLUMN secret_id TEXT"),
+    (
+        "tasks",
+        "secret_id",
+        "ALTER TABLE tasks ADD COLUMN secret_id TEXT",
+    ),
+    (
+        "tasks",
+        "place",
+        "ALTER TABLE tasks ADD COLUMN place TEXT NOT NULL DEFAULT 'any'",
+    ),
+    (
+        "tasks",
+        "queued_at",
+        "ALTER TABLE tasks ADD COLUMN queued_at INTEGER",
+    ),
+    (
+        "tasks",
+        "started",
+        "ALTER TABLE tasks ADD COLUMN started INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "tasks",
+        "progressed",
+        "ALTER TABLE tasks ADD COLUMN progressed INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "tasks",
+        "run_on",
+        "ALTER TABLE tasks ADD COLUMN run_on TEXT",
+    ),
+    (
+        "results",
+        "made_by",
+        "ALTER TABLE results ADD COLUMN made_by TEXT",
+    ),
 ];
+
+/// A main other than ?1 that runs: it hasn't stopped, and was seen within the
+/// last ?2 milliseconds. Without a name every one is another.
+pub(super) const RUNNING_MAIN: &str = concat!(
+    "SELECT name FROM nodes
+     WHERE kind = 'main' AND stopped = 0 AND name IS NOT ?1 AND last_seen >= ",
+    now_ms!(),
+    " - ?2 ORDER BY name LIMIT 1"
+);
+
+/// Puts every unfinished task that an Apollo of form 1 stored into the line, or
+/// keeps it with its holder, each with an end time. Binds nothing. Only such a
+/// task has no `queued_at`, also when it was stored after the database got a
+/// higher form. A task that waits with a claim, or is held without one, gets the
+/// state its claim says and keeps its place, position and end time. A finished
+/// task and a tombstone stay as they are.
+pub(super) const CONVERT_UNFINISHED: &str = concat!(
+    "UPDATE tasks SET
+        state = CASE WHEN claim IS NULL THEN 'queued' ELSE 'processing' END,
+        claimed_by = CASE WHEN claim IS NULL THEN NULL
+            WHEN claimed_by GLOB 'main:*' THEN claimed_by ELSE 'main:' || claimed_by END,
+        lease_until = COALESCE(CASE WHEN claim IS NOT NULL THEN lease_until END, ",
+    now_ms!(),
+    "),
+        place = CASE WHEN queued_at IS NOT NULL THEN place
+            WHEN kind = 'judge' THEN 'main' ELSE 'any' END,
+        queued_at = COALESCE(queued_at, created_at * 1000),
+        attempts = CASE WHEN queued_at IS NULL THEN 0 ELSE attempts END,
+        deadline_at = COALESCE(deadline_at, ",
+    now_ms!(),
+    " + 86400000)
+     WHERE state IN ('queued', 'processing')
+       AND (queued_at IS NULL OR (state = 'queued') = (claim IS NOT NULL))"
+);
+
+/// The unfinished tasks that are tied to no server and whose input may be a
+/// file, with that input, and whether [`CONVERT_UNFINISHED`] will take them.
+pub(super) const UNTIED_INPUTS: &str = "
+    SELECT id, spec_json, queued_at IS NULL FROM tasks JOIN task_inputs ON task_id = id
+    WHERE state IN ('queued', 'processing') AND kind = 'classify' AND pin IS NULL
+      AND spec_json NOT GLOB '{\"Text\":*'";
+
+/// Redundant: other indexes start with the state. An Apollo of form 1 makes it
+/// again.
+pub(super) const DROP_STATE_INDEX: &str = "DROP INDEX IF EXISTS idx_tasks_state";
 
 /// Created after [`ADDED_COLUMNS`], which some of them are on.
 pub(super) const INDEXES: &[&str] = &[
@@ -199,7 +316,15 @@ pub(super) const INDEXES: &[&str] = &[
         ON tasks(owner, request_id) WHERE owner IS NOT NULL AND request_id IS NOT NULL",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_anonymous_request
         ON tasks(request_id) WHERE owner IS NULL AND request_id IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state)",
+    // The line. A query must hold `state = 'queued'` as a literal to use it.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_line ON tasks(place, class, queued_at, id)
+        WHERE state = 'queued'",
+    // The clean-up: past the end time, lapsed claims, cancels, ties.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_deadline ON tasks(state, deadline_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(state, lease_until)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_cancel ON tasks(state, cancel_requested)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_pin ON tasks(state, pin)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_judge ON tasks(judge, state) WHERE judge IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at, id)",
     "CREATE INDEX IF NOT EXISTS idx_results_content ON results(content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(delivered, created_at)",

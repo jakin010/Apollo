@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use apollo_config::PlanConfig;
@@ -15,19 +16,38 @@ use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease, TaskSpec};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Fence, Holder, Lease, TaskSpec};
 
 use crate::error::EngineError;
+use crate::runner::cache::ContentCache;
+use crate::runner::claimed_task::ClaimedTask;
+use crate::runner::faults::Faults;
 use crate::runner::plan_run::PlanRun;
+use crate::runner::upload_source::UploadSource;
 use crate::runner::{RunEnd, RunServices};
 use crate::testing::config::OCR;
 use crate::testing::live::TinyLive;
+use crate::uploads::Uploads;
 
 pub(super) const TOKEN: &str = "claim-1";
 
-pub(super) fn lease() -> Lease<'static> {
+static HOLDER: LazyLock<Holder> = LazyLock::new(|| Holder::Main {
+    name: "node-a".into(),
+    process: "p1".into(),
+});
+
+/// [`lease`], as a task is stored with it.
+pub(super) fn held() -> Lease<'static> {
     Lease {
+        token: TOKEN,
+        holder: &HOLDER,
+        ttl: Duration::from_secs(60),
+    }
+}
+
+pub(super) fn lease() -> PlantedLease<'static> {
+    PlantedLease {
         token: TOKEN,
         node: "node-a",
         process: "p1",
@@ -110,11 +130,24 @@ pub(super) async fn run(
 pub(super) async fn run_with(
     store: &dyn Storage, tiny: &TinyLive, task: &Task, fence: Fence<'_>, services: &RunServices,
 ) -> Result<RunEnd, EngineError> {
-    let cancel = CancelToken::new();
-    let uploads = uploads(tiny);
-    PlanRun::new(store, &tiny.live, task, fence, &cancel, &uploads, services)
-        .run()
-        .await
+    run_until(store, tiny, task, fence, services, &CancelToken::new()).await
+}
+
+/// [`run_with`], which `cancel` stops.
+pub(super) async fn run_until(
+    store: &dyn Storage, tiny: &TinyLive, task: &Task, fence: Fence<'_>, services: &RunServices,
+    cancel: &CancelToken,
+) -> Result<RunEnd, EngineError> {
+    let claimed = ClaimedTask::new(store, task, fence);
+    let cache = ContentCache::for_task(store, &tiny.live, task, fence);
+    let uploads = UploadSource::Folder(Uploads::new(uploads(tiny)));
+    let faults = Faults::Stored;
+    PlanRun::new(
+        &claimed, &tiny.live, task, cancel, uploads, faults, services,
+    )
+    .with_cache(cache)
+    .run()
+    .await
 }
 
 /// The stored results of `task`, by step.

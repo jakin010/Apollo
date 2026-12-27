@@ -208,6 +208,7 @@ fn the_configuration_page_has_every_setting_of_judges_with_its_default() {
             "*(half of `max_concurrent`".to_string(),
         ),
         ("max_pending_bulk", format!("`{}`", app.max_pending_bulk)),
+        ("max_wait", format!("`\"{}\"`", app.max_wait)),
     ];
     let limits = [
         (

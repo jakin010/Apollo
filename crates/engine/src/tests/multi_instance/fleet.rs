@@ -12,7 +12,9 @@ use super::{Holds, Instance, Log, NodeConfig, Probe, Sink, SinkKind, wait_until}
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::testing::fixture::Fixture;
 use crate::testing::live::{TinyFolders, TinyLive};
-use crate::testing::offline_engine::{offline_engine, offline_engine_with_secret};
+use crate::testing::offline_engine::{
+    offline_engine, offline_engine_with_lifecycle, offline_engine_with_secret,
+};
 use crate::testing::store::Scratch;
 use crate::webhook::WebhookSink;
 
@@ -74,6 +76,27 @@ impl Fleet {
         self.launch(who, toml, None, SinkKind::Fleet, |config, store, sink| async move {
             offline_engine(Arc::new(config), store, sink).unwrap()
         })
+        .await
+    }
+
+    /// [`Fleet::start_handle`] as node `node`: a server that starts again keeps
+    /// its node id.
+    pub(super) async fn start_node(
+        &self, who: &'static str, toml: &str, node: &str,
+    ) -> Instance<Engine> {
+        let node = node.to_string();
+        self.launch(
+            who,
+            toml,
+            None,
+            SinkKind::Fleet,
+            |config, store, sink| async move {
+                let lifecycle = Lifecycle::new();
+                lifecycle.serving();
+                offline_engine_with_lifecycle(Arc::new(config), store, sink, node, lifecycle)
+                    .unwrap()
+            },
+        )
         .await
     }
 
@@ -204,10 +227,16 @@ impl Fleet {
 /// processes share: on SQLite one process owns the file, and a start takes
 /// every unfinished task.
 pub(super) async fn shared_fleet_test(test: impl AsyncFn(&Fleet)) {
+    shared_scratch_fleet_test(async |fleet: &Fleet, _: &Scratch| test(fleet).await).await;
+}
+
+/// [`shared_fleet_test`], `test` also given the scratch database, for writes
+/// behind the instances' backs.
+pub(super) async fn shared_scratch_fleet_test(test: impl AsyncFn(&Fleet, &Scratch)) {
     assert_multi_thread();
     if let Some(surreal) = Scratch::surreal().await {
         surreal
-            .remove_after(async { test(&Fleet::new(&surreal)).await })
+            .remove_after(async { test(&Fleet::new(&surreal), &surreal).await })
             .await;
     }
 }

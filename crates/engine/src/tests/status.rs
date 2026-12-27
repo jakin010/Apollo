@@ -408,17 +408,24 @@ async fn a_judge_s_revision_changes_with_its_policy() {
     engine.shutdown().await;
 }
 
-/// Waits for a load sample with the judges `engine`'s status shows now, and
-/// asserts that they and the metrics count `[queued, running, done, failed,
-/// cancelled, deadline misses]` for the judge `profiles`.
-async fn agree_on(engine: &Engine, counts: [u64; 6]) {
-    let judges = engine.status().judges;
-    let sampled = || engine.lifecycle().load().judges == judges;
+/// Waits until `engine`'s status shows `unfinished` tasks of the judge
+/// `profiles` and a load sample the same judges, and asserts that they and the
+/// metrics count `[queued, running, done, failed, cancelled, deadline misses]`
+/// for it.
+async fn agree_on(engine: &Engine, unfinished: usize, counts: [u64; 6]) {
+    let judges = || engine.status().judges;
+    let sampled = || {
+        let judges = judges();
+        judge(&judges, "profiles").unfinished == unfinished
+            && engine.lifecycle().load().judges == judges
+    };
     assert!(
         wait_within(WAIT, sampled).await,
-        "{judges:?}, sampled {:?}",
+        "{:?}, sampled {:?}",
+        judges(),
         engine.lifecycle().load().judges
     );
+    let judges = judges();
     let j = judge(&judges, "profiles");
     let (queued, running) = (j.queued as u64, j.running as u64);
     assert_eq!(
@@ -450,25 +457,24 @@ async fn the_status_the_metrics_and_the_load_agree_on_a_judge_s_counts() {
     let scratch = Scratch::sqlite().await;
     let (store, gate) = Stalled::new(scratch.store());
     let engine = started(&config, Arc::new(store), secret("1")).await;
+    engine.recover().await.unwrap();
     let done = judge_as(&engine, "done", &[], None).await;
     engine.inspect().finished(&done).await;
     engine.inspect().idle().await;
-    agree_on(&engine, [0, 0, 1, 0, 0, 0]).await;
+    agree_on(&engine, 0, [0, 0, 1, 0, 0, 0]).await;
 
-    // Held at its first read, a task is queued until its deadline.
+    // Held at its first read, a task doesn't wait and isn't judged yet.
     gate.hold_call("results");
     let late = judge_as(&engine, "late", &[], Some(1)).await;
     engine.inspect().finished(&late).await;
     engine.inspect().idle().await;
     let held = judge_as(&engine, "held", &[], None).await;
-    let queued = || judge(&engine.status().judges, "profiles").queued == 1;
-    assert!(wait_within(WAIT, queued).await, "{:?}", engine.status());
-    agree_on(&engine, [1, 0, 1, 1, 0, 1]).await;
+    agree_on(&engine, 1, [0, 0, 1, 1, 0, 1]).await;
 
     gate.release_call();
     engine.inspect().finished(&held).await;
     engine.inspect().idle().await;
-    agree_on(&engine, [0, 0, 2, 1, 0, 1]).await;
+    agree_on(&engine, 0, [0, 0, 2, 1, 0, 1]).await;
     engine.shutdown().await;
 }
 

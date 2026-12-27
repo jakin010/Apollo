@@ -33,10 +33,10 @@ pub(super) const JUDGES: &str = r#"
 
     [judges.profiles]
     policy = "profiles.toml"
-    max_queued = 1
+    max_queued = 8
     [judges.posts]
     policy = "posts.toml"
-    max_queued = 1
+    max_queued = 8
 "#;
 
 /// An instance's config: a Plan config over the fleet's tiny models (see

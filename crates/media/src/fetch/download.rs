@@ -126,14 +126,14 @@ impl LocalMedia {
         // file name is fixed and only carries an allow-listed media extension: the
         // URL's own name could otherwise steer ffmpeg's format detection (e.g. an
         // `.m3u8` playlist) or contain path separators.
-        let dir = tempfile::tempdir().map_err(|e| MediaError::Io(format!("temp dir: {e}")))?;
+        let dir = tempfile::tempdir().map_err(|e| MediaError::writing_temp("temp dir", &e))?;
         let path = dir.path().join(safe_file_name(url.path()));
         // Created right here, not in a blocking task: dropped while one ran (a
         // timeout, a cancel), the download could miss the file when it removes the
         // temp dir.
         let mut file = std::fs::File::create(&path)
             .map(tokio::fs::File::from_std)
-            .map_err(|e| MediaError::Io(format!("creating {:?}: {e}", path)))?;
+            .map_err(|e| MediaError::writing_temp(format_args!("creating {path:?}"), &e))?;
         let mut written: u64 = 0;
         while let Some(chunk) = within(limits.read_timeout, resp.chunk(), read_expired)
             .await?
@@ -149,13 +149,14 @@ impl LocalMedia {
                     "{shown}: download exceeds limit of {max} bytes"
                 )));
             }
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| MediaError::Io(format!("writing {:?}: {e}", path)))?;
+            let wrote = file.write_all(&chunk).await;
+            #[cfg(test)]
+            let wrote = wrote.and(super::tests::injected_write_error());
+            wrote.map_err(|e| MediaError::writing_temp(format_args!("writing {path:?}"), &e))?;
         }
         file.flush()
             .await
-            .map_err(|e| MediaError::Io(format!("flushing {:?}: {e}", path)))?;
+            .map_err(|e| MediaError::writing_temp(format_args!("flushing {path:?}"), &e))?;
 
         Ok(Self::new(path, Some(dir)))
     }

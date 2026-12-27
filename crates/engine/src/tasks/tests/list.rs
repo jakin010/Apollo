@@ -12,11 +12,12 @@ use apollo_storage::store::Storage;
 
 use super::fixture::{
     NODE, finish_judge, finished, idle, judgement, node, plant, plant_judge, plant_judged,
-    plant_policy, plant_task, ppm, screened, stalled, tiny, until,
+    plant_policy, plant_task, ppm, screened, stalled, tiny,
 };
 use crate::error::EngineError;
 use crate::tasks::TaskView;
 use crate::testing::store::Scratch;
+use crate::testing::until;
 
 fn query(limit: usize) -> TaskQuery {
     TaskQuery {
@@ -48,7 +49,7 @@ async fn a_page_lists_tasks_newest_first_with_their_results_and_the_next_continu
             &folders,
             NODE,
         );
-        assert_eq!(scheduler.claim_pass().await.unwrap().len(), 3);
+        assert_eq!(scheduler.pass().await.len(), 3);
         for id in ["t1", "t2", "t3"] {
             finished(store.as_ref(), id).await;
         }
@@ -168,7 +169,7 @@ async fn a_page_of_classify_and_judge_tasks_reads_its_judgements_and_each_revisi
         }
         let (counted, gate) = stalled(Arc::clone(&store), false);
         let (scheduler, tasks) = node(Arc::clone(&store), counted, &live, &folders, NODE);
-        assert_eq!(scheduler.claim_pass().await.unwrap().len(), 2);
+        assert_eq!(scheduler.pass().await.len(), 2);
         for id in ["c1", "c2"] {
             finished(store.as_ref(), id).await;
         }

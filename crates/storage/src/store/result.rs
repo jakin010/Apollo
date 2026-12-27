@@ -13,22 +13,28 @@ use crate::error::Result;
 #[async_trait]
 pub trait ResultStore: Send + Sync {
     /// Writes each slot's update to the task `task_id` in one transaction,
-    /// while its claim is `fence`, and advances the task's change marker
-    /// (`changes`, and `updated_at`) once, whatever the number of slots. A
-    /// slot that has finished keeps its result: the first finish wins over
-    /// any later write. Returns whether it wrote: `false`, writing nothing,
-    /// for a stale or cleared claim, a task that isn't stored, or an empty
-    /// batch. [`Fence::Unchecked`] writes whatever the claim.
+    /// while it is unfinished and its claim is `fence`, and advances the task's
+    /// change marker (`changes`, and `updated_at`) once, whatever the number of
+    /// slots. A slot that has finished keeps its result: the first finish wins
+    /// over any later write. Returns whether it wrote: `false`, writing
+    /// nothing, for a stale or cleared claim, a task that has finished, was
+    /// deleted or isn't stored, or an empty batch. [`Fence::Unchecked`] writes
+    /// whatever the claim, but not to a finished task either.
+    ///
+    /// A slot that is done, failed or skipped now and hadn't finished before is
+    /// progress of the claim: see [`LineStore::free`](super::LineStore::free).
+    /// Each result stored under a claim keeps which machine held it.
     async fn write_batch(
         &self, task_id: &str, fence: Fence<'_>, updates: &[(Slot, Update)],
     ) -> Result<bool>;
 
     /// Removes every result of the task's `units`, finished ones too, so that
     /// [`ResultStore::write_batch`] can store them again. One transaction,
-    /// fenced and marked as `write_batch` is: `false`, removing nothing, for a
-    /// stale or cleared claim, a task that isn't stored, or an empty list;
-    /// `true` otherwise, also when the units had no results. Samples and cache
-    /// entries stay.
+    /// fenced and marked as `write_batch` is, but never progress: `false`,
+    /// removing nothing, for a stale or cleared claim, a task that has
+    /// finished, was deleted or isn't stored, or an empty list; `true`
+    /// otherwise, also when the units had no results. Samples and cache entries
+    /// stay.
     async fn clear_results(&self, task_id: &str, fence: Fence<'_>, units: &[Unit]) -> Result<bool>;
 
     /// Every stored slot of the task `task_id`, in slot order, in one read;

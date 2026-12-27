@@ -9,7 +9,8 @@ use apollo_domain::task::{Task, WorkClass};
 use apollo_domain::{ErrorKind, MediaKind, TaskError, TaskState};
 use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence};
 
 use super::fixture::{TOKEN, configured, planted, ppm, run, stored, upload, uploads};
 use crate::admission::Admission;
@@ -46,12 +47,19 @@ async fn queued(store: &dyn Storage, tiny: &TinyLive, id: &str) -> Task {
     planted(store, id, &configured(tiny, "classify"), input).await
 }
 
-/// An admission holding one place for `task`, as submit leaves it.
+/// An admission holding one place for `task`'s run, claimed as [`TOKEN`].
 fn admitted(task: &Task) -> Admission {
+    admitted_under(task, TOKEN)
+}
+
+fn admitted_under(task: &Task, token: &str) -> Admission {
     let admission = Admission::default();
-    admission.hold(
+    admission.enter(
         &task.id,
-        admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+        token,
+        WorkClass::Interactive,
+        None,
+        &["vit".to_string()],
     );
     assert_eq!(admission.in_flight(), 1);
     admission
@@ -244,7 +252,7 @@ async fn a_lost_run_writes_nothing_and_gives_back_its_places() {
 
         assert_eq!(finished, None, "{}", scratch.name());
         let stored_task = task_row(store.as_ref(), "t-lost").await;
-        assert_eq!(stored_task.state, TaskState::Queued);
+        assert_eq!(stored_task.state, TaskState::Processing);
         assert_eq!(stored_task.threshold_version, None);
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         gave_back_its_places(&admission, &task);
@@ -359,7 +367,7 @@ async fn an_expired_run_whose_cancel_is_stored_finishes_cancelled_without_an_err
         let store = scratch.store();
         let task = queued(store.as_ref(), &tiny, "t-both").await;
         let admission = admitted(&task);
-        assert!(store.request_cancel("t-both").await.unwrap());
+        assert!(store.request_cancel("t-both").await.unwrap().is_stored());
 
         let finished = finish(
             store.as_ref(),
@@ -396,7 +404,7 @@ async fn an_expired_run_that_loses_its_claim_once_it_found_the_cancel_writes_not
         let (store, gate) = Stalled::new(Arc::clone(&inner));
         let task = queued(inner.as_ref(), &tiny, "t-taken").await;
         let admission = admitted(&task);
-        assert!(inner.request_cancel("t-taken").await.unwrap());
+        assert!(inner.request_cancel("t-taken").await.unwrap().is_stored());
         // The first finish finds the cancel; the one after it waits.
         gate.shut_after("finish_task", false);
 
@@ -419,11 +427,10 @@ async fn an_expired_run_that_loses_its_claim_once_it_found_the_cancel_writes_not
                 tokio::time::timeout(Duration::from_secs(30), both_sent)
                     .await
                     .expect("the second finish");
-                let other = Lease::new("other", "node-b", "process-1", Duration::from_secs(60));
-                let taken = inner
-                    .claim_task("t-taken", &other, ClaimMode::Force, Duration::ZERO)
-                    .await;
-                assert!(taken.unwrap().is_some(), "the claim is taken over");
+                let other =
+                    PlantedLease::new("other", "node-b", "process-1", Duration::from_secs(60));
+                let taken = inner.move_plain("t-taken", TOKEN, &other).await;
+                assert!(taken, "the claim is taken over");
                 gate.open();
             }
         );
@@ -476,7 +483,7 @@ async fn of_a_cancel_and_an_expired_finish_at_the_same_moment_the_first_stored_d
                 },
             );
 
-            let (state, error) = if cancelled.unwrap() {
+            let (state, error) = if cancelled.unwrap().is_stored() {
                 (TaskState::Cancelled, None)
             } else {
                 (TaskState::Failed, Some(task.deadline_error()))
@@ -499,7 +506,7 @@ async fn a_finish_under_a_stale_fence_writes_nothing_and_gives_back_its_places()
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
         let task = queued(store.as_ref(), &tiny, "t-stale").await;
-        let admission = admitted(&task);
+        let admission = admitted_under(&task, "another-claim");
         let stale = Fence::Claim("another-claim");
 
         let finished = finish(
@@ -515,7 +522,7 @@ async fn a_finish_under_a_stale_fence_writes_nothing_and_gives_back_its_places()
 
         assert_eq!(finished.unwrap(), None, "{}", scratch.name());
         let stored_task = task_row(store.as_ref(), "t-stale").await;
-        assert_eq!(stored_task.state, TaskState::Queued);
+        assert_eq!(stored_task.state, TaskState::Processing);
         assert_eq!(stored_task.threshold_version, None);
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         gave_back_its_places(&admission, &task);
@@ -612,7 +619,7 @@ async fn a_finish_the_database_refuses_gives_back_its_places_and_can_be_tried_ag
         assert!(refused.is_err(), "{}: {refused:?}", scratch.name());
         assert_eq!(
             task_row(store.as_ref(), "t-refused").await.state,
-            TaskState::Queued
+            TaskState::Processing
         );
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         gave_back_its_places(&admission, &task);

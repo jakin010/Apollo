@@ -248,7 +248,12 @@ async fn a_reload_changes_the_bulk_limit_at_once_and_keeps_the_bulk_cap() {
         }
         other => panic!("not refused at limit {limit}: {other:?}"),
     };
-    let mut tasks = vec![bulk().await.unwrap().id];
+    engine.recover().await.unwrap();
+    // Four run and one waits.
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        tasks.push(bulk().await.unwrap().id);
+    }
     assert_refused(bulk().await, 1);
 
     let report = engine

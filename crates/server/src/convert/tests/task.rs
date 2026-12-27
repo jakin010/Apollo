@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use apollo_domain::slot::Unit;
-use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, TaskState, WorkClass};
+use apollo_domain::task::{
+    ErrorKind, RunProfile, StepState, Task, TaskError, TaskKind, TaskState, WorkClass,
+};
 use apollo_domain::value::Value;
 use apollo_proto as pb;
 
@@ -240,6 +242,28 @@ fn a_failed_task_carries_its_error() {
 }
 
 #[test]
+fn each_kind_of_error_has_its_own_number_on_the_wire() {
+    let kinds = [
+        (ErrorKind::Unspecified, 0),
+        (ErrorKind::Fetch, 1),
+        (ErrorKind::Decode, 2),
+        (ErrorKind::Inference, 3),
+        (ErrorKind::Timeout, 4),
+        (ErrorKind::Cancelled, 5),
+        (ErrorKind::ModelUnavailable, 6),
+        (ErrorKind::Internal, 7),
+        (ErrorKind::WaitExpired, 8),
+    ];
+    for (kind, number) in kinds {
+        let mut task = finished();
+        task.state = TaskState::Failed;
+        task.error = Some(TaskError::new(kind, "m"));
+        let error = task_to_proto(task, View::Default, 0).error.unwrap();
+        assert_eq!(error.kind, number, "{kind:?}");
+    }
+}
+
+#[test]
 fn a_task_without_times_sends_no_timestamps() {
     let task = Task::new("t3", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     let pt = task_to_proto(task, View::Default, 0);
@@ -261,4 +285,31 @@ fn a_cancelled_task_sends_its_cancelled_steps_and_counts_them_done() {
     assert!(pt.results[1].value.is_none());
     let progress = pt.progress.unwrap();
     assert_eq!((progress.steps_done, progress.steps_total), (3, 3));
+}
+
+#[test]
+fn only_a_waiting_task_shows_its_place_and_by_its_name_alone() {
+    let shown = |state, place: &str| {
+        let mut task = Task::new("t1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+        task.state = state;
+        task.place = place.parse().unwrap();
+        task_to_proto(task, View::Default, 0).place
+    };
+    for (place, name) in [
+        ("any", "any"),
+        ("main", "main"),
+        ("prefer:gpu", "gpu"),
+        ("only:gpu", "gpu"),
+    ] {
+        assert_eq!(shown(TaskState::Queued, place), name);
+        for state in [
+            TaskState::Processing,
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Deleted,
+        ] {
+            assert_eq!(shown(state, place), "", "{state:?} at {place}");
+        }
+    }
 }

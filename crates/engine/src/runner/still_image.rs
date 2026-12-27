@@ -48,7 +48,7 @@ impl StillImage {
                 let img = tokio::task::spawn_blocking(move || full.resized_to_input(size))
                     .await
                     .map_err(|e| EngineError::Join(e.to_string()))?
-                    .map_err(|e| EngineError::Inference(e.to_string()))?;
+                    .map_err(|e| EngineError::from_inference(&e))?;
                 Ok::<_, EngineError>(Arc::new(img))
             })
             .await?;

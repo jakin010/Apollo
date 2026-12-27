@@ -8,17 +8,16 @@ use apollo_domain::task::WorkClass;
 use super::reservation::Place;
 use super::{Reservation, RunningMark};
 use crate::error::{EngineError, Overload};
-use crate::judge::Judge;
 use crate::limits::memory;
 use crate::live::Live;
 
-/// The new path's admission: how many tasks are in flight, interactive ones
-/// overall and per model, bulk ones and each judge's apart, and the
-/// reservations of the stored tasks that hold those places until they finish.
-/// Clones share the counters.
+/// What this main runs, for its status and load: interactive tasks overall and
+/// per model, bulk ones and each judge's apart. It limits nothing:
+/// [`LineCounts`](super::LineCounts) does. Clones share the counters.
 #[derive(Clone, Default)]
 pub(crate) struct Admission {
     counters: Arc<Counters>,
+    /// By task id.
     held: Arc<Mutex<HashMap<String, Reservation>>>,
 }
 
@@ -26,9 +25,9 @@ pub(crate) struct Admission {
 #[derive(Default)]
 pub(super) struct Counters(Mutex<Taken>);
 
-/// The counts of one moment: the interactive tasks in flight, per model that
-/// runs any, those that run it, the bulk Classify tasks in flight, and per
-/// judge that has any, its places.
+/// The counts of one moment: the interactive tasks, per model that runs any,
+/// those that run it, the bulk Classify tasks, and per judge that has any, its
+/// places. What waits is in no count.
 #[derive(Clone, Default)]
 pub(crate) struct Taken {
     pub(crate) in_flight: usize,
@@ -37,7 +36,7 @@ pub(crate) struct Taken {
     pub(crate) judges: HashMap<JudgeName, JudgePlaces>,
 }
 
-/// The unfinished tasks of one judge.
+/// The tasks of one judge that this main runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JudgePlaces {
     pub(crate) held: usize,
@@ -46,7 +45,8 @@ pub(crate) struct JudgePlaces {
 }
 
 impl JudgePlaces {
-    /// Those not judged yet, one that is screening included.
+    /// Those that aren't judged now, one that is screening included.
+    #[cfg(test)]
     pub(crate) fn queued(self) -> usize {
         self.held.saturating_sub(self.running)
     }
@@ -67,11 +67,6 @@ impl Counters {
 }
 
 impl Taken {
-    /// Whether interactive tasks take all of `[app].max_pending`.
-    pub(crate) fn interactive_full(&self, live: &Live) -> bool {
-        live.max_pending > 0 && self.in_flight >= live.max_pending
-    }
-
     /// The places of the judge `name`.
     pub(crate) fn of_judge(&self, name: &JudgeName) -> JudgePlaces {
         self.judges.get(name).copied().unwrap_or_default()
@@ -137,74 +132,23 @@ impl Taken {
 }
 
 impl Admission {
-    /// A place for one more Classify of `class` that runs `models` (each named
-    /// once): refused while memory in use is over `[app].max_memory`.
-    /// Interactive work is also refused while `[app].max_pending` such tasks
-    /// are in flight, or while one of the models has its own `max_pending`
-    /// in flight; bulk work only while `max_pending_bulk` bulk tasks are. A
-    /// refusal takes nothing.
-    pub(crate) fn admit(
-        &self, live: &Live, class: WorkClass, models: &[String],
-    ) -> Result<Reservation, EngineError> {
-        Self::check_memory(live)?;
-        // Held across the checks and the increments, so concurrent
-        // submissions can't both take the last place.
-        let mut taken = self.counters.lock();
-        match class {
-            WorkClass::Interactive => {
-                live.check_models(&taken.models, models)?;
-                if taken.interactive_full(live) {
-                    return Err(EngineError::queue_full(taken.in_flight, live.max_pending));
-                }
-            }
-            WorkClass::Bulk => {
-                let limit = live.max_pending_bulk;
-                if limit > 0 && taken.bulk >= limit {
-                    return Err(EngineError::bulk_queue_full(taken.bulk, limit));
-                }
-            }
-        }
-        Ok(self.take(&mut taken, Place::classify(class, models)))
-    }
-
-    /// A place for one more task of `judge`, named `name`: refused while
-    /// memory in use is over `[app].max_memory`, or while the judge has its
-    /// `max_queued` unfinished tasks here, running ones included. No other
-    /// limit holds for it. A refusal takes nothing.
-    pub(crate) fn admit_judge(
-        &self, live: &Live, name: &JudgeName, judge: &Judge,
-    ) -> Result<Reservation, EngineError> {
-        Self::check_memory(live)?;
-        let mut taken = self.counters.lock();
-        let unfinished = taken.of_judge(name).held;
-        let limit = judge.max_queued as usize;
-        if unfinished >= limit {
-            return Err(EngineError::judge_full(name, unfinished, limit));
-        }
-        Ok(self.take(&mut taken, Place::judge(name)))
-    }
-
-    /// Whether `judge`, named `name`, has as many unfinished tasks here as it
-    /// may.
-    pub(crate) fn judge_full(&self, name: &JudgeName, judge: &Judge) -> bool {
-        self.counters.lock().of_judge(name).held >= judge.max_queued as usize
-    }
-
-    /// A place for a Classify of `class` admitted before (resumed after a
-    /// restart or taken over), whatever the limits say now.
-    pub(crate) fn admit_resumed(&self, class: WorkClass, models: &[String]) -> Reservation {
-        self.take(&mut self.counters.lock(), Place::classify(class, models))
-    }
-
-    /// [`Admission::admit_resumed`] for a task of the judge `name`, which may
-    /// not be configured here.
-    pub(crate) fn admit_resumed_judge(&self, name: &JudgeName) -> Reservation {
-        self.take(&mut self.counters.lock(), Place::judge(name))
-    }
-
-    /// Keeps `reservation` for the stored task `task_id` until
-    /// [`Admission::release`].
-    pub(crate) fn hold(&self, task_id: &str, reservation: Reservation) {
+    /// Counts the run of `task_id` under the claim `token`, a task of `judge` or
+    /// else a Classify of `class` that runs `models` (each named once), until
+    /// [`Admission::release`] or [`Admission::release_claim`].
+    pub(crate) fn enter(
+        &self, task_id: &str, token: &str, class: WorkClass, judge: Option<&JudgeName>,
+        models: &[String],
+    ) {
+        let place = match judge {
+            Some(name) => Place::judge(name),
+            None => Place::classify(class, models),
+        };
+        self.counters.lock().take(&place);
+        let reservation = Reservation {
+            counters: Arc::clone(&self.counters),
+            token: token.to_string(),
+            place,
+        };
         let replaced = self.held().insert(task_id.to_string(), reservation);
         drop(replaced);
     }
@@ -215,6 +159,18 @@ impl Admission {
         // Taken out first: dropping it locks the counters.
         let released = self.held().remove(task_id);
         released.is_some()
+    }
+
+    /// Gives back the places that the run of task `task_id` under the claim
+    /// `token` holds. A later run of the task keeps its own.
+    pub(crate) fn release_claim(&self, task_id: &str, token: &str) {
+        let released = {
+            let mut held = self.held();
+            let is_its = held.get(task_id).is_some_and(|r| r.token == token);
+            is_its.then(|| held.remove(task_id))
+        };
+        // Dropping it locks the counters.
+        drop(released);
     }
 
     /// Counts the judge task `task_id` as running, no longer as queued, until
@@ -240,7 +196,7 @@ impl Admission {
         self.counters.lock().clone()
     }
 
-    /// Interactive tasks in flight.
+    /// The interactive tasks that run here.
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.counters.lock().in_flight
@@ -250,16 +206,8 @@ impl Admission {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes `place` in `taken`, the locked counters.
-    fn take(&self, taken: &mut Taken, place: Place) -> Reservation {
-        taken.take(&place);
-        Reservation {
-            counters: Arc::clone(&self.counters),
-            place,
-        }
-    }
-
-    fn check_memory(live: &Live) -> Result<(), EngineError> {
+    /// Refuses new work while memory in use is over `[app].max_memory`.
+    pub(crate) fn check_memory(live: &Live) -> Result<(), EngineError> {
         let Some(limit) = live.max_memory_bytes else {
             return Ok(());
         };

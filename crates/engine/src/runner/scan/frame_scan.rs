@@ -12,7 +12,7 @@ use super::scan_checkpoint::ScanCheckpoint;
 use super::scan_trigger::ScanTrigger;
 use super::scan_view::{ScanAssembly, ScanView};
 use super::video::Video;
-use crate::blocklist::RunList;
+use crate::blocklist::ListMatcher;
 use crate::error::EngineError;
 use crate::metrics::ModelMetrics;
 use crate::workers::ModelHandle;
@@ -35,10 +35,10 @@ pub(in crate::runner) struct FrameScan<'a> {
     pub(super) checkpoint: Option<ScanCheckpoint<'a>>,
     /// Each frame keeps every label's score (a calibration run).
     pub(super) keeps_every_score: bool,
-    /// The copy of the database list every frame's hash is matched
-    /// against, the same for the whole scan; without one, a hash left
+    /// One version of the database list, the same for the whole scan, that
+    /// every frame's hash is matched against; without one, a hash left
     /// unmatched fails the scan.
-    pub(super) list: Option<&'a RunList>,
+    pub(super) list: Option<&'a dyn ListMatcher>,
     /// Where the scan, its classified frames and an early exit are counted;
     /// none counts nothing.
     pub(super) metrics: Option<Arc<ModelMetrics>>,
@@ -92,7 +92,7 @@ impl<'a> FrameScan<'a> {
     }
 
     /// The scan, matching every frame's hash against `list`.
-    pub(in crate::runner) fn matching(mut self, list: &'a RunList) -> Self {
+    pub(in crate::runner) fn matching(mut self, list: &'a dyn ListMatcher) -> Self {
         self.list = Some(list);
         self
     }

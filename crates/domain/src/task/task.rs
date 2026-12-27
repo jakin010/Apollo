@@ -7,6 +7,7 @@ use super::{
     ErrorKind, RequestKey, RunProfile, StepResult, TaskError, TaskKind, TaskState, WorkClass,
 };
 use crate::judgement::Judgement;
+use crate::place::Place;
 use crate::plan::StepName;
 use crate::subject::{FieldName, JudgeName};
 
@@ -33,9 +34,13 @@ pub struct Task {
     pub profile: RunProfile,
     #[serde(default)]
     pub class: WorkClass,
+    /// Where its next unfinished stage may run.
+    #[serde(default)]
+    pub place: Place,
     /// The judge a Judge task runs.
     pub judge: Option<JudgeName>,
-    /// Unix seconds. A Judge task that has not finished by then fails.
+    /// Unix seconds: its end time. A task that has not finished by then
+    /// fails.
     pub deadline_at: Option<i64>,
     /// The client's metadata, echoed back on the task and in webhooks.
     pub metadata: BTreeMap<String, String>,
@@ -67,7 +72,7 @@ pub struct Task {
 
 impl Task {
     /// A freshly submitted interactive task: queued, with no results,
-    /// metadata, idempotency key, judge or deadline (set those fields directly
+    /// metadata, idempotency key, judge or deadline, at any place (set those fields directly
     /// if needed). Storage fills in the timestamps.
     pub fn new(
         id: impl Into<String>, kind: TaskKind, revision: impl Into<String>, profile: RunProfile,
@@ -83,6 +88,7 @@ impl Task {
             revision: revision.into(),
             profile,
             class: WorkClass::default(),
+            place: Place::default(),
             judge: None,
             deadline_at: None,
             metadata: BTreeMap::new(),
@@ -106,12 +112,67 @@ impl Task {
             .map(|request_id| RequestKey::new(self.owner.clone(), request_id.clone()))
     }
 
-    /// Why the task failed once its deadline passed: every instance gives the
-    /// same text. The seconds it names are counted from `created_at`, which
-    /// the submitting process's clock set, to `deadline_at`, which the
-    /// database's did, so they can be off by a second and by the difference
-    /// between the clocks.
+    /// Why the task failed once its end time passed: that it waited too long
+    /// while it is queued, else that it was cut off. Every instance gives the
+    /// same text for the same state. The length it names is counted from
+    /// `created_at`, which the submitting process's clock set, to
+    /// `deadline_at`, which the database's did, so it can be off by a second
+    /// and by the difference between the clocks.
     pub fn deadline_error(&self) -> TaskError {
+        match self.state {
+            TaskState::Queued => self.waited_out_error(),
+            _ => self.cut_off_error(),
+        }
+    }
+
+    /// Why the task failed when its end time passed while it waited.
+    pub fn waited_out_error(&self) -> TaskError {
+        if self.kind == TaskKind::Judge {
+            return self.judge_deadline_error();
+        }
+        let length = self.deadline_at.map_or_else(
+            || "until its end time".to_string(),
+            |at| {
+                let secs = at.saturating_sub(self.created_at).max(1);
+                // `created_at` is rounded down and `deadline_at` to the
+                // nearest second, so a wait of 24 h can count one more.
+                let secs = if secs > 60 && secs % 60 == 1 {
+                    secs - 1
+                } else {
+                    secs
+                };
+                match secs {
+                    secs if secs % 3600 == 0 => format!("{} h", secs / 3600),
+                    secs if secs % 60 == 0 => format!("{} min", secs / 60),
+                    secs => format!("{secs} s"),
+                }
+            },
+        );
+        let place = self
+            .place
+            .name()
+            .map(|name| format!(" for `{name}`"))
+            .unwrap_or_default();
+        TaskError::new(ErrorKind::WaitExpired, format!("waited {length}{place}"))
+    }
+
+    /// Why the task failed when its end time passed while it ran.
+    pub fn cut_off_error(&self) -> TaskError {
+        if self.kind == TaskKind::Judge {
+            return self.judge_deadline_error();
+        }
+        let place = self
+            .place
+            .name()
+            .map(|name| format!(" at `{name}`"))
+            .unwrap_or_default();
+        TaskError::new(
+            ErrorKind::WaitExpired,
+            format!("cut off at its end time{place}"),
+        )
+    }
+
+    fn judge_deadline_error(&self) -> TaskError {
         let length = self
             .deadline_at
             .map(|at| format!(" of {} s", at.saturating_sub(self.created_at).max(1)))
@@ -141,6 +202,7 @@ impl fmt::Debug for Task {
             revision,
             profile,
             class,
+            place,
             judge,
             deadline_at,
             metadata,
@@ -165,6 +227,7 @@ impl fmt::Debug for Task {
             .field("revision", revision)
             .field("profile", profile)
             .field("class", class)
+            .field("place", &format_args!("{place}"))
             .field("judge", judge)
             .field("deadline_at", deadline_at)
             .field("metadata", &metadata.len())

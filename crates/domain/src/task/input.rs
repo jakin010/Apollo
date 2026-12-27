@@ -58,6 +58,20 @@ impl Input {
             Input::Bytes { kind, .. } => kind.modality(),
         }
     }
+
+    /// Whether a run may read a file of the server that took the input, which
+    /// no other server may have: an upload, or a local file as main source or
+    /// fallback.
+    pub fn reads_local_disk(&self) -> bool {
+        match self {
+            Input::Bytes { .. } => true,
+            Input::Image(url) | Input::Video(url) | Input::Audio(url) => {
+                Url::is_local_source(&url.main)
+                    || url.fallback.as_deref().is_some_and(Url::is_local_source)
+            }
+            Input::Text(_) => false,
+        }
+    }
 }
 
 // The text is the caller's: only its size is shown.

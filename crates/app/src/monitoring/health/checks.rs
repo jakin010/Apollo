@@ -137,6 +137,7 @@ impl Checks {
             "weight": load.weight(ready),
             "items": {
                 "in_flight": load.in_flight,
+                "waiting": load.slots_waiting,
                 "max_pending": load.max_pending,
                 "free": load.free(),
             },
@@ -147,6 +148,7 @@ impl Checks {
             },
             "bulk": {
                 "in_flight": load.bulk.in_flight,
+                "waiting": load.bulk.waiting,
                 "max_pending": load.bulk.max_pending,
                 "slots_busy": load.bulk.slots_busy,
                 "slots_waiting": load.bulk.slots_waiting,
@@ -191,6 +193,7 @@ impl Checks {
                     "reason": j.reason,
                     "policy_revision": j.policy_revision,
                     "queued": j.queued,
+                    "unfinished": j.unfinished,
                     "max_queued": j.max_queued,
                     "running": j.running,
                     "deadline_misses": j.deadline_misses,

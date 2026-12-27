@@ -5,10 +5,11 @@ use std::time::Duration;
 use apollo_config::Config;
 use apollo_domain::Input;
 use apollo_domain::TaskState;
+use apollo_domain::place::Place;
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::subject::{PartContent, Subject, SubjectField, SubjectPart};
 use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
-use apollo_storage::dto::{NewJudge, TaskInput};
+use apollo_storage::dto::{NewJudge, NewTask, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, Lease};
@@ -18,7 +19,7 @@ use crate::lifecycle::{Engine, Lifecycle};
 use crate::webhook::WebhookSink;
 
 /// Stores the task `id` of the judge `judge` (none: a row that names no
-/// judge) over one field, claimed with `lease` (none: nobody holds it). Its
+/// judge) over one field, held with `lease` (none: it waits). Its
 /// policy `revision` is not stored.
 pub(crate) async fn plant_judge(
     store: &dyn Storage, id: &str, judge: Option<&str>, revision: &str, lease: Option<&Lease<'_>>,
@@ -43,8 +44,15 @@ pub(crate) async fn plant_judge(
         deadline: Duration::from_secs(3600),
         refs: Vec::new(),
     };
+    let waits = NewTask {
+        place: Place::Main,
+        run_on: None,
+        max_wait: new.deadline,
+        head_start: Duration::ZERO,
+        pin: None,
+    };
     store
-        .create_task(&task, &TaskInput::new(subject), Some(&new), lease, None)
+        .store_task(&task, &TaskInput::new(subject), Some(&new), &waits, lease)
         .await
         .unwrap();
 }
@@ -59,10 +67,7 @@ pub(crate) async fn plant_source(
     store.create_plain(&task, input, None).await;
     match state {
         TaskState::Queued => {}
-        TaskState::Processing => {
-            let moved = store.set_task_state(id, state, Fence::Unchecked).await;
-            assert!(moved.unwrap());
-        }
+        TaskState::Processing => store.hold_plain(id).await,
         TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
             let finished = store
                 .finish_plain(id, state, None, Fence::Unchecked, Delivery::Off)

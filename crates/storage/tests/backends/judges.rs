@@ -1,6 +1,5 @@
-//! Judge tasks: what a create stores beside the task and its input, what a
-//! finish stores beside the state, and which tasks an instance with judges is
-//! offered.
+//! Judge tasks: what a create stores beside the task and its input, and what
+//! a finish stores beside the state.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -19,11 +18,8 @@ use apollo_domain::{SystemTimeExt, TaskState};
 use apollo_storage::dto::{NewJudge, TaskInput, TaskQuery, TaskRef};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::{StorageTestExt, SurrealScratch};
-use apollo_storage::{
-    ClaimMode, ClaimQuery, Claimable, Delivery, Fence, Finish, Finished, StorageError,
-};
+use apollo_storage::{Delivery, Fence, Finish, Finished, StorageError};
 
-use super::leases::expire;
 use super::outbox::outbox_rows;
 use super::results::{TOKEN, changes, lease, refuse};
 use super::{Backend, Raw, on_every_backend};
@@ -119,7 +115,7 @@ pub(super) fn new_judge(refs: Vec<TaskRef>) -> NewJudge {
 
 pub(super) async fn create_judge(store: &dyn Storage, id: &str, refs: Vec<TaskRef>) {
     store
-        .create_task(
+        .plant_task(
             &judge_task(id),
             &TaskInput::new(subject(&[])),
             Some(&new_judge(refs)),
@@ -342,7 +338,7 @@ async fn a_judge_task_reads_back_whole_with_its_refs() {
         };
         let judge = new_judge(vec![source_ref(1, "s1"), source_ref(2, "s2")]);
         store
-            .create_task(&task, &input, Some(&judge), None, None)
+            .plant_task(&task, &input, Some(&judge), None, None)
             .await
             .unwrap();
 
@@ -402,7 +398,7 @@ async fn a_classify_task_keeps_its_class_and_has_nothing_of_a_judge() {
         for class in [WorkClass::Interactive, WorkClass::Bulk] {
             let task = Task {
                 class,
-                // Only a judge's create sets a deadline.
+                // The create sets it on the database's clock.
                 deadline_at: Some(7),
                 ..classify(class.as_str())
             };
@@ -412,8 +408,8 @@ async fn a_classify_task_keeps_its_class_and_has_nothing_of_a_judge() {
             let read = store.get_task(&task.id).await.unwrap().unwrap();
             assert_eq!(read.class, class, "{}", backend.name);
             assert_eq!(read.judge, None, "{}", backend.name);
-            assert_eq!(read.deadline_at, None, "{}", backend.name);
-            assert_eq!(deadline_in(&backend, &task.id).await, None);
+            assert_ne!(read.deadline_at, Some(7), "{}", backend.name);
+            assert!(deadline_in(&backend, &task.id).await.is_some());
             assert_eq!(stored_hashes(&backend, &task.id).await, (None, None));
             assert_eq!(stored_refs(&backend, &task.id).await, []);
         }
@@ -539,7 +535,7 @@ async fn a_create_whose_refs_fail_leaves_no_task_and_its_request_id_free() {
         // The second ref takes the first one's key.
         let twice = new_judge(vec![source_ref(0, "s1"), source_ref(0, "s1")]);
         let error = store
-            .create_task(&task, &input, Some(&twice), None, None)
+            .plant_task(&task, &input, Some(&twice), None, None)
             .await
             .unwrap_err();
         assert!(
@@ -557,7 +553,7 @@ async fn a_create_whose_refs_fail_leaves_no_task_and_its_request_id_free() {
             ..task
         };
         store
-            .create_task(&again, &input, Some(&once), None, None)
+            .plant_task(&again, &input, Some(&once), None, None)
             .await
             .unwrap();
         assert_eq!(stored_refs(&backend, "j2").await.len(), 1);
@@ -674,7 +670,7 @@ pub(super) async fn claimed_judge_with(backend: &Backend, id: &str, refs: Vec<Ta
     let sources: Vec<&str> = refs.iter().map(|r| r.source_id.as_str()).collect();
     backend
         .store
-        .create_task(
+        .plant_task(
             &judge_task(id),
             &TaskInput::new(subject(&sources)),
             Some(&new_judge(refs)),
@@ -788,7 +784,7 @@ async fn cancel_requested(backend: &Backend, id: &str) -> bool {
 /// Asserts that the task `id` is as `before`, with no judgement and no event.
 pub(super) async fn assert_unfinished(backend: &Backend, id: &str, before: &(Task, (i64, i64))) {
     let name = backend.name;
-    assert_eq!(before.0.state, TaskState::Queued, "{name}: {id}");
+    assert_eq!(before.0.state, TaskState::Processing, "{name}: {id}");
     assert_eq!(&task_and_changes(backend, id).await, before, "{name}: {id}");
     assert_eq!(
         stored_judgements(backend, id).await,
@@ -919,7 +915,10 @@ async fn of_a_cancel_and_a_finish_unless_cancelled_the_first_wins() {
         };
 
         claimed_judge(&backend, "cancelled").await;
-        assert!(store.request_cancel("cancelled").await.unwrap(), "{name}");
+        assert!(
+            store.request_cancel("cancelled").await.unwrap().is_stored(),
+            "{name}"
+        );
         let before = task_and_changes(&backend, "cancelled").await;
         assert_eq!(
             finish(&backend, "cancelled", &unless_cancelled).await,
@@ -941,7 +940,10 @@ async fn of_a_cancel_and_a_finish_unless_cancelled_the_first_wins() {
             Finished::Written,
             "{name}"
         );
-        assert!(!store.request_cancel("finished").await.unwrap(), "{name}");
+        assert!(
+            !store.request_cancel("finished").await.unwrap().is_stored(),
+            "{name}"
+        );
         assert!(!cancel_requested(&backend, "finished").await, "{name}");
     })
     .await;
@@ -1013,7 +1015,10 @@ async fn a_refused_finish_names_the_claim_then_the_cancel_then_the_copies() {
         let name = backend.name;
         let store = &*backend.store;
         claimed_judge(&backend, "j1").await;
-        assert!(store.request_cancel("j1").await.unwrap(), "{name}");
+        assert!(
+            store.request_cancel("j1").await.unwrap().is_stored(),
+            "{name}"
+        );
         let before = task_and_changes(&backend, "j1").await;
         let all = Finish {
             copies: Some(3),
@@ -1057,10 +1062,10 @@ async fn of_a_cancel_racing_a_finish_unless_cancelled_exactly_one_wins() {
                 store.request_cancel(&id),
             )
             .await;
-            let cancelled = cancelled.unwrap();
+            let cancelled = cancelled.unwrap().is_stored();
             let state = store.get_task(&id).await.unwrap().unwrap().state;
             let expected = if cancelled {
-                (Finished::CancelRequested, TaskState::Queued)
+                (Finished::CancelRequested, TaskState::Processing)
             } else {
                 (Finished::Written, TaskState::Completed)
             };
@@ -1218,387 +1223,4 @@ async fn surreal_a_finish_inside_an_open_cancel_or_loss_of_a_copy_never_lands_be
             }
         })
         .await;
-}
-
-const GRACE: Duration = Duration::from_secs(600);
-
-/// What a node that takes over lapsed claims asks for, configured with no
-/// judge.
-fn expired_query() -> ClaimQuery {
-    ClaimQuery::new(ClaimMode::Expired, "node-b", GRACE, 1000)
-}
-
-/// Creates `task` held by an instance that stopped `ago`.
-async fn create_lapsed(backend: &Backend, task: &Task, ago: Duration) {
-    let judge = new_judge(Vec::new());
-    let (input, judge) = match task.kind {
-        TaskKind::Classify => (TaskInput::new(Input::Text("t".into())), None),
-        TaskKind::Judge => (TaskInput::new(subject(&[])), Some(&judge)),
-    };
-    backend
-        .store
-        .create_task(task, &input, judge, Some(&lease(TOKEN)), None)
-        .await
-        .unwrap();
-    expire(backend, &task.id, ago).await;
-}
-
-fn bulk_classify(id: &str) -> Task {
-    Task {
-        class: WorkClass::Bulk,
-        ..classify(id)
-    }
-}
-
-fn judge_of(id: &str, judge: &str) -> Task {
-    Task {
-        judge: Some(judge.parse().unwrap()),
-        ..judge_task(id)
-    }
-}
-
-/// Moves the task's deadline to `secs` from now.
-async fn plant_deadline(backend: &Backend, id: &str, secs: i64) {
-    let now = std::time::SystemTime::now().unix_secs();
-    plant(backend, id, "deadline_at", (now + secs) * 1000).await;
-}
-
-async fn claimable(backend: &Backend, query: &ClaimQuery) -> Vec<Claimable> {
-    backend.store.claimable_tasks(query).await.unwrap()
-}
-
-async fn claimable_ids(backend: &Backend, query: &ClaimQuery) -> Vec<String> {
-    let rows = claimable(backend, query).await;
-    rows.into_iter().map(|row| row.id).collect()
-}
-
-#[tokio::test]
-async fn a_claimable_task_fits_one_of_the_six_rules() {
-    const RECENT: Duration = Duration::from_secs(5);
-    const PAST_HALF: Duration = Duration::from_secs(330);
-    const PAST_GRACE: Duration = Duration::from_secs(660);
-    /// What makes a task due whatever the room.
-    enum Due {
-        No,
-        Cancel,
-        Deadline,
-    }
-    on_every_backend(|backend| async move {
-        // Room for interactive tasks and the judge `roomy`; `full` is
-        // configured here without room, `other` isn't.
-        let query = ClaimQuery {
-            bulk: false,
-            judges_with_room: vec!["roomy".parse().unwrap()],
-            judges_here: vec!["roomy".parse().unwrap(), "full".parse().unwrap()],
-            ..expired_query()
-        };
-        let nameless = Task {
-            judge: None,
-            ..judge_task("nameless")
-        };
-        let cases = [
-            (classify("class-with-room"), RECENT, Due::No, true),
-            (
-                bulk_classify("class-without-room"),
-                PAST_GRACE,
-                Due::No,
-                false,
-            ),
-            (judge_of("judge-with-room", "roomy"), RECENT, Due::No, true),
-            (
-                judge_of("judge-without-room", "full"),
-                RECENT,
-                Due::No,
-                false,
-            ),
-            (judge_of("here-past-half", "full"), PAST_HALF, Due::No, true),
-            (
-                judge_of("elsewhere-past-half", "other"),
-                PAST_HALF,
-                Due::No,
-                false,
-            ),
-            (
-                judge_of("elsewhere-past-grace", "other"),
-                PAST_GRACE,
-                Due::No,
-                true,
-            ),
-            (nameless, PAST_GRACE, Due::No, true),
-            (bulk_classify("bulk-cancelled"), RECENT, Due::Cancel, true),
-            (
-                judge_of("full-cancelled", "full"),
-                RECENT,
-                Due::Cancel,
-                true,
-            ),
-            (
-                judge_of("other-cancelled", "other"),
-                RECENT,
-                Due::Cancel,
-                true,
-            ),
-            (bulk_classify("bulk-overdue"), RECENT, Due::Deadline, true),
-            (
-                judge_of("full-overdue", "full"),
-                RECENT,
-                Due::Deadline,
-                true,
-            ),
-            (
-                judge_of("other-overdue", "other"),
-                RECENT,
-                Due::Deadline,
-                true,
-            ),
-        ];
-        for (task, ago, due, _) in &cases {
-            create_lapsed(&backend, task, *ago).await;
-            match due {
-                Due::No => {}
-                Due::Cancel => assert!(backend.store.request_cancel(&task.id).await.unwrap()),
-                Due::Deadline => plant_deadline(&backend, &task.id, -60).await,
-            }
-        }
-        let returned = claimable_ids(&backend, &query).await;
-        for (task, _, _, expected) in &cases {
-            assert_eq!(
-                returned.contains(&task.id),
-                *expected,
-                "{}: {}",
-                backend.name,
-                task.id
-            );
-        }
-
-        // Without room for interactive tasks, theirs waits too.
-        let no_room = ClaimQuery {
-            interactive: false,
-            bulk: true,
-            ..query.clone()
-        };
-        let returned = claimable_ids(&backend, &no_room).await;
-        assert!(!returned.contains(&"class-with-room".to_string()));
-        assert!(returned.contains(&"class-without-room".to_string()));
-
-        // Force takes them all, but still not the two lists.
-        let forced = ClaimQuery {
-            mode: ClaimMode::Force,
-            interactive: false,
-            judges_with_room: Vec::new(),
-            judges_here: Vec::new(),
-            ..query
-        };
-        let rows = claimable(&backend, &forced).await;
-        assert_eq!(rows.len(), cases.len(), "{}", backend.name);
-        for (task, _, due, _) in &cases {
-            let row = rows.iter().find(|row| row.id == task.id).unwrap();
-            assert_eq!(
-                (row.kind, &row.judge, row.class),
-                (task.kind, &task.judge, task.class),
-                "{}: {}",
-                backend.name,
-                task.id
-            );
-            assert_eq!(
-                row.past_deadline,
-                matches!(due, Due::Deadline),
-                "{}: {}",
-                backend.name,
-                task.id
-            );
-        }
-        let listed = ClaimQuery {
-            running: vec!["class-with-room".into()],
-            unrunnable: vec!["class-without-room".into()],
-            ..forced
-        };
-        let rows = claimable(&backend, &listed).await;
-        assert_eq!(rows.len(), cases.len() - 2, "{}", backend.name);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn tasks_without_room_never_push_one_with_room_off_the_page() {
-    on_every_backend(|backend| async move {
-        let mut tasks = vec![(classify("interactive"), 20)];
-        for n in 0..100 {
-            tasks.push((bulk_classify(&format!("bulk-{n}")), 10));
-            tasks.push((judge_task(&format!("judge-{n}")), 10));
-        }
-        for (task, created_at) in &tasks {
-            create_lapsed(&backend, task, Duration::from_secs(5)).await;
-            plant(&backend, &task.id, "created_at", *created_at).await;
-        }
-
-        let page = ClaimQuery {
-            bulk: false,
-            judges_here: vec!["spam".parse().unwrap()],
-            limit: 64,
-            ..expired_query()
-        };
-        assert_eq!(
-            claimable_ids(&backend, &page).await,
-            ["interactive"],
-            "{}",
-            backend.name
-        );
-        // With room for bulk they come first, being older.
-        let rows = claimable(&backend, &ClaimQuery { bulk: true, ..page }).await;
-        assert_eq!(rows.len(), 64, "{}", backend.name);
-        assert!(rows.iter().all(|row| row.created_at == 10));
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_full_judges_task_is_offered_at_half_the_grace_where_it_is_configured_and_at_the_grace_elsewhere()
- {
-    on_every_backend(|backend| async move {
-        let here = ClaimQuery {
-            judges_here: vec!["spam".parse().unwrap()],
-            ..expired_query()
-        };
-        let elsewhere = expired_query();
-        create_lapsed(&backend, &judge_task("j1"), Duration::ZERO).await;
-        for (ago, half_grace, stale) in [(270, false, false), (330, true, false), (630, true, true)]
-        {
-            expire(&backend, "j1", Duration::from_secs(ago)).await;
-            for (query, offered) in [(&here, half_grace), (&elsewhere, stale)] {
-                let rows = claimable(&backend, query).await;
-                assert_eq!(rows.len(), usize::from(offered), "{} {ago}s", backend.name);
-                for row in rows {
-                    assert_eq!(
-                        (row.half_grace, row.stale),
-                        (half_grace, stale),
-                        "{} {ago}s",
-                        backend.name
-                    );
-                }
-            }
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_task_the_node_cannot_run_is_offered_once_it_only_has_to_end_and_its_own_runs_never() {
-    on_every_backend(|backend| async move {
-        for id in ["waits", "cancelled", "overdue", "in-time"] {
-            create_lapsed(&backend, &classify(id), Duration::from_secs(5)).await;
-        }
-        assert!(backend.store.request_cancel("cancelled").await.unwrap());
-        plant_deadline(&backend, "overdue", -60).await;
-        plant_deadline(&backend, "in-time", 60).await;
-        let ids: Vec<String> = task_ids(&backend).await;
-        for mode in [ClaimMode::Expired, ClaimMode::Force] {
-            let unrunnable = ClaimQuery {
-                mode,
-                unrunnable: ids.clone(),
-                ..expired_query()
-            };
-            let mut offered = claimable_ids(&backend, &unrunnable).await;
-            offered.sort_unstable();
-            assert_eq!(
-                offered,
-                ["cancelled", "overdue"],
-                "{} {mode:?}",
-                backend.name
-            );
-            let running = ClaimQuery {
-                running: ids.clone(),
-                ..unrunnable
-            };
-            assert!(
-                claimable_ids(&backend, &running).await.is_empty(),
-                "{} {mode:?}",
-                backend.name
-            );
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_claim_tells_the_time_left_on_the_databases_clock() {
-    on_every_backend(|backend| async move {
-        let store = &*backend.store;
-        create_judge(store, "in-time", Vec::new()).await;
-        create_source(store, "without").await;
-        let short = NewJudge {
-            deadline: Duration::from_millis(50),
-            ..new_judge(Vec::new())
-        };
-        store
-            .create_task(
-                &judge_task("overdue"),
-                &TaskInput::new(subject(&[])),
-                Some(&short),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let rows = claimable(&backend, &expired_query()).await;
-        let overdue: Vec<&str> = rows
-            .iter()
-            .filter(|row| row.past_deadline)
-            .map(|row| row.id.as_str())
-            .collect();
-        assert_eq!(overdue, ["overdue"], "{}", backend.name);
-
-        let claim = async |id: &str| {
-            store
-                .claim_task(id, &lease(TOKEN), ClaimMode::Open, GRACE)
-                .await
-                .unwrap()
-                .unwrap()
-        };
-        let left = claim("in-time").await.deadline_in.unwrap();
-        assert!(
-            left <= HOUR && left > HOUR - Duration::from_secs(1),
-            "{}: {left:?}",
-            backend.name
-        );
-        assert_eq!(
-            claim("overdue").await.deadline_in,
-            Some(Duration::ZERO),
-            "{}",
-            backend.name
-        );
-        assert_eq!(claim("without").await.deadline_in, None, "{}", backend.name);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn surreal_a_task_stored_before_classes_is_offered_as_interactive() {
-    on_every_backend(|backend| async move {
-        let Raw::Surreal { client, .. } = &backend.raw else {
-            return;
-        };
-        create_source(&*backend.store, "old").await;
-        client
-            .query("UPDATE tasks:old UNSET class, judge, deadline_at")
-            .await
-            .and_then(surrealdb::IndexedResults::check)
-            .unwrap();
-        let query = ClaimQuery {
-            bulk: false,
-            ..expired_query()
-        };
-        let rows = claimable(&backend, &query).await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].class, WorkClass::Interactive);
-        assert!(!rows[0].past_deadline);
-        let no_room = ClaimQuery {
-            interactive: false,
-            bulk: true,
-            ..query
-        };
-        assert!(claimable(&backend, &no_room).await.is_empty());
-    })
-    .await;
 }

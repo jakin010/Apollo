@@ -14,10 +14,13 @@
 mod auth;
 mod blocklist;
 mod cache;
+mod clean_up;
 mod conflict;
+mod counts;
 mod dto;
 mod judgement;
-mod lease;
+mod line;
+mod node;
 mod outbox;
 mod result;
 mod revision;
@@ -29,5 +32,8 @@ mod surreal_storage;
 mod task;
 mod task_input;
 mod task_ref;
+// Its databases come from `testing`.
+#[cfg(all(test, feature = "test-util"))]
+mod tests;
 
 pub use surreal_storage::SurrealStorage;

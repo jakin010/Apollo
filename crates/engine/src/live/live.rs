@@ -18,13 +18,13 @@ use apollo_config::{Config, ModelConfig};
 use apollo_inference::{FileHashCache, InferenceError, ModelFiles};
 use apollo_media::FetchLimits;
 
+use crate::EngineError;
 use crate::catalog::PlanCatalog;
 use crate::dto::RegistryChanges;
 use crate::ext::ConfigExt;
 use crate::judge::Judges;
 use crate::live::ModelLabels;
 use crate::workers::{self, ModelHandle, WorkerEnv};
-use crate::{EngineError, Overload};
 
 /// One config and everything derived from it.
 pub(crate) struct Live {
@@ -48,9 +48,9 @@ pub(crate) struct Live {
     pub(crate) max_pixels: Option<u64>,
     /// Soft memory cap in bytes (see [`crate::limits::memory`]); `None` disables it.
     pub(crate) max_memory_bytes: Option<u64>,
-    /// Max interactive tasks in flight before submissions are rejected; `0` = off.
+    /// Max interactive tasks waiting before submissions are rejected; `0` = off.
     pub(crate) max_pending: usize,
-    /// Max bulk tasks in flight before bulk work is rejected; `0` = off.
+    /// Max bulk tasks waiting before bulk work is rejected; `0` = off.
     pub(crate) max_pending_bulk: usize,
     /// 1 for the startup config, then one more per reload.
     pub(crate) generation: u64,
@@ -181,28 +181,6 @@ impl Live {
             (Some(handle), Some(model)) => Ok((handle, model)),
             _ => Err(EngineError::UnknownModel(label.to_string())),
         }
-    }
-
-    /// Refuse an interactive task when one of its `models` already has its
-    /// own `max_pending` such tasks admitted.
-    pub(crate) fn check_models(
-        &self, admitted: &HashMap<String, usize>, models: &[String],
-    ) -> Result<(), EngineError> {
-        for label in models {
-            let limit = self
-                .config
-                .models
-                .get(label)
-                .map_or(0, |m| m.max_pending as usize);
-            let n = admitted.get(label).copied().unwrap_or(0);
-            if limit > 0 && n >= limit {
-                return Err(EngineError::Overloaded {
-                    reason: Overload::Model,
-                    message: format!("model '{label}' has {n} inputs in flight, limit {limit}"),
-                });
-            }
-        }
-        Ok(())
     }
 }
 

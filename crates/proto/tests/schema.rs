@@ -689,7 +689,8 @@ fn tasks_task_and_step_results() {
         ".google.protobuf.Timestamp",
         Optional,
     );
-    assert_eq!(t.len(), 19);
+    scalar(&t["place"], 20, Type::String, Optional);
+    assert_eq!(t.len(), 20);
 
     let p = fields_by_name(&msgs["apollo.v1.Progress"]);
     enumeration(&p["state"], 1, ".apollo.v1.TaskState", Optional);
@@ -1075,6 +1076,7 @@ fn enum_values() {
     assert_eq!(ErrorType::Cancelled as i32, 5);
     assert_eq!(ErrorType::ModelUnavailable as i32, 6);
     assert_eq!(ErrorType::Internal as i32, 7);
+    assert_eq!(ErrorType::WaitExpired as i32, 8);
 
     assert_eq!(TaskState::Unspecified as i32, 0);
     assert_eq!(TaskState::Queued as i32, 1);
@@ -1898,6 +1900,7 @@ fn populated_task() -> Task {
             seconds: 700,
             nanos: 0,
         }),
+        place: "any".into(),
     }
 }
 

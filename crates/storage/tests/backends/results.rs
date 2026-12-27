@@ -7,8 +7,8 @@ use apollo_domain::task::{Basis, Input, RunProfile, SkipReason, StepState, Task,
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::dto::Update;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Fence, Lease, StorageError};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Fence, StorageError};
 
 use super::deletes::plant_output;
 use super::judges::race;
@@ -17,8 +17,8 @@ use super::{Backend, Raw, on_every_backend};
 
 pub(crate) const TOKEN: &str = "claim-1";
 
-pub(crate) fn lease(token: &str) -> Lease<'_> {
-    Lease {
+pub(crate) fn lease(token: &str) -> PlantedLease<'_> {
+    PlantedLease {
         token,
         node: "node-a",
         process: "p1",
@@ -142,6 +142,20 @@ pub(crate) async fn refuse(backend: &Backend, table: &str, column: &str, value: 
     }
 }
 
+/// Makes the database refuse to delete the result of `step`, so a clear fails
+/// part-way through.
+async fn refuse_to_clear(backend: &Backend, step: &str) {
+    let sqlite = format!(
+        "CREATE TRIGGER refuse_to_clear BEFORE DELETE ON results WHEN OLD.step = '{step}'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+    );
+    let surreal = format!(
+        "DEFINE EVENT refuse_to_clear ON TABLE results
+         WHEN $event = 'DELETE' AND $before.step = '{step}' THEN {{ THROW 'refused' }}"
+    );
+    backend.execute(&sqlite, &surreal).await;
+}
+
 fn classification(score: f32) -> Value {
     Value::Classification(Classification::new(vec![
         Prediction::new(1, "nsfw", score),
@@ -149,7 +163,7 @@ fn classification(score: f32) -> Value {
     ]))
 }
 
-fn update(state: StepState) -> Update {
+pub(crate) fn update(state: StepState) -> Update {
     Update {
         model: "nsfw".parse().unwrap(),
         from_model: None,
@@ -166,7 +180,7 @@ fn update(state: StepState) -> Update {
     }
 }
 
-fn done(score: f32) -> Update {
+pub(crate) fn done(score: f32) -> Update {
     Update {
         value: Some(classification(score)),
         triggered: vec![1],
@@ -177,7 +191,7 @@ fn done(score: f32) -> Update {
     }
 }
 
-fn failed(message: &str) -> Update {
+pub(crate) fn failed(message: &str) -> Update {
     Update {
         error: Some(TaskError::custom(message)),
         retries: 2,
@@ -185,7 +199,7 @@ fn failed(message: &str) -> Update {
     }
 }
 
-fn skipped(by: &str) -> Update {
+pub(crate) fn skipped(by: &str) -> Update {
     update(StepState::Skipped(SkipReason::Gated {
         by: by.parse().unwrap(),
     }))
@@ -236,7 +250,7 @@ async fn a_batch_writes_every_slot_and_reads_back_in_slot_order() {
 }
 
 #[tokio::test]
-async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
+async fn a_stored_output_that_cant_be_read_is_corrupt_and_names_its_task_not_its_text() {
     const MARKER: &str = "secret words";
     on_every_backend(|backend| async move {
         claimed_task(&backend, "t1").await;
@@ -245,26 +259,42 @@ async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
             .write_batch("t1", Fence::Claim(TOKEN), &[(slot(0, "nsfw"), done(0.5))])
             .await
             .unwrap();
-        for (json, expected) in [
-            (
-                format!(r#"{{"Text":"{MARKER}"}}"#),
-                "serialization error: JSON of the wrong shape at line 1 column 22",
-            ),
-            (
-                format!(r#"{{"Text":{{"text":"{MARKER}"}},"#),
-                "serialization error: invalid JSON syntax at line 1 column 31",
-            ),
-            (
-                format!(r#"{{"Text":{{"text":"{MARKER}"#),
-                "serialization error: JSON that ends early at line 1 column 29",
-            ),
+        for json in [
+            format!(r#"{{"Text":"{MARKER}"}}"#),
+            format!(r#"{{"Text":{{"text":"{MARKER}"}},"#),
+            format!(r#"{{"Text":{{"text":"{MARKER}"#),
         ] {
             plant_output(&backend, "t1", 0, "nsfw", &json).await;
             let error = backend.store.results("t1").await.unwrap_err();
-            assert_eq!(error.to_string(), expected, "{}: {json}", backend.name);
-            assert!(matches!(error, StorageError::Serde(_)), "{error:?}");
+            let StorageError::Corrupt(message) = &error else {
+                panic!("{}: {error:?}", backend.name);
+            };
+            assert_eq!(message, "task `t1`: its stored result can't be read");
             assert_hides(&error, MARKER);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_result_that_cant_be_decoded_isnt_reported_as_a_failed_database() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let batch = [(slot(0, "nsfw"), done(0.5))];
+        let written = backend
+            .store
+            .write_batch("t1", Fence::Claim(TOKEN), &batch)
+            .await;
+        assert!(written.unwrap(), "{}", backend.name);
+        backend
+            .execute(
+                "UPDATE results SET retries = 'x'",
+                "UPDATE results SET retries = NONE",
+            )
+            .await;
+        let error = backend.store.results("t1").await.unwrap_err();
+        let undecodable = matches!(error, StorageError::Undecodable(_));
+        assert!(undecodable, "{}: {error:?}", backend.name);
     })
     .await;
 }
@@ -524,11 +554,8 @@ async fn a_new_holder_reads_back_the_slots_finished_before_the_takeover() {
                 .unwrap()
         );
 
-        let taken = store
-            .claim_task("t1", &lease("claim-2"), ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(taken.is_some(), "{}", backend.name);
+        let taken = store.move_plain("t1", TOKEN, &lease("claim-2")).await;
+        assert!(taken, "{}", backend.name);
 
         // The first holder writes nothing any more.
         let stale = [
@@ -652,16 +679,17 @@ async fn a_takeover_racing_a_batch_leaves_it_all_or_nothing() {
         let other = lease("claim-2");
         let (written, taken) = tokio::join!(
             store.write_batch("t1", Fence::Claim(TOKEN), &batch),
-            store.claim_task("t1", &other, ClaimMode::Force, Duration::ZERO),
+            store.move_plain("t1", TOKEN, &other),
         );
-        assert!(taken.unwrap().is_some(), "{}", backend.name);
+        assert!(taken, "{}", backend.name);
+        // The takeover is a change of its own.
         let stored = store.results("t1").await.unwrap().len();
         if written.unwrap() {
             assert_eq!(stored, 20, "{}", backend.name);
-            assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
+            assert_eq!(changes(&backend, "t1").await.0, 2, "{}", backend.name);
         } else {
             assert_eq!(stored, 0, "{}", backend.name);
-            assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+            assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
         }
     })
     .await;
@@ -717,6 +745,23 @@ async fn a_clear_removes_every_result_of_its_units_and_no_other() {
         // Units without results: the claim holds, so the answer is `true`.
         assert!(store.clear_results("t1", fence, &units).await.unwrap());
         assert_eq!(store.results("t1").await.unwrap(), left);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_clear_that_fails_part_way_changes_nothing() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        let batch = ["a", "boom", "c"].map(|step| (slot(0, step), done(0.5)));
+        assert!(store.write_batch("t1", fence, &batch).await.unwrap());
+        refuse_to_clear(&backend, "boom").await;
+        let before = backend.dump().await;
+        let cleared = store.clear_results("t1", fence, &[Unit::Part(0)]).await;
+        assert!(cleared.is_err(), "{}: {cleared:?}", backend.name);
+        assert_eq!(backend.dump().await, before, "{}", backend.name);
     })
     .await;
 }

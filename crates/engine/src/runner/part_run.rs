@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,6 +17,7 @@ use super::retry::Retry;
 use super::run_services::RunServices;
 use super::scan::{Video, scan_seed};
 use super::still_image::StillImage;
+use super::upload_source::UploadSource;
 use crate::error::EngineError;
 use crate::ext::{CancelTokenExt, StepResultExt};
 use crate::live::Live;
@@ -28,15 +28,14 @@ pub(super) struct PartRun<'a> {
     unit: Unit,
     input: &'a Input,
     live: &'a Live,
-    /// Where the server stages uploads: an upload anywhere else is refused.
-    uploads: &'a Path,
+    uploads: &'a UploadSource,
     cancel: &'a CancelToken,
     /// Counts fetches, and the ones that failed.
     services: &'a RunServices,
     /// Places the `random` frames of every scan of this part.
     seed: u64,
     /// The fetch's outcome, and the retries it took.
-    fetched: OnceCell<(Result<Fetched, TaskError>, u32)>,
+    fetched: OnceCell<(Result<Fetched, EngineError>, u32)>,
     slots: BTreeMap<StepName, StepResult>,
 }
 
@@ -82,7 +81,7 @@ impl Fetched {
 impl<'a> PartRun<'a> {
     /// Part `unit` of task `task_id`'s `input`.
     pub(super) fn new(
-        task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a Path,
+        task_id: &str, unit: Unit, input: &'a Input, live: &'a Live, uploads: &'a UploadSource,
         cancel: &'a CancelToken, services: &'a RunServices,
     ) -> Self {
         // A field is text, which has no frames to place: its seed is never read.
@@ -172,14 +171,14 @@ impl<'a> PartRun<'a> {
     /// The part's content, fetched on the first call. A transient failure
     /// is fetched again, up to `[app].max_retries` times. Every step that
     /// reads it shares the one fetch, and its failure. Each failed try is
-    /// counted, unless a cancel stopped it.
-    pub(super) async fn fetched(&self) -> Result<&Fetched, TaskError> {
+    /// counted, unless a cancel stopped it. A cancel that came before the
+    /// failure wins: the error is then the cancel.
+    pub(super) async fn fetched(&self) -> Result<&Fetched, &EngineError> {
         self.fetched
             .get_or_init(|| self.fetch_with_retries())
             .await
             .0
             .as_ref()
-            .map_err(Clone::clone)
     }
 
     /// The retries the part's fetch took: 0 before it ran.
@@ -187,7 +186,7 @@ impl<'a> PartRun<'a> {
         self.fetched.get().map_or(0, |(_, retries)| *retries)
     }
 
-    async fn fetch_with_retries(&self) -> (Result<Fetched, TaskError>, u32) {
+    async fn fetch_with_retries(&self) -> (Result<Fetched, EngineError>, u32) {
         let mut retry = Retry::new(self.live.config.app.max_retries, self.cancel);
         loop {
             let error = match self.fetch().await {
@@ -195,7 +194,7 @@ impl<'a> PartRun<'a> {
                 Err(error) => error,
             };
             if matches!(error, EngineError::Cancelled) {
-                return (Err(error.to_fetch_error()), retry.made());
+                return (Err(error), retry.made());
             }
             self.services.fetch_failed(error.is_transient());
             if retry.again(error.is_transient()).await {
@@ -210,7 +209,7 @@ impl<'a> PartRun<'a> {
             } else {
                 error
             };
-            return (Err(error.to_fetch_error()), retry.made());
+            return (Err(error), retry.made());
         }
     }
 
@@ -230,13 +229,7 @@ impl<'a> PartRun<'a> {
             Input::Image(url) => self.image(self.download(url).await?).await,
             Input::Text(text) => self.text(Arc::from(text.as_str())),
             Input::Bytes { path, kind } => {
-                if !self.is_staged_upload(path) {
-                    return Err(EngineError::Media(MediaError::Refused(format!(
-                        "{} is not an upload this server staged",
-                        path.display()
-                    ))));
-                }
-                let media = LocalMedia::adopt(path.clone());
+                let media = self.uploads.open(path)?;
                 match kind {
                     MediaKind::Image => self.image(media).await,
                     MediaKind::Text => {
@@ -255,15 +248,6 @@ impl<'a> PartRun<'a> {
             Input::Video(url) => self.video(self.download(url).await?).await,
             Input::Audio(_) => Err(EngineError::audio_unsupported()),
         }
-    }
-
-    /// Whether `path` is a file directly in the upload folder. A task's
-    /// upload path is read from the database, which other instances (or
-    /// anyone who can write to it) share, so a file anywhere else is never
-    /// read.
-    fn is_staged_upload(&self, path: &Path) -> bool {
-        path.parent() == Some(self.uploads)
-            && matches!(path.components().next_back(), Some(Component::Normal(_)))
     }
 
     /// A text input, checked against `[limits].max_text`, and hashed.

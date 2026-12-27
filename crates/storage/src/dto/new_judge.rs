@@ -20,12 +20,6 @@ pub struct NewJudge {
     pub refs: Vec<TaskRef>,
 }
 
-impl NewJudge {
-    pub(crate) fn deadline_ms(&self) -> i64 {
-        self.deadline.as_millis() as i64
-    }
-}
-
 // A subject can have hundreds of sources: only their number is shown.
 impl fmt::Debug for NewJudge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

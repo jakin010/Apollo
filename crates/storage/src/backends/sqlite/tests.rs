@@ -1,19 +1,34 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use apollo_config::SqliteConfig;
 use apollo_domain::SystemTimeExt;
+use apollo_domain::place::Place;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, Url};
 use apollo_domain::value::{Classification, Prediction, Sample, Value};
 use apollo_domain::{BlockedHash, TaskState};
 
 use super::SqliteStorage;
-use crate::dto::{ClaimQuery, Held, TaskInput, Update};
+use super::clean_up::{
+    CANCELLED_WAITING, HELD_BY, LAPSED, OVERDUE_HELD, OVERDUE_WAITING, RETIE_ALL, TIED_TO_GONE,
+    WAITING_KINDS, WAITING_OF,
+};
+use super::counts::{
+    COUNT_HELD_BY, COUNT_LINE, NEXT_LINE, POSITION, UNFINISHED_OF, UNFINISHED_UPLOADS, UPLOADS_OF,
+    WAITING_OF_JUDGE,
+};
+use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
+use super::result::MARK_CHANGED;
+use crate::dto::{FreeEnd, Freed, TaskInput, Update};
 use crate::store::{
-    BlocklistStore, CacheStore, LeaseStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
+    BlocklistStore, CacheStore, LineStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
     TaskStore,
 };
-use crate::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
+use crate::testing::{PlantedLease, StorageTestExt};
+use crate::{Delivery, Fence, Finish, Finished};
 
 /// A database file, removed with the returned directory.
 fn temp_config() -> (tempfile::TempDir, SqliteConfig) {
@@ -33,8 +48,8 @@ async fn migrated(config: &SqliteConfig) -> SqliteStorage {
     store
 }
 
-fn lease(token: &str) -> Lease<'_> {
-    Lease {
+fn lease(token: &str) -> PlantedLease<'_> {
+    PlantedLease {
         token,
         node: "n",
         process: "p",
@@ -49,11 +64,11 @@ fn image_input() -> TaskInput {
     }))
 }
 
-/// Creates the queued task `id`, claimed with `token`.
+/// Creates the task `id`, claimed with `token`.
 async fn create(store: &SqliteStorage, id: &str, token: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
-        .create_task(&task, &image_input(), None, Some(&lease(token)), None)
+        .plant_task(&task, &image_input(), None, Some(&lease(token)), None)
         .await
         .unwrap();
 }
@@ -138,7 +153,7 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
 
     // Round-trips, with the fallback URL; no results until a run writes them.
     let task = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(task.state, TaskState::Queued);
+    assert_eq!(task.state, TaskState::Processing);
     assert!(task.results.is_empty());
     assert_eq!(
         store.task_input("task-1").await.unwrap(),
@@ -176,36 +191,22 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
             .await
             .unwrap()
     );
-    assert!(
-        store
-            .set_task_state("task-1", TaskState::Processing, Fence::Claim("first"))
-            .await
-            .unwrap()
-    );
 
     // The process stops without handing its claim back; the next one opens
-    // the same file and takes the task over, counting an attempt.
+    // the same file, frees the claim and takes the task.
     drop(store);
     let store = migrated(&config).await;
-    let claimable = store
-        .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
-        .await
-        .unwrap();
+    let held = store.held_by_mains().await.unwrap();
     assert_eq!(
-        claimable
-            .iter()
-            .map(|c| (c.id.as_str(), c.state))
-            .collect::<Vec<_>>(),
-        [("task-1", TaskState::Processing)]
+        held.iter().map(|claim| &*claim.task_id).collect::<Vec<_>>(),
+        ["task-1"]
     );
-    assert_eq!(
-        store
-            .claim_task("task-1", &lease("second"), ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap()
-            .map(|claim| claim.attempts),
-        Some(1)
-    );
+    let dropped = Freed::dropped(Place::Any);
+    let end = store.free("task-1", "first", &dropped).await.unwrap();
+    assert_eq!(end, FreeEnd::Freed);
+    // What it stored is progress, so the crash isn't counted.
+    let claim = store.take_plain("task-1", &lease("second")).await;
+    assert_eq!(claim.map(|claim| claim.attempts), Some(0));
     // The run before the restart is read back.
     assert_eq!(
         store.results("task-1").await.unwrap(),
@@ -348,13 +349,8 @@ async fn a_cancel_applies_only_to_an_active_task() {
     create(&store, "task-1", "t1").await;
 
     // Requested on an unfinished task: its run sees it and finishes it.
-    assert!(store.request_cancel("task-1").await.unwrap());
-    assert!(store.request_cancel("task-1").await.unwrap());
-    let claimable = store
-        .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
-        .await
-        .unwrap();
-    assert_eq!(claimable[0].state, TaskState::Cancelled);
+    assert!(store.request_cancel("task-1").await.unwrap().is_stored());
+    assert!(store.request_cancel("task-1").await.unwrap().is_stored());
     assert_eq!(
         store
             .finish_task(
@@ -397,55 +393,10 @@ async fn a_cancel_applies_only_to_an_active_task() {
             .unwrap(),
         Finished::Written
     );
-    assert!(!store.request_cancel("task-2").await.unwrap());
+    assert!(!store.request_cancel("task-2").await.unwrap().is_stored());
     assert_eq!(state(&store, "task-2").await, TaskState::Completed);
-    assert!(
-        !store
-            .set_task_state("task-2", TaskState::Processing, Fence::Unchecked)
-            .await
-            .unwrap()
-    );
-    assert!(!store.request_cancel("missing").await.unwrap());
-}
-
-#[tokio::test]
-async fn only_a_claim_never_handed_back_counts_an_attempt() {
-    let (_dir, config) = temp_config();
-    let store = migrated(&config).await;
-    create(&store, "task-1", "first").await;
-    let claim = async |token| {
-        store
-            .claim_task("task-1", &lease(token), ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap()
-            .map(|claim| claim.attempts)
-    };
-
-    // The first run crashed: its claim was never handed back.
-    assert_eq!(claim("second").await, Some(1));
-    // A graceful stop hands it back: the next claim counts nothing.
-    let held = Held {
-        task_id: "task-1".into(),
-        token: "second".into(),
-    };
-    assert_eq!(store.release_claims(&[held]).await.unwrap(), 1);
-    assert_eq!(claim("third").await, Some(1));
-    assert_eq!(store.get_task("task-1").await.unwrap().unwrap().attempts, 1);
-
-    // A finished task isn't claimed.
-    assert_eq!(
-        store
-            .finish_task(
-                "task-1",
-                Fence::Claim("third"),
-                Delivery::Off,
-                &Finish::new(TaskState::Completed)
-            )
-            .await
-            .unwrap(),
-        Finished::Written
-    );
-    assert_eq!(claim("fourth").await, None);
+    assert!(!store.start("task-2", "t2").await.unwrap());
+    assert!(!store.request_cancel("missing").await.unwrap().is_stored());
 }
 
 #[tokio::test]
@@ -509,4 +460,285 @@ async fn cache_purge_drops_only_stale_entries() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn an_untied_local_file_is_tied_to_the_main_that_opens_the_file_also_after_an_update_without_a_name()
+ {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let url = |main: &str, fallback: Option<&str>| {
+        Input::Image(Url {
+            main: main.into(),
+            fallback: fallback.map(str::to_string),
+        })
+    };
+    let web = "https://example.com/a.png";
+    for (id, input, pin) in [
+        ("main", url("/media/a.png", None), None),
+        ("fallback", url(web, Some("file:///media/a.png")), None),
+        ("claimed", url("a.png", None), None),
+        ("web", url(web, Some(web)), None),
+        ("text", Input::Text("/media/a.png".into()), None),
+        ("tied", url("/media/a.png", None), Some("main-b")),
+        ("finished", url("/media/a.png", None), None),
+    ] {
+        let task = Task::new(id, TaskKind::Classify, "r", RunProfile::Normal, None);
+        let claim = (id == "claimed").then(|| lease("claim-1"));
+        store
+            .plant_task(&task, &TaskInput::new(input), None, claim.as_ref(), pin)
+            .await
+            .unwrap();
+    }
+    let done = Finish::new(TaskState::Completed);
+    store.hold_plain("finished").await;
+    let finished = store.finish_task("finished", Fence::Unchecked, Delivery::Off, &done);
+    assert_eq!(finished.await.unwrap(), Finished::Written);
+    // Form 1 has no number.
+    sqlx::query("DELETE FROM database_form")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    // A command updates the file; it has no name.
+    store.migrate().await.unwrap();
+    let ties: i64 = sqlx::query_scalar("SELECT COUNT(pin) FROM tasks")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(ties, 1);
+    store.migrate_as(Some("main-a")).await.unwrap();
+    // A tie stays.
+    store.migrate_as(Some("main-c")).await.unwrap();
+    let tied: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, pin FROM tasks ORDER BY id")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    let tied: Vec<(&str, Option<&str>)> = tied
+        .iter()
+        .map(|(id, pin)| (id.as_str(), pin.as_deref()))
+        .collect();
+    assert_eq!(
+        tied,
+        [
+            ("claimed", Some("main-a")),
+            ("fallback", Some("main-a")),
+            ("finished", None),
+            ("main", Some("main-a")),
+            ("text", None),
+            ("tied", Some("main-b")),
+            ("web", None),
+        ]
+    );
+}
+
+/// The steps of the plan of `sql`.
+async fn plan(store: &SqliteStorage, sql: String) -> Vec<String> {
+    let steps: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    steps.into_iter().map(|step| step.3).collect()
+}
+
+#[tokio::test]
+async fn a_look_reads_each_line_in_order_from_its_index() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let line =
+        "SEARCH tasks USING INDEX idx_tasks_line (place=? AND class=? AND (queued_at,id)>(?,?))";
+    for lines in [1, 3] {
+        let steps = plan(&store, look_sql(lines)).await;
+        let of_tasks: Vec<_> = steps.iter().filter(|s| s.contains(" tasks")).collect();
+        assert_eq!(of_tasks, vec![line; lines], "{steps:?}");
+        assert!(
+            !steps.iter().any(|s| s.contains("TEMP B-TREE")),
+            "{steps:?}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            ENTERED,
+            "SEARCH tasks USING INDEX idx_tasks_lease (state=? AND lease_until>?)",
+        ),
+        (
+            STILL_WAITING,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+        (
+            RENEW,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+        (
+            FREE,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+        (
+            NOT_FREED,
+            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        ),
+    ] {
+        let steps = plan(&store, sql.to_string()).await;
+        assert!(steps.iter().any(|s| s == expected), "{steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_of_a_run_finds_its_task_and_its_slots_by_their_keys() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let steps = plan(&store, MARK_CHANGED.to_string()).await;
+    for expected in [
+        "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        "SEARCH results USING INDEX sqlite_autoindex_results_1 (task_id=? AND unit=? AND step=?)",
+    ] {
+        assert!(steps.iter().any(|step| step == expected), "{steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_read_of_the_clean_up_scans_the_tasks() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    for (sql, expected) in [
+        (
+            LAPSED,
+            "idx_tasks_lease (state=? AND lease_until>? AND lease_until<?)",
+        ),
+        (
+            OVERDUE_WAITING,
+            "idx_tasks_deadline (state=? AND deadline_at>? AND deadline_at<?)",
+        ),
+        (
+            OVERDUE_HELD,
+            "idx_tasks_deadline (state=? AND deadline_at>? AND deadline_at<?)",
+        ),
+        (
+            CANCELLED_WAITING,
+            "idx_tasks_cancel (state=? AND cancel_requested=?)",
+        ),
+        (TIED_TO_GONE, "idx_tasks_pin (state=? AND pin>?)"),
+        // Any index that starts with the state.
+        (WAITING_OF, "(state=?)"),
+        (WAITING_KINDS, "(state=?)"),
+        (HELD_BY, "(state=?)"),
+        (RETIE_ALL, "idx_tasks_pin (state=? AND pin>?)"),
+    ] {
+        let steps = plan(&store, sql.to_string()).await;
+        let of_tasks: Vec<_> = steps.iter().filter(|s| s.contains(" tasks")).collect();
+        assert_eq!(of_tasks.len(), 1, "{steps:?}");
+        assert!(
+            of_tasks[0].starts_with("SEARCH tasks USING ") && of_tasks[0].ends_with(expected),
+            "{expected}: {steps:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_count_reads_a_finished_task_or_the_whole_line() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let line = "SEARCH tasks USING INDEX idx_tasks_line (place=? AND class=? AND queued_at>?)";
+    let judge = "SEARCH tasks USING COVERING INDEX idx_tasks_judge (judge=? AND state=?)";
+    let by_id = |name: &str| format!("SEARCH {name} USING INDEX sqlite_autoindex_tasks_1 (id=?)");
+    let own = by_id("own");
+    for (sql, expected) in [
+        (
+            NEXT_LINE,
+            &[
+                "SEARCH tasks USING COVERING INDEX idx_tasks_line (place=? AND class>?)",
+                "SEARCH tasks USING COVERING INDEX idx_tasks_line (place>?)",
+            ][..],
+        ),
+        (COUNT_LINE, &[line, line]),
+        (UNFINISHED_OF, &[judge]),
+        (WAITING_OF_JUDGE, &[judge]),
+        // Any index that starts with the state.
+        (COUNT_HELD_BY, &["(state=?)"]),
+        (
+            POSITION,
+            &[
+                &own,
+                "SEARCH ahead USING COVERING INDEX idx_tasks_line \
+                 (place=? AND class=? AND queued_at<?)",
+            ],
+        ),
+        (
+            UPLOADS_OF,
+            &[
+                "SEARCH tasks USING INDEX idx_tasks_pin (state=? AND pin=?)",
+                "SEARCH task_inputs USING INDEX sqlite_autoindex_task_inputs_1 (task_id=?)",
+            ],
+        ),
+        (
+            UNFINISHED_UPLOADS,
+            &[
+                "(state=?)",
+                "SEARCH task_inputs USING INDEX sqlite_autoindex_task_inputs_1 (task_id=?)",
+            ],
+        ),
+    ] {
+        let mut steps = plan(&store, sql.to_string()).await;
+        steps.retain(|step| step.contains(" USING ") || step.contains("SCAN task"));
+        assert_eq!(steps.len(), expected.len(), "{sql}: {steps:?}");
+        for (step, expected) in steps.iter().zip(expected) {
+            assert!(
+                step.starts_with("SEARCH ") && step.ends_with(expected),
+                "{sql}: {steps:?}"
+            );
+        }
+    }
+}
+
+/// How many steps the database takes for `run`, on the one connection of
+/// `store`.
+async fn steps_of(store: &SqliteStorage, run: impl Future<Output = ()>) -> usize {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = steps.clone();
+    let mut db = store.pool.acquire().await.unwrap();
+    db.lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(1, move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+    drop(db);
+    run.await;
+    let mut db = store.pool.acquire().await.unwrap();
+    db.lock_handle().await.unwrap().remove_progress_handler();
+    steps.load(Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn a_count_takes_as_long_in_front_of_ten_thousand_tasks_as_of_a_few_hundred() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let mut taken = Vec::new();
+    // Four lines, first with 200 tasks each and then with 2,500.
+    for (from, to) in [(0, 799), (800, 9_999)] {
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO tasks (id, kind, state, revision, profile, place, class, queued_at,
+                                created_at, updated_at)
+             SELECT printf('t%05d', i), 'classify', 'queued', 'rev-1', 'normal',
+                    iif(i % 2, 'any', 'main'), iif(i / 2 % 2, 'bulk', 'interactive'), i, 0, 0
+             FROM n",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let count = steps_of(&store, async {
+            let counts = store.waiting_counts(100).await.unwrap();
+            let tasks: Vec<u32> = counts.iter().map(|count| count.tasks).collect();
+            assert_eq!(tasks, [101; 4]);
+        });
+        taken.push(count.await);
+    }
+    assert!(taken[0] > 400, "{taken:?}");
+    assert!(taken[1] < taken[0] + taken[0] / 10, "{taken:?}");
 }

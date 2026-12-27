@@ -2,7 +2,7 @@
 
 Apollo stores the **whole task lifecycle**, so work survives restarts and interrupted video scans resume from where they stopped. A task's results are stored per **slot**, one step over one unit (a Classify task has one unit, part 0), so a run that stops part-way doesn't redo the steps it finished, and the classified samples of a video scan are checkpointed as they come, so a resumed scan doesn't classify them again. A Judge task is stored the same way, with a slot for each of its texts and text models, and with what it concluded. The same store holds the compiled plans and policies tasks run, the FINISHED webhook events still to send, the optional result cache, the PDQ blocklists and the shared auth tables.
 
-The store is the `Storage` trait of `apollo-storage`, which combines one trait per concern (`TaskStore`, `TaskInputStore`, `RevisionStore`, `ResultStore`, `SampleStore`, `LeaseStore`, `OutboxStore`, `CacheStore`, `BlocklistStore`, `AuthStore`, `JudgementStore`, `TaskRefStore`, `SubjectStore`, `SubjectSecretStore`; `crates/storage/src/store/`). Each backend implements every concern in a file of its own (`crates/storage/src/backends/{sqlite,surreal}/<concern>.rs`), with its schema in `schema.rs`. The `[database].backend` setting selects the backend at startup, and opening it creates the schema before the server begins serving.
+The store is the `Storage` trait of `apollo-storage`, which combines one trait per concern (`TaskStore`, `TaskInputStore`, `RevisionStore`, `ResultStore`, `SampleStore`, `LineStore`, `NodeStore`, `OutboxStore`, `CacheStore`, `BlocklistStore`, `AuthStore`, `JudgementStore`, `TaskRefStore`, `SubjectStore`, `SubjectSecretStore`; `crates/storage/src/store/`). Each backend implements every concern in a file of its own (`crates/storage/src/backends/{sqlite,surreal}/<concern>.rs`), with its schema in `schema.rs`. The `[database].backend` setting selects the backend at startup, and opening it creates the schema before the server begins serving.
 
 ---
 
@@ -32,11 +32,37 @@ max_connections = 5
 
 ## Schema creation
 
-Opening the store creates the schema with `IF NOT EXISTS` guards, in one transaction on SQLite, before the gRPC server starts. There is no separate migrate command and no schema‑version table.
+Opening the store creates the schema with `IF NOT EXISTS` guards, in one transaction on SQLite, before the gRPC server starts. There is no separate migrate command.
 
-A database made before Apollo had judges is brought up to date by the same step: it gets the tables and columns it lacks, and its tasks stay as they are. Every start also clears the `request_hash`, `error` and `threshold_version` that older versions left on the tombstones of Classify tasks. Otherwise, starting against a database that has the schema changes nothing.
+The table [`database_form`](#database_form) holds one number that says what the tables hold. This Apollo knows form 2. It brings a database of form 1 (no number) up to form 2 as it opens it, and refuses one with a higher number: ``the database has form 3, this Apollo knows 2``. Every start also clears the `request_hash`, `error` and `threshold_version` that older versions left on the tombstones of Classify tasks. Otherwise, starting against a database that has the schema changes nothing.
 
-**Upgrade every instance before the first Judge.** An older Apollo can't read a Judge task, so one that shares the database fails on it. There is no way back either: once the database holds Judge tasks, don't start an older version on it. If you may need to go back, keep a copy of the database from before.
+### Updating to form 2
+
+Form 2 brings the line all instances share, end times for every task, and [`nodes`](#nodes). **There is no way back,** so a backup comes before the update, and every Apollo on the database stops once:
+
+1. **Stop every Apollo on the database,** so that none runs any more. A rolling update doesn't work.
+2. **Back up the database** before any new version starts. On SQLite copy the file, and the `-wal` file beside it if there is one. On SurrealDB export the database.
+3. **Start the new version.** The first instance that starts updates the database. Then start the others.
+
+**An older Apollo isn't stopped by the form number.** It doesn't know the number, and it writes no row in `nodes`, so the update can't see that it runs. One that still runs, or is started again later, goes on working on the database under the old rules and can spoil tasks. So check that all of them are stopped, and that nothing starts one again.
+
+To go back, stop every instance and put the backup in place of the updated database, never over it:
+
+- **SQLite:** remove the database file and the `-wal` and `-shm` files beside it, then copy the backup there, with its `-wal` file if it has one. A `-wal` file of the new version that stays behind can bring its writes back.
+- **SurrealDB:** import the export into a new, empty database, and point the old version at that one. An import into the updated database fails on the records that are there and leaves them as they are.
+
+Then start the old version. It goes on from the backup:
+
+- What came in after the backup is lost, and so are the results made since. Tasks that were unfinished in the backup run again, and their FINISHED events are sent again. One whose upload was removed since, because it had finished, fails: submit it again.
+- Tasks and subjects deleted after the backup are there again. Delete them again.
+
+What the update does with the tasks:
+
+- A finished or deleted task stays as it is.
+- An unfinished one goes into the line in the order in which the tasks were created, or stays with its holder until its claim lapses. Its `attempts` start again at 0. It gets an end time 24 hours after the update if it has none, whatever `[app].max_wait` says.
+- An unfinished task that reads a local file is tied to the server on SQLite. On a shared database nobody knows whose file it is: the log warns with the number of such tasks, and an instance without the file may take one and fail it.
+
+A start that would raise the number is refused while another instance is marked as running in `nodes`: ``the database can't be updated to form 2 while `apollo-1` is running; stop it first``. An instance counts as running until it stopped cleanly or hasn't been seen for 5 minutes. If the message names one that no longer runs, wait those 5 minutes. If it still names it then, the database's clock was set back: start that instance with the version it had and stop it cleanly, or wait until the clock has caught up and 5 minutes more.
 
 The schema is fresh: it does not read or migrate the tables of earlier Apollo versions. A database that holds one of the item-era tables (`items`, `model_results` or `frames` on SQLite; `item`, `model_result` or `frame` on SurrealDB) is refused at startup (``the database holds the item-era table `items`; the store needs a new database``). Point `[database.sqlite].path`, or the SurrealDB namespace or database, at a new one; the old one can be kept for its results, or removed.
 
@@ -49,7 +75,7 @@ Values are stored in backend‑native columns where queries need them (ids, stat
 - **States** are stored as lowercase tokens: a task's `queued`, `processing`, `completed`, `failed`, `cancelled` or `deleted`; a step's `queued`, `running`, `done`, `failed`, `skipped` or `cancelled`. A skipped step's reason is `gated:<step>`, the step whose `stop_if` gate fired.
 - **Values** (`Classification`, `Scan`, `Text`) are stored as JSON, a scan without its samples (they have their own table).
 - **Errors** (a category and a message) are stored as JSON; a value that doesn't parse is read back as an uncategorized error carrying the raw text.
-- **Times** are unix seconds, except lease and claim expiries and a judge's deadline: milliseconds on the database's clock in SQLite, datetimes on the database's clock in SurrealDB.
+- **Times** are unix seconds, except a task's place in time (`queued_at`), its end time, lease and claim expiries, and when an instance was last seen: milliseconds on the database's clock in SQLite, datetimes on the database's clock in SurrealDB.
 
 ---
 
@@ -59,7 +85,7 @@ The tables are the same in both backends, with the same columns (SurrealDB's are
 
 | Table | Holds | Concern |
 |-------|-------|---------|
-| [`tasks`](#tasks) | One row per task: who submitted it, its request, its state, the plan revision it runs, its lease. | task, lease |
+| [`tasks`](#tasks) | One row per task: who submitted it, its request, its state, the plan revision it runs, its claim. | task, line |
 | [`task_inputs`](#task_inputs) | The task's input: a URL, inline text, a staged upload's path, or a judge's subject. | task_input |
 | [`revisions`](#revisions) | Compiled plans and policies, by hash. | revision |
 | [`results`](#results) | One row per slot: a step's state, value, what fired, its model revision. | result |
@@ -67,12 +93,14 @@ The tables are the same in both backends, with the same columns (SurrealDB's are
 | [`outbox`](#outbox) | The task's one FINISHED webhook event, with its delivery claim. | outbox |
 | [`judgements`](#judgements) | What a Judge task concluded. | judgement |
 | [`task_refs`](#task_refs) | The sources of a Judge task, with the copies of their results. | task_ref |
+| [`nodes`](#nodes) | The instances on the database: when each was last seen and what it can run. | node |
+| [`database_form`](#database_form) | The number of what the tables hold. | |
 | [`subject_secret`](#subject_secret) | Which subject secret the database accepts, by its id. | subject_secret |
 | [`cache`, `url_cache`](#cache-and-url_cache) | The result cache, and URL hints. | cache |
 | [`auth_key`, `revocations`](#auth_key-and-revocations) (`revocation` on SurrealDB) | The shared public key and token revocations. | auth |
 | [`pdq_list`, `pdq_entry`](#pdq_list-and-pdq_entry) | The PDQ blocklists. | blocklist |
 
-On SQLite, `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task_refs` reference `tasks(id)` with `ON DELETE CASCADE`; SurrealDB has no foreign keys, so removing a task removes those records itself. `revisions`, the caches, the auth tables, the blocklists and `subject_secret` are independent of any task.
+On SQLite, `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task_refs` reference `tasks(id)` with `ON DELETE CASCADE`; SurrealDB has no foreign keys, so removing a task removes those records itself. `revisions`, `nodes`, `database_form`, the caches, the auth tables, the blocklists and `subject_secret` are independent of any task.
 
 ### `tasks`
 
@@ -83,19 +111,24 @@ On SQLite, `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task
 | `owner` | TEXT | Subject of the token that submitted the task (`NULL` when auth was disabled). Only that subject or an `admin`-scope caller can read, cancel, delete or list it. |
 | `request_id` | TEXT | The client's idempotency key, if any. Unique per owner (`idx_tasks_owner_request`; tasks without an owner have `idx_tasks_anonymous_request`), so two submissions with one key store one task. |
 | `request_hash` | TEXT | Lowercase-hex BLAKE3 of the canonical request, which tells a repeat of the `request_id` from a request with other content ([grpc-api.md → Idempotency](./grpc-api.md#idempotency)). For a Judge task the hash is keyed with the subject secret. `NULL` on the tombstone of a Classify task. |
-| `state` | TEXT | The task's state token. `deleted` marks a [tombstone](#deleted-tasks). |
+| `state` | TEXT | The task's state token. An unfinished task is `queued` exactly when nobody holds it, and `processing` exactly when somebody does. `deleted` marks a [tombstone](#deleted-tasks). |
 | `revision` | TEXT | The hash of the compiled plan or policy the task runs, a [`revisions`](#revisions) row. |
 | `profile` | TEXT | `normal` or `calibration`. |
 | `metadata_json` | TEXT | The client's `metadata` as a JSON object (`NULL` when empty). |
-| `deadline_at` | INTEGER | When a Judge task that hasn't finished fails, on the database's clock; `NULL` for a Classify task. |
-| `cancel_requested` | INTEGER | 0/1 — `Cancel` asked for it; a run stops at its next check, and an instance that claims it finishes it cancelled. |
-| `attempts` | INTEGER | Takeovers of a claim that was never handed back (its runner crashed). A task whose holders crashed more than 3 times is failed as poison (`task interrupted by 3 crashes; giving up`). A graceful stop hands claims back, so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
+| `deadline_at` | INTEGER | When a task that hasn't finished fails, on the database's clock: a Judge task at its judge's deadline, a Classify task `[app].max_wait` after it was accepted. `NULL` on a tombstone, and on a Classify task that finished under an older Apollo. |
+| `cancel_requested` | INTEGER | 0/1 — `Cancel` asked for it. A waiting task is finished cancelled by the call; the holder of a running one stops it and finishes it cancelled, unless the run ends before the holder learns of it. |
+| `attempts` | INTEGER | Crashes of its runner since the task last stored something. The third one in a row fails the task. It goes back to 0 when a claim under which something was stored is taken off before the task finished, so a finished task keeps the number its last run began with. A task with one runs alone on its instance. A graceful stop hands claims back, so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
 | `error` | TEXT | Why the task failed, as JSON, when `failed`. |
 | `threshold_version` | INTEGER | The version of the thresholds `triggered` was worked out with at the finish (0: the config's triggers). |
-| `claim` | TEXT | The current runner's claim token. Its writes apply only while this is still its token. `NULL` when handed back. |
-| `claimed_by` | TEXT | Who holds the claim: `<node>/<process>`. |
-| `lease_until` | INTEGER | When the claim lapses unless renewed. |
-| `pin` | TEXT | The node whose upload or local file the task reads, if any: only it may run the task. |
+| `claim` | TEXT | The current runner's claim token. Its writes apply only while this is still its token. `NULL` while the task waits; a finish leaves it as it was. |
+| `claimed_by` | TEXT | Who holds the claim: `main:<node>/<process>`. |
+| `lease_until` | INTEGER | When the claim lapses unless renewed. On a waiting task no claim: from when an instance may take work that prefers another place. |
+| `pin` | TEXT | The node that accepted the task, when its input is an upload or a local file, also as fallback: only that node may run it. `NULL` otherwise. |
+| `place` | TEXT | Where the task may run: `any` for a Classify task, `main` for a Judge task. `prefer:<name>` and `only:<name>` are kept for places with a name, which can't be configured yet. |
+| `queued_at` | INTEGER | The task's position in the line: when it was accepted, on the database's clock, in milliseconds. It never changes, so a task that goes back into the line keeps its turn. `NULL` on a task that finished before form 2. |
+| `started` | INTEGER | 0/1 — the holder of the current claim has the task and began. A claim that lapses without it counts no crash. |
+| `progressed` | INTEGER | 0/1 — something new was stored under the current claim. A claim that lapses with it isn't a crash without progress. |
+| `run_on` | TEXT | A rule of the request for where to run, `only:<name>` or `prefer:<name>`. Always `NULL` for now: no request can carry one yet. |
 | `changes` | INTEGER | Counts the writes a watcher is told about; a watch on another instance reads it to see that the task moved on. |
 | `created_at` / `updated_at` | INTEGER | Unix seconds. |
 | `finished_at` | INTEGER | When the task finished; `NULL` until then, and on a tombstone (its `updated_at` is when it was deleted). |
@@ -104,7 +137,7 @@ On SQLite, `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task
 | `subject_key_hash` | TEXT | A Judge task's `subject_key`, as a hash keyed with the subject secret. The key itself is not stored. |
 | `secret_id` | TEXT | The id of the subject secret the two keyed hashes were made with. |
 
-Also indexed on `state` (`idx_tasks_state`), for recovery and takeover passes, on `(created_at, id)` (`idx_tasks_created`), for `List`, and on `subject_key_hash` (`idx_tasks_subject_key`) and `secret_id` (`idx_tasks_secret`), for `DeleteSubject`.
+Also indexed for the line on `(place, class, queued_at, id)` (`idx_tasks_line`, the tasks that wait), for the clean-up on `state` with `deadline_at`, `lease_until`, `cancel_requested` and `pin` (`idx_tasks_deadline`, `idx_tasks_lease`, `idx_tasks_cancel`, `idx_tasks_pin`), for the counts of a judge on `(judge, state)` (`idx_tasks_judge`), on `(created_at, id)` (`idx_tasks_created`), for `List`, and on `subject_key_hash` (`idx_tasks_subject_key`) and `secret_id` (`idx_tasks_secret`), for `DeleteSubject`.
 
 ### `task_inputs`
 
@@ -126,7 +159,7 @@ The input is not sent back to clients. The `passthrough` goes out only in the FI
 
 For a Judge task the row holds its compiled policy in the same column, under the policy's hash. It holds nothing of a caller.
 
-Each plan is stored once, when the first task that runs it is submitted, written create-if-absent: a row already under the hash counts as success, as the same hash is the same plan. A task stores only the hash. After a restart or a takeover, any instance runs the task by its stored plan, whatever its own config says now. Rows are shared by every task that runs the plan, so neither a delete nor retention removes them.
+Each plan is stored once, when the first task that runs it is submitted, written create-if-absent: a row already under the hash counts as success, as the same hash is the same plan. A task stores only the hash. After a restart or a crash, any instance runs the task by its stored plan, whatever its own config says now. Rows are shared by every task that runs the plan, so neither a delete nor retention removes them.
 
 ### `results`
 
@@ -148,6 +181,7 @@ One row per slot. `PRIMARY KEY (task_id, unit, step)`.
 | `low_quality` | INTEGER | 0/1 — a `pdq` model could make no usable hash of the input. |
 | `mr1` | TEXT | The model revision the value was made under (`mr1:<sha-256 hex>`, [grpc-api.md → Revisions](./grpc-api.md#revisions)). |
 | `complete` | INTEGER | 0/1 — a scan was not stopped early. |
+| `made_by` | TEXT | The server that stored the result: `main:<node>`. `NULL` on a result from before form 2. It isn't sent to clients. |
 | `basis` | TEXT | `dataset` for a result of the calibration profile; `NULL` otherwise. |
 | `retries` | INTEGER | Retries of the step after transient failures, counted against `[app].max_retries`. |
 | `steps_completed` | INTEGER | Reserved; not written yet. |
@@ -204,6 +238,30 @@ One row per part of a Judge task that names a source. `PRIMARY KEY (task_id, par
 | `part` | INTEGER | The part's index in the request. |
 | `source_id` | TEXT | The id of the source. Not a foreign key: a source may expire before the judge does. |
 | `copy_json` | TEXT | The copy of the results the policy needs, as made when the Judge was accepted: their states and scores, never the source's URL. `NULL` once the source was deleted. |
+
+### `nodes`
+
+One row per instance, by its name (`[app].node_id`). Each writes its own row at least every 10 seconds, and the clean-up reads them to tell whether an instance is gone and which models some instance has ([Resume & recovery](#resume--recovery)). It holds no key, token or path.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `name` | TEXT | Primary key. |
+| `kind` | TEXT | `main`: an Apollo server that takes requests. `helper` is kept for later. |
+| `place` | TEXT | `main` for a main. |
+| `process` | TEXT | A random id, new at each start. Two processes with one name are told apart by it, and the log warns. |
+| `stopped` | INTEGER | 0/1 — it stopped cleanly and hasn't started since. |
+| `last_seen` | INTEGER | When it last wrote the row, on the database's clock, in milliseconds. After 5 minutes it counts as gone, stopped or not. |
+| `room` | TEXT | Not used yet. |
+| `version` | TEXT | Its Apollo version. |
+| `settings_hash` | TEXT | A hash over its settings. |
+| `address` | TEXT | Not used yet. |
+| `models_json` | TEXT | The enabled models and the judges it has, as JSON. |
+
+The hourly pass removes a row not seen for 24 hours.
+
+### `database_form`
+
+One row (`slot = 'current'`) with the number of the database's form (`form`) and when it was set (`set_at`, unix seconds). No row means form 1. See [Schema creation](#schema-creation).
 
 ### `subject_secret`
 
@@ -266,12 +324,12 @@ Shared PDQ blocklists: hash lists kept in the database rather than in a `hash_li
 
 ## SurrealDB
 
-The SurrealDB backend has the same tables, `SCHEMALESS`, whose fields are the SQLite columns with the same names. Flags are bools, and lease and claim expiries and a judge's deadline are datetimes on the database's clock.
+The SurrealDB backend has the same tables, `SCHEMALESS`, whose fields are the SQLite columns with the same names. Flags are bools, and `queued_at`, `last_seen`, end times and lease and claim expiries are datetimes on the database's clock.
 
-- **Record ids** are the tables' keys, so a record is read by its id without an index: `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`, `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`, `outbox:⟨task_id⟩`, `judgements:⟨task_id⟩`, `task_refs:[task_id, part]`, `subject_secret:current`, `cache:[content_hash, model, sr1]`, `url_cache:[url_hash, model, sr1]`, `auth_key:current`, `revocation:[kind, value]`, `pdq_list:⟨list⟩` and `pdq_entry:[list, hash]`. The key's parts are stored as fields too.
-- **Indexes:** `tasks(owner, request_id)` unique, and `tasks(anonymous_request)` unique (a field that holds the `request_id` of a task without an owner, since a unique index skips records with a missing field), `tasks(state)`, `tasks(created_at)`, `tasks(subject_key_hash)`, `tasks(secret_id)`, `task_refs(task_id)`, `task_refs(source_id)`, `results(task_id)`, `results(content_hash)`, `samples(task_id, unit, step)`, `outbox(delivered, created_at)`, `cache(content_hash)`, `url_cache(content_hash)`, `pdq_entry(list, version, hash)`, `pdq_entry(list, reference)`.
+- **Record ids** are the tables' keys, so a record is read by its id without an index: `tasks:⟨id⟩`, `task_inputs:⟨task_id⟩`, `revisions:⟨hash⟩`, `results:[task_id, unit, step]`, `samples:[task_id, unit, step, idx]`, `outbox:⟨task_id⟩`, `judgements:⟨task_id⟩`, `task_refs:[task_id, part]`, `nodes:⟨name⟩`, `database_form:current`, `subject_secret:current`, `cache:[content_hash, model, sr1]`, `url_cache:[url_hash, model, sr1]`, `auth_key:current`, `revocation:[kind, value]`, `pdq_list:⟨list⟩` and `pdq_entry:[list, hash]`. The key's parts are stored as fields too.
+- **Indexes:** `tasks(owner, request_id)` unique, and `tasks(anonymous_request)` unique (a field that holds the `request_id` of a task without an owner, since a unique index skips records with a missing field), `tasks(state, place, class, queued_at, key)`, `tasks(state, deadline_at)`, `tasks(state, lease_until)`, `tasks(state, cancel_requested)`, `tasks(state, pin)`, `tasks(judge, state)`, `tasks(created_at)`, `tasks(subject_key_hash)`, `tasks(secret_id)`, `task_refs(task_id)`, `task_refs(source_id)`, `results(task_id)`, `results(content_hash)`, `samples(task_id, unit, step)`, `outbox(delivered, created_at)`, `cache(content_hash)`, `url_cache(content_hash)`, `pdq_entry(list, version, hash)`, `pdq_entry(list, reference)`.
 
-A `tasks` record also has a `touch` (a random UUID), set by the sample and cache writes of the run that has claimed it, and read by nothing: writing it makes those writes conflict with a takeover or a delete of the task, so none lands after one. (It is random because SurrealDB leaves out an update that changes nothing.) A blocklist write is one transaction that bumps its list's record, so writes to one list from several instances at once conflict: SurrealDB refuses all but one, and the others are retried a little later (up to 8 times) and get the following versions. `RemoveByReference` is one transaction like a write, retried the same way. Only a conflict is retried: a write that fails for any other reason (say, a list record edited by hand) fails at once with SurrealDB's own error. Reading the changes after `(version, hash)` is two ranges of the `pdq_entry(list, version, hash)` index (the rest of that version, then the later versions), each read in index order only as far as the limit, so an instance polling a list that hasn't changed reads nothing. Reading a list's active entries in hash order is a range of `pdq_entry` record ids, for the same reason.
+A `tasks` record also has a `touch` (a random UUID), set by the sample and cache writes of the run that has claimed it, and read by nothing: writing it makes those writes conflict with a delete of the task and with taking its claim off, so none lands after one. (It is random because SurrealDB leaves out an update that changes nothing.) A blocklist write is one transaction that bumps its list's record, so writes to one list from several instances at once conflict: SurrealDB refuses all but one, and the others are retried a little later (up to 8 times) and get the following versions. `RemoveByReference` is one transaction like a write, retried the same way. Only a conflict is retried: a write that fails for any other reason (say, a list record edited by hand) fails at once with SurrealDB's own error. Reading the changes after `(version, hash)` is two ranges of the `pdq_entry(list, version, hash)` index (the rest of that version, then the later versions), each read in index order only as far as the limit, so an instance polling a list that hasn't changed reads nothing. Reading a list's active entries in hash order is a range of `pdq_entry` record ids, for the same reason.
 
 Instances that start together on a new database define the schema at the same moment; SurrealDB refuses some of them with a write conflict, and they try again a little later.
 
@@ -292,29 +350,32 @@ Upgrading a 3.x server to 4.0 (see SurrealDB's [3.x to 4.x guide](https://surrea
 
 ## Resume & recovery
 
-Every task is run under a **claim** held by the instance that runs it, with a lease it renews every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own. On startup the engine resumes the unfinished tasks: on SQLite (one process per file) every one; on SurrealDB the ones nobody holds (handed back by a graceful stop).
+A task waits in state `queued`, held by nobody, or is `processing` under a **claim** of the instance that runs it, never anything else. The claim has a lease that is renewed every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own.
 
-Every third of the lease from then on it looks for more, on both databases:
+An instance takes a waiting task only when it has a free slot, and only one whose models or judge it has: at once when it accepts the task and nothing older waits, else from the line. It looks at the line when a slot comes free, when it stored a task, and once a second. Work for its own place (`main`, the Judge tasks) goes before work for any (`any`, the Classify tasks), then interactive before bulk, then the oldest. When it has more than one slot and no bulk task runs, waiting bulk work goes first. A task keeps its position in the line after a stop, a hand-back or a crash.
 
-- **On SQLite**, tasks nobody holds: those a run here handed back or gave up.
-- **On SurrealDB**, those, and also the ones whose lease lapsed (their runner stopped), but only once the instance has itself been in touch with the database for a whole lease.
+Every unfinished task has an **end time** (`deadline_at`), set once when it is accepted: a Judge task its deadline, a Classify task `[app].max_wait`. The run of a task stops at it, and the task fails: a Classify task with `ERROR_TYPE_WAIT_EXPIRED`, a Judge task with `ERROR_TYPE_TIMEOUT`.
 
-It takes only tasks whose models or judge it has, and only as many as it has room for. Room is counted per class: interactive tasks under `[app].max_pending` and the models' `max_pending`, bulk Classify tasks under `[app].max_pending_bulk`, and Judge tasks under their judge's `max_queued`. A class without room doesn't hold up the others. A task whose input is local to the instance is taken back whatever its room. So is one that only has to be ended: a task cancelled while its runner was gone finishes as cancelled without running, and a Judge task whose deadline passed fails with a timeout, or as cancelled if it was cancelled as well.
+Every 10 seconds each instance cleans up, on both databases:
+
+- **A lapsed claim** (its runner stopped) is taken off, and the task waits again. On a shared database an instance does so only once it has itself been in touch with the database for a whole lease. On SQLite, where one process uses the file, a start also frees what the process before it held.
+- **A cancelled or overdue task** that waits is ended without running. An overdue one that is held is ended too, when its holder hasn't done so 30 seconds after its end time. A `Cancel` ends a waiting task itself; the clean-up is for one it couldn't finish, as when its instance died.
+- **A task nobody can run** is failed with the reason: its model or judge is on no instance, or its input is on one that hasn't been seen for 5 minutes. For this each instance writes when it was last there in `nodes`.
 
 A resumed task runs its stored plan revision, and reads back the slots an earlier run finished (for a Judge task, the texts already read): those steps are not run again, and later steps read their values. A scan resumes from its stored samples whose `mr1` is the model's current one. Recovery relies on:
 
-- `tasks.state` (indexed) to find unfinished work,
-- `tasks.claim` and `lease_until` to tell held tasks from lapsed ones,
+- `tasks.state` to find what waits and what is held, and `tasks.place`, `class` and `queued_at` for whose turn it is,
+- `tasks.lease_until` to find lapsed claims,
 - `tasks.revision` and `revisions` for the plan or policy to run,
 - `results` and `samples` to skip finished steps and classified samples,
-- `tasks.attempts` (bumped by a takeover of a claim never handed back) to **fail a poison task** instead of crash‑looping: its FINISHED event is written, and its staged upload removed,
+- `tasks.attempts` (crashes in a row without anything new stored in between) to **fail a task at its third crash** instead of crash‑looping: its FINISHED event is written, and its staged upload removed,
 - `outbox.delivered` to send any FINISHED event a crash left unsent, and `outbox.claim` / `claim_until` so only one instance at a time sends it.
 
-A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once its lease has lapsed for ten leases. A task that no instance has held for ten leases and that the instance looking at it can't run is failed too, saying why. A Judge task without a holder is taken by an instance that has its judge after half that time, even when the judge's queue there is full. On SQLite, where no other instance could run it, a task whose model or judge is gone from the config is failed at once. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving; the hourly ones after it look only at this node's uploads.
+A runner whose claim was taken off (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file, also as fallback, is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once that node hasn't been seen for 5 minutes. A task whose model or judge no instance has is failed too, saying why. On SQLite, where no other instance could run it, a task whose model or judge is gone from the config is failed at once. The upload sweep at startup removes only files older than an hour that no unfinished task of any instance reads, so a shared upload directory doesn't lose one still arriving. The hourly ones after it look only at the uploads this node stored a task for or that are pinned to it, and read no task's input. A sweep that can't read which uploads are needed removes nothing.
 
 A Judge task waits, without failing, while the instance's subject secret isn't the one the database accepts. Its deadline goes on.
 
-The finish is a write that applies only to a task still `queued` or `processing`, under its claim, and writes the outbox row in the same transaction: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or write a second FINISHED event.
+The finish is a write that applies only to a `processing` task, under its claim, and writes the outbox row in the same transaction: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or write a second FINISHED event.
 
 ### Health checks and the database
 
@@ -352,11 +413,11 @@ The `tasks` row stays as a **tombstone** in state `deleted`:
 
 | | Columns |
 |---|---------|
-| Kept | `id`, `kind`, `owner`, `request_id`, `revision`, `profile`, `attempts`, `judge`, `class`, `created_at`, and the bookkeeping flags; `updated_at` is when it was deleted |
+| Kept | `id`, `kind`, `owner`, `request_id`, `revision`, `profile`, `attempts`, `judge`, `class`, `created_at`, and the flags `cancel_requested` and `started` with `changes`; `updated_at` is when it was deleted |
 | Kept for a Judge task only | `request_hash`, `subject_key_hash` and `secret_id`: hashes keyed with the subject secret, and its id |
-| Cleared | `metadata_json`, `error`, `threshold_version`, `claim`, `claimed_by`, `lease_until`, `pin`, `deadline_at`, `finished_at`, and the `request_hash` of a Classify task, which isn't keyed |
+| Cleared | `metadata_json`, `error`, `threshold_version`, `claim`, `claimed_by`, `lease_until`, `pin`, `deadline_at`, `queued_at`, `progressed`, `run_on`, `finished_at`, and the `request_hash` of a Classify task, which isn't keyed. `place` goes back to `any` |
 
-So nothing of the caller's content stays but the `request_id`, as it was sent. Don't put personal data in one. Its `request_id` still finds it, so a resend never runs the task again. A tombstone can't be claimed, resumed or taken over, and reads as having no results.
+So nothing of the caller's content stays but the `request_id`, as it was sent. Don't put personal data in one. Its `request_id` still finds it, so a resend never runs the task again. A tombstone can't be claimed or run, and reads as having no results.
 
 SQLite does all of it in one transaction. It overwrites deleted content in the file (`secure_delete`), so deleted text doesn't linger in the file's free space. The write-ahead log beside it (`-wal`) can still hold old pages until SQLite's next checkpoint has moved them and the log is written over. Copies and backups you made are yours to clean.
 

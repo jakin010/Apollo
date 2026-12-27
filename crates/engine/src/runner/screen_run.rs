@@ -170,7 +170,7 @@ impl<'a> ScreenRun<'a> {
         let plan = &policy.screens;
         let mut texts = ScreenedText::all_of(subject, policy)?;
         self.resume(plan, &mut texts).await?;
-        let cache = ContentCache::for_texts(self.store, self.live, self.task, self.fence);
+        let cache = ContentCache::for_task(self.store, self.live, self.task, self.fence);
         for (index, stage) in plan.stages.iter().enumerate() {
             self.unless_cancelled()?;
             self.unless_missing(stage, &texts)?;
@@ -187,20 +187,20 @@ impl<'a> ScreenRun<'a> {
             .collect())
     }
 
-    /// A model of `policy` that a text of `subject` still needs and this run's
-    /// snapshot lacks. It writes nothing; the run would clear stale screens,
-    /// so a text with one needs every model again.
-    pub(super) async fn missing_model(
+    /// The models that `policy`'s screens still have to run over the texts of
+    /// `subject`, by stage; none when every screen is finished. It writes
+    /// nothing, and counts a stale text as not screened, as the run does.
+    pub(super) async fn unfinished_models(
         &self, policy: &Policy, subject: &Subject,
-    ) -> Result<Option<String>, EngineError> {
+    ) -> Result<Vec<String>, EngineError> {
         let mut texts = ScreenedText::all_of(subject, policy)?;
         self.take_finished(&policy.screens, &mut texts).await?;
-        let mut steps = policy.screens.steps();
-        let missing = steps.find(|step| {
-            self.live.worker(step.model.as_str()).is_err()
-                && texts.iter().any(|text| !text.is_finished(step))
-        });
-        Ok(missing.map(|step| step.model.to_string()))
+        Ok(policy
+            .screens
+            .steps()
+            .filter(|step| texts.iter().any(|text| !text.is_finished(step)))
+            .map(|step| step.model.to_string())
+            .collect())
     }
 
     fn unless_cancelled(&self) -> Result<(), ScreenStop> {

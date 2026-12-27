@@ -2,17 +2,23 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
+use apollo_domain::place::Place;
+
 use super::histogram::SECONDS;
 use super::{CounterVec, Histogram, ListMetrics, ModelMetrics};
 use crate::Overload;
+use crate::dto::PlaceStatus;
 
 /// Everything the engine counts.
 pub(crate) struct Metrics {
     /// By outcome: `accepted`, `existing`, `invalid`, `overloaded`, `error`.
     pub(crate) submissions: CounterVec,
     /// Overloaded submissions, by the limit that refused them: `queue`,
-    /// `memory`, `model`, `bulk`, `judge`.
+    /// `memory`, `bulk`, `judge`.
     pub(crate) overloaded: CounterVec,
+    /// Tasks this instance failed for their end time, by the place they waited or
+    /// ran at.
+    pub(crate) expired: CounterVec,
     /// Bytes fetched for remote and local-file inputs (not uploads).
     pub(crate) fetch_bytes: AtomicU64,
     pub(crate) fetch_seconds: Histogram,
@@ -29,9 +35,15 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     pub(crate) fn new() -> Self {
+        let expired = CounterVec::default();
+        // An alarm needs the series before the first one expires.
+        for place in PlaceStatus::ALWAYS {
+            expired.touch(&[place]);
+        }
         Self {
             submissions: CounterVec::default(),
             overloaded: CounterVec::default(),
+            expired,
             fetch_bytes: AtomicU64::new(0),
             fetch_seconds: Histogram::new(SECONDS),
             fetch_failures: CounterVec::default(),
@@ -70,6 +82,10 @@ impl Metrics {
 
     pub(crate) fn overloaded(&self, reason: Overload) {
         self.overloaded.inc(&[reason.as_str()]);
+    }
+
+    pub(crate) fn expired(&self, place: &Place) {
+        self.expired.inc(&[PlaceStatus::name_of(place)]);
     }
 
     pub(crate) fn fetch_failed(&self, transient: bool) {

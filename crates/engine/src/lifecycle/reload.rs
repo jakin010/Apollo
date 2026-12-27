@@ -72,7 +72,7 @@ impl Engine {
         // Started first, so a load sample never finds a new pinned model
         // neither loaded nor loading.
         inner.preloads.start(&live, &inner.label_fetch);
-        inner.scheduler.set_live(Arc::clone(&live));
+        inner.scheduler.set_live(Arc::clone(&live)).await;
         inner.label_fetch.refresh(Some(&current.config));
 
         tracing::info!(

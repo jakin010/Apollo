@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use apollo_domain::{RedactedSource, Url};
@@ -42,7 +43,7 @@ impl LocalMedia {
     /// Read the whole file into memory (used for images).
     pub fn read_bytes(&self) -> Result<Vec<u8>, MediaError> {
         std::fs::read(&self.path)
-            .map_err(|e| MediaError::Io(format!("reading {:?}: {e}", self.path)))
+            .map_err(|e| MediaError::reading(format_args!("reading {:?}", self.path), &e))
     }
 
     /// Resolve a [`Url`], trying `main` then `fallback`, subject to `limits`.
@@ -50,11 +51,13 @@ impl LocalMedia {
         let mut errors = Vec::new();
         let mut transient = false;
         let mut too_large = false;
+        let mut local_fault = None;
         match Self::resolve(&url.main, limits).await {
             Ok(m) => return Ok(m),
             Err(e) => {
                 transient |= e.is_transient();
                 too_large |= matches!(e, MediaError::TooLarge(_));
+                local_fault = local_fault.or(e.local_fault());
                 errors.push(format!(
                     "main <{}>: {e}",
                     RedactedSource::from(url.main.as_str())
@@ -70,6 +73,7 @@ impl LocalMedia {
                 Err(e) => {
                     transient |= e.is_transient();
                     too_large |= matches!(e, MediaError::TooLarge(_));
+                    local_fault = local_fault.or(e.local_fault());
                     errors.push(format!(
                         "fallback <{}>: {e}",
                         RedactedSource::from(fallback.as_str())
@@ -82,13 +86,14 @@ impl LocalMedia {
             errors,
             transient,
             too_large: too_large && !transient,
+            local_fault,
         })
     }
 
     /// Whether `src` names a file on this machine (`file://` or a bare path)
     /// rather than a URL to download: as [`Self::fetch`] resolves it.
     pub fn is_local_source(src: &str) -> bool {
-        src.starts_with("file://") || !src.contains("://")
+        Url::is_local_source(src)
     }
 
     pub(super) async fn resolve(src: &str, limits: &FetchLimits) -> Result<Self, MediaError> {
@@ -116,7 +121,11 @@ impl LocalMedia {
         let (path, limits) = (path.to_string(), limits.clone());
         tokio::task::spawn_blocking(move || Self::open_local(&path, &limits))
             .await
-            .map_err(|e| MediaError::Io(format!("opening a local file: {e}")))?
+            .map_err(|e| MediaError::Io {
+                message: format!("opening a local file: {e}"),
+                kind: ErrorKind::Other,
+                writing_temp: false,
+            })?
     }
 
     /// Resolve a local-path input under the local-file policy: access is off unless

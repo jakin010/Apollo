@@ -12,7 +12,7 @@ use crate::error::Result;
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait TaskRefStore: Send + Sync {
-    /// The refs [`TaskStore::create_task`](super::TaskStore::create_task)
+    /// The refs [`TaskStore::store_task`](super::TaskStore::store_task)
     /// stored with the task, in part order; empty when there are none.
     async fn task_refs(&self, task_id: &str) -> Result<Vec<TaskRef>>;
 

@@ -1,3 +1,4 @@
+use apollo_domain::place::Place;
 use apollo_domain::task::{ErrorKind, Progress, Task, TaskError, TaskKind, TaskState, WorkClass};
 use apollo_proto as pb;
 
@@ -16,6 +17,7 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         id,
         kind,
         state,
+        place,
         request_id,
         revision,
         class,
@@ -61,6 +63,18 @@ pub(crate) fn task_to_proto(task: Task, view: View, queue_position: u32) -> pb::
         judge: judge.map(String::from).unwrap_or_default(),
         class: work_class_to_proto(class) as i32,
         deadline_at: deadline_at.and_then(timestamp),
+        place: match state {
+            TaskState::Queued => place_to_proto(&place),
+            _ => String::new(),
+        },
+    }
+}
+
+/// `any`, `main` or the name, whether the task only prefers it or not.
+fn place_to_proto(place: &Place) -> String {
+    match place.name() {
+        Some(name) => name.to_string(),
+        None => place.to_string(),
     }
 }
 
@@ -123,5 +137,6 @@ fn error_kind_to_proto(k: ErrorKind) -> pb::ErrorType {
         ErrorKind::Cancelled => pb::ErrorType::Cancelled,
         ErrorKind::ModelUnavailable => pb::ErrorType::ModelUnavailable,
         ErrorKind::Internal => pb::ErrorType::Internal,
+        ErrorKind::WaitExpired => pb::ErrorType::WaitExpired,
     }
 }
