@@ -549,7 +549,7 @@ async fn a_judge_stored_after_its_request_timed_out_ends_without_a_restart() {
                 deadline_seconds: deadline,
                 ..submission(request_id, &[])
             };
-            gate.shut_after("create_task", true);
+            gate.shut_after("store_task", true);
             let late = engine.judge(request(), None, &OwnerScope::All).await;
             assert!(late.is_err_and(|e| e.is_storage_timeout()), "{case}");
             gate.open();

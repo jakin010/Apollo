@@ -5,7 +5,7 @@ use apollo_domain::cancel::CancelToken;
 use apollo_domain::subject::Subject;
 use apollo_storage::{Fence, StorageError, TaskSpec};
 
-use super::fixture::{TOKEN, lease};
+use super::fixture::{TOKEN, held};
 use crate::admission::Admission;
 use crate::error::EngineError;
 use crate::runner::judge_run::JudgeRun;
@@ -34,7 +34,7 @@ async fn a_policy_that_is_missing_or_unreadable_is_named_by_its_revision_and_nev
                 revision,
                 Some("profiles"),
                 revision,
-                Some(&lease()),
+                Some(&held()),
             )
             .await;
             let task = store.get_task(revision).await.unwrap().unwrap();
@@ -64,8 +64,6 @@ async fn a_policy_that_is_missing_or_unreadable_is_named_by_its_revision_and_nev
                 "{message}"
             );
             assert!(!format!("{message} {error:?}").contains(MARKER));
-            // The claim says the same, so the run gets to fail the task.
-            assert!(run.missing_model().await.is_err());
         }
     })
     .await;
@@ -89,7 +87,7 @@ async fn a_screened_judge_without_a_subject_secret_is_refused_and_not_judged() {
             "t",
             Some("profiles"),
             &revision,
-            Some(&lease()),
+            Some(&held()),
         )
         .await;
         let task = store.get_task("t").await.unwrap().unwrap();
@@ -134,7 +132,7 @@ async fn debug_of_a_screened_judge_shows_nothing_of_its_subject() {
         "t",
         Some("profiles"),
         &revision,
-        Some(&lease()),
+        Some(&held()),
     )
     .await;
     let task = store.get_task("t").await.unwrap().unwrap();

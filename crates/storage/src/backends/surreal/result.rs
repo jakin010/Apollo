@@ -14,12 +14,11 @@ use crate::error::Result;
 use crate::ext::{IndexedResultsExt, UnitExt};
 use crate::store::ResultStore;
 
-/// Whether a task takes the writes of a run: it hasn't finished, and its claim
-/// is `$fence`. When that is `NONE`, it only must not be deleted.
+/// Whether a task takes the writes of a run: it is held, by the claim `$fence`
+/// unless that is `NONE`.
 macro_rules! takes_writes {
     () => {
-        "(IF $fence = NONE { state != 'deleted' }
-          ELSE { claim = $fence AND state IN ['queued', 'processing'] })"
+        "state = 'processing' AND ($fence = NONE OR claim = $fence)"
     };
 }
 pub(super) use takes_writes;
@@ -132,7 +131,10 @@ impl ResultStore for SurrealStorage {
             .take_rows(0)?;
         let mut results = rows
             .into_iter()
-            .map(ResultRow::into_result)
+            .map(|row| {
+                row.into_result()
+                    .map_err(|e| e.while_reading(task_id, "result"))
+            })
             .collect::<Result<Vec<_>>>()?;
         results.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(results)

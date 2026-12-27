@@ -25,6 +25,7 @@ use crate::store::{
     BlocklistStore, CacheStore, LeaseStore, LineStore, OutboxStore, ResultStore, SampleStore,
     TaskInputStore, TaskStore,
 };
+use crate::testing::StorageTestExt;
 use crate::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
 
 /// A database file, removed with the returned directory.
@@ -158,6 +159,7 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
     );
 
     // A finished step and a scan checkpoint, under the claim.
+    store.hold_plain("task-1", Fence::Claim("first")).await;
     let general = slot("general");
     assert!(
         store
@@ -367,6 +369,7 @@ async fn a_cancel_applies_only_to_an_active_task() {
         .await
         .unwrap();
     assert_eq!(claimable[0].state, TaskState::Cancelled);
+    store.hold_plain("task-1", Fence::Claim("t1")).await;
     assert_eq!(
         store
             .finish_task(
@@ -397,6 +400,7 @@ async fn a_cancel_applies_only_to_an_active_task() {
 
     // A finished task is never marked.
     create(&store, "task-2", "t2").await;
+    store.hold_plain("task-2", Fence::Claim("t2")).await;
     assert_eq!(
         store
             .finish_task(
@@ -445,6 +449,7 @@ async fn only_a_claim_never_handed_back_counts_an_attempt() {
     assert_eq!(store.get_task("task-1").await.unwrap().unwrap().attempts, 1);
 
     // A finished task isn't claimed.
+    store.hold_plain("task-1", Fence::Claim("third")).await;
     assert_eq!(
         store
             .finish_task(
@@ -552,6 +557,7 @@ async fn an_untied_local_file_is_tied_to_the_main_that_opens_the_file_also_after
             .unwrap();
     }
     let done = Finish::new(TaskState::Completed);
+    store.hold_plain("finished", Fence::Unchecked).await;
     let finished = store.finish_task("finished", Fence::Unchecked, Delivery::Off, &done);
     assert_eq!(finished.await.unwrap(), Finished::Written);
     // Form 1 has no number.

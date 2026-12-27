@@ -10,9 +10,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::MediaKind;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, SkipReason, StepState, Task, TaskState, WorkClass};
-use apollo_domain::{ErrorKind, MediaKind};
 use apollo_storage::store::Storage;
 
 use crate::lifecycle::Engine;
@@ -99,30 +99,28 @@ fn steps(task: &Task) -> BTreeMap<String, StepState> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finish_that_keeps_failing_fails_the_task_and_sends_one_finished_event() {
+async fn a_finish_that_keeps_failing_gives_the_task_back_and_it_completes_with_one_event() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let name = scratch.name();
         let (config, _folders) = config(scratch, CLASSIFY);
         // The database drops the connection each time the task's finish is
         // written, as often as the run is tried.
         let failing = FailFinish::new(scratch.store(), 3);
+        let failures = Arc::clone(&failing.failures);
         let sink = Arc::new(Recorder::default());
         let engine = handle(config, Arc::new(failing), Some(Arc::clone(&sink)));
+        engine.recover().await.unwrap();
 
         let task = classify(&engine, "classify", MediaKind::Image, ppm(8, 8, 1)).await;
 
-        assert_eq!(task.state, TaskState::Failed, "{name}");
-        let error = task.error.expect("the run's error");
-        assert_eq!(error.kind, ErrorKind::Internal);
-        assert!(error.message.contains("Connection reset"), "{error:?}");
-        assert_eq!(
-            sink.finished(&task.id),
-            [TaskState::Failed],
-            "{name}: one finished event, for the failed task"
-        );
+        assert_eq!(task.state, TaskState::Completed, "{name}: {task:?}");
+        assert_eq!(failures.load(Ordering::SeqCst), 0, "{name}");
+        assert_eq!(scratch.attempts(&task.id).await, 0, "{name}");
+        assert_eq!(sink.finished(&task.id), [TaskState::Completed], "{name}");
         let pending = scratch.store().pending_events().await.unwrap();
         assert!(pending.is_empty(), "nothing left pending: {pending:?}");
         assert_eq!(engine.inspect().in_flight(), 0);
+        engine.shutdown().await;
     })
     .await;
 }
@@ -185,18 +183,20 @@ async fn a_result_that_cant_be_stored_is_run_again_before_the_task_completes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_result_that_never_stores_fails_the_task_with_the_stores_error() {
+async fn a_result_that_cant_be_stored_in_any_try_of_a_run_fails_nothing() {
     let scratch = Scratch::sqlite().await;
     let (engine, gate, _folders) = stalled(&scratch, CLASSIFY);
-    gate.fail_call("write_batch", 1, usize::MAX);
+    engine.recover().await.unwrap();
+    // Every try of the first run, and two of the next one.
+    gate.fail_call("write_batch", 1, 5);
 
     let task = classify(&engine, "classify", MediaKind::Image, ppm(8, 8, 1)).await;
 
-    assert_eq!(task.state, TaskState::Failed, "{task:?}");
-    let error = task.error.as_ref().expect("the run's error");
-    assert_eq!(error.kind, ErrorKind::Internal);
-    assert!(error.message.contains("Connection reset"), "{error:?}");
+    assert_eq!(task.state, TaskState::Completed, "{task:?}");
+    assert_eq!(steps(&task)["vit"], StepState::Done, "{task:?}");
+    assert_eq!(scratch.attempts(&task.id).await, 0);
     assert_eq!(engine.inspect().in_flight(), 0);
+    engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

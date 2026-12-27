@@ -28,7 +28,7 @@ use apollo_storage::store::{
 };
 use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError, TaskLease};
 
-/// A store whose `create_task` waits until the test lets it go (one permit of
+/// A store whose `store_task` waits until the test lets it go (one permit of
 /// `release` per write), and fails it when `fail` is set. Everything else goes
 /// to `inner`.
 pub struct HeldCreate {
@@ -56,17 +56,17 @@ impl TaskStore for HeldCreate {
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
         pin: Option<&str>,
     ) -> Result<(), StorageError> {
-        // One permit per write: consumed, not returned.
-        self.release.acquire().await.unwrap().forget();
-        if self.fail {
-            return Err(StorageError::Surreal("create failed".into()));
-        }
         self.inner.create_task(task, input, judge, lease, pin).await
     }
     async fn store_task(
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
         lease: Option<&TaskLease<'_>>,
     ) -> Result<Duration, StorageError> {
+        // One permit per write: consumed, not returned.
+        self.release.acquire().await.unwrap().forget();
+        if self.fail {
+            return Err(StorageError::Surreal("create failed".into()));
+        }
         self.inner.store_task(task, input, judge, new, lease).await
     }
     async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {

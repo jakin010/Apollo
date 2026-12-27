@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apollo_domain::judgement::{
     Coverage, JudgedLabel, JudgedSet, Judgement, ReviewEntry, ReviewLabel, SetAbout, SetKind,
@@ -31,6 +31,7 @@ use crate::testing;
 use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::stalled::{StallGate, Stalled};
+use crate::testing::until;
 use crate::uploads::Uploads;
 
 pub(super) const NODE: &str = "node-a";
@@ -138,6 +139,7 @@ pub(super) async fn plant_judge(
 ) {
     testing::plant_judge(store, id, Some("spam"), revision, None).await;
     if !results.is_empty() {
+        store.hold_plain(id, Fence::Unchecked).await;
         let wrote = store.write_batch(id, Fence::Unchecked, results).await;
         assert!(wrote.unwrap(), "the results of `{id}` were not written");
     }
@@ -157,6 +159,7 @@ pub(super) async fn plant_judged(
 
 /// Ends the task `id`, which nobody holds, with `finish`.
 pub(super) async fn finish_judge(store: &dyn Storage, id: &str, finish: &Finish) {
+    store.hold_plain(id, Fence::Unchecked).await;
     let finished = store
         .finish_task(id, Fence::Unchecked, Delivery::Off, finish)
         .await
@@ -262,18 +265,6 @@ pub(super) fn stalled(inner: Arc<dyn Storage>, shared: bool) -> (Arc<dyn Storage
         Stalled::new(inner)
     };
     (Arc::new(store), gate)
-}
-
-/// Waits up to 30 seconds for `done`.
-pub(super) async fn until(mut done: impl AsyncFnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done().await {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    true
 }
 
 pub(super) async fn state(store: &dyn Storage, id: &str) -> TaskState {

@@ -55,7 +55,8 @@ struct Gate {
     held_calls: tokio::sync::watch::Sender<Vec<&'static str>>,
     /// Calls of this name (for this model, if one is named) that go through,
     /// then calls that fail (see [`StallGate::fail_call`]).
-    failing: std::sync::Mutex<Option<Failing>>,
+    /// At most one for each call.
+    failing: std::sync::Mutex<Vec<Failing>>,
 }
 
 /// Which calls a [`Stalled`] store fails (see [`StallGate::fail_call`]).
@@ -135,20 +136,25 @@ impl StallGate {
     }
     /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
     /// `cache_lookup_many`, `passthrough`, `revision`, `results`, `waiting`,
-    /// `take` or `nodes`) through, then fail the `fail` after them, as when the database drops the
-    /// connection.
+    /// `take`, `free`, `renew`, `nodes` or `put_node`) through, then fail the
+    /// `fail` after them, as when the database drops the connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
-        *self.0.failing.lock().unwrap() = Some(Failing {
+        self.fail(Failing {
             call,
             model: None,
             pass,
             fail,
         });
     }
+    fn fail(&self, failing: Failing) {
+        let mut all = self.0.failing.lock().unwrap();
+        all.retain(|other| other.call != failing.call);
+        all.push(failing);
+    }
     /// [`StallGate::fail_call`] for the `write_batch` calls holding a result
     /// of `model` only; batches of other models' results are stored.
     pub fn fail_results_of(&self, model: &'static str, pass: usize, fail: usize) {
-        *self.0.failing.lock().unwrap() = Some(Failing {
+        self.fail(Failing {
             call: "write_batch",
             model: Some(model),
             pass,
@@ -166,6 +172,25 @@ impl Drop for StallGate {
     }
 }
 
+impl Gate {
+    /// Whether the call `name` fails, one more of it gone.
+    fn fails(&self, name: &str, models: &[&str]) -> bool {
+        let mut failing = self.failing.lock().unwrap();
+        match failing.iter_mut().find(|f| f.call == name) {
+            Some(f) if f.model.is_some_and(|m| !models.contains(&m)) => false,
+            Some(f) if f.pass > 0 => {
+                f.pass -= 1;
+                false
+            }
+            Some(f) if f.fail > 0 => {
+                f.fail -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Stalled {
     pub fn new(inner: Arc<dyn Storage>) -> (Self, StallGate) {
         let (open, _) = tokio::sync::watch::channel(true);
@@ -176,7 +201,7 @@ impl Stalled {
             looks: std::sync::Mutex::default(),
             shut_after: std::sync::Mutex::new(None),
             held_calls: tokio::sync::watch::channel(Vec::new()).0,
-            failing: std::sync::Mutex::new(None),
+            failing: std::sync::Mutex::default(),
         });
         let stalled = Self {
             inner,
@@ -243,19 +268,7 @@ impl Stalled {
         call: impl std::future::Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
         self.record(line);
-        let fails = match &mut *self.gate.failing.lock().unwrap() {
-            Some(f) if f.call != name || f.model.is_some_and(|m| !models.contains(&m)) => false,
-            Some(f) if f.pass > 0 => {
-                f.pass -= 1;
-                false
-            }
-            Some(f) if f.fail > 0 => {
-                f.fail -= 1;
-                true
-            }
-            _ => false,
-        };
-        if fails {
+        if self.gate.fails(name, models) {
             return Err(StorageError::Surreal("Connection reset".into()));
         }
         self.answer(name, call).await
@@ -578,13 +591,15 @@ impl LineStore for Stalled {
             .await
     }
     async fn renew(&self, held: &[Held], ttl: Duration) -> Result<Vec<Renewed>, StorageError> {
-        self.call("renew", self.inner.renew(held, ttl)).await
+        self.failable("renew", "renew", &[], self.inner.renew(held, ttl))
+            .await
     }
     async fn start(&self, id: &str, token: &str) -> Result<bool, StorageError> {
         self.call("start", self.inner.start(id, token)).await
     }
     async fn free(&self, id: &str, token: &str, freed: &Freed) -> Result<FreeEnd, StorageError> {
-        self.call("free", self.inner.free(id, token, freed)).await
+        self.failable("free", "free", &[], self.inner.free(id, token, freed))
+            .await
     }
     async fn move_claim(
         &self, id: &str, token: &str, lease: &TaskLease<'_>,
@@ -664,7 +679,8 @@ impl LineStore for Stalled {
 #[async_trait::async_trait]
 impl NodeStore for Stalled {
     async fn put_node(&self, node: &Node) -> Result<bool, StorageError> {
-        self.call("put_node", self.inner.put_node(node)).await
+        self.failable("put_node", "put_node", &[], self.inner.put_node(node))
+            .await
     }
     async fn join_node(&self, node: &Node) -> Result<(), StorageError> {
         self.call("join_node", self.inner.join_node(node)).await

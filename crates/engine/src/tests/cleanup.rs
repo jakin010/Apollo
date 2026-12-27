@@ -3,22 +3,19 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use apollo_config::Config;
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::{ErrorKind, Input, MediaKind};
+use apollo_storage::Lease;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Lease};
 
 use crate::lifecycle::Engine;
 use crate::testing::config::{CLASSIFY, config_in};
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::ppm;
 use crate::testing::store::Scratch;
-
-const LONG: Duration = Duration::from_secs(60);
 
 /// The handle over [`CLASSIFY`] on `scratch`'s database, its folders those
 /// of `folders`.
@@ -43,41 +40,6 @@ async fn plant(
         kind: MediaKind::Image,
     };
     store.create_plain(&task, input, lease).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_task_that_crashed_its_holders_too_often_is_failed_at_recovery() {
-    let scratch = Scratch::sqlite().await;
-    let (_, folders) = TinyLive::new("").into_shared();
-    let engine = handle(&folders, &scratch);
-    let store = scratch.store();
-    let upload = engine.inspect().stage(&ppm(8, 8, 1));
-    let crashed = Lease::new("crashed", "gone-node", "gone-process", LONG);
-    plant(&engine, store.as_ref(), "poison", upload, Some(&crashed)).await;
-    // Three holders crashed after claiming it; this recovery is the fourth
-    // attempt.
-    for n in 1..=3 {
-        let token = format!("crash-{n}");
-        let lease = Lease::new(&token, "gone-node", "gone-process", LONG);
-        store
-            .claim_task("poison", &lease, ClaimMode::Force, LONG)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(scratch.attempts("poison").await, 3);
-
-    assert_eq!(engine.recover().await.unwrap(), 0);
-
-    let inspect = engine.inspect();
-    let task = inspect.finished("poison").await;
-    assert_eq!(task.state, TaskState::Failed);
-    let error = task.error.expect("the task's error");
-    assert_eq!(error.kind, ErrorKind::Internal);
-    assert_eq!(error.message, "task interrupted by 3 crashes; giving up");
-    assert!(inspect.results("poison").await.is_empty());
-    inspect.idle().await;
-    assert_eq!(inspect.in_flight(), 0);
 }
 
 #[tokio::test]
@@ -113,7 +75,7 @@ async fn a_task_whose_input_is_outside_the_upload_folder_fails_to_fetch_and_keep
         let store = scratch.store();
         plant(&engine, store.as_ref(), "outside", file.clone(), None).await;
 
-        assert_eq!(engine.recover().await.unwrap(), 1, "{name}");
+        assert_eq!(engine.recover().await.unwrap(), 0, "{name}");
 
         let inspect = engine.inspect();
         let task = inspect.finished("outside").await;

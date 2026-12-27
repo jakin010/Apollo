@@ -187,39 +187,17 @@ impl<'a> ScreenRun<'a> {
             .collect())
     }
 
-    /// A model of `policy` that a text of `subject` still needs and this run's
-    /// snapshot lacks. It writes nothing; the run would clear stale screens,
-    /// so a text with one needs every model again.
-    pub(super) async fn missing_model(
-        &self, policy: &Policy, subject: &Subject,
-    ) -> Result<Option<String>, EngineError> {
-        let mut texts = ScreenedText::all_of(subject, policy)?;
-        self.take_finished(&policy.screens, &mut texts).await?;
-        let mut steps = policy.screens.steps();
-        let missing = steps.find(|step| {
-            self.live.worker(step.model.as_str()).is_err()
-                && texts.iter().any(|text| !text.is_finished(step))
-        });
-        Ok(missing.map(|step| step.model.to_string()))
-    }
-
-    /// The models that the next stage of `policy`'s screens still has to run
-    /// over the texts of `subject`; none when every screen is finished. It
-    /// writes nothing, and counts a stale text as not screened, as
-    /// [`ScreenRun::missing_model`] does.
-    pub(super) async fn next_models(
+    /// The models that `policy`'s screens still have to run over the texts of
+    /// `subject`, by stage; none when every screen is finished. It writes
+    /// nothing, and counts a stale text as not screened, as the run does.
+    pub(super) async fn unfinished_models(
         &self, policy: &Policy, subject: &Subject,
     ) -> Result<Vec<String>, EngineError> {
         let mut texts = ScreenedText::all_of(subject, policy)?;
-        let plan = &policy.screens;
-        self.take_finished(plan, &mut texts).await?;
-        let next = texts
-            .iter()
-            .filter_map(|text| plan.next_stage(|name| text.screens.get(name)))
-            .min();
-        Ok(next
-            .into_iter()
-            .flat_map(|stage| &plan.stages[stage].steps)
+        self.take_finished(&policy.screens, &mut texts).await?;
+        Ok(policy
+            .screens
+            .steps()
             .filter(|step| texts.iter().any(|text| !text.is_finished(step)))
             .map(|step| step.model.to_string())
             .collect())

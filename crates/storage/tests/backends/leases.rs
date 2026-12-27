@@ -375,7 +375,7 @@ async fn a_lease_ends_on_the_database_clock() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             store.renew_claims(&[held("t1", "a1")], LONG).await.unwrap(),
-            [Renewal::Held(TaskState::Queued)],
+            [Renewal::Held(TaskState::Processing)],
             "{}",
             backend.name
         );

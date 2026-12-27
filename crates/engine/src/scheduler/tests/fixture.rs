@@ -2,27 +2,37 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use apollo_domain::plan::{Plan, Stage, Step, ValueRef};
+use apollo_domain::cancel::CancelToken;
+use apollo_domain::place::Place;
+use apollo_domain::plan::{Plan, PlanChoice, Stage, Step, ValueRef};
 use apollo_domain::privacy::SubjectSecret;
 use apollo_domain::slot::Slot;
 use apollo_domain::task::{RunProfile, StepState, Task, TaskKind, WorkClass};
 use apollo_domain::{Input, MediaKind};
 use apollo_policy::Policy;
-use apollo_storage::dto::{NewJudge, TaskInput};
+use apollo_storage::dto::{
+    FreeEnd, Freed, LineQuery, LineStart, NewTask, QueriedLine, TaskInput, WaitingTask,
+};
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Lease};
+use apollo_storage::{Holder, TaskLease};
+use async_trait::async_trait;
 
 use crate::admission::{Admission, JudgePlaces};
+use crate::error::EngineError;
 use crate::judge::SecretWatch;
 use crate::live::Live;
+use crate::maintenance::{CleanUp, OwnNode};
 use crate::runner::JudgeSecret;
-use crate::scheduler::takeover::MAX_RESUME_ATTEMPTS;
-use crate::scheduler::{RunLease, Scheduler};
-use crate::submit::Submit;
-use crate::testing::config::{CLASSIFY, JUDGED};
+use crate::scheduler::held_claims::HeldGuard;
+use crate::scheduler::line::{CanRun, Line, LineRuns, Needs, PreferredPlace, Taken};
+use crate::scheduler::run::Run;
+use crate::scheduler::run_slots::SlotCounts;
+use crate::scheduler::{HeldLease, RunSlot, RunSlots, Scheduler, Start};
+use crate::submit::{ClassifySubmission, Content, Submit};
+use crate::testing::config::CLASSIFY;
 use crate::testing::live::{TinyFolders, TinyLive};
 use crate::testing::stalled::{StallGate, Stalled};
 use crate::testing::store::Scratch;
@@ -33,6 +43,7 @@ pub(super) const NODE: &str = "node-a";
 pub(super) const OTHER_NODE: &str = "node-b";
 pub(super) const PROCESS: &str = "process-1";
 pub(super) const LONG: Duration = Duration::from_secs(60);
+const DAY: Duration = Duration::from_hours(24);
 
 /// The tiny vit's snapshot with the plan `classify` (and `extra` config),
 /// shared, and its folders.
@@ -61,17 +72,55 @@ pub(super) fn scheduler(
 }
 
 /// A submission that stores its tasks through `store` and hands them to
-/// `scheduler`, sharing its admission.
+/// `scheduler`, under its counts.
 pub(super) fn submit_to(store: &Arc<dyn Storage>, live: &Live, scheduler: &Scheduler) -> Submit {
     Submit::new(
         Arc::clone(store),
         Uploads::from_config(&live.config),
-        scheduler.admission().clone(),
+        Arc::clone(scheduler.line_counts()),
         NODE,
         PROCESS,
         LONG,
         Arc::new(scheduler.clone()),
     )
+}
+
+/// A scheduler on `store` and a submission that hands it the tasks it
+/// stores, sharing one admission.
+pub(super) fn submit_and_scheduler(
+    store: &Arc<dyn Storage>, live: &Arc<Live>,
+) -> (Submit, Scheduler) {
+    let admission = Admission::default();
+    let uploads = Uploads::from_config(&live.config);
+    let scheduler = Scheduler::new(
+        Arc::clone(store),
+        Arc::clone(live),
+        admission,
+        uploads.dir().to_path_buf(),
+        NODE,
+        PROCESS,
+        LONG,
+    );
+    (submit_to(store, live, &scheduler), scheduler)
+}
+
+/// The plan `classify` over an upload staged for `submit`.
+pub(super) async fn image_submission(submit: &Submit) -> ClassifySubmission {
+    let staged = submit
+        .uploads()
+        .stage(MediaKind::Image, ppm(1))
+        .await
+        .unwrap();
+    ClassifySubmission {
+        plan: PlanChoice::Named("classify".into()),
+        content: Content::Data(staged),
+        profile: RunProfile::Normal,
+        class: WorkClass::Interactive,
+        request_id: None,
+        metadata: BTreeMap::new(),
+        expected_blake3: None,
+        expected_size: None,
+    }
 }
 
 /// A binary PPM image the tiny vit classifies.
@@ -82,8 +131,8 @@ pub(super) fn ppm(seed: u32) -> Vec<u8> {
 }
 
 /// Stores the plan `classify` of `live` as a revision, and the task `id`
-/// running it over an upload, claimed with `lease` (none: nobody holds it)
-/// and pinned to `pin`.
+/// running it over an upload, held with `lease` (none: it waits) and
+/// pinned to `pin`.
 pub(super) async fn plant(
     store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, lease: Option<&Lease<'_>>,
     pin: Option<&str>,
@@ -110,7 +159,7 @@ pub(super) async fn plant_bulk(
         class: WorkClass::Bulk,
         ..Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None)
     };
-    plant_task(store, folders, task, None, lease, None).await
+    plant_task(store, folders, task, DAY, lease, None).await
 }
 
 /// Stores the plan `plan` of `live` and returns its revision.
@@ -128,7 +177,7 @@ pub(super) async fn plant_revision(
     lease: Option<&Lease<'_>>, pin: Option<&str>,
 ) -> Task {
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    plant_task(store, folders, task, None, lease, pin).await
+    plant_task(store, folders, task, DAY, lease, pin).await
 }
 
 /// [`plant_plan`] for a task nobody holds that has to finish within
@@ -139,22 +188,15 @@ pub(super) async fn plant_due(
 ) -> Task {
     let revision = put_plan(store, live, plan).await;
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
-    let secret = SubjectSecret::for_try();
-    let due = NewJudge {
-        subject_key_hash: secret.subject_key_hash("user-1"),
-        secret_id: secret.id().clone(),
-        deadline,
-        refs: Vec::new(),
-    };
-    plant_task(store, folders, task, Some(&due), None, None).await;
+    plant_task(store, folders, task, deadline, None, None).await;
     let task = store.get_task(id).await.unwrap().unwrap();
     assert!(task.deadline_at.is_some(), "{id} has no deadline");
     task
 }
 
-/// Stores `task` over an upload, with the deadline of `judge`.
+/// Stores `task` over an upload, to end within `max_wait`.
 async fn plant_task(
-    store: &dyn Storage, folders: &TinyFolders, task: Task, judge: Option<&NewJudge>,
+    store: &dyn Storage, folders: &TinyFolders, task: Task, max_wait: Duration,
     lease: Option<&Lease<'_>>, pin: Option<&str>,
 ) -> Task {
     let path = uploads(folders).join(format!("{}.ppm", task.id));
@@ -163,48 +205,208 @@ async fn plant_task(
         path,
         kind: MediaKind::Image,
     };
+    let new = NewTask {
+        place: task.place.clone(),
+        run_on: None,
+        max_wait,
+        head_start: Duration::ZERO,
+        pin: pin.map(str::to_string),
+    };
     store
-        .create_task(&task, &TaskInput::new(input), judge, lease, pin)
+        .store_task(
+            &task,
+            &TaskInput::new(input),
+            None,
+            &new,
+            lease.map(Lease::as_stored).as_ref(),
+        )
         .await
         .unwrap();
     task
 }
 
-/// Another node takes the claim on `id` over.
-pub(super) async fn take_over(store: &dyn Storage, id: &str) {
-    let other = Lease::new("other", OTHER_NODE, PROCESS, LONG);
-    let claim = store
-        .claim_task(id, &other, ClaimMode::Force, Duration::from_secs(600))
-        .await
-        .unwrap();
-    assert!(claim.is_some(), "{id} can't be taken over");
+/// The task `id`, held elsewhere, goes back into the line and another main
+/// takes it: every claim it had is gone.
+pub(super) async fn take_over(scratch: &Scratch, id: &str) {
+    scratch.expire_lease(id, Duration::from_secs(1)).await;
+    let store = scratch.store();
+    let claims = store.lapsed(None, 10).await.unwrap().tasks;
+    let claim = claims.into_iter().find(|t| t.claim.task_id == id);
+    let claim = claim.expect("a lapsed claim").claim;
+    let freed = Freed::lapsed(claim.place.clone());
+    let end = store.free(id, &claim.token, &freed).await.unwrap();
+    assert_eq!(end, FreeEnd::Freed);
+    assert!(hold(store.as_ref(), id, "other").await.is_some());
 }
 
-/// Holders crash after claiming `id`, one after the other, until the next
-/// claim is one too many.
-pub(super) async fn crash_too_often(store: &dyn Storage, id: &str) {
-    for n in 1..=MAX_RESUME_ATTEMPTS {
-        let token = format!("crash-{n}");
-        let lease = Lease::new(&token, OTHER_NODE, PROCESS, LONG);
-        let claim = store
-            .claim_task(id, &lease, ClaimMode::Force, Duration::from_secs(600))
-            .await
-            .unwrap();
-        assert_eq!(claim.expect("the claim").attempts, n);
+/// Another main takes the waiting task `id` under `token`; its attempts.
+/// `None` when it doesn't wait.
+pub(super) async fn hold(store: &dyn Storage, id: &str, token: &str) -> Option<u32> {
+    let task = waiting(store)
+        .await
+        .into_iter()
+        .find(|task| task.id == id)?;
+    let lease = Lease::new(token, OTHER_NODE, PROCESS, LONG);
+    let claim = store.take(&task, &lease.as_stored(), true).await.unwrap();
+    claim.map(|claim| claim.attempts)
+}
+
+/// The waiting tasks, those tied to a node too.
+async fn waiting(store: &dyn Storage) -> Vec<WaitingTask> {
+    let line = |place: &Place, class| QueriedLine {
+        place: place.clone(),
+        class,
+        open: true,
+        start: LineStart::Start,
+    };
+    let mut lines = Vec::new();
+    for place in [Place::Any, Place::Main] {
+        lines.extend([WorkClass::Interactive, WorkClass::Bulk].map(|class| line(&place, class)));
+    }
+    let pins = vec![NODE.to_string(), OTHER_NODE.to_string()];
+    let look = LineQuery {
+        page: 100,
+        ..LineQuery::first_page(lines, pins, Vec::new())
+    };
+    let view = store.waiting(&look).await.unwrap();
+    view.tasks
+}
+
+/// A claim that a test plants with a task.
+pub(super) struct Lease<'a> {
+    pub(super) token: &'a str,
+    holder: Holder,
+    ttl: Duration,
+}
+
+impl<'a> Lease<'a> {
+    pub(super) fn new(token: &'a str, node: &str, process: &str, ttl: Duration) -> Self {
+        Self {
+            token,
+            holder: Holder::Main {
+                name: node.into(),
+                process: process.into(),
+            },
+            ttl,
+        }
+    }
+
+    pub(super) fn as_stored(&self) -> TaskLease<'_> {
+        TaskLease {
+            token: self.token,
+            holder: &self.holder,
+            ttl: self.ttl,
+        }
     }
 }
 
-/// The run of `id`, once it waits for the slot another run holds.
-pub(super) async fn waiting_for_slot(scheduler: &Scheduler, id: &str) -> Arc<RunLease> {
-    assert_eq!(scheduler.claim_pass().await.unwrap(), [id]);
-    let slots = scheduler.run_slots();
-    assert!(
-        until(Duration::from_secs(30), || slots.snapshot().both()
-            == (1, 1, 1))
-        .await,
-        "the run never waited for a slot"
-    );
-    scheduler.run_of(id).expect("the run")
+impl Scheduler {
+    /// One look of a new line for each free slot; the tasks it started.
+    pub(crate) async fn pass(&self) -> Vec<String> {
+        let noted = Arc::new(Noted {
+            scheduler: self.clone(),
+            started: Mutex::default(),
+        });
+        let shared = &self.shared;
+        let mut line = Line::new(
+            Arc::clone(&shared.store),
+            Arc::clone(&noted) as Arc<dyn LineRuns>,
+            self.run_slots.clone(),
+            &shared.node,
+            &shared.process,
+            shared.lease_ttl,
+        );
+        line.wake_up().await;
+        std::mem::take(&mut *noted.started.lock().unwrap())
+    }
+
+    /// Its reloads and its stop write through `node`.
+    pub(crate) fn keep_node(&self, node: &Arc<OwnNode>) {
+        assert!(self.shared.own_node.set(Arc::clone(node)).is_ok());
+    }
+
+    /// One pass of a new clean-up.
+    pub(crate) async fn clean_up_once(&self) {
+        let shared = &self.shared;
+        let mut clean_up = CleanUp::new(
+            Arc::clone(&shared.store),
+            Arc::new(self.clone()),
+            self.contact(),
+            &shared.node,
+            &shared.process,
+            shared.lease_ttl,
+        );
+        clean_up.pass().await;
+    }
+
+    /// The claim `token` on `id`, whose write was sent at `sent`, held as a run
+    /// holds it.
+    pub(crate) fn hold_claim(&self, id: &str, token: &str, sent: Instant) -> HeldGuard {
+        let freed = Freed::given_back(Place::Any);
+        let lease = HeldLease::new(id, token.into(), sent, freed, CancelToken::new());
+        let entered = self.shared.claims.enter(Arc::new(lease));
+        entered.expect("the scheduler stops")
+    }
+
+    /// A run of the interactive task `id` that isn't started, under the claim
+    /// `token`.
+    pub(super) fn begun(&self, id: &str, token: &str) -> Run {
+        let freed = Freed::given_back(Place::Any);
+        let lease = HeldLease::new(id, token.into(), Instant::now(), freed, CancelToken::new());
+        let models = ["vit".to_string()];
+        let run = self.begin_run(
+            &Arc::new(lease),
+            WorkClass::Interactive,
+            None,
+            Start::with_models(&models),
+        );
+        run.expect("the scheduler stops")
+    }
+}
+
+impl RunSlots {
+    /// A slot of `class`, taken as at a submit.
+    pub(crate) fn taken_for(&self, class: WorkClass) -> RunSlot {
+        let slot = self.reserve().expect("a free slot");
+        slot.into_slot(class).ok().expect("a slot of the class")
+    }
+}
+
+impl SlotCounts {
+    /// `(total, busy)` of both classes together.
+    pub(crate) fn both(self) -> (usize, usize) {
+        (self.total, self.interactive + self.bulk)
+    }
+}
+
+/// A scheduler that notes the tasks its line started.
+struct Noted {
+    scheduler: Scheduler,
+    started: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl LineRuns for Noted {
+    async fn can_run(&self, task: &WaitingTask, needs: &mut Needs) -> Result<CanRun, EngineError> {
+        LineRuns::can_run(&self.scheduler, task, needs).await
+    }
+
+    fn takes_work(&self) -> bool {
+        self.scheduler.takes_work()
+    }
+
+    async fn stopped(&self) {
+        LineRuns::stopped(&self.scheduler).await;
+    }
+
+    fn preferred(&self) -> Vec<PreferredPlace> {
+        self.scheduler.preferred()
+    }
+
+    fn run(&self, taken: Taken) {
+        self.started.lock().unwrap().push(taken.task.id.clone());
+        LineRuns::run(&self.scheduler, taken);
+    }
 }
 
 /// Waits up to `limit` for `done`.
@@ -282,66 +484,15 @@ pub(super) fn crashed() -> Lease<'static> {
     Lease::new(CRASHED, OTHER_NODE, "process-0", LONG)
 }
 
-/// The pin's grace of a scheduler with a [`LONG`] lease, and a minute.
-pub(super) const PAST_THE_GRACE: Duration = Duration::from_secs(60 * 10 + 60);
-
 /// A scheduler for `node` that has been in touch with the database for a
-/// whole lease: its passes take lapsed leases over.
+/// whole lease: its clean-up frees lapsed claims.
 pub(super) fn settled(
     store: Arc<dyn Storage>, live: &Arc<Live>, folders: &TinyFolders, node: &str,
 ) -> Scheduler {
     let scheduler = scheduler(store, live, folders, node, LONG);
-    scheduler.connected_since(Instant::now() - LONG);
+    scheduler.contact().connected_since(Instant::now() - LONG);
     assert!(scheduler.settled());
     scheduler
-}
-
-/// Takes the only place for work of each of `classes`, as the running tasks
-/// `interactive` and `bulk`.
-pub(super) fn fill(admission: &Admission, live: &Live, classes: &[WorkClass]) {
-    for &class in classes {
-        let place = admission.admit(live, class, &[]).unwrap();
-        admission.hold(class.as_str(), place);
-    }
-}
-
-/// A snapshot of `config` with one place for each class of work.
-pub(super) fn one_place_each(config: &str) -> (Arc<Live>, TinyFolders) {
-    let mut tiny = TinyLive::new(&format!("[app]\nmax_pending = 1\n{config}"));
-    tiny.live.max_pending_bulk = 1;
-    tiny.into_shared()
-}
-
-/// Stores the task `id` of `class`, running `live`'s plan `classify`, whose
-/// holder crashed and whose lease lapsed a second ago: within the grace.
-pub(super) async fn plant_lapsed(
-    scratch: &Scratch, live: &Live, folders: &TinyFolders, id: &str, class: WorkClass,
-) {
-    let store = scratch.store();
-    match class {
-        WorkClass::Interactive => {
-            plant(store.as_ref(), live, folders, id, Some(&crashed()), None).await
-        }
-        WorkClass::Bulk => plant_bulk(store.as_ref(), live, folders, id, Some(&crashed())).await,
-    };
-    scratch.expire_lease(id, Duration::from_secs(1)).await;
-}
-
-/// The revision a [`plant_lapsed_judge`] task names, which isn't stored.
-const POLICY: &str = "policy-1";
-
-/// A snapshot whose judge `profiles` has one place, and whose plan `classify`
-/// runs the tiny vit.
-pub(super) fn one_judge_place() -> (Arc<Live>, TinyFolders) {
-    TinyLive::new(&format!("{JUDGED}\nmax_queued = 1\n")).into_shared()
-}
-
-/// Stores the task `id` of `judge`, whose holder crashed and whose lease
-/// lapsed `ago`.
-pub(super) async fn plant_lapsed_judge(scratch: &Scratch, id: &str, judge: &str, ago: Duration) {
-    let store = scratch.store();
-    plant_judge(store.as_ref(), id, Some(judge), POLICY, Some(&crashed())).await;
-    scratch.expire_lease(id, ago).await;
 }
 
 /// The subject secret `secret(fill)` of an instance and its watch, after the
@@ -362,13 +513,6 @@ pub(super) fn judging(
     scheduler.with_judge_secret(Some(JudgeSecret::new(secret, watch)))
 }
 
-/// Takes one place of the judge `profiles`, as the running task `judge`.
-pub(super) fn fill_judge(admission: &Admission, live: &Live) {
-    let name = "profiles".parse().unwrap();
-    let judge = live.judges.get(&name).unwrap();
-    admission.hold("judge", admission.admit_judge(live, &name, &judge).unwrap());
-}
-
 /// The places of the judge `profiles`.
 pub(super) fn places(scheduler: &Scheduler) -> JudgePlaces {
     let taken = scheduler.admission().taken();
@@ -379,11 +523,6 @@ pub(super) fn places(scheduler: &Scheduler) -> JudgePlaces {
 pub(super) fn misses(live: &Live) -> u64 {
     let judge = live.judges.get(&"profiles".parse().unwrap()).unwrap();
     judge.cell.deadline_misses()
-}
-
-/// The unfinished tasks of the judge `profiles`.
-pub(super) fn judged(scheduler: &Scheduler) -> usize {
-    places(scheduler).held
 }
 
 /// Stores `policy`, and the task `id` of the judge `profiles` over the field
@@ -397,7 +536,14 @@ pub(super) async fn plant_pinned_judge(
         .put_revision(&revision, json.as_bytes())
         .await
         .unwrap();
-    plant_judge(store, id, Some("profiles"), &revision, lease).await;
+    plant_judge(
+        store,
+        id,
+        Some("profiles"),
+        &revision,
+        lease.map(Lease::as_stored).as_ref(),
+    )
+    .await;
 }
 
 /// The policy of `live`'s judge `profiles`, screening with `models` one after

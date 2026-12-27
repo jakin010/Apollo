@@ -318,16 +318,17 @@ pub(super) const SECOND: Duration = Duration::from_secs(1);
 
 /// The row of the waiting task `id`, which anyone may run.
 pub(super) async fn row(store: &dyn Storage, id: &str) -> WaitingTask {
-    let line = |class| QueriedLine {
-        place: Place::Any,
+    let line = |place: &Place, class| QueriedLine {
+        place: place.clone(),
         class,
         open: true,
         start: LineStart::Start,
     };
-    let lines = [WorkClass::Interactive, WorkClass::Bulk].map(line);
+    let of = |place| [WorkClass::Interactive, WorkClass::Bulk].map(|class| line(place, class));
+    let lines = [of(&Place::Any), of(&Place::Main)].concat();
     let look = LineQuery {
         page: 100,
-        ..LineQuery::first_page(lines.to_vec(), Vec::new(), Vec::new())
+        ..LineQuery::first_page(lines, Vec::new(), Vec::new())
     };
     let tasks = store.waiting(&look).await.unwrap().tasks;
     tasks.into_iter().find(|task| task.id == id).unwrap()

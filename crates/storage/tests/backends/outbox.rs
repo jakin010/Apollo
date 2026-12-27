@@ -352,7 +352,7 @@ async fn a_finish_under_a_stale_cleared_or_missing_claim_writes_nothing() {
         }
         for id in ["t1", "t2"] {
             let task = store.get_task(id).await.unwrap().unwrap();
-            assert_eq!(task.state, TaskState::Queued, "{}: {id}", backend.name);
+            assert_eq!(task.state, TaskState::Processing, "{}: {id}", backend.name);
             assert_eq!(task.finished_at, None, "{}: {id}", backend.name);
             assert_eq!(task.threshold_version, None, "{}: {id}", backend.name);
         }
@@ -435,7 +435,7 @@ async fn a_finish_whose_event_is_refused_writes_no_state() {
             .await;
         assert!(result.is_err(), "{}: {result:?}", backend.name);
         let task = backend.store.get_task("t1").await.unwrap().unwrap();
-        assert_eq!(task.state, TaskState::Queued, "{}", backend.name);
+        assert_eq!(task.state, TaskState::Processing, "{}", backend.name);
         assert_eq!(task.finished_at, None, "{}", backend.name);
         assert_eq!(changes(&backend, "t1").await.0, before, "{}", backend.name);
         assert!(

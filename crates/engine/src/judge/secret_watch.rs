@@ -97,6 +97,16 @@ impl SecretWatch {
             .await;
     }
 
+    /// Ends once the database isn't seen to accept this instance's secret, at
+    /// once if it doesn't.
+    pub(crate) async fn refused(&self) {
+        let mut seen = self.seen.subscribe();
+        // As in `accepted`.
+        let _ = seen
+            .wait_for(|seen| seen.stored.as_ref() != Some(&self.id))
+            .await;
+    }
+
     /// Waits for `read`, the stored id, and keeps it. Logs a change, and the
     /// first of several failures.
     async fn answer(

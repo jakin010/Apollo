@@ -7,10 +7,10 @@ use apollo_domain::plan::PlanChoice;
 use apollo_domain::subject::{
     AttributeValue, PartContent, ReadState, Subject, SubjectField, SubjectPart,
 };
-use apollo_domain::task::{RunProfile, TaskKind, TaskState, WorkClass};
+use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState, WorkClass};
 use apollo_domain::{Input, Label, Url};
 use apollo_policy::Policy;
-use apollo_storage::dto::{OwnerScope, RequestMatch, TaskSpec};
+use apollo_storage::dto::{Freed, OwnerScope, RequestMatch, TaskSpec};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, StorageError};
@@ -18,6 +18,7 @@ use apollo_storage::{Delivery, Fence, Finished, StorageError};
 use crate::error::{EngineError, Overload};
 use crate::judge::SecretWatch;
 use crate::live::{LabelState, Live};
+use crate::scheduler::Start;
 use crate::submit::{
     Claim, Classified, ClassifySubmission, Content, JudgeSubmission, RunsSubmitted, Submit,
 };
@@ -29,6 +30,7 @@ use crate::testing::store::Scratch;
 use crate::testing::{
     StallGate, Stalled, Unrun, WAIT, judging, plant_judge, plant_source, secret, wait_within,
 };
+use crate::uploads::Uploads;
 
 /// Added to [`JUDGED`]: small limits, and a model on the database list `abuse`.
 const LIMITS: &str = r#"
@@ -97,7 +99,7 @@ fn vit_labels_from_repo(config: &mut Config) {
 
 /// An instance that takes `alice`'s judges.
 struct Node {
-    live: Live,
+    live: Arc<Live>,
     submit: Submit,
     // The folders its config names.
     _tiny: TinyLive,
@@ -119,13 +121,12 @@ impl Node {
         });
         let secret = secret(fill);
         let watch = SecretWatch::new(secret.id().clone(), Arc::clone(&store), "node", WAIT);
-        let submit = Unrun::submit_to(store).with_judges(
-            Some(secret),
-            Some(Arc::new(watch)),
-            Arc::default(),
-        );
+        let live = Arc::new(live.unwrap());
+        let uploads = Uploads::from_config(&live.config);
+        let submit = Unrun::AtOnce.submit_under(store, Arc::clone(&live), uploads);
+        let submit = submit.with_judges(Some(secret), Some(Arc::new(watch)), Arc::default());
         Self {
-            live: live.unwrap(),
+            live,
             submit,
             _tiny: tiny,
         }
@@ -154,11 +155,14 @@ impl Node {
             .await
     }
 
-    /// The places the judge `profiles` takes.
+    /// The unfinished tasks of the judge `profiles`, as this node counts them.
     fn places(&self) -> usize {
-        let taken = self.submit.admission.taken();
-        assert!(taken.in_flight <= 1 && taken.bulk == 0);
-        taken.of_judge(&"profiles".parse().unwrap()).held
+        let numbers = self.submit.counts.numbers();
+        numbers.map_or(0, |numbers| {
+            assert_eq!((numbers.interactive, numbers.bulk), (0, 0));
+            let profiles = numbers.judges.get(&"profiles".parse().unwrap());
+            profiles.map_or(0, |judge| judge.unfinished)
+        })
     }
 }
 
@@ -351,7 +355,8 @@ async fn a_request_id_with_other_content_conflicts_naming_the_kind_that_holds_it
         let node = Node::new(scratch.store(), "1");
         node.judge(keyed("judged")).await.unwrap();
         let classified = node.classify("classified").await.unwrap();
-        assert_eq!(classified.claim.unwrap().deadline_in, None);
+        let max_wait = Some(Duration::from_secs(24 * 3600));
+        assert_eq!(classified.claim.unwrap().ends_in, max_wait);
 
         let mut other = keyed("judged");
         other.subject.fields[0].text = "another bio".into();
@@ -426,7 +431,8 @@ async fn a_repeat_under_another_secret_is_refused_for_good_only_once_that_secret
             assert_eq!(unavailable(old.judge(request).await), differs("1", "2"));
         }
         assert_eq!(stored(&*store).await, 2, "{}", scratch.name());
-        assert_eq!((old.places(), new.places()), (1, 1));
+        // The new instance counted the first task as well: both wait.
+        assert_eq!((old.places(), new.places()), (1, 2));
     })
     .await;
 }
@@ -446,7 +452,7 @@ async fn racing(
     let (stalled, gate) = Stalled::new(inner);
     let store: Arc<dyn Storage> = Arc::new(stalled);
     let (a, b) = (Node::new(Arc::clone(&store), "1"), Node::new(store, "1"));
-    gate.hold_call("create_task");
+    gate.hold_call("store_task");
     let (first, second, ()) = tokio::join!(a.judge(keyed("r")), other(&b), async {
         until_calls(&gate, calls).await;
         gate.release_call();
@@ -454,7 +460,7 @@ async fn racing(
     assert_eq!(stored(&*scratch.store()).await, 1, "{}", scratch.name());
     match (first, second) {
         (Ok(first), other) if !first.existing => {
-            assert_eq!(b.submit.admission.taken().in_flight + b.places(), 0);
+            assert_eq!(b.places(), 0);
             (first, other)
         }
         (other, Ok(second)) if !second.existing => {
@@ -466,8 +472,8 @@ async fn racing(
 }
 
 /// The calls of a judge without sources: the stored key id, the look for the
-/// `request_id`, the revision and the task.
-const JUDGE_CALLS: usize = 4;
+/// `request_id`, three counts, the revision and the task.
+const JUDGE_CALLS: usize = 7;
 
 #[tokio::test]
 async fn requests_racing_for_one_request_id_make_one_task_and_the_other_reads_the_same_table() {
@@ -512,7 +518,7 @@ async fn a_request_whose_id_is_taken_under_a_secret_accepted_meanwhile_is_unavai
         let (stalled, gate) = Stalled::new(scratch.store());
         let old = Node::new(Arc::new(stalled), "1");
         let new = Node::new(scratch.store(), "2");
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         let (refused, ()) = tokio::join!(old.judge(keyed("r")), async {
             until_calls(&gate, JUDGE_CALLS).await;
             let accepted = store.replace_secret_id(secret("2").id(), "n").await;
@@ -708,7 +714,7 @@ async fn a_subject_the_policy_or_a_limit_refuses_stores_nothing_and_is_not_repea
     largest.deadline_seconds = Some(3600);
     let largest = node.judge(largest).await.unwrap();
     assert_eq!(
-        largest.claim.unwrap().deadline_in,
+        largest.claim.unwrap().ends_in,
         Some(Duration::from_secs(3600))
     );
 }
@@ -823,11 +829,14 @@ async fn a_source_the_judge_cant_use_is_refused_through_the_engine_and_counted_a
         assert_eq!(stored(&*store).await, before, "{}", scratch.name());
         // No refusal kept the judge's only place.
         let accepted = engine.judge(keyed("r"), Some("alice".into()), &scope).await;
-        assert!(!accepted.unwrap().existing);
+        let accepted = accepted.unwrap();
+        assert!(!accepted.existing);
         let metrics = engine.metrics_text().await;
         let counted = format!("apollo_submissions_total{{outcome=\"invalid\"}} {refusals}");
         assert!(metrics.contains(&counted), "{metrics}");
         engine.shutdown().await;
+        // The limit counts every instance's tasks.
+        store.delete_task(&accepted.id).await.unwrap();
 
         // The same source under `partial`.
         set_policy(&mut config, &partial());
@@ -865,7 +874,7 @@ async fn a_stored_judge_has_its_policy_pinned_its_subject_its_sources_and_its_de
         let task = store.get_task(&judged.id).await.unwrap().unwrap();
         assert_eq!(
             (task.kind, task.state),
-            (TaskKind::Judge, TaskState::Queued)
+            (TaskKind::Judge, TaskState::Processing)
         );
         assert_eq!(task.judge, Some("profiles".parse().unwrap()));
         assert_eq!(task.class, WorkClass::Bulk);
@@ -877,7 +886,7 @@ async fn a_stored_judge_has_its_policy_pinned_its_subject_its_sources_and_its_de
         let left = task.deadline_at.unwrap() - task.created_at;
         assert!((115..=125).contains(&left), "{left} s");
         assert_eq!(
-            judged.claim.unwrap().deadline_in,
+            judged.claim.unwrap().ends_in,
             Some(Duration::from_secs(120))
         );
         assert!(scratch.lease(&judged.id).await.1, "{}", scratch.name());
@@ -921,7 +930,7 @@ async fn a_source_deleted_before_the_create_lands_leaves_its_ref_without_a_copy(
         let (stalled, gate) = Stalled::new(scratch.store());
         let store_held = Arc::new(stalled);
         let node = Node::new(store_held, "1");
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         let mut request = with_source("r", "gone");
         request.subject.parts.push(source_part("p3", "kept"));
         let (judged, ()) = tokio::join!(node.judge(request), async {
@@ -952,12 +961,18 @@ impl Handed {
 }
 
 impl RunsSubmitted for Handed {
-    fn run_submitted(&self, task_id: &str, claim: Claim) {
-        let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        handed.push((task_id.to_string(), claim));
+    fn start_now(&self, _task: &Task, _models: &[String]) -> Option<Start> {
+        Some(Start::unlimited())
     }
 
-    fn give_up(&self, _task_id: &str, _token: String) {}
+    fn run_submitted(&self, task: &Task, claim: Claim, _start: Start) {
+        let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        handed.push((task.id.clone(), claim));
+    }
+
+    fn give_up(&self, _task_id: &str, _token: String, _freed: Freed) {}
+
+    fn task_waits(&self) {}
 }
 
 #[tokio::test]
@@ -967,7 +982,7 @@ async fn a_judge_whose_caller_hangs_up_while_it_is_stored_is_still_stored_and_ha
         let mut node = Node::new(Arc::new(stalled), "1");
         let handed = Arc::new(Handed::default());
         node.submit.runs = Arc::clone(&handed) as _;
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         tokio::select! {
             judged = node.judge(keyed("r")) => panic!("the create was not held: {judged:?}"),
             // The first read of the key id also stores it.
@@ -987,7 +1002,7 @@ async fn a_judge_whose_caller_hangs_up_while_it_is_stored_is_still_stored_and_ha
             panic!("handed over more than once");
         };
         assert_eq!(*id, found.task_id);
-        assert_eq!(claim.deadline_in, Some(Duration::from_secs(600)));
+        assert_eq!(claim.ends_in, Some(Duration::from_secs(600)));
         assert_eq!(node.places(), 1);
     })
     .await;

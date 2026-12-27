@@ -8,6 +8,7 @@ use apollo_storage::dto::{NewJudge, OwnerScope, TaskInput, TaskSpec};
 
 use super::persist::Stored;
 use super::{Classified, JudgeSubmission, Submit};
+use crate::admission::{Admission, NewWork};
 use crate::error::EngineError;
 use crate::judge::JudgeState;
 use crate::live::Live;
@@ -15,13 +16,13 @@ use crate::live::Live;
 impl Submit {
     /// Stores a Judge task owned by `owner`, with the compiled policy of its
     /// judge in `live` as its revision and a copy of what it needs of its
-    /// sources, which must be in `scope`. The task is claimed by this node and
-    /// handed over to be run, as [`Submit::classify`] does.
+    /// sources, which must be in `scope`. It starts at once or waits in the line,
+    /// as [`Submit::classify`] has it.
     ///
     /// A `request_id` that `owner` used before is answered first (see
     /// [`Submit::repeat_of`]), whatever became of the judge, its policy or the
-    /// sources. A refused submission stores no task and holds no place in the
-    /// admission, and its error repeats nothing of the subject but part ids.
+    /// sources. A refused submission stores no task and holds no place
+    /// under a limit, and its error repeats nothing of the subject but part ids.
     pub(crate) async fn judge(
         &self, live: &Live, submission: JudgeSubmission, owner: Option<String>, scope: &OwnerScope,
     ) -> Result<Classified, EngineError> {
@@ -70,7 +71,8 @@ impl Submit {
         Self::check_limits(config, &subject)?;
         let deadline = judge.deadline(&name, deadline_seconds)?;
 
-        let reservation = self.admission.admit_judge(live, &name, &judge)?;
+        Admission::check_memory(live)?;
+        let accepted = self.counts.accept(NewWork::Judge(name.clone())).await?;
         let refs = self
             .resolve(live, policy, &subject, scope, &self.blocklists)
             .await?;
@@ -90,6 +92,8 @@ impl Submit {
                 owner,
             )
         };
+        self.counts.keep_fresh().await?;
+        let start = self.runs.start_now(&task, &policy.screens.model_labels());
         let stored = Stored {
             task,
             revision: policy.to_json().into_bytes(),
@@ -104,7 +108,8 @@ impl Submit {
                 refs,
             }),
             upload: None,
-            reservation,
+            accepted,
+            start,
         };
         self.persist(config, stored).await
     }

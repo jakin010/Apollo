@@ -14,12 +14,11 @@ use crate::ext::{SlotExt, UnitExt};
 use crate::store::ResultStore;
 use crate::{Fence, Holder};
 
-/// The task ?1 while it takes the writes of a run: it hasn't finished, and its
-/// claim is ?2. When that is `NULL`, it only must not be deleted.
+/// The task ?1 while it takes the writes of a run: it is held, by the claim ?2
+/// unless that is `NULL`.
 macro_rules! takes_writes {
     () => {
-        "id = ?1 AND ((claim = ?2 AND state IN ('queued', 'processing'))
-                      OR (?2 IS NULL AND state <> 'deleted'))"
+        "id = ?1 AND (?2 IS NULL OR claim = ?2) AND state = 'processing'"
     };
 }
 pub(super) use takes_writes;
@@ -133,7 +132,10 @@ impl ResultStore for SqliteStorage {
         .bind(task_id)
         .fetch_all(&self.pool)
         .await?;
-        let mut results = rows.iter().map(result_from).collect::<Result<Vec<_>>>()?;
+        let mut results = rows
+            .iter()
+            .map(|row| result_from(row).map_err(|e| e.while_reading(task_id, "result")))
+            .collect::<Result<Vec<_>>>()?;
         results.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(results)
     }

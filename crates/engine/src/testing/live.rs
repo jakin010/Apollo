@@ -98,6 +98,14 @@ impl TinyLive {
         Live::build(Arc::new(config), &env, Some(previous), generation).map(|(live, _)| live)
     }
 
+    /// A second snapshot of the config, with the limits now in force.
+    pub(crate) fn again(&self) -> Arc<Live> {
+        let mut live = self.rebuilt(|_| {}).unwrap();
+        live.max_pending = self.live.max_pending;
+        live.max_pending_bulk = self.live.max_pending_bulk;
+        Arc::new(live)
+    }
+
     /// Where the config's database and cache directory are.
     pub(crate) fn dir(&self) -> &Path {
         self.dir.path()

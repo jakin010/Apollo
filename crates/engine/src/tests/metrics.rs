@@ -530,6 +530,7 @@ async fn a_task_two_instances_finish_counts_only_where_the_finish_was_written() 
 async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_item_in_flight() {
     let (_folders, mut config) = setup(POLICY);
     config.app.max_pending_bulk = 1;
+    config.app.max_concurrent_bulk = Some(1);
     config.judges.get_mut("profiles").unwrap().max_queued = 1;
     let scratch = Scratch::sqlite().await;
     let (store, gate) = Stalled::new(scratch.store());
@@ -551,6 +552,8 @@ async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_
         };
         engine.classify(submission, None).await
     };
+    // One runs and one waits.
+    bulk().await.unwrap();
     bulk().await.unwrap();
     judge_as(&engine, "first", &[], None).await;
     assert!(bulk().await.is_err());
@@ -563,7 +566,7 @@ async fn refused_bulk_work_and_judges_have_their_reasons_and_no_bulk_work_is_an_
             "apollo_submissions_overloaded_total{reason=\"bulk\"} 1",
             "apollo_submissions_overloaded_total{reason=\"judge\"} 1",
             "apollo_items_in_flight 0",
-            "apollo_bulk_in_flight 1",
+            "apollo_bulk_in_flight 2",
             "apollo_max_pending_bulk 1",
             "apollo_judge_queued{judge=\"profiles\"} 1",
             "apollo_judge_running{judge=\"profiles\"} 0",

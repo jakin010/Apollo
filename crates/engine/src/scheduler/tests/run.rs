@@ -1,69 +1,28 @@
-//! Claim passes, and the runs of claimed and submitted tasks.
+//! The runs of tasks taken from the line and of submitted ones, and what a
+//! failing store does to them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apollo_domain::plan::PlanChoice;
-use apollo_domain::task::{RunProfile, StepState, TaskState, WorkClass};
-use apollo_domain::{ErrorKind, MediaKind};
-use apollo_storage::Lease;
-use apollo_storage::dto::PendingEvent;
-use apollo_storage::store::Storage;
+use apollo_domain::ErrorKind;
+use apollo_domain::task::{StepState, TaskState};
+use apollo_storage::Fence;
 
 use super::fixture::{
-    LONG, NODE, OTHER_NODE, PROCESS, finished, idle, judging, places, plant, plant_bulk,
-    plant_pinned_judge, plant_revision, ppm, result_states, scheduler, screened_by, shared_store,
-    stalled, submit_to, tiny, tiny_with_webhooks, until, watched_secret,
+    LONG, NODE, OTHER_NODE, finished, hold, idle, image_submission, judging, places, plant,
+    plant_bulk, plant_pinned_judge, plant_revision, result_states, scheduler, screened_by,
+    shared_store, stalled, submit_and_scheduler, submit_to, tiny, tiny_with_webhooks, until,
+    watched_secret,
 };
-use crate::admission::Admission;
 use crate::lifecycle::Lifecycle;
-use crate::live::Live;
 use crate::metrics::Metrics;
-use crate::scheduler::Scheduler;
-use crate::submit::{ClassifySubmission, Content, Submit};
+use crate::runner::RunEnd;
 use crate::testing::config::{CLASSIFY, JUDGED};
 use crate::testing::live::TinyLive;
-use crate::testing::plant_judge;
 use crate::testing::recorder::Recorder;
 use crate::testing::store::Scratch;
-use crate::uploads::Uploads;
 use crate::webhook::OutboxDelivery;
-
-/// A scheduler on `store` and a submission that hands it the tasks it
-/// stores, sharing one admission.
-fn submit_and_scheduler(store: &Arc<dyn Storage>, live: &Arc<Live>) -> (Submit, Scheduler) {
-    let admission = Admission::default();
-    let uploads = Uploads::from_config(&live.config);
-    let scheduler = Scheduler::new(
-        Arc::clone(store),
-        Arc::clone(live),
-        admission,
-        uploads.dir().to_path_buf(),
-        NODE,
-        PROCESS,
-        LONG,
-    );
-    (submit_to(store, live, &scheduler), scheduler)
-}
-
-async fn image_submission(submit: &Submit) -> ClassifySubmission {
-    let staged = submit
-        .uploads()
-        .stage(MediaKind::Image, ppm(1))
-        .await
-        .unwrap();
-    ClassifySubmission {
-        plan: PlanChoice::Named("classify".into()),
-        content: Content::Data(staged),
-        profile: RunProfile::Normal,
-        class: WorkClass::Interactive,
-        request_id: None,
-        metadata: BTreeMap::new(),
-        expected_blake3: None,
-        expected_size: None,
-    }
-}
 
 #[tokio::test]
 async fn a_submitted_task_runs_under_the_claim_its_submission_took() {
@@ -82,18 +41,14 @@ async fn a_submitted_task_runs_under_the_claim_its_submission_took() {
             BTreeMap::from([("vit".to_string(), StepState::Done)])
         );
         idle(&scheduler).await;
-        assert_eq!(
-            scheduler.admission().in_flight(),
-            0,
-            "its place is given back"
-        );
+        assert_eq!(scheduler.admission().in_flight(), 0, "it runs no more");
         assert_eq!(scratch.attempts(&classified.id).await, 0);
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_pass_leaves_a_submission_that_is_stored_and_not_registered_yet() {
+async fn a_look_at_the_line_leaves_a_submission_that_is_stored_and_not_running_yet() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, _folders) = tiny("");
         let inner = scratch.store();
@@ -102,17 +57,17 @@ async fn a_pass_leaves_a_submission_that_is_stored_and_not_registered_yet() {
         let (store, gate) = stalled(Arc::clone(&inner), false);
         let submit = submit_to(&store, &live, &scheduler);
         let submission = image_submission(&submit).await;
-        gate.shut_after("create_task", true);
+        gate.shut_after("store_task", true);
         let classifying = tokio::spawn({
             let live = Arc::clone(&live);
             async move { submit.classify(&live, submission, None).await }
         });
         assert!(until(Duration::from_secs(30), || gate.is_shut()).await);
         let states = inner.count_tasks_by_state().await.unwrap();
-        assert!(states.contains(&(TaskState::Queued, 1)), "{states:?}");
+        assert!(states.contains(&(TaskState::Processing, 1)), "{states:?}");
         assert!(scheduler.runs().is_empty());
 
-        assert!(scheduler.later_pass().await.unwrap().is_empty());
+        assert!(scheduler.pass().await.is_empty());
         assert!(scheduler.runs().is_empty(), "{}", scratch.name());
 
         gate.open();
@@ -134,7 +89,7 @@ async fn a_submitted_task_runs_when_its_caller_stopped_waiting_while_it_was_stor
         let (store, gate) = stalled(Arc::clone(&inner), false);
         let (submit, scheduler) = submit_and_scheduler(&store, &live);
         let submission = image_submission(&submit).await;
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         let calls = gate.calls();
         let classifying = tokio::spawn({
             let live = Arc::clone(&live);
@@ -163,11 +118,7 @@ async fn a_submitted_task_runs_when_its_caller_stopped_waiting_while_it_was_stor
             scratch.name()
         );
         idle(&scheduler).await;
-        assert_eq!(
-            scheduler.admission().in_flight(),
-            0,
-            "its place is given back"
-        );
+        assert_eq!(scheduler.admission().in_flight(), 0, "it runs no more");
     })
     .await;
 }
@@ -182,7 +133,7 @@ async fn a_run_whose_store_failed_for_a_moment_is_tried_again_under_its_claim_an
     let scheduler = scheduler(store, &live, &folders, NODE, LONG);
     // The run's first write fails, as when the database is busy.
     gate.fail_call("write_batch", 0, 1);
-    assert_eq!(scheduler.claim_pass().await.unwrap(), ["flaky"]);
+    assert_eq!(scheduler.pass().await, ["flaky"]);
 
     let task = finished(inner.as_ref(), "flaky").await;
     assert_eq!(task.state, TaskState::Completed);
@@ -191,52 +142,190 @@ async fn a_run_whose_store_failed_for_a_moment_is_tried_again_under_its_claim_an
         BTreeMap::from([("vit".to_string(), StepState::Done)])
     );
     idle(&scheduler).await;
-    assert!(scheduler.to_hand_back().is_empty(), "the claim was kept");
+    assert!(
+        scheduler.claims().waiting_to_give_back().is_empty(),
+        "the claim was kept"
+    );
     assert_eq!(scheduler.admission().in_flight(), 0);
     assert_eq!(scratch.attempts("flaky").await, 0);
 }
 
 #[tokio::test]
-async fn a_run_whose_store_keeps_failing_fails_its_task_and_writes_its_finished_event() {
-    let scratch = Scratch::sqlite().await;
-    let (live, folders) = tiny_with_webhooks();
-    let inner = scratch.store();
-    let (store, gate) = stalled(Arc::clone(&inner), false);
-    plant(inner.as_ref(), &live, &folders, "broken", None, None).await;
-    let scheduler = scheduler(store, &live, &folders, NODE, LONG);
-    gate.fail_call("write_batch", 0, usize::MAX);
-    assert_eq!(scheduler.claim_pass().await.unwrap(), ["broken"]);
+async fn a_run_whose_store_fails_three_times_gives_its_task_back_and_it_finishes() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny_with_webhooks();
+        let inner = scratch.store();
+        let (failing, gate) = stalled(Arc::clone(&inner), true);
+        plant(inner.as_ref(), &live, &folders, "unlucky", None, None).await;
+        let a = scheduler(failing, &live, &folders, NODE, LONG);
+        let b = scheduler(Arc::clone(&inner), &live, &folders, OTHER_NODE, LONG);
+        gate.fail_call("write_batch", 0, 3);
+        assert_eq!(a.pass().await, ["unlucky"]);
+        idle(&a).await;
 
-    let task = finished(inner.as_ref(), "broken").await;
-    assert_eq!(task.state, TaskState::Failed);
-    let error = task.error.expect("the run's error");
-    assert_eq!(error.kind, ErrorKind::Internal);
-    assert!(
-        error.message.contains("Connection reset"),
-        "{}",
-        error.message
-    );
-    assert_eq!(
-        inner.pending_events().await.unwrap(),
-        [PendingEvent {
-            task_id: "broken".into(),
-            state: TaskState::Failed,
-        }]
-    );
-    idle(&scheduler).await;
-    assert!(scheduler.to_hand_back().is_empty());
+        assert!(a.claims().waiting_to_give_back().is_empty());
+        let waiting = inner.get_task("unlucky").await.unwrap().unwrap();
+        assert_eq!(waiting.state, TaskState::Queued, "{}", scratch.name());
+        assert_eq!(scratch.lease("unlucky").await.0, None);
+        assert!(inner.pending_events().await.unwrap().is_empty());
+        // Another main takes it at once.
+        assert_eq!(b.pass().await, ["unlucky"]);
+        let task = finished(inner.as_ref(), "unlucky").await;
+        assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
+        assert_eq!(scratch.attempts("unlucky").await, 0, "no crash");
+        idle(&b).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_that_cant_be_given_back_either_is_given_back_at_the_next_renewal() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let inner = scratch.store();
+        let (failing, gate) = stalled(Arc::clone(&inner), true);
+        plant(inner.as_ref(), &live, &folders, "unlucky", None, None).await;
+        let scheduler = scheduler(failing, &live, &folders, NODE, LONG);
+        gate.fail_call("write_batch", 0, 3);
+        gate.hold_call("write_batch");
+        assert_eq!(scheduler.pass().await, ["unlucky"]);
+        gate.fail_call("free", 0, 1);
+        gate.release_call();
+        idle(&scheduler).await;
+
+        let held = inner.get_task("unlucky").await.unwrap().unwrap();
+        assert_eq!(held.state, TaskState::Processing, "{}", scratch.name());
+        let waiting = scheduler.claims().waiting_to_give_back();
+        assert_eq!(waiting.len(), 1, "{}", scratch.name());
+        scheduler.claims().give_back().await;
+        assert!(scheduler.claims().waiting_to_give_back().is_empty());
+        assert_eq!(hold(inner.as_ref(), "unlucky", "next").await, Some(0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_given_back_for_an_error_waits_out_a_pause_while_the_work_behind_it_runs() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let (live, folders) = tiny("");
+        let inner = scratch.store();
+        let (failing, gate) = stalled(Arc::clone(&inner), true);
+        plant(inner.as_ref(), &live, &folders, "unlucky", None, None).await;
+        let pause = Duration::from_secs(2);
+        let scheduler = scheduler(failing, &live, &folders, NODE, LONG)
+            .with_max_concurrent(1, 1)
+            .with_pause(pause);
+        let takes = || gate.lines().iter().filter(|line| *line == "take").count();
+        gate.fail_call("write_batch", 0, 3);
+        assert_eq!(scheduler.pass().await, ["unlucky"]);
+        idle(&scheduler).await;
+        let given_back = Instant::now();
+
+        plant(inner.as_ref(), &live, &folders, "healthy", None, None).await;
+        assert_eq!(scheduler.pass().await, ["healthy"], "{}", scratch.name());
+        idle(&scheduler).await;
+        let mut looks = 0;
+        while given_back.elapsed() < pause / 2 {
+            assert!(scheduler.pass().await.is_empty(), "{}", scratch.name());
+            looks += 1;
+        }
+        assert!(looks > 1);
+        assert_eq!(takes(), 2, "{}", scratch.name());
+
+        tokio::time::sleep(pause.saturating_sub(given_back.elapsed())).await;
+        assert_eq!(scheduler.pass().await, ["unlucky"], "{}", scratch.name());
+        let task = finished(inner.as_ref(), "unlucky").await;
+        assert_eq!(task.state, TaskState::Completed);
+        assert_eq!(takes(), 3);
+        idle(&scheduler).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_whose_model_a_reload_took_goes_back_into_the_line_for_a_main_that_has_it() {
+    for after_a_try in [false, true] {
+        Scratch::on_every_backend(async |scratch: &Scratch| {
+            let case = format!("{}, after a try: {after_a_try}", scratch.name());
+            let tiny = TinyLive::new(CLASSIFY);
+            let without = tiny.rebuilt(|config| {
+                config.plans.clear();
+                config.models.get_mut("vit").unwrap().enabled = false;
+            });
+            let (live, folders) = tiny.into_shared();
+            let inner = scratch.store();
+            let (store, gate) = stalled(Arc::clone(&inner), true);
+            plant(inner.as_ref(), &live, &folders, "t", None, None).await;
+            let a = scheduler(store, &live, &folders, NODE, LONG);
+            let b = scheduler(Arc::clone(&inner), &live, &folders, OTHER_NODE, LONG);
+            let taking = tokio::spawn({
+                if after_a_try {
+                    gate.hold_call("write_batch");
+                    gate.fail_call("write_batch", 0, 1);
+                } else {
+                    gate.shut_after("take", true);
+                }
+                let a = a.clone();
+                async move { a.pass().await }
+            });
+            let writes = || {
+                let lines = gate.lines();
+                lines.iter().any(|line| line.starts_with("write_batch"))
+            };
+            let there = || gate.is_shut() || writes();
+            assert!(until(Duration::from_secs(10), there).await, "{case}");
+            a.set_live(Arc::new(without.unwrap())).await;
+            gate.open();
+            gate.release_call();
+            assert_eq!(taking.await.unwrap(), ["t"], "{case}");
+            idle(&a).await;
+
+            let waiting = inner.get_task("t").await.unwrap().unwrap();
+            assert_eq!(waiting.state, TaskState::Queued, "{case}: {waiting:?}");
+            assert_eq!(scratch.lease("t").await.0, None, "{case}");
+            assert_eq!(a.admission().in_flight(), 0, "{case}");
+            assert!(a.pass().await.is_empty(), "{case}: not taken again");
+            assert_eq!(b.pass().await, ["t"], "{case}");
+            let task = finished(inner.as_ref(), "t").await;
+            assert_eq!(task.state, TaskState::Completed, "{case}");
+            assert_eq!(scratch.attempts("t").await, 0, "{case}: no crash");
+            idle(&b).await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_lost_its_claim_leaves_the_count_of_the_next_run_of_its_task() {
+    let scratch = Scratch::sqlite().await;
+    let (live, folders) = tiny("");
+    let store = scratch.store();
+    let task = plant(store.as_ref(), &live, &folders, "again", None, None).await;
+    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
+    let earlier = scheduler.begun("again", "earlier");
+    let next = scheduler.begun("again", "next");
+    assert!(earlier.held.lease.lost());
+
+    let fence = Fence::Claim("earlier");
+    let run = scheduler.task_run(Arc::clone(&live), &task, fence, &earlier.held.lease.cancel);
+    let end = scheduler.store_end(&run, RunEnd::Lost).await.unwrap();
+    assert_eq!(end, None);
+    assert_eq!(scheduler.admission().in_flight(), 1, "at its finish");
+    drop(earlier);
+    assert_eq!(scheduler.admission().in_flight(), 1, "as it drops");
+    drop(next);
     assert_eq!(scheduler.admission().in_flight(), 0);
 }
 
 #[tokio::test]
-async fn a_claimed_task_runs_its_stored_revision_under_its_claim() {
+async fn a_taken_task_runs_its_stored_revision_under_its_claim() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let store = scratch.store();
         plant(store.as_ref(), &live, &folders, "open", None, None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
 
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["open"]);
+        assert_eq!(scheduler.pass().await, ["open"]);
         let task = finished(store.as_ref(), "open").await;
         assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
         assert_eq!(
@@ -245,13 +334,13 @@ async fn a_claimed_task_runs_its_stored_revision_under_its_claim() {
         );
         assert_eq!(
             scratch.lease("open").await.0.as_deref(),
-            Some("node-a/process-1")
+            Some("main:node-a/process-1")
         );
-        assert_eq!(scratch.attempts("open").await, 0, "never claimed before");
+        assert_eq!(scratch.attempts("open").await, 0, "it never crashed");
         idle(&scheduler).await;
         assert_eq!(scheduler.admission().in_flight(), 0);
-        // Nothing is left to claim.
-        assert!(scheduler.claim_pass().await.unwrap().is_empty());
+        // Nothing is left to take.
+        assert!(scheduler.pass().await.is_empty());
     })
     .await;
 }
@@ -275,7 +364,7 @@ async fn this_node_delivers_the_finished_event_its_finish_claimed() {
         );
         let scheduler = scheduler.with_outbox(outbox);
 
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["hooked"]);
+        assert_eq!(scheduler.pass().await, ["hooked"]);
         let task = finished(store.as_ref(), "hooked").await;
         assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
         assert!(
@@ -299,7 +388,7 @@ async fn without_an_outbox_here_the_finished_event_is_left_to_any_instance() {
         plant(store.as_ref(), &live, &folders, "pending", None, None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
 
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["pending"]);
+        assert_eq!(scheduler.pass().await, ["pending"]);
         let task = finished(store.as_ref(), "pending").await;
         assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
         let pending = store.pending_events().await.unwrap();
@@ -325,7 +414,7 @@ async fn a_task_whose_revision_is_not_stored_is_failed() {
         plant_revision(store.as_ref(), &folders, "lost", "missing", None, None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
 
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["lost"]);
+        assert_eq!(scheduler.pass().await, ["lost"]);
         let task = finished(store.as_ref(), "lost").await;
         assert_eq!(task.state, TaskState::Failed, "{}", scratch.name());
         let error = task.error.expect("the task's error");
@@ -338,7 +427,7 @@ async fn a_task_whose_revision_is_not_stored_is_failed() {
 }
 
 #[tokio::test]
-async fn a_claimed_task_whose_cancel_was_requested_finishes_cancelled_without_running() {
+async fn a_waiting_task_whose_cancel_was_requested_ends_cancelled_without_running() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let store = scratch.store();
@@ -347,12 +436,12 @@ async fn a_claimed_task_whose_cancel_was_requested_finishes_cancelled_without_ru
         assert!(store.request_cancel("unwanted").await.unwrap());
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
 
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["unwanted"]);
+        assert!(scheduler.pass().await.is_empty(), "{}", scratch.name());
+        scheduler.clean_up_once().await;
         let task = finished(store.as_ref(), "unwanted").await;
         assert_eq!(task.state, TaskState::Cancelled, "{}", scratch.name());
         assert!(result_states(store.as_ref(), "unwanted").await.is_empty());
-        idle(&scheduler).await;
-        assert_eq!(scheduler.admission().in_flight(), 0);
+        assert!(scheduler.runs().is_empty());
     })
     .await;
 }
@@ -369,8 +458,7 @@ async fn two_schedulers_on_one_database_never_both_run_a_task() {
         let a = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         let b = scheduler(Arc::clone(&store), &live, &folders, OTHER_NODE, LONG);
 
-        let (by_a, by_b) = tokio::join!(a.claim_pass(), b.claim_pass());
-        let (by_a, by_b) = (by_a.unwrap(), by_b.unwrap());
+        let (by_a, by_b) = tokio::join!(a.pass(), b.pass());
         let a_set: BTreeSet<String> = by_a.iter().cloned().collect();
         let b_set: BTreeSet<String> = by_b.iter().cloned().collect();
         assert!(
@@ -387,22 +475,22 @@ async fn two_schedulers_on_one_database_never_both_run_a_task() {
             assert_eq!(scratch.attempts(id).await, 0, "{id}");
             let (holder, _) = scratch.lease(id).await;
             let expected = if a_set.contains(id) {
-                "node-a/process-1"
+                "main:node-a/process-1"
             } else {
-                "node-b/process-1"
+                "main:node-b/process-1"
             };
             assert_eq!(holder.as_deref(), Some(expected), "{id}");
         }
         idle(&a).await;
         idle(&b).await;
-        assert!(a.claim_pass().await.unwrap().is_empty());
-        assert!(b.claim_pass().await.unwrap().is_empty());
+        assert!(a.pass().await.is_empty());
+        assert!(b.pass().await.is_empty());
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_pinned_task_is_claimed_only_by_its_node() {
+async fn a_pinned_task_is_taken_only_by_its_node() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let (store, _gate) = shared_store(scratch);
@@ -418,12 +506,8 @@ async fn a_pinned_task_is_claimed_only_by_its_node() {
         let a = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         let b = scheduler(Arc::clone(&store), &live, &folders, OTHER_NODE, LONG);
 
-        assert!(
-            a.claim_pass().await.unwrap().is_empty(),
-            "{}",
-            scratch.name()
-        );
-        assert_eq!(b.claim_pass().await.unwrap(), ["pinned"]);
+        assert!(a.pass().await.is_empty(), "{}", scratch.name());
+        assert_eq!(b.pass().await, ["pinned"]);
         let task = finished(store.as_ref(), "pinned").await;
         assert_eq!(task.state, TaskState::Completed);
         idle(&b).await;
@@ -432,160 +516,29 @@ async fn a_pinned_task_is_claimed_only_by_its_node() {
 }
 
 #[tokio::test]
-async fn a_task_claimed_after_a_restart_takes_a_resumed_place_until_it_finishes() {
-    // One process's SQLite file, at startup: every unfinished task is taken,
-    // whatever the limits say.
+async fn full_limits_for_new_work_keep_no_waiting_task_from_running() {
     let scratch = Scratch::sqlite().await;
-    let (live, folders) = tiny("[app]\nmax_pending = 1");
-    let inner = scratch.store();
-    let (store, gate) = stalled(Arc::clone(&inner), false);
-    let crashed = Lease::new("crashed", NODE, "process-0", LONG);
-    plant(
-        inner.as_ref(),
-        &live,
-        &folders,
-        "resumed",
-        Some(&crashed),
-        None,
-    )
-    .await;
-    let scheduler = scheduler(store, &live, &folders, NODE, LONG);
-    let admission = scheduler.admission().clone();
-    // The one place for new work is taken.
-    let busy = admission
-        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
-        .unwrap();
-    admission.hold("busy", busy);
-    assert!(
-        admission
-            .admit(&live, WorkClass::Interactive, &["vit".to_string()])
-            .is_err()
-    );
-
-    gate.hold_call("write_batch");
-    assert_eq!(scheduler.claim_pass().await.unwrap(), ["resumed"]);
-    assert_eq!(admission.in_flight(), 2);
-    assert_eq!(admission.taken().models.get("vit"), Some(&2));
-    assert_eq!(
-        scratch.attempts("resumed").await,
-        1,
-        "its claim was never handed back"
-    );
-
-    gate.release_call();
-    let task = finished(inner.as_ref(), "resumed").await;
-    assert_eq!(task.state, TaskState::Completed);
-    idle(&scheduler).await;
-    assert_eq!(admission.in_flight(), 1, "its place is given back");
-    assert!(admission.release("busy"));
-}
-
-#[tokio::test]
-async fn a_claim_on_a_shared_database_waits_for_room_for_new_work() {
-    let scratch = Scratch::sqlite().await;
-    let (live, folders) = tiny("[app]\nmax_pending = 1");
-    let (store, _gate) = shared_store(&scratch);
-    plant(store.as_ref(), &live, &folders, "waiting", None, None).await;
-    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
-    let admission = scheduler.admission().clone();
-    let busy = admission
-        .admit(&live, WorkClass::Interactive, &["vit".to_string()])
-        .unwrap();
-    admission.hold("busy", busy);
-
-    assert!(scheduler.claim_pass().await.unwrap().is_empty());
-    assert_eq!(admission.in_flight(), 1, "a refused claim takes no place");
-    assert_eq!(
-        scratch.lease("waiting").await.0,
-        None,
-        "claimed without room"
-    );
-
-    assert!(admission.release("busy"));
-    assert_eq!(scheduler.claim_pass().await.unwrap(), ["waiting"]);
-    let task = finished(store.as_ref(), "waiting").await;
-    assert_eq!(task.state, TaskState::Completed);
-    idle(&scheduler).await;
-    assert_eq!(admission.in_flight(), 0);
-}
-
-#[tokio::test]
-async fn a_bulk_task_without_room_is_left_and_the_pass_goes_on() {
-    let scratch = Scratch::sqlite().await;
-    let mut tiny = TinyLive::new(CLASSIFY);
-    tiny.live.max_pending_bulk = 1;
-    let (live, folders) = tiny.into_shared();
-    let (store, _gate) = shared_store(&scratch);
-    plant(store.as_ref(), &live, &folders, "a-first", None, None).await;
-    plant_bulk(store.as_ref(), &live, &folders, "b-bulk", None).await;
-    plant(store.as_ref(), &live, &folders, "c-last", None, None).await;
-    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
-    let admission = scheduler.admission().clone();
-    admission.hold(
-        "busy",
-        admission.admit(&live, WorkClass::Bulk, &[]).unwrap(),
-    );
-
-    assert_eq!(scheduler.claim_pass().await.unwrap(), ["a-first", "c-last"]);
-    assert_eq!(
-        scratch.lease("b-bulk").await.0,
-        None,
-        "claimed without room"
-    );
-    assert_eq!(admission.taken().bulk, 1, "a refused claim takes no place");
-
-    assert!(admission.release("busy"));
-    assert_eq!(scheduler.claim_pass().await.unwrap(), ["b-bulk"]);
-    let task = finished(store.as_ref(), "b-bulk").await;
-    assert_eq!(task.state, TaskState::Completed);
-    idle(&scheduler).await;
-    assert_eq!(admission.taken().bulk, 0);
-}
-
-#[tokio::test]
-async fn a_run_waits_for_its_slot_in_the_line_of_its_tasks_class() {
-    let scratch = Scratch::sqlite().await;
-    let (live, folders) = tiny("");
+    let (live, folders) = tiny("[app]\nmax_pending = 1\nmax_pending_bulk = 1");
     let store = scratch.store();
-    let ours = Lease::new("submitted", NODE, PROCESS, LONG);
-    plant_judge(
-        store.as_ref(),
-        "bulk",
-        Some("gone"),
-        "policy-1",
-        Some(&ours),
-    )
-    .await;
-    plant(
-        store.as_ref(),
-        &live,
-        &folders,
-        "interactive",
-        Some(&ours),
-        None,
-    )
-    .await;
-    let scheduler =
-        scheduler(Arc::clone(&store), &live, &folders, NODE, LONG).with_max_concurrent(1, 1);
-    let slots = scheduler.run_slots();
-    let held = slots.acquire(WorkClass::Interactive).await;
-
-    // The bulk task asks first and still runs last.
-    let register = |id: &str| scheduler.register(id, ours.token.into(), Instant::now(), false);
-    let bulk = scheduler.spawn_run(register("bulk"));
-    assert!(until(LONG, || slots.snapshot().both() == (1, 1, 1)).await);
-    let interactive = scheduler.spawn_run(register("interactive"));
-    assert!(until(LONG, || slots.snapshot().both() == (1, 1, 2)).await);
-    drop(held);
-    bulk.await.unwrap();
-    let first = store.get_task("interactive").await.unwrap().unwrap();
-    assert_eq!(first.state, TaskState::Completed);
-    interactive.await.unwrap();
-    assert_eq!(slots.snapshot().both(), (1, 0, 0));
+    for id in ["first", "second"] {
+        plant(store.as_ref(), &live, &folders, id, None, None).await;
+    }
+    for id in ["third", "fourth"] {
+        plant_bulk(store.as_ref(), &live, &folders, id, None).await;
+    }
+    let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
+    let mut started = scheduler.pass().await;
+    started.sort();
+    assert_eq!(started, ["first", "fourth", "second", "third"]);
+    for id in &started {
+        let task = finished(store.as_ref(), id).await;
+        assert_eq!(task.state, TaskState::Completed);
+    }
+    idle(&scheduler).await;
 }
 
 #[tokio::test]
-async fn a_judge_task_is_queued_until_it_is_evaluated_and_running_until_it_finished() {
+async fn a_judge_task_counts_as_queued_until_it_is_evaluated_and_running_until_it_finished() {
     let (live, folders) = TinyLive::new(JUDGED).into_shared();
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let inner = scratch.store();
@@ -602,7 +555,7 @@ async fn a_judge_task_is_queued_until_it_is_evaluated_and_running_until_it_finis
         // Screened, and about to read what it is judged over.
         gate.hold_call("task_refs");
         gate.hold_also("finish_task");
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["judged"]);
+        assert_eq!(scheduler.pass().await, ["judged"]);
         while result_states(inner.as_ref(), "judged").await.get("bert") != Some(&StepState::Done) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -86,7 +86,7 @@ async fn without_a_free_slot_nothing_is_looked_at_or_taken() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let mut main = Main::new(scratch, 1);
         // Taken at submit.
-        let held = main.slots.acquire(Interactive).await;
+        let held = main.slots.taken_for(Interactive);
         Waits::new("t").put(main.store.as_ref()).await;
         assert!(main.wake_up().await.is_empty());
         main.runs.takes(false);
@@ -137,7 +137,7 @@ async fn bulk_work_is_left_when_a_submit_took_its_last_slot_during_the_look() {
         let slots = main.slots.clone();
         let submit = async {
             assert!(until(LONG, || main.gate.lines().contains(&"waiting".into())).await);
-            let slot = slots.acquire(Bulk).await;
+            let slot = slots.taken_for(Bulk);
             main.gate.release_call();
             slot
         };
@@ -275,6 +275,33 @@ async fn a_take_that_may_still_land_is_given_back_until_its_claim_would_have_end
     main.assert_all_free();
 }
 
+#[tokio::test]
+async fn every_take_that_may_still_land_is_awaited_anew_while_the_database_is_silent() {
+    let scratch = Scratch::sqlite().await;
+    let ttl = Duration::from_millis(500);
+    let mut main = Main::named(NODE, &scratch, 2, ttl);
+    for id in ["a", "b"] {
+        Waits::new(id).put(main.store.as_ref()).await;
+    }
+    main.gate.fail_call("take", 0, 2);
+    main.gate.fail_call("free", 0, usize::MAX);
+    while main.calls("take") < 2 {
+        main.wake_up().await;
+    }
+    main.runs.takes(false);
+    tokio::time::sleep(ttl).await;
+    main.wake_up().await;
+
+    // The database answers again: both takes may have been on their way.
+    main.gate.fail_call("free", 0, 0);
+    for _ in 0..2 {
+        let before = main.calls("free");
+        main.wake_up().await;
+        assert_eq!(main.calls("free"), before + 2);
+    }
+    main.assert_all_free();
+}
+
 /// Whether the task `id` is held.
 async fn held(scratch: &Scratch, id: &str) -> bool {
     let task = scratch.store().get_task(id).await.unwrap().unwrap();
@@ -374,7 +401,7 @@ async fn the_line_wakes_for_a_freed_slot_a_task_put_into_it_and_every_second() {
             store,
             gate,
         } = Main::new(scratch, 1);
-        let put = line.put();
+        let waker = line.waker();
         let started = Instant::now();
         let line = tokio::spawn(line.run());
         // It ticks at once and then every second. This is soon after a tick, its
@@ -393,7 +420,7 @@ async fn the_line_wakes_for_a_freed_slot_a_task_put_into_it_and_every_second() {
 
         after_a_tick().await;
         Waits::new("put").put(store.as_ref()).await;
-        put.notify_one();
+        waker.task_waits();
         let took = runs_it("put").await;
         assert!(took < Duration::from_millis(600), "{took:?}");
 
@@ -419,7 +446,7 @@ async fn the_line_wakes_for_a_freed_slot_a_task_put_into_it_and_every_second() {
 
         runs.stop();
         timeout(LONG, line).await.unwrap().unwrap();
-        assert_eq!(slots.snapshot().both(), (1, 0, 0));
+        assert_eq!(slots.snapshot().both(), (1, 0));
         assert!(slots.reserve().is_some());
     })
     .await;

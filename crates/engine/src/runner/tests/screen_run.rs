@@ -23,7 +23,7 @@ use apollo_storage::{ClaimMode, Fence, Lease};
 use tracing::Level;
 
 use super::fixture::{
-    TOKEN, blake3_hex, cached, lease, models_plan, name, planted, planted_value, run, sr1,
+    TOKEN, blake3_hex, cached, held, lease, models_plan, name, planted, planted_value, run, sr1,
     stored as stored_steps, write_folder,
 };
 use crate::error::EngineError;
@@ -106,7 +106,7 @@ fn posts(texts: &[&str]) -> Subject {
 
 /// The judge task `id`, claimed as [`TOKEN`].
 async fn judge_task(store: &dyn Storage, id: &str) -> Task {
-    plant_judge(store, id, Some("profiles"), "revision", Some(&lease())).await;
+    plant_judge(store, id, Some("profiles"), "revision", Some(&held())).await;
     store.get_task(id).await.unwrap().unwrap()
 }
 

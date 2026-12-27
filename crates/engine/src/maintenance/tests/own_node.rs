@@ -11,16 +11,29 @@ use apollo_storage::store::Storage;
 use super::super::settings_hash::SettingsHash;
 use super::fixture::{HOUR, Main, SECOND};
 use crate::error::EngineError;
+use crate::live::Live;
 use crate::testing::config::JUDGED;
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
-use crate::testing::{Logs, wait_within};
+use crate::testing::{Logs, until, wait_within};
 
 /// The one machine on the database.
 async fn only(store: &dyn Storage) -> SeenNode {
     let mut nodes = store.nodes().await.unwrap();
     assert_eq!(nodes.len(), 1, "{nodes:?}");
     nodes.remove(0)
+}
+
+/// What the row of [`without_bert`] says.
+const WITHOUT_BERT: &str = r#"{"judges":[],"models":["vit"]}"#;
+
+/// The snapshot of [`JUDGED`] after a reload that took `bert` and the judge.
+fn without_bert() -> Live {
+    let without = TinyLive::new(JUDGED).rebuilt(|config| {
+        config.judges.clear();
+        config.models.get_mut("bert").unwrap().enabled = false;
+    });
+    without.unwrap()
 }
 
 fn row(process: &str) -> Node {
@@ -79,19 +92,14 @@ async fn the_row_is_written_every_10_s_with_what_the_main_can_run_then() {
     step(9 * SECOND).await;
     tokio::time::sleep(SECOND / 20).await;
     assert!(put(1));
-    let tiny = TinyLive::new(JUDGED);
-    let without_bert = tiny.rebuilt(|config| {
-        config.judges.clear();
-        config.models.get_mut("bert").unwrap().enabled = false;
-    });
-    main.scheduler.set_live(Arc::new(without_bert.unwrap()));
+    main.scheduler.set_live(Arc::new(without_bert())).await;
     step(SECOND).await;
     // Not so long that a slower timer runs out too.
     assert!(wait_within(2 * SECOND, || put(2)).await);
     let store = scratch.store();
     main.node.stop().await;
     let models = only(store.as_ref()).await.node.models_json;
-    assert_eq!(models.as_deref(), Some(r#"{"judges":[],"models":["vit"]}"#));
+    assert_eq!(models.as_deref(), Some(WITHOUT_BERT));
     step(10 * SECOND).await;
     assert!(wait_within(2 * SECOND, || writes.is_finished()).await);
     assert!(put(2));
@@ -222,4 +230,52 @@ async fn the_row_holds_no_path_and_no_text_of_a_policy() {
     for hidden in ["/", "\\", "profiles.toml", "harassment", "naked"] {
         assert!(!models.contains(hidden), "{hidden} in {models}");
     }
+}
+
+#[tokio::test]
+async fn a_write_that_waited_for_a_reload_keeps_the_models_of_the_reload() {
+    let scratch = Scratch::sqlite().await;
+    let main = Main::new(&scratch, "main-a", JUDGED);
+    main.start_node().await;
+    let store = scratch.store();
+    main.gate.hold_call("put_node");
+    let calls = main.gate.calls();
+    let reload = tokio::spawn({
+        let (scheduler, live) = (main.scheduler.clone(), Arc::new(without_bert()));
+        async move { scheduler.set_live(live).await }
+    });
+    assert!(wait_within(5 * SECOND, || main.gate.calls() >= calls + 2).await);
+    let periodic = tokio::spawn({
+        let node = Arc::clone(&main.node);
+        async move { node.write().await }
+    });
+    // It waits for the reload's write by now.
+    tokio::time::sleep(SECOND / 5).await;
+    main.gate.release_call();
+    reload.await.unwrap();
+    periodic.await.unwrap().unwrap();
+    let models = only(store.as_ref()).await.node.models_json;
+    assert_eq!(models.as_deref(), Some(WITHOUT_BERT));
+}
+
+#[tokio::test]
+async fn a_reload_whose_row_could_not_be_written_is_written_again_at_once() {
+    let scratch = Scratch::sqlite().await;
+    let main = Main::new(&scratch, "main-a", JUDGED);
+    main.start_node().await;
+    let writes = main.node.spawn();
+    let store = scratch.store();
+    main.gate.fail_call("put_node", 0, 2);
+    let tries = main.calls("nodes");
+    main.scheduler.set_live(Arc::new(without_bert())).await;
+    let live = main.scheduler.live();
+    assert!(live.worker("bert").is_err(), "in force all the same");
+    // The reload's own, and one each second: the next look at the row would come
+    // after 10 s. A timer that ran out before this one was served before it.
+    tokio::time::sleep(5 * SECOND).await;
+    let tried = || main.calls("nodes") >= tries + 3;
+    assert!(wait_within(SECOND, tried).await);
+    let row = async || only(store.as_ref()).await.node.models_json;
+    assert!(until(async || row().await.as_deref() == Some(WITHOUT_BERT)).await);
+    writes.abort();
 }

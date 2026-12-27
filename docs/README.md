@@ -116,7 +116,7 @@ There is **no separate video architecture** — video is always "an image classi
 - It is **bulk** work: it counts toward its judge's `max_queued`, not toward `max_pending`, and has a deadline.
 - Its run fetches no media. It runs the policy's text models over the fields and text parts, on the same workers and through the same result cache, and then `apollo-policy` turns their results and the copies into the judgement, which is stored as the task finishes.
 
-On startup the engine **recovers** the tasks a stop or crash left unfinished and resumes them under their stored plan, keeping the steps already done: on SQLite every one; on SurrealDB, where instances share tasks, the ones handed back by a graceful stop at once, and, within about one lease, the ones whose runner stopped (see [database.md](./database.md#resume--recovery)). A poison task that keeps crashing its runners is failed.
+On startup the engine **recovers** the tasks a stop or crash left unfinished and resumes them under their stored plan, keeping the steps already done: tasks that wait are taken as slots come free. What a crash left held waits again at once on SQLite, and on SurrealDB, where instances share tasks, once its lease has lapsed (see [database.md](./database.md#resume--recovery)). A task that crashes its runner three times in a row without finishing a step is failed.
 
 ## Workspace layout
 

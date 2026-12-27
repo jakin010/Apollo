@@ -59,7 +59,8 @@ pub(crate) enum RunEnd {
     /// Its holders crashed too often, and the last one's claim has run out. A
     /// holder that renewed it since keeps the task.
     Crashed(TaskError),
-    /// It waited, and nobody can run it any more.
+    /// Nobody can run it any more, or its holders crashed too often and none is
+    /// left.
     Unrunnable(TaskError),
     Cancelled,
     /// The task's deadline passed, which the error names.
@@ -225,32 +226,14 @@ impl<'a> PlanRun<'a> {
         Ok(Some(RunEnd::Done { stopped_by: None }))
     }
 
-    /// A model that a step of `plan` not finished yet needs and this run's
-    /// snapshot lacks: the run would fail that step here, though an instance
-    /// configured with it could run it. `None` when every such model is
-    /// here. The stored results are read only when a model is missing.
-    pub(super) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
-        let missing = |step: &&Step| self.live.worker(step.model.as_str()).is_err();
-        if !plan.steps().any(|step| missing(&step)) {
-            return Ok(None);
-        }
+    /// The models that `plan` still has to run, by stage; none when every step
+    /// is finished.
+    pub(super) async fn unfinished_models(&self, plan: &Plan) -> Result<Vec<String>, EngineError> {
         let stored = self.stored(plan).await?;
         Ok(plan
             .stages
             .iter()
             .flat_map(|stage| stage.unfinished(|name| stored.get(name)))
-            .find(missing)
-            .map(|step| step.model.to_string()))
-    }
-
-    /// The models that the next stage of `plan` still has to run; none when
-    /// every step is finished.
-    pub(super) async fn next_models(&self, plan: &Plan) -> Result<Vec<String>, EngineError> {
-        let stored = self.stored(plan).await?;
-        let next = plan.next_stage(|name| stored.get(name));
-        Ok(next
-            .into_iter()
-            .flat_map(|stage| plan.stages[stage].unfinished(|name| stored.get(name)))
             .map(|step| step.model.to_string())
             .collect())
     }

@@ -28,6 +28,11 @@ impl JudgeSecret {
         self.watch.accepted().await;
     }
 
+    /// Ends once [`JudgeSecret::accepted`] doesn't hold.
+    pub(crate) async fn until_refused(&self) {
+        self.watch.refused().await;
+    }
+
     pub(super) fn secret(&self) -> &SubjectSecret {
         &self.secret
     }

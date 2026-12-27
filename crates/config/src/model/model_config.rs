@@ -42,13 +42,11 @@ pub struct ModelConfig {
     /// Max processing seconds per (input, model); queue wait excluded.
     #[serde(default = "crate::config::defaults::timeout")]
     pub timeout: u32,
-    /// Most accepted, unfinished interactive tasks that run this model (bulk
-    /// ones count only toward `[app].max_pending_bulk`). Past it, a
-    /// submission is refused as overloaded, like `[app].max_pending` but per
-    /// model, so a proxy or client can send it to another instance. The model
-    /// works through its inputs one batch at a time, so this is how many it
-    /// can start soon (OCR reads one image at a time). 0 (the default) is no
-    /// limit of its own.
+    /// Most tasks that run this model at once on this instance, bulk ones and
+    /// judges included. More of them wait until one ends or another instance has
+    /// room; none is refused for it. The model works through its inputs one batch
+    /// at a time, so this is how many it can keep busy (OCR reads one image at a
+    /// time). 0 (the default) is no limit of its own.
     #[serde(default)]
     pub max_pending: u32,
     /// Opts an image-classifier into video input via the named strategy.

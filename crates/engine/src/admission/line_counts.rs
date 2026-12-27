@@ -53,7 +53,16 @@ pub(crate) struct LineNumbers {
     /// counted it.
     pub(crate) lines: Vec<WaitingCount>,
     /// How long ago the database was asked.
+    #[cfg_attr(not(test), expect(dead_code, reason = "T-23 reads it"))]
     pub(crate) age: Duration,
+}
+
+impl LineNumbers {
+    /// What waits for a bulk slot: bulk work and the judges' tasks.
+    pub(crate) fn waiting_for_bulk(&self) -> usize {
+        let judges = self.judges.values().map(|judge| judge.waiting);
+        self.bulk + judges.sum::<usize>()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -116,6 +125,10 @@ enum Counts {
 impl LineCounts {
     /// How often the database counts.
     pub(crate) const EVERY: Duration = Duration::from_secs(1);
+
+    /// How old numbers may be that tell whether older work waits, when nothing
+    /// counts every second.
+    const FRESH: Duration = Duration::from_secs(5);
 
     /// How far a line without a limit is counted.
     pub(super) const WITHOUT_LIMIT: usize = 10_000;
@@ -218,6 +231,65 @@ impl LineCounts {
             lines: answer.lines.found.clone(),
             age: answer.asked_at.elapsed(),
         })
+    }
+
+    /// Returns once the database counted within the last few seconds. When it
+    /// fails, the last numbers have to do; without any it is the error.
+    pub(crate) async fn keep_fresh(&self) -> Result<(), EngineError> {
+        let fresh = |state: &State| {
+            let answer = state.answer.as_ref();
+            answer.is_some_and(|answer| answer.asked_at.elapsed() < Self::FRESH)
+        };
+        if fresh(&self.state()) {
+            return Ok(());
+        }
+        let _turn = self.turn.lock().await;
+        // Another request may have waited for the same count.
+        if fresh(&self.state()) {
+            return Ok(());
+        }
+        match self.count().await {
+            Err(error) if self.state().answer.is_none() => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether work waits that this main takes before a new task of `class` at
+    /// `place`, for a slot that goes to `classes` in that order. It follows the
+    /// order of the main's line: its own places before those of anyone, and the
+    /// class before the place only when the slot is bulk work's turn.
+    pub(crate) fn older_waits(
+        &self, place: &Place, class: WorkClass, classes: &[WorkClass],
+    ) -> bool {
+        let bulk_first = classes.first() == Some(&WorkClass::Bulk);
+        let turn = |place: &Place, class: WorkClass| {
+            let rank = match place {
+                Place::Main => 0,
+                Place::Only(name) if name.as_str() == self.node => 0,
+                Place::Any | Place::Prefer(_) => 1,
+                Place::Only(_) => return None,
+            };
+            let class = classes.iter().position(|of| *of == class)?;
+            Some(if bulk_first {
+                (class, rank)
+            } else {
+                (rank, class)
+            })
+        };
+        let Some(own) = turn(place, class) else {
+            return true;
+        };
+        let state = self.state();
+        let counted = state.answer.iter().flat_map(|answer| &answer.lines.found);
+        let counted = counted
+            .filter(|line| line.tasks > 0)
+            .filter_map(|line| turn(&line.place, line.class));
+        let added = state.additions.values().filter_map(|a| match &a.counts {
+            Counts::Waiting(class) => turn(&Place::Any, *class),
+            Counts::Judge { waits: true, .. } => turn(&Place::Main, WorkClass::Bulk),
+            Counts::Judge { waits: false, .. } => None,
+        });
+        counted.chain(added).any(|waiting| waiting <= own)
     }
 
     /// Returns once the numbers can decide on `work`. When the database fails,

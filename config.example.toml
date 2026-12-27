@@ -8,7 +8,7 @@ max_concurrent = 20                            # tasks run at once, all models (
 max_concurrent_bulk = 10                       # of those, how many may be bulk work (default: half of max_concurrent)
 idle_timeout   = 300                           # seconds a model stays resident while idle (unless keep_in_memory)
 max_memory     = "4gb"                          # soft process-memory cap (incl. Metal buffers on macOS); new work rejected above it (0 = off)
-max_pending    = 1024                           # max interactive tasks queued or running before backpressure (0 = off)
+max_pending    = 1024                           # max waiting interactive tasks before backpressure (0 = off)
 max_pending_bulk = 1024                         # the same for bulk tasks, counted apart (0 = off)
 max_wait       = "24h"                          # longest a Classify may take, waiting included, before it fails
 max_retries    = 3                              # times a step is retried after a transient failure before it fails (0 = off)
@@ -235,8 +235,7 @@ fps    = 5
 # timeout        = 60              # per image or frame
 # max_pixels     = 602112          # default: 1008x560 for a 16:9 frame
 # min_confidence = 0.2             # default
-# max_pending    = 2               # with several instances: refuse a 3rd unfinished
-#                                  # input so a proxy sends it to another one
+# max_pending    = 2               # at most 2 run at once; more wait
 #
 # [strategies.text_frames]         # a frame every 2 s, at most 30 per video
 # max_frames = 30                  # (spread evenly over longer videos)
@@ -267,7 +266,7 @@ fps    = 5
 #
 # [judges.profiles]
 # policy                   = "policies/profiles.toml"   # relative to this file; applies on reload
-# max_queued               = 64     # unfinished tasks this judge may have on one instance
+# max_queued               = 64     # unfinished tasks this judge may have, over all instances
 # default_deadline_seconds = 600    # for a request that names no deadline
 # max_deadline_seconds     = 3600   # the longest a request may ask for
 

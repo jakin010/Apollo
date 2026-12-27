@@ -20,7 +20,7 @@ async fn a_delete_of_a_running_task_stops_its_run_with_no_cancelled_state_and_no
         let upload = plant(inner.as_ref(), &live, &folders, "doomed", None).await;
         let (scheduler, tasks) = node(store, Arc::clone(&inner), &live, &folders, NODE);
         gate.hold_call("write_batch");
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["doomed"]);
+        assert_eq!(scheduler.pass().await, ["doomed"]);
         let run = scheduler.run_of("doomed").expect("the run");
         processing(inner.as_ref(), "doomed").await;
 
@@ -48,7 +48,10 @@ async fn a_delete_of_a_running_task_stops_its_run_with_no_cancelled_state_and_no
             inner.pending_events().await.unwrap().is_empty(),
             "a FINISHED event was written"
         );
-        assert!(scheduler.to_hand_back().is_empty(), "nothing to hand back");
+        assert!(
+            scheduler.claims().waiting_to_give_back().is_empty(),
+            "nothing to hand back"
+        );
         assert_eq!(scheduler.admission().in_flight(), 0);
 
         // A second delete returns the tombstone again.
@@ -81,7 +84,7 @@ async fn a_delete_removes_the_cache_entries_made_from_the_tasks_content_and_its_
             &folders,
             NODE,
         );
-        assert_eq!(scheduler.claim_pass().await.unwrap(), ["cached"]);
+        assert_eq!(scheduler.pass().await, ["cached"]);
         let task = finished(store.as_ref(), "cached").await;
         assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
         idle(&scheduler).await;

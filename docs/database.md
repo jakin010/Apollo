@@ -89,7 +89,7 @@ On SQLite, `task_inputs`, `results`, `samples`, `outbox`, `judgements` and `task
 | `metadata_json` | TEXT | The client's `metadata` as a JSON object (`NULL` when empty). |
 | `deadline_at` | INTEGER | When a Judge task that hasn't finished fails, on the database's clock; `NULL` for a Classify task. |
 | `cancel_requested` | INTEGER | 0/1 — `Cancel` asked for it; a run stops at its next check, and an instance that claims it finishes it cancelled. |
-| `attempts` | INTEGER | Takeovers of a claim that was never handed back (its runner crashed). A task whose holders crashed more than 3 times is failed as poison (`task interrupted by 3 crashes; giving up`). A graceful stop hands claims back, so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
+| `attempts` | INTEGER | Crashes of its runner since the task last stored something. The third one in a row fails the task, and a finished step or frame sets it back to 0. A task with one runs alone on its instance. A graceful stop hands claims back, so restarts and deploys don't count, unless the database doesn't answer in time, or a second signal stops a start without the hand-back: those claims lapse after the lease, and each counts one (see [operations.md → Stopping](./operations.md#stopping)). |
 | `error` | TEXT | Why the task failed, as JSON, when `failed`. |
 | `threshold_version` | INTEGER | The version of the thresholds `triggered` was worked out with at the finish (0: the config's triggers). |
 | `claim` | TEXT | The current runner's claim token. Its writes apply only while this is still its token. `NULL` when handed back. |
@@ -292,29 +292,30 @@ Upgrading a 3.x server to 4.0 (see SurrealDB's [3.x to 4.x guide](https://surrea
 
 ## Resume & recovery
 
-Every task is run under a **claim** held by the instance that runs it, with a lease it renews every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own. On startup the engine resumes the unfinished tasks: on SQLite (one process per file) every one; on SurrealDB the ones nobody holds (handed back by a graceful stop).
+A task waits in state `queued`, held by nobody, or is `processing` under a **claim** of the instance that runs it, never anything else. The claim has a lease that is renewed every third of `[database].lease_secs`. Each write of the run (its results, samples, cache entries and finish) lands only while the claim is still its own.
 
-Every third of the lease from then on it looks for more, on both databases:
+An instance takes a waiting task only when it has a free slot, and only one whose models or judge it has: at once when it accepts the task and nothing older waits, else from the line. It looks at the line when a slot comes free, when it stored a task, and once a second. Judge tasks go before Classify tasks, then interactive before bulk (when no bulk task runs, bulk goes first), then the oldest. A task keeps its position in the line after a stop, a hand-back or a crash.
 
-- **On SQLite**, tasks nobody holds: those a run here handed back or gave up.
-- **On SurrealDB**, those, and also the ones whose lease lapsed (their runner stopped), but only once the instance has itself been in touch with the database for a whole lease.
+Every 10 seconds each instance cleans up, on both databases:
 
-It takes only tasks whose models or judge it has, and only as many as it has room for. Room is counted per class: interactive tasks under `[app].max_pending` and the models' `max_pending`, bulk Classify tasks under `[app].max_pending_bulk`, and Judge tasks under their judge's `max_queued`. A class without room doesn't hold up the others. A task whose input is local to the instance is taken back whatever its room. So is one that only has to be ended: a task cancelled while its runner was gone finishes as cancelled without running, and a Judge task whose deadline passed fails with a timeout, or as cancelled if it was cancelled as well.
+- **A lapsed claim** (its runner stopped) is taken off, and the task waits again. On a shared database an instance does so only once it has itself been in touch with the database for a whole lease. On SQLite, where one process uses the file, a start also frees what the process before it held.
+- **A cancelled or overdue task** that waits is ended without running.
+- **A task nobody can run** is failed with the reason: its model or judge is on no instance, or its input is on one that hasn't been seen for 5 minutes. For this each instance writes when it was last there in `nodes`.
 
 A resumed task runs its stored plan revision, and reads back the slots an earlier run finished (for a Judge task, the texts already read): those steps are not run again, and later steps read their values. A scan resumes from its stored samples whose `mr1` is the model's current one. Recovery relies on:
 
-- `tasks.state` (indexed) to find unfinished work,
-- `tasks.claim` and `lease_until` to tell held tasks from lapsed ones,
+- `tasks.state` to find what waits and what is held,
+- `tasks.lease_until` to find lapsed claims,
 - `tasks.revision` and `revisions` for the plan or policy to run,
 - `results` and `samples` to skip finished steps and classified samples,
-- `tasks.attempts` (bumped by a takeover of a claim never handed back) to **fail a poison task** instead of crash‑looping: its FINISHED event is written, and its staged upload removed,
+- `tasks.attempts` (crashes in a row without a finished step in between) to **fail a task at its third crash** instead of crash‑looping: its FINISHED event is written, and its staged upload removed,
 - `outbox.delivered` to send any FINISHED event a crash left unsent, and `outbox.claim` / `claim_until` so only one instance at a time sends it.
 
-A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file, also as fallback, is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once its lease has lapsed for ten leases. A task that no instance has held for ten leases and that the instance looking at it can't run is failed too, saying why. A Judge task without a holder is taken by an instance that has its judge after half that time, even when the judge's queue there is full. On SQLite, where no other instance could run it, a task whose model or judge is gone from the config is failed at once. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving; the hourly ones after it look only at this node's uploads.
+A runner whose lease was taken over (it lost touch with the database for longer than the lease) is fenced out: its writes no longer apply, and it stops when its next renewal finds the claim gone. A runner whose last confirmed renewal was sent five sixths of a lease ago (the database is out of reach, or answers no renewal within a third of the lease) stops its tasks at their next check and writes nothing more. It hands them back as soon as the database answers, and they resume, here or elsewhere, with no attempt counted. Renewals go out every third of the lease, so an outage shorter than a third changes nothing, one longer than five sixths always stops tasks, and one in between may, depending on when it starts. A task whose input is an upload or a local file, also as fallback, is pinned to the node that accepted it (`[app].node_id`): other instances leave it alone, and fail it with a clear message (submit it again) only once that node hasn't been seen for 5 minutes. A task whose model or judge no instance has is failed too, saying why. On SQLite, where no other instance could run it, a task whose model or judge is gone from the config is failed at once. The upload sweep at startup removes only unreferenced files older than an hour, so a shared upload directory doesn't lose one still arriving; the hourly ones after it look only at this node's uploads.
 
 A Judge task waits, without failing, while the instance's subject secret isn't the one the database accepts. Its deadline goes on.
 
-The finish is a write that applies only to a task still `queued` or `processing`, under its claim, and writes the outbox row in the same transaction: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or write a second FINISHED event.
+The finish is a write that applies only to a `processing` task, under its claim, and writes the outbox row in the same transaction: the first finish wins, so a late or second runner can't reopen a task, overwrite a cancel, or write a second FINISHED event.
 
 ### Health checks and the database
 

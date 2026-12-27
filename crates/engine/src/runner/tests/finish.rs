@@ -46,12 +46,19 @@ async fn queued(store: &dyn Storage, tiny: &TinyLive, id: &str) -> Task {
     planted(store, id, &configured(tiny, "classify"), input).await
 }
 
-/// An admission holding one place for `task`, as submit leaves it.
+/// An admission holding one place for `task`'s run, claimed as [`TOKEN`].
 fn admitted(task: &Task) -> Admission {
+    admitted_under(task, TOKEN)
+}
+
+fn admitted_under(task: &Task, token: &str) -> Admission {
     let admission = Admission::default();
-    admission.hold(
+    admission.enter(
         &task.id,
-        admission.admit_resumed(WorkClass::Interactive, &["vit".to_string()]),
+        token,
+        WorkClass::Interactive,
+        None,
+        &["vit".to_string()],
     );
     assert_eq!(admission.in_flight(), 1);
     admission
@@ -244,7 +251,7 @@ async fn a_lost_run_writes_nothing_and_gives_back_its_places() {
 
         assert_eq!(finished, None, "{}", scratch.name());
         let stored_task = task_row(store.as_ref(), "t-lost").await;
-        assert_eq!(stored_task.state, TaskState::Queued);
+        assert_eq!(stored_task.state, TaskState::Processing);
         assert_eq!(stored_task.threshold_version, None);
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         gave_back_its_places(&admission, &task);
@@ -499,7 +506,7 @@ async fn a_finish_under_a_stale_fence_writes_nothing_and_gives_back_its_places()
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let store = scratch.store();
         let task = queued(store.as_ref(), &tiny, "t-stale").await;
-        let admission = admitted(&task);
+        let admission = admitted_under(&task, "another-claim");
         let stale = Fence::Claim("another-claim");
 
         let finished = finish(
@@ -515,7 +522,7 @@ async fn a_finish_under_a_stale_fence_writes_nothing_and_gives_back_its_places()
 
         assert_eq!(finished.unwrap(), None, "{}", scratch.name());
         let stored_task = task_row(store.as_ref(), "t-stale").await;
-        assert_eq!(stored_task.state, TaskState::Queued);
+        assert_eq!(stored_task.state, TaskState::Processing);
         assert_eq!(stored_task.threshold_version, None);
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         gave_back_its_places(&admission, &task);
@@ -612,7 +619,7 @@ async fn a_finish_the_database_refuses_gives_back_its_places_and_can_be_tried_ag
         assert!(refused.is_err(), "{}: {refused:?}", scratch.name());
         assert_eq!(
             task_row(store.as_ref(), "t-refused").await.state,
-            TaskState::Queued
+            TaskState::Processing
         );
         assert_eq!(store.count_pending_events().await.unwrap(), 0);
         gave_back_its_places(&admission, &task);

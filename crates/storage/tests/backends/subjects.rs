@@ -11,6 +11,7 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Classification, TextOutput, Value};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::dto::{DeletedTask, Held, NewJudge, Renewal, TaskInput};
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, Finish, Finished, OwnerScope};
 
 use super::deletes::rows_of;
@@ -61,6 +62,8 @@ async fn create_with(backend: &Backend, task: &Task, new: &NewJudge) {
         .create_task(task, &input, Some(new), Some(&lease(TOKEN)), Some("node-a"))
         .await
         .unwrap_or_else(|e| panic!("{}: creating `{}`: {e}", backend.name, task.id));
+    let claim = Fence::Claim(TOKEN);
+    backend.store.hold_plain(&task.id, claim).await;
 }
 
 /// A judge task of `judge`, with everything a caller can set.
@@ -254,7 +257,7 @@ async fn only_the_named_judge_and_the_callers_own_tasks_are_reached() {
         }
         for id in ["alice-other", "classify"] {
             let task = store.get_task(id).await.unwrap().unwrap();
-            assert_eq!(task.state, TaskState::Queued, "{name}: {id}");
+            assert!(!task.state.is_terminal(), "{name}: {id}");
         }
     })
     .await;
@@ -368,6 +371,7 @@ async fn after_a_fence_and_a_delete_nothing_of_the_subject_is_left() {
             .await
             .unwrap();
         let claim = Fence::Claim(TOKEN);
+        store.hold_plain(&task.id, claim).await;
         let scan = slot(1, "ocr");
         let mut read = screened(texts[2]);
         read.value = Some(Value::Text(TextOutput::still(texts[2])));

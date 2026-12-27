@@ -219,6 +219,7 @@ impl Node {
                 (Slot::Unit { unit, step }, update)
             })
             .collect();
+        self.store.hold_plain(id, Fence::Unchecked).await;
         let wrote = self.store.write_batch(id, Fence::Unchecked, &results).await;
         assert_eq!(wrote.unwrap(), !results.is_empty());
         let finished = self

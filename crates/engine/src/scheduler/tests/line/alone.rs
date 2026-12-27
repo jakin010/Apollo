@@ -45,14 +45,12 @@ async fn a_crashed_task_runs_alone_and_the_line_waits_until_this_main_is_empty()
             // front of it.
             let own = Waits::new(&id("own")).at(Place::Main);
             own.put(store.as_ref()).await;
-            let submit = main.slots.join(Interactive);
             main.runs.end();
             assert_eq!(main.wake_up().await, [crashed.as_str()], "{case}");
-            assert_eq!(main.slots.snapshot().both(), (4, 1, 1), "{case}");
+            assert_eq!(main.slots.snapshot().both(), (4, 1), "{case}");
 
             // It runs: nothing beside it.
             assert!(main.wake_up().await.is_empty(), "{case}");
-            drop(submit);
             let taken = main.runs.end().pop().unwrap();
             assert_eq!(taken.claim.attempts, 1);
             drop(taken);
@@ -69,7 +67,7 @@ async fn a_crashed_task_runs_alone_and_the_line_waits_until_this_main_is_empty()
 async fn a_crashed_task_waits_for_the_slots_taken_at_submit() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let mut main = Main::new(scratch, 4);
-        let submitted = main.slots.acquire(Interactive).await;
+        let submitted = main.slots.taken_for(Interactive);
         Waits::new("crashed").put(main.store.as_ref()).await;
         crash(main.store.as_ref(), "crashed").await;
         assert!(main.wake_up().await.is_empty(), "{}", scratch.name());
@@ -84,7 +82,7 @@ async fn a_crashed_task_waits_for_the_slots_taken_at_submit() {
 async fn a_crashed_task_keeps_no_slot_closed_while_this_main_takes_nothing() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let mut main = Main::new(scratch, 4);
-        let submitted = main.slots.acquire(Interactive).await;
+        let submitted = main.slots.taken_for(Interactive);
         Waits::new("crashed").put(main.store.as_ref()).await;
         crash(main.store.as_ref(), "crashed").await;
         assert!(main.wake_up().await.is_empty(), "{}", scratch.name());
@@ -189,7 +187,7 @@ async fn a_crashed_task_keeps_its_turn_when_the_database_fails_as_the_main_is_em
             let mut main = Main::new(scratch, 4);
             main.runs.cant("missing", Can::NotUntilChange);
             let store = scratch.store();
-            let submitted = main.slots.acquire(Interactive).await;
+            let submitted = main.slots.taken_for(Interactive);
             let mut ids = vec![crashed.clone()];
             // More than a first page holds.
             for n in 0..10 {
@@ -204,7 +202,7 @@ async fn a_crashed_task_keeps_its_turn_when_the_database_fails_as_the_main_is_em
             let other = Waits::new(&own).at(Place::Main);
             other.put(store.as_ref()).await;
 
-            main.line.bound_drops().drop_all();
+            main.line.waker().can_run_more();
             main.gate.fail_call(call, pass, 1);
             drop(submitted);
             assert!(main.wake_up().await.is_empty(), "{case}");
@@ -239,7 +237,7 @@ async fn a_failure_behind_a_crashed_task_that_had_its_turn_keeps_no_slot_closed(
             let mut main = Main::new(scratch, 4);
             main.runs.cant("missing", Can::NotUntilChange);
             let store = scratch.store();
-            let submitted = main.slots.acquire(Interactive).await;
+            let submitted = main.slots.taken_for(Interactive);
             let task = Waits::new(&crashed).of("removed");
             task.put_ago(scratch, SECOND * 60).await;
             crash(store.as_ref(), &crashed).await;

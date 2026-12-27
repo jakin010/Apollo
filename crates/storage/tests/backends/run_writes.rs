@@ -151,12 +151,7 @@ async fn results_a_clear_and_frames_after_the_finish_are_refused_under_the_old_c
                 (slot(0, "b"), done(0.1)),
                 (slot(1, "a"), update(StepState::Running)),
             ];
-            // A write without a claim is refused only by a deleted task.
-            let fences = match state {
-                TaskState::Deleted => &[K1, Fence::Unchecked][..],
-                _ => &[K1],
-            };
-            for &fence in fences {
+            for fence in [K1, Fence::Unchecked] {
                 assert!(!write(backend, id, fence, &late).await, "{case} {fence:?}");
                 assert!(!clear(backend, id, fence).await, "{case} {fence:?}");
                 let frames = [frame(0), frame(1)];
@@ -464,15 +459,11 @@ async fn a_result_keeps_the_name_of_the_server_that_first_finished_it() {
 #[tokio::test]
 async fn a_result_of_a_claim_without_a_role_has_no_maker() {
     on_every_backend(|backend| async move {
-        // As today's claims are, `node-a/p1`.
-        claimed_task(&backend, "today").await;
         let token = Fence::Claim(super::results::TOKEN);
         let batch = [(slot(0, "a"), done(0.5))];
-        assert!(write(&backend, "today", token, &batch).await);
-        assert_eq!(makers(&backend, "today").await, ["a -"], "{}", backend.name);
-
         for (i, text) in [
-            "''", "'main:a'", "'main:/p1'", "'main:a/'", "'other:a/p1'", "'xmain:a/p1'", "",
+            "'node-a/p1'", "''", "'main:a'", "'main:/p1'", "'main:a/'", "'other:a/p1'",
+            "'xmain:a/p1'", "",
         ]
         .into_iter()
         .enumerate()
@@ -522,7 +513,7 @@ async fn every_change_of_the_line_keeps_state_and_claim_together() {
         store_all(backend, &["t1"]).await;
         check("store_task without a claim").await;
         writers("t1", K1, false).await;
-        writers("t1", Fence::Unchecked, true).await;
+        writers("t1", Fence::Unchecked, false).await;
         assert!(!db.start("t1", "k1").await.unwrap());
         let k2 = lease("k2", &holder);
         assert!(!db.move_claim("t1", "k1", &k2).await.unwrap());
@@ -604,7 +595,9 @@ async fn every_change_of_the_line_keeps_state_and_claim_together() {
             check("a finish under another claim").await;
             assert_eq!(finish(backend, id, K1, state).await, Finished::Written);
             check("finish_task").await;
-            writers(id, K1, false).await;
+            for fence in [K1, Fence::Unchecked] {
+                writers(id, fence, false).await;
+            }
             assert!(!db.start(id, "k1").await.unwrap(), "{name} {id}");
             assert!(!db.move_claim(id, "k1", &k2).await.unwrap(), "{name} {id}");
             assert_eq!(renew(backend, &[held(id, "k1")]).await, [Renewed::Lost]);

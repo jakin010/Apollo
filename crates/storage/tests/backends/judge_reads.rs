@@ -250,6 +250,7 @@ async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output
         for source in 0..120 {
             let id = name(source);
             create_source(store, &id).await;
+            store.hold_plain(&id, Fence::Unchecked).await;
             let updates = [
                 (slot(0, "nsfw"), nsfw(source)),
                 (slot(0, "ocr"), ocr.clone()),
@@ -527,6 +528,7 @@ async fn stored_json_that_cannot_be_read_is_named_without_its_text() {
             )
             .await
             .unwrap();
+        store.hold_plain("j1", Fence::Claim(TOKEN)).await;
         assert_eq!(
             finish(&backend, "j1", &judged("low")).await,
             Finished::Written
@@ -573,6 +575,7 @@ async fn a_sources_json_that_cannot_be_read_is_named_without_its_text() {
     on_every_backend(|backend| async move {
         let store = &*backend.store;
         create_source(store, "j1").await;
+        store.hold_plain("j1", Fence::Unchecked).await;
         let nsfw = done("nsfw", Value::Text(TextOutput::still("t")));
         store
             .write_batch("j1", Fence::Unchecked, &[(slot(0, "nsfw"), nsfw)])

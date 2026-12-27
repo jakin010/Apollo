@@ -150,8 +150,9 @@ pub(super) const RUNNING_MAIN: &str = concat!("RETURN ", running_main!());
 /// Puts every unfinished task that an Apollo of form 1 stored into the line, or
 /// keeps it with its holder, each with an end time, and writes the form `$known`
 /// where a lower one is. Only such a task has no `queued_at`, also when it was
-/// stored after the database got a higher form. A finished task and a tombstone
-/// stay as they are.
+/// stored after the database got a higher form. A task that waits with a claim, or
+/// is held without one, gets the state its claim says and keeps its place,
+/// position and end time. A finished task and a tombstone stay as they are.
 ///
 /// Returns the form it found, how many tasks it converted, and for a lower form
 /// a main other than `$own` that runs. With such a main, or on a higher form,
@@ -166,17 +167,20 @@ pub(super) const CONVERT: &str = concat!(
     " ELSE NONE END;
     IF $running != NONE { RETURN { form: $form, running: $running, converted: 0 } };
     LET $unfinished = (SELECT VALUE id FROM tasks
-        WHERE state IN ['queued', 'processing'] AND queued_at = NONE);
+        WHERE state IN ['queued', 'processing'] AND (queued_at = NONE
+            OR (state = 'queued') = (claim != NONE)));
     UPDATE $unfinished SET
         state = IF claim = NONE THEN 'queued' ELSE 'processing' END,
         claimed_by = IF claim = NONE THEN NONE
             ELSE IF string::starts_with(claimed_by, 'main:') THEN claimed_by
             ELSE string::concat('main:', claimed_by) END,
         lease_until = IF claim = NONE THEN time::now() ELSE lease_until ?? time::now() END,
-        place = IF kind = 'judge' THEN 'main' ELSE 'any' END,
+        place = IF queued_at != NONE THEN place ELSE IF kind = 'judge' THEN 'main' ELSE 'any' END,
         class = class ?? 'interactive',
-        queued_at = time::from_secs(created_at),
-        started = false, progressed = false, attempts = 0,
+        started = IF queued_at = NONE THEN false ELSE started END,
+        progressed = IF queued_at = NONE THEN false ELSE progressed END,
+        attempts = IF queued_at = NONE THEN 0 ELSE attempts END,
+        queued_at = queued_at ?? time::from_secs(created_at),
         deadline_at = deadline_at ?? time::now() + 24h
         RETURN NONE;
     IF $form < $known {

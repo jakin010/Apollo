@@ -12,26 +12,23 @@ use apollo_media::MediaError;
 /// Which limit refused a submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overload {
-    /// `[app].max_pending` interactive tasks are already in flight.
+    /// `[app].max_pending` interactive tasks wait already.
     Queue,
     /// The process is over `[app].max_memory`.
     Memory,
-    /// A model's `max_pending` interactive tasks are already in flight.
-    Model,
-    /// The limit on bulk tasks in flight is reached.
+    /// `[app].max_pending_bulk` bulk tasks wait already.
     Bulk,
-    /// A judge's `max_queued` tasks are already unfinished here.
+    /// A judge's `max_queued` tasks are already unfinished.
     Judge,
 }
 
 impl Overload {
-    /// The name clients and metrics see (`queue`, `memory`, `model`,
-    /// `bulk`, `judge`).
+    /// The name clients and metrics see (`queue`, `memory`, `bulk`,
+    /// `judge`).
     pub fn as_str(self) -> &'static str {
         match self {
             Overload::Queue => "queue",
             Overload::Memory => "memory",
-            Overload::Model => "model",
             Overload::Bulk => "bulk",
             Overload::Judge => "judge",
         }

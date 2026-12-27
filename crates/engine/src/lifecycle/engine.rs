@@ -13,7 +13,6 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
 use super::{Lifecycle, Preloads};
-use crate::admission::Admission;
 use crate::blocklist::Blocklists;
 use crate::error::EngineError;
 use crate::judge::SecretWatch;
@@ -60,7 +59,6 @@ pub(super) struct Inner {
     pub(super) reloading: Arc<tokio::sync::Mutex<()>>,
     /// Called by the workers before each load; only tests set one.
     pub(super) load_hook: Option<LoadHook>,
-    pub(super) admission: Admission,
     /// The blocklists' copies, which the metrics report.
     pub(super) blocklists: Arc<Blocklists>,
     /// Kept without judges too: a subject's tasks outlive their judge. `None`
@@ -151,8 +149,7 @@ impl Engine {
     }
 
     /// Stops the background loops: renewals, the secret's reads, the
-    /// outbox's rounds, maintenance, and the takeover and redelivery recovery
-    /// started.
+    /// outbox's rounds, maintenance, and those recovery started.
     pub(super) fn stop_background(&self) {
         self.inner.stop_background();
     }
@@ -163,7 +160,7 @@ impl Engine {
         crate::status::Inspect::new(
             Arc::clone(&self.inner.store),
             self.inner.scheduler.clone(),
-            self.inner.admission.clone(),
+            self.inner.scheduler.admission().clone(),
             self.inner.uploads.clone(),
         )
     }

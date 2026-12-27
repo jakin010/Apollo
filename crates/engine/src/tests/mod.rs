@@ -21,6 +21,7 @@ mod judge;
 mod label_fetch;
 mod late_runner;
 mod lease;
+mod line;
 mod load;
 mod metrics;
 mod multi_instance;

@@ -250,7 +250,7 @@ async fn the_scratch_reads_and_expires_leases_and_outbox_claims() {
         let store = scratch.store();
         let name = scratch.name();
         claimed(&*store, "t1").await;
-        let holder = Some("node-a/p1".to_string());
+        let holder = Some("main:node-a/p1".to_string());
         assert_eq!(scratch.lease("t1").await, (holder.clone(), true), "{name}");
         scratch.expire_lease("t1", Duration::from_secs(5)).await;
         assert_eq!(scratch.lease("t1").await, (holder, false), "{name}");
@@ -350,6 +350,16 @@ async fn fail_finish_fails_a_delete_once_after_it_lands() {
     .await;
 }
 
+fn new_task() -> NewTask {
+    NewTask {
+        place: Place::Any,
+        run_on: None,
+        max_wait: Duration::from_secs(60),
+        head_start: Duration::ZERO,
+        pin: None,
+    }
+}
+
 #[tokio::test]
 async fn held_create_holds_a_create_until_it_is_released() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
@@ -357,13 +367,16 @@ async fn held_create_holds_a_create_until_it_is_released() {
         let held = Arc::new(held);
         let create = tokio::spawn({
             let held = Arc::clone(&held);
-            async move { held.create_plain(&task("t1"), input().input, None).await }
+            async move {
+                held.store_task(&task("t1"), &input(), None, &new_task(), None)
+                    .await
+            }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!create.is_finished(), "{}", scratch.name());
         assert!(held.get_task("t1").await.unwrap().is_none());
         release.add_permits(1);
-        create.await.unwrap();
+        create.await.unwrap().unwrap();
         assert!(held.get_task("t1").await.unwrap().is_some());
     })
     .await;
@@ -375,7 +388,7 @@ async fn held_create_fails_a_released_create_when_told_to() {
         let (held, release) = HeldCreate::new(scratch.store(), true);
         release.add_permits(1);
         let created = held
-            .create_task(&task("t1"), &input(), None, None, None)
+            .store_task(&task("t1"), &input(), None, &new_task(), None)
             .await;
         assert!(created.is_err(), "{}", scratch.name());
         assert!(held.get_task("t1").await.unwrap().is_none());
@@ -554,15 +567,10 @@ async fn after_idle_the_fixture_runs_nothing_and_every_event_is_delivered() {
 #[tokio::test]
 async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
-        let (held, _release) = HeldCreate::new(scratch.store(), false);
+        let (held, release) = HeldCreate::new(scratch.store(), false);
+        release.add_permits(10);
         let (store, gate) = Stalled::new(Arc::new(FailFinish::new(Arc::new(held), 0)));
-        let new = NewTask {
-            place: Place::Any,
-            run_on: None,
-            max_wait: Duration::from_secs(60),
-            head_start: Duration::ZERO,
-            pin: None,
-        };
+        let new = new_task();
         let holder = Holder::Main {
             name: "main-a".into(),
             process: "p1".into(),

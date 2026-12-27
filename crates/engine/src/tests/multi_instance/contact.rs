@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Call, LEASE, SHORT_LEASE, fleet_test, shared_fleet_test, wait_until};
+use super::{LEASE, SHORT_LEASE, fleet_test, shared_fleet_test, wait_until};
 use crate::dto::Database;
 use crate::testing::config::CLASSIFY;
 
@@ -26,8 +26,8 @@ async fn a_stalled_link_makes_only_its_instance_stale() {
             assert!(instance.engine().lifecycle().ready_strict(), "{who}");
         }
 
-        // A's reads of claimable tasks hang; B's don't.
-        let cut = a.hold_storage(usize::MAX, |c| matches!(c, Call::Claimable));
+        // What A asks hangs, all of it in the background; B's doesn't.
+        let cut = a.hold_storage(usize::MAX, |_| true);
         let cut_at = Instant::now();
         wait_until("a reports the database stale", async || {
             a.database().is_stale()

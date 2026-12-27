@@ -72,7 +72,7 @@ mod engine_metrics {
     use crate::dto::budget_status::BudgetStatus;
     use crate::dto::engine_status::EngineStatus;
     use crate::dto::model_status::ModelStatus;
-    use crate::error::EngineError;
+    use crate::error::Overload;
     use crate::judge::JudgeState;
     use crate::metrics::EngineMetrics;
     use crate::status::StatusReader;
@@ -393,7 +393,12 @@ mod engine_metrics {
         ] {
             let tiny = TinyLive::new(toml);
             let admission = Admission::default();
-            let reader = StatusReader::new(&tiny.live, &admission, &blocklists, metrics.counters());
+            let reader = StatusReader::new(
+                &tiny.live,
+                admission.taken(),
+                &blocklists,
+                metrics.counters(),
+            );
             let status = reader.read();
             let text = metrics
                 .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
@@ -498,19 +503,17 @@ mod engine_metrics {
         let blocklists = Blocklists::default();
         let admission = Admission::default();
         let vit = ["vit".to_string()];
-        let _interactive = admission
-            .admit(&tiny.live, WorkClass::Interactive, &vit)
-            .unwrap();
-        let _bulk = admission.admit(&tiny.live, WorkClass::Bulk, &vit).unwrap();
-        let Err(EngineError::Overloaded { reason, .. }) =
-            admission.admit(&tiny.live, WorkClass::Bulk, &vit)
-        else {
-            panic!("a second bulk task was admitted");
-        };
-        metrics.counters().overloaded(reason);
+        admission.enter("interactive", "claim", WorkClass::Interactive, None, &vit);
+        admission.enter("bulk", "claim", WorkClass::Bulk, None, &vit);
+        metrics.counters().overloaded(Overload::Bulk);
 
-        let status =
-            StatusReader::new(&tiny.live, &admission, &blocklists, metrics.counters()).read();
+        let status = StatusReader::new(
+            &tiny.live,
+            admission.taken(),
+            &blocklists,
+            metrics.counters(),
+        )
+        .read();
         let text = metrics
             .text_within(&tiny.live, &status, &*scratch.store(), &blocklists, LIMIT)
             .await;

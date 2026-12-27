@@ -159,7 +159,6 @@ mod tests {
         for (reason, name) in [
             (Overload::Queue, "queue"),
             (Overload::Memory, "memory"),
-            (Overload::Model, "model"),
             (Overload::Bulk, "bulk"),
             (Overload::Judge, "judge"),
         ] {

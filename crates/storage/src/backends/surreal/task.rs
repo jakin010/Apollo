@@ -60,7 +60,7 @@ const CREATE_TASK: &str = "
     COMMIT TRANSACTION;
 ";
 
-/// Finishes the task `$id` if it is unfinished, its claim is `$fence` and the
+/// Finishes the task `$id` if it is held, its claim is `$fence` and the
 /// finish's conditions hold, and writes its judgement and its FINISHED outbox
 /// record. Returns the [`Finished`] it came to, by name. One statement, so the
 /// checks and the writes are one transaction.
@@ -69,7 +69,7 @@ const CREATE_TASK: &str = "
 /// moment writes them too, so the two conflict and one of them runs again.
 const FINISH_TASK: &str = "{
     LET $task = type::record('tasks', $id);
-    IF $task.state NOT IN ['queued', 'processing']
+    IF $task.state != 'processing'
         OR ($fence != NONE AND $task.claim != $fence)
         OR ($if_lapsed AND !($task.lease_until < time::now())) { RETURN 'not_held' };
     IF $unless_cancelled AND $task.cancel_requested { RETURN 'cancel_requested' };

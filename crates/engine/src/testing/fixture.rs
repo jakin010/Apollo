@@ -59,8 +59,9 @@ const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// fixture and its database.
 ///
 /// As a node of several on one database it also recovers, drains, stops,
-/// cancels, deletes and runs maintenance passes, as a server would; it
-/// starts no takeover loop or maintenance of its own until told to.
+/// cancels, deletes and runs maintenance passes, as a server would. Until it
+/// recovers it takes nothing from the line: a task that can't start at once
+/// waits.
 pub struct Fixture {
     store: Arc<dyn Storage>,
     live: Arc<Live>,
@@ -146,12 +147,11 @@ impl Fixture {
         let lease_ttl = Duration::from_secs(config.database.lease_secs.max(1).into());
         let lifecycle = Lifecycle::new();
         lifecycle.serving();
-        let admission = Admission::default();
         let uploads = Uploads::from_config(&config);
         let mut scheduler = Scheduler::new(
             Arc::clone(&store),
             Arc::clone(&live),
-            admission.clone(),
+            Admission::default(),
             uploads.dir().to_path_buf(),
             node.as_str(),
             PROCESS,
@@ -196,7 +196,7 @@ impl Fixture {
             }
             None => None,
         };
-        background.push(scheduler.spawn_renewal());
+        background.push(scheduler.claims().spawn_renewal());
         let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone())
             .with_secret(secret.clone(), secret_watch.clone());
         let config_now = Arc::clone(&live.config);
@@ -209,7 +209,7 @@ impl Fixture {
         let submit = Submit::new(
             Arc::clone(&store),
             uploads,
-            admission,
+            Arc::clone(scheduler.line_counts()),
             node.clone(),
             PROCESS,
             lease_ttl,
@@ -382,31 +382,28 @@ impl Fixture {
 
     /// The run of task `id` going on here, if any.
     #[cfg(test)]
-    pub(crate) fn run_of(&self, id: &str) -> Option<Arc<crate::scheduler::RunLease>> {
+    pub(crate) fn run_of(&self, id: &str) -> Option<Arc<crate::scheduler::HeldLease>> {
         self.scheduler.run_of(id)
     }
 
-    /// Startup recovery, as a server runs it once before serving: sends the
-    /// FINISHED events a crash stranded, resumes the unfinished tasks this
-    /// node may take (on SQLite every one), then starts the takeover loop,
-    /// which keeps looking for tasks nobody holds (on a shared database also
-    /// for those whose lease lapsed) until [`Fixture::stop`] or the end of
-    /// the runtime. Returns how many tasks it resumed.
+    /// Startup recovery, as a server runs it once before serving (see
+    /// [`Engine::recover`]): it takes work and cleans up until
+    /// [`Fixture::stop`] or the fixture's end. Returns how many tasks it put
+    /// back into the line.
     pub async fn recover(&self) -> Result<usize, EngineError> {
         self.scheduler.recover().await
     }
 
-    /// A drain, as `apollo drain` or a stop's first step: no new claims, the
-    /// unstarted runs others may take handed back, then the other runs
-    /// waited for, `wait` at most (`None`: as long as they take). Returns
+    /// A stop's first step: nothing more is taken from the line, then the runs
+    /// are waited for, `wait` at most (`None`: as long as they take). Returns
     /// whether every run ended.
     pub async fn drain(&self, wait: Option<Duration>) -> bool {
         self.lifecycle.drain();
         self.scheduler.drain(wait).await
     }
 
-    /// A stop's hand-back after the drain: no claim pass runs any more, and
-    /// every run stops and hands its claim back, within `limit`. Returns
+    /// A stop's hand-back after the drain: every run stops and its task goes
+    /// back into the line, within `limit`. Returns
     /// whether it finished in time.
     pub async fn stop(&self, limit: Duration) -> bool {
         self.lifecycle.stopping();
@@ -447,5 +444,6 @@ impl Drop for Fixture {
         for task in self.background().drain(..) {
             task.abort();
         }
+        self.scheduler.stop_loops();
     }
 }

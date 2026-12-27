@@ -19,7 +19,7 @@ pub trait SampleStore: Send + Sync {
     /// change to the task. Returns whether it wrote: `false`, writing nothing,
     /// for a stale or cleared claim, a task that has finished, was deleted or
     /// isn't stored, or an empty batch. [`Fence::Unchecked`] writes whatever
-    /// the claim, also to a finished task, but not to a deleted one.
+    /// the claim, but not to a finished task either.
     async fn append_samples(
         &self, task_id: &str, slot: &Slot, mr1: &str, samples: &[Sample], fence: Fence<'_>,
     ) -> Result<bool>;

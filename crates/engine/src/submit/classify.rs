@@ -8,6 +8,7 @@ use apollo_storage::dto::TaskInput;
 
 use super::persist::Stored;
 use super::{Classified, ClassifySubmission, Content, Submit};
+use crate::admission::{Admission, NewWork};
 use crate::error::EngineError;
 use crate::ext::ConfigExt;
 use crate::live::Live;
@@ -15,11 +16,13 @@ use crate::live::Live;
 impl Submit {
     /// Stores a Classify task owned by `owner` (the submitting token's
     /// subject; `None` with authentication disabled), with its plan from
-    /// `live` stored as a revision, claimed by this node and handed to its
-    /// [`RunsSubmitted`](super::RunsSubmitted) once stored (see [`Classified::claim`]). A staged upload is checked against what the
-    /// submission expected, and left for the task to read; it is removed when
-    /// no task takes it, but kept after a database timeout while the task was
-    /// being created, when the task may have been stored.
+    /// `live` stored as a revision. When it can start at once it is held by this
+    /// node and handed to its [`RunsSubmitted`](super::RunsSubmitted) once stored
+    /// (see [`Classified::claim`]); else it waits in the line. It ends
+    /// `[app].max_wait` of `live` after its store at the latest. A staged upload
+    /// is checked against what the submission expected, and left for the task to
+    /// read; it is removed when no task takes it, but kept after a database
+    /// timeout while the task was being stored, when it may have been.
     ///
     /// A `request_id` that `owner` used before returns that task
     /// (`existing`) when the request is the same, and fails with
@@ -28,14 +31,14 @@ impl Submit {
     /// refused for any other reason stores no task, so its `request_id` stays
     /// free.
     ///
-    /// A new task takes a place in admission (see
-    /// [`Admission::admit`](crate::admission::Admission::admit)),
-    /// held under its id until it is released; a refusal there is
-    /// [`EngineError::Overloaded`], and a failed store gives the place back.
+    /// A task that has to wait takes a place under its class's limit (see
+    /// [`LineCounts::accept`](crate::admission::LineCounts::accept)); a refusal
+    /// there is [`EngineError::Overloaded`], and a failed store gives the place
+    /// back.
     ///
     /// Once the task is being stored, dropping this future doesn't stop the
-    /// store: it finishes in a task of its own, which keeps the upload and the
-    /// place for a task that lands, and hands the task over to be run.
+    /// store: it finishes in a task of its own, which keeps the upload for a
+    /// task that lands, and hands over one that starts at once.
     pub(crate) async fn classify(
         &self, live: &Live, submission: ClassifySubmission, owner: Option<String>,
     ) -> Result<Classified, EngineError> {
@@ -84,7 +87,8 @@ impl Submit {
         Self::check_input(config, &plan, &input)?;
         let encoded = serde_json::to_vec(&plan).map_err(StorageError::from)?;
         let revision = blake3::hash(&encoded).to_hex().to_string();
-        let reservation = self.admission.admit(live, class, &plan.model_labels())?;
+        Admission::check_memory(live)?;
+        self.counts.keep_fresh().await?;
 
         let mut task = Task::new(
             uuid::Uuid::new_v4().to_string(),
@@ -97,13 +101,19 @@ impl Submit {
         task.request_id = request_id;
         task.request_hash = Some(request_hash);
         task.metadata = metadata;
+        let start = self.runs.start_now(&task, &plan.model_labels());
+        let accepted = self.counts.accept(NewWork::Classify {
+            class,
+            at_once: start.is_some(),
+        });
         let stored = Stored {
+            accepted: accepted.await?,
+            start,
             task,
             revision: encoded,
             input: TaskInput::new(input),
             judge: None,
             upload,
-            reservation,
         };
         self.persist(config, stored).await
     }

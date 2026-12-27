@@ -75,6 +75,11 @@ impl Inspect {
         self.scheduler.runs().len()
     }
 
+    /// The run slots taken, by a task that is being stored too.
+    pub(crate) fn slots_busy(&self) -> usize {
+        self.scheduler.run_slots().snapshot().both().1
+    }
+
     /// Whether the run of `id` has lost its claim; `None` when there is none.
     pub(crate) fn run_lost(&self, id: &str) -> Option<bool> {
         self.scheduler.run_of(id).map(|run| run.lost())

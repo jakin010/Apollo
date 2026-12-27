@@ -17,8 +17,9 @@ type CurrentConfig = Arc<dyn Fn() -> Arc<Config> + Send + Sync>;
 
 /// The hourly maintenance of the new path: purges the finished tasks older
 /// than `[database].retention` (when set) and the result-cache entries older
-/// than `[cache].ttl_secs` (when the cache is on with a TTL), and sweeps the
-/// staged uploads no unfinished task reads. Cheap to clone; clones share
+/// than `[cache].ttl_secs` (when the cache is on with a TTL), forgets the
+/// machines not seen for a day, and sweeps the staged uploads no unfinished task
+/// reads. Cheap to clone; clones share
 /// everything.
 #[derive(Clone)]
 pub(crate) struct Maintenance {
@@ -67,6 +68,7 @@ impl Maintenance {
         let config = (self.config)();
         self.purge_finished(&config, now).await;
         self.purge_cache(&config, now).await;
+        self.forget_old_nodes().await;
         let store = self.store.as_ref();
         if sweep_all {
             self.uploads.sweep_all(store).await;
@@ -108,6 +110,14 @@ impl Maintenance {
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "cache purge"),
             Err(e) => tracing::warn!(error = %e, "cache purge failed"),
+        }
+    }
+
+    async fn forget_old_nodes(&self) {
+        match self.store.remove_old_nodes().await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "forgot machines not seen for a day"),
+            Err(error) => tracing::warn!(%error, "could not forget old machines"),
         }
     }
 }

@@ -12,7 +12,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::failures::{Failure, Failures};
 use super::walk::{Walk, Wanted};
-use super::{Asker, BoundDrops, Needs};
+use super::{Asker, LineWaker, Needs};
 use crate::error::EngineError;
 use crate::scheduler::model_counts::ModelHold;
 use crate::scheduler::run_slots::{AloneWait, ReservedSlot, RunSlot, RunSlots};
@@ -152,14 +152,9 @@ impl Line {
         self.asker.needs.len()
     }
 
-    /// Wake it when this main put a task into the line.
-    pub(crate) fn put(&self) -> Arc<Notify> {
-        Arc::clone(&self.put)
-    }
-
-    /// Drop the bounds when this main can run what it couldn't before.
-    pub(crate) fn bound_drops(&self) -> BoundDrops {
-        self.asker.bounds.drops()
+    /// Tells it from outside that there may be more to take.
+    pub(crate) fn waker(&self) -> LineWaker {
+        LineWaker::new(Arc::clone(&self.put), self.asker.bounds.drops())
     }
 
     /// Takes work until [`LineRuns::stopped`]. End it that way and wait for it:
@@ -467,6 +462,8 @@ impl Line {
         let mut silent = false;
         for mut claim in std::mem::take(&mut self.unwanted) {
             if silent {
+                // Its take gets no answer for as long either.
+                claim.unanswered = claim.unanswered.map(|_| Instant::now());
                 left.push(claim);
                 continue;
             }

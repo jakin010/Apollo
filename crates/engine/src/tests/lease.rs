@@ -67,7 +67,7 @@ async fn renewals_that_answer_keep_a_run_going_past_its_lease() {
         plant(&engine, store.as_ref(), "kept", "classify", None).await;
         // Its run waits at its first write of results.
         gate.hold_call("write_batch");
-        assert_eq!(engine.recover().await.unwrap(), 1, "{name}");
+        assert_eq!(engine.recover().await.unwrap(), 0, "{name}");
         let inspect = engine.inspect();
 
         // Three leases on, its renewals still hold the claim.
@@ -75,7 +75,7 @@ async fn renewals_that_answer_keep_a_run_going_past_its_lease() {
         assert_eq!(inspect.run_lost("kept"), Some(false), "{name}");
         let (holder, ahead) = scratch.lease("kept").await;
         assert!(
-            holder.is_some_and(|holder| holder.starts_with(engine.node())),
+            holder.is_some_and(|holder| holder.starts_with(&format!("main:{}", engine.node()))),
             "{name}"
         );
         assert!(ahead, "{name}: the lease ran out");
@@ -146,8 +146,8 @@ async fn a_task_whose_lease_lapsed_is_rerun_keeping_the_steps_it_had_finished() 
         assert_eq!(results["second"].state, StepState::Done, "{name}");
         assert_eq!(
             scratch.attempts("rerun").await,
-            1,
-            "{name}: the takeover counts an attempt"
+            0,
+            "{name}: a crash after progress doesn't count"
         );
         inspect.idle().await;
         assert_eq!(inspect.in_flight(), 0, "{name}");

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use apollo_config::PlanConfig;
@@ -16,7 +17,7 @@ use apollo_domain::{Input, MediaKind};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease, TaskSpec};
+use apollo_storage::{Fence, Holder, Lease, TaskLease, TaskSpec};
 
 use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
@@ -30,6 +31,20 @@ use crate::testing::live::TinyLive;
 use crate::uploads::Uploads;
 
 pub(super) const TOKEN: &str = "claim-1";
+
+static HOLDER: LazyLock<Holder> = LazyLock::new(|| Holder::Main {
+    name: "node-a".into(),
+    process: "p1".into(),
+});
+
+/// [`lease`], as a task is stored with it.
+pub(super) fn held() -> TaskLease<'static> {
+    TaskLease {
+        token: TOKEN,
+        holder: &HOLDER,
+        ttl: Duration::from_secs(60),
+    }
+}
 
 pub(super) fn lease() -> Lease<'static> {
     Lease {

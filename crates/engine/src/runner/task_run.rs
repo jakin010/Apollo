@@ -22,13 +22,10 @@ use super::run_store::RunStore;
 use super::upload_source::UploadSource;
 use crate::error::EngineError;
 use crate::live::Live;
-use crate::scheduler::RunSlot;
 use crate::uploads::Uploads;
 
 /// One run of a task, whatever its kind: the one place that decides what a
-/// Classify and a Judge task run as. It holds its snapshot and, when it runs,
-/// its run slot, which goes with it. One built only to read what the task
-/// needs, or to finish it, has no slot.
+/// Classify and a Judge task run as. It holds its snapshot.
 pub(crate) struct TaskRun<'a> {
     pub(super) store: &'a dyn Storage,
     live: Arc<Live>,
@@ -40,7 +37,6 @@ pub(crate) struct TaskRun<'a> {
     services: &'a RunServices,
     /// For a judge's run only: a Classify's gets none of it.
     judge_secret: Option<&'a JudgeSecret>,
-    _slot: Option<RunSlot>,
 }
 
 impl<'a> TaskRun<'a> {
@@ -57,7 +53,6 @@ impl<'a> TaskRun<'a> {
             uploads,
             services,
             judge_secret: None,
-            _slot: None,
         }
     }
 
@@ -65,13 +60,6 @@ impl<'a> TaskRun<'a> {
     /// judge's run can't conclude.
     pub(crate) fn with_judge_secret(mut self, secret: Option<&'a JudgeSecret>) -> Self {
         self.judge_secret = secret.filter(|_| self.task.kind == TaskKind::Judge);
-        self
-    }
-
-    /// Holds `slot` until the run is dropped; `None` for a run stopped
-    /// before it got one.
-    pub(crate) fn with_slot(mut self, slot: Option<RunSlot>) -> Self {
-        self._slot = slot;
         self
     }
 
@@ -113,47 +101,6 @@ impl<'a> TaskRun<'a> {
         }
     }
 
-    /// The compiled plan of a Classify's stored revision; `None` for a judge
-    /// task, whose revision is a policy and isn't read.
-    pub(crate) async fn plan(&self) -> Result<Option<Plan>, EngineError> {
-        match self.task.kind {
-            TaskKind::Classify => self.claimed_task().plan().await.map(Some),
-            TaskKind::Judge => Ok(None),
-        }
-    }
-
-    /// The models the task takes a place under, given its [`TaskRun::plan`].
-    pub(crate) fn models(&self, plan: Option<&Plan>) -> Vec<String> {
-        match (self.task.kind, plan) {
-            (TaskKind::Classify, Some(plan)) => plan.model_labels(),
-            (TaskKind::Classify, None) | (TaskKind::Judge, _) => Vec::new(),
-        }
-    }
-
-    /// What the task still needs and this instance lacks: its judge, or a
-    /// model of `plan` or of the judge's policy. Without its plan nothing is
-    /// missing for a Classify. A model counts only when there are `others` that
-    /// may have it: alone, the task runs up to the model.
-    pub(crate) async fn missing(
-        &self, plan: Option<&Plan>, others: bool,
-    ) -> Result<Option<Missing>, EngineError> {
-        match (self.task.kind, plan) {
-            (TaskKind::Classify, Some(plan)) if others => {
-                let claimed = self.claimed_task();
-                let model = self.plan_run(&claimed).missing_model(plan).await?;
-                Ok(model.map(Missing::Model))
-            }
-            (TaskKind::Classify, _) => Ok(None),
-            (TaskKind::Judge, _) => match self.missing_judge() {
-                None if others => {
-                    let model = self.judge_run().missing_model().await?;
-                    Ok(model.map(Missing::Model))
-                }
-                missing => Ok(missing),
-            },
-        }
-    }
-
     /// What the task's stored revision says it runs.
     pub(crate) async fn revision(&self) -> Result<StoredRevision, EngineError> {
         Ok(match self.task.kind {
@@ -162,18 +109,18 @@ impl<'a> TaskRun<'a> {
         })
     }
 
-    /// The models that the task's next stage still has to run, as its stored
-    /// results have it; none when nothing is left to run. `revision` is the
-    /// task's own.
-    pub(crate) async fn next_models(
+    /// The models that the task still has to run, over all its stages, as its
+    /// stored results have it; none when nothing is left to run. `revision` is
+    /// the task's own.
+    pub(crate) async fn unfinished_models(
         &self, revision: &StoredRevision,
     ) -> Result<Vec<String>, EngineError> {
         match revision {
             StoredRevision::Plan(plan) => {
                 let claimed = self.claimed_task();
-                self.plan_run(&claimed).next_models(plan).await
+                self.plan_run(&claimed).unfinished_models(plan).await
             }
-            StoredRevision::Policy(policy) => self.judge_run().next_models(policy).await,
+            StoredRevision::Policy(policy) => self.judge_run().unfinished_models(policy).await,
         }
     }
 

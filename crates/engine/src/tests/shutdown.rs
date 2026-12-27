@@ -9,7 +9,7 @@ use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Lease};
+use apollo_storage::{ClaimMode, Fence, Lease};
 
 use crate::lifecycle::{Engine, Lifecycle, Phase, Step};
 use crate::testing::config::{CLASSIFY, config_in};
@@ -69,7 +69,7 @@ async fn shutdown_hands_back_only_its_own_claims() {
         // One task this handle runs, its run waiting at its first write.
         plant(&engine, inner.as_ref(), "mine", None).await;
         gate.hold_call("write_batch");
-        assert_eq!(engine.recover().await.unwrap(), 1, "{name}");
+        assert_eq!(engine.recover().await.unwrap(), 0, "{name}");
         let inspect = engine.inspect();
         assert!(wait_within(WAIT, || inspect.run_lost("mine") == Some(false)).await);
         // And one a crash left, which it doesn't hold.
@@ -87,6 +87,7 @@ async fn shutdown_hands_back_only_its_own_claims() {
             Some(0),
             "{name}"
         );
+        inner.hold_plain("mine", Fence::Claim(later().token)).await;
         // Not its claim: still the crash's, so taking it over counts one.
         assert_eq!(
             inner
@@ -131,7 +132,7 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
         gate.hold_call("write_batch");
 
         // Recovery as the start runs it: dropped once a stop is asked for.
-        gate.shut_after("claim_task", hold_answer);
+        gate.shut_after("take", hold_answer);
         let start = tokio::spawn({
             let (engine, lifecycle) = (engine.clone(), lifecycle.clone());
             async move {
@@ -148,22 +149,17 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
         );
         assert!(lifecycle.drain());
         let resumed = start.await.unwrap().map(Result::unwrap);
-        if hold_answer {
-            assert_eq!(resumed, None, "the stop ends the start");
-        } else {
-            // Nothing is read after the claim: recovery has ended, and the
-            // claim is its run's, whose first read waits.
-            assert_eq!(resumed, Some(1));
-        }
+        // It freed the dead process's task, and left taking it to the line.
+        assert_eq!(resumed, Some(1));
 
-        // The hand-back covers the claim recovery was making.
+        // The hand-back covers the claim the line was making.
         lifecycle.stopping();
         gate.open();
         assert!(engine.hand_back().await, "answer held: {hold_answer}");
         let inspect = engine.inspect();
-        assert_eq!(inspect.in_flight(), 0, "answer held: {hold_answer}");
         gate.release_call();
         inspect.idle().await;
+        assert_eq!(inspect.in_flight(), 0, "answer held: {hold_answer}");
         let next = Lease::new("next", "node-b", "process-1", WAIT);
         assert_eq!(
             inner

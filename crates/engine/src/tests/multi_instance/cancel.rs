@@ -97,14 +97,13 @@ async fn a_delete_through_another_instance_stops_the_run_and_nothing_more_lands(
                 w == who
                     && matches!(
                         c,
-                        Call::SetTaskState(t, _, true)
-                            | Call::WriteBatch(t, true)
+                        Call::WriteBatch(t, true)
                             | Call::FinishTask(t, _, true) if *t == id
                     )
             })
         };
-        // A's processing write and running mark, both before the delete.
-        assert_eq!(landed("a"), 2, "{backend}: A's writes that landed");
+        // A's running mark, before the delete.
+        assert_eq!(landed("a"), 1, "{backend}: A's writes that landed");
         assert_eq!(
             fleet
                 .log

@@ -48,10 +48,12 @@ fn update(part: u32, step: &str, state: StepState) -> (Slot, Update) {
     (result.slot(), Update::new(&result, None))
 }
 
-/// Writes `updates` and bumps the watch, as the engine's store does.
+/// Writes `updates` of the task, held by then, and bumps the watch, as the
+/// engine's store does.
 async fn write(
     store: &dyn Storage, bumps: &broadcast::Sender<WatchBump>, updates: &[(Slot, Update)],
 ) {
+    store.hold_plain(ID, Fence::Unchecked).await;
     assert!(
         store
             .write_batch(ID, Fence::Unchecked, updates)
@@ -106,7 +108,7 @@ async fn a_watch_starts_with_the_progress_stored_so_far() {
         let (mut watch, _gate) = watch(store, &bumps);
         assert_eq!(
             next_soon(&mut watch).await,
-            Some(progress(TaskState::Queued, 1, 2, 3)),
+            Some(progress(TaskState::Processing, 1, 2, 0)),
             "{}",
             scratch.name()
         );
@@ -129,12 +131,7 @@ async fn a_bump_yields_progress_from_the_task_row_without_reading_results() {
         gate.hold_call("results");
         let before = gate.calls();
 
-        assert!(
-            store
-                .set_task_state(ID, TaskState::Processing, Fence::Unchecked)
-                .await
-                .unwrap()
-        );
+        store.hold_plain(ID, Fence::Unchecked).await;
         bumps.send(WatchBump::task(ID)).unwrap();
         assert_eq!(
             next_soon(&mut watch).await,
@@ -188,7 +185,7 @@ async fn one_write_batch_of_several_slots_yields_one_progress() {
         .await;
         assert_eq!(
             next_soon(&mut watch).await,
-            Some(progress(TaskState::Queued, 3, 3, 3)),
+            Some(progress(TaskState::Processing, 3, 3, 0)),
             "{}",
             scratch.name()
         );
@@ -215,7 +212,7 @@ async fn a_finished_slot_stays_finished_when_a_later_bump_marks_it_running() {
     write(&*store, &bumps, &[update(0, "a", StepState::Running)]).await;
     assert_eq!(
         next_soon(&mut watch).await,
-        Some(progress(TaskState::Queued, 1, 1, 3))
+        Some(progress(TaskState::Processing, 1, 1, 0))
     );
 }
 
@@ -330,7 +327,7 @@ async fn missed_bumps_read_the_results_again() {
     write(&*store, &bumps, &[update(0, "c", StepState::Running)]).await;
     assert_eq!(
         next_soon(&mut watch).await,
-        Some(progress(TaskState::Queued, 1, 3, 3))
+        Some(progress(TaskState::Processing, 1, 3, 0))
     );
 }
 
@@ -345,16 +342,11 @@ async fn a_change_nobody_bumped_is_found_by_reading_the_task_again() {
     let mut watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe(), Arc::new(|_| 0));
     watch.next().await.unwrap();
 
+    store.hold_plain(ID, Fence::Unchecked).await;
     store
         .write_batch(ID, Fence::Unchecked, &[update(0, "a", StepState::Done)])
         .await
         .unwrap();
-    assert!(
-        store
-            .set_task_state(ID, TaskState::Processing, Fence::Unchecked)
-            .await
-            .unwrap()
-    );
     let next = tokio::time::timeout(Duration::from_secs(4), watch.next())
         .await
         .expect("the watch rereads within 4 s")
@@ -381,6 +373,8 @@ async fn a_clear_of_results_sends_one_bump_of_the_task() {
         let (bumps, mut received) = broadcast::channel(16);
         let store = Bumping::new(scratch.store(), bumps);
         create(&store).await;
+        store.hold_plain(ID, Fence::Unchecked).await;
+        received.try_recv().unwrap();
         let done = [
             update(0, "a", StepState::Done),
             update(1, "a", StepState::Done),

@@ -402,7 +402,7 @@ async fn a_classify_task_keeps_its_class_and_has_nothing_of_a_judge() {
         for class in [WorkClass::Interactive, WorkClass::Bulk] {
             let task = Task {
                 class,
-                // Only a judge's create sets a deadline.
+                // The create sets it on the database's clock.
                 deadline_at: Some(7),
                 ..classify(class.as_str())
             };
@@ -412,8 +412,8 @@ async fn a_classify_task_keeps_its_class_and_has_nothing_of_a_judge() {
             let read = store.get_task(&task.id).await.unwrap().unwrap();
             assert_eq!(read.class, class, "{}", backend.name);
             assert_eq!(read.judge, None, "{}", backend.name);
-            assert_eq!(read.deadline_at, None, "{}", backend.name);
-            assert_eq!(deadline_in(&backend, &task.id).await, None);
+            assert_ne!(read.deadline_at, Some(7), "{}", backend.name);
+            assert!(deadline_in(&backend, &task.id).await.is_some());
             assert_eq!(stored_hashes(&backend, &task.id).await, (None, None));
             assert_eq!(stored_refs(&backend, &task.id).await, []);
         }
@@ -683,6 +683,7 @@ pub(super) async fn claimed_judge_with(backend: &Backend, id: &str, refs: Vec<Ta
         )
         .await
         .unwrap();
+    backend.store.hold_plain(id, Fence::Claim(TOKEN)).await;
 }
 
 /// A judgement that reached `tier`, with numbers no short decimal gives.
@@ -788,7 +789,7 @@ async fn cancel_requested(backend: &Backend, id: &str) -> bool {
 /// Asserts that the task `id` is as `before`, with no judgement and no event.
 pub(super) async fn assert_unfinished(backend: &Backend, id: &str, before: &(Task, (i64, i64))) {
     let name = backend.name;
-    assert_eq!(before.0.state, TaskState::Queued, "{name}: {id}");
+    assert_eq!(before.0.state, TaskState::Processing, "{name}: {id}");
     assert_eq!(&task_and_changes(backend, id).await, before, "{name}: {id}");
     assert_eq!(
         stored_judgements(backend, id).await,
@@ -1060,7 +1061,7 @@ async fn of_a_cancel_racing_a_finish_unless_cancelled_exactly_one_wins() {
             let cancelled = cancelled.unwrap();
             let state = store.get_task(&id).await.unwrap().unwrap().state;
             let expected = if cancelled {
-                (Finished::CancelRequested, TaskState::Queued)
+                (Finished::CancelRequested, TaskState::Processing)
             } else {
                 (Finished::Written, TaskState::Completed)
             };
@@ -1525,7 +1526,11 @@ async fn a_claim_tells_the_time_left_on_the_databases_clock() {
     on_every_backend(|backend| async move {
         let store = &*backend.store;
         create_judge(store, "in-time", Vec::new()).await;
-        create_source(store, "without").await;
+        let without = TaskInput::new(Input::Text("t".into()));
+        store
+            .create_task(&classify("without"), &without, None, None, None)
+            .await
+            .unwrap();
         let short = NewJudge {
             deadline: Duration::from_millis(50),
             ..new_judge(Vec::new())

@@ -41,7 +41,7 @@ Every task has a class:
 | `WORK_CLASS_INTERACTIVE` | A Classify with this `class`, or without one. |
 | `WORK_CLASS_BULK` | A Classify sent with `class = WORK_CLASS_BULK`, and every Judge task. |
 
-Bulk is for work that can wait, such as classifying the media of a subject before judging it. At most `[app].max_concurrent_bulk` bulk tasks run at once, and waiting interactive tasks mostly start first. A bulk Classify counts toward `[app].max_pending_bulk` only, not toward `[app].max_pending` or a model's `max_pending`, so a full bulk queue refuses no interactive work. A Judge task counts toward its judge's `max_queued` instead. Any caller may set the class.
+Bulk is for work that can wait, such as classifying the media of a subject before judging it. At most `[app].max_concurrent_bulk` bulk tasks run at once, and waiting interactive tasks mostly start first. A bulk Classify counts toward `[app].max_pending_bulk` only, not toward `[app].max_pending`, so a full bulk queue refuses no interactive work. A Judge task counts toward its judge's `max_queued` instead. Any caller may set the class.
 
 ---
 
@@ -72,7 +72,7 @@ Submits a single input. Checks happen **before** the task is created, and a requ
 
 On success the task is stored with its plan's revision and returned:
 
-- with `wait_seconds = 0` (the default), as it is now (usually `QUEUED`);
+- with `wait_seconds = 0` (the default), as it is now: `PROCESSING` when the instance had a free slot for it, else `QUEUED`;
 - otherwise once it finishes, or after `wait_seconds` with whatever state it reached by then, or sooner when the server stops. Either way you get a `Task` back; check `state`.
 
 The returned task is in the `DEFAULT` view.
@@ -190,7 +190,7 @@ With authentication on, a caller lists only its own tasks; a caller in the `admi
 
 ### `Cancel(CancelTaskRequest) → Task`
 
-Requests cooperative cancellation and returns the task **after** the request: `CANCELLED`, unless it had already finished. The cancel is stored first; a run of the task on this instance stops at its next check (between stages, and within a step between sampled frames or batches) and finishes the task `CANCELLED`. The call waits up to 5 seconds for that, then answers with the task as it is. With instances sharing one database, a run on another instance learns of the cancel when it next renews its lease (within a third of `[database].lease_secs`). Steps that finished before keep their results; the others are `CANCELLED`. Returns `NOT_FOUND` for an unknown id or another caller's task. A finished or deleted task is returned as it is.
+Requests cooperative cancellation and returns the task **after** the request: `CANCELLED`, unless it had already finished. The cancel is stored first; a run of the task on this instance stops at its next check (between stages, and within a step between sampled frames or batches) and finishes the task `CANCELLED`. The call waits up to 5 seconds for that, then answers with the task as it is. With instances sharing one database, a run on another instance learns of the cancel when it next renews its lease (within a third of `[database].lease_secs`). A task that waits ends `CANCELLED` within 10 seconds. Steps that finished before keep their results; the others are `CANCELLED`. Returns `NOT_FOUND` for an unknown id or another caller's task. A finished or deleted task is returned as it is.
 
 ### `Delete(DeleteTaskRequest) → Task`
 
@@ -447,7 +447,7 @@ message Task {
   map<string, string> metadata = 9;         // from the request
   string    request_id = 10;                // from the request
   Error     error = 11;                     // why the task failed, when FAILED
-  uint32    attempts = 12;                  // takeovers after another instance lost its lease
+  uint32    attempts = 12;                  // crashes in a row of its instance before it finished a step; the third fails it
   google.protobuf.Timestamp created_at  = 13;
   google.protobuf.Timestamp updated_at  = 14;
   google.protobuf.Timestamp finished_at = 15; // unset until finished (and once deleted)
@@ -779,8 +779,8 @@ When each kind is used: `FETCH` — the input could not be retrieved (unreachabl
 ```protobuf
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
-  TASK_STATE_QUEUED      = 1;
-  TASK_STATE_PROCESSING  = 2;   // running, or waiting to retry a step
+  TASK_STATE_QUEUED      = 1;   // waits; no instance holds it
+  TASK_STATE_PROCESSING  = 2;   // an instance holds it: running, or waiting to retry a step
   TASK_STATE_COMPLETED   = 3;   // every stage ran, or a stop_if gate ended it
   TASK_STATE_FAILED      = 4;   // see Task.error
   TASK_STATE_CANCELLED   = 5;
@@ -953,7 +953,7 @@ message BlocklistInfo {
 | `Blocklist`: a list not created yet; `GetHash` for a hash the list doesn't have; `AddTaskHashes` for a task the caller may not read | `NOT_FOUND` |
 | `Blocklist`: a list no model of this instance matches against; `AddTaskHashes` for a task not `COMPLETED`, or whose selected results have no hashes (no `emit_hashes`) or none in the time range | `FAILED_PRECONDITION` |
 | `Blocklist`: a subject not in the `blocklist` scope, or authentication disabled | `PERMISSION_DENIED` |
-| Overloaded: `[app].max_pending` interactive tasks in flight (`queue`), `[app].max_pending_bulk` bulk ones (`bulk`), the memory ceiling (`[app].max_memory`) exceeded (`memory`), a model's own `max_pending` reached by interactive tasks (`model`), or a judge's `max_queued` (`judge`) | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `bulk`, `memory`, `model` or `judge` |
+| Overloaded: `[app].max_pending` interactive tasks wait (`queue`), `[app].max_pending_bulk` bulk ones (`bulk`), the memory ceiling (`[app].max_memory`) exceeded (`memory`), or a judge's `max_queued` (`judge`) | `RESOURCE_EXHAUSTED`, with metadata `apollo-overloaded: queue`, `bulk`, `memory` or `judge` |
 | Content over the upload cap (or an `expected_size` over it), or a `Blocklist` write past `[blocklist].max_entries` | `RESOURCE_EXHAUSTED`, with metadata `grpc-retry-pushback-ms: -1` |
 | A `ClassifyStream` without content for `[limits].upload_idle_timeout` | `DEADLINE_EXCEEDED` |
 | The database didn't answer within `[database].timeout` (e.g. it's unreachable). A Classify or Judge told so may still have its task stored and run once it answers: retry with the same `request_id` to get that task. A `DeleteSubject` told so goes on; send it again to remove what is left. A `Blocklist` write told so may still be applied; sending it again is safe | `UNAVAILABLE` |

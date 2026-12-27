@@ -76,4 +76,4 @@ pub use stalled::{StallGate, Stalled};
 #[cfg(test)]
 pub(crate) use unrun::Unrun;
 #[cfg(test)]
-pub(crate) use wait::{WAIT, wait_within};
+pub(crate) use wait::{WAIT, until, wait_within};

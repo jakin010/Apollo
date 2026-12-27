@@ -1,6 +1,6 @@
 use apollo_domain::task::TaskKind;
 use apollo_domain::{Input, TaskState};
-use apollo_storage::{Delivery, Finish, Finished, TaskSpec};
+use apollo_storage::{Delivery, Fence, Finish, Finished, TaskSpec};
 
 use super::judge_run::Outcome;
 use super::plan_run::RunEnd;
@@ -17,7 +17,7 @@ pub(crate) const THRESHOLD_VERSION: u64 = 0;
 impl TaskRun<'_> {
     /// Finishes the task as its run `end`ed, under the run's fence, and gives
     /// back the places it holds in `admission` on this node, whatever the
-    /// outcome: the run here is over.
+    /// outcome: the run here is over. A later run of the task here keeps its own.
     ///
     /// `Done` finishes it `Completed`; so does `Screened`, with its judgement,
     /// unless a result its policy needs is missing, which fails it. A source
@@ -49,7 +49,9 @@ impl TaskRun<'_> {
         &self, end: RunEnd, admission: &Admission, delivery: Delivery<'_>,
     ) -> Result<Option<TaskState>, EngineError> {
         let finished = self.finish_task(end, admission, delivery).await;
-        admission.release(&self.task.id);
+        if let Fence::Claim(token) = self.fence {
+            admission.release_claim(&self.task.id, token);
+        }
         if let Ok(Some(_)) = finished {
             self.remove_upload().await;
         }

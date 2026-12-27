@@ -250,7 +250,7 @@ async fn a_batch_writes_every_slot_and_reads_back_in_slot_order() {
 }
 
 #[tokio::test]
-async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
+async fn a_stored_output_that_cant_be_read_is_corrupt_and_names_its_task_not_its_text() {
     const MARKER: &str = "secret words";
     on_every_backend(|backend| async move {
         claimed_task(&backend, "t1").await;
@@ -259,24 +259,17 @@ async fn a_stored_output_that_cant_be_read_gives_its_position_not_its_text() {
             .write_batch("t1", Fence::Claim(TOKEN), &[(slot(0, "nsfw"), done(0.5))])
             .await
             .unwrap();
-        for (json, expected) in [
-            (
-                format!(r#"{{"Text":"{MARKER}"}}"#),
-                "serialization error: JSON of the wrong shape at line 1 column 22",
-            ),
-            (
-                format!(r#"{{"Text":{{"text":"{MARKER}"}},"#),
-                "serialization error: invalid JSON syntax at line 1 column 31",
-            ),
-            (
-                format!(r#"{{"Text":{{"text":"{MARKER}"#),
-                "serialization error: JSON that ends early at line 1 column 29",
-            ),
+        for json in [
+            format!(r#"{{"Text":"{MARKER}"}}"#),
+            format!(r#"{{"Text":{{"text":"{MARKER}"}},"#),
+            format!(r#"{{"Text":{{"text":"{MARKER}"#),
         ] {
             plant_output(&backend, "t1", 0, "nsfw", &json).await;
             let error = backend.store.results("t1").await.unwrap_err();
-            assert_eq!(error.to_string(), expected, "{}: {json}", backend.name);
-            assert!(matches!(error, StorageError::Serde(_)), "{error:?}");
+            let StorageError::Corrupt(message) = &error else {
+                panic!("{}: {error:?}", backend.name);
+            };
+            assert_eq!(message, "task `t1`: its stored result can't be read");
             assert_hides(&error, MARKER);
         }
     })

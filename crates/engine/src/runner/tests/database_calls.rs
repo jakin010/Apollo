@@ -15,7 +15,7 @@ use apollo_storage::store::Storage;
 use apollo_storage::{Delivery, Fence};
 
 use super::fixture::{
-    TOKEN, cached, clip, configured, lease, models_plan, name, planted, ppm, three_stages, upload,
+    TOKEN, cached, clip, configured, held, models_plan, name, planted, ppm, three_stages, upload,
     vit_scan,
 };
 use super::retry::flaky_image;
@@ -248,7 +248,7 @@ async fn the_calls_of_a_judges_run_are_in_the_same_order() {
         .unwrap();
     let mut tasks = Vec::new();
     for id in ["made", "hit", "stale"] {
-        plant_judge(store, id, Some("profiles"), &revision, Some(&lease())).await;
+        plant_judge(store, id, Some("profiles"), &revision, Some(&held())).await;
         tasks.push(store.get_task(id).await.unwrap().unwrap());
     }
     // Screened by an earlier run, without a revision of its model.

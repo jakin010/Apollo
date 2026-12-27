@@ -4,7 +4,7 @@ use std::time::Duration;
 use apollo_storage::StorageError;
 use apollo_storage::dto::{Node, NodeKind};
 use apollo_storage::store::Storage;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use super::known::Known;
@@ -15,6 +15,9 @@ use crate::scheduler::Contact;
 
 /// How often a main writes that it is there.
 const EVERY: Duration = Duration::from_secs(10);
+
+/// The wait before a write that failed is tried again.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// Another process that was seen under this main's name this lately may still
 /// run.
@@ -29,8 +32,11 @@ pub(crate) struct OwnNode {
     process: String,
     /// No call of the database is waited for longer.
     limit: Duration,
-    /// Held through each write, so a stop comes after the last one.
+    /// Held through each write, so a stop comes after the last one, and through a
+    /// change of the snapshot, so no write puts the one before back.
     writing: Mutex<Writing>,
+    /// Woken when the write of a new snapshot failed.
+    behind: Notify,
 }
 
 #[derive(Default)]
@@ -55,6 +61,7 @@ impl OwnNode {
             process: process.to_string(),
             limit,
             writing: Mutex::default(),
+            behind: Notify::new(),
         }
     }
 
@@ -72,18 +79,33 @@ impl OwnNode {
         Ok(())
     }
 
-    /// Writes the row every 10 s from now on, until [`OwnNode::stop`].
+    /// Writes the row every 10 s at least from now on, until [`OwnNode::stop`],
+    /// and every second while that fails.
     pub(crate) fn spawn(self: &Arc<Self>) -> JoinHandle<()> {
         let node = Arc::clone(self);
         tokio::spawn(async move {
+            // A short lease needs word from the database more often.
+            let every = EVERY.min(node.limit);
+            let mut failed = false;
             loop {
-                tokio::time::sleep(EVERY).await;
+                let wait = if failed { AGAIN.min(every) } else { every };
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = node.behind.notified() => {
+                        failed = true;
+                        continue;
+                    }
+                }
                 if node.writing.lock().await.stopped {
                     return;
                 }
-                if let Err(error) = node.write().await {
-                    tracing::warn!(%error, "could not write that this main is there");
+                let written = node.write().await;
+                if let Err(error) = &written
+                    && !failed
+                {
+                    tracing::warn!(%error, "could not write that this main is there; trying again every second");
                 }
+                failed = written.is_err();
             }
         })
     }
@@ -91,13 +113,35 @@ impl OwnNode {
     /// Writes the row now, unless it has stopped.
     pub(crate) async fn write(&self) -> Result<(), EngineError> {
         let mut writing = self.writing.lock().await;
+        // Read under the lock: a reload may just have changed it.
+        let live = self.live();
+        self.write_for(&live, &mut writing).await
+    }
+
+    /// Puts `live` in force once the row says what it can run: another main ends
+    /// waiting work whose model no row names. When that write fails, `live` is in
+    /// force all the same and the write is tried again every second.
+    pub(crate) async fn change_to(&self, live: Arc<Live>) {
+        let mut writing = self.writing.lock().await;
+        if let Err(error) = self.write_for(&live, &mut writing).await {
+            tracing::warn!(%error, "could not write what this main can run now; trying again every second");
+            self.behind.notify_one();
+        }
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = live;
+    }
+
+    async fn write_for(&self, live: &Live, writing: &mut Writing) -> Result<(), EngineError> {
         if writing.stopped {
             return Ok(());
         }
-        self.look_for_another(&mut writing).await;
-        let node = self.node();
+        self.look_for_another(writing).await;
+        let node = self.node(live);
         self.call(self.store.put_node(&node)).await?;
         Ok(())
+    }
+
+    fn live(&self) -> Arc<Live> {
+        Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Marks the row as stopped, once the write going on is done, and writes no
@@ -117,23 +161,22 @@ impl OwnNode {
             return Ok(());
         }
         // A late write of an earlier process has the row.
-        let node = self.node();
+        let node = self.node(&self.live());
         self.call(self.store.put_node(&node)).await?;
         self.call(stop()).await?;
         Ok(())
     }
 
-    fn node(&self) -> Node {
-        let live = Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner));
+    fn node(&self, live: &Live) -> Node {
         Node {
             name: self.name.clone(),
             kind: NodeKind::Main,
             process: self.process.clone(),
             room: None,
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            settings_hash: Some(SettingsHash::of(&live).into_string()),
+            settings_hash: Some(SettingsHash::of(live).into_string()),
             address: None,
-            models_json: Some(Known::of(&live).to_json()),
+            models_json: Some(Known::of(live).to_json()),
         }
     }
 

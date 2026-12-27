@@ -11,7 +11,7 @@ use apollo_domain::SystemTimeExt;
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::value::{TextOutput, Value};
 use apollo_domain::{Input, MediaKind, Url};
-use apollo_storage::dto::TaskInput;
+use apollo_storage::dto::{Node, NodeKind, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Delivery, Fence, Finished, Lease};
@@ -260,6 +260,9 @@ async fn the_store_names_the_uploads_that_the_sweep_finds_for_a_node_with_its_ow
                 .create_task(&task, &TaskInput::new(input), None, lease, pin)
                 .await
                 .unwrap();
+            if let Some(lease) = lease {
+                store.hold_plain(id, Fence::Claim(lease.token)).await;
+            }
         }
         finish(store.as_ref(), "ended").await;
 
@@ -400,4 +403,33 @@ fn an_age_just_past_i64_max_is_clamped_like_i64_max() {
 #[test]
 fn a_cutoff_before_a_negative_now_saturates_instead_of_overflowing() {
     assert_eq!(cutoff_before(-10, u64::MAX), i64::MIN);
+}
+
+#[tokio::test]
+async fn a_pass_forgets_the_machines_not_seen_for_a_day() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let store = scratch.store();
+        for (name, hours) in [("gone", 25), ("away", 23)] {
+            let node = Node {
+                name: name.into(),
+                kind: NodeKind::Main,
+                process: "p1".into(),
+                room: None,
+                version: None,
+                settings_hash: None,
+                address: None,
+                models_json: None,
+            };
+            store.put_node(&node).await.unwrap();
+            let ago = Duration::from_secs(hours * 3600);
+            scratch.set_last_seen(name, ago).await;
+        }
+        let uploads = tempfile::tempdir().unwrap();
+        let keeping = maintenance(Arc::clone(&store), config(|_| {}), uploads.path());
+        keeping.pass(now(), false).await;
+        let left = store.nodes().await.unwrap();
+        let left: Vec<_> = left.iter().map(|seen| seen.node.name.as_str()).collect();
+        assert_eq!(left, ["away"], "{}", scratch.name());
+    })
+    .await;
 }

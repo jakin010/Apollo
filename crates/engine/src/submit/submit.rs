@@ -8,17 +8,17 @@ use apollo_storage::StorageError;
 use apollo_storage::store::Storage;
 
 use super::RunsSubmitted;
-use crate::admission::Admission;
+use crate::admission::LineCounts;
 use crate::blocklist::Blocklists;
 use crate::error::EngineError;
 use crate::judge::SecretWatch;
 use crate::uploads::Uploads;
 
 /// Where submissions go: the store their tasks are written to, the folder
-/// their uploads are staged in, the admission their tasks take a place in,
-/// and the node and process that claim the tasks they store, for
-/// `lease_ttl` (a task whose input is local to the node is also pinned to
-/// it). The tasks it stores go to `runs` to be run.
+/// their uploads are staged in, the counts that limit what waits, and the node
+/// and process that hold the tasks which start at once, for `lease_ttl` (a task
+/// whose input is local to the node is tied to it). `runs` says which start at
+/// once, and runs them.
 #[derive(Clone)]
 pub(crate) struct Submit {
     pub(super) store: Arc<dyn Storage>,
@@ -27,7 +27,7 @@ pub(crate) struct Submit {
         expect(dead_code, reason = "only the test fixture stages through it")
     )]
     pub(super) uploads: Uploads,
-    pub(super) admission: Admission,
+    pub(super) counts: Arc<LineCounts>,
     pub(super) node: String,
     pub(super) process: String,
     pub(super) lease_ttl: Duration,
@@ -40,13 +40,14 @@ pub(crate) struct Submit {
 
 impl Submit {
     pub(crate) fn new(
-        store: Arc<dyn Storage>, uploads: Uploads, admission: Admission, node: impl Into<String>,
-        process: impl Into<String>, lease_ttl: Duration, runs: Arc<dyn RunsSubmitted>,
+        store: Arc<dyn Storage>, uploads: Uploads, counts: Arc<LineCounts>,
+        node: impl Into<String>, process: impl Into<String>, lease_ttl: Duration,
+        runs: Arc<dyn RunsSubmitted>,
     ) -> Self {
         Self {
             store,
             uploads,
-            admission,
+            counts,
             node: node.into(),
             process: process.into(),
             lease_ttl,

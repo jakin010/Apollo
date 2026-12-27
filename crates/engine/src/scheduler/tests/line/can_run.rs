@@ -142,8 +142,9 @@ async fn three_thousand_tasks_that_each_need_a_read_hide_nothing_behind_them() {
 }
 
 #[tokio::test]
-async fn the_next_stage_decides_and_is_read_again_once_the_task_changed() {
+async fn every_unfinished_stage_counts_and_is_read_again_once_the_task_changed() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
         let mut judged = Judged::new(scratch, 1);
         let full = judged.fill_vit();
         let main = &mut judged.main;
@@ -152,38 +153,34 @@ async fn the_next_stage_decides_and_is_read_again_once_the_task_changed() {
             ("later", &["bert", "vit"][..]),
             ("next", &["vit", "bert"]),
             ("missing", &["gone", "bert"]),
+            ("missing-later", &["bert", "gone"]),
         ] {
             let revision = put_stages(store.as_ref(), stages).await;
             Waits::new(id).of(&revision).put(store.as_ref()).await;
         }
-        // `vit` is full, but `later` needs it only in its second stage.
-        assert_eq!(main.wake_up().await, ["later"], "{}", scratch.name());
-        main.runs.end();
-        for _ in 0..2 {
-            assert!(main.wake_up().await.is_empty(), "{}", scratch.name());
-            assert_eq!(main.calls("results"), 3, "each once");
+        // `vit` is full and `gone` isn't here, in the next stage or a later
+        // one: a run here would fail at it.
+        for _ in 0..3 {
+            assert!(main.wake_up().await.is_empty(), "{name}");
+            assert_eq!(main.calls("results"), 4, "each once");
         }
 
         // The stage that kept them waiting is done elsewhere.
         for (id, model) in [("next", "vit"), ("missing", "gone")] {
             done(store.as_ref(), id, Unit::Part(0), model).await;
-            assert_eq!(main.wake_up().await, [id], "{}", scratch.name());
+            assert_eq!(main.wake_up().await, [id], "{name}");
             main.runs.end();
         }
-        assert_eq!(main.calls("results"), 5);
-        assert_eq!(main.line.remembered(), 0);
+        assert_eq!(main.calls("results"), 6);
+        assert_eq!(main.line.remembered(), 2);
 
-        // The first stage is done, and the second one needs `vit`.
-        let revision = put_stages(store.as_ref(), &["bert", "vit"]).await;
-        let task = Waits::new("second").of(&revision);
-        task.put(store.as_ref()).await;
-        done(store.as_ref(), "second", Unit::Part(0), "bert").await;
-        assert!(main.wake_up().await.is_empty(), "{}", scratch.name());
-        assert_eq!(main.line.remembered(), 1);
+        // One stage done isn't enough while the other needs `vit`.
+        done(store.as_ref(), "later", Unit::Part(0), "bert").await;
+        assert!(main.wake_up().await.is_empty(), "{name}");
         drop(full);
-        assert_eq!(main.wake_up().await, ["second"], "{}", scratch.name());
+        assert_eq!(main.wake_up().await, ["later"], "{name}");
         // Forgotten as it was taken, not by a later check.
-        assert_eq!(main.line.remembered(), 0);
+        assert_eq!(main.line.remembered(), 1);
         main.assert_all_free();
     })
     .await;
@@ -283,7 +280,7 @@ async fn a_failed_read_of_results_counts_once() {
 }
 
 #[tokio::test]
-async fn tasks_whose_results_cant_be_read_are_read_once_and_hide_nothing() {
+async fn tasks_whose_results_cant_be_read_are_taken_so_that_their_runs_fail_them() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let mut judged = Judged::new(scratch, 1);
         let _full = judged.fill_vit();
@@ -291,26 +288,18 @@ async fn tasks_whose_results_cant_be_read_are_read_once_and_hide_nothing() {
         let store = scratch.store();
         let broken = put_stages(store.as_ref(), &["bert", "vit"]).await;
         let behind = put_stages(store.as_ref(), &["bert"]).await;
-        // More than one walk reads.
-        let tasks = Needs::READS + 6;
-        for n in 0..tasks {
-            let id = format!("t{n:02}");
-            Waits::new(&id).of(&broken).put(store.as_ref()).await;
-            done(store.as_ref(), &id, Unit::Part(0), "bert").await;
-            scratch.break_results(&id).await;
-            // Else each look names it as one that entered lately.
-            scratch.expire_lease(&id, LONG).await;
+        for id in ["a-broken", "b-broken"] {
+            Waits::new(id).of(&broken).put(store.as_ref()).await;
+            done(store.as_ref(), id, Unit::Part(0), "bert").await;
+            scratch.break_results(id).await;
         }
         Waits::new("z-behind").of(&behind).put(store.as_ref()).await;
-        assert!(main.wake_up().await.is_empty(), "{}", scratch.name());
-        assert_eq!(main.wake_up().await, ["z-behind"], "{}", scratch.name());
-        assert_eq!(main.calls("results"), tasks, "{}", scratch.name());
-        // Passed over for good, they aren't even asked about again.
-        main.runs.end();
-        Waits::new("last").of(&behind).put(store.as_ref()).await;
-        main.runs.take_asked();
-        assert_eq!(main.wake_up().await, ["last"], "{}", scratch.name());
-        assert_eq!(main.runs.take_asked(), ["last"], "{}", scratch.name());
+        for id in ["a-broken", "b-broken", "z-behind"] {
+            assert_eq!(main.wake_up().await, [id], "{}", scratch.name());
+            main.runs.end();
+        }
+        assert_eq!(main.calls("results"), 2, "{}", scratch.name());
+        assert_eq!(main.line.remembered(), 0);
         main.assert_all_free();
     })
     .await;
@@ -350,8 +339,8 @@ async fn a_judge_task_needs_its_judge_the_accepted_secret_and_the_models_of_its_
         // reads them again.
         let cache_dir = judged.folders.dir();
         let reloaded = TinyLive::reloaded(&judged.live, cache_dir, |_| {}).unwrap();
-        with_secret.set_live(Arc::new(reloaded));
-        main.line.bound_drops().drop_all();
+        with_secret.set_live(Arc::new(reloaded)).await;
+        main.line.waker().can_run_more();
         assert!(main.wake_up().await.is_empty(), "{}", scratch.name());
         assert_eq!(main.calls("results"), 2);
 
@@ -418,8 +407,7 @@ async fn the_memory_of_a_line_that_is_no_longer_asked_empties() {
     }
     let _slot = main
         .slots
-        .acquire(apollo_domain::task::WorkClass::Interactive)
-        .await;
+        .taken_for(apollo_domain::task::WorkClass::Interactive);
     main.wake_up().await;
     assert_eq!(main.line.remembered(), 40);
     tokio::time::pause();

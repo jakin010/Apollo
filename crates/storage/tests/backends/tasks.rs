@@ -338,7 +338,7 @@ async fn every_input_kind_and_an_empty_task_read_back() {
             assert_eq!(read.request_hash, None, "{}", backend.name);
             assert_eq!(read.class, WorkClass::Interactive, "{}", backend.name);
             assert_eq!(read.judge, None, "{}", backend.name);
-            assert_eq!(read.deadline_at, None, "{}", backend.name);
+            assert!(read.deadline_at.is_some(), "{}", backend.name);
             assert_eq!(read.judgement, None, "{}", backend.name);
             assert!(read.metadata.is_empty(), "{}", backend.name);
             assert_eq!(read.threshold_version, None, "{}", backend.name);

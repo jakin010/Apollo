@@ -159,23 +159,12 @@ impl<'a> JudgeRun<'a> {
         })
     }
 
-    /// A model a text still has to be screened with and this run's snapshot
-    /// lacks. The subject and results are read only when the policy names a
-    /// model that isn't here.
-    pub(super) async fn missing_model(&self) -> Result<Option<String>, EngineError> {
-        let policy = self.policy().await?;
-        let mut models = policy.screens.models().into_iter();
-        if models.all(|model| self.live.worker(model.as_str()).is_ok()) {
-            return Ok(None);
-        }
+    /// The models that `policy`'s screens still have to run.
+    pub(super) async fn unfinished_models(
+        &self, policy: &Policy,
+    ) -> Result<Vec<String>, EngineError> {
         let subject = self.subject().await?;
-        self.screen_run().missing_model(&policy, &subject).await
-    }
-
-    /// The models that the next stage of `policy`'s screens still has to run.
-    pub(super) async fn next_models(&self, policy: &Policy) -> Result<Vec<String>, EngineError> {
-        let subject = self.subject().await?;
-        self.screen_run().next_models(policy, &subject).await
+        self.screen_run().unfinished_models(policy, &subject).await
     }
 
     fn screen_run(&self) -> ScreenRun<'a> {

@@ -241,6 +241,12 @@ async fn cache(store: &dyn Storage, id: &str, hash: &str) {
     assert!(hint.await.unwrap());
 }
 
+async fn complete(store: &dyn Storage, id: &str) {
+    let (state, fence) = (TaskState::Completed, Fence::Unchecked);
+    let finished = store.finish_plain(id, state, None, fence, Delivery::Off);
+    assert_eq!(finished.await, Finished::Written);
+}
+
 /// Stores the completed [`SOURCES`], with the texts read on them and what was
 /// cached for those.
 async fn marked_sources(store: &dyn Storage) {
@@ -261,8 +267,8 @@ async fn marked_sources(store: &dyn Storage) {
         ),
         (video_id, Input::Video(url), video, &video_texts),
     ] {
-        let (profile, done) = (RunProfile::Normal, TaskState::Completed);
-        plant_source(store, id, None, profile, input, done).await;
+        let (profile, running) = (RunProfile::Normal, TaskState::Processing);
+        plant_source(store, id, None, profile, input, running).await;
         let fence = Fence::Unchecked;
         let read = [(screen(Unit::Part(0), "ocr"), read)];
         assert!(store.write_batch(id, fence, &read).await.unwrap());
@@ -279,6 +285,9 @@ async fn marked_sources(store: &dyn Storage) {
     }];
     let appended = store.append_samples(video_id, &slot, "mr1", &sample, Fence::Unchecked);
     assert!(appended.await.unwrap());
+    for id in SOURCES {
+        complete(store, id).await;
+    }
 }
 
 /// Stores the judge task `id` about the marked subject over `sources`, which
@@ -537,9 +546,10 @@ async fn a_judge_running_here_stops_at_once_and_writes_nothing_more() {
                 let secret = Some(secret("1"));
                 let engine = judging_to(config.clone(), Arc::new(store), recorder, secret);
                 secret_accepted(&engine).await;
+                engine.recover().await.unwrap();
                 let inspect = engine.inspect();
 
-                gate.shut_after("set_task_state", false);
+                gate.shut_after("store_task", false);
                 gate.hold_call(held);
                 let id = judge(&engine, &[]).await;
                 assert!(wait_within(WAIT, || gate.is_shut()).await, "{case}");
@@ -604,10 +614,20 @@ async fn a_judge_running_here_stops_at_once_and_writes_nothing_more() {
                 assert_eq!(tombstone.await.unwrap(), TaskState::Deleted, "{case}");
                 assert!(watch.next().await.unwrap().is_none(), "{case}");
 
-                // Its place is free while its write still waits.
-                let next = submission("r3", &[]);
-                let next = engine.judge(next, None, &OwnerScope::All).await;
-                let next = next.unwrap_or_else(|e| panic!("{case}: {e}")).id;
+                // Its place is free while its write still waits, once the
+                // unfinished ones were counted again.
+                let next = tokio::time::timeout(WAIT, async {
+                    loop {
+                        let next = submission("r3", &[]);
+                        match engine.judge(next, None, &OwnerScope::All).await {
+                            Err(EngineError::Overloaded { .. }) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            next => return next.unwrap_or_else(|e| panic!("{case}: {e}")).id,
+                        }
+                    }
+                });
+                let next = next.await.expect("the place is free");
 
                 gate.release_call();
                 assert_eq!(
@@ -635,9 +655,11 @@ async fn only_the_callers_own_tasks_and_sources_are_reached_unless_the_scope_is_
         let engine = judgeless(&dir, scratch.store());
         // The engine stores its secret's id in the background: a row of its own.
         secret_accepted(&engine).await;
-        for (id, owner) in [("a-src", "alice"), ("b-src", "bob"), ("b-lent", "bob")] {
+        for (id, owner) in [("a-src", "alice"), ("b-lent", "bob")] {
             source(&*store, id, Some(owner)).await;
         }
+        let (profile, running) = (RunProfile::Normal, TaskState::Processing);
+        plant_source(&*store, "b-src", Some("bob"), profile, image(), running).await;
         for (id, owner, sources) in [
             // Judged for alice by somebody who reaches bob's sources too.
             ("a-judge", Some("alice"), &["a-src", "b-lent"][..]),
@@ -653,6 +675,7 @@ async fn only_the_callers_own_tasks_and_sources_are_reached_unless_the_scope_is_
         let read = [(screen(Unit::Part(0), "ocr"), text(IN_IMAGE))];
         let write = store.write_batch("b-src", Fence::Unchecked, &read);
         assert!(write.await.unwrap(), "{name}");
+        complete(&*store, "b-src").await;
         cache(&*store, "b-src", &hash_of(IN_IMAGE)).await;
         // Every row but alice's own.
         let kept = async || {
@@ -1132,6 +1155,7 @@ async fn a_judge_that_shares_a_deleted_source_loses_its_copy_and_keeps_its_score
             };
             theirs.store(&*store).await;
             let screens = [(screen(Unit::Field(0), "nsfw"), screened(BIO))];
+            store.hold_plain("theirs", Fence::Unchecked).await;
             let written = store.write_batch("theirs", Fence::Unchecked, &screens);
             assert!(written.await.unwrap(), "{case}");
             let finish = Finish {

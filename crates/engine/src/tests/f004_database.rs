@@ -177,7 +177,7 @@ async fn an_old_database_runs_on_takes_a_judge_over_its_tasks_and_survives_resta
         let name = scratch.name();
         let store = scratch.store();
         let (engine, resumed) = start(&config, scratch).await;
-        assert_eq!(resumed, 1, "{name}: the queued task");
+        assert_eq!(resumed, 0, "{name}: nobody held the queued task");
         assert_photo_reads_back(&engine, &photo, name).await;
 
         let queued = engine.inspect().finished("queued").await;
@@ -226,12 +226,18 @@ async fn an_old_database_runs_on_takes_a_judge_over_its_tasks_and_survives_resta
 
         let before = read(&engine, &id, TaskView::Full).await;
         stop(engine).await;
-        let rows = scratch.dump().await;
+        // Each start writes when it was there.
+        let dump = async || {
+            let mut dump = scratch.dump().await;
+            dump.tables.remove("nodes");
+            dump
+        };
+        let rows = dump().await;
         let (engine, resumed) = start(&config, scratch).await;
         assert_eq!(resumed, 0, "{name}");
         assert_eq!(read(&engine, &id, TaskView::Full).await, before, "{name}");
         assert_photo_reads_back(&engine, &photo, name).await;
-        assert_eq!(scratch.dump().await, rows, "{name}");
+        assert_eq!(dump().await, rows, "{name}");
 
         let subject = "user-1".to_string().try_into().unwrap();
         let deleted = engine.delete_subject(&subject, None, false, &OwnerScope::All);

@@ -21,9 +21,14 @@ impl Engine {
     pub fn status(&self) -> EngineStatus {
         let inner = &self.inner;
         let counters = inner.metrics.counters();
-        StatusReader::new(&self.live(), &inner.admission, &inner.blocklists, counters)
-            .with_secret_watch(self.secret_watch())
-            .read()
+        StatusReader::new(
+            &self.live(),
+            inner.scheduler.taken(),
+            &inner.blocklists,
+            counters,
+        )
+        .with_secret_watch(self.secret_watch())
+        .read()
     }
 
     /// [`Engine::status`] with what it reads from the database: the tasks by
@@ -56,10 +61,11 @@ impl Engine {
         };
         let inner = &self.inner;
         let counters = inner.metrics.counters();
-        let mut status = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
-            .with_stored_versions(versions)
-            .with_secret_watch(self.secret_watch())
-            .read();
+        let mut status =
+            StatusReader::new(&live, inner.scheduler.taken(), &inner.blocklists, counters)
+                .with_stored_versions(versions)
+                .with_secret_watch(self.secret_watch())
+                .read();
         status.stored = stored;
         status
     }

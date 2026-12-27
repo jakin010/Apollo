@@ -102,6 +102,7 @@ async fn a_deleted_judge_leaves_the_kept_columns_and_nothing_of_what_the_caller_
             )
             .await
             .unwrap();
+        store.hold_plain("j1", Fence::Claim(TOKEN)).await;
         let screens = [
             (field_slot(0, "nsfw"), screened(texts[0])),
             (slot(0, "nsfw"), screened(texts[1])),

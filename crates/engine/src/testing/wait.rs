@@ -14,3 +14,15 @@ pub(crate) async fn wait_within(limit: Duration, mut done: impl FnMut() -> bool)
     }
     true
 }
+
+/// Whether `done`, asked every 5 ms, turned true within 30 seconds.
+pub(crate) async fn until(mut done: impl AsyncFnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}

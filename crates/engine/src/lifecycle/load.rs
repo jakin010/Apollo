@@ -8,6 +8,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::Engine;
 use super::engine::Inner;
+use crate::admission::LineNumbers;
 use crate::dto::{ModelLoad, Preload};
 use crate::limits::memory;
 use crate::load_signal::{BulkLoad, Contact, Inputs, Sampler};
@@ -85,7 +86,7 @@ impl Engine {
                 lease: Duration::from_secs(live.config.database.lease_secs.max(1).into()),
             }
         });
-        let taken = inner.admission.taken();
+        let taken = inner.scheduler.taken();
         let models = live
             .config
             .models
@@ -110,24 +111,25 @@ impl Engine {
                 })
             })
             .collect();
+        let waiting = inner.scheduler.line_counts().numbers();
         let slots = inner.scheduler.run_slots().snapshot();
         let counters = inner.metrics.counters();
-        let judges = StatusReader::new(&live, &inner.admission, &inner.blocklists, counters)
+        let judges = StatusReader::new(&live, taken.clone(), &inner.blocklists, counters)
             .with_secret_watch(self.secret_watch())
-            .judges(&taken);
+            .judges();
         Inputs {
             in_flight: taken.in_flight,
             max_pending: live.max_pending,
             slots: (
                 slots.total,
-                slots.interactive.busy,
-                slots.interactive.waiting,
+                slots.interactive,
+                waiting.as_ref().map_or(0, |numbers| numbers.interactive),
             ),
             bulk: BulkLoad {
                 in_flight: taken.bulk,
                 max_pending: live.max_pending_bulk,
-                slots_busy: slots.bulk.busy,
-                slots_waiting: slots.bulk.waiting,
+                slots_busy: slots.bulk,
+                slots_waiting: waiting.as_ref().map_or(0, LineNumbers::waiting_for_bulk),
             },
             memory,
             degraded_at: live.config.health.degraded_at,

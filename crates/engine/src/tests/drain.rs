@@ -9,7 +9,7 @@ use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Lease};
+use apollo_storage::{ClaimMode, Fence, Lease};
 
 use crate::Database;
 use crate::lifecycle::{Engine, Lifecycle, Phase, Step};
@@ -67,10 +67,12 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
         plant(&engine, store.as_ref(), "left", &crashed).await;
         assert!(!lifecycle.ready());
 
-        // The stop comes while it recovers: it takes nothing over, and the
-        // steps that end afterwards don't make it ready.
+        // The stop comes while it recovers: it takes nothing, and the steps that
+        // end afterwards don't make it ready. Alone on its database it frees
+        // what the dead process held.
         assert!(lifecycle.drain());
-        assert_eq!(engine.recover().await.unwrap(), 0, "{name}");
+        let freed = usize::from(!store.shared());
+        assert_eq!(engine.recover().await.unwrap(), freed, "{name}");
         lifecycle.starting(Step::LoadingModels);
         engine.preloads_attempted().await;
         lifecycle.serving();
@@ -80,7 +82,7 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
         assert_eq!(inspect.runs(), 0, "{name}");
         assert_eq!(inspect.in_flight(), 0, "{name}");
 
-        // Left as the crash left it: the next taker counts its attempt.
+        // The crash counts once, here or with the next taker.
         let next = Lease::new("next", "node-b", "process-1", GRACE);
         assert_eq!(
             store
@@ -91,6 +93,7 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
             Some(1),
             "{name}"
         );
+        store.hold_plain("left", Fence::Claim("next")).await;
         engine.shutdown().await;
     })
     .await;

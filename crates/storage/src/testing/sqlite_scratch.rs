@@ -102,6 +102,18 @@ impl SqliteScratch {
         std::fs::read(&self.path).expect("reading the database file")
     }
 
+    /// The tasks that wait under a claim, or are held without one.
+    pub async fn held_against_the_rule(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT id FROM tasks
+             WHERE (state = 'queued' AND (claim IS NOT NULL OR claimed_by IS NOT NULL))
+                OR (state = 'processing' AND (claim IS NULL OR claimed_by IS NULL))",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("reading who holds what")
+    }
+
     /// A task's attempts.
     pub async fn attempts(&self, task_id: &str) -> u32 {
         let attempts: Option<i64> = sqlx::query_scalar("SELECT attempts FROM tasks WHERE id = ?")

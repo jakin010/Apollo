@@ -264,7 +264,7 @@ impl EngineMetrics {
         );
         out.counter_vec(
             "apollo_submissions_overloaded_total",
-            "Overloaded submissions, by the limit that refused them (queue, memory, model, bulk, judge).",
+            "Overloaded submissions, by the limit that refused them (queue, memory, bulk, judge).",
             &["reason"],
             &m.overloaded,
         );

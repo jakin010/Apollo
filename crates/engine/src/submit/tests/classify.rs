@@ -6,16 +6,16 @@ use apollo_domain::model::{ModelCatalog, ModelLabels};
 use apollo_domain::plan::{Plan, PlanChoice};
 use apollo_domain::task::{RunProfile, TaskKind, TaskState, WorkClass};
 use apollo_domain::{Architecture, Input, Label, MediaKind, Url};
-use apollo_storage::dto::TaskSpec;
+use apollo_storage::Fence;
+use apollo_storage::dto::{FreeEnd, TaskSpec};
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, ClaimQuery, Fence};
 
 use crate::StorageError;
-use crate::admission::Admission;
 use crate::catalog::PlanCatalog;
 use crate::error::{EngineError, Overload};
 use crate::live::Live;
-use crate::submit::{Claim, Classified, ClassifySubmission, Content, RunsSubmitted, Submit};
+use crate::submit::{Classified, ClassifySubmission, Content, Submit};
+use crate::testing::Unrun;
 use crate::testing::held_create::HeldCreate;
 use crate::testing::live::TinyLive;
 use crate::testing::stalled::{StallGate, Stalled};
@@ -63,26 +63,16 @@ const SCAN: &str = r#"
 const NODE: &str = "node-a";
 const PROCESS: &str = "process-1";
 
-/// Leaves the tasks submitted unrun: these tests look at the submission
-/// alone.
-struct Unrun;
-
-impl RunsSubmitted for Unrun {
-    fn run_submitted(&self, _task_id: &str, _claim: Claim) {}
-
-    fn give_up(&self, _task_id: &str, _token: String) {}
+/// Submissions that start at once, and stay unrun.
+fn submit_to(store: Arc<dyn Storage>, tiny: &TinyLive) -> Submit {
+    let uploads = Uploads::from_config(&tiny.live.config);
+    Unrun::AtOnce.submit_under(store, tiny.again(), uploads)
 }
 
-fn submit_to(store: Arc<dyn Storage>, tiny: &TinyLive) -> Submit {
-    Submit::new(
-        store,
-        Uploads::from_config(&tiny.live.config),
-        Admission::default(),
-        NODE,
-        PROCESS,
-        Duration::from_secs(30),
-        Arc::new(Unrun),
-    )
+/// Submissions that go into the line.
+fn waiting_in(store: Arc<dyn Storage>, tiny: &TinyLive) -> Submit {
+    let uploads = Uploads::from_config(&tiny.live.config);
+    Unrun::Waiting.submit_under(store, tiny.again(), uploads)
 }
 
 /// `tiny` with `[database].timeout` set to `secs`.
@@ -103,11 +93,16 @@ async fn until_calls(gate: &StallGate, calls: usize) {
     .expect("the calls reach the store");
 }
 
-/// Tasks in flight, and those running `vit` and `toxicity`.
-fn places(submit: &Submit) -> (usize, usize, usize) {
-    let taken = submit.admission.taken();
-    let model = |label: &str| taken.models.get(label).copied().unwrap_or(0);
-    (taken.in_flight, model("vit"), model("toxicity"))
+/// Interactive and bulk tasks counted as waiting.
+fn places(submit: &Submit) -> (usize, usize) {
+    let numbers = submit.counts.numbers();
+    numbers.map_or((0, 0), |numbers| (numbers.interactive, numbers.bulk))
+}
+
+/// Ends the task `id` and lets the database count again.
+async fn end(submit: &Submit, id: &str) {
+    submit.store.delete_task(id).await.unwrap().unwrap();
+    submit.counts.refresh().await.unwrap();
 }
 
 fn overload(result: &Result<Classified, EngineError>) -> Option<(Overload, &str)> {
@@ -166,19 +161,19 @@ fn over(model: &str, input: Input) -> ClassifySubmission {
 }
 
 /// Submits `submission` and returns the node its task is stored as tied to,
-/// after checking that the claim handed to the scheduler says the same.
+/// after checking that the claim says the same.
 async fn tie(
     scratch: &Scratch, submit: &Submit, live: &Live, submission: ClassifySubmission,
 ) -> Option<String> {
     let Classified { id, claim, .. } = submit.classify(live, submission, None).await.unwrap();
-    // Past its lease and without a grace, another node is told the pin.
-    scratch.expire_lease(&id, Duration::from_secs(1)).await;
-    let query = ClaimQuery::new(ClaimMode::Expired, "node-b", Duration::ZERO, 100);
-    let offered = scratch.store().claimable_tasks(&query).await.unwrap();
-    let task = offered.into_iter().find(|task| task.id == id).unwrap();
-    let pinned_here = claim.unwrap().pinned_here;
-    assert_eq!(pinned_here, task.abandoned_pin.is_some());
-    task.abandoned_pin
+    let (claim, store) = (claim.unwrap(), scratch.store());
+    let freed = store.free(&id, &claim.token, &claim.freed).await.unwrap();
+    assert_eq!(freed, FreeEnd::Freed);
+    let tied = store.tied_to_gone(&[], None, 100).await.unwrap().tasks;
+    let pin = tied.into_iter().find(|tied| tied.task.id == id);
+    // No helper can read this disk, so none needs a head start.
+    assert_eq!(pin.is_some(), claim.freed.head_start.is_zero());
+    pin.map(|tied| tied.pin)
 }
 
 async fn staged(submit: &Submit, bytes: &[u8]) -> StagedUpload {
@@ -216,7 +211,7 @@ async fn stored_plan(store: &dyn Storage, revision: &str) -> Plan {
 }
 
 #[tokio::test]
-async fn a_named_plan_stores_its_revision_and_a_queued_task_this_node_claims_with_its_input() {
+async fn a_named_plan_stores_its_revision_and_a_task_this_node_claims_with_its_input() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let tiny = TinyLive::new(MODELS);
         let store = scratch.store();
@@ -240,10 +235,10 @@ async fn a_named_plan_stores_its_revision_and_a_queued_task_this_node_claims_wit
 
         let task = store.get_task(&id).await.unwrap().unwrap();
         assert_eq!(task.kind, TaskKind::Classify);
-        assert_eq!(task.state, TaskState::Queued);
+        assert_eq!(task.state, TaskState::Processing);
         assert_eq!(
             scratch.lease(&id).await,
-            (Some(format!("{NODE}/{PROCESS}")), true),
+            (Some(format!("main:{NODE}/{PROCESS}")), true),
             "the submitting node holds the task's lease"
         );
         assert_eq!(task.owner.as_deref(), Some("alice"));
@@ -418,13 +413,13 @@ async fn racing(
     let store: Arc<dyn Storage> = Arc::new(stalled);
     let first = submit_to(Arc::clone(&store), &tiny);
     let second = submit_to(store, &tiny);
-    gate.hold_call("create_task");
+    gate.hold_call("store_task");
     let (a, b, ()) = tokio::join!(
         first.classify(&tiny.live, a, None),
         second.classify(&tiny.live, b, None),
         async {
-            // Each: task_by_request, put_revision, create_task.
-            until_calls(&gate, 6).await;
+            // Each: task_by_request, waiting_counts, put_revision, store_task.
+            until_calls(&gate, 8).await;
             gate.release_call();
         },
     );
@@ -443,7 +438,7 @@ async fn concurrent_identical_submits_of_one_request_id_get_one_task() {
         assert!(loser.existing && loser.claim.is_none());
         // The loser's create met the stored request_id, and it looked the
         // task up again (task_by_request).
-        assert_eq!(calls, 7);
+        assert_eq!(calls, 9);
     })
     .await;
 }
@@ -455,21 +450,22 @@ async fn a_racing_loser_whose_re_read_times_out_removes_its_upload_and_gives_its
         with_timeout(&mut tiny, 1);
         let (stalled, gate) = Stalled::new(scratch.store());
         let store: Arc<dyn Storage> = Arc::new(stalled);
-        let first = submit_to(Arc::clone(&store), &tiny);
-        let second = submit_to(store, &tiny);
+        let first = waiting_in(Arc::clone(&store), &tiny);
+        let second = waiting_in(store, &tiny);
         let data = async |submit: &Submit| ClassifySubmission {
             content: Content::Data(staged(submit, b"image").await),
             ..keyed(image("classify", "unused"), "r")
         };
         let (a, b) = (data(&first).await, data(&second).await);
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         let (a, b, ()) = tokio::join!(
             first.classify(&tiny.live, a, None),
             second.classify(&tiny.live, b, None),
             async {
-                // Each: task_by_request, put_revision, create_task. Then the
-                // loser's re-read of the stored request_id waits.
-                until_calls(&gate, 6).await;
+                // Each: task_by_request, waiting_counts, put_revision,
+                // store_task. Then the loser's re-read of the stored
+                // request_id waits.
+                until_calls(&gate, 8).await;
                 gate.hold_call("task_by_request");
             },
         );
@@ -486,8 +482,8 @@ async fn a_racing_loser_whose_re_read_times_out_removes_its_upload_and_gives_its
             1,
             "only the stored task's upload stays"
         );
-        assert_eq!(places(winner), (1, 1, 0));
-        assert_eq!(places(loser), (0, 0, 0), "the loser's place is given back");
+        assert_eq!(places(winner), (1, 0));
+        assert_eq!(places(loser), (0, 0), "the loser's place is given back");
     })
     .await;
 }
@@ -512,7 +508,7 @@ async fn of_concurrent_submits_of_one_request_id_with_other_content_one_conflict
         );
         // The conflict came from the create's request_id check, then its
         // lookup (task_by_request).
-        assert_eq!(calls, 7);
+        assert_eq!(calls, 9);
     })
     .await;
 }
@@ -550,7 +546,7 @@ async fn a_failed_create_leaves_the_request_id_free_and_removes_the_upload() {
         let tiny = TinyLive::new(MODELS);
         let (held, release) = HeldCreate::new(scratch.store(), true);
         release.add_permits(1);
-        let failing = submit_to(Arc::new(held), &tiny);
+        let failing = waiting_in(Arc::new(held), &tiny);
         let submission = ClassifySubmission {
             content: Content::Data(staged(&failing, b"image").await),
             ..keyed(image("classify", "unused"), "r")
@@ -562,7 +558,7 @@ async fn a_failed_create_leaves_the_request_id_free_and_removes_the_upload() {
             scratch.name()
         );
         assert_eq!(upload_files(&failing), 0);
-        assert_eq!(places(&failing), (0, 0, 0), "the place is given back");
+        assert_eq!(places(&failing), (0, 0), "the place is given back");
 
         let submit = submit_to(scratch.store(), &tiny);
         let retry = ClassifySubmission {
@@ -581,7 +577,7 @@ async fn a_database_that_does_not_answer_leaves_the_request_id_free() {
         let mut tiny = TinyLive::new(MODELS);
         with_timeout(&mut tiny, 1);
         let (stalled, gate) = Stalled::new(scratch.store());
-        let submit = submit_to(Arc::new(stalled), &tiny);
+        let submit = waiting_in(Arc::new(stalled), &tiny);
         let data = async || ClassifySubmission {
             content: Content::Data(staged(&submit, b"image").await),
             ..keyed(image("classify", "unused"), "r")
@@ -601,7 +597,7 @@ async fn a_database_that_does_not_answer_leaves_the_request_id_free() {
         // Unanswered while storing the task: it may land later, so its
         // upload stays for it.
         gate.open();
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         let timed_out = submit.classify(&tiny.live, data().await, None).await;
         assert!(
             matches!(&timed_out, Err(e) if e.is_storage_timeout()),
@@ -610,8 +606,8 @@ async fn a_database_that_does_not_answer_leaves_the_request_id_free() {
         assert_eq!(upload_files(&submit), 1);
         assert_eq!(
             places(&submit),
-            (0, 0, 0),
-            "no place for a task not known stored"
+            (1, 0),
+            "it may be in the line until the next count"
         );
 
         gate.release_call();
@@ -630,7 +626,7 @@ async fn a_revision_store_that_does_not_answer_removes_the_upload_and_leaves_the
         let mut tiny = TinyLive::new(MODELS);
         with_timeout(&mut tiny, 1);
         let (stalled, gate) = Stalled::new(scratch.store());
-        let submit = submit_to(Arc::new(stalled), &tiny);
+        let submit = waiting_in(Arc::new(stalled), &tiny);
         let data = async || ClassifySubmission {
             content: Content::Data(staged(&submit, b"image").await),
             ..keyed(image("classify", "unused"), "r")
@@ -644,7 +640,7 @@ async fn a_revision_store_that_does_not_answer_removes_the_upload_and_leaves_the
             scratch.name()
         );
         assert_eq!(upload_files(&submit), 0, "no task can read the upload");
-        assert_eq!(places(&submit), (0, 0, 0));
+        assert_eq!(places(&submit), (0, 0));
 
         gate.release_call();
         let stored = submit
@@ -664,18 +660,18 @@ async fn a_submission_dropped_while_its_task_is_created_still_stores_it_with_its
         with_timeout(&mut tiny, 0);
         let (stalled, gate) = Stalled::new(scratch.store());
         let store: Arc<dyn Storage> = Arc::new(stalled);
-        let submit = submit_to(Arc::clone(&store), &tiny);
+        let submit = waiting_in(Arc::clone(&store), &tiny);
         let submission = ClassifySubmission {
             content: Content::Data(staged(&submit, b"image").await),
             ..keyed(image("classify", "unused"), "r")
         };
 
-        gate.hold_call("create_task");
+        gate.hold_call("store_task");
         let mut classify = Box::pin(submit.classify(&tiny.live, submission, None));
         tokio::select! {
             done = &mut classify => panic!("{}: stored while held: {done:?}", scratch.name()),
-            // task_by_request, put_revision, create_task.
-            () = until_calls(&gate, 3) => {}
+            // task_by_request, waiting_counts, put_revision, store_task.
+            () = until_calls(&gate, 4) => {}
         }
         drop(classify);
         gate.release_call();
@@ -691,15 +687,7 @@ async fn a_submission_dropped_while_its_task_is_created_still_stores_it_with_its
         .await
         .expect("the task is stored");
         assert!(store.get_task(&found.task_id).await.unwrap().is_some());
-        // Held once stored: released, it gives the place back.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !submit.admission.release(&found.task_id) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the stored task holds its place");
-        assert_eq!(places(&submit), (0, 0, 0));
+        assert_eq!(places(&submit), (1, 0));
         assert_eq!(upload_files(&submit), 1, "the task's upload stays");
     })
     .await;
@@ -1148,10 +1136,10 @@ fn the_request_hash_of_an_interactive_request_never_changes() {
 }
 
 #[tokio::test]
-async fn a_stored_task_holds_one_place_and_one_per_plan_model_until_it_is_released() {
+async fn a_waiting_task_takes_a_place_until_it_ended_and_one_taken_at_once_none() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let tiny = TinyLive::new(MODELS);
-        let submit = submit_to(scratch.store(), &tiny);
+        let submit = waiting_in(scratch.store(), &tiny);
         let both = submit
             .classify(
                 &tiny.live,
@@ -1163,34 +1151,24 @@ async fn a_stored_task_holds_one_place_and_one_per_plan_model_until_it_is_releas
             )
             .await;
         // toxicity reads text, which an image doesn't give: refused before
-        // admission, so it takes nothing.
+        // the limits, so it takes nothing.
         assert!(
             matches!(both, Err(EngineError::Incompatible(_))),
             "{both:?}"
         );
-        assert_eq!(places(&submit), (0, 0, 0), "{}", scratch.name());
+        assert_eq!(places(&submit), (0, 0), "{}", scratch.name());
 
-        let vit = submit
-            .classify(
-                &tiny.live,
-                image("classify", "https://example.com/a.png"),
-                None,
-            )
-            .await
-            .unwrap();
-        let text = ClassifySubmission {
-            plan: models(&["toxicity"]),
-            content: Content::Input(Input::Text("hello".into())),
-            ..image("", "unused")
-        };
-        let toxicity = submit.classify(&tiny.live, text, None).await.unwrap();
-        assert_eq!(places(&submit), (2, 1, 1));
+        let request = || image("classify", "https://example.com/a.png");
+        let vit = submit.classify(&tiny.live, request(), None).await.unwrap();
+        assert!(vit.claim.is_none());
+        assert_eq!(places(&submit), (1, 0));
+        let at_once = submit_to(scratch.store(), &tiny);
+        let taken = at_once.classify(&tiny.live, request(), None).await.unwrap();
+        assert!(taken.claim.is_some());
+        assert_eq!(places(&at_once), (1, 0), "what waited already");
 
-        assert!(submit.admission.release(&vit.id));
-        assert_eq!(places(&submit), (1, 0, 1));
-        assert!(submit.admission.release(&toxicity.id));
-        assert!(!submit.admission.release(&toxicity.id), "released once");
-        assert_eq!(places(&submit), (0, 0, 0));
+        end(&submit, &vit.id).await;
+        assert_eq!(places(&submit), (0, 0));
     })
     .await;
 }
@@ -1200,7 +1178,7 @@ async fn a_task_is_stored_with_the_class_asked_for_and_takes_a_place_of_that_cla
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let tiny = TinyLive::new(MODELS);
         let store = scratch.store();
-        let submit = submit_to(Arc::clone(&store), &tiny);
+        let submit = waiting_in(Arc::clone(&store), &tiny);
         let data = ClassifySubmission {
             content: Content::Data(staged(&submit, b"image").await),
             ..image("classify", "unused")
@@ -1218,8 +1196,7 @@ async fn a_task_is_stored_with_the_class_asked_for_and_takes_a_place_of_that_cla
                 .unwrap();
             let task = store.get_task(&stored.id).await.unwrap().unwrap();
             assert_eq!(task.class, WorkClass::Bulk, "{}", scratch.name());
-            assert_eq!(submit.admission.taken().bulk, earlier + 1);
-            assert_eq!(places(&submit), (0, 0, 0), "no interactive place");
+            assert_eq!(places(&submit), (0, earlier + 1), "no interactive place");
             ids.push(stored.id);
         }
 
@@ -1229,14 +1206,12 @@ async fn a_task_is_stored_with_the_class_asked_for_and_takes_a_place_of_that_cla
             .unwrap();
         let task = store.get_task(&stored.id).await.unwrap().unwrap();
         assert_eq!(task.class, WorkClass::Interactive, "{}", scratch.name());
-        assert_eq!(submit.admission.taken().bulk, 3);
-        assert_eq!(places(&submit), (1, 1, 0));
+        assert_eq!(places(&submit), (1, 3));
 
         for id in &ids {
-            assert!(submit.admission.release(id));
+            end(&submit, id).await;
         }
-        assert_eq!(submit.admission.taken().bulk, 0);
-        assert_eq!(places(&submit), (1, 1, 0));
+        assert_eq!(places(&submit), (1, 0));
     })
     .await;
 }
@@ -1247,7 +1222,7 @@ async fn past_max_pending_bulk_only_a_bulk_classify_is_refused_and_its_request_i
         let mut tiny = TinyLive::new(MODELS);
         tiny.live.max_pending_bulk = 1;
         let store = scratch.store();
-        let submit = submit_to(Arc::clone(&store), &tiny);
+        let submit = waiting_in(Arc::clone(&store), &tiny);
         let first = submit
             .classify(&tiny.live, bulk(image("classify", "https://a")), None)
             .await
@@ -1265,7 +1240,7 @@ async fn past_max_pending_bulk_only_a_bulk_classify_is_refused_and_its_request_i
             .await
             .unwrap();
 
-        assert!(submit.admission.release(&first.id));
+        end(&submit, &first.id).await;
         let stored = submit.classify(&tiny.live, second(), None).await.unwrap();
         assert!(!stored.existing);
     })
@@ -1276,7 +1251,7 @@ async fn past_max_pending_bulk_only_a_bulk_classify_is_refused_and_its_request_i
 async fn a_repeat_with_another_class_is_a_conflict_and_one_with_the_same_returns_the_task() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let tiny = TinyLive::new(MODELS);
-        let submit = submit_to(scratch.store(), &tiny);
+        let submit = waiting_in(scratch.store(), &tiny);
         let interactive = || keyed(image("classify", "https://a"), "interactive");
         let as_bulk = || bulk(keyed(image("classify", "https://a"), "bulk"));
         for (first, repeat, other) in [
@@ -1299,8 +1274,7 @@ async fn a_repeat_with_another_class_is_a_conflict_and_one_with_the_same_returns
                 scratch.name()
             );
         }
-        assert_eq!(submit.admission.taken().bulk, 1, "a repeat takes no place");
-        assert_eq!(places(&submit), (1, 1, 0));
+        assert_eq!(places(&submit), (1, 1), "a repeat takes no place");
     })
     .await;
 }
@@ -1311,7 +1285,7 @@ async fn past_max_pending_a_classify_is_refused_as_a_full_queue_and_its_request_
         let mut tiny = TinyLive::new(MODELS);
         tiny.live.max_pending = 1;
         let store = scratch.store();
-        let submit = submit_to(Arc::clone(&store), &tiny);
+        let submit = waiting_in(Arc::clone(&store), &tiny);
         let first = submit
             .classify(
                 &tiny.live,
@@ -1332,72 +1306,20 @@ async fn past_max_pending_a_classify_is_refused_as_a_full_queue_and_its_request_
             "{}: {refused:?}",
             scratch.name()
         );
-        assert_eq!(places(&submit), (1, 1, 0));
+        assert_eq!(places(&submit), (1, 0));
         assert_eq!(upload_files(&submit), 0, "the refused upload goes");
         assert!(store.task_by_request(None, "r").await.unwrap().is_none());
 
         // Once the first is done, the same request_id stores a new task.
-        assert!(submit.admission.release(&first.id));
+        end(&submit, &first.id).await;
         let stored = submit
             .classify(&tiny.live, data().await, None)
             .await
             .unwrap();
         assert!(!stored.existing);
-        assert_eq!(places(&submit), (1, 1, 0));
+        assert_eq!(places(&submit), (1, 0));
     })
     .await;
-}
-
-#[tokio::test]
-async fn past_a_plan_model_s_own_max_pending_a_classify_is_refused_naming_the_model() {
-    let mut tiny = TinyLive::new(MODELS);
-    let mut config = (*tiny.live.config).clone();
-    config.models.get_mut("vit").unwrap().max_pending = 1;
-    tiny.live.config = Arc::new(config);
-    let scratch = Scratch::sqlite().await;
-    let submit = submit_to(scratch.store(), &tiny);
-    let vit = submit
-        .classify(
-            &tiny.live,
-            image("classify", "https://example.com/a.png"),
-            None,
-        )
-        .await
-        .unwrap();
-    let refused = submit
-        .classify(
-            &tiny.live,
-            keyed(image("classify", "https://example.com/b.png"), "r"),
-            None,
-        )
-        .await;
-    assert_eq!(
-        overload(&refused),
-        Some((
-            Overload::Model,
-            "model 'vit' has 1 inputs in flight, limit 1"
-        )),
-        "{refused:?}"
-    );
-    // A plan without vit still has room.
-    let text = ClassifySubmission {
-        plan: models(&["toxicity"]),
-        content: Content::Input(Input::Text("hello".into())),
-        ..image("", "unused")
-    };
-    submit.classify(&tiny.live, text, None).await.unwrap();
-    assert_eq!(places(&submit), (2, 1, 1));
-
-    submit.admission.release(&vit.id);
-    let stored = submit
-        .classify(
-            &tiny.live,
-            keyed(image("classify", "https://example.com/b.png"), "r"),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(!stored.existing, "the refusal left the request_id free");
 }
 
 #[tokio::test]
@@ -1405,7 +1327,7 @@ async fn an_identical_repeat_takes_no_place() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let mut tiny = TinyLive::new(MODELS);
         tiny.live.max_pending = 1;
-        let submit = submit_to(scratch.store(), &tiny);
+        let submit = waiting_in(scratch.store(), &tiny);
         let request = || keyed(image("classify", "https://example.com/a.png"), "r1");
         let first = submit.classify(&tiny.live, request(), None).await.unwrap();
         // The queue is full, but a repeat is answered with its task.
@@ -1414,7 +1336,7 @@ async fn an_identical_repeat_takes_no_place() {
             (repeat.id.as_str(), repeat.existing),
             (first.id.as_str(), true)
         );
-        assert_eq!(places(&submit), (1, 1, 0), "{}", scratch.name());
+        assert_eq!(places(&submit), (1, 0), "{}", scratch.name());
     })
     .await;
 }

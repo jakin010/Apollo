@@ -207,7 +207,8 @@ async fn a_repeated_request_id_returns_its_task_and_other_content_is_refused() {
 
 #[tokio::test]
 async fn bulk_requests_store_and_return_bulk_tasks_that_leave_the_interactive_places_free() {
-    let f = held_fixture("[app]\nmax_pending = 1\n").await;
+    let f =
+        held_fixture("[app]\nmax_pending = 1\nmax_concurrent = 3\nmax_concurrent_bulk = 2\n").await;
     let svc = TasksService::new(f.engine.clone());
     let alice = |req| as_caller(req, Some("alice"), false);
     // An image that decodes: a run that fails before its load gives its place
@@ -235,14 +236,20 @@ async fn bulk_requests_store_and_return_bulk_tasks_that_leave_the_interactive_pl
         assert_eq!(stored.class, WorkClass::Bulk);
     }
 
-    // The only interactive place is still free; a request without a class
-    // takes it.
+    // A slot and the only place to wait are still free; requests without a
+    // class take them.
     let task = svc
         .classify(alice(classify_bytes(&[HELD], "", &data)))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(task.class(), pb::WorkClass::Interactive);
+    let waits = svc
+        .classify(alice(classify_bytes(&[HELD], "", &data)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(waits.state(), pb::TaskState::Queued);
     let status = svc
         .classify(alice(classify_bytes(&[HELD], "", &data)))
         .await

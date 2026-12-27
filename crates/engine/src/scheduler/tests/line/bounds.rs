@@ -207,7 +207,7 @@ async fn dropped_bounds_let_every_line_start_at_the_start() {
         assert!(main.wake_up().await.is_empty());
         from_the_start(&main);
         main.runs.can("missing");
-        main.line.bound_drops().drop_all();
+        main.line.waker().can_run_more();
         assert_eq!(main.wake_up().await, ["t"], "{}", scratch.name());
         assert_eq!(from_the_start(&main), all_lines());
         main.assert_all_free();
@@ -225,14 +225,14 @@ async fn a_look_that_began_before_a_model_appeared_doesnt_bring_the_old_bound_ba
             let task = Waits::new(&format!("t{n}")).of("missing");
             task.put_unnamed(scratch, LONG).await;
         }
-        let drops = main.line.bound_drops();
+        let waker = main.line.waker();
         // The first page answers, and the next call waits.
         main.gate.shut_after("waiting", false);
         let appears = async {
             let paged = || main.gate.lines().iter().filter(|l| *l == "waiting").count() == 2;
             assert!(until(LONG, paged).await);
             main.runs.can("missing");
-            drops.drop_all();
+            waker.can_run_more();
             main.gate.open();
         };
         tokio::join!(main.line.wake_up(), appears);

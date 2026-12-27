@@ -95,6 +95,12 @@ impl Main {
         }
     }
 
+    /// Writes its row, which each reload changes from then on.
+    pub(super) async fn start_node(&self) {
+        self.scheduler.keep_node(&self.node);
+        self.node.start().await.unwrap();
+    }
+
     fn clean_up_of(store: &Arc<dyn Storage>, scheduler: &Scheduler) -> CleanUp {
         let (name, process) = scheduler.holder().split_once('/').unwrap();
         let runs = Arc::new(scheduler.clone());

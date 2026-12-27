@@ -1,49 +1,43 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
 
+use apollo_storage::Delivery;
 use apollo_storage::store::Storage;
-use apollo_storage::{Delivery, Held, Lease};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::line::LineWaker;
 use super::model_counts::ModelCounts;
+use super::pauses::Pauses;
 use super::revision_cache::RevisionCache;
-use super::takeover::Takeover;
-use super::{Registered, RunLease, RunSlots};
-use crate::admission::Admission;
+use super::{Contact, HeldClaims, HeldLease, RunSlots};
+use crate::admission::{Admission, LineCounts, Taken};
 use crate::lifecycle::Lifecycle;
 use crate::live::Live;
+use crate::maintenance::OwnNode;
 use crate::runner::{JudgeSecret, RunServices};
-use crate::submit::{Claim, RunsSubmitted};
 use crate::webhook::OutboxDelivery;
 
-/// How many lease periods another node's pinned task waits before it counts
-/// as abandoned (its node may come back for it meanwhile).
-const PIN_GRACE_LEASES: u32 = 10;
-
-/// Runs this node's tasks, each under its claim: the tasks this node's
-/// submissions stored ([`RunsSubmitted::run_submitted`]) and those it claims
-/// because nobody holds them ([`Scheduler::claim_pass`]). It renews their
-/// claims ([`Scheduler::spawn_renewal`]), and stops a run whose claim is
-/// lost. Cheap to clone; clones share everything.
+/// Runs this main's tasks, each under its claim: those its submissions stored
+/// for a free slot, and those its [`Line`](super::line::Line) takes from the
+/// database. Its [`HeldClaims`] renew the claims, and stop a run whose claim is
+/// gone. Cheap to clone; clones share everything.
 #[derive(Clone)]
 pub(crate) struct Scheduler {
     pub(super) shared: Arc<Shared>,
     /// Sends the FINISHED events of the tasks this node finishes; without it
     /// they are left to whichever instance delivers the outbox.
     pub(super) outbox: Option<OutboxDelivery>,
-    /// Whether this node takes work over: not while it drains or stops, and
-    /// only its own pinned tasks while it is drained by hand.
+    /// Whether this main takes work: not while it drains or stops, nor while it
+    /// is drained by hand.
     pub(super) lifecycle: Lifecycle,
     /// What its runs share besides their snapshot.
     pub(super) services: RunServices,
     /// `None` on a node without a subject secret, which has no judges.
     pub(super) judge_secret: Option<JudgeSecret>,
-    /// The `[app].max_concurrent` run slots: a run waits for one before it
-    /// begins its task.
+    /// The `[app].max_concurrent` run slots: a task is held only with one.
     pub(super) run_slots: RunSlots,
 }
 
@@ -53,35 +47,43 @@ pub(super) struct Shared {
     /// the one it started with.
     live: Arc<RwLock<Arc<Live>>>,
     pub(super) admission: Admission,
+    /// What waits in the database, against the limits for new work.
+    pub(super) line_counts: Arc<LineCounts>,
     /// Where uploads are staged.
     pub(super) uploads: PathBuf,
     pub(super) node: String,
     pub(super) process: String,
     /// `<node>/<process>`: who holds the delivery claims of the events this
     /// node's finishes write.
-    pub(super) holder: String,
+    holder: String,
     pub(super) lease_ttl: Duration,
-    /// The runs going on, by task id.
-    runs: Mutex<HashMap<String, Arc<RunLease>>>,
-    /// A run was registered: its deadline may be the earliest.
-    pub(super) registered: Notify,
-    /// Claims to hand back once the database answers.
-    hand_back: Mutex<Vec<Held>>,
-    pub(super) takeover: Takeover,
+    /// Whether this main is in touch with the database, shared with the outbox
+    /// delivery and the periodic work.
+    pub(super) contact: Arc<Contact>,
+    /// The claims of the runs going on.
+    pub(super) claims: HeldClaims,
+    /// The tasks given back because of an error.
+    pub(super) pauses: Pauses,
     /// The revisions that waiting tasks run.
     pub(super) revisions: RevisionCache,
     /// How many tasks it holds with each model.
     pub(super) models: ModelCounts,
-    /// Stopping: no claim pass runs any more, and a task submitted from now
-    /// on is handed back at once (see [`Scheduler::hand_back_within`]).
+    /// Set once the line is started.
+    pub(super) line: OnceLock<LineWaker>,
+    /// Held as long as the line takes work.
+    pub(super) line_goes_on: Arc<tokio::sync::Mutex<()>>,
+    /// Read by each submission that stores a task with a claim, until the claim
+    /// has a run or is to be given back.
+    pub(super) storing: Arc<tokio::sync::RwLock<()>>,
+    /// Its row in `nodes`, once it was written.
+    pub(super) own_node: OnceLock<Arc<OwnNode>>,
+    /// Stopping: nothing is taken any more, and a task submitted from now
+    /// on is given back at once (see [`Scheduler::hand_back_within`]).
     pub(super) closing: AtomicBool,
-    /// Woken as `closing` is set, so a claim pass going on ends.
+    /// Woken as `closing` is set.
     pub(super) closed: Notify,
-    /// Woken as a run ends (its registration is dropped).
-    pub(super) ended: Notify,
-    /// The loops recovery started (takeover, redelivery), aborted by
-    /// [`Scheduler::stop_loops`]; `None` once they were, so a loop started
-    /// after that is aborted at once.
+    /// The loops a start began, aborted by [`Scheduler::stop_loops`]; `None`
+    /// once they were, so a loop started after that is aborted at once.
     loops: Mutex<Option<Vec<JoinHandle<()>>>>,
 }
 
@@ -95,25 +97,34 @@ impl Scheduler {
     ) -> Self {
         let node = node.into();
         let process = process.into();
+        let live = Arc::new(RwLock::new(live));
+        let contact = Arc::<Contact>::default();
         Self {
             shared: Arc::new(Shared {
+                line_counts: Arc::new(LineCounts::new(
+                    Arc::clone(&store),
+                    Arc::clone(&live),
+                    node.as_str(),
+                )),
+                claims: HeldClaims::new(Arc::clone(&store), Arc::clone(&contact), lease_ttl),
                 store,
-                live: Arc::new(RwLock::new(live)),
+                live,
                 admission,
                 uploads,
                 holder: format!("{node}/{process}"),
                 node,
                 process,
                 lease_ttl,
-                runs: Mutex::default(),
-                registered: Notify::new(),
-                hand_back: Mutex::default(),
-                takeover: Takeover::default(),
+                contact,
+                pauses: Pauses::default(),
                 revisions: RevisionCache::default(),
                 models: ModelCounts::default(),
+                line: OnceLock::new(),
+                line_goes_on: Arc::default(),
+                storing: Arc::default(),
+                own_node: OnceLock::new(),
                 closing: AtomicBool::new(false),
                 closed: Notify::new(),
-                ended: Notify::new(),
                 loops: Mutex::new(Some(Vec::new())),
             }),
             outbox: None,
@@ -124,10 +135,9 @@ impl Scheduler {
         }
     }
 
-    /// Takes work over as `lifecycle` says: nothing once it drains or
-    /// stops, and only this node's own pinned tasks while it is drained by
-    /// hand. Without it the scheduler takes work over until it stops. Set it
-    /// before handing out clones.
+    /// Takes work as `lifecycle` says: none once it drains or stops, nor while
+    /// it is drained by hand. Without it the scheduler takes work until it
+    /// stops. Set it before handing out clones.
     pub(crate) fn with_lifecycle(mut self, lifecycle: Lifecycle) -> Self {
         self.lifecycle = lifecycle;
         self
@@ -156,13 +166,22 @@ impl Scheduler {
     }
 
     /// Runs `max_concurrent` tasks at once at most (`[app].max_concurrent`),
-    /// `max_concurrent_bulk` of them bulk work; the others wait for a slot,
-    /// their claims renewed. Without it as many run as are claimed. Set it
-    /// before handing out clones.
+    /// `max_concurrent_bulk` of them bulk work; the others wait in the
+    /// database. Without it as many run as there are. Set it before handing out
+    /// clones.
     pub(crate) fn with_max_concurrent(
         mut self, max_concurrent: u32, max_concurrent_bulk: u32,
     ) -> Self {
         self.run_slots = RunSlots::new(max_concurrent, max_concurrent_bulk);
+        self
+    }
+
+    /// Leaves a task it gave back because of an error alone for `length`. Set it
+    /// before handing out clones.
+    #[cfg(test)]
+    pub(super) fn with_pause(mut self, length: Duration) -> Self {
+        let shared = Arc::get_mut(&mut self.shared).expect("no clones yet");
+        shared.pauses = Pauses::new(length);
         self
     }
 
@@ -182,17 +201,28 @@ impl Scheduler {
         )
     }
 
-    /// Runs started from now on run on `live` (a reload); those going on
-    /// keep theirs.
-    pub(crate) fn set_live(&self, live: Arc<Live>) {
-        *self
-            .shared
-            .live
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = live;
+    /// Runs started from now on run on `live` (a reload), which may run waiting
+    /// tasks that the one before couldn't; those going on keep theirs. Its row
+    /// in `nodes` says what `live` can run before that work is accepted.
+    pub(crate) async fn set_live(&self, live: Arc<Live>) {
+        match self.shared.own_node.get() {
+            Some(node) => node.change_to(live).await,
+            None => {
+                let cell = &self.shared.live;
+                *cell.write().unwrap_or_else(PoisonError::into_inner) = live;
+            }
+        }
+        self.can_run_more();
     }
 
-    /// Keeps `task`, a loop recovery started, for [`Scheduler::stop_loops`]
+    /// Something this main couldn't run before may run now.
+    pub(super) fn can_run_more(&self) {
+        if let Some(line) = self.shared.line.get() {
+            line.can_run_more();
+        }
+    }
+
+    /// Keeps `task`, a loop a start began, for [`Scheduler::stop_loops`]
     /// to abort.
     pub(super) fn keep_loop(&self, task: JoinHandle<()>) {
         match &mut *self.loops() {
@@ -204,8 +234,10 @@ impl Scheduler {
         }
     }
 
-    /// Aborts the loops recovery started, and any it starts from now on.
+    /// Aborts the loops a start began, and any it begins from now on. The line
+    /// ends by itself: aborted, it could leave a claim behind.
     pub(crate) fn stop_loops(&self) {
+        self.close();
         for task in self.loops().take().into_iter().flatten() {
             task.abort();
         }
@@ -224,29 +256,39 @@ impl Scheduler {
         Arc::clone(&self.shared.live)
     }
 
+    /// The tasks that run here, and those that wait in the database as it
+    /// counted them last.
+    pub(crate) fn taken(&self) -> Taken {
+        let numbers = self.shared.line_counts.numbers();
+        self.shared.admission.taken().with_waiting(numbers.as_ref())
+    }
+
     pub(crate) fn admission(&self) -> &Admission {
         &self.shared.admission
+    }
+
+    pub(crate) fn line_counts(&self) -> &Arc<LineCounts> {
+        &self.shared.line_counts
     }
 
     pub(crate) fn run_slots(&self) -> &RunSlots {
         &self.run_slots
     }
 
-    pub(super) fn lease<'a>(&'a self, token: &'a str) -> Lease<'a> {
-        let shared = &self.shared;
-        Lease::new(token, &shared.node, &shared.process, shared.lease_ttl)
+    /// The claims of its runs.
+    pub(crate) fn claims(&self) -> &HeldClaims {
+        &self.shared.claims
     }
 
-    /// How long another node's pinned task waits before it counts as
-    /// abandoned, and a task this node can't run before it counts as one no
-    /// instance can. No time at all on a database only this process uses:
-    /// there is no other instance to wait for.
-    pub(super) fn pin_grace(&self) -> Duration {
-        if self.shared.store.shared() {
-            self.shared.lease_ttl * PIN_GRACE_LEASES
-        } else {
-            Duration::ZERO
-        }
+    /// This main's contact with the database, for others to share.
+    pub(crate) fn contact(&self) -> Arc<Contact> {
+        Arc::clone(&self.shared.contact)
+    }
+
+    /// Whether this main has been in touch with the database for a whole
+    /// lease.
+    pub(crate) fn settled(&self) -> bool {
+        self.shared.contact.settled(self.shared.lease_ttl)
     }
 
     /// What a finish of this node records about its FINISHED event: claimed
@@ -268,107 +310,21 @@ impl Scheduler {
         }
     }
 
-    /// Registers a run of `task_id` under the claim `token`, whose write was
-    /// sent at `claimed_at`; `pinned_here` when its input is local to this
-    /// node.
-    pub(crate) fn register(
-        &self, task_id: &str, token: String, claimed_at: Instant, pinned_here: bool,
-    ) -> Registered {
-        let lease = Arc::new(RunLease::new(task_id, token, claimed_at, pinned_here));
-        let earlier = self
-            .shared
-            .runs()
-            .insert(task_id.to_string(), Arc::clone(&lease));
-        self.registered(lease, earlier)
+    /// The claims of the runs going on.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn runs(&self) -> Vec<Arc<HeldLease>> {
+        self.shared.claims.all()
     }
 
-    /// [`Scheduler::register`], unless the scheduler is stopping: `None`
-    /// then. Checked under the lock a hand-back of every run reads the runs
-    /// under, so a run is either among those it hands back, or refused. The
-    /// run stops once the claim's deadline has gone by from now.
-    pub(super) fn register_unless_closing(
-        &self, task_id: &str, claim: Claim,
-    ) -> Option<Registered> {
-        let lease = Arc::new(RunLease::new(
-            task_id, claim.token, claim.claimed_at, claim.pinned_here,
-        ));
-        let earlier = {
-            let mut runs = self.shared.runs();
-            if self.closing() {
-                return None;
-            }
-            runs.insert(task_id.to_string(), Arc::clone(&lease))
-        };
-        let mut registered = self.registered(lease, earlier);
-        if let Some(left) = claim.deadline_in {
-            registered.arm_deadline(left);
-        }
-        Some(registered)
-    }
-
-    fn registered(&self, lease: Arc<RunLease>, earlier: Option<Arc<RunLease>>) -> Registered {
-        self.shared.registered.notify_one();
-        // A claim leaves out the tasks this node runs, so there is no earlier
-        // run; were there one, its claim is gone: it stops.
-        if let Some(earlier) = earlier {
-            earlier.lose();
-        }
-        Registered {
-            shared: Arc::clone(&self.shared),
-            lease,
-            deadline_timer: None,
-        }
-    }
-
-    /// The runs going on.
-    pub(crate) fn runs(&self) -> Vec<Arc<RunLease>> {
-        self.shared.runs().values().cloned().collect()
-    }
-
-    /// The run of `task_id` going on, if any.
-    pub(crate) fn run_of(&self, task_id: &str) -> Option<Arc<RunLease>> {
-        self.shared.runs().get(task_id).cloned()
+    /// The claim of the run of `task_id` going on, if any.
+    pub(crate) fn run_of(&self, task_id: &str) -> Option<Arc<HeldLease>> {
+        self.shared.claims.of_task(task_id)
     }
 
     /// The claim on `task_id` is gone (its task was deleted): its run here,
     /// if any, stops at its next check and nothing it writes lands. Whether
-    /// a run was stopped. Its places in the admission are the caller's to
-    /// give back.
+    /// a run was stopped.
     pub(crate) fn lose_run(&self, task_id: &str) -> bool {
         self.run_of(task_id).is_some_and(|run| run.lose())
-    }
-}
-
-impl RunsSubmitted for Scheduler {
-    /// Runs the task, or hands its claim back at once when the scheduler is
-    /// stopping (the stop's hand-back has read the runs already).
-    fn run_submitted(&self, task_id: &str, claim: Claim) {
-        let held = Held {
-            task_id: task_id.to_string(),
-            token: claim.token.clone(),
-        };
-        match self.register_unless_closing(task_id, claim) {
-            Some(registered) => drop(self.spawn_run(registered)),
-            None => drop(self.hand_back_now(held)),
-        }
-    }
-
-    fn give_up(&self, task_id: &str, token: String) {
-        self.shared.hand_back().push(Held {
-            task_id: task_id.to_string(),
-            token,
-        });
-    }
-}
-
-impl Shared {
-    pub(super) fn runs(&self) -> MutexGuard<'_, HashMap<String, Arc<RunLease>>> {
-        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(super) fn hand_back(&self) -> MutexGuard<'_, Vec<Held>> {
-        self.hand_back
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }

@@ -27,7 +27,7 @@ use crate::{Delivery, Fence, Lease, TaskLease};
 macro_rules! finishable {
     () => {
         concat!(
-            "state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)
+            "state = 'processing' AND (? IS NULL OR claim = ?)
                  AND (NOT ? OR lease_until < ",
             now_ms!(),
             ")"

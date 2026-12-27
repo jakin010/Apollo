@@ -118,10 +118,11 @@ fn frames(indexes: impl IntoIterator<Item = u32>) -> Vec<Sample> {
     indexes.into_iter().map(frame).collect()
 }
 
-/// Creates the task `id`, unclaimed, reading `input`.
+/// Creates the task `id`, processing without a claim, reading `input`.
 async fn task_reading(store: &dyn Storage, id: &str, input: Input) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store.create_plain(&task, input, None).await;
+    store.hold_plain(id, Fence::Unchecked).await;
 }
 
 /// Creates the task `id` claimed as `token` on a store of its own.
@@ -272,6 +273,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             .create_task(&task, &input, None, Some(&lease(TOKEN)), Some("node-a"))
             .await
             .unwrap();
+        store.hold_plain("d1", fence).await;
         let batch = [
             (slot(0, "nsfw"), done(Some("c1"))),
             (slot(1, "nsfw"), done(Some("c1"))),
@@ -416,6 +418,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
             store
                 .create_plain(&task, Input::Text("t".into()), None)
                 .await;
+            store.hold_plain(id, Fence::Unchecked).await;
             let finished = store
                 .finish_task(
                     id,
@@ -442,6 +445,7 @@ async fn a_delete_leaves_a_tombstone_and_removes_the_data_and_cache_of_the_task(
                 request_hash: None,
                 error: None,
                 threshold_version: None,
+                deadline_at: None,
                 finished_at: None,
                 updated_at: tomb.updated_at,
                 ..before
@@ -1046,6 +1050,7 @@ async fn reads_during_a_delete_see_the_whole_task_or_the_tombstone() {
             store
                 .create_plain(&task, Input::Text("t".into()), None)
                 .await;
+            store.hold_plain(&id, Fence::Unchecked).await;
             let batch: Vec<(Slot, Update)> = (0..4)
                 .map(|part| (slot(part, "nsfw"), done(Some("c"))))
                 .collect();

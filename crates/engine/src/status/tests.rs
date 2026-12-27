@@ -80,7 +80,7 @@ const PENDING: &str = r#"
 fn status(tiny: &TinyLive, admission: &Admission) -> crate::dto::engine_status::EngineStatus {
     StatusReader::new(
         &tiny.live,
-        admission,
+        admission.taken(),
         &Blocklists::default(),
         &Metrics::new(),
     )
@@ -194,9 +194,7 @@ async fn max_memory_stays_the_runtime_gate_and_a_budget_refuses_no_load() {
     assert_eq!(loaded.loads, 1);
 
     // Submissions are what `max_memory` refuses.
-    let refused = admission
-        .admit(&tiny.live, WorkClass::Interactive, &["vit".to_string()])
-        .err();
+    let refused = Admission::check_memory(&tiny.live).err();
     assert!(
         matches!(
             refused,
@@ -213,10 +211,13 @@ async fn max_memory_stays_the_runtime_gate_and_a_budget_refuses_no_load() {
 fn status_counts_the_tasks_admitted_overall_and_per_model() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
-    let reservation = admission
-        .admit(&tiny.live, WorkClass::Interactive, &["vit".to_string()])
-        .unwrap();
-    admission.hold("t1", reservation);
+    admission.enter(
+        "t1",
+        "claim",
+        WorkClass::Interactive,
+        None,
+        &["vit".to_string()],
+    );
     let status = status(&tiny, &admission);
     assert_eq!(status.in_flight, 1);
     let vit = status.models.iter().find(|m| m.label == "vit").unwrap();
@@ -295,7 +296,7 @@ async fn the_model_metrics_carry_each_model_s_device_and_the_budgets() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
     let (blocklists, counters) = (Blocklists::default(), Metrics::new());
-    let reader = StatusReader::new(&tiny.live, &admission, &blocklists, &counters);
+    let reader = StatusReader::new(&tiny.live, admission.taken(), &blocklists, &counters);
     let status = reader.read();
     let text = metrics_text(&tiny, &status, &blocklists).await;
 
@@ -347,7 +348,7 @@ async fn the_footprint_gauge_help_names_what_each_platform_measures() {
     let tiny = TinyLive::new(MODELS);
     let admission = Admission::default();
     let (blocklists, counters) = (Blocklists::default(), Metrics::new());
-    let reader = StatusReader::new(&tiny.live, &admission, &blocklists, &counters);
+    let reader = StatusReader::new(&tiny.live, admission.taken(), &blocklists, &counters);
     let text = metrics_text(&tiny, &reader.read(), &blocklists).await;
     let help = text
         .lines()

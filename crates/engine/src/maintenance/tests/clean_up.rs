@@ -12,7 +12,6 @@ use super::fixture::{
     HOUR, LEASE, MINUTE, Main, SECOND, Waits, crash_twice, ended, helper, hold, lapse, main_holder,
     progress, put_stages, state, states, upload,
 };
-use crate::submit::RunsSubmitted;
 use crate::testing::config::{CLASSIFY, JUDGED};
 use crate::testing::recorder::Recorder;
 use crate::testing::store::Scratch;
@@ -137,9 +136,7 @@ async fn a_held_task_is_cut_off_30_s_after_its_end_time() {
         }
         // A run of its own that doesn't stop either.
         hold(store.as_ref(), "own", &main_holder("main-a")).await;
-        let _run = main
-            .scheduler
-            .register("own", "own".into(), Instant::now(), false);
+        let _run = main.scheduler.hold_claim("own", "own", Instant::now());
         for id in ["over", "cancelled", "judge", "own"] {
             scratch.pass_deadline(id, 31 * SECOND).await;
         }
@@ -226,10 +223,10 @@ async fn the_claims_of_this_process_are_never_freed_by_its_own_pass() {
             hold(store.as_ref(), id, &main_holder("main-a")).await;
             scratch.expire_lease(id, HOUR).await;
         }
-        let run = main
-            .scheduler
-            .register("runs", "runs".into(), Instant::now(), false);
-        main.scheduler.give_up("given-back", "given-back".into());
+        let run = main.scheduler.hold_claim("runs", "runs", Instant::now());
+        let freed = Freed::given_back(Place::Any);
+        let claims = main.scheduler.claims();
+        claims.give_back_unanswered("given-back", "given-back".into(), freed);
 
         main.clean().await;
         let ids = ["given-back", "left", "runs"];

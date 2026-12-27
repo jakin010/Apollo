@@ -127,9 +127,9 @@ async fn the_store_bumps_the_watches_on_each_write() {
                 batches += 1;
             }
         }
-        // The step's results, and the processing move and the finish.
+        // The step's results, and the finish: it was processing from the start.
         assert!(batches >= 1, "{name}: {batches} batch bumps");
-        assert!(rows >= 2, "{name}: {rows} task bumps");
+        assert!(rows >= 1, "{name}: {rows} task bumps");
     })
     .await;
 }

@@ -316,8 +316,9 @@ async fn scan_over(log: &Log, files: &Files, database: &DatabaseConfig, stored: 
     at_work.expect("a sample with a queued judge").unwrap();
     scan_engine(&mut scan, "with judges at work", &node.engine).await;
     let cancelled = alice.cancel_task(&cancelled.id).await.unwrap();
-    assert_eq!(cancelled.state(), TaskState::Cancelled, "{cancelled:?}");
     scan.judge_task("the reply of Cancel", &cancelled);
+    let cancelled = watched(&mut scan, &alice, &cancelled.id).await;
+    assert_eq!(cancelled.state(), TaskState::Cancelled, "{cancelled:?}");
     let overdue = watched(&mut scan, &alice, &overdue.id).await;
     assert_eq!(overdue.state(), TaskState::Failed, "{overdue:?}");
     let error = &overdue.error.as_ref().unwrap().message;

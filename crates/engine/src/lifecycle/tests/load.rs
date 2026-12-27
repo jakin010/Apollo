@@ -108,11 +108,15 @@ async fn the_sampled_load_counts_each_admitted_task_overall_and_for_each_of_its_
     let toml = format!("{CLASSIFY}{ORDERED}");
     let config = Arc::new(tiny.config(&scratch, &toml));
     let engine = Engine::new(config, scratch.store(), None).unwrap();
-    let admission = &engine.inner.admission;
-    let vit_only = admission.admit_resumed(WorkClass::Interactive, &["vit".into()]);
-    let _both = admission.admit_resumed(WorkClass::Interactive, &["vit".into(), "zeta".into()]);
+    let admission = engine.inner.scheduler.admission();
+    let enter = |id: &str, models: &[&str]| {
+        let models: Vec<_> = models.iter().map(ToString::to_string).collect();
+        admission.enter(id, "claim", WorkClass::Interactive, None, &models);
+    };
+    enter("vit-only", &["vit"]);
+    enter("both", &["vit", "zeta"]);
     // A model a reload removed while one of its tasks still runs.
-    let _gone = admission.admit_resumed(WorkClass::Interactive, &["gone".into()]);
+    enter("gone", &["gone"]);
     let started = std::time::Instant::now();
     let counts = |load: &LoadSnapshot| {
         let mut counts: Vec<(String, usize)> = load
@@ -136,7 +140,7 @@ async fn the_sampled_load_counts_each_admitted_task_overall_and_for_each_of_its_
         ]
     );
 
-    drop(vit_only);
+    assert!(admission.release("vit-only"));
     let load = sampler.sample(engine.load_inputs(None, started), Instant::now());
     assert_eq!(load.in_flight, 2);
     assert_eq!(
@@ -161,12 +165,9 @@ async fn the_load_and_the_status_never_count_a_task_overall_but_not_for_its_mode
     let torn = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
-                drop(
-                    engine
-                        .inner
-                        .admission
-                        .admit_resumed(WorkClass::Interactive, &["vit".into()]),
-                );
+                let admission = engine.inner.scheduler.admission();
+                admission.enter("t", "claim", WorkClass::Interactive, None, &["vit".into()]);
+                admission.release("t");
             }
         });
         let torn = (0..2_000).find_map(|_| {
@@ -225,7 +226,7 @@ async fn a_shared_database_that_fails_from_the_start_goes_stale_after_five_secon
     let load = sampler.sample(engine.load_inputs(None, started), Instant::now());
     assert_eq!(load.database.name(), "ok");
 
-    engine.inner.scheduler.connected(false);
+    engine.inner.scheduler.contact().connected(false);
     let load = sampler.sample(engine.load_inputs(None, started), Instant::now());
     assert_eq!(load.database.name(), "ok");
     // Out of touch for 5 s, well within two leases of the start.
@@ -268,6 +269,7 @@ async fn the_load_shows_the_judges_as_the_status_does_and_their_misses_outlive_a
     let (store, gate) = Stalled::new(scratch.store());
     let engine = judging(config.clone(), Arc::new(store), secret("1"));
     secret_accepted(&engine).await;
+    engine.recover().await.unwrap();
     let started = std::time::Instant::now();
     let load = || Sampler::default().sample(engine.load_inputs(None, started), Instant::now());
     // `(queued, running, deadline misses)`, the same in both.
@@ -338,10 +340,8 @@ async fn the_load_shows_bulk_tasks_apart_and_no_judge_without_any_configured() {
         let toml = format!("[app]\nmax_pending_bulk = {limit}\n{CLASSIFY}");
         let config = Arc::new(tiny.config(&scratch, &toml));
         let engine = Engine::new(config, scratch.store(), None).unwrap();
-        let _bulk = engine
-            .inner
-            .admission
-            .admit_resumed(WorkClass::Bulk, &["vit".into()]);
+        let admission = engine.inner.scheduler.admission();
+        admission.enter("bulk", "claim", WorkClass::Bulk, None, &["vit".into()]);
         let inputs = engine.load_inputs(None, std::time::Instant::now());
         let load = Sampler::default().sample(inputs, Instant::now());
         let bulk = BulkLoad {

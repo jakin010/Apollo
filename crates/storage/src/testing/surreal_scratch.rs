@@ -131,6 +131,20 @@ impl SurrealScratch {
         Dump::of_surreal(&self.client).await
     }
 
+    /// The tasks that wait under a claim, or are held without one.
+    pub async fn held_against_the_rule(&self) -> Vec<String> {
+        self.client
+            .query(
+                "SELECT VALUE key FROM tasks
+                 WHERE (state = 'queued' AND (claim != NONE OR claimed_by != NONE))
+                    OR (state = 'processing' AND (claim = NONE OR claimed_by = NONE))",
+            )
+            .await
+            .expect("reading who holds what")
+            .take(0)
+            .expect("reading who holds what")
+    }
+
     /// A task's attempts.
     pub async fn attempts(&self, task_id: &str) -> u32 {
         let attempts: Option<i64> = self

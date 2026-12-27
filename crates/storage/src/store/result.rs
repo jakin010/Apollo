@@ -19,7 +19,7 @@ pub trait ResultStore: Send + Sync {
     /// over any later write. Returns whether it wrote: `false`, writing
     /// nothing, for a stale or cleared claim, a task that has finished, was
     /// deleted or isn't stored, or an empty batch. [`Fence::Unchecked`] writes
-    /// whatever the claim, also to a finished task, but not to a deleted one.
+    /// whatever the claim, but not to a finished task either.
     ///
     /// A slot that is done, failed or skipped now and hadn't finished before is
     /// progress of the claim: see [`LineStore::free`](super::LineStore::free).

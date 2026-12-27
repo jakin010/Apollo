@@ -59,6 +59,26 @@ pub(crate) struct ModelHold {
     models: Vec<String>,
 }
 
+impl ModelHold {
+    /// One of its own counts, for `models`.
+    #[cfg(test)]
+    pub(super) fn of(models: &[String]) -> Self {
+        let counts = ModelCounts::default();
+        for label in models {
+            *counts.held().entry(label.clone()).or_default() += 1;
+        }
+        Self {
+            counts,
+            models: models.to_vec(),
+        }
+    }
+
+    /// The models it counts for.
+    pub(super) fn models(&self) -> &[String] {
+        &self.models
+    }
+}
+
 impl Drop for ModelHold {
     fn drop(&mut self) {
         let mut held = self.counts.held();

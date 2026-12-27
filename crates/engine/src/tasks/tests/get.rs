@@ -13,11 +13,12 @@ use apollo_domain::value::Value;
 use apollo_policy::testing::full_policy;
 use apollo_storage::dto::{Finish, OwnerScope, Update};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
 use apollo_storage::{Fence, StorageError};
 
 use super::fixture::{
     NODE, finish_judge, finished, gated, idle, judgement, node, plant, plant_judge, plant_judged,
-    plant_policy, plant_task, ppm, screened, stalled, tiny, until,
+    plant_policy, plant_task, ppm, screened, stalled, tiny,
 };
 use crate::error::EngineError;
 use crate::live::Live;
@@ -25,6 +26,7 @@ use crate::tasks::{TaskRead, TaskView, Tasks};
 use crate::testing::config::{GATED, ORDERED};
 use crate::testing::live::TinyLive;
 use crate::testing::store::Scratch;
+use crate::testing::until;
 
 /// The tiny vit `vit` scanning a video's six frames, all of them, firing on
 /// label 1 at `threshold`; the plan `scan` runs it.
@@ -62,7 +64,7 @@ async fn run(
     task.metadata = metadata;
     plant_task(store.as_ref(), live, folders, task, plan, None, media).await;
     let (scheduler, tasks) = node(Arc::clone(&store), Arc::clone(&store), live, folders, NODE);
-    assert_eq!(scheduler.claim_pass().await.unwrap(), [id]);
+    assert_eq!(scheduler.pass().await, [id]);
     let task = finished(store.as_ref(), id).await;
     assert_eq!(task.state, TaskState::Completed, "{}", scratch.name());
     idle(&scheduler).await;
@@ -501,10 +503,7 @@ async fn a_judge_that_did_not_complete_has_no_judgement_and_a_running_one_its_fi
         for id in ["queued", "running", "failed", "cancelled"] {
             plant_judge(store.as_ref(), id, &revision, &results).await;
         }
-        let started = store
-            .set_task_state("running", TaskState::Processing, Fence::Unchecked)
-            .await;
-        assert!(started.unwrap());
+        store.hold_plain("running", Fence::Unchecked).await;
         for (id, state) in [
             ("failed", TaskState::Failed),
             ("cancelled", TaskState::Cancelled),
@@ -520,7 +519,7 @@ async fn a_judge_that_did_not_complete_has_no_judgement_and_a_running_one_its_fi
         );
 
         for (id, state) in [
-            ("queued", TaskState::Queued),
+            ("queued", TaskState::Processing),
             ("running", TaskState::Processing),
             ("failed", TaskState::Failed),
             ("cancelled", TaskState::Cancelled),

@@ -4,7 +4,7 @@ use std::time::Duration;
 use apollo_storage::dto::WaitingTask;
 use tokio::time::Instant;
 
-/// Which models the next stage of each task needs whose results an asker read.
+/// Which models each task still has to run whose results an asker read.
 /// It says what a task needs, not what the asker has, and a task's results
 /// change only while it is held, which changes its `changes`. So an entry stays
 /// right as long as the task waits.
@@ -23,19 +23,10 @@ pub(crate) struct Needs {
 
 struct Need {
     changes: i64,
-    needed: Needed,
+    needed: Vec<String>,
     /// The number of the only snapshot it holds for; `None`: any.
     only_for: Option<u64>,
     checked: u64,
-}
-
-/// What the stored results of a waiting task say.
-#[derive(Clone)]
-pub(crate) enum Needed {
-    /// Its next stage needs these models.
-    Models(Vec<String>),
-    /// They can't be read, whatever the asker has.
-    Unreadable,
 }
 
 impl Needs {
@@ -54,11 +45,11 @@ impl Needs {
     }
 
     /// What `task` was found to need, on the snapshot `generation`.
-    pub(crate) fn of(&self, task: &WaitingTask, generation: u64) -> Option<&Needed> {
+    pub(crate) fn of(&self, task: &WaitingTask, generation: u64) -> Option<&[String]> {
         let need = self.tasks.get(&task.id)?;
         let holds =
             need.changes == task.changes && need.only_for.is_none_or(|only| only == generation);
-        holds.then_some(&need.needed)
+        holds.then_some(need.needed.as_slice())
     }
 
     /// Whether this walk may read the results of one more task.
@@ -72,7 +63,7 @@ impl Needs {
 
     /// Keeps what a read of `task` said; `only_for` when that holds for one
     /// snapshot only.
-    pub(crate) fn keep(&mut self, task: &WaitingTask, needed: Needed, only_for: Option<u64>) {
+    pub(crate) fn keep(&mut self, task: &WaitingTask, needed: Vec<String>, only_for: Option<u64>) {
         self.read = true;
         self.checks += 1;
         let need = Need {

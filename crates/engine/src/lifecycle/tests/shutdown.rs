@@ -33,8 +33,7 @@ async fn a_drain_waits_for_the_runs_and_a_hand_back_leaves_later_tasks_to_the_ne
 
         engine.lifecycle().stopping();
         assert!(engine.hand_back().await, "{name}");
-        // Submitted after the stop's hand-back: stored, its claim handed
-        // back at once and its place given back.
+        // Submitted after the stop's hand-back: it waits in the line.
         let left = classify(&engine, "classify", &[]).await;
         inspect.in_flight_drops_to_zero().await;
         assert_eq!(inspect.runs(), 0, "{name}");
@@ -53,7 +52,7 @@ async fn a_drain_waits_for_the_runs_and_a_hand_back_leaves_later_tasks_to_the_ne
         let config = Arc::new(tiny.config(scratch, CLASSIFY));
         let store = apollo_storage::store::open(&config.database).await.unwrap();
         let restarted = Engine::with_node(config, store, None, node).unwrap();
-        assert_eq!(restarted.recover().await.unwrap(), 1, "{name}");
+        assert_eq!(restarted.recover().await.unwrap(), 0, "{name}");
         let task = restarted.wait_for(&left, WAIT).await.unwrap().unwrap();
         assert_eq!(task.state, TaskState::Completed, "{name}");
         restarted.inspect().idle().await;

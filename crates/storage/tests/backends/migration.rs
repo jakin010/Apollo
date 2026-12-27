@@ -640,6 +640,37 @@ async fn a_second_open_changes_nothing() {
     .await;
 }
 
+#[tokio::test]
+async fn a_waiting_task_with_a_claim_and_a_held_one_without_keep_their_place_position_and_end() {
+    on_every_f005_database(|backend| async move {
+        backend.migrate().await;
+        backend
+            .execute(
+                "UPDATE tasks SET place = 'only:gpu', attempts = 1, started = 1, deadline_at = 4000000000000
+                 WHERE id IN ('running', 'handed-back')",
+                "UPDATE tasks SET place = 'only:gpu', attempts = 1, started = true,
+                     deadline_at = time::from_millis(4000000000000)
+                 WHERE key IN ['running', 'handed-back']",
+            )
+            .await;
+        let before = line_columns(&backend).await;
+        // The state no longer says what the claim does.
+        backend
+            .execute(
+                "UPDATE tasks SET state = 'queued' WHERE id = 'running';
+                 UPDATE tasks SET state = 'processing' WHERE id = 'handed-back'",
+                "UPDATE tasks SET state = 'queued' WHERE key = 'running';
+                 UPDATE tasks SET state = 'processing' WHERE key = 'handed-back'",
+            )
+            .await;
+        assert_ne!(line_columns(&backend).await, before, "{}", backend.name);
+
+        backend.migrate().await;
+        assert_eq!(line_columns(&backend).await, before, "{}", backend.name);
+    })
+    .await;
+}
+
 /// What an Apollo of `0758557` leaves behind when it still writes after the
 /// update: the index it makes at its start, and tasks without the new columns.
 /// `late-ended` has been taken to its end by a main of today.

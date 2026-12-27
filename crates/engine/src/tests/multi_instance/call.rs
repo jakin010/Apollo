@@ -10,8 +10,9 @@ use crate::dto::EventKind;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Call {
     CreateTask(String),
-    /// With whether it was written.
-    SetTaskState(String, TaskState, bool),
+    /// A read of the task's stored input, the first of its run (holdable; not
+    /// logged).
+    TaskInput(String),
     /// With whether the task is unfinished with its cancel requested.
     RequestCancel(String, bool),
     /// A batch of step results, with whether it was written.
@@ -24,12 +25,15 @@ pub(super) enum Call {
     FenceSubject(Vec<String>),
     /// A claim of the task, with its attempts if it won.
     Claim(String, Option<u32>),
-    /// Claims handed back, with how many were still held.
-    Release(u64),
+    /// A claim given back, with whether it was still held.
+    Free(String, bool),
     /// A renewal of this many claims (holdable; not logged).
     Renew(usize),
-    /// A claim pass's read of candidates (holdable; not logged).
-    Claimable,
+    /// The line's read of what waits (holdable; not logged).
+    Waiting,
+    /// What the clean-up, the counts and the instance's own row ask in the
+    /// background (holdable; not logged).
+    Upkeep,
     /// FINISHED events claimed for delivery (logged when any were).
     ClaimEvents(Vec<String>),
     /// A FINISHED event marked delivered, with whether its holder held it.
@@ -57,7 +61,8 @@ impl Call {
     pub(super) fn task(&self) -> Option<&str> {
         match self {
             Call::CreateTask(id)
-            | Call::SetTaskState(id, ..)
+            | Call::TaskInput(id)
+            | Call::Free(id, _)
             | Call::RequestCancel(id, _)
             | Call::WriteBatch(id, _)
             | Call::FinishTask(id, ..)
@@ -68,9 +73,9 @@ impl Call {
             | Call::Webhook(id, ..)
             | Call::CacheStore(id, _)
             | Call::TaskRefs(id) => Some(id),
-            Call::Release(_)
-            | Call::Renew(_)
-            | Call::Claimable
+            Call::Renew(_)
+            | Call::Waiting
+            | Call::Upkeep
             | Call::ClaimEvents(_)
             | Call::FenceSubject(_)
             | Call::CacheLookup(..)
@@ -83,8 +88,7 @@ impl Call {
     pub(super) fn changed(&self, task: &str) -> bool {
         let landed = match self {
             Call::CreateTask(_) => true,
-            Call::SetTaskState(_, _, written)
-            | Call::RequestCancel(_, written)
+            Call::RequestCancel(_, written)
             | Call::WriteBatch(_, written)
             | Call::FinishTask(_, _, written)
             | Call::DeleteTask(_, written)
@@ -94,9 +98,11 @@ impl Call {
             Call::ClaimEvents(ids) | Call::FenceSubject(ids) => {
                 return ids.iter().any(|id| id == task);
             }
-            Call::Release(_)
+            Call::TaskInput(_)
+            | Call::Free(..)
             | Call::Renew(_)
-            | Call::Claimable
+            | Call::Waiting
+            | Call::Upkeep
             | Call::ReleaseEvent(..)
             | Call::Webhook(..)
             | Call::CacheLookup(..)

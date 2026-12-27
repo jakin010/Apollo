@@ -2,10 +2,10 @@
 
 use std::collections::HashSet;
 
-use apollo_domain::TaskState;
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::place::Place;
 use apollo_domain::task::{RunProfile, Task};
+use apollo_domain::{TaskError, TaskState};
 use apollo_storage::Fence;
 use apollo_storage::dto::{WaitingKind, WaitingTask};
 use async_trait::async_trait;
@@ -19,15 +19,7 @@ use crate::runner::RunEnd;
 #[async_trait]
 impl CleanUpRuns for Scheduler {
     fn held_tokens(&self) -> HashSet<String> {
-        let mut tokens: HashSet<String> = self.runs().iter().map(|run| run.token.clone()).collect();
-        // Given back late, so no crash.
-        tokens.extend(
-            self.shared
-                .hand_back()
-                .iter()
-                .map(|held| held.token.clone()),
-        );
-        tokens
+        self.shared.claims.tokens()
     }
 
     fn known(&self) -> Known {
@@ -45,11 +37,11 @@ impl CleanUpRuns for Scheduler {
         Ok(self.stored_revision(&reading).await?.models())
     }
 
-    async fn next_models(&self, task: &WaitingTask) -> Result<Vec<String>, EngineError> {
+    async fn unfinished_models(&self, task: &WaitingTask) -> Result<Vec<String>, EngineError> {
         let (row, cancel) = (task.as_task(), CancelToken::new());
         let reading = self.task_run(self.live(), &row, Fence::Unchecked, &cancel);
         let revision = self.stored_revision(&reading).await?;
-        reading.next_models(&revision).await
+        reading.unfinished_models(&revision).await
     }
 
     async fn end(
@@ -65,5 +57,19 @@ impl CleanUpRuns for Scheduler {
             );
         }
         Ok(state)
+    }
+}
+
+impl Scheduler {
+    /// The crashes in a row without progress after which the database frees a
+    /// task no more.
+    const CRASHES: u32 = 3;
+
+    /// The error of a task that crashed its holders too often.
+    pub(crate) fn crashes_error() -> TaskError {
+        TaskError::internal(format!(
+            "task interrupted by {} crashes; giving up",
+            Self::CRASHES
+        ))
     }
 }

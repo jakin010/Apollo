@@ -6,7 +6,7 @@ use std::time::Duration;
 use apollo_domain::plan::PlanChoice;
 use apollo_domain::task::{RunProfile, Task, WorkClass};
 use apollo_domain::value::Value;
-use apollo_domain::{BlockedHash, Input, MediaKind, TaskState, Url};
+use apollo_domain::{BlockedHash, Input, MediaKind, Url};
 use apollo_storage::dto::OwnerScope;
 
 use super::{Call, Hold, Probe, WAIT, wait_until};
@@ -104,6 +104,11 @@ impl<N: Send + Sync + 'static> Instance<N> {
         self.probe.holds.add(times, matches)
     }
 
+    /// Hold the start of this instance's next run, which has its slot by then.
+    pub(super) fn hold_start(&self) -> Hold {
+        self.hold_storage(1, |c| matches!(c, Call::TaskInput(_)))
+    }
+
     /// Hold this instance's next FINISHED webhook send, before it reaches
     /// the receiver.
     pub(super) fn hold_finished_webhook(&self) -> Hold {
@@ -112,8 +117,8 @@ impl<N: Send + Sync + 'static> Instance<N> {
 }
 
 impl Instance {
-    /// The startup step that resumes unfinished tasks and starts the
-    /// takeover loop; how many it resumed.
+    /// The startup step that starts the line and the clean-up; how many tasks
+    /// of its dead process it freed.
     pub(super) async fn recover(&self) -> usize {
         self.on(|f| async move { f.recover().await.unwrap() }).await
     }
@@ -200,24 +205,45 @@ impl Instance {
         })
         .await;
     }
-
-    /// Hold this instance's next processing write: its run of the next task
-    /// it starts waits there.
-    pub(super) fn hold_processing(&self) -> Hold {
-        self.hold_storage(1, |c| {
-            matches!(c, Call::SetTaskState(_, TaskState::Processing, _))
-        })
-    }
 }
 
 impl Instance<Engine> {
+    /// A stop that doesn't wait for its runs: they are given back, and count no
+    /// crash.
+    pub(super) async fn give_back(self) {
+        let gave = self.on(|e| async move {
+            e.drain(Some(Duration::from_millis(200))).await;
+            e.hand_back().await
+        });
+        assert!(gave.await, "the hand-back timed out");
+    }
+
+    /// Submits as [`Instance::classify_url`] until there is room: a task that
+    /// just left the line counts as waiting until the next count.
+    pub(super) async fn classify_url_with_room(&self, url: &str, class: WorkClass) -> String {
+        let submitted = async {
+            loop {
+                match self.classify_url(url, class).await {
+                    Ok(id) => return id,
+                    Err(EngineError::Overloaded { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(e) => panic!("{}: {e}", self.who),
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, submitted)
+            .await
+            .expect("room for the task")
+    }
+
     /// The handle this instance runs.
     pub(super) fn engine(&self) -> &Engine {
         &self.fixture
     }
 
-    /// The startup step that resumes unfinished tasks and starts the
-    /// takeover loop; how many it resumed.
+    /// The startup step that starts the line and the clean-up; how many tasks
+    /// of its dead process it freed.
     pub(super) async fn recover(&self) -> usize {
         self.on(|e| async move { e.recover().await.unwrap() }).await
     }

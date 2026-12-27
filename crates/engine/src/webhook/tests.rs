@@ -100,6 +100,7 @@ async fn planted_judge(store: &dyn Storage, id: &str) {
         .create_task(&task, &input, Some(&new), Some(&lease), None)
         .await
         .unwrap();
+    store.hold_plain(id, Fence::Claim(TOKEN)).await;
 }
 
 /// Finishes the judge `id` as `state`, completed with a judgement, its

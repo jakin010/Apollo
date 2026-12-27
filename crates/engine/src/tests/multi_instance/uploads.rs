@@ -4,7 +4,7 @@
 //! has passed, and no node reads or removes other files.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use apollo_domain::TaskState;
 use apollo_domain::task::{
@@ -83,7 +83,7 @@ async fn a_first_maintenance_pass_keeps_another_instances_upload_in_progress() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dead_instances_upload_is_left_within_its_grace_and_failed_after_it() {
+async fn a_dead_instances_upload_waits_for_it_while_others_take_its_plain_task() {
     shared_fleet_test(async |fleet| {
         let origin = Origin::start();
         let toml = format!("{SHORT_LEASE}{CLASSIFY}");
@@ -92,56 +92,28 @@ async fn a_dead_instances_upload_is_left_within_its_grace_and_failed_after_it() 
         // A dies with an upload task `t` and a plain one `c` (a URL input,
         // unpinned) unfinished.
         let a = fleet.start("a", &toml).await;
-        let node = a.fixture.node().to_string();
-        let start = a.hold_processing();
+        let start = a.hold_start();
         let t = a.classify(ppm(8, 8, 1)).await;
         start.entered("a starts the upload task").await;
         let c = a.classify_url(&origin.url("/c.ppm")).await;
         let _download = origin.next("a downloads the plain task's input").await;
         a.crash();
-        let crashed = Instant::now();
 
         // B takes the plain task over once A's lease lapsed...
         let download = origin.next("b takes the plain task over").await;
         assert_eq!(download.path, "/c.ppm");
         download.reply(Reply::Body(ppm(8, 8, 2)));
         assert_eq!(fleet.finished(&c).await.state, TaskState::Completed);
-        // ...and, a lease on, has left the upload alone. A fixed wait, for
-        // something that must not happen.
+        // ...and, a lease on, has left the upload alone: A may come back. A
+        // fixed wait, for something that must not happen.
         tokio::time::sleep(LEASE).await;
         let task = fleet.task(&t).await;
-        assert!(
-            !task.state.is_terminal() && fleet.log.claims("b", &t) == 0,
-            "B took over a task uploaded to A within its grace: {task:?}"
-        );
-
-        // Past the grace (ten leases), B fails it without reading it: no
-        // sooner than nine leases after the crash, a lease of slack for when
-        // A last renewed.
-        let task = fleet.finished(&t).await;
-        let failed_after = crashed.elapsed();
-        assert!(
-            failed_after >= 9 * LEASE,
-            "B failed the upload task {failed_after:?} after A's crash, within its grace"
+        assert_eq!(
+            (task.state, fleet.log.claims("b", &t)),
+            (TaskState::Queued, 0),
+            "B took over a task uploaded to A: {task:?}"
         );
         b.idle().await;
-        let error = task.error.clone().expect("the task's error");
-        assert_eq!(
-            (task.state, error.kind, fleet.log.finished(&t)),
-            (
-                TaskState::Failed,
-                ErrorKind::Fetch,
-                vec![("b", TaskState::Failed)]
-            ),
-            "{error:?}"
-        );
-        assert!(
-            error
-                .message
-                .contains(&format!("was uploaded to node {node}")),
-            "{}",
-            error.message
-        );
     })
     .await;
 }
@@ -152,7 +124,7 @@ async fn a_cancelled_upload_whose_node_died_is_finished_as_cancelled() {
         let backend = fleet.backend;
         let toml = format!("{SHORT_LEASE}{CLASSIFY}");
         let a = fleet.start("a", &toml).await;
-        let start = a.hold_processing();
+        let start = a.hold_start();
         let t = a.classify(ppm(8, 8, 1)).await;
         start.entered("a starts the upload task").await;
         a.crash();
@@ -203,7 +175,7 @@ async fn a_task_row_cannot_name_a_file_outside_the_uploads() {
         };
         fleet.store.create_plain(&task, input, None).await;
 
-        assert_eq!(b.recover().await, 1, "{backend}: B resumed the task");
+        assert_eq!(b.recover().await, 0, "{backend}: nobody held the task");
         let finished = fleet.finished(&task.id).await;
         wait_until("b delivers the task's FINISHED webhook", async || {
             !fleet.log.finished(&task.id).is_empty()
@@ -284,16 +256,16 @@ async fn a_task_with_a_local_file_waits_for_its_instance_and_runs_on_no_other() 
             local.push(id.unwrap());
         }
 
-        // A stops cleanly. Its drain hands back only what others could run,
-        // which is nothing here: the plain task has begun.
+        // A stops cleanly. Its drain doesn't give back the one that runs, and
+        // takes none of the others.
         let ended = a
             .on(|e| async move { e.drain(Some(Duration::from_millis(200))).await })
             .await;
-        let released = |n| move |who: &str, call: &Call| who == "a" && *call == Call::Release(n);
-        assert!(!ended, "the drain waits for the runs it keeps");
-        assert_eq!(a.runs(), 3, "the drain handed a local file's task back");
+        let given_back = |who: &str, call: &Call| who == "a" && matches!(call, Call::Free(_, true));
+        assert!(!ended, "the drain waits for the run it keeps");
+        assert_eq!(a.runs(), 1, "the drain gave a run back or took a task");
         assert!(a.on(|e| async move { e.hand_back().await }).await);
-        assert_eq!(fleet.log.count(released(3)), 1, "A's hand-back");
+        assert_eq!(fleet.log.count(given_back), 1, "A's hand-back");
         drop(a);
 
         // B takes the plain task at once, and leaves the others, however
@@ -304,7 +276,7 @@ async fn a_task_with_a_local_file_waits_for_its_instance_and_runs_on_no_other() 
         assert_eq!(download.path, "/plain.ppm");
         download.reply(Reply::Body(ppm(8, 8, 2)));
         assert_eq!(fleet.finished(&plain).await.state, TaskState::Completed);
-        let looks = b.hold_storage(2, |c| matches!(c, Call::Claimable));
+        let looks = b.hold_storage(2, |c| matches!(c, Call::Waiting));
         for _ in 0..2 {
             looks.entered("b looks for tasks").await;
             looks.release();
@@ -320,7 +292,7 @@ async fn a_task_with_a_local_file_waits_for_its_instance_and_runs_on_no_other() 
 
         // A starts again and runs them.
         let a = fleet.start_node("a", &toml, &node).await;
-        assert_eq!(a.recover().await, 2, "tasks A took back");
+        assert_eq!(a.recover().await, 0, "nobody held them");
         // The main source fails: the connection closes without an answer.
         let gone = origin.next("a downloads the main source").await;
         assert_eq!(gone.path, "/gone.ppm");
@@ -340,7 +312,7 @@ async fn a_task_with_a_local_file_waits_for_its_instance_and_runs_on_no_other() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dead_instances_local_files_are_left_within_their_grace_and_failed_after_it() {
+async fn a_dead_instances_local_files_wait_for_it_though_others_can_read_the_folder() {
     shared_fleet_test(async |fleet| {
         let origin = Origin::start();
         // B may read this folder too.
@@ -354,9 +326,7 @@ async fn a_dead_instances_local_files_are_left_within_their_grace_and_failed_aft
         // A dies with a task on the file and one with the file as fallback.
         let node = uuid::Uuid::new_v4().to_string();
         let a = fleet.start_node("a", &toml, &node).await;
-        let start = a.hold_storage(1, |c| {
-            matches!(c, Call::SetTaskState(_, TaskState::Processing, _))
-        });
+        let start = a.hold_start();
         let main = Url {
             main: path.clone(),
             fallback: None,
@@ -371,47 +341,37 @@ async fn a_dead_instances_local_files_are_left_within_their_grace_and_failed_aft
         let _download = origin.next("a downloads the main source").await;
         let local = [main.unwrap(), fallback.unwrap()];
         a.crash();
-        let crashed = Instant::now();
 
+        for id in &local {
+            wait_until("a's claim is freed", async || {
+                fleet.task(id).await.state == TaskState::Queued
+            })
+            .await;
+        }
         // Three leases on, B has left both alone. A fixed wait, for something
         // that must not happen.
         tokio::time::sleep(3 * LEASE).await;
         for id in &local {
             let task = fleet.task(id).await;
-            assert!(
-                !task.state.is_terminal() && fleet.log.claims("b", id) == 0,
-                "B took over a task with a local file of A within its grace: {task:?}"
+            assert_eq!(
+                (task.state, fleet.log.claims("b", id)),
+                (TaskState::Queued, 0),
+                "B took over a task with a local file of A: {task:?}"
             );
         }
 
-        // Past the grace (ten leases, one of slack for A's last renewal) B
-        // fails both, though it could read the file.
+        // A is back and runs them.
+        let a = fleet.start_node("a", &toml, &node).await;
+        a.recover().await;
+        // The main source fails: the connection closes without an answer.
+        drop(origin.next("a downloads the main source again").await);
         for id in &local {
             let task = fleet.finished(id).await;
-            let failed_after = crashed.elapsed();
-            assert!(
-                failed_after >= 9 * LEASE,
-                "B failed the task {failed_after:?} after A's crash, within its grace"
-            );
-            fleet.delivered("b", id).await;
-            let error = task.error.clone().expect("the task's error");
-            assert_eq!(
-                (task.state, error.kind, fleet.log.finished(id)),
-                (
-                    TaskState::Failed,
-                    ErrorKind::Fetch,
-                    vec![("b", TaskState::Failed)]
-                ),
-                "{error:?}"
-            );
-            assert!(
-                error
-                    .message
-                    .contains(&format!("the input names a local file on node {node}")),
-                "{}",
-                error.message
-            );
+            assert_eq!(task.state, TaskState::Completed, "{task:?}");
+            fleet.delivered("a", id).await;
+            assert_eq!(fleet.log.finished(id), [("a", TaskState::Completed)]);
         }
+        a.idle().await;
         b.idle().await;
         assert!(file.exists(), "a local file isn't removed as an upload is");
     })

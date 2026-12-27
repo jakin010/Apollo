@@ -275,7 +275,9 @@ pub(super) const RUNNING_MAIN: &str = concat!(
 /// Puts every unfinished task that an Apollo of form 1 stored into the line, or
 /// keeps it with its holder, each with an end time. Binds nothing. Only such a
 /// task has no `queued_at`, also when it was stored after the database got a
-/// higher form. A finished task and a tombstone stay as they are.
+/// higher form. A task that waits with a claim, or is held without one, gets the
+/// state its claim says and keeps its place, position and end time. A finished
+/// task and a tombstone stay as they are.
 pub(super) const CONVERT_UNFINISHED: &str = concat!(
     "UPDATE tasks SET
         state = CASE WHEN claim IS NULL THEN 'queued' ELSE 'processing' END,
@@ -284,13 +286,15 @@ pub(super) const CONVERT_UNFINISHED: &str = concat!(
         lease_until = COALESCE(CASE WHEN claim IS NOT NULL THEN lease_until END, ",
     now_ms!(),
     "),
-        place = CASE kind WHEN 'judge' THEN 'main' ELSE 'any' END,
-        queued_at = created_at * 1000,
-        attempts = 0,
+        place = CASE WHEN queued_at IS NOT NULL THEN place
+            WHEN kind = 'judge' THEN 'main' ELSE 'any' END,
+        queued_at = COALESCE(queued_at, created_at * 1000),
+        attempts = CASE WHEN queued_at IS NULL THEN 0 ELSE attempts END,
         deadline_at = COALESCE(deadline_at, ",
     now_ms!(),
     " + 86400000)
-     WHERE state IN ('queued', 'processing') AND queued_at IS NULL"
+     WHERE state IN ('queued', 'processing')
+       AND (queued_at IS NULL OR (state = 'queued') = (claim IS NOT NULL))"
 );
 
 /// The unfinished tasks that are tied to no server and whose input may be a

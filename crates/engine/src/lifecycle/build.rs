@@ -118,7 +118,9 @@ impl Engine {
             own_uploads_only: true,
             ..Default::default()
         };
-        Self::build(config, store, None, node, lifecycle, hooks, secret)
+        let engine = Self::build(config, store, None, node, lifecycle, hooks, secret)?;
+        engine.inner.scheduler.take_work();
+        Ok(engine)
     }
 
     /// [`Engine::with_lifecycle`], with `hooks`.
@@ -160,12 +162,11 @@ impl Engine {
         let store: Arc<dyn Storage> = Arc::new(Bumping::new(store, bumps.clone()));
         let process = uuid::Uuid::new_v4().to_string();
         let lease_ttl = Duration::from_secs(config.database.lease_secs.max(1).into());
-        let admission = Admission::default();
         let uploads = Uploads::from_config(&config);
         let mut scheduler = Scheduler::new(
             Arc::clone(&store),
             Arc::clone(&live),
-            admission.clone(),
+            Admission::default(),
             uploads.dir().to_path_buf(),
             node.as_str(),
             process.as_str(),
@@ -184,7 +185,7 @@ impl Engine {
         );
         let blocklists = Arc::new(Blocklists::default());
         let secret_watch = secret.as_ref().map(|secret| {
-            let every = scheduler.renew_every();
+            let every = scheduler.claims().renew_every();
             let id = secret.id().clone();
             Arc::new(SecretWatch::new(id, Arc::clone(&store), &node, every))
         });
@@ -214,7 +215,7 @@ impl Engine {
             background.push(outbox.spawn(every));
             scheduler = scheduler.with_outbox(outbox);
         }
-        background.push(scheduler.spawn_renewal());
+        background.push(scheduler.claims().spawn_renewal());
         background.extend(secret_watch.as_ref().map(SecretWatch::spawn));
         let tasks = Tasks::new(Arc::clone(&store), scheduler.clone(), uploads.clone())
             .with_secret(secret.clone(), secret_watch.clone());
@@ -228,7 +229,7 @@ impl Engine {
         let submit = Submit::new(
             Arc::clone(&store),
             uploads.clone(),
-            admission.clone(),
+            Arc::clone(scheduler.line_counts()),
             node.clone(),
             process,
             lease_ttl,
@@ -249,7 +250,6 @@ impl Engine {
                 preloaded,
                 reloading,
                 load_hook,
-                admission,
                 blocklists,
                 secret_watch,
                 label_fetch,

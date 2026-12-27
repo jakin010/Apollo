@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use apollo_domain::cancel::CancelToken;
 use apollo_domain::task::TaskKind;
+use apollo_storage::Fence;
 use apollo_storage::dto::WaitingTask;
-use apollo_storage::{Fence, StorageError};
 
 use super::Scheduler;
-use super::line::{CanRun, Needed, Needs};
+use super::line::{CanRun, Needs};
 use super::model_counts::{ModelHold, NoModel};
 use crate::error::EngineError;
 use crate::ext::WaitingTaskExt;
@@ -17,9 +17,10 @@ use crate::runner::{StoredRevision, TaskRun};
 
 impl Scheduler {
     /// Whether this main can run `task` now: its judge is configured here and
-    /// the database accepts the subject secret, and the models of its next
-    /// stage are here and below their `max_pending`. A yes counts the task for
-    /// every model of its plan, until the hold in it drops.
+    /// the database accepts the subject secret, and the models of all stages it
+    /// still has to run are here and below their `max_pending`. A yes counts the
+    /// task for every model of its plan, until the hold in it drops. One that
+    /// this main gave back because of an error waits for the end of its pause.
     ///
     /// Its revision is read once for all tasks that run it. Its stored results
     /// are read only when a model of its plan is missing or full, since only
@@ -33,6 +34,9 @@ impl Scheduler {
     pub(super) async fn can_run(
         &self, task: &WaitingTask, needs: &mut Needs,
     ) -> Result<CanRun, EngineError> {
+        if self.shared.pauses.holds(&task.id) {
+            return Ok(CanRun::NotNow);
+        }
         let live = self.live();
         if task.kind == TaskKind::Judge {
             let Some(judge) = &task.judge else {
@@ -64,29 +68,18 @@ impl Scheduler {
         if let Ok(hold) = counts.hold(live, &models, &models) {
             return Ok(CanRun::Yes(hold));
         }
-        let needed = match needs.of(task, live.generation) {
-            Some(needed) => needed.clone(),
+        let needed: Vec<String> = match needs.of(task, live.generation) {
+            Some(needed) => needed.to_vec(),
             None if !needs.may_read() => return Ok(CanRun::Unread),
             None => {
                 needs.count_read();
-                let needed = match reading.next_models(&revision).await {
-                    Ok(models) => Needed::Models(models),
-                    // Every read would say so again.
-                    Err(EngineError::Storage(error @ StorageError::Serde(_))) => {
-                        tracing::warn!(task = %task.id, %error, "the stored results of a waiting task can't be read; leaving it");
-                        Needed::Unreadable
-                    }
-                    Err(error) => return Err(error),
-                };
+                let needed = reading.unfinished_models(&revision).await?;
                 // Whether a judge's finished screens still count depends on the
                 // models here, so what it needs holds for this snapshot only.
                 let only_for = (task.kind == TaskKind::Judge).then_some(live.generation);
                 needs.keep(task, needed.clone(), only_for);
                 needed
             }
-        };
-        let Needed::Models(needed) = needed else {
-            return Ok(CanRun::NotUntilChange);
         };
         Ok(match counts.hold(live, &models, &needed) {
             Ok(hold) => CanRun::Yes(hold),

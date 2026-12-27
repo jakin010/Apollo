@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use apollo_policy::Policy;
 
-use crate::admission::{Admission, Taken};
+use crate::admission::Taken;
 use crate::blocklist::Blocklists;
 use crate::dto::budget_status::BudgetStatus;
 use crate::dto::engine_status::EngineStatus;
@@ -22,7 +22,8 @@ use crate::models::MemoryBudget;
 /// versions in the database and the watch of the subject secret when given.
 pub(crate) struct StatusReader<'a> {
     live: &'a Live,
-    admission: &'a Admission,
+    /// The tasks that run here, and those that wait in the database.
+    taken: Taken,
     blocklists: &'a Blocklists,
     counters: &'a Metrics,
     stored_versions: BTreeMap<String, u64>,
@@ -31,11 +32,11 @@ pub(crate) struct StatusReader<'a> {
 
 impl<'a> StatusReader<'a> {
     pub(crate) fn new(
-        live: &'a Live, admission: &'a Admission, blocklists: &'a Blocklists, counters: &'a Metrics,
+        live: &'a Live, taken: Taken, blocklists: &'a Blocklists, counters: &'a Metrics,
     ) -> Self {
         Self {
             live,
-            admission,
+            taken,
             blocklists,
             counters,
             stored_versions: BTreeMap::new(),
@@ -59,7 +60,7 @@ impl<'a> StatusReader<'a> {
 
     pub(crate) fn read(&self) -> EngineStatus {
         let live = self.live;
-        let taken = self.admission.taken();
+        let taken = &self.taken;
         let models = live
             .config
             .models
@@ -97,7 +98,7 @@ impl<'a> StatusReader<'a> {
             models,
             budgets: self.budgets(),
             blocklists: self.blocklists(),
-            judges: self.judges(&taken),
+            judges: self.judges(),
             disabled_plans: live
                 .catalog
                 .disabled()
@@ -133,14 +134,14 @@ impl<'a> StatusReader<'a> {
             .collect()
     }
 
-    /// Every configured judge, its tasks counted in `taken`.
-    pub(crate) fn judges(&self, taken: &Taken) -> Vec<JudgeStatus> {
+    /// Every configured judge.
+    pub(crate) fn judges(&self) -> Vec<JudgeStatus> {
         self.live
             .judges
             .all()
             .into_iter()
             .map(|(name, judge)| {
-                let places = taken.of_judge(&name);
+                let places = self.taken.of_judge(&name);
                 JudgeStatus {
                     name: name.to_string(),
                     state: judge.state(self.secret_watch.map(Arc::as_ref), self.blocklists),

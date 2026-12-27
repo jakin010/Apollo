@@ -72,7 +72,7 @@ async fn exercise_plain_create_and_finish(store: &dyn Storage) {
         .create_plain(&task, input.clone(), Some(&lease("n1")))
         .await;
     let created = store.get_task("p1").await.unwrap().unwrap();
-    assert_eq!(created.state, TaskState::Queued);
+    assert_eq!(created.state, TaskState::Processing);
     assert_eq!(
         store.task_input("p1").await.unwrap(),
         Some(TaskInput::new(input))
@@ -347,11 +347,14 @@ async fn an_expired_sqlite_lease_lets_another_claimer_take_the_task_over_and_cou
     let store = scratch.store();
     claimed_task(store.as_ref(), "t1").await;
     assert_eq!(scratch.attempts("t1").await, 0);
-    assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), true));
+    assert_eq!(scratch.lease("t1").await, (Some("main:n1/p1".into()), true));
     assert_eq!(take_over(store.as_ref(), "t1").await, None);
 
     scratch.expire_lease("t1", AGO).await;
-    assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), false));
+    assert_eq!(
+        scratch.lease("t1").await,
+        (Some("main:n1/p1".into()), false)
+    );
     assert_eq!(take_over(store.as_ref(), "t1").await, Some(1));
     assert_eq!(scratch.attempts("t1").await, 1);
     assert_eq!(scratch.lease("t1").await, (Some("n2/p1".into()), true));
@@ -390,11 +393,14 @@ async fn an_expired_surreal_lease_lets_another_claimer_take_the_task_over_and_co
             let store = scratch.store();
             claimed_task(store.as_ref(), "t1").await;
             assert_eq!(scratch.attempts("t1").await, 0);
-            assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), true));
+            assert_eq!(scratch.lease("t1").await, (Some("main:n1/p1".into()), true));
             assert_eq!(take_over(store.as_ref(), "t1").await, None);
 
             scratch.expire_lease("t1", AGO).await;
-            assert_eq!(scratch.lease("t1").await, (Some("n1/p1".into()), false));
+            assert_eq!(
+                scratch.lease("t1").await,
+                (Some("main:n1/p1".into()), false)
+            );
             assert_eq!(take_over(store.as_ref(), "t1").await, Some(1));
             assert_eq!(scratch.attempts("t1").await, 1);
             assert_eq!(scratch.lease("t1").await, (Some("n2/p1".into()), true));

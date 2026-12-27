@@ -71,13 +71,31 @@ impl Scratch {
         }
     }
 
-    /// Runs `test`, then removes the database, also when `test` panics. A
-    /// SQLite file goes when the scratch is dropped, panic or not.
+    /// Runs `test` and [`Scratch::assert_rule_of_claims`], then removes the
+    /// database, also when `test` panics. A SQLite file goes when the scratch is
+    /// dropped, panic or not.
     pub(crate) async fn remove_after(&self, test: impl Future<Output = ()>) {
+        let test = async {
+            test.await;
+            self.assert_rule_of_claims().await;
+        };
         match self {
             Self::Sqlite(_) => test.await,
             Self::Surreal(scratch) => scratch.remove_after(test).await,
         }
+    }
+
+    /// No waiting task has a claim, and no held one lacks it.
+    async fn assert_rule_of_claims(&self) {
+        let against = match self {
+            Self::Sqlite(scratch) => scratch.held_against_the_rule().await,
+            Self::Surreal(scratch) => scratch.held_against_the_rule().await,
+        };
+        let name = self.name();
+        assert!(
+            against.is_empty(),
+            "{name}: tasks wait under a claim or are held without one: {against:?}"
+        );
     }
 
     /// Every row of every table.

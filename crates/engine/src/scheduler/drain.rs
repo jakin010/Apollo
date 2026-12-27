@@ -1,70 +1,35 @@
-//! Draining for a stop: which work a node still takes over while it drains,
-//! handing back the claims of runs that haven't begun, waiting for those
-//! that have, and the stop's hand-back of the rest within a limit.
+//! Draining and stopping: when this main takes no more work, waiting for its
+//! runs, and giving back their tasks within a limit.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use apollo_storage::ClaimMode;
-use apollo_storage::dto::{ClaimQuery, Held};
-use tokio::task::JoinHandle;
-
 use super::Scheduler;
+use crate::admission::Admission;
 use crate::lifecycle::Phase;
 
-/// Which tasks a claim pass may take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
-    /// Any this node may run.
-    All,
-    /// Only those whose input is local to this node, while it is drained by
-    /// hand: nobody else can run them, and they were admitted here already.
-    Pinned,
-}
+/// The wait before a stop tries again to give back what the database refused.
+const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
 
 impl Scheduler {
-    /// Which tasks a claim pass may take now: any while this node takes work
-    /// over, its own pinned ones while it is drained by hand, none once it
-    /// drains for a stop or stops.
-    pub(super) fn scope(&self) -> Option<Scope> {
-        let lifecycle = &self.lifecycle;
-        if self.closing() {
-            None
-        } else if lifecycle.taking_work() {
-            Some(Scope::All)
-        } else if lifecycle.phase() < Phase::Draining {
-            Some(Scope::Pinned)
-        } else {
-            None
-        }
-    }
-
-    /// Whether a pass of `scope` may still take work.
-    pub(super) fn taking(&self, scope: Scope) -> bool {
-        let lifecycle = &self.lifecycle;
+    /// Whether this main may hold a task more now: not while it drains, is
+    /// drained by hand or stops, nor while memory is over its limit.
+    pub(super) fn may_take_work(&self) -> bool {
         !self.closing()
-            && match scope {
-                Scope::All => lifecycle.taking_work(),
-                Scope::Pinned => lifecycle.phase() < Phase::Draining,
-            }
+            && self.lifecycle.taking_work()
+            && Admission::check_memory(&self.live()).is_ok()
     }
 
-    /// Returns once a pass of `scope` may take no more work (at once if so).
-    pub(super) async fn until_not_taking(&self, scope: Scope) {
-        let lifecycle = &self.lifecycle;
-        let stop = async {
-            match scope {
-                Scope::All => lifecycle.until_not_taking_work().await,
-                Scope::Pinned => lifecycle.reached(Phase::Draining).await,
-            }
-        };
+    /// Returns once this main takes no work any more, at once if so. Not while
+    /// it is drained by hand: that ends.
+    pub(super) async fn until_no_more_work(&self) {
         tokio::select! {
-            () = stop => {}
+            () = self.lifecycle.reached(Phase::Draining) => {}
             () = self.until_closing() => {}
         }
     }
 
-    /// Whether the scheduler is stopping: its claims are being handed back.
+    /// Whether the scheduler is stopping: its claims are being given back.
     pub(crate) fn closing(&self) -> bool {
         self.shared.closing.load(Ordering::SeqCst)
     }
@@ -81,36 +46,49 @@ impl Scheduler {
         closed.await;
     }
 
-    /// Reads the database as a claim pass would, waiting a lease at most,
-    /// and claims nothing: only to note whether it answers, so the contact
-    /// this node reports stays current while it takes no work over.
-    pub(super) async fn keep_in_touch(&self) {
-        // The read notes the contact itself; its answer isn't needed.
-        let query = ClaimQuery::new(ClaimMode::Open, &self.shared.node, self.pin_grace(), 1);
-        let _ = self.candidates(&query).await;
+    pub(super) fn close(&self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+        self.shared.claims.close();
+        self.shared.closed.notify_waiters();
     }
 
-    /// A stop's drain, once the lifecycle drains (its claim passes take
-    /// nothing from then on): on a shared database it hands back at once the
-    /// claims of the runs that haven't begun their task, unless its input is
-    /// local to this node, and those waiting to be handed back, so another
-    /// instance may take them; then it waits for the runs to end. A task
-    /// pinned here, and every task on a database only this process uses,
-    /// nobody else could take: its run is kept and waited for. Only a judge's
-    /// run that waits for its subject secret hands its own claim back, on
-    /// every database. Tasks submitted meanwhile still run, and are waited
-    /// for. All of it takes `wait` at most (`None`: as long as it takes), and
-    /// a forced stop cuts it short. Returns whether every run ended.
+    /// Returns once the line has ended, at once when none was started. By then
+    /// each claim it wrote has a run or was given back.
+    async fn until_line_ends(&self) {
+        drop(self.shared.line_goes_on.lock().await);
+    }
+
+    /// Returns once no submission is storing a task with a claim. By then each
+    /// such claim has a run or is to be given back. Call it after
+    /// [`Scheduler::close`]: from then on none begins.
+    async fn until_stored(&self) {
+        drop(self.shared.storing.write().await);
+    }
+
+    /// Gives back every claim, tried again until the database took them all.
+    /// Returns how many were still held.
+    async fn give_back_all(&self) -> usize {
+        loop {
+            if let Some(tasks) = self.shared.claims.give_back_all().await {
+                return tasks;
+            }
+            tokio::time::sleep(GIVE_BACK_AFTER).await;
+        }
+    }
+
+    /// A stop's drain, once the lifecycle drains: the line ends, and with it
+    /// all taking of work, then the runs are waited for. Work that waits holds
+    /// no claim, so there is nothing to give back for it: another main may take
+    /// it, or this one after its restart. All of it takes `wait` at most
+    /// (`None`: as long as it takes), and a forced stop cuts it short. Returns
+    /// whether every run ended.
     ///
-    /// The runs still going on are handed back by the stop's
-    /// [`Scheduler::hand_back_within`], which also hands back what this one
-    /// could not.
+    /// The tasks of the runs still going on are given back by the stop's
+    /// [`Scheduler::hand_back_within`].
     pub(crate) async fn drain(&self, wait: Option<Duration>) -> bool {
         let drained = async {
-            if self.shared.store.shared() {
-                self.hand_back_unstarted().await;
-            }
-            self.until_runs_end().await;
+            self.until_line_ends().await;
+            self.shared.claims.until_none().await;
         };
         let ended = async {
             match wait {
@@ -127,87 +105,40 @@ impl Scheduler {
         }
     }
 
-    /// Hands back the claims of the runs that haven't begun their task and
-    /// that another instance could take (their input isn't local to this
-    /// node), and those waiting for it.
-    async fn hand_back_unstarted(&self) {
-        // A claim pass going on ends at the drain; its runs are among these
-        // if they haven't begun.
-        let _pass = self.shared.takeover.pass.lock().await;
-        let unstarted: Vec<_> = self
-            .runs()
-            .into_iter()
-            .filter(|run| run.renewed() && !run.started() && !run.pinned_here)
-            .collect();
-        let released = self.hand_back_runs(&unstarted).await;
-        if released > 0 {
-            tracing::info!(
-                tasks = released,
-                "draining: handed back the tasks not started yet"
-            );
-        }
-    }
-
-    /// Returns once no run goes on here.
-    async fn until_runs_end(&self) {
-        loop {
-            let ended = self.shared.ended.notified();
-            tokio::pin!(ended);
-            // Registered before the check, so an end in between isn't missed.
-            ended.as_mut().enable();
-            if self.runs().is_empty() {
-                return;
-            }
-            ended.await;
-        }
-    }
-
-    /// A stop's hand-back: from now on no claim pass runs and a task
-    /// submitted is handed back at once; then every run stops and its claim
-    /// is handed back, with those waiting for it (see
-    /// [`Scheduler::hand_back_all`]), so a clean restart counts no attempt
-    /// and another instance may take the tasks at once. Gives up after
-    /// `limit` ([`HAND_BACK_LIMIT`](crate::HAND_BACK_LIMIT) for a stop):
-    /// the claims not handed back then lapse after the lease, and each counts
-    /// an attempt when it is taken over. Returns whether it finished.
+    /// A stop's hand-back: from now on nothing is taken and a task submitted is
+    /// given back at once; then every task that runs here is given back and its
+    /// run stops, so a clean restart counts no crash and another main may take
+    /// the tasks at once. The row in `nodes` is marked as stopped after the last
+    /// one. Gives up after `limit` ([`HAND_BACK_LIMIT`](crate::HAND_BACK_LIMIT)
+    /// for a stop): the claims not given back then run out, which counts a crash
+    /// of each task that stored nothing. Returns whether it finished.
     pub(crate) async fn hand_back_within(&self, limit: Duration) -> bool {
-        self.shared.closing.store(true, Ordering::SeqCst);
-        // A claim pass going on ends at its next step, and is waited out by
-        // the hand-back, so nothing is claimed after it.
-        self.shared.closed.notify_waiters();
-        if tokio::time::timeout(limit, self.hand_back_all())
-            .await
-            .is_ok()
-        {
+        self.close();
+        let handed_back = async {
+            // The runs don't wait for the line, which may still wait for a take
+            // that got no answer.
+            let (mut tasks, (), ()) = tokio::join!(
+                self.give_back_all(),
+                self.until_line_ends(),
+                self.until_stored(),
+            );
+            // What came from the line or a submission meanwhile.
+            tasks += self.give_back_all().await;
+            if tasks > 0 {
+                tracing::info!(tasks, "gave the unfinished tasks back");
+            }
+            if let Some(node) = self.shared.own_node.get() {
+                node.stop().await;
+            }
+        };
+        if tokio::time::timeout(limit, handed_back).await.is_ok() {
             return true;
         }
         tracing::warn!(
             after = ?limit,
             lease = ?self.shared.lease_ttl,
-            "could not hand the tasks back in time; their claims lapse after the lease, and each counts a resume attempt when it is taken over"
+            "could not give the tasks back in time; their claims run out after the lease, and that counts as a crash of each task that stored nothing"
         );
         false
-    }
-
-    /// Hands `held`, a claim that has no run here, back at once, and gives
-    /// back the task's places in the admission.
-    pub(super) fn hand_back_now(&self, held: Held) -> JoinHandle<()> {
-        self.shared.admission.release(&held.task_id);
-        let scheduler = self.clone();
-        tokio::spawn(async move {
-            match scheduler
-                .shared
-                .store
-                .release_claims(std::slice::from_ref(&held))
-                .await
-            {
-                Ok(_) => scheduler.connected(true),
-                Err(e) => {
-                    scheduler.connected(false);
-                    tracing::warn!(error = %e, "could not hand a task back as the scheduler stops; handing it back once the database answers");
-                    scheduler.shared.hand_back().push(held);
-                }
-            }
-        })
     }
 }

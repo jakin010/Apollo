@@ -50,8 +50,8 @@ pub(crate) trait CleanUpRuns: Send + Sync {
     /// The models that the revision of `kind` runs.
     async fn models(&self, kind: &WaitingKind) -> Result<Vec<String>, EngineError>;
 
-    /// The models that the next stage of `task` still has to run.
-    async fn next_models(&self, task: &WaitingTask) -> Result<Vec<String>, EngineError>;
+    /// The models that `task` still has to run, over all its stages.
+    async fn unfinished_models(&self, task: &WaitingTask) -> Result<Vec<String>, EngineError>;
 
     /// Ends `task`, which `token` holds, outside its run: the finish, its
     /// FINISHED event and the counts of a run's end. It waited or ran at
@@ -381,7 +381,7 @@ impl CleanUp {
 
     /// Ends waiting tasks that no main can go on with. Which models and judges
     /// nobody knows is looked at once a minute at most; then the tasks that
-    /// need one, each decided by its next stage.
+    /// need one, each decided by the stages it still has to run.
     async fn end_unknown(&mut self) -> Result<(), EngineError> {
         if self.unknown.left.is_empty() {
             self.look_for_unknown().await?;
@@ -462,7 +462,7 @@ impl CleanUp {
         let missing = match judge {
             Some(judge) => Some(Missing::Judge(judge.clone())),
             None => {
-                let models = self.call(self.runs.next_models(task)).await?;
+                let models = self.call(self.runs.unfinished_models(task)).await?;
                 let model = models.into_iter().find(|model| !known.has_model(model));
                 model.map(Missing::Model)
             }
