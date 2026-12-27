@@ -383,7 +383,7 @@ async fn a_task_that_cant_be_read_hides_no_other() {
             let end = free_as(backend, id, &claim.token, &freed).await;
             assert_eq!(end, FreeEnd::Freed, "{name}");
         }
-        // A look would fail on it.
+        // A look leaves such a task out, and `hold` needs one.
         set(backend, "w1", "kind = 'classify'", "kind = 'classify'").await;
         hold(backend, "h3", "k2").await;
         set(

@@ -34,10 +34,14 @@ pub trait LineStore: Send + Sync {
     /// - tied to a main that isn't in `pins`;
     /// - in `skip`.
     ///
+    /// A task whose row can't be read is left out and logged. It still counts
+    /// for the page, so go on with [`LineView::next`] and not by the number of
+    /// tasks.
+    ///
     /// For a line that starts at a bound it also tells of the tasks in front
     /// of the bound that entered the line in the last 20 seconds: new, freed
     /// or moved ones, and those whose head start ended. The same tasks are
-    /// left out.
+    /// left out, but for one whose row can't be read.
     async fn waiting(&self, query: &LineQuery) -> Result<LineView>;
 
     /// Those of `tasks`, each an id with the `changes` a look showed, that

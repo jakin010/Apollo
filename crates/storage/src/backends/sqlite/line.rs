@@ -213,7 +213,7 @@ impl LineStore for SqliteStorage {
             .await?;
         let pins = serde_json::to_string(&query.pins)?;
         let skip = serde_json::to_string(&query.skip)?;
-        let mut tasks = Vec::new();
+        let mut rows: Vec<Vec<_>> = query.lines.iter().map(|_| Vec::new()).collect();
         if !query.lines.is_empty() {
             // Assembled from fixed fragments and numbers only.
             let sql = sqlx::AssertSqlSafe(look_sql(query.lines.len()));
@@ -231,8 +231,11 @@ impl LineStore for SqliteStorage {
                     .bind(after_id);
             }
             for row in look.fetch_all(&mut *db).await? {
-                let line = &query.lines[row.try_get::<i64, _>("line")?.stored::<usize>()?];
-                tasks.push(waiting_task_from(&row, line.place.clone(), line.class)?);
+                let i = row.try_get::<i64, _>("line")?.stored::<usize>()?;
+                let line = &query.lines[i];
+                let cursor = FoundCursor::new(row.try_get("queued_at")?, row.try_get("id")?);
+                let task = waiting_task_from(&row, line.place.clone(), line.class);
+                rows[i].push((cursor, task));
             }
         }
         let entered: Vec<(String, String, i64)> = match query.latest_bound() {
@@ -247,7 +250,7 @@ impl LineStore for SqliteStorage {
             }
             None => Vec::new(),
         };
-        Ok(LineView::from_stored(query, now, tasks, &entered))
+        Ok(LineView::from_stored(query, now, rows, &entered))
     }
 
     async fn still_waiting(&self, tasks: &[(String, i64)]) -> Result<Vec<(String, i64)>> {

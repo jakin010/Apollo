@@ -1,7 +1,7 @@
 use super::ChangeCursor;
 use crate::error::Result;
 
-/// A page of what one read of the clean-up found, the oldest first.
+/// A page of what one read of the line found, the oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found<T> {
     /// A task whose row can't be read is left out, and logged.
@@ -10,7 +10,7 @@ pub struct Found<T> {
     pub next: Option<FoundCursor>,
 }
 
-/// A position in a read of the clean-up. It fits only the same read of the same
+/// A position in a read of the line. It fits only the same read of the same
 /// database.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FoundCursor {
@@ -47,7 +47,7 @@ impl<T> Found<T> {
         rows.into_iter()
             .filter_map(|(cursor, task)| {
                 task.inspect_err(|error| {
-                    tracing::warn!(task = %cursor.id, %error, "the clean-up can't read a task");
+                    tracing::warn!(task = %cursor.id, %error, "a task of the line can't be read");
                 })
                 .ok()
             })
@@ -58,6 +58,10 @@ impl<T> Found<T> {
 impl FoundCursor {
     pub(crate) fn new(at: i64, id: String) -> Self {
         Self { at, id }
+    }
+
+    pub(crate) fn into_parts(self) -> (i64, String) {
+        (self.at, self.id)
     }
 
     /// The time, the id and the limit to bind for a page behind `after`. Every

@@ -721,6 +721,48 @@ async fn three_thousand_tasks_the_taker_cant_run_hide_nothing_behind_them() {
 }
 
 #[tokio::test]
+async fn a_waiting_task_that_cant_be_read_hides_no_other() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_all(backend, &["t1", "t2", "t3", "t4", "t5", "t6"]).await;
+        store(backend, "main-1", INTERACTIVE, &new_task("main")).await;
+        // SQLite keeps a text that is no number in a column of numbers.
+        for (id, sqlite, surreal) in [
+            ("t1", "kind = 'later'", "kind = 'later'"),
+            ("t2", "judge = 'No Name'", "judge = 'No Name'"),
+            ("t4", "attempts = -1", "attempts = -1"),
+            ("t6", "changes = 'many'", "changes = 'many'"),
+        ] {
+            set(backend, id, sqlite, surreal).await;
+        }
+        let lines = vec![
+            line("any", INTERACTIVE, LineStart::Start),
+            line("main", INTERACTIVE, LineStart::Start),
+        ];
+        let whole = look(backend, &query(lines.clone())).await;
+        assert_eq!(ids(&whole.tasks), ["t3", "t5", "main-1"], "{name}");
+        assert_eq!(whole.next, HashMap::new(), "{name}");
+
+        // Two a page: the first holds nothing readable and still isn't the end.
+        let mut query = LineQuery {
+            page: 2,
+            ..query(lines)
+        };
+        let mut pages = Vec::new();
+        loop {
+            let mut view = look(backend, &query).await;
+            pages.push(ids(&view.tasks).join(" "));
+            let next = view.next.remove(&(Place::Any, INTERACTIVE));
+            assert_eq!(view.next, HashMap::new(), "{name}");
+            let Some(start) = next else { break };
+            query.lines = vec![line("any", INTERACTIVE, start)];
+        }
+        assert_eq!(pages, ["main-1", "t3", "t5", ""], "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_skipped_task_and_one_tied_to_another_machine_arent_shown() {
     on_the_line(async |backend| {
         for (id, pin) in [

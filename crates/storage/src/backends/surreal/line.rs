@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use surrealdb::types::{Datetime, RecordId};
+use surrealdb::types::{Datetime, RecordId, Value};
 
 use apollo_domain::subject::JudgeName;
 use apollo_domain::{Input, SystemTimeExt};
@@ -183,11 +183,11 @@ impl LineStore for SurrealStorage {
             .take::<Option<Datetime>>(0)?
             .ok_or_else(|| StorageError::Surreal("a look gave no time".into()))?
             .nanos()?;
-        let mut tasks = Vec::new();
+        let mut rows = Vec::with_capacity(query.lines.len());
         for (i, line) in query.lines.iter().enumerate() {
-            for row in answer.take::<Vec<WaitingRow>>(i + 1)? {
-                tasks.push(row.into_task(line)?);
-            }
+            let found = answer.take::<Vec<Value>>(i + 1)?;
+            let found = found.into_iter().map(|row| WaitingRow::read(row, line));
+            rows.push(found.collect::<Result<_>>()?);
         }
         let mut entered = Vec::new();
         if bound.is_some() {
@@ -195,7 +195,7 @@ impl LineStore for SurrealStorage {
                 entered.push((row.place, row.class, row.oldest.nanos()?));
             }
         }
-        Ok(LineView::from_stored(query, now, tasks, &entered))
+        Ok(LineView::from_stored(query, now, rows, &entered))
     }
 
     async fn still_waiting(&self, tasks: &[(String, i64)]) -> Result<Vec<(String, i64)>> {

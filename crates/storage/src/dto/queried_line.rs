@@ -1,6 +1,8 @@
 use apollo_domain::place::Place;
 use apollo_domain::task::WorkClass;
 
+use super::FoundCursor;
+
 /// One line of a look ([`LineQuery`](super::LineQuery)): the waiting tasks of
 /// one place and class.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,5 +46,12 @@ impl LineStart {
             Self::Bound(at) => Some(*at),
             Self::Start | Self::After(..) => None,
         }
+    }
+}
+
+impl From<FoundCursor> for LineStart {
+    fn from(cursor: FoundCursor) -> Self {
+        let (at, id) = cursor.into_parts();
+        Self::After(at, id)
     }
 }
