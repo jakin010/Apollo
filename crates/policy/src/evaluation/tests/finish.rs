@@ -342,7 +342,7 @@ fn expected_sets() -> Vec<JudgedSet> {
             "harassment",
             0.875,
             (0.8, Some(0.6)),
-            evidence(field("bio"), "toxicity", "threat"),
+            evidence(field("bio"), "toxicity", "THREAT"),
             0.05,
         ),
     ];

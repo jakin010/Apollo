@@ -15,7 +15,7 @@ followers = "integer"
 
 [[screens.text.stages]]
 steps = [
-  { model = "toxicity", stop_if = { labels = ["threat"], threshold = 0.95 } },
+  { model = "toxicity", stop_if = { labels = ["THREAT"], threshold = 0.95 } },
 ]
 [[screens.text.stages]]
 steps = [{ model = "spam" }]
@@ -648,7 +648,7 @@ fn a_required_result_fits_its_model() {
 
 #[test]
 fn a_text_screen_reads_text() {
-    let step = r#"{ model = "toxicity", stop_if = { labels = ["threat"], threshold = 0.95 } }"#;
+    let step = r#"{ model = "toxicity", stop_if = { labels = ["THREAT"], threshold = 0.95 } }"#;
     let key = "screens.text.stages[0].steps[0].model: model";
     assert_each_gives(&[
         (
@@ -734,7 +734,7 @@ fn a_list_that_must_hold_something_is_not_empty() {
             "screens.text.stages[1].steps",
         ),
         (
-            policy_with(r#"labels = ["threat"]"#, "labels = []"),
+            policy_with(r#"labels = ["THREAT"]"#, "labels = []"),
             "screens.text.stages[0].steps[0].stop_if.labels",
         ),
     ] {

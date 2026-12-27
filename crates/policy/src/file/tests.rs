@@ -34,7 +34,7 @@ max_unchecked = 5
 [[screens.text.stages]]
 steps = [
   { model = "injection" },
-  { model = "toxicity", stop_if = { labels = ["severe_toxic", "threat"], threshold = 0.9 } },
+  { model = "toxicity", stop_if = { labels = ["SEVERE_TOXICITY", "THREAT"], threshold = 0.9 } },
 ]
 [[screens.text.stages]]
 steps = [{ model = "spam" }]
@@ -137,7 +137,7 @@ fn a_file_with_every_key_gives_every_value() {
                             StepTable {
                                 model: model("toxicity"),
                                 stop_if: Some(StopIfTable {
-                                    labels: vec!["severe_toxic".into(), "threat".into()],
+                                    labels: vec!["SEVERE_TOXICITY".into(), "THREAT".into()],
                                     threshold: 0.9,
                                 }),
                             },

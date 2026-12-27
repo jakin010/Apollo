@@ -91,7 +91,7 @@ pub(super) fn nsfw(score: f32) -> Found {
 }
 
 pub(super) fn threat(score: f32) -> Found {
-    found("toxicity", &[("threat", score)])
+    found("toxicity", &[("THREAT", score)])
 }
 
 pub(super) fn weapon(score: f32) -> Found {

@@ -32,9 +32,10 @@ pub fn plain_facts(architecture: Architecture, labels: &[&str]) -> ModelFacts {
 /// other one with a trigger.
 pub fn example_facts() -> ModelFactsMap {
     let toxicity = plain_facts(
-        Architecture::Bert,
+        Architecture::Modernbert,
         &[
-            "toxic", "severe_toxic", "obscene", "threat", "insult", "identity_hate",
+            "TOXICITY", "SEVERE_TOXICITY", "IDENTITY_ATTACK", "INSULT", "PROFANITY", "THREAT",
+            "SEXUALLY_EXPLICIT",
         ],
     );
     let spam = plain_facts(Architecture::Distilbert, &["ham", "spam"]);

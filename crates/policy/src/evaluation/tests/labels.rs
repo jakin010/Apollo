@@ -19,7 +19,7 @@ const THREAT: &str = r#"
 id = "harassment"
 severity = 50
 review_from = 0.5
-evidence = [{ model = "toxicity", label = "threat", trigger = 0.8 }]
+evidence = [{ model = "toxicity", label = "THREAT", trigger = 0.8 }]
 "#;
 
 /// Threats and insults with one trigger, so equal scores tie.
@@ -28,8 +28,8 @@ const TWO_WAYS: &str = r#"
 id = "harassment"
 severity = 50
 evidence = [
-  { model = "toxicity", label = "threat", trigger = 0.8 },
-  { model = "toxicity", label = "insult", trigger = 0.8 },
+  { model = "toxicity", label = "THREAT", trigger = 0.8 },
+  { model = "toxicity", label = "INSULT", trigger = 0.8 },
 ]
 "#;
 
@@ -168,12 +168,12 @@ evidence = [
 
 #[test]
 fn on_a_tie_the_first_evidence_of_the_policy_decides() {
-    let both = found("toxicity", &[("insult", 0.9), ("threat", 0.9)]);
+    let both = found("toxicity", &[("INSULT", 0.9), ("THREAT", 0.9)]);
     let forwards = policy(TWO_WAYS);
     let label = Case::new(&forwards)
         .field("bio", std::slice::from_ref(&both))
         .label();
-    assert_eq!(decided_by(&label), (field("bio"), "threat"));
+    assert_eq!(decided_by(&label), (field("bio"), "THREAT"));
 
     let backwards = policy(
         r#"
@@ -181,23 +181,23 @@ fn on_a_tie_the_first_evidence_of_the_policy_decides() {
 id = "harassment"
 severity = 50
 evidence = [
-  { model = "toxicity", label = "insult", trigger = 0.8 },
-  { model = "toxicity", label = "threat", trigger = 0.8 },
+  { model = "toxicity", label = "INSULT", trigger = 0.8 },
+  { model = "toxicity", label = "THREAT", trigger = 0.8 },
 ]
 "#,
     );
     let label = Case::new(&backwards).field("bio", &[both]).label();
-    assert_eq!(decided_by(&label), (field("bio"), "insult"));
+    assert_eq!(decided_by(&label), (field("bio"), "INSULT"));
 }
 
 #[test]
 fn on_a_tie_the_order_of_the_evidence_goes_before_that_of_the_units() {
     let policy = policy(TWO_WAYS);
     let label = Case::new(&policy)
-        .field("bio", &[found("toxicity", &[("insult", 0.9)])])
+        .field("bio", &[found("toxicity", &[("INSULT", 0.9)])])
         .text("a", &[threat(0.9)])
         .label();
-    assert_eq!(decided_by(&label), (part("a"), "threat"));
+    assert_eq!(decided_by(&label), (part("a"), "THREAT"));
 }
 
 #[test]
@@ -358,8 +358,8 @@ fn a_part_counts_once_for_a_floor() {
 [[sets.labels]]
 id = "harassment"
 severity = 50
-evidence = [{ model = "toxicity", label = "threat", trigger = 0.95 }]
-floor = { model = "toxicity", label = "threat", min_score = 0.9, min_count = 2 }
+evidence = [{ model = "toxicity", label = "THREAT", trigger = 0.95 }]
+floor = { model = "toxicity", label = "THREAT", min_score = 0.9, min_count = 2 }
 "#,
     );
     let read = [

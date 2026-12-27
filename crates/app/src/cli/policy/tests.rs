@@ -22,7 +22,7 @@ score_threshold = 0.2
 [models.toxicity]
 architecture = "bert"
 repo = "a/toxicity"
-id2label = { 0 = "toxic", 1 = "obscene", 2 = "threat", 3 = "insult", 4 = "hate", 5 = "ok" }
+id2label = { 0 = "TOXICITY", 1 = "PROFANITY", 2 = "THREAT", 3 = "INSULT", 4 = "IDENTITY_ATTACK", 5 = "ok" }
 
 [models.spam]
 architecture = "distilbert"
@@ -229,13 +229,13 @@ fn a_review_from_below_the_kept_score_is_a_warning() {
 fn a_cut_by_count_that_can_hide_a_label_is_a_warning() {
     let top_five = format!(
         "{POLICY}\n[[sets.labels]]\nid = \"threats\"\nseverity = 60\n\
-         evidence = [{{ model = \"toxicity\", label = \"threat\", trigger = 0.8 }}]\n"
+         evidence = [{{ model = \"toxicity\", label = \"THREAT\", trigger = 0.8 }}]\n"
     );
     assert_eq!(
         passes(MODELS, &top_five),
         one_warning(
             "sets[0].labels[3].evidence[0].model: model `toxicity` keeps its top 5 labels, which \
-             can leave out `threat`"
+             can leave out `THREAT`"
         )
     );
     let max_results = replace(
