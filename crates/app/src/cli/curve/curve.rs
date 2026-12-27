@@ -11,7 +11,7 @@ impl Curve {
 
     /// (score, positive) pairs to a point per threshold.
     pub(in crate::cli) fn new(scored: &[(f32, bool)], thresholds: &[f32]) -> Self {
-        let ratio = |a: usize, b: usize| (b > 0).then(|| a as f64 / b as f64);
+        let ratio = |a: usize, b: usize| (b > 0).then_some(a as f64 / b as f64);
         let points = thresholds
             .iter()
             .map(|&t| {
