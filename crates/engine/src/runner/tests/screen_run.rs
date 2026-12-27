@@ -17,9 +17,10 @@ use apollo_inference::testing::{
     REPO, TEXT_VOCAB, add_to_cache, cache_with, mark_missing, text_config, text_weights,
 };
 use apollo_policy::Policy;
+use apollo_storage::Fence;
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
 use tracing::Level;
 
 use super::fixture::{
@@ -714,16 +715,13 @@ async fn a_run_that_lost_its_claim_writes_and_caches_nothing_more() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (store, gate) = Stalled::new(scratch.store());
         let task = judge_task(&store, "t-lost").await;
-        let taken = Lease {
+        let taken = PlantedLease {
             token: "claim-2",
             ..lease()
         };
         let end = after_the_first_chunk(&tiny, (&store, &gate), &task, &subject, async |_| {
-            let claimed = scratch
-                .store()
-                .claim_task("t-lost", &taken, ClaimMode::Force, Duration::ZERO)
-                .await;
-            assert!(claimed.unwrap().is_some());
+            let store = scratch.store();
+            assert!(store.move_plain("t-lost", TOKEN, &taken).await);
         })
         .await;
         assert!(matches!(end, Err(ScreenStop::Ended(RunEnd::Lost))));
@@ -743,14 +741,11 @@ async fn a_run_that_lost_its_claim_clears_no_stale_screen() {
     let planted = [earlier(0, "bert", StepState::Done, Some("another"))];
     plant_results(store.as_ref(), "t-stale", &planted).await;
     let before = stored(store.as_ref(), "t-stale").await;
-    let taken = Lease {
+    let taken = PlantedLease {
         token: "claim-2",
         ..lease()
     };
-    let claimed = store
-        .claim_task("t-stale", &taken, ClaimMode::Force, Duration::ZERO)
-        .await;
-    assert!(claimed.unwrap().is_some());
+    assert!(store.move_plain("t-stale", TOKEN, &taken).await);
 
     let subject = posts(&["hello"]);
     let end = screen(store.as_ref(), &tiny, &task, &one_stage(&tiny), &subject).await;

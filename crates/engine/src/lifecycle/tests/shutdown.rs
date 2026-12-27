@@ -62,18 +62,18 @@ async fn a_drain_waits_for_the_runs_and_a_hand_back_leaves_later_tasks_to_the_ne
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn dropping_the_last_handle_after_recovery_stops_the_takeover_loop() {
+async fn dropping_the_last_handle_after_recovery_stops_its_loops() {
     let tiny = Tiny::new();
     let scratch = Scratch::sqlite().await;
     let mut config = tiny.config(&scratch, CLASSIFY);
-    // A takeover pass every third of a second.
+    // Signs of life every third of a second.
     config.database.lease_secs = 1;
     let (stalled, gate) = Stalled::new_shared(scratch.store());
     let engine = Engine::new(Arc::new(config), Arc::new(stalled), None).unwrap();
     assert_eq!(engine.recover().await.unwrap(), 0);
     let before = gate.calls();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(gate.calls() > before, "the takeover loop reads the claims");
+    assert!(gate.calls() > before, "the loops call the database");
 
     drop(engine);
     tokio::time::sleep(Duration::from_millis(100)).await;

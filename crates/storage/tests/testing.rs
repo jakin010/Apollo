@@ -9,18 +9,19 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use apollo_domain::TaskState;
+use apollo_domain::place::Place;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
-use apollo_storage::dto::{ClaimQuery, TaskInput};
+use apollo_storage::dto::{Freed, TaskInput};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{Dump, SqliteScratch, SurrealScratch};
+use apollo_storage::testing::{Dump, PlantedLease, SqliteScratch, SurrealScratch};
 use apollo_storage::testing::{NAMESPACE, StorageTestExt};
-use apollo_storage::{ClaimMode, Delivery, Fence, Finished, Lease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Finished};
 
 const TTL: Duration = Duration::from_secs(60);
 const AGO: Duration = Duration::from_secs(5);
 
-fn lease(node: &str) -> Lease<'_> {
-    Lease {
+fn lease(node: &str) -> PlantedLease<'_> {
+    PlantedLease {
         token: node,
         node,
         process: "p1",
@@ -35,13 +36,13 @@ async fn claimed_task(store: &dyn Storage, id: &str) {
     store.create_plain(&task, input, Some(&lease("n1"))).await;
 }
 
-/// Node `n2`'s claim on `id`, in the mode that takes only lapsed leases.
+/// Node `n2` frees the claim of `n1` on `id`, if it lapsed, and takes the task.
 async fn take_over(store: &dyn Storage, id: &str) -> Option<u32> {
-    store
-        .claim_task(id, &lease("n2"), ClaimMode::Expired, Duration::ZERO)
-        .await
-        .unwrap()
-        .map(|claim| claim.attempts)
+    let lapsed = Freed::lapsed(Place::Any);
+    // `NotHeld` while the claim runs on; then there is nothing to take.
+    let _ = store.free(id, "n1", &lapsed).await.unwrap();
+    let claim = store.take_plain(id, &lease("n2")).await;
+    claim.map(|claim| claim.attempts)
 }
 
 /// Creates the task `id` and finishes it, its event claimed by `n1/p1`.
@@ -357,7 +358,7 @@ async fn an_expired_sqlite_lease_lets_another_claimer_take_the_task_over_and_cou
     );
     assert_eq!(take_over(store.as_ref(), "t1").await, Some(1));
     assert_eq!(scratch.attempts("t1").await, 1);
-    assert_eq!(scratch.lease("t1").await, (Some("n2/p1".into()), true));
+    assert_eq!(scratch.lease("t1").await, (Some("main:n2/p1".into()), true));
 }
 
 #[tokio::test]
@@ -403,7 +404,7 @@ async fn an_expired_surreal_lease_lets_another_claimer_take_the_task_over_and_co
             );
             assert_eq!(take_over(store.as_ref(), "t1").await, Some(1));
             assert_eq!(scratch.attempts("t1").await, 1);
-            assert_eq!(scratch.lease("t1").await, (Some("n2/p1".into()), true));
+            assert_eq!(scratch.lease("t1").await, (Some("main:n2/p1".into()), true));
         })
         .await;
 }
@@ -437,18 +438,16 @@ async fn an_expired_surreal_outbox_claim_lets_another_holder_claim_the_event() {
         .await;
 }
 
-/// The task `t1`, stored without a deadline, is overdue once `pass` gave it
-/// one.
+/// The waiting task `t1` is overdue once `pass` moved its end time.
 async fn exercise_a_passed_deadline(store: &dyn Storage, pass: impl Future<Output = ()>) {
-    claimed_task(store, "t1").await;
-    let overdue = async || {
-        let query = ClaimQuery::new(ClaimMode::Force, "n2", Duration::ZERO, 10);
-        let page = store.claimable_tasks(&query).await.unwrap();
-        page.iter().map(|c| c.past_deadline).collect::<Vec<_>>()
-    };
-    assert_eq!(overdue().await, [false]);
+    let task = Task::new("t1", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+    store
+        .create_plain(&task, Input::Text("t".into()), None)
+        .await;
+    let overdue = async || store.overdue(None, 10).await.unwrap().tasks.len();
+    assert_eq!(overdue().await, 0);
     pass.await;
-    assert_eq!(overdue().await, [true]);
+    assert_eq!(overdue().await, 1);
 }
 
 #[tokio::test]

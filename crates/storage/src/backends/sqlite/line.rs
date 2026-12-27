@@ -27,7 +27,7 @@ use crate::dto::{
 use crate::error::Result;
 use crate::ext::{InputExt, StoredIntExt};
 use crate::store::LineStore;
-use crate::{Holder, TaskLease};
+use crate::{Holder, Lease};
 
 /// What entered the line in the last 20 s, in front of ?3. Every write that
 /// puts a task into the line sets `lease_until` to now or later, so its index
@@ -188,7 +188,7 @@ pub(super) fn look_sql(lines: usize) -> String {
 impl SqliteStorage {
     /// Runs `sql`, one of the two takes.
     async fn take_if(
-        &self, sql: &'static str, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, sql: &'static str, task: &WaitingTask, lease: &Lease<'_>, started: bool,
         changes: Option<i64>,
     ) -> Result<Option<Claim>> {
         sqlx::query_as::<_, (i64, Option<i64>)>(sql)
@@ -208,6 +208,10 @@ impl SqliteStorage {
 
 #[async_trait]
 impl LineStore for SqliteStorage {
+    fn several_mains(&self) -> bool {
+        false
+    }
+
     async fn waiting(&self, query: &LineQuery) -> Result<LineView> {
         let mut db = self.pool.acquire().await?;
         let now: i64 = sqlx::query_scalar(concat!("SELECT ", now_ms!()))
@@ -268,14 +272,14 @@ impl LineStore for SqliteStorage {
     }
 
     async fn take(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>> {
         self.take_if(TAKE, task, lease, started, Some(task.changes))
             .await
     }
 
     async fn take_to_end(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>> {
         self.take_if(TAKE_TO_END, task, lease, false, reason.unrunnable_at(task))
             .await
@@ -348,7 +352,7 @@ impl LineStore for SqliteStorage {
         Ok(end)
     }
 
-    async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool> {
+    async fn move_claim(&self, id: &str, token: &str, lease: &Lease<'_>) -> Result<bool> {
         let moved = sqlx::query(MOVE_CLAIM)
             .bind(id)
             .bind(token)

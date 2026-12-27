@@ -2,7 +2,7 @@
 //! runs, and giving back their tasks within a limit.
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Scheduler;
 use crate::admission::Admission;
@@ -10,6 +10,13 @@ use crate::lifecycle::Phase;
 
 /// The wait before a stop tries again to give back what the database refused.
 const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
+
+/// How long a stop waits for claims whose store got no answer and that may
+/// still land: most of [`HAND_BACK_LIMIT`](crate::HAND_BACK_LIMIT).
+const AWAIT_STORES: Duration = Duration::from_secs(4);
+
+/// The wait between two tries to give such a claim back.
+const LAND_AFTER: Duration = Duration::from_millis(500);
 
 impl Scheduler {
     /// Whether this main may hold a task more now: not while it drains, is
@@ -65,14 +72,24 @@ impl Scheduler {
         drop(self.shared.storing.write().await);
     }
 
-    /// Gives back every claim, tried again until the database took them all.
-    /// Returns how many were still held.
-    async fn give_back_all(&self) -> usize {
+    /// Gives back every claim, tried again until the database took them all. One
+    /// whose store got no answer is tried again until `stores_until`, as it may
+    /// still land. Returns how many were still held.
+    async fn give_back_all(&self, stores_until: Instant) -> usize {
+        let claims = &self.shared.claims;
+        let mut tasks = 0;
         loop {
-            if let Some(tasks) = self.shared.claims.give_back_all().await {
-                return tasks;
-            }
-            tokio::time::sleep(GIVE_BACK_AFTER).await;
+            let wait = match claims.give_back_all().await {
+                None => GIVE_BACK_AFTER,
+                Some(given_back) => {
+                    tasks += given_back;
+                    if !claims.may_still_land() || Instant::now() + LAND_AFTER > stores_until {
+                        return tasks;
+                    }
+                    LAND_AFTER
+                }
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -114,16 +131,17 @@ impl Scheduler {
     /// of each task that stored nothing. Returns whether it finished.
     pub(crate) async fn hand_back_within(&self, limit: Duration) -> bool {
         self.close();
+        let stores_until = Instant::now() + AWAIT_STORES;
         let handed_back = async {
             // The runs don't wait for the line, which may still wait for a take
             // that got no answer.
             let (mut tasks, (), ()) = tokio::join!(
-                self.give_back_all(),
+                self.give_back_all(stores_until),
                 self.until_line_ends(),
                 self.until_stored(),
             );
             // What came from the line or a submission meanwhile.
-            tasks += self.give_back_all().await;
+            tasks += self.give_back_all(stores_until).await;
             if tasks > 0 {
                 tracing::info!(tasks, "gave the unfinished tasks back");
             }

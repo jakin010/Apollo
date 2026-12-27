@@ -137,8 +137,9 @@ impl Scheduler {
     }
 
     /// Frees every task a main held and ends those that crashed for the third
-    /// time (as cancelled when a cancel was stored), then ties each task whose input is on this machine to this main: a
-    /// main that had another name left them.
+    /// time (as cancelled when a cancel was stored), then ties each task whose
+    /// input is on this machine to this main: a main that had another name left
+    /// them.
     async fn free_what_mains_held(&self) -> Result<usize, EngineError> {
         let store = &self.shared.store;
         let mut freed = 0;

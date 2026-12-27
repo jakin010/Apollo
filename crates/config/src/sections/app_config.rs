@@ -40,7 +40,7 @@ pub struct AppConfig {
     /// New work is rejected with RESOURCE_EXHAUSTED while usage is above this.
     #[serde(default = "crate::config::defaults::max_memory")]
     pub max_memory: String,
-    /// Max interactive items queued or in-flight before submissions are
+    /// Max interactive tasks waiting before submissions are
     /// rejected with RESOURCE_EXHAUSTED (backpressure). `0` disables the
     /// limit.
     #[serde(default = "crate::config::defaults::max_pending")]

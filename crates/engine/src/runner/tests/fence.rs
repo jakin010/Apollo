@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use apollo_domain::MediaKind;
 use apollo_domain::task::StepState;
+use apollo_storage::Fence;
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
 
 use super::fixture::{TOKEN, configured, lease, planted, ppm, run, stored, three_stages, upload};
 use crate::runner::RunEnd;
@@ -48,16 +49,12 @@ async fn a_claim_taken_over_mid_run_stops_the_run_at_its_next_write() {
         while !gate.is_shut() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let taken = Lease {
+        let taken = PlantedLease {
             token: "claim-2",
             ..lease()
         };
-        let claimed = scratch
-            .store()
-            .claim_task("t-lost", &taken, ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(claimed.is_some());
+        let store = scratch.store();
+        assert!(store.move_plain("t-lost", TOKEN, &taken).await);
         gate.open();
     };
 

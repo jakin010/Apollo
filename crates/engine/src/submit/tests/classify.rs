@@ -1,19 +1,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use apollo_domain::model::{ModelCatalog, ModelLabels};
+use apollo_domain::place::Place;
 use apollo_domain::plan::{Plan, PlanChoice};
 use apollo_domain::task::{RunProfile, TaskKind, TaskState, WorkClass};
 use apollo_domain::{Architecture, Input, Label, MediaKind, Url};
-use apollo_storage::Fence;
-use apollo_storage::dto::{FreeEnd, TaskSpec};
+use apollo_storage::dto::{FreeEnd, Freed, TaskSpec};
 use apollo_storage::store::Storage;
+use apollo_storage::testing::StorageTestExt;
+use apollo_storage::{Delivery, Fence, Finished};
 
 use crate::StorageError;
 use crate::catalog::PlanCatalog;
 use crate::error::{EngineError, Overload};
 use crate::live::Live;
+use crate::maintenance::UploadSweep;
 use crate::submit::{Classified, ClassifySubmission, Content, Submit};
 use crate::testing::Unrun;
 use crate::testing::held_create::HeldCreate;
@@ -254,15 +257,9 @@ async fn a_named_plan_stores_its_revision_and_a_task_this_node_claims_with_its_i
             Input::Image(url("https://example.com/a.png")).into()
         );
 
-        let other = store
-            .set_task_state(&id, TaskState::Processing, Fence::Claim("another"))
-            .await
-            .unwrap();
+        let other = store.start(&id, "another").await.unwrap();
         assert!(!other, "only the claim's writes land");
-        let claimed = store
-            .set_task_state(&id, TaskState::Processing, Fence::Claim(&claim.token))
-            .await
-            .unwrap();
+        let claimed = store.start(&id, &claim.token).await.unwrap();
         assert!(claimed, "the claim fences the task's writes");
     })
     .await;
@@ -572,6 +569,37 @@ async fn a_failed_create_leaves_the_request_id_free_and_removes_the_upload() {
 }
 
 #[tokio::test]
+async fn a_task_that_landed_without_an_answer_keeps_its_upload_and_a_repeat_gets_it() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let tiny = TinyLive::new(MODELS);
+        let (stalled, gate) = Stalled::new(scratch.store());
+        let submit = waiting_in(Arc::new(stalled), &tiny);
+        let data = async || ClassifySubmission {
+            content: Content::Data(staged(&submit, b"image").await),
+            ..keyed(image("classify", "unused"), "r")
+        };
+
+        gate.lose_answer_of_store();
+        let lost = submit.classify(&tiny.live, data().await, None).await;
+        assert!(
+            matches!(&lost, Err(e) if e.is_storage_unanswered()),
+            "{name}: {lost:?}"
+        );
+        let landed = scratch.store().task_by_request(None, "r").await.unwrap();
+        let id = landed.expect("the task landed").task_id;
+        assert_eq!(upload_files(&submit), 1, "{name}: the task's upload stays");
+        assert_eq!(places(&submit), (1, 0), "{name}");
+
+        let repeat = submit.classify(&tiny.live, data().await, None).await;
+        let repeat = repeat.unwrap();
+        assert_eq!((repeat.id, repeat.existing), (id, true), "{name}");
+        assert_eq!(upload_files(&submit), 1, "{name}: only the task's upload");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_database_that_does_not_answer_leaves_the_request_id_free() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let mut tiny = TinyLive::new(MODELS);
@@ -873,23 +901,59 @@ async fn a_stored_upload_stays_for_its_task_which_is_pinned_and_a_repeat_s_copy_
         scratch
             .expire_lease(&stored.id, std::time::Duration::from_secs(1))
             .await;
-        let claimable = store
-            .claimable_tasks(&apollo_storage::ClaimQuery::new(
-                apollo_storage::ClaimMode::Expired,
-                NODE,
-                std::time::Duration::from_secs(3600),
-                10,
-            ))
-            .await
-            .unwrap();
-        let task = claimable.iter().find(|task| task.id == stored.id).unwrap();
-        assert!(task.pinned_here);
+        let claim = stored.claim.unwrap().token;
+        let freed = Freed::lapsed(Place::Any);
+        let end = store.free(&stored.id, &claim, &freed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed);
+        let tied = store.tied_to_gone(&[], None, 10).await.unwrap().tasks;
+        let task = tied.iter().find(|tied| tied.task.id == stored.id).unwrap();
+        assert_eq!(task.pin, NODE);
 
         let mut repeat = keyed(streamed(&submit, b"bytes").await, "r");
         repeat.expected_blake3 = Some(hash(b"bytes"));
         let again = submit.classify(&tiny.live, repeat, None).await.unwrap();
         assert!(again.existing);
         assert_eq!(upload_files(&submit), 1, "only the task's upload is left");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_first_hourly_sweep_removes_the_upload_of_a_task_that_another_main_ended_before_it() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let tiny = TinyLive::new(MODELS);
+        let store = scratch.store();
+        let submit = submit_to(Arc::clone(&store), &tiny);
+        let mut paths = Vec::new();
+        for id in ["finished", "deleted", "waits"] {
+            let upload = streamed(&submit, id.as_bytes()).await;
+            let stored = submit.classify(&tiny.live, upload, None).await.unwrap();
+            let input = store.task_input(&stored.id).await.unwrap().unwrap().input;
+            let TaskSpec::Input(Input::Bytes { path, .. }) = input else {
+                panic!("{}: {input:?}", scratch.name());
+            };
+            let old = SystemTime::now() - Duration::from_secs(2 * 3600);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(old).unwrap();
+            paths.push((stored.id, path));
+        }
+        // Another main leaves the files where they are.
+        let ended = store.finish_plain(
+            &paths[0].0,
+            TaskState::Cancelled,
+            None,
+            Fence::Unchecked,
+            Delivery::Off,
+        );
+        assert_eq!(ended.await, Finished::Written);
+        store.delete_task(&paths[1].0).await.unwrap().unwrap();
+
+        let sweep = UploadSweep::new(submit.uploads().clone(), NODE);
+        sweep.sweep_own(store.as_ref()).await;
+
+        let left = paths.iter().map(|(_, path)| path.exists());
+        let left: Vec<bool> = left.collect();
+        assert_eq!(left, [false, false, true], "{}", scratch.name());
     })
     .await;
 }
@@ -1302,7 +1366,7 @@ async fn past_max_pending_a_classify_is_refused_as_a_full_queue_and_its_request_
         let refused = submit.classify(&tiny.live, data().await, None).await;
         assert_eq!(
             overload(&refused),
-            Some((Overload::Queue, "queue full (1 items in flight, limit 1)")),
+            Some((Overload::Queue, "queue full (1 items waiting, limit 1)")),
             "{}: {refused:?}",
             scratch.name()
         );

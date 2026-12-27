@@ -250,7 +250,7 @@ async fn every_step_of_120_sources_is_read_and_only_the_asked_models_have_output
         for source in 0..120 {
             let id = name(source);
             create_source(store, &id).await;
-            store.hold_plain(&id, Fence::Unchecked).await;
+            store.hold_plain(&id).await;
             let updates = [
                 (slot(0, "nsfw"), nsfw(source)),
                 (slot(0, "ocr"), ocr.clone()),
@@ -388,7 +388,7 @@ async fn a_passthrough_is_empty_without_one_and_none_without_an_input() {
         };
         for id in ["judge", "deleted"] {
             store
-                .create_task(
+                .plant_task(
                     &judge_task(id),
                     &input,
                     Some(&new_judge(Vec::new())),
@@ -443,7 +443,7 @@ async fn a_request_match_tells_the_kind_the_secret_and_whether_the_task_is_delet
                         TaskInput::new(Input::Text("t".into()))
                     };
                     store
-                        .create_task(&task, &input, is_judge.then_some(&judge), None, None)
+                        .plant_task(&task, &input, is_judge.then_some(&judge), None, None)
                         .await
                         .unwrap();
                     if deleted {
@@ -519,7 +519,7 @@ async fn stored_json_that_cannot_be_read_is_named_without_its_text() {
     on_every_backend(|backend| async move {
         let store = &*backend.store;
         store
-            .create_task(
+            .plant_task(
                 &judge_task("j1"),
                 &TaskInput::new(subject(&["s1"])),
                 Some(&new_judge(vec![source_ref(1, "s1")])),
@@ -528,7 +528,6 @@ async fn stored_json_that_cannot_be_read_is_named_without_its_text() {
             )
             .await
             .unwrap();
-        store.hold_plain("j1", Fence::Claim(TOKEN)).await;
         assert_eq!(
             finish(&backend, "j1", &judged("low")).await,
             Finished::Written
@@ -575,7 +574,7 @@ async fn a_sources_json_that_cannot_be_read_is_named_without_its_text() {
     on_every_backend(|backend| async move {
         let store = &*backend.store;
         create_source(store, "j1").await;
-        store.hold_plain("j1", Fence::Unchecked).await;
+        store.hold_plain("j1").await;
         let nsfw = done("nsfw", Value::Text(TextOutput::still("t")));
         store
             .write_batch("j1", Fence::Unchecked, &[(slot(0, "nsfw"), nsfw)])
@@ -644,7 +643,7 @@ async fn a_stored_secret_id_that_cannot_be_read_names_its_task_and_not_its_text(
         };
         let judge = new_judge(Vec::new());
         store
-            .create_task(
+            .plant_task(
                 &task,
                 &TaskInput::new(subject(&[])),
                 Some(&judge),

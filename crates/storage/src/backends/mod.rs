@@ -4,6 +4,8 @@
 mod database_form;
 mod sqlite;
 mod surreal;
+#[cfg(test)]
+mod tests;
 mod unread_tasks;
 
 pub use sqlite::SqliteStorage;

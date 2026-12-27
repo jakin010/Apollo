@@ -633,7 +633,7 @@ async fn a_task_accepted_under_another_secret_waits_for_this_one_and_is_judged_u
         let store = scratch.store();
         let (held, gate) = Stalled::new(scratch.store());
         let first = started(&config, Arc::new(held), old.clone()).await;
-        gate.hold_call("set_task_state");
+        gate.hold_call("write_batch");
         let id = judge(&first, &[]).await;
         assert!(first.hand_back().await);
 

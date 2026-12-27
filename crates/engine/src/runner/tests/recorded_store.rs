@@ -1,5 +1,4 @@
 use std::sync::Mutex;
-use std::time::Duration;
 
 use apollo_domain::Input;
 use apollo_domain::plan::Plan;
@@ -8,7 +7,8 @@ use apollo_domain::task::Task;
 use apollo_domain::value::Sample;
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Fence, Lease, StorageError};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Fence, StorageError};
 use async_trait::async_trait;
 
 use super::fixture::{TOKEN, lease};
@@ -61,15 +61,12 @@ impl<'a> RecordedStore<'a> {
         let fails = self.failing == Some(line.as_str());
         self.calls.lock().unwrap().push(line);
         if taken_over {
-            let other = Lease {
+            let other = PlantedLease {
                 token: "claim-2",
                 ..lease()
             };
-            let claimed = self
-                .store
-                .claim_task(&self.task.id, &other, ClaimMode::Force, Duration::ZERO)
-                .await?;
-            assert!(claimed.is_some());
+            let moved = self.store.move_plain(&self.task.id, TOKEN, &other).await;
+            assert!(moved);
         }
         if fails {
             return Err(StorageError::Surreal("Connection reset".into()).into());

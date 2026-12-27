@@ -1,18 +1,21 @@
 //! `LineStore` and `TaskStore::store_task`: storing a task for the line,
 //! looking at the line, taking from it, and what a holder does with its claim.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_domain::TaskState;
 use apollo_domain::place::{Place, RunOn};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind, WorkClass};
+use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::{
     CancelAsked, Claim, EndReason, Finish, Finished, FreeEnd, Freed, FreedWhy, Held, LineQuery,
     LineStart, LineView, NewJudge, NewTask, QueriedLine, Renewed, TaskInput, WaitingTask,
 };
-use apollo_storage::testing::Dump;
-use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
+use apollo_storage::store::LineStore;
+use apollo_storage::testing::{Dump, SurrealScratch};
+use apollo_storage::{Delivery, Fence, Holder, Lease, StorageError};
 
 use super::judges::{judge_task, new_judge};
 use super::results::slot;
@@ -73,8 +76,8 @@ pub(crate) fn holder() -> Holder {
     }
 }
 
-pub(crate) fn lease<'a>(token: &'a str, holder: &'a Holder) -> TaskLease<'a> {
-    TaskLease {
+pub(crate) fn lease<'a>(token: &'a str, holder: &'a Holder) -> Lease<'a> {
+    Lease {
         token,
         holder,
         ttl: TTL,
@@ -1030,11 +1033,8 @@ async fn a_cancelled_or_overdue_task_isnt_shown_and_can_only_be_taken_to_its_end
             ("old", EndReason::Unrunnable),
             ("old-cancelled", EndReason::Cancelled),
         ] {
-            backend
-                .store
-                .create_task(&task(id, INTERACTIVE), &input(), None, None, None)
-                .await
-                .unwrap();
+            store(backend, id, INTERACTIVE, &new_task("any")).await;
+            set(backend, id, "deadline_at = NULL", "deadline_at = NONE").await;
             let old = WaitingTask {
                 id: id.into(),
                 ..waits.clone()
@@ -1503,7 +1503,7 @@ async fn a_renewal_a_start_and_a_move_write_exactly_their_columns() {
             name: "main-b".into(),
             process: "p2".into(),
         };
-        let lease = TaskLease {
+        let lease = Lease {
             ttl: MINUTE,
             ..lease("k2", &main)
         };
@@ -1877,7 +1877,7 @@ async fn of_two_hundred_renewals_a_lost_and_a_failed_one_change_no_other() {
         let ids: Vec<String> = (0..200).map(|i| format!("t{i:03}")).collect();
         let (store, holder) = (&backend.store, holder());
         for id in &ids {
-            let lease = TaskLease {
+            let lease = Lease {
                 ttl: MINUTE,
                 ..lease("k1", &holder)
             };
@@ -1934,6 +1934,147 @@ async fn a_moved_claim_counts_no_crash_when_its_new_holder_dies() {
             assert_eq!(end, FreeEnd::Freed, "{name} {id}");
             assert_eq!(attempts(backend, id).await, count, "{name} {id}");
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_claim_lapses_and_a_renewal_keeps_it_on_the_databases_clock() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_all(backend, &["t1"]).await;
+        let (task, holder) = (seen(backend, "t1").await, holder());
+        let short = Lease {
+            ttl: Duration::from_millis(300),
+            ..lease("k1", &holder)
+        };
+        let lapsed = async || {
+            !backend
+                .store
+                .lapsed(None, 9)
+                .await
+                .unwrap()
+                .tasks
+                .is_empty()
+        };
+        let taken = backend.store.take(&task, &short, true).await.unwrap();
+        assert!(taken.is_some(), "{name}");
+        assert!(!lapsed().await, "{name}");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(lapsed().await, "{name}");
+        // Renewed, it outlasts the end it had.
+        assert_eq!(renew(backend, &[held("t1", "k1")]).await, [RENEWED]);
+        assert!(!lapsed().await, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_deleted_or_unknown_task_is_never_shown_and_never_taken() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        store_all(backend, &["waits"]).await;
+        let waits = seen(backend, "waits").await;
+        for state in ["completed", "failed", "cancelled", "deleted"] {
+            store(backend, state, INTERACTIVE, &new_task("any")).await;
+            // Without a claim, and otherwise as a waiting task is.
+            let ended = format!("state = '{state}', cancel_requested = true");
+            set(backend, state, &ended, &ended).await;
+        }
+        let before = backend.dump().await;
+        let shown = look(backend, &any_from(LineStart::Start)).await.tasks;
+        assert_eq!(ids(&shown), ["waits"], "{name}");
+        for id in ["completed", "failed", "cancelled", "deleted", "unknown"] {
+            let task = WaitingTask {
+                id: id.into(),
+                ..waits.clone()
+            };
+            assert_eq!(take(backend, &task, "k1").await, None, "{name} {id}");
+            for reason in [EndReason::Cancelled, EndReason::Unrunnable] {
+                let taken = take_to_end(backend, &task, "k1", reason).await;
+                assert_eq!(taken, None, "{name} {id} {reason:?}");
+            }
+        }
+        assert_eq!(backend.dump().await, before, "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn who_takes_a_task_after_a_crash_reads_the_plan_and_input_it_was_stored_with() {
+    on_the_line(async |backend| {
+        let name = backend.name;
+        let stored = Task {
+            revision: "plan-hash-1".into(),
+            ..task("t1", INTERACTIVE)
+        };
+        let given = TaskInput {
+            passthrough: BTreeMap::from([("trace".to_string(), "x-1".to_string())]),
+            ..input()
+        };
+        backend
+            .store
+            .store_task(&stored, &given, None, &new_task("any"), None)
+            .await
+            .unwrap();
+        hold(backend, "t1", "k1").await;
+        let end = crash(backend, "t1", "k1", &Freed::lapsed(Place::Any)).await;
+        assert_eq!(end, FreeEnd::Freed, "{name}");
+        let shown = seen(backend, "t1").await;
+        assert_eq!(shown.revision, "plan-hash-1", "{name}");
+        take(backend, &shown, "k2").await.unwrap();
+
+        let read = backend.store.get_task("t1").await.unwrap().unwrap();
+        assert_eq!(read.revision, "plan-hash-1", "{name}");
+        assert_eq!(read.attempts, 1, "{name}");
+        assert!(read.results.is_empty(), "{name}");
+        let input = backend.store.task_input("t1").await.unwrap();
+        assert_eq!(input, Some(given), "{name}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_six_surreal_mains_that_take_one_task_together_one_gets_it() {
+    let Some(scratch) = SurrealScratch::create().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let backend = Backend::surreal(&scratch);
+            let mut mains = Vec::new();
+            for _ in 0..6 {
+                let main = SurrealStorage::connect(&scratch.config()).await.unwrap();
+                mains.push(Arc::new(main));
+            }
+            for round in 0..3 {
+                let id = format!("t{round}");
+                store_all(&backend, &[&id]).await;
+                let task = seen(&backend, &id).await;
+                let takes = mains.iter().enumerate().map(|(i, main)| {
+                    let (main, task) = (Arc::clone(main), task.clone());
+                    tokio::spawn(async move {
+                        let (token, holder) = (format!("k{i}"), holder());
+                        let taken = main.take(&task, &lease(&token, &holder), true).await;
+                        taken.unwrap().map(|_| token)
+                    })
+                });
+                let taken = futures::future::join_all(takes).await;
+                let winners: Vec<String> = taken.into_iter().filter_map(Result::unwrap).collect();
+                assert_eq!(winners.len(), 1, "{winners:?}");
+                let held = format!("processing {} main:main-a/p1 600s 0 ", winners[0]);
+                let row = row(&backend, &id).await;
+                assert!(row.starts_with(&held), "{row}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn only_surrealdb_may_have_several_mains() {
+    on_every_backend(|backend| async move {
+        let expected = matches!(backend.raw, Raw::Surreal { .. });
+        assert_eq!(backend.store.several_mains(), expected, "{}", backend.name);
     })
     .await;
 }

@@ -45,7 +45,7 @@ Models are loaded from [Hugging Face](https://huggingface.co/) or a local folder
 | **Run profile** | How a Classify runs its plan: `normal`, or `calibration` (no early exit, no cache, every score kept; needs the `calibrator` scope). |
 | **Scope** | A group of token subjects in `[auth.scopes]` that may do more: `admin` (every task, and `DeleteSubject` for every owner), `blocklist` (the `Blocklist` service), `calibrator` (the calibration profile). |
 | **Outbox** | The stored FINISHED webhook event of each task, sent and retried until the receiver takes it. |
-| **Claim** | The token an instance runs a task under, with a lease it renews; a run's writes land only while its claim holds, and a lapsed one is taken over. |
+| **Claim** | The token an instance runs a task under, with a lease it renews; a run's writes land only while its claim holds. A lapsed claim is taken off, and the task waits again. A waiting task has none. |
 | **Subject** | What one `Judge` call is about, such as a user profile: its **fields** (its own texts), **parts** (posts, comments, photos) and **attributes** (typed facts). In auth, a token's subject is the caller it was made for. |
 | **Source** | The earlier Classify task an image or video part points to with `task_ref`; the judge copies the results it needs. In a Classify request, `source` is the input. |
 | **Judge** | A configured `[judges.<name>]` entry: a policy with its limits. Every judge is a rule judge: it derives everything from classifier results. |
@@ -81,7 +81,7 @@ There is **no separate video architecture** — video is always "an image classi
    │  apollo-engine   (async orchestration core)                           │
    │   submit     – request_id, revision, task stored with its input      │
    │   admission  – interactive, bulk and judge limits, memory ceiling    │
-   │   scheduler  – claims, lease renewal, takeover, recovery, run slots  │
+   │   scheduler  – the line, claims, clean-up, recovery, run slots      │
    │   runner     – a plan's stages over part 0; scans; stop_if; cache;   │
    │                a judge's text screens and its judgement              │
    │   judge      – the judges: policies (apollo-policy), limits, states  │
@@ -105,14 +105,14 @@ There is **no separate video architecture** — video is always "an image classi
 **Request lifecycle:**
 
 1. A `Classify` call is checked **synchronously**: the request's fields, the `request_id` (a repeat returns its task), the plan (configured and enabled, or models that exist), the input's kind against each step that reads it, and the instance's room. A refused request stores nothing. The plan is stored once under its hash (`revisions`), the task with its input, and the task is returned (after up to `wait_seconds`, if the caller asked to wait).
-2. The instance that stored the task claims it and runs it once it has one of the `[app].max_concurrent` run slots. The runner fetches and decodes the input **once**, then runs the plan's stages in order, each stage's steps **concurrently**. A still image is resized to each model's input size once per size. After a stage, a fired `stop_if` skips the later ones; a failed step ends the run.
+2. With one of its `[app].max_concurrent` run slots free and no older work waiting, the instance that stored the task claims it at once and runs it. Otherwise the task waits, unclaimed, until an instance that can run it has a free slot. The runner fetches and decodes the input **once**, then runs the plan's stages in order, each stage's steps **concurrently**. A still image is resized to each model's input size once per size. After a stage, a fired `stop_if` skips the later ones; a failed step ends the run.
 3. Each model runs on its own dedicated worker thread, on its own device, that **lazily loads** weights on first use, **batches** concurrent requests into one forward pass, and **unloads** after an idle timeout (unless the model is pinned with `keep_in_memory`).
 4. Each stage's results are written in one batch, under the run's claim. For video, frames are extracted in batches by a single ffmpeg pass, and each classified batch is checkpointed (`samples`) so an interrupted scan resumes without re‑doing frames. Transient failures (network errors, model timeouts) are **retried** within the step, up to `[app].max_retries`; permanent ones fail it.
 5. When the run ends, the task is finished in one transaction with its one FINISHED webhook event (the outbox), `triggered` and segments are frozen against the thresholds in force, watchers get the final task, and the webhook (if configured) is sent.
 
 **A `Judge` call** takes the same path, with these differences:
 
-- When it is accepted, the results its policy needs are **copied** from its sources, and their hashes matched again against the blocklists in force. The compiled policy is stored under its hash, as a plan is, so a reload or a takeover doesn't change what the task is judged by.
+- When it is accepted, the results its policy needs are **copied** from its sources, and their hashes matched again against the blocklists in force. The compiled policy is stored under its hash, as a plan is, so a reload or a run on another instance doesn't change what the task is judged by.
 - It is **bulk** work: it counts toward its judge's `max_queued`, not toward `max_pending`, and has a deadline.
 - Its run fetches no media. It runs the policy's text models over the fields and text parts, on the same workers and through the same result cache, and then `apollo-policy` turns their results and the copies into the judgement, which is stored as the task finishes.
 
@@ -164,7 +164,7 @@ Apollo is a Cargo workspace of small crates under `crates/`. Each `lib.rs` (or t
 | `[strategies.<name>]` | `crates/config/src/strategy/` |
 | `[judges.<name>]` and reading its policy file | `crates/config/src/judge/` |
 | Other config sections (`[app]`, `[auth]` with `[auth.scopes]`, `[limits]`, `[cache]`, `[database]`, `[webhook]`, `[privacy]`, …) | `crates/config/src/sections/` |
-| The store, one trait per concern (task, task_input, task_ref, revision, result, sample, judgement, subject, subject_secret, lease, outbox, cache, blocklist, auth) | `crates/storage/src/store/` |
+| The store, one trait per concern (task, task_input, task_ref, revision, result, sample, judgement, subject, subject_secret, line, node, outbox, cache, blocklist, auth) | `crates/storage/src/store/` |
 | The SQLite and SurrealDB schemas and queries | `crates/storage/src/backends/{sqlite,surreal}/` (`schema.rs`, `<concern>.rs`) |
 | Claims, fences and webhook delivery modes | `crates/storage/src/lease/` |
 | Model families (one folder each) | `crates/inference/src/arch/` |
@@ -175,7 +175,7 @@ Apollo is a Cargo workspace of small crates under `crates/`. Each `lib.rs` (or t
 | Submitting a task: `request_id`, revision, upload checks; copying what a judge needs of its sources (`resolve.rs`, `source_results.rs`) | `crates/engine/src/submit/` |
 | Admission (`max_pending`, the limits of bulk work and judges, memory ceiling) | `crates/engine/src/admission/` |
 | Staged uploads | `crates/engine/src/uploads/` |
-| Claims, lease renewal, takeover, recovery, run slots | `crates/engine/src/scheduler/` |
+| The line, claims and their renewal, clean-up, recovery, run slots | `crates/engine/src/scheduler/` |
 | Running a plan: stages, steps, `stop_if`, retries, cache, finish | `crates/engine/src/runner/` |
 | Running a judge task | `crates/engine/src/runner/` (`judge_run.rs`, `screen_run.rs`) |
 | The judges, their states, and the watch on the subject secret | `crates/engine/src/judge/` |

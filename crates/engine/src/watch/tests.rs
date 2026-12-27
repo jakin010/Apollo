@@ -18,7 +18,7 @@ use apollo_storage::dto::{
 };
 use apollo_storage::store::{LineStore, ResultStore, Storage, SubjectStore, TaskStore};
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, Holder, TaskLease};
+use apollo_storage::{Delivery, Fence, Finished, Holder, Lease};
 
 use super::bumping::Bumping;
 use super::progress_watch::{ProgressWatch, WatchBump};
@@ -57,7 +57,7 @@ fn update(part: u32, step: &str, state: StepState) -> (Slot, Update) {
 async fn write(
     store: &dyn Storage, bumps: &broadcast::Sender<WatchBump>, updates: &[(Slot, Update)],
 ) {
-    store.hold_plain(ID, Fence::Unchecked).await;
+    store.hold_plain(ID).await;
     assert!(
         store
             .write_batch(ID, Fence::Unchecked, updates)
@@ -138,7 +138,7 @@ async fn a_bump_yields_progress_from_the_task_row_without_reading_results() {
         gate.hold_call("results");
         let before = gate.calls();
 
-        store.hold_plain(ID, Fence::Unchecked).await;
+        store.hold_plain(ID).await;
         bumps.send(WatchBump::task(ID)).unwrap();
         assert_eq!(
             next_soon(&mut watch).await,
@@ -349,7 +349,7 @@ async fn a_change_nobody_bumped_is_found_by_reading_the_task_again() {
     let mut watch = ProgressWatch::new(Arc::new(stalled), ID, bumps.subscribe());
     watch.next().await.unwrap();
 
-    store.hold_plain(ID, Fence::Unchecked).await;
+    store.hold_plain(ID).await;
     store
         .write_batch(ID, Fence::Unchecked, &[update(0, "a", StepState::Done)])
         .await
@@ -396,7 +396,7 @@ async fn a_watch_yields_a_waiting_task_again_when_its_position_changed_and_only_
         assert_eq!(first, Some(progress(TaskState::Queued, 0, 0, 2)));
 
         // Another main took one, which nobody bumped.
-        store.hold_plain("ahead-1", Fence::Unchecked).await;
+        store.hold_plain("ahead-1").await;
         gate.hold_call("results");
         let next = tokio::time::timeout(REREAD_ONCE, watch.next()).await;
         let next = next.expect("the watch reads again").unwrap();
@@ -433,7 +433,7 @@ async fn a_position_that_cant_be_read_keeps_the_last_one_and_the_watch() {
     assert_eq!(next_soon(&mut watch).await, waits);
 
     // A task that runs has none, and nobody asks.
-    store.hold_plain(ID, Fence::Unchecked).await;
+    store.hold_plain(ID).await;
     let asked = positions(&gate);
     bumps.send(WatchBump::task(ID)).unwrap();
     let runs = Some(progress(TaskState::Processing, 0, 0, 0));
@@ -451,7 +451,7 @@ async fn a_watch_nobody_asked_the_position_of_never_reads_it() {
     let (mut watch, gate) = shared_watch(Arc::clone(&store), &bumps);
     let waits = Some(progress(TaskState::Queued, 0, 0, 0));
     assert_eq!(next_soon(&mut watch).await, waits);
-    store.hold_plain("ahead-1", Fence::Unchecked).await;
+    store.hold_plain("ahead-1").await;
     let next = tokio::time::timeout(REREAD_ONCE, watch.next()).await;
     assert!(next.is_err(), "{next:?}");
     assert_eq!(positions(&gate), 0);
@@ -476,7 +476,7 @@ async fn a_clear_of_results_sends_one_bump_of_the_task() {
         let (bumps, mut received) = broadcast::channel(16);
         let store = Bumping::new(scratch.store(), bumps);
         create(&store).await;
-        store.hold_plain(ID, Fence::Unchecked).await;
+        store.hold_plain(ID).await;
         received.try_recv().unwrap();
         let done = [
             update(0, "a", StepState::Done),
@@ -519,7 +519,7 @@ async fn create_judge(store: &dyn Storage, hash: &KeyedHash) {
     };
     let input = TaskInput::new(Input::Text("t".into()));
     store
-        .create_task(&task, &input, Some(&judge), None, None)
+        .plant_task(&task, &input, Some(&judge), None, None)
         .await
         .unwrap();
 }
@@ -561,7 +561,7 @@ async fn a_take_and_a_take_to_the_end_send_one_bump_of_the_task_each() {
             name: "main-a".into(),
             process: "p1".into(),
         };
-        let lease = TaskLease {
+        let lease = Lease {
             token: "k1",
             holder: &holder,
             ttl: Duration::from_secs(60),
@@ -616,7 +616,7 @@ async fn a_free_and_a_moved_claim_send_one_bump_and_a_renewal_and_a_start_none()
             name: "main-a".into(),
             process: "p1".into(),
         };
-        let lease = |token| TaskLease {
+        let lease = |token| Lease {
             token,
             holder: &holder,
             ttl: Duration::from_secs(60),
@@ -731,7 +731,7 @@ async fn the_counts_send_no_bump() {
             name: "gpu-1".into(),
             session: "s1".into(),
         };
-        let lease = TaskLease {
+        let lease = Lease {
             token: "claim-1",
             holder: &helper,
             ttl: Duration::from_secs(60),

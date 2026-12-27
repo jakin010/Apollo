@@ -9,7 +9,8 @@ use apollo_domain::place::Place;
 use apollo_domain::task::{Task, TaskState, WorkClass};
 use apollo_storage::dto::{EndReason, FreeEnd, Freed, PendingEvent};
 use apollo_storage::store::Storage;
-use apollo_storage::{Holder, Lease, TaskLease};
+use apollo_storage::testing::PlantedLease;
+use apollo_storage::{Holder, Lease};
 use tokio::task::JoinHandle;
 
 use super::super::cancel::TRIES;
@@ -458,7 +459,7 @@ async fn cancel_while_the_task_moves(mains: &TwoMains, times: usize) {
         name: "main-c".into(),
         process: "p1".into(),
     };
-    let lease = TaskLease {
+    let lease = Lease {
         token: "moves",
         holder: &holder,
         ttl: LONG,
@@ -553,7 +554,7 @@ async fn a_cancel_or_delete_gives_back_the_places_of_a_task_held_here_that_is_no
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let store = scratch.store();
-        let lease = Lease::new("submitted", NODE, PROCESS, LONG);
+        let lease = PlantedLease::new("submitted", NODE, PROCESS, LONG);
         for id in ["to-cancel", "to-delete"] {
             plant(store.as_ref(), &live, &folders, id, Some(&lease)).await;
         }

@@ -16,12 +16,12 @@ use super::clean_up::{waiting_columns, waiting_from};
 use super::clock::now_ms;
 use crate::dto::{
     CancelAsked, DeletedTask, Finish, Finished, NewJudge, NewTask, RequestMatch, TaskCursor,
-    TaskInput, TaskPage, TaskQuery, TaskSpec, TaskStart,
+    TaskInput, TaskPage, TaskQuery, TaskSpec,
 };
 use crate::error::{Result, StorageError};
 use crate::ext::{InputExt, StoredIntExt, TaskErrorExt, TaskExt, TextOutputExt};
 use crate::store::TaskStore;
-use crate::{Delivery, Fence, Lease, TaskLease};
+use crate::{Delivery, Fence, Lease};
 
 /// A task that a finish may end. Binds the fence's token twice, and whether the
 /// claim must have run out.
@@ -56,27 +56,28 @@ pub(super) const SET_TOMBSTONE: &str = "state = 'deleted',
     place = 'any', queued_at = NULL, progressed = 0, run_on = NULL,
     finished_at = NULL, updated_at = ?";
 
-impl SqliteStorage {
-    /// Stores a new task, its input and its refs in one transaction.
-    async fn insert_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, start: &TaskStart,
-    ) -> Result<()> {
-        let ms = |time: Duration| time.as_millis() as i64;
+#[async_trait]
+impl TaskStore for SqliteStorage {
+    async fn store_task(
+        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
+        lease: Option<&Lease<'_>>,
+    ) -> Result<Duration> {
+        let ends_in = new.ends_in(judge);
+        let state = lease.map_or(TaskState::Queued, |_| TaskState::Processing);
+        let lease_for = lease.map_or(new.head_start, |lease| lease.ttl);
         let ts = SystemTime::now().unix_secs();
-        let finished = start.state.is_terminal().then_some(ts);
         // `BEGIN IMMEDIATE`: no delete of a source lands between the reads of
         // its state and the commit.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(concat!(
             "INSERT INTO tasks
                 (id, kind, owner, request_id, request_hash, state, revision, profile,
-                 metadata_json, attempts, error, threshold_version, claim, claimed_by,
-                 lease_until, pin, created_at, updated_at, finished_at, judge, class,
-                 subject_key_hash, secret_id, place, run_on, started, queued_at, deadline_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
-            // Each sum is `NULL` when `NULL` is bound.
+                 metadata_json, attempts, claim, claimed_by, lease_until, pin, created_at,
+                 updated_at, judge, class, subject_key_hash, secret_id, place, run_on, started,
+                 queued_at, deadline_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ",
             now_ms!(),
-            " + ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+            " + ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
             now_ms!(),
             ", ",
             now_ms!(),
@@ -87,28 +88,24 @@ impl SqliteStorage {
         .bind(task.owner.as_deref())
         .bind(task.request_id.as_deref())
         .bind(task.request_hash.as_deref())
-        .bind(start.state.as_str())
+        .bind(state.as_str())
         .bind(&task.revision)
         .bind(task.profile.as_str())
         .bind(task.metadata_json()?)
-        .bind(i64::from(start.attempts))
-        .bind(task.error.as_ref().map(TaskError::to_json).transpose()?)
-        .bind(task.threshold_version_column()?)
-        .bind(start.claim.as_deref())
-        .bind(start.holder.as_deref())
-        .bind(start.lease_for.map(ms))
-        .bind(start.pin.as_deref())
+        .bind(lease.map(|lease| lease.token))
+        .bind(lease.map(|lease| lease.holder.to_string()))
+        .bind(lease_for.as_millis() as i64)
+        .bind(new.pin.as_deref())
         .bind(ts)
         .bind(ts)
-        .bind(finished)
         .bind(task.judge.as_ref().map(JudgeName::as_str))
         .bind(task.class.as_str())
         .bind(judge.map(|j| j.subject_key_hash.as_str()))
         .bind(judge.map(|j| j.secret_id.as_str()))
-        .bind(&start.place)
-        .bind(start.run_on.as_deref())
-        .bind(start.started)
-        .bind(start.deadline.map(ms))
+        .bind(new.place.to_string())
+        .bind(new.run_on.as_ref().map(ToString::to_string))
+        .bind(lease.is_some())
+        .bind(ends_in.as_millis() as i64)
         .execute(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -147,27 +144,6 @@ impl SqliteStorage {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl TaskStore for SqliteStorage {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<()> {
-        let start = TaskStart::from_task(task, judge, lease, pin);
-        self.insert_task(task, input, judge, &start).await
-    }
-
-    async fn store_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
-        lease: Option<&TaskLease<'_>>,
-    ) -> Result<Duration> {
-        let ends_in = new.ends_in(judge);
-        let start = TaskStart::from_new(new, ends_in, lease);
-        self.insert_task(task, input, judge, &start).await?;
         Ok(ends_in)
     }
 
@@ -280,24 +256,6 @@ impl TaskStore for SqliteStorage {
         rows.into_iter()
             .map(|(state, n)| Ok((state.parse::<TaskState>()?, n.stored()?)))
             .collect()
-    }
-
-    async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool> {
-        if state.is_terminal() {
-            return Err(StorageError::terminal_state(state));
-        }
-        let res = sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ?
-             WHERE id = ? AND state IN ('queued', 'processing') AND (? IS NULL OR claim = ?)",
-        )
-        .bind(state.as_str())
-        .bind(SystemTime::now().unix_secs())
-        .bind(id)
-        .bind(fence.token())
-        .bind(fence.token())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
     }
 
     async fn request_cancel(&self, id: &str) -> Result<CancelAsked> {

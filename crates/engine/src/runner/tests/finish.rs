@@ -9,7 +9,8 @@ use apollo_domain::task::{Task, WorkClass};
 use apollo_domain::{ErrorKind, MediaKind, TaskError, TaskState};
 use apollo_storage::dto::PendingEvent;
 use apollo_storage::store::Storage;
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence};
 
 use super::fixture::{TOKEN, configured, planted, ppm, run, stored, upload, uploads};
 use crate::admission::Admission;
@@ -426,11 +427,10 @@ async fn an_expired_run_that_loses_its_claim_once_it_found_the_cancel_writes_not
                 tokio::time::timeout(Duration::from_secs(30), both_sent)
                     .await
                     .expect("the second finish");
-                let other = Lease::new("other", "node-b", "process-1", Duration::from_secs(60));
-                let taken = inner
-                    .claim_task("t-taken", &other, ClaimMode::Force, Duration::ZERO)
-                    .await;
-                assert!(taken.unwrap().is_some(), "the claim is taken over");
+                let other =
+                    PlantedLease::new("other", "node-b", "process-1", Duration::from_secs(60));
+                let taken = inner.move_plain("t-taken", TOKEN, &other).await;
+                assert!(taken, "the claim is taken over");
                 gate.open();
             }
         );

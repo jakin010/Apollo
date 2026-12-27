@@ -6,7 +6,7 @@ use crate::error::EngineError;
 
 /// A written upload, with the BLAKE3 and size of its bytes. Its file is
 /// removed when it is dropped, unless a task took it over
-/// ([`StagedUpload::keep`]).
+/// ([`Uploads::keep`](super::Uploads::keep)).
 #[derive(Debug)]
 pub struct StagedUpload {
     path: PathBuf,
@@ -77,9 +77,8 @@ impl StagedUpload {
         Ok(())
     }
 
-    /// Leaves the file in place for the task that reads it, which removes it
-    /// when it is done.
-    pub(crate) fn keep(mut self) {
+    /// Leaves the file in place, for [`Uploads::keep`](super::Uploads::keep).
+    pub(super) fn keep(mut self) {
         self.kept = true;
     }
 

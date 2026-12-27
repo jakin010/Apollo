@@ -9,7 +9,7 @@ use apollo_storage::dto::{
     Claim, FreeEnd, Freed, LineQuery, LineStart, NewTask, QueriedLine, TaskInput, WaitingTask,
 };
 use apollo_storage::store::Storage;
-use apollo_storage::{Holder, TaskLease};
+use apollo_storage::{Holder, Lease};
 use async_trait::async_trait;
 use tokio::sync::watch;
 
@@ -340,7 +340,7 @@ pub(super) async fn taken_elsewhere(store: &dyn Storage, id: &str) -> Claim {
         name: OTHER_NODE.into(),
         process: PROCESS.into(),
     };
-    let lease = TaskLease {
+    let lease = Lease {
         token: id,
         holder: &holder,
         ttl: LONG,

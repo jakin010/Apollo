@@ -11,10 +11,10 @@ use apollo_domain::subject::FieldName;
 use apollo_domain::task::{Progress, RunProfile, SkipReason, StepState, Task, TaskKind, TaskState};
 use apollo_domain::value::Value;
 use apollo_policy::testing::full_policy;
+use apollo_storage::StorageError;
 use apollo_storage::dto::{Finish, OwnerScope, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, StorageError};
 
 use super::fixture::{
     NODE, finish_judge, finished, gated, idle, judgement, node, plant, plant_judge, plant_judged,
@@ -503,7 +503,7 @@ async fn a_judge_that_did_not_complete_has_no_judgement_and_a_running_one_its_fi
         for id in ["queued", "running", "failed", "cancelled"] {
             plant_judge(store.as_ref(), id, &revision, &results).await;
         }
-        store.hold_plain("running", Fence::Unchecked).await;
+        store.hold_plain("running").await;
         for (id, state) in [
             ("failed", TaskState::Failed),
             ("cancelled", TaskState::Cancelled),

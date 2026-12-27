@@ -1,6 +1,6 @@
 use apollo_domain::task::Task;
 use apollo_storage::dto::{EndReason, WaitingTask};
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::{Holder, Lease, StorageError};
 
 use super::Scheduler;
 use crate::error::EngineError;
@@ -24,7 +24,7 @@ impl Scheduler {
             name: shared.node.clone(),
             process: shared.process.clone(),
         };
-        let lease = TaskLease {
+        let lease = Lease {
             token: &token,
             holder: &holder,
             ttl: shared.lease_ttl,

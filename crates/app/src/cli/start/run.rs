@@ -183,7 +183,7 @@ impl Run {
         lc.starting(Step::RecoveringTasks);
         // A stop drops only this wait: recovery goes on in a task of its own, and
         // takes nothing once the main stops.
-        let resumed = match lc.unless_stopped(engine.recover()).await {
+        let freed = match lc.unless_stopped(engine.recover()).await {
             None => return lc.stopped_starting(Some(&engine)).await,
             Some(Ok(n)) => n,
             Some(Err(e)) => {
@@ -192,11 +192,8 @@ impl Run {
                 return Err(e).context("recovering tasks");
             }
         };
-        if resumed > 0 {
-            tracing::info!(
-                resumed,
-                "put the tasks of a previous run back into the line"
-            );
+        if freed > 0 {
+            tracing::info!(freed, "put the tasks of a previous run back into the line");
         }
         if tls.is_none() && !addr.ip().is_loopback() {
             tracing::warn!(

@@ -22,10 +22,6 @@ use crate::uploads::Uploads;
 #[derive(Clone)]
 pub(crate) struct Submit {
     pub(super) store: Arc<dyn Storage>,
-    #[cfg_attr(
-        not(any(test, feature = "test-util")),
-        expect(dead_code, reason = "only the test fixture stages through it")
-    )]
     pub(super) uploads: Uploads,
     pub(super) counts: Arc<LineCounts>,
     pub(super) node: String,

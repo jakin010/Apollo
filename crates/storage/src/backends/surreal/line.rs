@@ -30,7 +30,7 @@ use crate::dto::{
 use crate::error::{Result, StorageError};
 use crate::ext::{IndexedResultsExt, InputExt, StoredIntExt, SurrealDatetimeExt, SurrealErrorExt};
 use crate::store::LineStore;
-use crate::{Holder, TaskLease};
+use crate::{Holder, Lease};
 
 /// What entered the line in the last 20 s, in front of `$below`. Every write
 /// that puts a task into the line sets `lease_until` to now or later, so its
@@ -132,7 +132,7 @@ impl SurrealStorage {
     /// Runs `sql`, one of the two takes. A take that conflicts with another
     /// write runs again and then finds what that one left.
     async fn take_if(
-        &self, sql: &'static str, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, sql: &'static str, task: &WaitingTask, lease: &Lease<'_>, started: bool,
         changes: Option<i64>,
     ) -> Result<Option<Claim>> {
         let taken: Option<ClaimRow> = retry_conflicts(|| async {
@@ -164,6 +164,10 @@ impl SurrealStorage {
 
 #[async_trait]
 impl LineStore for SurrealStorage {
+    fn several_mains(&self) -> bool {
+        true
+    }
+
     async fn waiting(&self, query: &LineQuery) -> Result<LineView> {
         let bound = query.latest_bound();
         // The time comes first: a bound taken from it is never behind a task
@@ -231,7 +235,7 @@ impl LineStore for SurrealStorage {
     }
 
     async fn take(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>> {
         let changes = Some(task.changes);
         match self.take_if(TAKE, task, lease, started, changes).await {
@@ -242,7 +246,7 @@ impl LineStore for SurrealStorage {
     }
 
     async fn take_to_end(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>> {
         self.take_if(TAKE_TO_END, task, lease, false, reason.unrunnable_at(task))
             .await
@@ -310,7 +314,7 @@ impl LineStore for SurrealStorage {
         FreeEnd::from_stored(&word)
     }
 
-    async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool> {
+    async fn move_claim(&self, id: &str, token: &str, lease: &Lease<'_>) -> Result<bool> {
         let moved: Option<String> = retry_conflicts(|| async {
             self.db
                 .query(MOVE_CLAIM)

@@ -24,7 +24,7 @@ use apollo_config::{Backend, DatabaseConfig};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind, Url};
 use apollo_storage::StorageError;
 use apollo_storage::dto::TaskInput;
-use apollo_storage::testing::SurrealScratch;
+use apollo_storage::testing::{StorageTestExt, SurrealScratch};
 
 /// The time limit the test runs with.
 const LIMIT: Duration = Duration::from_secs(1);
@@ -36,6 +36,9 @@ enum Mode {
     /// Hold it, keeping the connections open: a host that vanished without
     /// closing them.
     Hold,
+    /// Pass on what the client sends; the server's next answer is dropped, and
+    /// with it the server is down (`Cut`).
+    LoseAnswer,
     /// Close the connections and refuse new ones: a server that's down.
     Cut,
 }
@@ -60,7 +63,7 @@ impl Proxy {
                     refusals.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
-                tokio::spawn(relay(client, upstream.clone(), modes.subscribe()));
+                tokio::spawn(relay(client, upstream.clone(), Arc::clone(&modes)));
             }
         });
         Self {
@@ -90,20 +93,24 @@ impl Proxy {
 }
 
 /// Pass one connection through until either side closes or the mode is `Cut`.
-async fn relay(client: TcpStream, upstream: String, mode: watch::Receiver<Mode>) {
+async fn relay(client: TcpStream, upstream: String, mode: Arc<watch::Sender<Mode>>) {
     let Ok(server) = TcpStream::connect(&upstream).await else {
         return;
     };
     let (client_read, client_write) = client.into_split();
     let (server_read, server_write) = server.into_split();
     tokio::select! {
-        _ = pump(client_read, server_write, mode.clone()) => {}
-        _ = pump(server_read, client_write, mode) => {}
+        _ = pump(client_read, server_write, mode.subscribe(), None) => {}
+        _ = pump(server_read, client_write, mode.subscribe(), Some(&mode)) => {}
     }
 }
 
-/// Copy `from` to `to`, holding the bytes while the mode is `Hold`.
-async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut mode: watch::Receiver<Mode>) {
+/// Copy `from` to `to`, holding the bytes while the mode is `Hold`. With
+/// `answers`, the mode's sender, `from` is the server.
+async fn pump(
+    mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut mode: watch::Receiver<Mode>,
+    answers: Option<&watch::Sender<Mode>>,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if !open(&mut mode).await {
@@ -115,6 +122,12 @@ async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut mode: watch::
                     Ok(0) | Err(_) => return,
                     Ok(n) => n,
                 };
+                if let Some(mode) = answers
+                    && *mode.borrow() == Mode::LoseAnswer
+                {
+                    mode.send_replace(Mode::Cut);
+                    return;
+                }
                 if !open(&mut mode).await || to.write_all(&buf[..n]).await.is_err() {
                     return;
                 }
@@ -125,11 +138,11 @@ async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, mut mode: watch::
     }
 }
 
-/// Wait while the mode is `Hold`: true once it's `Forward`, false on `Cut`.
+/// Wait while the mode is `Hold`: false on `Cut`, else true.
 async fn open(mode: &mut watch::Receiver<Mode>) -> bool {
     loop {
         match *mode.borrow_and_update() {
-            Mode::Forward => return true,
+            Mode::Forward | Mode::LoseAnswer => return true,
             Mode::Cut => return false,
             Mode::Hold => {}
         }
@@ -206,7 +219,7 @@ async fn opening_times_out_and_calls_wait_out_an_outage() {
             }));
             let write = tokio::spawn({
                 let (store, task, input) = (store.clone(), task.clone(), input.clone());
-                async move { store.create_task(&task, &input, None, None, None).await }
+                async move { store.plant_task(&task, &input, None, None, None).await }
             });
             tokio::time::sleep(LIMIT * 2).await;
             assert!(!write.is_finished(), "the write didn't wait for the server");
@@ -219,6 +232,54 @@ async fn opening_times_out_and_calls_wait_out_an_outage() {
             let stored = store.get_task(&task.id).await.unwrap();
             assert_eq!(stored.map(|t| t.id), Some(task.id.clone()));
             assert_eq!(store.task_input(&task.id).await.unwrap(), Some(input));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_stored_without_an_answer_is_told_from_one_that_was_refused() {
+    let Some(scratch) = SurrealScratch::create_empty().await else {
+        return;
+    };
+    scratch
+        .remove_after(async {
+            let mut surrealdb = scratch.config();
+            let Some(upstream) = surrealdb.url.strip_prefix("ws://") else {
+                eprintln!("skipping: the outage test needs a ws:// APOLLO_TEST_SURREAL_URL");
+                return;
+            };
+            let upstream = upstream.split('/').next().unwrap().to_string();
+            let proxy = Proxy::start(upstream).await;
+            // Over HTTP a call fails while the server is down, so the look for
+            // the task after the lost answer does too.
+            surrealdb.url = format!("http://{}", proxy.addr);
+            let config = DatabaseConfig {
+                backend: Backend::Surrealdb,
+                surrealdb: Some(surrealdb),
+                ..Default::default()
+            };
+            let store = apollo_storage::store::open(&config).await.unwrap();
+            let task =
+                |id: &str| Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
+            let input = TaskInput::new(Input::Text("a text".into()));
+
+            proxy.set(Mode::LoseAnswer);
+            let landed = task("landed");
+            let stored = store.plant_task(&landed, &input, None, None, None);
+            let (lost, _) = timed(Duration::from_secs(5), stored).await;
+            assert!(matches!(lost, Err(StorageError::Unanswered(_))), "{lost:?}");
+            proxy.set(Mode::Forward);
+            assert!(store.get_task("landed").await.unwrap().is_some());
+
+            // Refused by a server that answers.
+            let again = store.plant_task(&landed, &input, None, None, None).await;
+            assert!(
+                matches!(again, Err(StorageError::TaskExists(_))),
+                "{again:?}"
+            );
+            let other = task("other");
+            let stored = store.plant_task(&other, &input, None, None, None);
+            stored.await.unwrap();
         })
         .await;
 }

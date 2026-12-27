@@ -1,11 +1,10 @@
-//! Which index each read of the line, of the clean-up and of today's claims
-//! uses.
+//! Which index each read of the line, of the clean-up and by state uses.
 
 use super::{Raw, on_every_backend};
 
 /// Reads on SQLite and on SurrealDB, each after what its plan has to say: the
 /// index, and the columns or values looked up in it.
-const PLANS: [([&str; 2], &str, [&str; 2], &str); 13] = [
+const PLANS: [([&str; 2], &str, [&str; 2], &str); 11] = [
     (
         ["idx_tasks_line ", "(place=? AND class=? AND (queued_at,id)>"],
         "SELECT id FROM tasks WHERE state = 'queued' AND place = 'any' AND class = 'bulk'
@@ -70,28 +69,7 @@ const PLANS: [([&str; 2], &str, [&str; 2], &str); 13] = [
         ["tasks_judge", "['spam', 'queued']"],
         "SELECT key FROM tasks WHERE judge = 'spam' AND state = 'queued'",
     ),
-    // Today's reads by state alone: what a claim may take, the counts, the
-    // purge and a list.
-    (
-        ["idx_tasks_", "(state=?)"],
-        "SELECT id FROM tasks
-         WHERE state IN ('queued', 'processing') AND (claim IS NULL OR lease_until < 1)
-            AND (cancel_requested != 0 OR pin IS NULL OR pin = 'a' OR lease_until < 1)
-         ORDER BY created_at, id LIMIT 8",
-        ["tasks_", "['processing']"],
-        "SELECT key, created_at FROM tasks
-         WHERE state IN ['queued', 'processing']
-            AND (claim = NONE OR (lease_until != NONE AND lease_until < time::now()))
-            AND (cancel_requested = true OR pin = NONE OR pin = 'a'
-                 OR (lease_until != NONE AND lease_until < time::now() - 1m))
-         ORDER BY created_at, key LIMIT 8",
-    ),
-    (
-        ["idx_tasks_", "(state=?)"],
-        "SELECT id FROM tasks WHERE state IN ('queued', 'processing') AND claim IS NULL",
-        ["tasks_", "['processing']"],
-        "SELECT key FROM tasks WHERE state IN ['queued', 'processing'] AND claim = NONE",
-    ),
+    // The reads by state alone: the counts, the purge and a list.
     (
         ["idx_tasks_", "COVERING INDEX"],
         "SELECT state, COUNT(*) FROM tasks GROUP BY state",
@@ -117,7 +95,7 @@ const PLANS: [([&str; 2], &str, [&str; 2], &str); 13] = [
 ];
 
 #[tokio::test]
-async fn every_read_of_the_line_the_clean_up_and_todays_claims_uses_an_index() {
+async fn every_read_of_the_line_of_the_clean_up_and_by_state_uses_an_index() {
     on_every_backend(|backend| async move {
         for (sqlite_uses, sqlite, surreal_uses, surreal) in PLANS {
             let (uses, plan) = match &backend.raw {

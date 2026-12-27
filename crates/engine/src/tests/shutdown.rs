@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::place::Place;
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{FreeEnd, Freed};
 
 use crate::lifecycle::{Engine, Lifecycle, Phase, Step};
 use crate::testing::config::{CLASSIFY, config_in};
@@ -20,19 +21,16 @@ use crate::testing::{ppm, wait_within};
 
 const WAIT: Duration = Duration::from_secs(60);
 
-/// The pin's grace a claim in these tests is sent with: no pin lapses.
-const GRACE: Duration = Duration::from_secs(600);
-
 const NODE: &str = "node-a";
 
 /// The claim of this node's process that crashed while running the task.
-fn crashed() -> Lease<'static> {
-    Lease::new("crashed", NODE, "process-0", WAIT)
+fn crashed() -> PlantedLease<'static> {
+    PlantedLease::new("crashed", NODE, "process-0", WAIT)
 }
 
 /// A claim another process takes after the stop.
-fn later() -> Lease<'static> {
-    Lease::new("later", "node-b", "process-1", WAIT)
+fn later() -> PlantedLease<'static> {
+    PlantedLease::new("later", "node-b", "process-1", WAIT)
 }
 
 fn config(folders: &TinyFolders, scratch: &Scratch) -> Config {
@@ -44,7 +42,7 @@ fn config(folders: &TinyFolders, scratch: &Scratch) -> Config {
 /// Stores the handle's plan `classify` as a revision, and the task `id`
 /// running it over an image staged in the handle's upload folder, claimed
 /// with `lease` (none: nobody holds it).
-async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: Option<&Lease<'_>>) {
+async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: Option<&PlantedLease<'_>>) {
     let plan = engine.live().catalog.plan("classify").unwrap().unwrap();
     let bytes = serde_json::to_vec(&plan).unwrap();
     let revision = blake3::hash(&bytes).to_hex().to_string();
@@ -80,20 +78,20 @@ async fn shutdown_hands_back_only_its_own_claims() {
         // Its own was handed back: taking it counts no attempt.
         assert_eq!(
             inner
-                .claim_task("mine", &later(), ClaimMode::Force, GRACE)
+                .take_plain("mine", &later())
                 .await
-                .unwrap()
                 .map(|claim| claim.attempts),
             Some(0),
             "{name}"
         );
-        inner.hold_plain("mine", Fence::Claim(later().token)).await;
-        // Not its claim: still the crash's, so taking it over counts one.
+        // Not its claim: still the crash's, so freeing it counts one.
+        let dropped = Freed::dropped(Place::Any);
+        let end = inner.free("theirs", crashed().token, &dropped).await;
+        assert_eq!(end.unwrap(), FreeEnd::Freed, "{name}");
         assert_eq!(
             inner
-                .claim_task("theirs", &later(), ClaimMode::Force, GRACE)
+                .take_plain("theirs", &later())
                 .await
-                .unwrap()
                 .map(|claim| claim.attempts),
             Some(1),
             "{name}"
@@ -160,12 +158,11 @@ async fn a_stop_during_recovery_hands_back_the_claim_it_was_making() {
         gate.release_call();
         inspect.idle().await;
         assert_eq!(inspect.in_flight(), 0, "answer held: {hold_answer}");
-        let next = Lease::new("next", "node-b", "process-1", WAIT);
+        let next = PlantedLease::new("next", "node-b", "process-1", WAIT);
         assert_eq!(
             inner
-                .claim_task("t", &next, ClaimMode::Force, GRACE)
+                .take_plain("t", &next)
                 .await
-                .unwrap()
                 .map(|claim| claim.attempts),
             Some(1),
             "only the crash counts an attempt (answer held: {hold_answer})"

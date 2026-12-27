@@ -205,7 +205,7 @@ async fn deleting_a_video_task_leaves_no_cached_result_of_its_frame_texts() {
             retries: 0,
         };
         let unchecked = Fence::Unchecked;
-        store.hold_plain("clip", unchecked).await;
+        store.hold_plain("clip").await;
         assert!(
             store
                 .write_batch("clip", unchecked, &[(slot, read)])

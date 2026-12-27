@@ -3,7 +3,7 @@ use surrealdb::types::SurrealValue;
 use crate::dto::Claim;
 use crate::error::{Result, StorageError};
 
-/// A claimed task, as `claim_task` returns it.
+/// A claimed task, as a take returns it.
 #[derive(SurrealValue)]
 pub(in crate::backends::surreal) struct ClaimRow {
     pub(in crate::backends::surreal) attempts: i64,

@@ -9,8 +9,8 @@ use apollo_config::Config;
 use apollo_domain::TaskState;
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finished};
 
 use crate::lifecycle::{Engine, Lifecycle};
 use crate::testing::config::{CLASSIFY, config_in};
@@ -60,7 +60,7 @@ fn engine(
 async fn finished_before(store: &dyn Storage, delivery: Delivery<'_>) {
     store.put_revision("rev-1", b"{}").await.unwrap();
     let task = Task::new("t", TaskKind::Classify, "rev-1", RunProfile::Normal, None);
-    let lease = Lease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
+    let lease = PlantedLease::new(TOKEN, "gone-node", "p1", Duration::from_secs(60));
     let input = Input::Text("some text".into());
     store.create_plain(&task, input, Some(&lease)).await;
     let finished = store

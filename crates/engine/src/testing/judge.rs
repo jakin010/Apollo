@@ -12,7 +12,7 @@ use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::dto::{NewJudge, NewTask, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, TaskLease};
+use apollo_storage::{Delivery, Fence, Finished, Lease};
 
 use super::{WAIT, offline_engine_with_secret, wait_within};
 use crate::lifecycle::{Engine, Lifecycle};
@@ -22,8 +22,7 @@ use crate::webhook::WebhookSink;
 /// judge) over one field, held with `lease` (none: it waits). Its
 /// policy `revision` is not stored.
 pub(crate) async fn plant_judge(
-    store: &dyn Storage, id: &str, judge: Option<&str>, revision: &str,
-    lease: Option<&TaskLease<'_>>,
+    store: &dyn Storage, id: &str, judge: Option<&str>, revision: &str, lease: Option<&Lease<'_>>,
 ) {
     let task = Task {
         judge: judge.map(|name| name.parse().unwrap()),
@@ -68,7 +67,7 @@ pub(crate) async fn plant_source(
     store.create_plain(&task, input, None).await;
     match state {
         TaskState::Queued => {}
-        TaskState::Processing => store.hold_plain(id, Fence::Unchecked).await,
+        TaskState::Processing => store.hold_plain(id).await,
         TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
             let finished = store
                 .finish_plain(id, state, None, Fence::Unchecked, Delivery::Off)

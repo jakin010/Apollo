@@ -7,8 +7,8 @@ use apollo_domain::task::{Basis, Input, RunProfile, SkipReason, StepState, Task,
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_domain::{TaskError, TaskState};
 use apollo_storage::dto::Update;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Fence, Lease, StorageError};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Fence, StorageError};
 
 use super::deletes::plant_output;
 use super::judges::race;
@@ -17,8 +17,8 @@ use super::{Backend, Raw, on_every_backend};
 
 pub(crate) const TOKEN: &str = "claim-1";
 
-pub(crate) fn lease(token: &str) -> Lease<'_> {
-    Lease {
+pub(crate) fn lease(token: &str) -> PlantedLease<'_> {
+    PlantedLease {
         token,
         node: "node-a",
         process: "p1",
@@ -554,11 +554,8 @@ async fn a_new_holder_reads_back_the_slots_finished_before_the_takeover() {
                 .unwrap()
         );
 
-        let taken = store
-            .claim_task("t1", &lease("claim-2"), ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(taken.is_some(), "{}", backend.name);
+        let taken = store.move_plain("t1", TOKEN, &lease("claim-2")).await;
+        assert!(taken, "{}", backend.name);
 
         // The first holder writes nothing any more.
         let stale = [
@@ -682,16 +679,17 @@ async fn a_takeover_racing_a_batch_leaves_it_all_or_nothing() {
         let other = lease("claim-2");
         let (written, taken) = tokio::join!(
             store.write_batch("t1", Fence::Claim(TOKEN), &batch),
-            store.claim_task("t1", &other, ClaimMode::Force, Duration::ZERO),
+            store.move_plain("t1", TOKEN, &other),
         );
-        assert!(taken.unwrap().is_some(), "{}", backend.name);
+        assert!(taken, "{}", backend.name);
+        // The takeover is a change of its own.
         let stored = store.results("t1").await.unwrap().len();
         if written.unwrap() {
             assert_eq!(stored, 20, "{}", backend.name);
-            assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
+            assert_eq!(changes(&backend, "t1").await.0, 2, "{}", backend.name);
         } else {
             assert_eq!(stored, 0, "{}", backend.name);
-            assert_eq!(changes(&backend, "t1").await.0, 0, "{}", backend.name);
+            assert_eq!(changes(&backend, "t1").await.0, 1, "{}", backend.name);
         }
     })
     .await;

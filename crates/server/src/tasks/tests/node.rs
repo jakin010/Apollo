@@ -24,8 +24,8 @@ use apollo_proto::tasks_server::Tasks;
 use apollo_proto::{self as pb, CancelTaskRequest};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
-use apollo_storage::{Delivery, Fence, Finished, Lease};
+use apollo_storage::testing::{PlantedLease, SqliteScratch, StorageTestExt, SurrealScratch};
+use apollo_storage::{Delivery, Fence, Finished};
 use tonic::{Request, Response, Status};
 
 use crate::tasks::TasksService;
@@ -384,7 +384,7 @@ impl Node {
             fallback: None,
         });
         let token = uuid::Uuid::new_v4().to_string();
-        let lease = Lease::new(&token, "elsewhere", "p", Duration::from_secs(3600));
+        let lease = PlantedLease::new(&token, "elsewhere", "p", Duration::from_secs(3600));
         self.store.create_plain(&task, input, Some(&lease)).await;
         let updates: Vec<(Slot, Update)> = results
             .iter()

@@ -16,8 +16,8 @@ use apollo_domain::value::{Classification, Prediction, Value};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::dto::Update;
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Holder, Lease, TaskLease, TaskSpec};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Fence, Holder, Lease, TaskSpec};
 
 use crate::error::EngineError;
 use crate::runner::cache::ContentCache;
@@ -38,16 +38,16 @@ static HOLDER: LazyLock<Holder> = LazyLock::new(|| Holder::Main {
 });
 
 /// [`lease`], as a task is stored with it.
-pub(super) fn held() -> TaskLease<'static> {
-    TaskLease {
+pub(super) fn held() -> Lease<'static> {
+    Lease {
         token: TOKEN,
         holder: &HOLDER,
         ttl: Duration::from_secs(60),
     }
 }
 
-pub(super) fn lease() -> Lease<'static> {
-    Lease {
+pub(super) fn lease() -> PlantedLease<'static> {
+    PlantedLease {
         token: TOKEN,
         node: "node-a",
         process: "p1",

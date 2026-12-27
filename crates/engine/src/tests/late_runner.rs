@@ -13,7 +13,7 @@ use apollo_domain::{Input, MediaKind};
 use apollo_storage::dto::{FreeEnd, Freed, LineQuery, LineStart, QueriedLine, Update};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, Holder, TaskLease};
+use apollo_storage::{Delivery, Fence, Finished, Holder, Lease};
 
 use crate::lifecycle::Engine;
 use crate::testing::config::{CLASSIFY, config_in};
@@ -81,7 +81,7 @@ async fn a_late_run_leaves_its_task_and_results_as_the_node_that_took_it_over_fi
             name: "node-b".into(),
             process: "process-1".into(),
         };
-        let other = TaskLease {
+        let other = Lease {
             token: "other",
             holder: &holder,
             ttl: WAIT,

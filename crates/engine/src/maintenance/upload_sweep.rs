@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use apollo_storage::StorageError;
@@ -20,10 +19,6 @@ pub(crate) struct UploadSweep {
     uploads: Uploads,
     /// The name of this main, to which its uploads are tied.
     main: String,
-    /// Uploads this main has seen an unfinished task of its own read: the later
-    /// sweeps remove only these, so the uploads of another main sharing the
-    /// folder are left alone, also one with another database.
-    known: Mutex<HashSet<PathBuf>>,
 }
 
 impl UploadSweep {
@@ -31,12 +26,7 @@ impl UploadSweep {
         Self {
             uploads,
             main: main.into(),
-            known: Mutex::default(),
         }
-    }
-
-    pub(super) fn known(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The sweep at startup: removes every file in the folder older than an
@@ -64,14 +54,15 @@ impl UploadSweep {
         }
     }
 
-    /// The hourly sweep: removes the uploads this main has seen a task of its
-    /// own read that are older than an hour and that no unfinished one reads any
-    /// more: those of a task that finished or was deleted, also through
-    /// another main. Every other file is left alone, and all of them when the
-    /// database can't name those that are read.
+    /// The hourly sweep: removes the uploads that this main stored a task for or
+    /// saw one read ([`Uploads::known`]), once they are older than an hour and no
+    /// unfinished task reads them any more: those of a task that finished or was
+    /// deleted, also through another main. Every other file is left alone, and
+    /// all of them when the database can't name those that are read.
     pub(crate) async fn sweep_own(&self, store: &dyn Storage) {
-        // Read before the files are looked at: an upload is stored with its
-        // task, so one still needed is found here.
+        // First what may go, then what is still read: an upload is noted once its
+        // task is stored, so one still needed is found in the read.
+        let known: Vec<PathBuf> = self.uploads.known().iter().cloned().collect();
         let keep = match self.own_uploads(store).await {
             Ok(keep) => keep,
             Err(e) => {
@@ -79,7 +70,6 @@ impl UploadSweep {
                 return;
             }
         };
-        let known: Vec<PathBuf> = self.known().iter().cloned().collect();
         let swept = tokio::task::spawn_blocking(move || Self::sweep_paths(known, &keep)).await;
         let (removed, gone) = match swept {
             Ok(swept) => swept,
@@ -88,7 +78,7 @@ impl UploadSweep {
                 return;
             }
         };
-        let mut known = self.known();
+        let mut known = self.uploads.known();
         for path in &gone {
             known.remove(path);
         }
@@ -133,7 +123,7 @@ impl UploadSweep {
     /// own.
     async fn own_uploads(&self, store: &dyn Storage) -> Result<HashSet<PathBuf>, StorageError> {
         let uploads = self.staged(store.uploads_of(&self.main).await?);
-        self.known().extend(uploads.iter().cloned());
+        self.uploads.known().extend(uploads.iter().cloned());
         Ok(uploads)
     }
 

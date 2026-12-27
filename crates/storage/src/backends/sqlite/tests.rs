@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use apollo_config::SqliteConfig;
 use apollo_domain::SystemTimeExt;
+use apollo_domain::place::Place;
 use apollo_domain::slot::{Slot, Unit};
 use apollo_domain::task::{Input, RunProfile, StepState, Task, TaskKind, Url};
 use apollo_domain::value::{Classification, Prediction, Sample, Value};
@@ -21,13 +22,13 @@ use super::counts::{
 };
 use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
 use super::result::MARK_CHANGED;
-use crate::dto::{ClaimQuery, Held, TaskInput, Update};
+use crate::dto::{FreeEnd, Freed, TaskInput, Update};
 use crate::store::{
-    BlocklistStore, CacheStore, LeaseStore, LineStore, OutboxStore, ResultStore, SampleStore,
-    TaskInputStore, TaskStore,
+    BlocklistStore, CacheStore, LineStore, OutboxStore, ResultStore, SampleStore, TaskInputStore,
+    TaskStore,
 };
-use crate::testing::StorageTestExt;
-use crate::{ClaimMode, Delivery, Fence, Finish, Finished, Lease};
+use crate::testing::{PlantedLease, StorageTestExt};
+use crate::{Delivery, Fence, Finish, Finished};
 
 /// A database file, removed with the returned directory.
 fn temp_config() -> (tempfile::TempDir, SqliteConfig) {
@@ -47,8 +48,8 @@ async fn migrated(config: &SqliteConfig) -> SqliteStorage {
     store
 }
 
-fn lease(token: &str) -> Lease<'_> {
-    Lease {
+fn lease(token: &str) -> PlantedLease<'_> {
+    PlantedLease {
         token,
         node: "n",
         process: "p",
@@ -63,11 +64,11 @@ fn image_input() -> TaskInput {
     }))
 }
 
-/// Creates the queued task `id`, claimed with `token`.
+/// Creates the task `id`, claimed with `token`.
 async fn create(store: &SqliteStorage, id: &str, token: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
     store
-        .create_task(&task, &image_input(), None, Some(&lease(token)), None)
+        .plant_task(&task, &image_input(), None, Some(&lease(token)), None)
         .await
         .unwrap();
 }
@@ -152,7 +153,7 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
 
     // Round-trips, with the fallback URL; no results until a run writes them.
     let task = store.get_task("task-1").await.unwrap().unwrap();
-    assert_eq!(task.state, TaskState::Queued);
+    assert_eq!(task.state, TaskState::Processing);
     assert!(task.results.is_empty());
     assert_eq!(
         store.task_input("task-1").await.unwrap(),
@@ -160,7 +161,6 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
     );
 
     // A finished step and a scan checkpoint, under the claim.
-    store.hold_plain("task-1", Fence::Claim("first")).await;
     let general = slot("general");
     assert!(
         store
@@ -191,36 +191,22 @@ async fn a_task_runs_from_create_to_purge_and_resumes_after_a_restart() {
             .await
             .unwrap()
     );
-    assert!(
-        store
-            .set_task_state("task-1", TaskState::Processing, Fence::Claim("first"))
-            .await
-            .unwrap()
-    );
 
     // The process stops without handing its claim back; the next one opens
-    // the same file and takes the task over, counting an attempt.
+    // the same file, frees the claim and takes the task.
     drop(store);
     let store = migrated(&config).await;
-    let claimable = store
-        .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
-        .await
-        .unwrap();
+    let held = store.held_by_mains().await.unwrap();
     assert_eq!(
-        claimable
-            .iter()
-            .map(|c| (c.id.as_str(), c.state))
-            .collect::<Vec<_>>(),
-        [("task-1", TaskState::Processing)]
+        held.iter().map(|claim| &*claim.task_id).collect::<Vec<_>>(),
+        ["task-1"]
     );
-    assert_eq!(
-        store
-            .claim_task("task-1", &lease("second"), ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap()
-            .map(|claim| claim.attempts),
-        Some(1)
-    );
+    let dropped = Freed::dropped(Place::Any);
+    let end = store.free("task-1", "first", &dropped).await.unwrap();
+    assert_eq!(end, FreeEnd::Freed);
+    // What it stored is progress, so the crash isn't counted.
+    let claim = store.take_plain("task-1", &lease("second")).await;
+    assert_eq!(claim.map(|claim| claim.attempts), Some(0));
     // The run before the restart is read back.
     assert_eq!(
         store.results("task-1").await.unwrap(),
@@ -365,12 +351,6 @@ async fn a_cancel_applies_only_to_an_active_task() {
     // Requested on an unfinished task: its run sees it and finishes it.
     assert!(store.request_cancel("task-1").await.unwrap().is_stored());
     assert!(store.request_cancel("task-1").await.unwrap().is_stored());
-    let claimable = store
-        .claimable_tasks(&ClaimQuery::new(ClaimMode::Force, "n", Duration::ZERO, 100))
-        .await
-        .unwrap();
-    assert_eq!(claimable[0].state, TaskState::Cancelled);
-    store.hold_plain("task-1", Fence::Claim("t1")).await;
     assert_eq!(
         store
             .finish_task(
@@ -401,7 +381,6 @@ async fn a_cancel_applies_only_to_an_active_task() {
 
     // A finished task is never marked.
     create(&store, "task-2", "t2").await;
-    store.hold_plain("task-2", Fence::Claim("t2")).await;
     assert_eq!(
         store
             .finish_task(
@@ -416,54 +395,8 @@ async fn a_cancel_applies_only_to_an_active_task() {
     );
     assert!(!store.request_cancel("task-2").await.unwrap().is_stored());
     assert_eq!(state(&store, "task-2").await, TaskState::Completed);
-    assert!(
-        !store
-            .set_task_state("task-2", TaskState::Processing, Fence::Unchecked)
-            .await
-            .unwrap()
-    );
+    assert!(!store.start("task-2", "t2").await.unwrap());
     assert!(!store.request_cancel("missing").await.unwrap().is_stored());
-}
-
-#[tokio::test]
-async fn only_a_claim_never_handed_back_counts_an_attempt() {
-    let (_dir, config) = temp_config();
-    let store = migrated(&config).await;
-    create(&store, "task-1", "first").await;
-    let claim = async |token| {
-        store
-            .claim_task("task-1", &lease(token), ClaimMode::Force, Duration::ZERO)
-            .await
-            .unwrap()
-            .map(|claim| claim.attempts)
-    };
-
-    // The first run crashed: its claim was never handed back.
-    assert_eq!(claim("second").await, Some(1));
-    // A graceful stop hands it back: the next claim counts nothing.
-    let held = Held {
-        task_id: "task-1".into(),
-        token: "second".into(),
-    };
-    assert_eq!(store.release_claims(&[held]).await.unwrap(), 1);
-    assert_eq!(claim("third").await, Some(1));
-    assert_eq!(store.get_task("task-1").await.unwrap().unwrap().attempts, 1);
-
-    // A finished task isn't claimed.
-    store.hold_plain("task-1", Fence::Claim("third")).await;
-    assert_eq!(
-        store
-            .finish_task(
-                "task-1",
-                Fence::Claim("third"),
-                Delivery::Off,
-                &Finish::new(TaskState::Completed)
-            )
-            .await
-            .unwrap(),
-        Finished::Written
-    );
-    assert_eq!(claim("fourth").await, None);
 }
 
 #[tokio::test]
@@ -553,12 +486,12 @@ async fn an_untied_local_file_is_tied_to_the_main_that_opens_the_file_also_after
         let task = Task::new(id, TaskKind::Classify, "r", RunProfile::Normal, None);
         let claim = (id == "claimed").then(|| lease("claim-1"));
         store
-            .create_task(&task, &TaskInput::new(input), None, claim.as_ref(), pin)
+            .plant_task(&task, &TaskInput::new(input), None, claim.as_ref(), pin)
             .await
             .unwrap();
     }
     let done = Finish::new(TaskState::Completed);
-    store.hold_plain("finished", Fence::Unchecked).await;
+    store.hold_plain("finished").await;
     let finished = store.finish_task("finished", Fence::Unchecked, Delivery::Off, &done);
     assert_eq!(finished.await.unwrap(), Finished::Written);
     // Form 1 has no number.

@@ -48,9 +48,9 @@ pub(crate) struct Live {
     pub(crate) max_pixels: Option<u64>,
     /// Soft memory cap in bytes (see [`crate::limits::memory`]); `None` disables it.
     pub(crate) max_memory_bytes: Option<u64>,
-    /// Max interactive tasks in flight before submissions are rejected; `0` = off.
+    /// Max interactive tasks waiting before submissions are rejected; `0` = off.
     pub(crate) max_pending: usize,
-    /// Max bulk tasks in flight before bulk work is rejected; `0` = off.
+    /// Max bulk tasks waiting before bulk work is rejected; `0` = off.
     pub(crate) max_pending_bulk: usize,
     /// 1 for the startup config, then one more per reload.
     pub(crate) generation: u64,

@@ -14,7 +14,7 @@ use apollo_domain::task::{RunProfile, StepResult, StepState, Task, TaskKind, Wor
 use apollo_domain::{Input, MediaKind, TaskError, TaskState};
 use apollo_storage::dto::{FreeEnd, Freed, NewJudge, NewTask, TaskInput, Update, WaitingTask};
 use apollo_storage::store::Storage;
-use apollo_storage::{Fence, Holder, TaskLease};
+use apollo_storage::{Fence, Holder, Lease};
 
 use super::super::clean_up::CleanUp;
 use super::super::own_node::OwnNode;
@@ -241,7 +241,7 @@ pub(super) fn helper() -> Holder {
 
 /// `holder` takes the task and begins. The token is the id.
 pub(super) async fn hold(store: &dyn Storage, id: &str, holder: &Holder) {
-    let lease = TaskLease {
+    let lease = Lease {
         token: id,
         holder,
         ttl: LEASE,

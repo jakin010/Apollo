@@ -137,7 +137,7 @@ async fn a_failed_preload_counts_as_attempted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resumed_tasks_past_the_limit_count_as_full_load() {
+async fn waiting_tasks_past_the_limit_count_as_full_load() {
     let folders = folders();
     let scratch = Scratch::sqlite().await;
     let limits = |max_pending: usize| {

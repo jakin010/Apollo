@@ -10,7 +10,7 @@ use apollo_storage::dto::{
     EndReason, Finish, Finished, Found, FoundCursor, FreeEnd, Freed, HeldClaim, LapsedTask,
     NewTask, NodeKind, OverdueTask, TiedTask, WaitingKind, WaitingTask,
 };
-use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
+use apollo_storage::{Delivery, Fence, Holder, Lease, StorageError};
 
 use super::judges::{judge_task, new_judge};
 use super::line::{
@@ -94,7 +94,7 @@ async fn each_clean_up_read_finds_its_tasks_and_no_others() {
             name: "gpu-1".into(),
             session: "s1".into(),
         };
-        let by_helper = TaskLease {
+        let by_helper = Lease {
             token: "k2",
             holder: &helper,
             ttl: TTL,

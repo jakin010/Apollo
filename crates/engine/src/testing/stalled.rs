@@ -15,18 +15,18 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    CancelAsked, Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found,
-    FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion,
-    NewJudge, NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch,
-    SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask,
-    Update, WaitingCount, WaitingKind, WaitingTask,
+    CancelAsked, Claim, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor, FreeEnd,
+    Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge, NewTask, Node,
+    OverdueTask, OwnerScope, PendingEvent, Renewed, RequestMatch, SeenNode, SharedKey, SourceHead,
+    SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update, WaitingCount,
+    WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
-    OutboxStore, ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore,
-    SubjectStore, TaskInputStore, TaskRefStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LineStore, NodeStore, OutboxStore,
+    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
+    TaskInputStore, TaskRefStore, TaskStore,
 };
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError, TaskLease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
 /// A store whose every call waits while its [`StallGate`] is shut, as when the
 /// database is unreachable, and goes through once it opens. Everything goes to
@@ -45,6 +45,8 @@ struct Gate {
     lines: std::sync::Mutex<Vec<String>>,
     /// See [`StallGate::land_late`].
     late: std::sync::atomic::AtomicBool,
+    /// See [`StallGate::lose_answer_of_store`].
+    store_answer_lost: std::sync::atomic::AtomicBool,
     /// What every `waiting` asked for.
     looks: std::sync::Mutex<Vec<LineQuery>>,
     /// Shut the gate once this call has run, holding its answer or not (see
@@ -99,7 +101,7 @@ impl StallGate {
         std::mem::take(&mut *self.0.looks.lock().unwrap())
     }
     /// Shut the gate as soon as the next `call` (a [`Storage`] method, by
-    /// name, such as `"claim_task"`) has run on `inner`: the calls after it
+    /// name, such as `"store_task"`) has run on `inner`: the calls after it
     /// wait. With `hold_answer` its own answer waits too, as when a write
     /// lands but its answer is late.
     pub fn shut_after(&self, call: &'static str, hold_answer: bool) {
@@ -123,6 +125,12 @@ impl StallGate {
     /// waiting for it, as one on its way to the database does.
     pub fn land_late(&self) {
         self.0.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The next `store_task` lands, and then the connection breaks before its
+    /// answer.
+    pub fn lose_answer_of_store(&self) {
+        let lost = &self.0.store_answer_lost;
+        lost.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     /// Lets every held call through.
     pub fn release_call(&self) {
@@ -198,6 +206,7 @@ impl Stalled {
             open,
             lines: std::sync::Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
+            store_answer_lost: std::sync::atomic::AtomicBool::new(false),
             looks: std::sync::Mutex::default(),
             shut_after: std::sync::Mutex::new(None),
             held_calls: tokio::sync::watch::channel(Vec::new()).0,
@@ -277,25 +286,22 @@ impl Stalled {
 
 #[async_trait::async_trait]
 impl TaskStore for Stalled {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<(), StorageError> {
-        self.call(
-            "create_task",
-            self.inner.create_task(task, input, judge, lease, pin),
-        )
-        .await
-    }
     async fn store_task(
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
-        lease: Option<&TaskLease<'_>>,
+        lease: Option<&Lease<'_>>,
     ) -> Result<Duration, StorageError> {
-        self.call(
-            "store_task",
-            self.inner.store_task(task, input, judge, new, lease),
-        )
-        .await
+        let stored = self
+            .call(
+                "store_task",
+                self.inner.store_task(task, input, judge, new, lease),
+            )
+            .await;
+        let lost = &self.gate.store_answer_lost;
+        if lost.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            stored?;
+            return Err(StorageError::Unanswered("Connection reset".into()));
+        }
+        stored
     }
     async fn get_task(&self, id: &str) -> Result<Option<Task>, StorageError> {
         self.call("get_task", self.inner.get_task(id)).await
@@ -315,15 +321,6 @@ impl TaskStore for Stalled {
     async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>, StorageError> {
         self.call("count_tasks_by_state", self.inner.count_tasks_by_state())
             .await
-    }
-    async fn set_task_state(
-        &self, id: &str, state: TaskState, fence: Fence<'_>,
-    ) -> Result<bool, StorageError> {
-        self.call(
-            "set_task_state",
-            self.inner.set_task_state(id, state, fence),
-        )
-        .await
     }
     async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         self.call("request_cancel", self.inner.request_cancel(id))
@@ -522,34 +519,10 @@ impl SampleStore for Stalled {
 }
 
 #[async_trait::async_trait]
-impl LeaseStore for Stalled {
+impl LineStore for Stalled {
     fn several_mains(&self) -> bool {
         self.several_mains || self.inner.several_mains()
     }
-    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
-        self.call("claimable_tasks", self.inner.claimable_tasks(query))
-            .await
-    }
-    async fn claim_task(
-        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<Claim>, StorageError> {
-        self.call("claim_task", self.inner.claim_task(id, lease, mode, grace))
-            .await
-    }
-    async fn renew_claims(
-        &self, held: &[Held], ttl: Duration,
-    ) -> Result<Vec<Renewal>, StorageError> {
-        self.call("renew_claims", self.inner.renew_claims(held, ttl))
-            .await
-    }
-    async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
-        self.call("release_claims", self.inner.release_claims(held))
-            .await
-    }
-}
-
-#[async_trait::async_trait]
-impl LineStore for Stalled {
     async fn waiting(&self, query: &LineQuery) -> Result<LineView, StorageError> {
         self.gate.looks.lock().unwrap().push(query.clone());
         self.failable("waiting", "waiting", &[], self.inner.waiting(query))
@@ -562,7 +535,7 @@ impl LineStore for Stalled {
             .await
     }
     async fn take(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>, StorageError> {
         if self.gate.late.load(std::sync::atomic::Ordering::SeqCst) {
             self.record("take");
@@ -572,7 +545,7 @@ impl LineStore for Stalled {
             let (holder, ttl) = (lease.holder.clone(), lease.ttl);
             let take = tokio::spawn(async move {
                 let _ = held.wait_for(|held| !held.contains(&"take")).await;
-                let lease = TaskLease {
+                let lease = Lease {
                     token: &token,
                     holder: &holder,
                     ttl,
@@ -585,7 +558,7 @@ impl LineStore for Stalled {
             .await
     }
     async fn take_to_end(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>, StorageError> {
         self.call("take_to_end", self.inner.take_to_end(task, lease, reason))
             .await
@@ -602,7 +575,7 @@ impl LineStore for Stalled {
             .await
     }
     async fn move_claim(
-        &self, id: &str, token: &str, lease: &TaskLease<'_>,
+        &self, id: &str, token: &str, lease: &Lease<'_>,
     ) -> Result<bool, StorageError> {
         self.call("move_claim", self.inner.move_claim(id, token, lease))
             .await

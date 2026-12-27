@@ -12,7 +12,7 @@ use apollo_domain::value::Sample;
 use apollo_storage::dto::{
     EndReason, Finish, Finished, FreeEnd, Freed, FreedWhy, OwnerScope, Renewed, Update,
 };
-use apollo_storage::{Delivery, Fence, Holder, TaskLease};
+use apollo_storage::{Delivery, Fence, Holder, Lease};
 
 use super::clean_up::a_little_later;
 use super::judges::{judge_task, new_judge};
@@ -75,7 +75,7 @@ async fn finish(backend: &Backend, id: &str, fence: Fence<'_>, state: TaskState)
 /// Lets `holder` take the waiting task under `token`.
 async fn hold_as(backend: &Backend, id: &str, token: &str, holder: &Holder) {
     let task = seen(backend, id).await;
-    let lease = TaskLease {
+    let lease = Lease {
         token,
         holder,
         ttl: TTL,

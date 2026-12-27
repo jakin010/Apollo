@@ -117,10 +117,10 @@ async fn a_delete_through_another_instance_stops_the_run_and_nothing_more_lands(
 }
 
 /// A task cancelled while its runner was dead is finished cancelled, without
-/// running, by the instance that takes it: at its start on SQLite, from its
-/// takeover once the lease lapsed on a shared database.
+/// running, by the instance that finds it: at its start on SQLite, by its
+/// clean-up once the lease lapsed on a shared database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_task_cancelled_while_its_runner_was_dead_is_finished_cancelled_by_its_next_taker() {
+async fn a_task_cancelled_while_its_runner_was_dead_is_finished_cancelled_by_the_next_main() {
     fleet_test(async |fleet| {
         let origin = Origin::start();
         let backend = fleet.backend;

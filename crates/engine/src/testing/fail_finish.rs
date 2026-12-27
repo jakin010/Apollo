@@ -16,18 +16,18 @@ use apollo_domain::task::Task;
 use apollo_domain::value::{Sample, Value};
 use apollo_domain::{BlockedHash, BlocklistChange, ListHeader, Revocation, TaskState};
 use apollo_storage::dto::{
-    CancelAsked, Claim, ClaimQuery, Claimable, DeletedTask, EndReason, Finish, Finished, Found,
-    FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion,
-    NewJudge, NewTask, Node, OverdueTask, OwnerScope, PendingEvent, Renewal, Renewed, RequestMatch,
-    SeenNode, SharedKey, SourceHead, SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask,
-    Update, WaitingCount, WaitingKind, WaitingTask,
+    CancelAsked, Claim, DeletedTask, EndReason, Finish, Finished, Found, FoundCursor, FreeEnd,
+    Freed, Held, HeldClaim, LapsedTask, LineQuery, LineView, ListVersion, NewJudge, NewTask, Node,
+    OverdueTask, OwnerScope, PendingEvent, Renewed, RequestMatch, SeenNode, SharedKey, SourceHead,
+    SourceStep, TaskInput, TaskPage, TaskQuery, TaskRef, TiedTask, Update, WaitingCount,
+    WaitingKind, WaitingTask,
 };
 use apollo_storage::store::{
-    AuthStore, BlocklistStore, CacheStore, JudgementStore, LeaseStore, LineStore, NodeStore,
-    OutboxStore, ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore,
-    SubjectStore, TaskInputStore, TaskRefStore, TaskStore,
+    AuthStore, BlocklistStore, CacheStore, JudgementStore, LineStore, NodeStore, OutboxStore,
+    ResultStore, RevisionStore, SampleStore, Storage, SubjectSecretStore, SubjectStore,
+    TaskInputStore, TaskRefStore, TaskStore,
 };
-use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError, TaskLease};
+use apollo_storage::{ClaimMode, Delivery, Fence, Lease, StorageError};
 
 /// A store that fails the next `failures` finishes of a task, as when the
 /// database drops the connection then; the next `hash_failures` result
@@ -66,15 +66,9 @@ fn took_one(left: &AtomicU32) -> bool {
 
 #[async_trait::async_trait]
 impl TaskStore for FailFinish {
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<(), StorageError> {
-        self.inner.create_task(task, input, judge, lease, pin).await
-    }
     async fn store_task(
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
-        lease: Option<&TaskLease<'_>>,
+        lease: Option<&Lease<'_>>,
     ) -> Result<Duration, StorageError> {
         self.inner.store_task(task, input, judge, new, lease).await
     }
@@ -91,11 +85,6 @@ impl TaskStore for FailFinish {
     }
     async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>, StorageError> {
         self.inner.count_tasks_by_state().await
-    }
-    async fn set_task_state(
-        &self, id: &str, state: TaskState, fence: Fence<'_>,
-    ) -> Result<bool, StorageError> {
-        self.inner.set_task_state(id, state, fence).await
     }
     async fn request_cancel(&self, id: &str) -> Result<CancelAsked, StorageError> {
         self.inner.request_cancel(id).await
@@ -253,30 +242,10 @@ impl SampleStore for FailFinish {
 }
 
 #[async_trait::async_trait]
-impl LeaseStore for FailFinish {
+impl LineStore for FailFinish {
     fn several_mains(&self) -> bool {
         self.inner.several_mains()
     }
-    async fn claimable_tasks(&self, query: &ClaimQuery) -> Result<Vec<Claimable>, StorageError> {
-        self.inner.claimable_tasks(query).await
-    }
-    async fn claim_task(
-        &self, id: &str, lease: &Lease<'_>, mode: ClaimMode, grace: Duration,
-    ) -> Result<Option<Claim>, StorageError> {
-        self.inner.claim_task(id, lease, mode, grace).await
-    }
-    async fn renew_claims(
-        &self, held: &[Held], ttl: Duration,
-    ) -> Result<Vec<Renewal>, StorageError> {
-        self.inner.renew_claims(held, ttl).await
-    }
-    async fn release_claims(&self, held: &[Held]) -> Result<u64, StorageError> {
-        self.inner.release_claims(held).await
-    }
-}
-
-#[async_trait::async_trait]
-impl LineStore for FailFinish {
     async fn waiting(&self, query: &LineQuery) -> Result<LineView, StorageError> {
         self.inner.waiting(query).await
     }
@@ -286,12 +255,12 @@ impl LineStore for FailFinish {
         self.inner.still_waiting(tasks).await
     }
     async fn take(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>, StorageError> {
         self.inner.take(task, lease, started).await
     }
     async fn take_to_end(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>, StorageError> {
         self.inner.take_to_end(task, lease, reason).await
     }
@@ -305,7 +274,7 @@ impl LineStore for FailFinish {
         self.inner.free(id, token, freed).await
     }
     async fn move_claim(
-        &self, id: &str, token: &str, lease: &TaskLease<'_>,
+        &self, id: &str, token: &str, lease: &Lease<'_>,
     ) -> Result<bool, StorageError> {
         self.inner.move_claim(id, token, lease).await
     }

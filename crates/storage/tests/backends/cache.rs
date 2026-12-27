@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use apollo_domain::task::{Input, RunProfile, Task, TaskKind};
 use apollo_domain::value::{Classification, Prediction, TextOutput, Value};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease, StorageError};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Fence, StorageError};
 
 use super::tasks::assert_hides;
 use super::{Backend, Raw, on_every_backend};
@@ -36,7 +36,7 @@ fn text(text: &str) -> Value {
 /// Creates the task `id`, claimed as [`TOKEN`].
 async fn claimed_task(backend: &Backend, id: &str) {
     let task = Task::new(id, TaskKind::Classify, "rev-1", RunProfile::Normal, None);
-    let lease = Lease {
+    let lease = PlantedLease {
         token: TOKEN,
         node: "node-a",
         process: "p1",

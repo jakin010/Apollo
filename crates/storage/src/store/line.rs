@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use apollo_domain::subject::JudgeName;
 
-use crate::TaskLease;
+use crate::Lease;
 use crate::dto::{
     Claim, EndReason, Found, FoundCursor, FreeEnd, Freed, Held, HeldClaim, LapsedTask, LineQuery,
     LineView, OverdueTask, Renewed, TiedTask, WaitingCount, WaitingKind, WaitingTask,
@@ -26,6 +26,10 @@ use crate::error::Result;
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait LineStore: Send + Sync {
+    /// May another main use this database, and so take from its line? True for
+    /// SurrealDB; a SQLite file has one main.
+    fn several_mains(&self) -> bool;
+
     /// Looks at the lines of `query`, and changes nothing. The order in a line
     /// is by `queued_at`, then id. Not shown are tasks
     ///
@@ -54,7 +58,7 @@ pub trait LineStore: Send + Sync {
     /// task changed since the look, its cancel was requested, its end time has
     /// passed, or others kept writing it at the same moment.
     async fn take(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
+        &self, task: &WaitingTask, lease: &Lease<'_>, started: bool,
     ) -> Result<Option<Claim>>;
 
     /// Takes a waiting task only to finish it. It counts as not started, so a
@@ -68,7 +72,7 @@ pub trait LineStore: Send + Sync {
     /// when others kept writing the task at the same moment: it may still
     /// wait.
     async fn take_to_end(
-        &self, task: &WaitingTask, lease: &TaskLease<'_>, reason: EndReason,
+        &self, task: &WaitingTask, lease: &Lease<'_>, reason: EndReason,
     ) -> Result<Option<Claim>>;
 
     /// Renews each held claim for `ttl`, and says for each, in order, what it
@@ -106,7 +110,7 @@ pub trait LineStore: Send + Sync {
     /// Fails with [`StorageError::Contended`](crate::StorageError::Contended)
     /// when others kept writing the task at the same moment: this call
     /// moved nothing.
-    async fn move_claim(&self, id: &str, token: &str, lease: &TaskLease<'_>) -> Result<bool>;
+    async fn move_claim(&self, id: &str, token: &str, lease: &Lease<'_>) -> Result<bool>;
 
     /// The held tasks whose claim has run out, by when it did.
     ///

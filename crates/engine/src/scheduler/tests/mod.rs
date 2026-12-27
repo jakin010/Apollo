@@ -1,3 +1,4 @@
+mod crash;
 mod deadline;
 mod drain;
 mod fixture;
@@ -7,4 +8,3 @@ mod recover;
 mod renewal;
 mod run;
 mod run_slots;
-mod takeover;

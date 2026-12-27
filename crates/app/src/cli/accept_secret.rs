@@ -132,7 +132,7 @@ mod tests {
     use apollo_domain::subject::Subject;
     use apollo_domain::task::{RunProfile, Task, TaskKind};
     use apollo_storage::dto::{NewJudge, TaskInput};
-    use apollo_storage::testing::{SqliteScratch, SurrealScratch};
+    use apollo_storage::testing::{SqliteScratch, StorageTestExt, SurrealScratch};
 
     use super::*;
 
@@ -168,7 +168,7 @@ mod tests {
             refs: Vec::new(),
         };
         let input = TaskInput::new(Subject::default());
-        db.create_task(&task, &input, Some(&new), None, None)
+        db.plant_task(&task, &input, Some(&new), None, None)
             .await
             .unwrap();
     }

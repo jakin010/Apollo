@@ -186,6 +186,7 @@ async fn a_new_task_never_overtakes_an_older_one_that_waits_for_the_same_slot() 
         // It takes no work from the line yet, so these two find its slot taken.
         let runs = submitted(&main, "second").await;
         completes(&main, &runs).await;
+        main.inspect().idle().await;
         let runs = submitted(&main, "first").await;
         reached(&first).await;
         let older = submitted(&main, "first").await;

@@ -4,13 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::place::Place;
-use apollo_domain::task::StepState;
+use apollo_domain::task::{StepState, TaskState};
 use apollo_storage::dto::Freed;
+use apollo_storage::testing::PlantedLease;
 
 use super::fixture::{
-    LONG, Lease, NODE, PROCESS, hold, idle, plant, result_states, scheduler, stalled, take_over,
-    tiny, until,
+    LONG, NODE, PROCESS, finished, hold, idle, image_submission, plant, result_states, scheduler,
+    stalled, submit_and_scheduler, take_over, tiny, until,
 };
+use crate::submit::ClassifySubmission;
 use crate::testing::stalled::StallGate;
 use crate::testing::store::Scratch;
 
@@ -110,7 +112,7 @@ async fn a_lapsed_run_stops_once_its_claim_is_given_back() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let store = scratch.store();
-        let held = Lease::new("held", NODE, PROCESS, LONG);
+        let held = PlantedLease::new("held", NODE, PROCESS, LONG);
         plant(store.as_ref(), &live, &folders, "lapsed", Some(&held), None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         let run = scheduler.begun("lapsed", "held");
@@ -136,7 +138,7 @@ async fn a_give_back_leaves_a_claim_taken_over_meanwhile() {
     Scratch::on_every_backend(async |scratch: &Scratch| {
         let (live, folders) = tiny("");
         let store = scratch.store();
-        let held = Lease::new("held", NODE, PROCESS, LONG);
+        let held = PlantedLease::new("held", NODE, PROCESS, LONG);
         plant(store.as_ref(), &live, &folders, "moved", Some(&held), None).await;
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
         let run = scheduler.begun("moved", "held");
@@ -181,7 +183,7 @@ async fn a_store_without_an_answer_is_awaited_anew_while_the_database_is_silent(
 
         // They land late.
         for id in ["first", "second"] {
-            let lease = Lease::new(id, NODE, PROCESS, LONG);
+            let lease = PlantedLease::new(id, NODE, PROCESS, LONG);
             plant(inner.as_ref(), &live, &folders, id, Some(&lease), None).await;
         }
         claims.give_back().await;
@@ -201,6 +203,40 @@ async fn a_store_without_an_answer_is_awaited_anew_while_the_database_is_silent(
         tokio::time::sleep(ttl).await;
         claims.give_back().await;
         assert!(claims.waiting_to_give_back().is_empty(), "{name}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_submitted_task_that_landed_without_an_answer_is_given_back_and_runs_with_its_upload() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let (live, _folders) = tiny("");
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), true);
+        let (submit, scheduler) = submit_and_scheduler(&store, &live);
+        let submission = ClassifySubmission {
+            request_id: Some("r".into()),
+            ..image_submission(&submit).await
+        };
+        gate.lose_answer_of_store();
+        let lost = submit.classify(&live, submission, None).await;
+        assert!(
+            matches!(&lost, Err(e) if e.is_storage_unanswered()),
+            "{name}: {lost:?}"
+        );
+        let landed = inner.task_by_request(None, "r").await.unwrap();
+        let id = landed.expect("the task landed").task_id;
+        let task = inner.get_task(&id).await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Processing, "{name}");
+
+        scheduler.claims().give_back().await;
+        assert_eq!(scratch.lease(&id).await.0, None, "{name}");
+        assert_eq!(scheduler.pass().await, [id.as_str()], "{name}");
+        let task = finished(inner.as_ref(), &id).await;
+        assert_eq!(task.state, TaskState::Completed, "{name}: {task:?}");
+        assert_eq!(scratch.attempts(&id).await, 0, "{name}: no crash");
+        idle(&scheduler).await;
     })
     .await;
 }

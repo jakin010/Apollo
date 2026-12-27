@@ -16,11 +16,9 @@ use apollo_storage::dto::{
     EndReason, FreeEnd, Freed, Held, LineQuery, LineStart, NewTask, OverdueTask, QueriedLine,
     Renewed, TaskInput, Update,
 };
-use apollo_storage::store::{LeaseStore, LineStore, ResultStore, SampleStore, Storage, TaskStore};
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{
-    ClaimMode, Delivery, Fence, Finish, Finished, Holder, Lease, StorageError, TaskLease,
-};
+use apollo_storage::store::{LineStore, ResultStore, SampleStore, Storage, TaskStore};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finish, Finished, Holder, Lease, StorageError};
 
 use super::config::{CLASSIFY, GATED, OCR, PDQ};
 use super::fail_finish::FailFinish;
@@ -42,8 +40,8 @@ fn input() -> TaskInput {
     TaskInput::new(Input::Text("some text".into()))
 }
 
-fn lease() -> Lease<'static> {
-    Lease {
+fn lease() -> PlantedLease<'static> {
+    PlantedLease {
         token: TOKEN,
         node: "node-a",
         process: "p1",
@@ -256,15 +254,14 @@ async fn the_scratch_reads_and_expires_leases_and_outbox_claims() {
         assert_eq!(scratch.lease("t1").await, (holder, false), "{name}");
 
         let attempts = scratch.attempts("t1").await;
-        let other = Lease {
+        let other = PlantedLease {
             token: "claim-2",
             ..lease()
         };
-        let claimed = store
-            .claim_task("t1", &other, ClaimMode::Expired, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(claimed.is_some(), "{name}");
+        let lapsed = Freed::lapsed(Place::Any);
+        let end = store.free("t1", TOKEN, &lapsed).await.unwrap();
+        assert_eq!(end, FreeEnd::Freed, "{name}");
+        assert!(store.take_plain("t1", &other).await.is_some(), "{name}");
         assert_eq!(scratch.attempts("t1").await, attempts + 1, "{name}");
 
         let finished = store
@@ -575,7 +572,7 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
             name: "main-a".into(),
             process: "p1".into(),
         };
-        let lease = TaskLease {
+        let lease = Lease {
             token: TOKEN,
             holder: &holder,
             ttl: Duration::from_secs(60),
@@ -620,7 +617,7 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
         };
         assert_eq!(renewed, [still_held, Renewed::Lost], "{}", scratch.name());
         assert!(store.start("t1", TOKEN).await.unwrap());
-        let lease = TaskLease {
+        let lease = Lease {
             token: "claim-2",
             ..lease
         };
@@ -637,7 +634,7 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
             max_wait: Duration::ZERO,
             ..new
         };
-        let lapsed = TaskLease {
+        let lapsed = Lease {
             token: "claim-3",
             ttl: Duration::ZERO,
             ..lease
@@ -703,7 +700,7 @@ async fn the_wrapped_stores_pass_the_calls_of_the_line_on() {
             name: "gpu-1".into(),
             session: "s1".into(),
         };
-        let lease = TaskLease {
+        let lease = Lease {
             holder: &helper,
             ..lease
         };

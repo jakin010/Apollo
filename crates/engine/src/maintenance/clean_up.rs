@@ -10,7 +10,7 @@ use apollo_storage::dto::{
     WaitingKind, WaitingTask,
 };
 use apollo_storage::store::Storage;
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::{Holder, Lease, StorageError};
 use async_trait::async_trait;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -525,7 +525,7 @@ impl CleanUp {
             return Ok(());
         };
         let token = uuid::Uuid::new_v4().to_string();
-        let lease = TaskLease {
+        let lease = Lease {
             token: &token,
             holder: &self.holder,
             ttl: self.ttl,

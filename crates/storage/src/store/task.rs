@@ -9,45 +9,38 @@ use crate::dto::{
     TaskPage, TaskQuery,
 };
 use crate::error::Result;
-use crate::{Delivery, Fence, Lease, TaskLease};
+use crate::{Delivery, Fence, Lease};
 
-/// Tasks: create, read, list, state moves, finish and delete.
+/// Tasks: store, read, list, cancel, finish and delete.
 // `async_trait` marks the boxed-future methods `#[must_use]`; clippy >= 1.99
 // reports that as `double_must_use`.
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait TaskStore: Send + Sync {
-    /// Stores a new task and its input in one transaction, claimed by `lease`
-    /// when given and pinned to `pin` (the node its input is local to) when
-    /// given. The task's results are not stored here, and storage sets its
-    /// timestamps. Writes nothing and fails with
+    /// Stores a new task and its input in one transaction, for the line
+    /// ([`LineStore`](super::LineStore)): without a lease the task waits,
+    /// `Queued`; with one it is `Processing` and started. Its position is
+    /// now. What a new task can't have yet isn't read from `task`: its state,
+    /// attempts, place and end time, which come from `lease`, `new` and
+    /// `judge`, its timestamps, results, error and threshold version.
+    ///
+    /// Writes nothing and fails with
     /// [`StorageError::TaskExists`](crate::StorageError::TaskExists) when a
     /// task with its id is stored, or with
     /// [`StorageError::RequestExists`](crate::StorageError::RequestExists)
-    /// when its owner already has a task with its `request_id`; a create that
+    /// when its owner already has a task with its `request_id`; a store that
     /// fails leaves the `request_id` free.
     ///
-    /// `judge` is given for a Judge task only. Its deadline counts from now on
-    /// the database's clock; `task.deadline_at` isn't read. Its refs are
-    /// stored in the same transaction: one whose source is deleted by then
-    /// without its copy, and one whose source is gone (purged) with it. The
-    /// sources' `updated_at` stays.
-    async fn create_task(
-        &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, lease: Option<&Lease<'_>>,
-        pin: Option<&str>,
-    ) -> Result<()>;
-
-    /// Like [`create_task`](Self::create_task), for the line
-    /// ([`LineStore`](super::LineStore)): without a lease the task waits,
-    /// `Queued`; with one it is `Processing` and started. Its position is
-    /// now. Its state, attempts, place, pin and end time come from `lease`,
-    /// `new` and `judge`; those in `task` aren't read.
+    /// `judge` is given for a Judge task only. Its refs are stored in the same
+    /// transaction: one whose source is deleted by then without its copy, and
+    /// one whose source is gone (purged) with it. The sources' `updated_at`
+    /// stays.
     ///
     /// Returns how long after its store the task ends, on the database's
     /// clock. Counted from before the call, that is never too late.
     async fn store_task(
         &self, task: &Task, input: &TaskInput, judge: Option<&NewJudge>, new: &NewTask,
-        lease: Option<&TaskLease<'_>>,
+        lease: Option<&Lease<'_>>,
     ) -> Result<Duration>;
 
     /// The task without its results (`results` is empty).
@@ -66,13 +59,6 @@ pub trait TaskStore: Send + Sync {
 
     /// Number of tasks in each state; states with no tasks are left out.
     async fn count_tasks_by_state(&self) -> Result<Vec<(TaskState, u64)>>;
-
-    /// Moves a task that is still `Queued` or `Processing` to `state`, which
-    /// must be one of those two, while it is claimed as `fence` says. A
-    /// finished task keeps its state. Returns whether the state was written;
-    /// a terminal `state` is refused with
-    /// [`StorageError::Invalid`](crate::StorageError::Invalid).
-    async fn set_task_state(&self, id: &str, state: TaskState, fence: Fence<'_>) -> Result<bool>;
 
     /// Marks a cancel requested on a task that is still `Queued` or
     /// `Processing`, in one conditional write, so a task that has just

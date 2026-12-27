@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apollo_domain::task::{StepState, TaskState};
-use apollo_storage::testing::StorageTestExt;
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
 use apollo_storage::{Delivery, Fence, Finished};
 
 use super::fixture::{
-    LONG, Lease, NODE, finished, hold, idle, plant, result_states, scheduler, shared_store,
-    stalled, take_over, tiny, tiny_with_webhooks, until,
+    LONG, NODE, finished, hold, idle, plant, result_states, scheduler, shared_store, stalled,
+    take_over, tiny, tiny_with_webhooks, until,
 };
 use crate::lifecycle::{HAND_BACK_LIMIT, Lifecycle};
 use crate::metrics::Metrics;
@@ -21,8 +21,8 @@ use crate::testing::store::Scratch;
 use crate::webhook::OutboxDelivery;
 
 /// The claim of this node's process before a crash.
-fn crashed() -> Lease<'static> {
-    Lease::new("crashed", NODE, "process-0", LONG)
+fn crashed() -> PlantedLease<'static> {
+    PlantedLease::new("crashed", NODE, "process-0", LONG)
 }
 
 #[tokio::test]
@@ -105,7 +105,7 @@ async fn a_main_that_changed_its_name_on_sqlite_runs_its_old_uploads() {
     let scratch = Scratch::sqlite().await;
     let (live, folders) = tiny("");
     let store = scratch.store();
-    let old = Lease::new("crashed", "old-name", "process-0", LONG);
+    let old = PlantedLease::new("crashed", "old-name", "process-0", LONG);
     for (id, lease) in [("held", Some(&old)), ("waiting", None)] {
         let pin = Some("old-name");
         plant(store.as_ref(), &live, &folders, id, lease, pin).await;
@@ -187,7 +187,7 @@ async fn a_restart_on_surrealdb_waits_for_the_lapse() {
         let (store, _gate) = shared_store(scratch);
         let ttl = Duration::from_millis(600);
         // Its own earlier process held it.
-        let crashed = Lease::new("crashed", NODE, "process-0", ttl);
+        let crashed = PlantedLease::new("crashed", NODE, "process-0", ttl);
         plant(
             store.as_ref(),
             &live,

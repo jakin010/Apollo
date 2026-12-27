@@ -269,19 +269,19 @@ impl EngineError {
         ))
     }
 
-    /// Refused: `[app].max_pending` (`limit`) inputs are in flight.
-    pub(crate) fn queue_full(in_flight: usize, limit: usize) -> Self {
+    /// Refused: `[app].max_pending` (`limit`) interactive tasks wait.
+    pub(crate) fn queue_full(waiting: usize, limit: usize) -> Self {
         Self::Overloaded {
             reason: Overload::Queue,
-            message: format!("queue full ({in_flight} items in flight, limit {limit})"),
+            message: format!("queue full ({waiting} items waiting, limit {limit})"),
         }
     }
 
-    /// Refused: `limit` bulk tasks are in flight.
-    pub(crate) fn bulk_queue_full(in_flight: usize, limit: usize) -> Self {
+    /// Refused: `limit` bulk tasks wait.
+    pub(crate) fn bulk_queue_full(waiting: usize, limit: usize) -> Self {
         Self::Overloaded {
             reason: Overload::Bulk,
-            message: format!("bulk queue full ({in_flight} bulk tasks in flight, limit {limit})"),
+            message: format!("bulk queue full ({waiting} bulk tasks waiting, limit {limit})"),
         }
     }
 
@@ -316,6 +316,16 @@ impl EngineError {
             self,
             EngineError::Storage(apollo_storage::StorageError::Timeout(_))
         )
+    }
+
+    /// Whether the database gave no answer, in time or at all: a write it was
+    /// asked for may have landed, or may still land.
+    pub fn is_storage_unanswered(&self) -> bool {
+        self.is_storage_timeout()
+            || matches!(
+                self,
+                EngineError::Storage(apollo_storage::StorageError::Unanswered(_))
+            )
     }
 
     /// Whether retrying the same work could plausibly succeed. Input that was

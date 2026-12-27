@@ -5,7 +5,7 @@ use apollo_config::Config;
 use apollo_domain::Input;
 use apollo_domain::task::Task;
 use apollo_storage::dto::{Freed, NewJudge, NewTask, TaskInput};
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::{Holder, Lease, StorageError};
 
 use super::{Claim, Classified, Submit};
 use crate::admission::Accepted;
@@ -94,7 +94,7 @@ impl Submit {
             name: self.node.clone(),
             process: self.process.clone(),
         };
-        let lease = start.is_some().then_some(TaskLease {
+        let lease = start.is_some().then_some(Lease {
             token: &token,
             holder: &holder,
             ttl: self.lease_ttl,
@@ -104,13 +104,13 @@ impl Submit {
             Ok(self
                 .store
                 .store_task(&task, &input, judge.as_ref(), &new, lease.as_ref())
-                .await)
+                .await?)
         })
         .await;
         match stored {
-            Ok(Ok(ends_in)) => {
+            Ok(ends_in) => {
                 if let Some(upload) = upload {
-                    upload.keep();
+                    self.uploads.keep(upload);
                 }
                 accepted.stored(start.is_none());
                 tracing::info!(task = %task.id, revision = %task.revision, waits = start.is_none(), "task submitted");
@@ -133,7 +133,7 @@ impl Submit {
                     claim,
                 })
             }
-            Ok(Err(StorageError::RequestExists(request_id))) => {
+            Err(EngineError::Storage(StorageError::RequestExists(request_id))) => {
                 // A concurrent submission of the request stored its task
                 // first: this one's was not stored, whatever the re-read says.
                 drop(upload);
@@ -156,13 +156,12 @@ impl Submit {
                     None => Err(StorageError::RequestExists(request_id).into()),
                 }
             }
-            Ok(Err(e)) => Err(e.into()),
             Err(e) => {
                 // The task may still land: its upload stays for it. One without
                 // a claim is then in the line.
-                if e.is_storage_timeout() {
+                if e.is_storage_unanswered() {
                     if let Some(upload) = upload {
-                        upload.keep();
+                        self.uploads.keep(upload);
                     }
                     accepted.stored(true);
                     if start.is_some() {

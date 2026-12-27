@@ -351,6 +351,14 @@ impl HeldClaims {
         (!failed).then_some(given_back)
     }
 
+    /// Whether one of the claims to give back may still land: its store got no
+    /// answer.
+    pub(super) fn may_still_land(&self) -> bool {
+        self.to_give_back()
+            .iter()
+            .any(|waiting| waiting.may_land_until.is_some())
+    }
+
     /// Frees one task, takes its claim off the list and stops the work that
     /// still goes on under it. Whether the claim was still held.
     async fn free(&self, give_back: &GiveBack) -> Result<bool, EngineError> {

@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_config::Config;
+use apollo_domain::place::Place;
 use apollo_domain::task::{RunProfile, Task, TaskKind};
 use apollo_domain::{Input, MediaKind};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{ClaimMode, Fence, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{FreeEnd, Freed};
 
 use crate::Database;
 use crate::lifecycle::{Engine, Lifecycle, Phase, Step};
@@ -32,7 +33,7 @@ fn config(folders: &TinyFolders, scratch: &Scratch, lease_secs: u32) -> Config {
 /// Stores the handle's plan `classify` as a revision, and the task `id`
 /// running it over an image staged in the handle's upload folder, claimed
 /// with `lease`.
-async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: &Lease<'_>) {
+async fn plant(engine: &Engine, store: &dyn Storage, id: &str, lease: &PlantedLease<'_>) {
     let plan = engine.live().catalog.plan("classify").unwrap().unwrap();
     let bytes = serde_json::to_vec(&plan).unwrap();
     let revision = blake3::hash(&bytes).to_hex().to_string();
@@ -63,7 +64,7 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
         )
         .unwrap();
         // A task a crash left, which a start takes over.
-        let crashed = Lease::new("crashed", "node-a", "process-0", GRACE);
+        let crashed = PlantedLease::new("crashed", "node-a", "process-0", GRACE);
         plant(&engine, store.as_ref(), "left", &crashed).await;
         assert!(!lifecycle.ready());
 
@@ -83,17 +84,20 @@ async fn a_drain_during_startup_takes_nothing_over_and_never_serves() {
         assert_eq!(inspect.in_flight(), 0, "{name}");
 
         // The crash counts once, here or with the next taker.
-        let next = Lease::new("next", "node-b", "process-1", GRACE);
+        let next = PlantedLease::new("next", "node-b", "process-1", GRACE);
+        if store.several_mains() {
+            let dropped = Freed::dropped(Place::Any);
+            let end = store.free("left", crashed.token, &dropped).await;
+            assert_eq!(end.unwrap(), FreeEnd::Freed, "{name}");
+        }
         assert_eq!(
             store
-                .claim_task("left", &next, ClaimMode::Force, GRACE)
+                .take_plain("left", &next)
                 .await
-                .unwrap()
                 .map(|claim| claim.attempts),
             Some(1),
             "{name}"
         );
-        store.hold_plain("left", Fence::Claim("next")).await;
         engine.shutdown().await;
     })
     .await;
@@ -111,7 +115,7 @@ async fn a_draining_handle_stays_in_touch_with_the_database_while_it_drains_and_
         None,
     )
     .unwrap();
-    // Recovery starts the takeover loop.
+    // Recovery starts the clean-up.
     assert_eq!(engine.recover().await.unwrap(), 0);
     let lifecycle = engine.lifecycle();
     let in_touch = || matches!(lifecycle.load().database, Database::Ok { .. });

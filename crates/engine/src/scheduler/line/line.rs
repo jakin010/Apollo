@@ -5,7 +5,7 @@ use apollo_domain::place::{Place, ServerName};
 use apollo_domain::task::WorkClass;
 use apollo_storage::dto::{Claim, FreeEnd, Freed, WaitingTask};
 use apollo_storage::store::Storage;
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::{Holder, Lease, StorageError};
 use async_trait::async_trait;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
@@ -303,7 +303,7 @@ impl Line {
             }
             let token = uuid::Uuid::new_v4().to_string();
             let sent = Instant::now();
-            let lease = TaskLease {
+            let lease = Lease {
                 token: &token,
                 holder: &self.holder,
                 ttl: self.ttl,

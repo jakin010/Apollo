@@ -22,8 +22,8 @@ use apollo_domain::value::{Classification, Sample, TextOutput, Value};
 use apollo_domain::{Input, MediaKind, TaskError, Url};
 use apollo_storage::dto::{Finish, NewJudge, OwnerScope, TaskInput, TaskRef, Update};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{Dump, StorageTestExt};
-use apollo_storage::{Delivery, Fence, Finished, Lease, StorageError};
+use apollo_storage::testing::{Dump, PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finished, StorageError};
 use tracing::Level;
 
 use super::judge::{POLICY, classify_image, judge, setup, started, submission};
@@ -107,7 +107,7 @@ impl<'a> Planted<'a> {
         };
         let input = TaskInput::new(subject_of(self.sources));
         store
-            .create_task(&task, &input, Some(&new), None, None)
+            .plant_task(&task, &input, Some(&new), None, None)
             .await
             .unwrap();
     }
@@ -178,7 +178,7 @@ const MARKS: [&str; 12] = [
 const SOURCES: [&str; 2] = ["src-image", "src-video"];
 
 /// The claim of the marked judge task that is running, on another node.
-const RUNNER: Lease<'static> = Lease {
+const RUNNER: PlantedLease<'static> = PlantedLease {
     token: "claim-1",
     node: "other",
     process: "p1",
@@ -344,11 +344,9 @@ async fn marked_judge(store: &dyn Storage, id: &str, sources: &[&str]) {
         deadline: Duration::from_secs(3600),
         refs: refs.collect(),
     };
-    let created = store.create_task(&task, &input, Some(&new), Some(&RUNNER), Some("other"));
+    let created = store.plant_task(&task, &input, Some(&new), Some(&RUNNER), Some("other"));
     created.await.unwrap();
     let fence = Fence::Claim(RUNNER.token);
-    let moved = store.set_task_state(id, TaskState::Processing, fence);
-    assert!(moved.await.unwrap());
     let post = Unit::Part(u32::try_from(sources.len()).unwrap());
     let screens = [
         (screen(Unit::Field(0), "nsfw"), screened(BIO)),
@@ -1155,7 +1153,7 @@ async fn a_judge_that_shares_a_deleted_source_loses_its_copy_and_keeps_its_score
             };
             theirs.store(&*store).await;
             let screens = [(screen(Unit::Field(0), "nsfw"), screened(BIO))];
-            store.hold_plain("theirs", Fence::Unchecked).await;
+            store.hold_plain("theirs").await;
             let written = store.write_batch("theirs", Fence::Unchecked, &screens);
             assert!(written.await.unwrap(), "{case}");
             let finish = Finish {

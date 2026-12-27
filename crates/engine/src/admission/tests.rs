@@ -9,7 +9,7 @@ use apollo_domain::task::{RunProfile, Task, TaskKind, WorkClass};
 use apollo_storage::dto::{NewJudge, NewTask, TaskInput};
 use apollo_storage::store::Storage;
 use apollo_storage::testing::SqliteScratch;
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::{Holder, Lease, StorageError};
 
 use super::Admission;
 use super::line_counts::{Accepted, JudgeNumbers, LineCounts, NewWork};
@@ -296,7 +296,7 @@ async fn store_at(store: &dyn Storage, id: &str, work: &NewWork, place: &str, he
         name: "node-z".into(),
         process: "p1".into(),
     };
-    let lease = TaskLease {
+    let lease = Lease {
         token: id,
         holder: &holder,
         ttl: Duration::from_secs(600),
@@ -394,7 +394,7 @@ async fn a_full_line_refuses_new_work_of_its_class_only() {
             main.refused(INTERACTIVE).await,
             (
                 Overload::Queue,
-                "queue full (2 items in flight, limit 2)".to_string()
+                "queue full (2 items waiting, limit 2)".to_string()
             )
         );
         drop(main.accepted(BULK).await);
@@ -407,7 +407,7 @@ async fn a_full_line_refuses_new_work_of_its_class_only() {
             main.refused(BULK).await,
             (
                 Overload::Bulk,
-                "bulk queue full (1 bulk tasks in flight, limit 1)".to_string()
+                "bulk queue full (1 bulk tasks waiting, limit 1)".to_string()
             )
         );
         assert_eq!(
@@ -862,7 +862,7 @@ async fn a_reload_that_lowers_a_limit_counts_at_once() {
     }
     main.limit_to(1);
     for (work, message) in [
-        (INTERACTIVE, "queue full (1 items in flight, limit 1)"),
+        (INTERACTIVE, "queue full (1 items waiting, limit 1)"),
         (
             judged_by("profiles"),
             "judge `profiles` is full (1 tasks unfinished, limit 1)",
@@ -893,7 +893,7 @@ async fn a_raised_limit_is_checked_against_a_count_that_goes_as_far() {
     main.limit_to(6);
     assert_eq!(
         main.refused(INTERACTIVE).await.1,
-        "queue full (6 items in flight, limit 6)"
+        "queue full (6 items waiting, limit 6)"
     );
     assert_eq!(
         main.refused(judged_by("profiles")).await.1,

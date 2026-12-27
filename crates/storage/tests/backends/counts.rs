@@ -10,7 +10,7 @@ use apollo_domain::place::Place;
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{Input, MediaKind, Task, Url, WorkClass};
 use apollo_storage::dto::{HeldClaim, NewTask, TaskInput, WaitingCount, WaitingTask};
-use apollo_storage::{Holder, StorageError, TaskLease};
+use apollo_storage::{Holder, Lease, StorageError};
 
 use super::judges::{judge_task, new_judge};
 use super::line::{
@@ -94,7 +94,7 @@ async fn position(backend: &Backend, id: &str) -> u32 {
 /// Takes the waiting task `id` for `holder`.
 async fn hold_as(backend: &Backend, id: &str, token: &str, holder: &Holder) {
     let task = seen(backend, id).await;
-    let lease = TaskLease {
+    let lease = Lease {
         token,
         holder,
         ttl: TTL,
@@ -713,7 +713,7 @@ async fn counts_beside_three_takers_never_fail() {
                 // Not all the same, so that they are in each other's way less.
                 let task = waiting.swap_remove(number as usize % waiting.len());
                 let holder = helper("gpu-1", &format!("s{number}"));
-                let lease = TaskLease {
+                let lease = Lease {
                     token: &format!("k{number}"),
                     holder: &holder,
                     ttl: TTL,

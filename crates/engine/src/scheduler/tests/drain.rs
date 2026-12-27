@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use apollo_domain::place::Place;
 use apollo_domain::task::TaskState;
 use apollo_storage::dto::Freed;
+use apollo_storage::testing::PlantedLease;
 
 use super::fixture::{
-    LONG, Lease, NODE, OTHER_NODE, PROCESS, finished, hold, idle, image_submission, plant,
-    scheduler, shared_store, stalled, submit_and_scheduler, tiny, until,
+    LONG, NODE, OTHER_NODE, PROCESS, finished, hold, idle, image_submission, plant, scheduler,
+    shared_store, stalled, submit_and_scheduler, tiny, until,
 };
-use crate::lifecycle::Lifecycle;
+use crate::lifecycle::{HAND_BACK_LIMIT, Lifecycle};
 use crate::scheduler::{Scheduler, Start};
 use crate::submit::{Claim, RunsSubmitted};
 use crate::testing::store::Scratch;
@@ -210,7 +211,7 @@ async fn after_a_stop_a_submitted_task_is_given_back_and_nothing_is_taken() {
         assert!(scheduler.hand_back_within(LONG).await);
         assert!(scheduler.closing());
 
-        let lease = Lease::new("late-claim", NODE, PROCESS, LONG);
+        let lease = PlantedLease::new("late-claim", NODE, PROCESS, LONG);
         plant(store.as_ref(), &live, &folders, "late", Some(&lease), None).await;
         let task = store.get_task("late").await.unwrap().unwrap();
         scheduler.run_submitted(&task, just_claimed("late-claim"), Start::unlimited());
@@ -251,7 +252,7 @@ async fn a_stop_gives_back_only_its_own_claims_and_those_waiting_for_it() {
             ("mine", NODE, PROCESS),
             ("stopped", NODE, PROCESS),
         ] {
-            let lease = Lease::new(id, node, process, LONG);
+            let lease = PlantedLease::new(id, node, process, LONG);
             plant(store.as_ref(), &live, &folders, id, Some(&lease), None).await;
         }
         let scheduler = scheduler(Arc::clone(&store), &live, &folders, NODE, LONG);
@@ -279,7 +280,7 @@ async fn a_stop_on_a_stalled_database_gives_up_after_its_limit() {
         let (live, folders) = tiny("");
         let inner = scratch.store();
         let (store, gate) = stalled(Arc::clone(&inner), true);
-        let mine = Lease::new("mine", NODE, PROCESS, LONG);
+        let mine = PlantedLease::new("mine", NODE, PROCESS, LONG);
         plant(inner.as_ref(), &live, &folders, "mine", Some(&mine), None).await;
         let stopping = scheduler(store, &live, &folders, NODE, LONG);
         let _run = stopping.hold_claim("mine", "mine", Instant::now());
@@ -381,6 +382,41 @@ async fn a_stop_gives_the_runs_back_while_the_line_still_waits_for_a_lost_take()
         assert_eq!(scratch.attempts("running").await, 0, "{name}");
         idle(&scheduler).await;
         scheduler.stop_loops();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_waits_a_few_seconds_for_a_store_without_an_answer_and_gives_its_claim_back() {
+    Scratch::on_every_backend(async |scratch: &Scratch| {
+        let name = scratch.name();
+        let (live, folders) = tiny("");
+        let inner = scratch.store();
+        let (store, gate) = stalled(Arc::clone(&inner), true);
+        let stopping = scheduler(store, &live, &folders, NODE, LONG);
+        let claims = stopping.claims();
+        for id in ["late", "never"] {
+            claims.give_back_unanswered(id, id.into(), Freed::given_back(Place::Any));
+        }
+
+        let began = Instant::now();
+        let stop = tokio::spawn({
+            let stopping = stopping.clone();
+            async move { stopping.hand_back_within(HAND_BACK_LIMIT).await }
+        });
+        // It asked for both twice, and only then the store lands.
+        let frees = || gate.lines().iter().filter(|line| *line == "free").count();
+        assert!(
+            until(Duration::from_secs(10), || frees() >= 4).await,
+            "{name}"
+        );
+        let lease = PlantedLease::new("late", NODE, PROCESS, LONG);
+        plant(inner.as_ref(), &live, &folders, "late", Some(&lease), None).await;
+
+        assert!(stop.await.unwrap(), "{name}: the stop is a clean one");
+        assert!(began.elapsed() < HAND_BACK_LIMIT, "{name}");
+        assert_eq!(scratch.lease("late").await.0, None, "{name}");
+        assert_eq!(hold(inner.as_ref(), "late", "next").await, Some(0));
     })
     .await;
 }

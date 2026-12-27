@@ -8,10 +8,11 @@ use apollo_domain::cancel::CancelToken;
 use apollo_domain::place::Place;
 use apollo_domain::task::{StepState, TaskState};
 use apollo_storage::dto::Freed;
+use apollo_storage::testing::PlantedLease;
 
 use super::fixture::{
-    LONG, Lease, NODE, PROCESS, finished, hold, idle, plant, result_states, scheduler, stalled,
-    take_over, tiny, until,
+    LONG, NODE, PROCESS, finished, hold, idle, plant, result_states, scheduler, stalled, take_over,
+    tiny, until,
 };
 use crate::scheduler::{HeldLease, StopCause};
 use crate::testing::HeldLoad;
@@ -68,7 +69,7 @@ async fn renewal_extends_held_leases() {
         let (live, folders) = tiny("");
         let store = scratch.store();
         let ttl = Duration::from_secs(1);
-        let lease = Lease::new("held", NODE, PROCESS, ttl);
+        let lease = PlantedLease::new("held", NODE, PROCESS, ttl);
         plant(
             store.as_ref(),
             &live,
@@ -320,7 +321,7 @@ async fn a_run_without_confirmed_renewals_lapses_within_its_lease_and_is_given_b
     let inner = scratch.store();
     let (store, gate) = stalled(Arc::clone(&inner), true);
     let ttl = Duration::from_secs(1);
-    let lease = Lease::new("held", NODE, PROCESS, ttl);
+    let lease = PlantedLease::new("held", NODE, PROCESS, ttl);
     plant(
         inner.as_ref(),
         &live,

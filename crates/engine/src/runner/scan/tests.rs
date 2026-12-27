@@ -9,8 +9,8 @@ use apollo_domain::value::{
     Aggregation, Classification, Confirm, ListMatch, PerceptualHash, Prediction, Sample, Scan,
 };
 use apollo_inference::PdqHash;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Fence, Lease};
+use apollo_storage::Fence;
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
 
 use super::scan_checkpoint::ScanCheckpoint;
 use super::scan_seed;
@@ -546,7 +546,7 @@ fn task(id: &str) -> Task {
 /// A task `id`, stored and claimed as [`TOKEN`].
 async fn claimed(scratch: &Scratch, id: &str) -> Task {
     let task = task(id);
-    let lease = Lease {
+    let lease = PlantedLease {
         token: TOKEN,
         node: "node-a",
         process: "p1",

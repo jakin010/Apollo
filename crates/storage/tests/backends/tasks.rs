@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use apollo_domain::TaskState;
 use apollo_domain::place::Place;
 use apollo_domain::task::{Input, MediaKind, RunProfile, Task, TaskKind, Url, WorkClass};
-use apollo_domain::{TaskError, TaskState};
 use apollo_storage::backends::SurrealStorage;
 use apollo_storage::dto::{CancelAsked, RequestMatch, TaskInput};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::{StorageTestExt, SurrealScratch};
-use apollo_storage::{Fence, Lease, StorageError, TaskCursor, TaskQuery};
+use apollo_storage::testing::{PlantedLease, StorageTestExt, SurrealScratch};
+use apollo_storage::{StorageError, TaskCursor, TaskQuery};
 
 use super::line::set;
 use super::{Backend, Raw, on_every_backend};
@@ -52,8 +52,8 @@ fn query() -> TaskQuery {
     }
 }
 
-fn lease(token: &str) -> Lease<'_> {
-    Lease {
+fn lease(token: &str) -> PlantedLease<'_> {
+    PlantedLease {
         token,
         node: "node-a",
         process: "p1",
@@ -276,9 +276,6 @@ async fn a_created_task_and_its_input_read_back_whole() {
             ("customer".to_string(), "42".to_string()),
             ("empty".to_string(), String::new()),
         ]);
-        stored.threshold_version = Some(7);
-        stored.attempts = 2;
-        stored.error = Some(TaskError::custom("an earlier failure"));
         let input = TaskInput {
             input: Input::Image(Url {
                 main: "https://example.com/a.jpg".into(),
@@ -290,16 +287,20 @@ async fn a_created_task_and_its_input_read_back_whole() {
         let before = now_secs();
         backend
             .store
-            .create_task(&stored, &input, None, None, None)
+            .plant_task(&stored, &input, None, None, None)
             .await
             .unwrap();
         let read = backend.store.get_task("t1").await.unwrap().unwrap();
         assert!(read.created_at >= before, "{}", backend.name);
         assert_eq!(read.updated_at, read.created_at, "{}", backend.name);
         assert_eq!(read.finished_at, None, "{}", backend.name);
+        // The nearest second of a day later.
+        let ends_in = read.deadline_at.unwrap() - read.created_at;
+        assert!((86_400..=86_401).contains(&ends_in), "{ends_in}");
         let expected = Task {
             created_at: read.created_at,
             updated_at: read.updated_at,
+            deadline_at: read.deadline_at,
             ..stored
         };
         assert_eq!(read, expected, "{}", backend.name);
@@ -366,7 +367,7 @@ async fn stored_task_json_that_cant_be_read_is_named_without_its_text() {
         let mut input = text_input();
         input.passthrough = BTreeMap::from([("k".into(), "v".into())]);
         store
-            .create_task(&stored, &input, None, None, None)
+            .plant_task(&stored, &input, None, None, None)
             .await
             .unwrap();
 
@@ -440,28 +441,12 @@ async fn an_unknown_task_has_no_task_and_no_input() {
 }
 
 #[tokio::test]
-async fn a_task_created_terminal_is_finished_at_creation() {
-    on_every_backend(|backend| async move {
-        let mut stored = task("t1", None, None);
-        stored.state = TaskState::Failed;
-        backend
-            .store
-            .create_plain(&stored, text_input().input, None)
-            .await;
-        let read = backend.store.get_task("t1").await.unwrap().unwrap();
-        assert_eq!(read.state, TaskState::Failed, "{}", backend.name);
-        assert_eq!(read.finished_at, Some(read.created_at), "{}", backend.name);
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn a_create_stamps_its_lease_and_pin_and_without_them_none() {
     on_every_backend(|backend| async move {
         let held = lease("claim-1");
         backend
             .store
-            .create_task(
+            .plant_task(
                 &task("t1", None, None),
                 &text_input(),
                 None,
@@ -474,7 +459,7 @@ async fn a_create_stamps_its_lease_and_pin_and_without_them_none() {
             stored_lease(&backend, "t1").await,
             (
                 Some("claim-1".into()),
-                Some("node-a/p1".into()),
+                Some("main:node-a/p1".into()),
                 Some("node-a".into()),
                 true
             ),
@@ -509,7 +494,7 @@ async fn a_create_of_a_stored_id_fails_and_changes_nothing() {
         second.revision = "other".into();
         let error = backend
             .store
-            .create_task(
+            .plant_task(
                 &second,
                 &TaskInput::new(Input::Text("other".into())),
                 None,
@@ -550,7 +535,7 @@ async fn a_request_id_is_taken_once_per_owner_also_without_an_owner() {
         let create = async |id: &str, owner: Option<&str>, request_id: Option<&str>| {
             backend
                 .store
-                .create_task(
+                .plant_task(
                     &task(id, owner, request_id),
                     &text_input(),
                     None,
@@ -644,7 +629,7 @@ async fn a_tombstone_keeps_its_request_id_taken() {
         plant(&backend, "t1", TaskState::Deleted, None).await;
         let error = backend
             .store
-            .create_task(
+            .plant_task(
                 &task("t2", None, Some("r1")),
                 &text_input(),
                 None,
@@ -675,7 +660,7 @@ async fn create_concurrently(
         let stored = task(&format!("t{round}-{i}"), owner, Some(&request_id));
         tokio::spawn(async move {
             store
-                .create_task(&stored, &text_input(), None, None, None)
+                .plant_task(&stored, &text_input(), None, None, None)
                 .await
                 .map(|()| stored.id)
         })
@@ -749,7 +734,7 @@ async fn concurrent_creates_of_one_id_store_it_once() {
             let stored = task("t1", None, Some(&format!("r{i}")));
             tokio::spawn(async move {
                 store
-                    .create_task(&stored, &text_input(), None, None, None)
+                    .plant_task(&stored, &text_input(), None, None, None)
                     .await
             })
         });
@@ -803,7 +788,7 @@ async fn a_create_whose_input_write_fails_leaves_no_row_and_its_request_id_free(
         let stored = task("t1", Some("alice"), Some("r1"));
         let error = backend
             .store
-            .create_task(&stored, &text_input(), None, Some(&lease("c")), None)
+            .plant_task(&stored, &text_input(), None, Some(&lease("c")), None)
             .await
             .unwrap_err();
         assert!(
@@ -1051,94 +1036,6 @@ async fn count_tasks_by_state_counts_each_state_and_leaves_empty_ones_out() {
 }
 
 #[tokio::test]
-async fn set_task_state_moves_an_unfinished_task_under_its_claim() {
-    on_every_backend(|backend| async move {
-        backend
-            .store
-            .create_plain(
-                &task("t1", None, None),
-                text_input().input,
-                Some(&lease("c1")),
-            )
-            .await;
-        let set = async |state: TaskState, fence: Fence<'_>| {
-            backend.store.set_task_state("t1", state, fence).await
-        };
-        let state = async || backend.store.get_task("t1").await.unwrap().unwrap().state;
-
-        assert!(
-            set(TaskState::Processing, Fence::Claim("c1"))
-                .await
-                .unwrap()
-        );
-        assert_eq!(state().await, TaskState::Processing, "{}", backend.name);
-        // Another claim's write lands nowhere.
-        assert!(!set(TaskState::Queued, Fence::Claim("c2")).await.unwrap());
-        assert_eq!(state().await, TaskState::Processing, "{}", backend.name);
-        assert!(set(TaskState::Queued, Fence::Unchecked).await.unwrap());
-        assert_eq!(state().await, TaskState::Queued, "{}", backend.name);
-        let read = backend.store.get_task("t1").await.unwrap().unwrap();
-        assert_eq!(read.finished_at, None, "{}", backend.name);
-
-        for terminal in [
-            TaskState::Completed,
-            TaskState::Failed,
-            TaskState::Cancelled,
-            TaskState::Deleted,
-        ] {
-            let error = set(terminal, Fence::Unchecked).await.unwrap_err();
-            assert!(
-                matches!(&error, StorageError::Invalid(m) if m.contains(terminal.as_str())),
-                "{}: {error}",
-                backend.name
-            );
-        }
-        assert_eq!(state().await, TaskState::Queued, "{}", backend.name);
-
-        assert!(
-            !backend
-                .store
-                .set_task_state("nope", TaskState::Processing, Fence::Unchecked)
-                .await
-                .unwrap()
-        );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn set_task_state_never_moves_a_finished_task() {
-    on_every_backend(|backend| async move {
-        for (id, finished) in [
-            ("t1", TaskState::Completed),
-            ("t2", TaskState::Failed),
-            ("t3", TaskState::Cancelled),
-            ("t4", TaskState::Deleted),
-        ] {
-            backend
-                .store
-                .create_plain(&task(id, None, None), text_input().input, Some(&lease("c")))
-                .await;
-            plant(&backend, id, finished, None).await;
-            for fence in [Fence::Claim("c"), Fence::Unchecked] {
-                assert!(
-                    !backend
-                        .store
-                        .set_task_state(id, TaskState::Processing, fence)
-                        .await
-                        .unwrap(),
-                    "{} {id}",
-                    backend.name
-                );
-            }
-            let read = backend.store.get_task(id).await.unwrap().unwrap();
-            assert_eq!(read.state, finished, "{} {id}", backend.name);
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn a_cancel_request_marks_an_unfinished_task_and_can_be_repeated() {
     on_every_backend(|backend| async move {
         for (id, state) in [("t1", TaskState::Queued), ("t2", TaskState::Processing)] {
@@ -1177,7 +1074,7 @@ async fn a_cancel_request_says_whether_the_task_waits_is_held_or_is_over() {
             let task = task(id, None, None);
             store.create_plain(&task, text_input().input, None).await;
         }
-        store.hold_plain("held", Fence::Unchecked).await;
+        store.hold_plain("held").await;
         plant(&backend, "over", TaskState::Completed, None).await;
 
         // The task that waits, as the clean-up's look shows it.

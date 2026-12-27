@@ -17,7 +17,7 @@ use apollo_storage::dto::{
     FreeEnd, Freed, LineQuery, LineStart, NewTask, QueriedLine, TaskInput, WaitingTask,
 };
 use apollo_storage::store::Storage;
-use apollo_storage::{Holder, TaskLease};
+use apollo_storage::testing::PlantedLease;
 use async_trait::async_trait;
 
 use crate::admission::{Admission, JudgePlaces};
@@ -134,8 +134,8 @@ pub(super) fn ppm(seed: u32) -> Vec<u8> {
 /// running it over an upload, held with `lease` (none: it waits) and
 /// pinned to `pin`.
 pub(super) async fn plant(
-    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, lease: Option<&Lease<'_>>,
-    pin: Option<&str>,
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str,
+    lease: Option<&PlantedLease<'_>>, pin: Option<&str>,
 ) -> Task {
     plant_plan(store, live, folders, id, "classify", lease, pin).await
 }
@@ -144,7 +144,7 @@ pub(super) async fn plant(
 /// running it, as [`plant`] does.
 pub(super) async fn plant_plan(
     store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, plan: &str,
-    lease: Option<&Lease<'_>>, pin: Option<&str>,
+    lease: Option<&PlantedLease<'_>>, pin: Option<&str>,
 ) -> Task {
     let revision = put_plan(store, live, plan).await;
     plant_revision(store, folders, id, &revision, lease, pin).await
@@ -152,7 +152,8 @@ pub(super) async fn plant_plan(
 
 /// [`plant`] for a bulk task, pinned to no node.
 pub(super) async fn plant_bulk(
-    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str, lease: Option<&Lease<'_>>,
+    store: &dyn Storage, live: &Live, folders: &TinyFolders, id: &str,
+    lease: Option<&PlantedLease<'_>>,
 ) -> Task {
     let revision = put_plan(store, live, "classify").await;
     let task = Task {
@@ -174,7 +175,7 @@ async fn put_plan(store: &dyn Storage, live: &Live, plan: &str) -> String {
 /// The task `id` running the revision `revision`, which may not be stored.
 pub(super) async fn plant_revision(
     store: &dyn Storage, folders: &TinyFolders, id: &str, revision: &str,
-    lease: Option<&Lease<'_>>, pin: Option<&str>,
+    lease: Option<&PlantedLease<'_>>, pin: Option<&str>,
 ) -> Task {
     let task = Task::new(id, TaskKind::Classify, revision, RunProfile::Normal, None);
     plant_task(store, folders, task, DAY, lease, pin).await
@@ -197,7 +198,7 @@ pub(super) async fn plant_due(
 /// Stores `task` over an upload, to end within `max_wait`.
 async fn plant_task(
     store: &dyn Storage, folders: &TinyFolders, task: Task, max_wait: Duration,
-    lease: Option<&Lease<'_>>, pin: Option<&str>,
+    lease: Option<&PlantedLease<'_>>, pin: Option<&str>,
 ) -> Task {
     let path = uploads(folders).join(format!("{}.ppm", task.id));
     std::fs::write(&path, ppm(task.id.len() as u32)).unwrap();
@@ -212,14 +213,12 @@ async fn plant_task(
         head_start: Duration::ZERO,
         pin: pin.map(str::to_string),
     };
+    let holder = lease.map(PlantedLease::holder);
+    let lease = lease
+        .zip(holder.as_ref())
+        .map(|(lease, holder)| lease.held_by(holder));
     store
-        .store_task(
-            &task,
-            &TaskInput::new(input),
-            None,
-            &new,
-            lease.map(Lease::as_stored).as_ref(),
-        )
+        .store_task(&task, &TaskInput::new(input), None, &new, lease.as_ref())
         .await
         .unwrap();
     task
@@ -246,8 +245,10 @@ pub(super) async fn hold(store: &dyn Storage, id: &str, token: &str) -> Option<u
         .await
         .into_iter()
         .find(|task| task.id == id)?;
-    let lease = Lease::new(token, OTHER_NODE, PROCESS, LONG);
-    let claim = store.take(&task, &lease.as_stored(), true).await.unwrap();
+    let lease = PlantedLease::new(token, OTHER_NODE, PROCESS, LONG);
+    let holder = lease.holder();
+    let claim = store.take(&task, &lease.held_by(&holder), true).await;
+    let claim = claim.unwrap();
     claim.map(|claim| claim.attempts)
 }
 
@@ -270,34 +271,6 @@ async fn waiting(store: &dyn Storage) -> Vec<WaitingTask> {
     };
     let view = store.waiting(&look).await.unwrap();
     view.tasks
-}
-
-/// A claim that a test plants with a task.
-pub(super) struct Lease<'a> {
-    pub(super) token: &'a str,
-    holder: Holder,
-    ttl: Duration,
-}
-
-impl<'a> Lease<'a> {
-    pub(super) fn new(token: &'a str, node: &str, process: &str, ttl: Duration) -> Self {
-        Self {
-            token,
-            holder: Holder::Main {
-                name: node.into(),
-                process: process.into(),
-            },
-            ttl,
-        }
-    }
-
-    pub(super) fn as_stored(&self) -> TaskLease<'_> {
-        TaskLease {
-            token: self.token,
-            holder: &self.holder,
-            ttl: self.ttl,
-        }
-    }
 }
 
 impl Scheduler {
@@ -480,8 +453,8 @@ pub(super) fn tiny_with_webhooks() -> (Arc<Live>, TinyFolders) {
 pub(super) const CRASHED: &str = "crashed";
 
 /// Another node's process that held its tasks and stopped renewing them.
-pub(super) fn crashed() -> Lease<'static> {
-    Lease::new(CRASHED, OTHER_NODE, "process-0", LONG)
+pub(super) fn crashed() -> PlantedLease<'static> {
+    PlantedLease::new(CRASHED, OTHER_NODE, "process-0", LONG)
 }
 
 /// A scheduler for `node` that has been in touch with the database for a
@@ -528,7 +501,7 @@ pub(super) fn misses(live: &Live) -> u64 {
 /// Stores `policy`, and the task `id` of the judge `profiles` over the field
 /// `bio` pinned to it, claimed with `lease` (none: nobody holds it).
 pub(super) async fn plant_pinned_judge(
-    store: &dyn Storage, id: &str, policy: &Policy, lease: Option<&Lease<'_>>,
+    store: &dyn Storage, id: &str, policy: &Policy, lease: Option<&PlantedLease<'_>>,
 ) {
     let revision = policy.revision();
     let json = policy.to_json();
@@ -536,14 +509,11 @@ pub(super) async fn plant_pinned_judge(
         .put_revision(&revision, json.as_bytes())
         .await
         .unwrap();
-    plant_judge(
-        store,
-        id,
-        Some("profiles"),
-        &revision,
-        lease.map(Lease::as_stored).as_ref(),
-    )
-    .await;
+    let holder = lease.map(PlantedLease::holder);
+    let lease = lease
+        .zip(holder.as_ref())
+        .map(|(lease, holder)| lease.held_by(holder));
+    plant_judge(store, id, Some("profiles"), &revision, lease.as_ref()).await;
 }
 
 /// The policy of `live`'s judge `profiles`, screening with `models` one after

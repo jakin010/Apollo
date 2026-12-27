@@ -13,8 +13,8 @@ use apollo_domain::value::{TextOutput, Value};
 use apollo_domain::{Input, MediaKind, Url};
 use apollo_storage::dto::{Node, NodeKind, TaskInput};
 use apollo_storage::store::Storage;
-use apollo_storage::testing::StorageTestExt;
-use apollo_storage::{Delivery, Fence, Finished, Lease};
+use apollo_storage::testing::{PlantedLease, StorageTestExt};
+use apollo_storage::{Delivery, Fence, Finished};
 
 use super::super::maintenance::cutoff_before;
 use super::super::{Maintenance, UploadSweep};
@@ -57,7 +57,7 @@ async fn create_tied(store: &dyn Storage, id: &str, input: Input, main: Option<&
     let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
     let input = TaskInput::new(input);
     store
-        .create_task(&task, &input, None, None, main)
+        .plant_task(&task, &input, None, None, main)
         .await
         .unwrap();
 }
@@ -79,7 +79,7 @@ async fn finish(store: &dyn Storage, id: &str) {
 
 /// [`create`], held by [`NODE`].
 async fn create_held(store: &dyn Storage, id: &str, input: Input) {
-    let lease = Lease {
+    let lease = PlantedLease {
         token: id,
         node: NODE,
         process: "p1",
@@ -88,10 +88,9 @@ async fn create_held(store: &dyn Storage, id: &str, input: Input) {
     let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
     let input = TaskInput::new(input);
     store
-        .create_task(&task, &input, None, Some(&lease), Some(NODE))
+        .plant_task(&task, &input, None, Some(&lease), Some(NODE))
         .await
         .unwrap();
-    store.hold_plain(id, Fence::Claim(id)).await;
 }
 
 /// An upload file `name` in `dir`, last written `age` ago.
@@ -270,7 +269,7 @@ async fn the_store_names_the_uploads_that_the_sweep_finds_for_a_node_with_its_ow
                 fallback: None,
             })
         };
-        let lease = Lease {
+        let lease = PlantedLease {
             token: "claim-1",
             node: "node-a",
             process: "p1",
@@ -287,18 +286,16 @@ async fn the_store_names_the_uploads_that_the_sweep_finds_for_a_node_with_its_ow
             let task = Task::new(id, TaskKind::Classify, "rev", RunProfile::Normal, None);
             let pin = pin.then_some("node-a");
             store
-                .create_task(&task, &TaskInput::new(input), None, lease, pin)
+                .plant_task(&task, &TaskInput::new(input), None, lease, pin)
                 .await
                 .unwrap();
-            if let Some(lease) = lease {
-                store.hold_plain(id, Fence::Claim(lease.token)).await;
-            }
         }
         finish(store.as_ref(), "ended").await;
 
-        let sweep = UploadSweep::new(Uploads::new(dir.path().to_path_buf()), NODE);
+        let uploads = Uploads::new(dir.path().to_path_buf());
+        let sweep = UploadSweep::new(uploads.clone(), NODE);
         sweep.sweep_own(store.as_ref()).await;
-        let found = sweep.known().clone();
+        let found = uploads.known().clone();
         assert_eq!(found.len(), 2, "{}", scratch.name());
         let named = store.uploads_of("node-a").await.unwrap();
         assert_eq!(named.len(), 2, "{}", scratch.name());
@@ -503,12 +500,18 @@ async fn a_spawned_maintenance_of_its_own_uploads_only_leaves_orphans_alone() {
     let dir = tempfile::tempdir().unwrap();
     let orphan = upload(dir.path(), "orphan", OLD);
     create(store.as_ref(), "running", bytes(&dir.path().join("read"))).await;
-    let maintenance = maintenance(store, config(|_| {}), dir.path());
+    let uploads = Uploads::new(dir.path().to_path_buf());
+    let config = Arc::new(config(|_| {}));
+    let maintenance = Maintenance::new(
+        store,
+        move || Arc::clone(&config),
+        UploadSweep::new(uploads.clone(), NODE),
+    );
 
     let running = maintenance.spawn(true);
     // The sweep notes the uploads tasks read just before it removes files.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while maintenance.uploads.known().is_empty() {
+    while uploads.known().is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
             "the first pass never ran"

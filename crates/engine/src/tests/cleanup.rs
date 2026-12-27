@@ -7,8 +7,8 @@ use std::sync::Arc;
 use apollo_config::Config;
 use apollo_domain::task::{RunProfile, Task, TaskKind, TaskState};
 use apollo_domain::{ErrorKind, Input, MediaKind};
-use apollo_storage::Lease;
 use apollo_storage::store::Storage;
+use apollo_storage::testing::PlantedLease;
 use apollo_storage::testing::StorageTestExt;
 
 use crate::lifecycle::Engine;
@@ -28,7 +28,7 @@ fn handle(folders: &TinyFolders, scratch: &Scratch) -> Engine {
 /// Stores the plan `classify` of `engine` as a revision, and the task `id`
 /// running it over the image at `path`, claimed with `lease` when given.
 async fn plant(
-    engine: &Engine, store: &dyn Storage, id: &str, path: PathBuf, lease: Option<&Lease<'_>>,
+    engine: &Engine, store: &dyn Storage, id: &str, path: PathBuf, lease: Option<&PlantedLease<'_>>,
 ) {
     let plan = engine.live().catalog.plan("classify").unwrap().unwrap();
     let bytes = serde_json::to_vec(&plan).unwrap();
