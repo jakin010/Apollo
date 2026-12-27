@@ -1075,6 +1075,7 @@ fn enum_values() {
     assert_eq!(ErrorType::Cancelled as i32, 5);
     assert_eq!(ErrorType::ModelUnavailable as i32, 6);
     assert_eq!(ErrorType::Internal as i32, 7);
+    assert_eq!(ErrorType::WaitExpired as i32, 8);
 
     assert_eq!(TaskState::Unspecified as i32, 0);
     assert_eq!(TaskState::Queued as i32, 1);

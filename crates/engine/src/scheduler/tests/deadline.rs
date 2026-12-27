@@ -68,9 +68,16 @@ async fn assert_failed_unrun(store: &dyn Storage, due: &Task) {
 /// unfinished, with one FINISHED event, and `scheduler` gave its places back
 /// and keeps no claim.
 async fn assert_expired(store: &dyn Storage, scheduler: &Scheduler, due: &Task) {
+    assert_expired_with(store, scheduler, due, due.deadline_error()).await;
+}
+
+/// [`assert_expired`], with `error`.
+async fn assert_expired_with(
+    store: &dyn Storage, scheduler: &Scheduler, due: &Task, error: TaskError,
+) {
     let task = finished(store, &due.id).await;
     assert_eq!(task.state, TaskState::Failed);
-    assert_eq!(task.error, Some(due.deadline_error()));
+    assert_eq!(task.error, Some(error));
     assert_eq!(
         store.pending_events().await.unwrap(),
         [PendingEvent {
@@ -481,7 +488,9 @@ async fn a_run_whose_results_fail_to_store_at_its_deadline_ends_with_the_deadlin
     let run = scheduler.run_of("broken").expect("the run");
     assert!(run.stop(StopCause::Expired));
 
-    assert_expired(inner.as_ref(), &scheduler, &due).await;
+    // It was running.
+    let error = due.cut_off_error();
+    assert_expired_with(inner.as_ref(), &scheduler, &due, error).await;
     held.release();
 }
 
@@ -813,9 +822,12 @@ async fn a_deadline_counts_as_missed_only_where_its_failure_is_written_for_a_jud
         plant_judge(store.as_ref(), "elsewhere", Some("gone"), "policy-1", None).await;
         overdue(scratch, "elsewhere").await;
         scheduler.claim_pass().await.unwrap();
-        for id in ["plain", "elsewhere"] {
+        for (id, kind) in [
+            ("plain", ErrorKind::WaitExpired),
+            ("elsewhere", ErrorKind::Timeout),
+        ] {
             let task = finished(store.as_ref(), id).await;
-            assert_eq!(task.error.unwrap().kind, ErrorKind::Timeout, "{id}");
+            assert_eq!(task.error.unwrap().kind, kind, "{id}");
         }
         idle(&scheduler).await;
         assert_eq!(misses(&live), before, "{}", scratch.name());

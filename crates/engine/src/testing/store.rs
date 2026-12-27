@@ -136,11 +136,18 @@ impl Scratch {
     }
 
     /// Sets the task's position in the line to `ago` before the database's now.
-    #[expect(dead_code, reason = "the tests of the line, from step 4 on, call it")]
     pub(crate) async fn set_queued_at(&self, task_id: &str, ago: Duration) {
         match self {
             Self::Sqlite(scratch) => scratch.set_queued_at(task_id, ago).await,
             Self::Surreal(scratch) => scratch.set_queued_at(task_id, ago).await,
+        }
+    }
+
+    /// Breaks the stored results of the task, so that they can't be read.
+    pub(crate) async fn break_results(&self, task_id: &str) {
+        match self {
+            Self::Sqlite(scratch) => scratch.break_results(task_id).await,
+            Self::Surreal(scratch) => scratch.break_results(task_id).await,
         }
     }
 

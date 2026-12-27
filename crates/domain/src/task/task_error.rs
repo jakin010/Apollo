@@ -13,6 +13,9 @@ pub enum ErrorKind {
     Cancelled,
     ModelUnavailable,
     Internal,
+    /// The task's end time passed before it finished. A Judge task keeps
+    /// `Timeout` for its deadline.
+    WaitExpired,
 }
 
 /// A structured error attached to a failed item or model result: a machine-

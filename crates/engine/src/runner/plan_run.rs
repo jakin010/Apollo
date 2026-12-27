@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use apollo_config::{ModelConfig, StrategyConfig};
@@ -224,27 +225,41 @@ impl<'a> PlanRun<'a> {
     /// configured with it could run it. `None` when every such model is
     /// here. The stored results are read only when a model is missing.
     pub(super) async fn missing_model(&self, plan: &Plan) -> Result<Option<String>, EngineError> {
-        let missing: Vec<&Step> = plan
-            .steps()
-            .filter(|step| self.live.worker(step.model.as_str()).is_err())
-            .collect();
-        if missing.is_empty() {
+        let missing = |step: &&Step| self.live.worker(step.model.as_str()).is_err();
+        if !plan.steps().any(|step| missing(&step)) {
             return Ok(None);
         }
-        let stored = self.store.results().await?;
-        let finished = |step: &Step| {
-            stored.iter().any(|(slot, update)| {
-                let Slot::Unit { unit, step: name } = slot;
-                *unit == Unit::Part(0)
-                    && name == &step.name
-                    && update.state.is_finished()
-                    && update.model == step.model
-            })
-        };
-        Ok(missing
-            .into_iter()
-            .find(|step| !finished(step))
+        let stored = self.stored(plan).await?;
+        Ok(plan
+            .stages
+            .iter()
+            .flat_map(|stage| stage.unfinished(|name| stored.get(name)))
+            .find(missing)
             .map(|step| step.model.to_string()))
+    }
+
+    /// The models that the next stage of `plan` still has to run; none when
+    /// every step is finished.
+    pub(super) async fn next_models(&self, plan: &Plan) -> Result<Vec<String>, EngineError> {
+        let stored = self.stored(plan).await?;
+        let next = plan.next_stage(|name| stored.get(name));
+        Ok(next
+            .into_iter()
+            .flat_map(|stage| plan.stages[stage].unfinished(|name| stored.get(name)))
+            .map(|step| step.model.to_string())
+            .collect())
+    }
+
+    /// The stored results of the steps of `plan` over part 0.
+    async fn stored(&self, plan: &Plan) -> Result<BTreeMap<StepName, StepResult>, EngineError> {
+        let stored = self.store.results().await?;
+        Ok(stored
+            .into_iter()
+            .filter_map(|(Slot::Unit { unit, step }, update)| {
+                let of_plan = plan.step(&step).filter(|_| unit == Unit::Part(0))?;
+                Some((step, StepResult::from_stored(unit, of_plan, update)))
+            })
+            .collect())
     }
 
     /// Writes `results` in one batch.

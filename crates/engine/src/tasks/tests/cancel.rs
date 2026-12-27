@@ -348,7 +348,7 @@ async fn a_cancel_after_the_deadlines_failure_is_stored_changes_nothing() {
         gate.release_call();
         let failed = ended_once(inner.as_ref(), &scheduler, "running", TaskState::Failed).await;
         let error = failed.error.as_ref().expect("the deadline's error");
-        assert_eq!(error.kind, ErrorKind::Timeout, "{}", scratch.name());
+        assert_eq!(error.kind, ErrorKind::WaitExpired, "{}", scratch.name());
 
         tasks.cancel(&live, "running").await.unwrap();
         let after = ended_once(inner.as_ref(), &scheduler, "running", TaskState::Failed).await;

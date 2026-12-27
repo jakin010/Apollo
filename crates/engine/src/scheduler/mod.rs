@@ -28,16 +28,33 @@
 //!   why the run was stopped, and the timer of its task's deadline
 //! - `run_slots` — [`RunSlots`]: the `[app].max_concurrent` run slots,
 //!   and the line of each work class waiting for one
+//! - `line`      — `Line`: takes work from the line in the database for each
+//!   free slot. Nothing uses it yet
+//! - `can_run`   — whether this node can run a waiting task now
+//! - `model_counts` — `ModelCounts`: the tasks held with each model
+//! - `revision_cache` — `RevisionCache`: the plans and policies that waiting
+//!   tasks run
 //! - `renewal`   — renewing the claims, and the deadlines of runs whose
 //!   renewals aren't confirmed
 
+#[cfg_attr(not(test), expect(dead_code, reason = "step 5 calls it"))]
+mod can_run;
 mod claim;
 mod contact;
 mod drain;
 mod hand_back;
 mod lease;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, unused_imports, reason = "step 5 calls it")
+)]
+mod line;
+#[cfg_attr(not(test), expect(dead_code, reason = "step 5 calls it"))]
+mod model_counts;
 mod recover;
 mod renewal;
+#[cfg_attr(not(test), expect(dead_code, reason = "step 5 calls it"))]
+mod revision_cache;
 mod run_slots;
 mod scheduler;
 mod takeover;

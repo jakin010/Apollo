@@ -217,6 +217,19 @@ impl SurrealScratch {
         assert_eq!(moved.len(), 1, "the task record");
     }
 
+    /// Break the stored results of a task, so that they can't be read.
+    pub async fn break_results(&self, task_id: &str) {
+        let broken: Vec<bool> = self
+            .client
+            .query("UPDATE results SET triggered = '[1,' WHERE task_id = $id RETURN VALUE true")
+            .bind(("id", task_id.to_string()))
+            .await
+            .expect("breaking a task's results")
+            .take(0)
+            .expect("breaking a task's results");
+        assert!(!broken.is_empty(), "the task's results");
+    }
+
     /// Set when the machine `name` was last seen to `ago` ago on the database
     /// clock.
     pub async fn set_last_seen(&self, name: &str, ago: Duration) {

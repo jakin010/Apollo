@@ -203,6 +203,28 @@ impl<'a> ScreenRun<'a> {
         Ok(missing.map(|step| step.model.to_string()))
     }
 
+    /// The models that the next stage of `policy`'s screens still has to run
+    /// over the texts of `subject`; none when every screen is finished. It
+    /// writes nothing, and counts a stale text as not screened, as
+    /// [`ScreenRun::missing_model`] does.
+    pub(super) async fn next_models(
+        &self, policy: &Policy, subject: &Subject,
+    ) -> Result<Vec<String>, EngineError> {
+        let mut texts = ScreenedText::all_of(subject, policy)?;
+        let plan = &policy.screens;
+        self.take_finished(plan, &mut texts).await?;
+        let next = texts
+            .iter()
+            .filter_map(|text| plan.next_stage(|name| text.screens.get(name)))
+            .min();
+        Ok(next
+            .into_iter()
+            .flat_map(|stage| &plan.stages[stage].steps)
+            .filter(|step| texts.iter().any(|text| !text.is_finished(step)))
+            .map(|step| step.model.to_string())
+            .collect())
+    }
+
     fn unless_cancelled(&self) -> Result<(), ScreenStop> {
         if self.cancel.is_cancelled() {
             return Err(ScreenStop::Ended(RunEnd::Cancelled));

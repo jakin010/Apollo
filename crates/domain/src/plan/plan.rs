@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Stage, Step, StepName, ValueRef};
 use crate::model::ModelName;
+use crate::task::StepResult;
 
 /// The stages a task runs over each unit, in order. Built and type-checked by
 /// the config; a plan only holds the result.
@@ -51,5 +52,15 @@ impl Plan {
         self.stages
             .iter()
             .position(|stage| stage.steps.iter().any(|step| &step.name == name))
+    }
+
+    /// The index of the stage that comes next: the first with an unfinished
+    /// step (see [`Stage::unfinished`]). `None` when every step is finished.
+    pub fn next_stage<'r>(
+        &self, result: impl Fn(&StepName) -> Option<&'r StepResult>,
+    ) -> Option<usize> {
+        self.stages
+            .iter()
+            .position(|stage| stage.unfinished(&result).next().is_some())
     }
 }

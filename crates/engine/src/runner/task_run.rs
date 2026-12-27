@@ -7,6 +7,7 @@ use apollo_domain::plan::Plan;
 use apollo_domain::subject::JudgeName;
 use apollo_domain::task::{Task, TaskKind};
 use apollo_domain::{ErrorKind, TaskError};
+use apollo_policy::Policy;
 use apollo_storage::store::Storage;
 use apollo_storage::{Fence, StorageError};
 
@@ -153,6 +154,29 @@ impl<'a> TaskRun<'a> {
         }
     }
 
+    /// What the task's stored revision says it runs.
+    pub(crate) async fn revision(&self) -> Result<StoredRevision, EngineError> {
+        Ok(match self.task.kind {
+            TaskKind::Classify => StoredRevision::Plan(self.claimed_task().plan().await?),
+            TaskKind::Judge => StoredRevision::Policy(Box::new(self.judge_run().policy().await?)),
+        })
+    }
+
+    /// The models that the task's next stage still has to run, as its stored
+    /// results have it; none when nothing is left to run. `revision` is the
+    /// task's own.
+    pub(crate) async fn next_models(
+        &self, revision: &StoredRevision,
+    ) -> Result<Vec<String>, EngineError> {
+        match revision {
+            StoredRevision::Plan(plan) => {
+                let claimed = self.claimed_task();
+                self.plan_run(&claimed).next_models(plan).await
+            }
+            StoredRevision::Policy(policy) => self.judge_run().next_models(policy).await,
+        }
+    }
+
     /// The task's judge, unless it is configured here. `None` too when the
     /// stored task names none, which its run fails.
     fn missing_judge(&self) -> Option<Missing> {
@@ -185,6 +209,24 @@ impl<'a> TaskRun<'a> {
             self.services,
         )
         .with_cache(cache)
+    }
+}
+
+/// What a task's revision holds: the compiled plan of a Classify, or the policy
+/// of a judge's task.
+pub(crate) enum StoredRevision {
+    Plan(Plan),
+    Policy(Box<Policy>),
+}
+
+impl StoredRevision {
+    /// The models it runs, each once: all of the plan, or the text screens of
+    /// the policy.
+    pub(crate) fn models(&self) -> Vec<String> {
+        match self {
+            Self::Plan(plan) => plan.model_labels(),
+            Self::Policy(policy) => policy.screens.model_labels(),
+        }
     }
 }
 

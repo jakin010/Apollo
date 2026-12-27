@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use apollo_domain::slot::Unit;
-use apollo_domain::task::{RunProfile, StepState, Task, TaskError, TaskKind, TaskState, WorkClass};
+use apollo_domain::task::{
+    ErrorKind, RunProfile, StepState, Task, TaskError, TaskKind, TaskState, WorkClass,
+};
 use apollo_domain::value::Value;
 use apollo_proto as pb;
 
@@ -237,6 +239,28 @@ fn a_failed_task_carries_its_error() {
     let error = task_to_proto(task, View::Default, 0).error.unwrap();
     assert_eq!(error.kind(), pb::ErrorType::Fetch);
     assert_eq!(error.message, "http 404");
+}
+
+#[test]
+fn each_kind_of_error_has_its_own_number_on_the_wire() {
+    let kinds = [
+        (ErrorKind::Unspecified, 0),
+        (ErrorKind::Fetch, 1),
+        (ErrorKind::Decode, 2),
+        (ErrorKind::Inference, 3),
+        (ErrorKind::Timeout, 4),
+        (ErrorKind::Cancelled, 5),
+        (ErrorKind::ModelUnavailable, 6),
+        (ErrorKind::Internal, 7),
+        (ErrorKind::WaitExpired, 8),
+    ];
+    for (kind, number) in kinds {
+        let mut task = finished();
+        task.state = TaskState::Failed;
+        task.error = Some(TaskError::new(kind, "m"));
+        let error = task_to_proto(task, View::Default, 0).error.unwrap();
+        assert_eq!(error.kind, number, "{kind:?}");
+    }
 }
 
 #[test]

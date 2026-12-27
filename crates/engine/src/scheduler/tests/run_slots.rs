@@ -109,6 +109,18 @@ fn the_next_slot_goes_to_the_class_the_table_says() {
             assert!(waiters.iter_mut().all(|w| w.handed().is_none()), "{case}");
 
             others.pop();
+            // Whoever looks for work itself gets it by the same rule.
+            if waiting.is_empty() {
+                let slot = slots.reserve().expect("a slot is free");
+                let next = |waiting: &[WorkClass]| {
+                    let mut classes = slot.classes().into_iter();
+                    classes.find(|class| waiting.contains(class))
+                };
+                let case = format!("{total} slots, {bulk_running} bulk");
+                assert_eq!(next(&[Interactive]), interactive, "{case}");
+                assert_eq!(next(&[Bulk]), bulk, "{case}");
+                assert_eq!(next(&[Bulk, Interactive]), both, "{case}");
+            }
             let handed: Vec<_> = waiters.iter_mut().filter_map(Waiter::handed).collect();
             let classes: Vec<_> = handed.iter().map(|slot| slot.class).collect();
             assert_eq!(classes, Vec::from_iter(expected), "{case}");
@@ -252,6 +264,160 @@ async fn a_run_that_panics_gives_its_slot_back() {
     }
     // The bulk count came back too.
     drop(slots.take(Bulk));
+}
+
+#[test]
+fn a_reserved_slot_is_nobody_elses_until_it_is_given_back() {
+    let slots = RunSlots::new(1, 1);
+    let reserved = slots.reserve().unwrap();
+    assert!(slots.reserve().is_none());
+    let mut waiter = slots.join(Interactive);
+    assert!(waiter.handed().is_none());
+    assert_eq!(slots.snapshot().both(), (1, 0, 1));
+    drop(reserved);
+    let held = waiter.handed().expect("the slot came free");
+    assert!(slots.reserve().is_none());
+    drop((held, waiter));
+
+    // Held, then given back for the next task, then put back.
+    let held = slots.reserve().unwrap().into_slot(Bulk).ok().unwrap();
+    assert_eq!(slots.snapshot().bulk.busy, 1);
+    let reserved = held.into_reserved();
+    assert_eq!(slots.snapshot().both(), (1, 0, 0));
+    assert!(slots.reserve().is_none());
+    let mut waiter = slots.join(Bulk);
+    reserved.put_back();
+    assert!(waiter.handed().is_some());
+    assert!(slots.reserve().is_some());
+}
+
+#[test]
+fn a_slot_given_back_from_bulk_goes_to_the_bulk_work_that_waited_for_the_cap() {
+    let slots = RunSlots::new(4, 1);
+    let held = slots.reserve().unwrap().into_slot(Bulk).ok().unwrap();
+    let mut bulk = slots.join(Bulk);
+    assert!(bulk.handed().is_none());
+    let _reserved = held.into_reserved();
+    assert!(bulk.handed().is_some());
+}
+
+#[test]
+fn a_reserved_slot_isnt_for_bulk_once_a_submit_took_its_last_one() {
+    let slots = RunSlots::new(4, 1);
+    let reserved = slots.reserve().unwrap();
+    assert_eq!(reserved.classes(), [Bulk, Interactive]);
+    let submitted = slots.take(Bulk);
+    let reserved = reserved.into_slot(Bulk).err().expect("bulk is at its cap");
+    assert_eq!(reserved.classes(), [Interactive]);
+    let held = reserved.into_slot(Interactive).ok().unwrap();
+    assert_eq!(slots.snapshot().both(), (4, 2, 0));
+    drop((held, submitted));
+    assert_eq!(slots.snapshot().both(), (4, 0, 0));
+}
+
+#[test]
+fn a_slot_held_alone_keeps_all_others_free_and_unused() {
+    for class in [Interactive, Bulk] {
+        let slots = RunSlots::new(4, 2);
+        let alone = slots.reserve().unwrap().into_slot_alone(class);
+        let alone = alone.ok().expect("nothing else is held");
+        assert!(slots.reserve().is_none());
+        let mut waiters = [slots.join(Interactive), slots.join(Bulk)];
+        assert!(waiters.iter_mut().all(|w| w.handed().is_none()));
+        assert_eq!(slots.snapshot().both(), (4, 1, 2));
+        drop(alone);
+        assert!(waiters.iter_mut().all(|w| w.handed().is_some()));
+        assert!(slots.reserve().is_some());
+    }
+}
+
+#[test]
+fn a_task_that_runs_alone_waits_for_every_slot_held_or_reserved() {
+    let slots = RunSlots::new(4, 2);
+    let submitted = slots.take(Interactive);
+    let looking = slots.reserve().unwrap();
+    let wait = slots.reserve().unwrap().into_slot_alone(Bulk);
+    let wait = wait.err().expect("others hold slots");
+    // Nobody gets one meanwhile, so it ends.
+    let mut waiter = slots.join(Interactive);
+    assert!(waiter.handed().is_none() && slots.reserve().is_none());
+    drop(submitted);
+    let wait = wait.reserve().err().expect("one is reserved");
+    drop(looking);
+    assert!(waiter.handed().is_none());
+    let reserved = wait.reserve().ok().expect("nothing is held");
+    assert!(waiter.handed().is_none() && slots.reserve().is_none());
+    let alone = reserved.into_slot_alone(Bulk).ok().unwrap();
+    assert!(waiter.handed().is_none());
+    drop(alone);
+    assert!(waiter.handed().is_some());
+
+    // One that needn't wait any more lets the others go on.
+    let submitted = slots.take(Interactive);
+    let wait = slots
+        .reserve()
+        .unwrap()
+        .into_slot_alone(Bulk)
+        .err()
+        .unwrap();
+    let mut waiter = slots.join(Interactive);
+    drop(wait);
+    assert!(waiter.handed().is_some());
+    drop(submitted);
+
+    // So does one whose slot goes to other work or back.
+    let wait = |slots: &RunSlots| {
+        let submitted = slots.take(Interactive);
+        let wait = slots.reserve().unwrap().into_slot_alone(Bulk).err();
+        drop(submitted);
+        wait.unwrap().reserve().ok().unwrap()
+    };
+    let held = wait(&slots).into_slot(Interactive).ok().unwrap();
+    assert!(slots.reserve().is_some());
+    drop(held);
+    wait(&slots).put_back();
+    assert!(slots.reserve().is_some());
+    drop(wait(&slots));
+    assert!(slots.reserve().is_some());
+    assert_eq!(slots.snapshot().both(), (4, 0, 0));
+}
+
+#[test]
+fn a_slot_goes_back_to_waiting_alone_without_opening_the_others() {
+    let slots = RunSlots::new(4, 2);
+    let alone = slots.reserve().unwrap().into_slot_alone(Bulk).ok().unwrap();
+    let mut waiter = slots.join(Interactive);
+    // Its task wasn't taken.
+    let reserved = alone.into_reserved();
+    assert!(waiter.handed().is_none());
+    let wait = reserved.into_wait();
+    assert!(waiter.handed().is_none() && slots.reserve().is_none());
+    assert_eq!(slots.snapshot().both(), (4, 0, 1));
+    let again = wait.reserve().ok().expect("nothing is held").into_wait();
+    assert!(waiter.handed().is_none());
+    drop(again);
+    assert!(waiter.handed().is_some());
+    assert!(slots.reserve().is_some());
+
+    // A slot that nobody was alone in.
+    let wait = slots.reserve().unwrap().into_wait();
+    assert!(slots.reserve().is_none());
+    drop(wait);
+    assert!(slots.reserve().is_some());
+}
+
+#[tokio::test]
+async fn a_freed_slot_wakes_whoever_looks_for_work_but_one_put_back_doesnt() {
+    let slots = RunSlots::new(1, 1);
+    let mut freed = Box::pin(slots.freed());
+    assert!(futures::poll!(&mut freed).is_pending());
+    slots.reserve().unwrap().put_back();
+    assert!(futures::poll!(&mut freed).is_pending());
+    drop(slots.take(Interactive));
+    assert!(futures::poll!(&mut freed).is_ready());
+    // Also one that came free while nobody waited.
+    drop(slots.take(Interactive));
+    slots.freed().await;
 }
 
 #[test]

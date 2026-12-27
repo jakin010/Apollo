@@ -253,6 +253,15 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_wait_applies_on_reload() {
+        let running = "".parse::<Config>().unwrap();
+        let new = "[app]\nmax_wait = \"26h\"\n".parse::<Config>().unwrap();
+        let (applied, changed) = new.keep_restart_only(&running);
+        assert_eq!(changed, Vec::<String>::new());
+        assert_eq!(applied.app.max_wait, "26h");
+    }
+
+    #[test]
     fn auth_scopes_apply_on_reload_and_the_rest_of_auth_waits() {
         let running: Config = "[auth]\npublic_key = \"k4.public.a\"\n\
                                [auth.scopes]\nblocklist = [\"lists\"]\n"

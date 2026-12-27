@@ -19,6 +19,16 @@ pub enum Place {
     Only(ServerName),
 }
 
+impl Place {
+    /// The place or server it names.
+    pub fn name(&self) -> Option<&ServerName> {
+        match self {
+            Self::Any | Self::Main => None,
+            Self::Prefer(name) | Self::Only(name) => Some(name),
+        }
+    }
+}
+
 impl FromStr for Place {
     type Err = ParsePlaceError;
 

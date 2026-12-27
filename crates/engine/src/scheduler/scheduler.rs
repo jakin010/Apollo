@@ -9,6 +9,8 @@ use apollo_storage::{Delivery, Held, Lease};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::model_counts::ModelCounts;
+use super::revision_cache::RevisionCache;
 use super::takeover::Takeover;
 use super::{Registered, RunLease, RunSlots};
 use crate::admission::Admission;
@@ -66,6 +68,10 @@ pub(super) struct Shared {
     /// Claims to hand back once the database answers.
     hand_back: Mutex<Vec<Held>>,
     pub(super) takeover: Takeover,
+    /// The revisions that waiting tasks run.
+    pub(super) revisions: RevisionCache,
+    /// How many tasks it holds with each model.
+    pub(super) models: ModelCounts,
     /// Stopping: no claim pass runs any more, and a task submitted from now
     /// on is handed back at once (see [`Scheduler::hand_back_within`]).
     pub(super) closing: AtomicBool,
@@ -103,6 +109,8 @@ impl Scheduler {
                 registered: Notify::new(),
                 hand_back: Mutex::default(),
                 takeover: Takeover::default(),
+                revisions: RevisionCache::default(),
+                models: ModelCounts::default(),
                 closing: AtomicBool::new(false),
                 closed: Notify::new(),
                 ended: Notify::new(),

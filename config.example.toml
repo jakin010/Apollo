@@ -10,6 +10,7 @@ idle_timeout   = 300                           # seconds a model stays resident 
 max_memory     = "4gb"                          # soft process-memory cap (incl. Metal buffers on macOS); new work rejected above it (0 = off)
 max_pending    = 1024                           # max interactive tasks queued or running before backpressure (0 = off)
 max_pending_bulk = 1024                         # the same for bulk tasks, counted apart (0 = off)
+max_wait       = "24h"                          # longest a Classify may take, waiting included, before it fails
 max_retries    = 3                              # times a step is retried after a transient failure before it fails (0 = off)
 device         = "auto"                         # auto (CUDA → Metal → CPU), or pin one: cpu / metal / cuda
 # node_id      = "apollo-1"                     # this instance's name when several share one database (default: kept in the state dir)

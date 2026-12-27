@@ -497,6 +497,7 @@ mod tests {
             ErrorKind::Cancelled => r#"{\"kind\":\"cancelled\","#,
             ErrorKind::ModelUnavailable => r#"{\"kind\":\"model_unavailable\","#,
             ErrorKind::Internal => r#"{\"kind\":\"internal\","#,
+            ErrorKind::WaitExpired => r#"{\"kind\":\"wait_expired\","#,
         };
         let skipped = StepState::Skipped(SkipReason::Gated {
             by: "nsfw".parse().unwrap(),
@@ -518,6 +519,7 @@ mod tests {
             ErrorKind::Cancelled,
             ErrorKind::ModelUnavailable,
             ErrorKind::Internal,
+            ErrorKind::WaitExpired,
         ];
         let states = states.map(|state| (state_word(&state), update(state, None)));
         let kinds = kinds.map(|kind| {

@@ -2,7 +2,7 @@ use apollo_domain::model::DeviceSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::defaults;
-use crate::values::size_or_default;
+use crate::values::{Duration, size_or_default};
 
 /// `[app]` — application-wide settings.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -48,6 +48,14 @@ pub struct AppConfig {
     /// Like `max_pending`, for bulk work.
     #[serde(default = "crate::config::defaults::max_pending_bulk")]
     pub max_pending_bulk: u32,
+    /// How long a Classify may take, waiting included, from when it is
+    /// accepted until it fails (e.g. `24h`; at least a minute). Read it with
+    /// [`AppConfig::max_wait`].
+    #[serde(
+        default = "crate::config::defaults::max_wait",
+        deserialize_with = "app_max_wait"
+    )]
+    pub max_wait: String,
     /// Max times a failed item is retried before it is marked failed. `0` disables
     /// retries.
     #[serde(default = "crate::config::defaults::max_retries")]
@@ -94,6 +102,14 @@ impl AppConfig {
         size_or_default(&self.max_memory, defaults::max_memory)
     }
 
+    /// `max_wait` parsed. `validate` rejects a value that doesn't parse;
+    /// unvalidated, it gives the default of a day.
+    pub fn max_wait(&self) -> std::time::Duration {
+        self.max_wait
+            .parse::<Duration>()
+            .map_or(std::time::Duration::from_hours(24), Into::into)
+    }
+
     /// The most bulk tasks that run at once: the value set, or half of
     /// `max_concurrent`, at least 1.
     pub fn max_concurrent_bulk(&self) -> u32 {
@@ -116,6 +132,7 @@ impl Default for AppConfig {
             max_memory: defaults::max_memory(),
             max_pending: defaults::max_pending(),
             max_pending_bulk: defaults::max_pending_bulk(),
+            max_wait: defaults::max_wait(),
             max_retries: defaults::max_retries(),
             device: defaults::device(),
             node_id: None,
@@ -132,4 +149,17 @@ fn app_device<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceSpec, 
     let text = String::deserialize(deserializer)?;
     text.parse()
         .map_err(|error| serde::de::Error::custom(format!("`[app].device`: {error}")))
+}
+
+/// Reads `[app].max_wait`, with an error that names the key: a bare number is
+/// no text.
+fn app_max_wait<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map_err(|error| {
+        // toml ends its message with a line break.
+        let error = error.to_string();
+        serde::de::Error::custom(format!(
+            "`app.max_wait`: {}; write it as text with a unit, such as \"24h\"",
+            error.trim_end()
+        ))
+    })
 }

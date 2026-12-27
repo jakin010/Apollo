@@ -123,5 +123,6 @@ fn error_kind_to_proto(k: ErrorKind) -> pb::ErrorType {
         ErrorKind::Cancelled => pb::ErrorType::Cancelled,
         ErrorKind::ModelUnavailable => pb::ErrorType::ModelUnavailable,
         ErrorKind::Internal => pb::ErrorType::Internal,
+        ErrorKind::WaitExpired => pb::ErrorType::WaitExpired,
     }
 }

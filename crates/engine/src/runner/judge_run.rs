@@ -172,13 +172,19 @@ impl<'a> JudgeRun<'a> {
         self.screen_run().missing_model(&policy, &subject).await
     }
 
+    /// The models that the next stage of `policy`'s screens still has to run.
+    pub(super) async fn next_models(&self, policy: &Policy) -> Result<Vec<String>, EngineError> {
+        let subject = self.subject().await?;
+        self.screen_run().next_models(policy, &subject).await
+    }
+
     fn screen_run(&self) -> ScreenRun<'a> {
         ScreenRun::new(
             self.store, self.live, self.task, self.fence, self.cancel, self.services,
         )
     }
 
-    async fn policy(&self) -> Result<Policy, EngineError> {
+    pub(super) async fn policy(&self) -> Result<Policy, EngineError> {
         let revision = self.task.revision.as_str();
         let bytes = self.store.revision(revision).await?.ok_or_else(|| {
             EngineError::Precondition(format!(

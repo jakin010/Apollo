@@ -1059,3 +1059,78 @@ fn a_server_needs_a_subject_secret_only_for_a_judge() {
         "judge `a` needs a subject secret: set `[privacy].subject_key_secret_file`"
     );
 }
+
+#[test]
+fn max_wait_is_a_day_unless_set_and_at_least_a_minute() {
+    let hours = |hours: u64| std::time::Duration::from_secs(hours * 3600);
+    for unset in ["", "[app]\n"] {
+        let config = unset.parse::<Config>().unwrap();
+        assert_eq!(config.app.max_wait(), hours(24), "{unset:?}");
+    }
+    let app = |value: &str| format!("[app]\nmax_wait = {value}\n").parse::<Config>();
+    for (value, wait) in [
+        ("\"26h\"", hours(26)),
+        ("\"1m\"", std::time::Duration::from_secs(60)),
+        ("\"60s\"", std::time::Duration::from_secs(60)),
+        ("\"36500d\"", hours(36_500 * 24)),
+    ] {
+        let config = app(value).unwrap();
+        assert_eq!(problems(&config), Vec::<String>::new(), "{value}");
+        assert_eq!(config.app.max_wait(), wait, "{value}");
+    }
+    for (value, problem) in [
+        ("59s", "`app.max_wait` must be at least 1m (got `59s`)"),
+        ("0h", "`app.max_wait` must be at least 1m (got `0h`)"),
+        (
+            "36501d",
+            "`app.max_wait` must be at most 36500d (got `36501d`)",
+        ),
+        (
+            "18446744073709551615w",
+            "`app.max_wait` must be at most 36500d (got `18446744073709551615w`)",
+        ),
+        (
+            "24",
+            "`app.max_wait`: `24` is not a duration; \
+             use a whole number with a unit s, m, h, d or w (e.g. `30d`)",
+        ),
+    ] {
+        assert_eq!(problems(&app(&format!("\"{value}\"")).unwrap()), [problem]);
+    }
+    let error = app("24").unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "`app.max_wait`: invalid type: integer `24`, expected a string; \
+             write it as text with a unit, such as \"24h\""
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_reserved_name_is_no_node_id() {
+    let named = |name: &str| {
+        problems(
+            &format!("[app]\nnode_id = \"{name}\"\n")
+                .parse::<Config>()
+                .unwrap(),
+        )
+    };
+    for name in ["main", "any", "prefer", "only"] {
+        assert_eq!(
+            named(name),
+            [format!(
+                "app.node_id: place or server name `{name}` is invalid: \
+                 `main`, `any`, `prefer` and `only` are reserved"
+            )]
+        );
+    }
+    for name in ["main-a", "Main", "n-0123456789ab"] {
+        assert_eq!(named(name), Vec::<String>::new(), "{name}");
+    }
+    assert_eq!(
+        named("a b"),
+        ["app.node_id: place or server name `a b` is invalid: \
+          use 1 to 64 letters, digits, `.`, `_` or `-`"]
+    );
+}

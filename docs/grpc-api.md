@@ -762,10 +762,13 @@ enum ErrorType {
   // uses changed: such a Judge needs a new request_id
   ERROR_TYPE_MODEL_UNAVAILABLE = 6;
   ERROR_TYPE_INTERNAL          = 7;   // an unexpected server error
+  // a Classify task had not finished by its end time; a Judge task's deadline
+  // is ERROR_TYPE_TIMEOUT
+  ERROR_TYPE_WAIT_EXPIRED      = 8;
 }
 ```
 
-When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_download` / `max_pixels` / `max_video_seconds` / `max_text`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, ffmpeg/ffprobe took too long on the input, or a Judge task's deadline passed; `MODEL_UNAVAILABLE` — the model's weights could not be loaded, a Judge task's judge is on no instance any more, or a text model's labels changed since the Judge request; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started).
+When each kind is used: `FETCH` — the input could not be retrieved (unreachable, refused by the SSRF / local‑file policy, HTTP error); `DECODE` — it was retrieved but could not be decoded or probed, or exceeds `max_download` / `max_pixels` / `max_video_seconds` / `max_text`; `INFERENCE` — the model failed on it; `TIMEOUT` — one classification exceeded the model's `timeout`, ffmpeg/ffprobe took too long on the input, or a Judge task's deadline passed; `MODEL_UNAVAILABLE` — the model's weights could not be loaded, a Judge task's judge is on no instance any more, or a text model's labels changed since the Judge request; `INTERNAL` — anything else (e.g. a task abandoned after repeated crashes, or ffmpeg that could not be started); `WAIT_EXPIRED` — a Classify task had not finished by its end time (`[app].max_wait` after it was accepted), whether it still waited or was running; the results of finished steps stay readable.
 
 `Error` appears at two levels: on the `Task` (why it failed) and on a `StepResult` (that step's failure). Switch on `kind` for programmatic handling; `message` carries the detail.
 

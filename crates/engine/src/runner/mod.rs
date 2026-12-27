@@ -1,7 +1,7 @@
 //! Running a task.
 //!
-//! - `task_run`    — [`TaskRun`]: a run of either kind, and what this
-//!   instance lacks for it
+//! - `task_run`    — [`TaskRun`]: a run of either kind, what this instance
+//!   lacks for it, and which models its next stage needs
 //! - `plan_run`    — `PlanRun`: the stages of the task's stored plan over
 //!   part 0, each result written to its `RunStore`
 //! - `run_store`   — `RunStore`: what a Classify run reads and writes of its
@@ -59,4 +59,4 @@ pub(crate) use judge_secret::JudgeSecret;
 pub(crate) use plan_run::RunEnd;
 pub(crate) use run_services::RunServices;
 pub(crate) use scan::{ScanAssembly, ScanView};
-pub(crate) use task_run::{Missing, TaskRun};
+pub(crate) use task_run::{Missing, StoredRevision, TaskRun};

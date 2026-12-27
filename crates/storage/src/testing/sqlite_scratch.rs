@@ -175,6 +175,16 @@ impl SqliteScratch {
         assert_eq!(moved.rows_affected(), 1, "the task row");
     }
 
+    /// Break the stored results of a task, so that they can't be read.
+    pub async fn break_results(&self, task_id: &str) {
+        let broken = sqlx::query("UPDATE results SET triggered = '[1,' WHERE task_id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .expect("breaking a task's results");
+        assert!(broken.rows_affected() > 0, "the task's results");
+    }
+
     /// Set when the machine `name` was last seen to `ago` ago on the database
     /// clock.
     pub async fn set_last_seen(&self, name: &str, ago: Duration) {

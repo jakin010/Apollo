@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use apollo_domain::task::Task;
 use apollo_domain::{Input, TaskError};
 use apollo_storage::dto::{ClaimQuery, Claimable};
+use apollo_storage::store::Storage;
 use apollo_storage::{ClaimMode, StorageError, TaskSpec};
 
 use super::{Contact, Registered, RunLease, Scheduler, StopCause};
@@ -181,28 +182,34 @@ impl Scheduler {
             return Some(task.deadline_error());
         }
         if let Some(node) = abandoned_pin {
-            let input = self.shared.store.task_input(&task.id).await;
-            let what = match input {
-                Ok(Some(stored))
-                    if matches!(stored.input, TaskSpec::Input(Input::Bytes { .. })) =>
-                {
-                    "was uploaded to"
-                }
-                Ok(Some(_)) => "names a local file on",
-                _ => "is local to",
-            };
-            return Some(TaskError::fetch(format!(
-                "the input {what} node {node}, which stopped before finishing the task; submit it again"
-            )));
+            return Some(Self::lost_input_error(self.shared.store.as_ref(), &task.id, node).await);
         }
         if let Some(missing) = missing {
             return Some(missing.into());
         }
-        (attempts > MAX_RESUME_ATTEMPTS).then(|| {
-            TaskError::internal(format!(
-                "task interrupted by {MAX_RESUME_ATTEMPTS} crashes; giving up"
-            ))
-        })
+        (attempts > MAX_RESUME_ATTEMPTS).then(Self::crashes_error)
+    }
+
+    /// The error of the task `id`, whose input is local to `node`, which is
+    /// gone.
+    pub(crate) async fn lost_input_error(store: &dyn Storage, id: &str, node: &str) -> TaskError {
+        let what = match store.task_input(id).await {
+            Ok(Some(stored)) if matches!(stored.input, TaskSpec::Input(Input::Bytes { .. })) => {
+                "was uploaded to"
+            }
+            Ok(Some(_)) => "names a local file on",
+            _ => "is local to",
+        };
+        TaskError::fetch(format!(
+            "the input {what} node {node}, which stopped before finishing the task; submit it again"
+        ))
+    }
+
+    /// The error of a task that crashed its holders too often.
+    pub(crate) fn crashes_error() -> TaskError {
+        TaskError::internal(format!(
+            "task interrupted by {MAX_RESUME_ATTEMPTS} crashes; giving up"
+        ))
     }
 
     /// Fails `task`, taken over under `registered`'s claim, with `error`,

@@ -224,7 +224,7 @@ impl Scheduler {
     }
 
     /// Whether this node has a subject secret and the database accepts it.
-    fn secret_accepted(&self) -> bool {
+    pub(super) fn secret_accepted(&self) -> bool {
         self.judge_secret
             .as_ref()
             .is_some_and(JudgeSecret::accepted)
@@ -554,7 +554,7 @@ impl Scheduler {
     }
 
     /// A run of `task` on `live`, without a slot.
-    fn task_run<'a>(
+    pub(super) fn task_run<'a>(
         &'a self, live: Arc<Live>, task: &'a Task, fence: Fence<'a>, cancel: &'a CancelToken,
     ) -> TaskRun<'a> {
         let shared = &self.shared;
@@ -624,7 +624,7 @@ impl Scheduler {
     /// Whether a run's error fails its task: the task can't run on any
     /// instance (its revision or input isn't stored, or is corrupt), as
     /// opposed to a store that failed for now.
-    fn fails_the_task(error: &EngineError) -> bool {
+    pub(super) fn fails_the_task(error: &EngineError) -> bool {
         matches!(
             error,
             EngineError::Precondition(_) | EngineError::Storage(StorageError::Corrupt(_))

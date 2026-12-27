@@ -43,6 +43,10 @@ struct Gate {
     open: tokio::sync::watch::Sender<bool>,
     /// Every call so far, as a line (see [`StallGate::lines`]).
     lines: std::sync::Mutex<Vec<String>>,
+    /// See [`StallGate::land_late`].
+    late: std::sync::atomic::AtomicBool,
+    /// What every `waiting` asked for.
+    looks: std::sync::Mutex<Vec<LineQuery>>,
     /// Shut the gate once this call has run, holding its answer or not (see
     /// [`StallGate::shut_after`]).
     shut_after: std::sync::Mutex<Option<(&'static str, bool)>>,
@@ -88,6 +92,11 @@ impl StallGate {
     pub fn lines(&self) -> Vec<String> {
         self.0.lines.lock().unwrap().clone()
     }
+    /// What each look at the line asked for since the last time this was asked,
+    /// in order.
+    pub fn take_looks(&self) -> Vec<LineQuery> {
+        std::mem::take(&mut *self.0.looks.lock().unwrap())
+    }
     /// Shut the gate as soon as the next `call` (a [`Storage`] method, by
     /// name, such as `"claim_task"`) has run on `inner`: the calls after it
     /// wait. With `hold_answer` its own answer waits too, as when a write
@@ -109,6 +118,11 @@ impl StallGate {
             }
         });
     }
+    /// A held `take` lands once it is let through, also when its caller gave up
+    /// waiting for it, as one on its way to the database does.
+    pub fn land_late(&self) {
+        self.0.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     /// Lets every held call through.
     pub fn release_call(&self) {
         self.0.held_calls.send_replace(Vec::new());
@@ -120,8 +134,9 @@ impl StallGate {
             .send_modify(|held| held.retain(|h| *h != call));
     }
     /// Let the next `pass` calls of `call` (`write_batch`, `load_samples`,
-    /// `cache_lookup_many` or `passthrough`) through, then fail the `fail`
-    /// after them, as when the database drops the connection.
+    /// `cache_lookup_many`, `passthrough`, `revision`, `results`, `waiting` or
+    /// `take`) through, then fail the `fail` after them, as when the database drops the
+    /// connection.
     pub fn fail_call(&self, call: &'static str, pass: usize, fail: usize) {
         *self.0.failing.lock().unwrap() = Some(Failing {
             call,
@@ -157,6 +172,8 @@ impl Stalled {
         let gate = Arc::new(Gate {
             open,
             lines: std::sync::Mutex::default(),
+            late: std::sync::atomic::AtomicBool::new(false),
+            looks: std::sync::Mutex::default(),
             shut_after: std::sync::Mutex::new(None),
             held_calls: tokio::sync::watch::channel(Vec::new()).0,
             failing: std::sync::Mutex::new(None),
@@ -428,7 +445,8 @@ impl RevisionStore for Stalled {
             .await
     }
     async fn revision(&self, hash: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        self.call("revision", self.inner.revision(hash)).await
+        self.failable("revision", "revision", &[], self.inner.revision(hash))
+            .await
     }
 }
 
@@ -460,7 +478,8 @@ impl ResultStore for Stalled {
         .await
     }
     async fn results(&self, task_id: &str) -> Result<Vec<(Slot, Update)>, StorageError> {
-        self.call("results", self.inner.results(task_id)).await
+        self.failable("results", "results", &[], self.inner.results(task_id))
+            .await
     }
 }
 
@@ -519,7 +538,9 @@ impl LeaseStore for Stalled {
 #[async_trait::async_trait]
 impl LineStore for Stalled {
     async fn waiting(&self, query: &LineQuery) -> Result<LineView, StorageError> {
-        self.call("waiting", self.inner.waiting(query)).await
+        self.gate.looks.lock().unwrap().push(query.clone());
+        self.failable("waiting", "waiting", &[], self.inner.waiting(query))
+            .await
     }
     async fn still_waiting(
         &self, tasks: &[(String, i64)],
@@ -530,7 +551,24 @@ impl LineStore for Stalled {
     async fn take(
         &self, task: &WaitingTask, lease: &TaskLease<'_>, started: bool,
     ) -> Result<Option<Claim>, StorageError> {
-        self.call("take", self.inner.take(task, lease, started))
+        if self.gate.late.load(std::sync::atomic::Ordering::SeqCst) {
+            self.record("take");
+            let mut held = self.gate.held_calls.subscribe();
+            let inner = Arc::clone(&self.inner);
+            let (task, token) = (task.clone(), lease.token.to_string());
+            let (holder, ttl) = (lease.holder.clone(), lease.ttl);
+            let take = tokio::spawn(async move {
+                let _ = held.wait_for(|held| !held.contains(&"take")).await;
+                let lease = TaskLease {
+                    token: &token,
+                    holder: &holder,
+                    ttl,
+                };
+                inner.take(&task, &lease, started).await
+            });
+            return take.await.expect("the take");
+        }
+        self.failable("take", "take", &[], self.inner.take(task, lease, started))
             .await
     }
     async fn take_to_end(
