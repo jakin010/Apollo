@@ -13,12 +13,13 @@ use crate::error::Result;
 #[async_trait]
 pub trait SampleStore: Send + Sync {
     /// Stores classified samples of the scan in `slot` of the task `task_id`,
-    /// made under the model revision `mr1`, in one transaction, while its
-    /// claim is `fence`. A sample replaces a stored one with the same index.
-    /// Doesn't count as a change to the task. Returns whether it wrote:
-    /// `false`, writing nothing, for a stale or cleared claim, a task that
+    /// made under the model revision `mr1`, in one transaction, while it is
+    /// unfinished and its claim is `fence`. A sample replaces a stored one with
+    /// the same index. It is progress of the claim, but doesn't count as a
+    /// change to the task. Returns whether it wrote: `false`, writing nothing,
+    /// for a stale or cleared claim, a task that has finished, was deleted or
     /// isn't stored, or an empty batch. [`Fence::Unchecked`] writes whatever
-    /// the claim.
+    /// the claim, also to a finished task, but not to a deleted one.
     async fn append_samples(
         &self, task_id: &str, slot: &Slot, mr1: &str, samples: &[Sample], fence: Fence<'_>,
     ) -> Result<bool>;

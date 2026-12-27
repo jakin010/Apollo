@@ -142,6 +142,20 @@ pub(crate) async fn refuse(backend: &Backend, table: &str, column: &str, value: 
     }
 }
 
+/// Makes the database refuse to delete the result of `step`, so a clear fails
+/// part-way through.
+async fn refuse_to_clear(backend: &Backend, step: &str) {
+    let sqlite = format!(
+        "CREATE TRIGGER refuse_to_clear BEFORE DELETE ON results WHEN OLD.step = '{step}'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+    );
+    let surreal = format!(
+        "DEFINE EVENT refuse_to_clear ON TABLE results
+         WHEN $event = 'DELETE' AND $before.step = '{step}' THEN {{ THROW 'refused' }}"
+    );
+    backend.execute(&sqlite, &surreal).await;
+}
+
 fn classification(score: f32) -> Value {
     Value::Classification(Classification::new(vec![
         Prediction::new(1, "nsfw", score),
@@ -149,7 +163,7 @@ fn classification(score: f32) -> Value {
     ]))
 }
 
-fn update(state: StepState) -> Update {
+pub(crate) fn update(state: StepState) -> Update {
     Update {
         model: "nsfw".parse().unwrap(),
         from_model: None,
@@ -166,7 +180,7 @@ fn update(state: StepState) -> Update {
     }
 }
 
-fn done(score: f32) -> Update {
+pub(crate) fn done(score: f32) -> Update {
     Update {
         value: Some(classification(score)),
         triggered: vec![1],
@@ -177,7 +191,7 @@ fn done(score: f32) -> Update {
     }
 }
 
-fn failed(message: &str) -> Update {
+pub(crate) fn failed(message: &str) -> Update {
     Update {
         error: Some(TaskError::custom(message)),
         retries: 2,
@@ -185,7 +199,7 @@ fn failed(message: &str) -> Update {
     }
 }
 
-fn skipped(by: &str) -> Update {
+pub(crate) fn skipped(by: &str) -> Update {
     update(StepState::Skipped(SkipReason::Gated {
         by: by.parse().unwrap(),
     }))
@@ -717,6 +731,23 @@ async fn a_clear_removes_every_result_of_its_units_and_no_other() {
         // Units without results: the claim holds, so the answer is `true`.
         assert!(store.clear_results("t1", fence, &units).await.unwrap());
         assert_eq!(store.results("t1").await.unwrap(), left);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_clear_that_fails_part_way_changes_nothing() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        let store = &backend.store;
+        let fence = Fence::Claim(TOKEN);
+        let batch = ["a", "boom", "c"].map(|step| (slot(0, step), done(0.5)));
+        assert!(store.write_batch("t1", fence, &batch).await.unwrap());
+        refuse_to_clear(&backend, "boom").await;
+        let before = backend.dump().await;
+        let cleared = store.clear_results("t1", fence, &[Unit::Part(0)]).await;
+        assert!(cleared.is_err(), "{}: {cleared:?}", backend.name);
+        assert_eq!(backend.dump().await, before, "{}", backend.name);
     })
     .await;
 }

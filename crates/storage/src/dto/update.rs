@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 use apollo_domain::TaskError;
 use apollo_domain::model::ModelName;
+use apollo_domain::slot::Slot;
 use apollo_domain::task::{Basis, StepResult, StepState};
 use apollo_domain::value::Value;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, StorageError};
-use crate::ext::{StoredIntExt, TaskErrorExt};
+use crate::ext::{SlotExt, StoredIntExt, TaskErrorExt};
 
 /// A slot's result as [`ResultStore::write_batch`] stores it and
 /// [`ResultStore::results`] reads it back: the stored part of a
@@ -74,6 +76,23 @@ impl Update {
             ));
         }
         stored.try_into()
+    }
+
+    /// The slots that `updates`, stored in this order, finish as done, failed
+    /// or skipped, each as its columns. A slot keeps its first finish, so one
+    /// that is cancelled first isn't among them. Whether a slot had finished
+    /// before only the database knows.
+    pub(crate) fn finished_slots(updates: &[(Slot, Self)]) -> Vec<(String, String)> {
+        let mut finished = BTreeSet::new();
+        updates
+            .iter()
+            .filter(|(slot, update)| {
+                update.state.is_finished()
+                    && finished.insert(slot)
+                    && update.state != StepState::Cancelled
+            })
+            .map(|(slot, _)| slot.columns())
+            .collect()
     }
 
     /// The `results` columns this update writes.

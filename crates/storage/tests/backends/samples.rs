@@ -102,6 +102,29 @@ async fn a_sample_replaces_the_one_stored_with_its_index() {
 }
 
 #[tokio::test]
+async fn an_append_of_any_size_is_stored_whole_and_the_last_of_an_index_wins() {
+    on_every_backend(|backend| async move {
+        claimed_task(&backend, "t1").await;
+        // More values than SQLite takes in one statement (32,766), and times
+        // that a detour through text could change.
+        let time = |index: u32| f64::from(index) / 29.97;
+        let frame = |index: u32| sample(index, time(index), time(index) + 0.1, 0.3);
+        let frames: Vec<Sample> = (0..4_200).map(frame).collect();
+        let mut sent = vec![sample(7, 7.0, 7.0, 0.9)];
+        sent.extend_from_slice(&frames);
+        let scan = slot(0, "nsfw");
+        let stored = backend
+            .store
+            .append_samples("t1", &scan, "m", &sent, Fence::Claim(TOKEN))
+            .await;
+        assert!(stored.unwrap(), "{}", backend.name);
+        let read = load(&backend, "t1", 0, "nsfw").await;
+        assert!(read == with_mr1(&frames, "m"), "{}", backend.name);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn samples_are_kept_per_task_unit_and_step() {
     on_every_backend(|backend| async move {
         claimed_task(&backend, "t1").await;
@@ -240,6 +263,7 @@ async fn a_checkpoint_that_fails_part_way_stores_nothing() {
             sample(99, 9.9, 9.9, 0.2),
             sample(2, 2.0, 2.0, 0.3),
         ];
+        let before = backend.dump().await;
         let result = store
             .append_samples("t1", &scan, "m", &samples, Fence::Claim(TOKEN))
             .await;
@@ -249,6 +273,7 @@ async fn a_checkpoint_that_fails_part_way_stores_nothing() {
             "{}",
             backend.name
         );
+        assert_eq!(backend.dump().await, before, "{}", backend.name);
     })
     .await;
 }

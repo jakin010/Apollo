@@ -28,6 +28,7 @@ mod open;
 mod outbox;
 mod results;
 mod revisions;
+mod run_writes;
 mod samples;
 mod subject_secret;
 mod subjects;

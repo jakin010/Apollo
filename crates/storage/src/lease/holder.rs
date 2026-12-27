@@ -13,6 +13,14 @@ pub enum Holder {
 }
 
 impl Holder {
+    /// The machine without its run: `main:<name>` or `helper:<name>`.
+    pub(crate) fn server(&self) -> String {
+        match self {
+            Self::Main { name, .. } => format!("main:{name}"),
+            Self::Helper { name, .. } => format!("helper:{name}"),
+        }
+    }
+
     /// From the first text of a main to before the first one behind them: `;`
     /// is the character after `:`.
     pub(crate) fn texts_of_mains() -> Range<String> {
@@ -123,6 +131,8 @@ mod tests {
         ] {
             assert_eq!(holder.to_string(), text);
             assert_eq!(text.parse::<Holder>().unwrap(), holder);
+            let (server, _) = text.rsplit_once('/').unwrap();
+            assert_eq!(holder.server(), server);
         }
         for text in [
             "", "node-a/p1", "main:", "main:a", "main:/p1", "main:a/", "helper:a", "other:a/p1",

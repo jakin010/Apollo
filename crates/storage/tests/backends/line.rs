@@ -15,6 +15,8 @@ use apollo_storage::testing::Dump;
 use apollo_storage::{Delivery, Fence, Holder, StorageError, TaskLease};
 
 use super::judges::{judge_task, new_judge};
+use super::results::slot;
+use super::samples::sample;
 use super::{Backend, Raw, on_every_backend};
 
 pub(crate) const HOUR: Duration = Duration::from_secs(3600);
@@ -41,7 +43,7 @@ pub(crate) async fn on_the_line(body: impl AsyncFn(&Backend)) {
 }
 
 /// The tasks that wait with a claim, or are held without one.
-async fn held_against_the_rule(backend: &Backend) -> Vec<String> {
+pub(crate) async fn held_against_the_rule(backend: &Backend) -> Vec<String> {
     match &backend.raw {
         Raw::Sqlite { pool, .. } => sqlx::query_scalar(
             "SELECT id FROM tasks
@@ -1297,9 +1299,16 @@ pub(crate) async fn hold(backend: &Backend, id: &str, token: &str) {
     take(backend, &task, token).await.expect("a waiting task");
 }
 
-/// Marks that something new was stored under the task's claim.
-async fn progress(backend: &Backend, id: &str) {
-    set(backend, id, "progressed = 1", "progressed = true").await;
+/// Stores a frame under the task's claim `token`, which is progress.
+async fn progress(backend: &Backend, id: &str, token: &str) {
+    let frame = [sample(0, 0.0, 0.0, 0.5)];
+    let scan = slot(0, "scan");
+    let claim = Fence::Claim(token);
+    let stored = backend
+        .store
+        .append_samples(id, &scan, "mr1", &frame, claim)
+        .await;
+    assert!(stored.unwrap(), "{} {id}", backend.name);
 }
 
 /// Frees the task of a holder that is dead, a minute after its claim ran out.
@@ -1500,7 +1509,7 @@ async fn a_crash_after_progress_starts_the_count_anew() {
         for (progressed, count) in [(false, 1), (false, 2), (true, 0), (false, 1), (false, 2)] {
             hold(backend, "t1", "k1").await;
             if progressed {
-                progress(backend, "t1").await;
+                progress(backend, "t1", "k1").await;
             }
             let end = crash(backend, "t1", "k1", &lapsed).await;
             assert_eq!(end, FreeEnd::Freed, "{name}");
@@ -1572,7 +1581,7 @@ async fn progress_and_then_a_clean_hand_back_sets_the_count_to_zero() {
         }
         assert_eq!(attempts(backend, "t1").await, 2, "{}", backend.name);
         hold(backend, "t1", "k1").await;
-        progress(backend, "t1").await;
+        progress(backend, "t1", "k1").await;
         let end = free_as(backend, "t1", "k1", &Freed::given_back(Place::Any)).await;
         assert_eq!(end, FreeEnd::Freed, "{}", backend.name);
         assert_eq!(attempts(backend, "t1").await, 0, "{}", backend.name);
@@ -1867,7 +1876,7 @@ async fn a_moved_claim_counts_no_crash_when_its_new_holder_dies() {
             hold(backend, id, "k1").await;
             set(backend, id, "attempts = 2", "attempts = 2").await;
             if progressed {
-                progress(backend, id).await;
+                progress(backend, id, "k1").await;
             }
             let holder = holder();
             let lease = lease("k2", &holder);

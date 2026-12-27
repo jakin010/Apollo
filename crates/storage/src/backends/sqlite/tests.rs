@@ -19,6 +19,7 @@ use super::counts::{
     COUNT_HELD_BY, COUNT_LINE, NEXT_LINE, POSITION, UNFINISHED_OF, UPLOADS_OF, WAITING_OF_JUDGE,
 };
 use super::line::{ENTERED, FREE, NOT_FREED, RENEW, STILL_WAITING, look_sql};
+use super::result::MARK_CHANGED;
 use crate::dto::{ClaimQuery, Held, TaskInput, Update};
 use crate::store::{
     BlocklistStore, CacheStore, LeaseStore, LineStore, OutboxStore, ResultStore, SampleStore,
@@ -641,6 +642,19 @@ async fn a_look_reads_each_line_in_order_from_its_index() {
     ] {
         let steps = plan(&store, sql.to_string()).await;
         assert!(steps.iter().any(|s| s == expected), "{steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_of_a_run_finds_its_task_and_its_slots_by_their_keys() {
+    let (_dir, config) = temp_config();
+    let store = migrated(&config).await;
+    let steps = plan(&store, MARK_CHANGED.to_string()).await;
+    for expected in [
+        "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)",
+        "SEARCH results USING INDEX sqlite_autoindex_results_1 (task_id=? AND unit=? AND step=?)",
+    ] {
+        assert!(steps.iter().any(|step| step == expected), "{steps:?}");
     }
 }
 

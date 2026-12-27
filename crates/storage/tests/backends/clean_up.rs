@@ -804,8 +804,9 @@ async fn waiting(backend: &Backend, id: &str) -> WaitingTask {
 const ROUNDS: u64 = 60;
 
 /// Sent at the same moment, a cancel or a delete nearly always comes first. So
-/// every second one waits, up to 12 ms, to land inside the others' work too.
-async fn a_little_later(round: u64) {
+/// every second one waits, 0.2 ms more in each round, to land inside the others'
+/// work too.
+pub(crate) async fn a_little_later(round: u64) {
     if round % 2 == 1 {
         tokio::time::sleep(Duration::from_micros(200 * round)).await;
     }
