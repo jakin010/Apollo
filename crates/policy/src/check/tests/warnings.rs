@@ -7,10 +7,10 @@ use super::fixture::{LLM, replace, uncut_facts, warnings, warnings_with};
 use crate::testing::{FULL_POLICY, facts_with, pending, plain_facts};
 use crate::{ModelFacts, ModelFactsMap, ModelTrigger};
 
-const TEXT_STOP: &str = r#", stop_if = { labels = ["severe_toxic"], threshold = 0.9 }"#;
+const TEXT_STOP: &str = r#", stop_if = { labels = ["SEVERE_TOXICITY"], threshold = 0.9 }"#;
 const HARASSMENT: &str = r#"evidence = [
-  { model = "toxicity", label = "severe_toxic", trigger = 0.9 },
-  { model = "toxicity", label = "threat", trigger = 0.8 },
+  { model = "toxicity", label = "SEVERE_TOXICITY", trigger = 0.9 },
+  { model = "toxicity", label = "THREAT", trigger = 0.8 },
 ]"#;
 
 #[track_caller]
@@ -120,29 +120,33 @@ impl Gate {
 
 #[test]
 fn a_stop_is_fine_when_its_label_triggers_there() {
-    // `severe_toxic` (1) is evidence with trigger 0.9, `insult` (4) isn't used.
+    // `SEVERE_TOXICITY` (1) is evidence with trigger 0.9, `INSULT` (3) isn't used.
     for gate in Gate::ALL {
         let warned = |ids, threshold| gate.warned(FULL_POLICY, "toxicity", ids, threshold);
         assert_eq!(warned(&[1], 0.9), [""; 0], "{gate:?}");
         assert_eq!(warned(&[1], 0.95), [""; 0], "{gate:?}");
-        assert_eq!(warned(&[1], 0.89), ["severe_toxic"], "{gate:?}");
-        assert_eq!(warned(&[4], 0.95), ["insult"], "{gate:?}");
-        assert_eq!(warned(&[1, 4], 0.9), ["insult"], "{gate:?}");
-        assert_eq!(warned(&[1, 4], 0.5), ["severe_toxic", "insult"], "{gate:?}");
+        assert_eq!(warned(&[1], 0.89), ["SEVERE_TOXICITY"], "{gate:?}");
+        assert_eq!(warned(&[3], 0.95), ["INSULT"], "{gate:?}");
+        assert_eq!(warned(&[1, 3], 0.9), ["INSULT"], "{gate:?}");
+        assert_eq!(
+            warned(&[1, 3], 0.5),
+            ["SEVERE_TOXICITY", "INSULT"],
+            "{gate:?}"
+        );
     }
 }
 
 #[test]
 fn a_stop_is_fine_on_a_floor_that_needs_one_hit() {
     for gate in Gate::ALL {
-        for (min_count, at_floor) in [("min_count = 1", vec![]), ("min_count = 2", vec!["threat"])]
+        for (min_count, at_floor) in [("min_count = 1", vec![]), ("min_count = 2", vec!["THREAT"])]
         {
             // Below the trigger of the evidence, 0.8.
-            let floor = r#"floor = { model = "toxicity", label = "threat", min_score = 0.7, "#;
+            let floor = r#"floor = { model = "toxicity", label = "THREAT", min_score = 0.7, "#;
             let policy = full_with(HARASSMENT, &format!("{HARASSMENT}\n{floor}{min_count} }}"));
-            let warned = |threshold| gate.warned(&policy, "toxicity", &[3], threshold);
+            let warned = |threshold| gate.warned(&policy, "toxicity", &[5], threshold);
             assert_eq!(warned(0.7), at_floor, "{gate:?}, {min_count}");
-            assert_eq!(warned(0.69), ["threat"], "{gate:?}, {min_count}");
+            assert_eq!(warned(0.69), ["THREAT"], "{gate:?}, {min_count}");
             assert_eq!(warned(0.8), [""; 0], "{gate:?}, {min_count}");
         }
     }
@@ -169,12 +173,15 @@ fn a_stop_warning_says_what_stops() {
              `nsfw`/`normal` at 0.95, which triggers nothing in the policy"
         ]
     );
-    let screen = full_with(r#"["severe_toxic"]"#, r#"["severe_toxic", "obscene"]"#);
+    let screen = full_with(
+        r#"["SEVERE_TOXICITY"]"#,
+        r#"["SEVERE_TOXICITY", "PROFANITY"]"#,
+    );
     assert_eq!(
         warnings(&screen, &uncut_facts()),
         [
             "screens.text.stages[0].steps[1].stop_if.labels[1]: the later stages are skipped on \
-             `toxicity`/`obscene` at 0.9, which triggers nothing in the policy"
+             `toxicity`/`PROFANITY` at 0.9, which triggers nothing in the policy"
         ]
     );
     let scan = changed(uncut_facts(), "nsfw", |nsfw| {
@@ -447,13 +454,15 @@ fn a_review_below_what_the_model_keeps_is_named_per_label() {
 fn a_text_model_with_more_than_five_labels_can_cut_one() {
     let with = |labels: &[&str]| {
         let mut facts = uncut_facts();
-        let toxicity = plain_facts(Architecture::Bert, labels);
+        let toxicity = plain_facts(Architecture::Modernbert, labels);
         facts.insert("toxicity".parse().unwrap(), toxicity);
         facts
     };
-    let five = with(&["toxic", "severe_toxic", "obscene", "threat", "insult"]);
+    let five = with(&[
+        "TOXICITY", "SEVERE_TOXICITY", "PROFANITY", "THREAT", "INSULT",
+    ]);
     let six = with(&[
-        "toxic", "severe_toxic", "obscene", "threat", "insult", "hate",
+        "TOXICITY", "SEVERE_TOXICITY", "PROFANITY", "THREAT", "INSULT", "IDENTITY_ATTACK",
     ]);
     // No label needs a score of 0.90 or less, but for `review_from`.
     let at = |severe: &str, threat: &str, review: &str| {
@@ -471,7 +480,7 @@ fn a_text_model_with_more_than_five_labels_can_cut_one() {
              can leave out {labels}"
         )
     };
-    let both = cut("`severe_toxic`, `threat`");
+    let both = cut("`SEVERE_TOXICITY`, `THREAT`");
 
     let high = at("0.95", "0.95", "");
     assert_eq!(warnings(&high, &six), [""; 0]);
@@ -480,7 +489,7 @@ fn a_text_model_with_more_than_five_labels_can_cut_one() {
     assert_eq!(warnings(&limit, &five), [""; 0]);
     assert_eq!(
         warnings(&at("0.90", "0.95", ""), &six),
-        [cut("`severe_toxic`")]
+        [cut("`SEVERE_TOXICITY`")]
     );
     let review = at("0.95", "0.95", "review_from = 0.6\n");
     assert_eq!(warnings(&review, &six), [both.as_str()]);
@@ -488,10 +497,10 @@ fn a_text_model_with_more_than_five_labels_can_cut_one() {
     assert_eq!(warnings(&high_review, &six), [""; 0]);
 
     // Only the floor's score can be cut.
-    let floor = r#"floor = { model = "toxicity", label = "severe_toxic", min_score = 0.7 }"#;
+    let floor = r#"floor = { model = "toxicity", label = "SEVERE_TOXICITY", min_score = 0.7 }"#;
     let floor = at("0.95", "0.95", &format!("{floor}\n"));
     let floor_cut = "sets[0].labels[3].floor.model: model `toxicity` keeps its top 5 labels, \
-                     which can leave out `severe_toxic`";
+                     which can leave out `SEVERE_TOXICITY`";
     assert_eq!(warnings(&floor, &six), [floor_cut]);
 }
 
@@ -556,7 +565,7 @@ fn text_without_a_screen_is_named() {
     let text = replace(
         &text,
         r#"evidence = [{ model = "spam", label = "spam", trigger = 0.9 }]"#,
-        r#"evidence = [{ model = "toxicity", label = "toxic", trigger = 0.9 }]"#,
+        r#"evidence = [{ model = "toxicity", label = "TOXICITY", trigger = 0.9 }]"#,
     );
     let warning = "screens.text: missing, so the text of fields and parts is not screened";
     let fields = "fields = [\"username\", \"bio\"]\n";
@@ -624,7 +633,7 @@ fn an_llm_judge_uses_pinned_models() {
 fn warnings_are_in_the_files_order() {
     let text = full_with("One person, posting", "One teen, posting");
     let text = replace(&text, r#"id = "conduct""#, r#"id = "health""#);
-    let text = replace(&text, r#"["severe_toxic"]"#, r#"["insult"]"#);
+    let text = replace(&text, r#"["SEVERE_TOXICITY"]"#, r#"["INSULT"]"#);
     let facts = facts_with("injection", |injection| injection.kept.default = 0.6);
     let warned = warnings(&text, &facts);
     let keys: Vec<_> = warned.iter().filter_map(|w| w.split(": ").next()).collect();
@@ -648,7 +657,7 @@ fn a_result_left_out_is_warned_of_in_the_files_order() {
         side_by_side(&["scene", "known"]),
     ]);
     let text = requiring(&format!("{NSFW}, {SCENE}"), NSFW);
-    let text = replace(&text, r#"["severe_toxic"]"#, r#"["insult"]"#);
+    let text = replace(&text, r#"["SEVERE_TOXICITY"]"#, r#"["INSULT"]"#);
     let facts = changed(uncut_facts(), "injection", |injection| {
         injection.kept.default = 0.6;
     });
@@ -695,8 +704,8 @@ fn pending_labels_give_no_false_warning() {
     }
 
     let own = full_with(
-        r#"{ model = "toxicity", label = "severe_toxic", trigger = 0.9 }"#,
-        r#"{ model = "toxicity", label = "severe_toxic" }"#,
+        r#"{ model = "toxicity", label = "SEVERE_TOXICITY", trigger = 0.9 }"#,
+        r#"{ model = "toxicity", label = "SEVERE_TOXICITY" }"#,
     );
     let toxicity = |waits: bool| {
         changed(uncut_facts(), "toxicity", |toxicity| {
@@ -713,6 +722,6 @@ fn pending_labels_give_no_false_warning() {
     assert_eq!(warnings(&own, &toxicity(false)).len(), 1);
 
     // What needs no labels is still reported.
-    let unused = full_with(r#"["severe_toxic"]"#, r#"["insult"]"#);
+    let unused = full_with(r#"["SEVERE_TOXICITY"]"#, r#"["INSULT"]"#);
     assert_eq!(warnings(&unused, &toxicity(true)).len(), 1);
 }

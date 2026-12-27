@@ -454,9 +454,9 @@ fn a_result_triggers_a_policy_on_its_own() {
         ("nsfw", &[(1, 0.84)], false),
         // The other label of the model.
         ("nsfw", &[(0, 0.99)], false),
-        // The second piece of a label's evidence: severe_toxic, then threat.
-        ("toxicity", &[(3, 0.8)], true),
-        ("toxicity", &[(1, 0.89), (3, 0.79)], false),
+        // The second piece of a label's evidence: SEVERE_TOXICITY, then THREAT.
+        ("toxicity", &[(5, 0.8)], true),
+        ("toxicity", &[(1, 0.89), (5, 0.79)], false),
         ("known", &[(1, 0.87)], true),
         ("known", &[], false),
         ("injection", &[(1, 0.9)], true),

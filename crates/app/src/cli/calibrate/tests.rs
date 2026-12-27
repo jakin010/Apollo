@@ -104,7 +104,7 @@ fn a_judge_whose_policy_names_another_model_does_not_stop_calibration() {
          [[screens.text.stages]]\nsteps = [{ model = \"toxicity\" }]\n\
          [[sets]]\nid = \"conduct\"\nkind = \"multi\"\nabout = \"content\"\n\
          [[sets.labels]]\nid = \"harassment\"\nseverity = 60\n\
-         evidence = [{ model = \"toxicity\", label = \"threat\", trigger = 0.8 }]\n",
+         evidence = [{ model = \"toxicity\", label = \"THREAT\", trigger = 0.8 }]\n",
     );
     config.validate().unwrap();
     let dir = tempfile::tempdir().unwrap();

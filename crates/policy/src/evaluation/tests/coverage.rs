@@ -14,7 +14,7 @@ evidence = [{ model = "nsfw", label = "nsfw", trigger = 0.85 }]
 [[sets.labels]]
 id = "harassment"
 severity = 50
-evidence = [{ model = "toxicity", label = "threat", trigger = 0.8 }]
+evidence = [{ model = "toxicity", label = "THREAT", trigger = 0.8 }]
 [[sets.labels]]
 id = "advertising"
 severity = 30

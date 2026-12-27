@@ -659,7 +659,7 @@ fn with_judges(judges: &str) -> Config {
             [[sets.labels]]
             id = "harassment"
             severity = 60
-            evidence = [{ model = "toxicity", label = "threat", trigger = 0.8 }]
+            evidence = [{ model = "toxicity", label = "THREAT", trigger = 0.8 }]
             "#,
         );
     }
@@ -893,7 +893,7 @@ fn a_judge_with_a_correct_policy_validates() {
         [models.toxicity]
         architecture = "bert"
         repo = "a/b"
-        id2label = { 0 = "toxic", 1 = "severe_toxic", 2 = "threat" }
+        id2label = { 0 = "TOXICITY", 1 = "SEVERE_TOXICITY", 2 = "THREAT" }
         [models.spam]
         architecture = "distilbert"
         repo = "a/b"

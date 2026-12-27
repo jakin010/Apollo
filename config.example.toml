@@ -214,11 +214,22 @@ fps    = 5
 # "distilbert", "xlm_roberta", "modernbert" or "deberta_v2". It takes text (a
 # request's `text`); long text runs in overlapping windows of `max_tokens`
 # (default 128). Multi-label models score each label with a sigmoid.
+#
+# Smaug finds insults, hate and threats, in 13 languages by its page: ar, am,
+# de, en, es, fr, it, ja, nl, pl, pt, sv and zh. It is a 1.2 GB download and
+# takes about 1.3 GB of memory. With it beside the models below, all on the CPU,
+# Apollo used 2.7 GB idle and 3.7 GB under load: raise [app].max_memory to 5gb.
+# Use it as a signal for review, not to remove posts on its own: the makers of
+# one of the data sets it learned from ask that.
+# At 0.5 it found 56% of the insults in our own test on real posts in 10
+# languages and flagged 10% of the clean ones, from 1% to 34% by language. Set
+# the limit on texts of your own (`apollo calibrate`). See docs/configuration.md.
 # [models.toxicity]
-# architecture = "bert"
-# repo         = "unitary/toxic-bert"
+# architecture = "modernbert"
+# repo         = "abacusai/Smaug-Toxicity-Perspective"
+# revision     = "7c413b7a5653f3921cd6b105e797efa5a2261223"
 # max_tokens   = 128
-# trigger      = { labels = [0], threshold = 0.5 }  # results say when "toxic" fired
+# trigger      = { labels = [0], threshold = 0.5 }  # results say when "TOXICITY" fired
 
 # --- Reading text in images (OCR) --------------------------------------------
 # PaddleOCR-VL (1.9 GB download) reads the text in images and video frames; a
@@ -380,7 +391,7 @@ max_results = 5                         # at most the 5 strongest categories
 #   model (architecture)    Metal                       CPU
 #   nsfw (vit)              83/s, p99 0.41 s (16)       9.1/s, p99 2.1 s (16)
 #   category (siglip)       87/s, p99 0.48 s (32)       9.6/s, p99 2.0 s (16)
-#   toxicity (bert)         743/s, p99 0.17 s (64)      99/s, p99 0.43 s (32)
+#   toxicity (modernbert)   536/s, p99 0.18 s (64)      70/s, p99 0.59 s (32)
 #   ocr (paddleocr_vl)      1.5 s, p99 5.3 s (1)        14 s, p99 25 s (1)
 #   pdq                     CPU only                    181/s, p99 0.28 s (16)
 #
@@ -392,7 +403,7 @@ max_results = 5                         # at most the 5 strongest categories
 #
 # [app]
 # max_concurrent = 32       # photos level off at 16 in flight; texts gain up to 64
-# max_memory     = "14gb"   # the models below and pdq loaded: 7.3 GB idle, 10.7 GB at the
+# max_memory     = "15gb"   # the models below and pdq loaded: 8.2 GB idle, 11.4 GB at the
 #                           # peak of mixed load (photos at 32 in flight on nsfw, general
 #                           # and category, texts at 64, ocr); on a Mac this counts the
 #                           # Metal buffers of the weights
@@ -411,8 +422,8 @@ max_results = 5                         # at most the 5 strongest categories
 #
 # [models.toxicity]
 # device         = "metal"
-# max_concurrent = 16       # batch size: 743/s at 64 in flight (621/s with 32); 3,000 words
-#                           # take 0.23 s (1.9 s on the CPU)
+# max_concurrent = 16       # batch size: 536/s at 64 in flight (488/s with 32); 3,000 words
+#                           # take 0.35 s (2.7 s on the CPU)
 #
 # [models.ocr]
 # device         = "metal"  # reads one image at a time, 1.5 s each (14 s on the CPU)

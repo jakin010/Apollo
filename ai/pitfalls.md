@@ -219,6 +219,11 @@ comes back in review after the tests have passed.
 - Apollo uses forks of candle and gemm through `[patch.crates-io]`, on each
   fork's `apollo` branch. Their clones are in `__local/repo/candle` and
   `__local/repo/gemm`; cut fork branches from `apollo`.
+- candle's model configs can lose a setting without an error: an `Option` that
+  is flattened (ModernBERT's `classifier_config`) turns into `None` when one of
+  its fields has another type than candle expects. Read a setting that changes
+  scores from `config.json` itself, and compare a new model's scores with
+  transformers'.
 - Production runs on x86-64 Linux. A speed or score result from the Mac
   (Metal, Accelerate) says nothing about x86; check there.
 - Upstream candle `main` can differ from 0.11 in the last digits on x86
